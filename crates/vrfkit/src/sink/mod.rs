@@ -575,7 +575,7 @@ pub struct ExportSink<'a> {
     /// The checksum-gated structured-array routes this replay's branch admits.
     /// See [`measured_routes`]; empty until `enable_measured_array_routes`.
     measured_array_routes: MeasuredArrayRoutes,
-    /// Exact release gate for the changed nested-array layouts measured on 13.10.
+    /// Exact release gate for nested-array layouts measured on 13.10 and 13.11.
     release_1310_layouts: bool,
     checkpoint_block_scope: Option<(CheckpointIdentity, u64, u32)>,
 
@@ -643,7 +643,10 @@ impl<'a> ExportSink<'a> {
     /// Admit the structured-array routes measured for `branch` ([`measured_routes`]).
     pub(super) fn enable_measured_array_routes(&mut self, branch: &str) {
         self.measured_array_routes = MeasuredArrayRoutes::for_branch(branch);
-        self.release_1310_layouts = branch == "++Ares-Core+release-13.10";
+        self.release_1310_layouts = matches!(
+            branch,
+            "++Ares-Core+release-13.10" | "++Ares-Core+release-13.11"
+        );
     }
 
     /// Whether `route` may expand its parent in this replay.

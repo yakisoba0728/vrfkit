@@ -12,7 +12,7 @@ output uses native Zstd through `zstd-sys`. Edition 2024, MSRV 1.86, Apache-2.0.
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![rust](https://img.shields.io/badge/rust-1.86%2B-orange.svg)
 ![edition](https://img.shields.io/badge/edition-2024-orange.svg)
-![builds](https://img.shields.io/badge/builds-11.06--13.10-yellow.svg)
+![builds](https://img.shields.io/badge/builds-11.06--13.11-yellow.svg)
 ![workspace unsafe policy](https://img.shields.io/badge/workspace%20unsafe-forbidden-success.svg)
 
 Derived from [ValorantReplayParser](https://github.com/michel-giehl/ValorantReplayParser)
@@ -34,7 +34,7 @@ Not affiliated with, endorsed by, or approved by Riot Games.
 The historical audit of the 24 builds through 13.06 used the same verification
 on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
 checked the same way on 3 replays, and 2 meet every criterion; all 5
-13.09 and all 28 13.10 replays meet every strict criterion. See
+13.09, all 28 13.10 and all four 13.11 replays meet every strict criterion. See
 [build verification](docs/BUILD_VERIFICATION.md) for the measured scope, common
 checks and remaining limits.
 
@@ -152,6 +152,7 @@ strictly clean; see
 
 | 🎮 Build | 🌿 Branch | ✅ Clean/checked | 🔎 Verified by |
 |---|---|---:|---|
+| **13.11** | `release-13.11` | 4/4 | Validation + checkpoints + typed/raw |
 | **13.10** | `release-13.10` | 28/28 | Validation + checkpoints + typed/raw |
 | **13.09** | `release-13.09` | 5/5 | Validation + checkpoints + typed/raw |
 | **13.08** | `release-13.08` | 2/3 | Validation + checkpoints + typed/raw |
@@ -445,7 +446,7 @@ prints no overlay counters.
 ## Supported builds and the cost of a new build
 
 The payload transform changes per game build, but far more is **constant**
-across registered releases 11.06 through 13.10: the PRNG and its multipliers, the seed-mix
+across registered releases 11.06 through 13.11: the PRNG and its multipliers, the seed-mix
 skeleton, the 64 -> 32 -> 8 -> tail staging, the tail-XOR handling, and even
 the S-box table itself. Each build supplies its own `word64` / `word32` /
 `byte` operation sequence (order, rotations, complements, and whether the

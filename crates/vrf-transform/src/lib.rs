@@ -5,7 +5,7 @@
 //! each block's transform is independent of the others. The key comes from the stream:
 //! `seed = (bit_count as u32) ^ actor_net_guid` ([`seed_for`]).
 //!
-//! The skeleton is shared from release-11.06 to release-13.10; a build is one
+//! The skeleton is shared from release-11.06 to release-13.11; a build is one
 //! line of the `transforms!` registry at the end of this file.
 //!
 //! # Example
@@ -52,7 +52,7 @@ pub trait SeededTransform {
     /// Whether the offset is added (`true`) or subtracted (`false`).
     const ADD_OFFSET: bool = false;
     /// XORed into the final partial byte alongside the keystream byte. Equals
-    /// `SEED_ADDEND as u8` in all 26 builds; a build that broke that would
+    /// `SEED_ADDEND as u8` in all registered builds; a build that broke that would
     /// fail its 1- and 7-bit vectors.
     const TAIL_XOR: u8 = Self::SEED_ADDEND as u8;
 
@@ -329,6 +329,7 @@ transforms! {
     V1308 V13_08 "13.08" 0x3c17_a9fa -0x06: add 8, rev, rotl 6, sbox, rotr 4, sbox, sbox, rev;
     V1309 V13_09 "13.09" 0x7e8c_b50f  0x0f: add 8, add 7, sbox, sub 5, swap, sub 3, sbox, rev;
     V1310 V13_10 "13.10" 0x2c24_9eb3  0x33: sub 8, not, rotl 6, swap, xor 3, not, sub 1;
+    V1311 V13_11 "13.11" 0x1a9c_e28d  0x0d: swap, rotl 6, rotl 5, sub 4, rotl 3, swap;
 }
 
 #[cfg(test)]

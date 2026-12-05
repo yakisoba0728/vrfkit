@@ -518,8 +518,8 @@ pub(super) fn copy_raw_bits(
 /// `MulticastNotifyHeal` and
 /// `MulticastNotifyOverhealDecay`, more than half the calls, name theirs
 /// `LifeChangeBySection`, not `LifeChangeEvents`.
-/// Temporary-death Point is admitted only on 13.10, where five arrays yielded
-/// 60 independently checked leaves. Earlier temporary-death and Downed routes
+/// Temporary-death Point is admitted on measured builds 13.10 and 13.11.
+/// Earlier temporary-death and Downed routes
 /// remain raw because their layouts have not met the same check.
 fn life_change_schema_for_param(
     function_name: &str,
@@ -679,51 +679,53 @@ mod tests {
     }
 
     #[test]
-    fn temporary_death_1310_point_adds_typed_children_and_keeps_raw_parent() {
-        let array = temporary_death_array(32);
-        let (records, stats) = parse_temporary_death(
-            "++Ares-Core+release-13.10",
-            "MulticastReceivePlayerTemporaryDeathEvent_Point",
-            "LifeChangeEvents",
-            &array,
-        );
-        assert_eq!(records.fields.len(), 5);
-        let children = &records.fields[..4];
-        let parent = &records.fields[4];
-        assert_eq!(
-            parent.raw_bits.as_deref(),
-            Some(array.finish().0.as_slice())
-        );
-        assert_eq!(parent.bit_count, array.bit_len());
-        assert!(
-            parent
-                .field_name
-                .as_deref()
-                .unwrap()
-                .ends_with(".LifeChangeEvents")
-        );
-        assert_eq!(children[0].value_i64, Some(4628));
-        assert_eq!(children[1].value_f64, Some(75.0));
-        assert_eq!(children[2].value_f64, Some(-25.0));
-        assert_eq!(children[3].value_bool, Some(true));
-        for (child, member) in children.iter().zip([
-            "ChangedComponent",
-            "LifeResult",
-            "DeltaLife",
-            "bAliveAfterChange",
-        ]) {
+    fn temporary_death_measured_point_adds_typed_children_and_keeps_raw_parent() {
+        for branch in ["++Ares-Core+release-13.10", "++Ares-Core+release-13.11"] {
+            let array = temporary_death_array(32);
+            let (records, stats) = parse_temporary_death(
+                branch,
+                "MulticastReceivePlayerTemporaryDeathEvent_Point",
+                "LifeChangeEvents",
+                &array,
+            );
+            assert_eq!(records.fields.len(), 5);
+            let children = &records.fields[..4];
+            let parent = &records.fields[4];
+            assert_eq!(
+                parent.raw_bits.as_deref(),
+                Some(array.finish().0.as_slice())
+            );
+            assert_eq!(parent.bit_count, array.bit_len());
             assert!(
-                child
+                parent
                     .field_name
                     .as_deref()
                     .unwrap()
-                    .ends_with(&format!("[0].{member}"))
+                    .ends_with(".LifeChangeEvents")
             );
-            assert_eq!(child.handle, parent.handle);
-            assert!(child.raw_bits.is_some());
+            assert_eq!(children[0].value_i64, Some(4628));
+            assert_eq!(children[1].value_f64, Some(75.0));
+            assert_eq!(children[2].value_f64, Some(-25.0));
+            assert_eq!(children[3].value_bool, Some(true));
+            for (child, member) in children.iter().zip([
+                "ChangedComponent",
+                "LifeResult",
+                "DeltaLife",
+                "bAliveAfterChange",
+            ]) {
+                assert!(
+                    child
+                        .field_name
+                        .as_deref()
+                        .unwrap()
+                        .ends_with(&format!("[0].{member}"))
+                );
+                assert_eq!(child.handle, parent.handle);
+                assert!(child.raw_bits.is_some());
+            }
+            assert!(stats.array.is_clean(), "{:?}", stats.array);
+            assert_eq!(stats.array_leaf_decode_errors, 0);
         }
-        assert!(stats.array.is_clean(), "{:?}", stats.array);
-        assert_eq!(stats.array_leaf_decode_errors, 0);
     }
 
     #[test]
@@ -741,7 +743,7 @@ mod tests {
                 "LifeChangeEvents",
             ),
             (
-                "++Ares-Core+release-13.11",
+                "++Ares-Core+release-13.12",
                 "MulticastReceivePlayerTemporaryDeathEvent_Point",
                 "LifeChangeEvents",
             ),

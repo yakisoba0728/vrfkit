@@ -95,11 +95,11 @@ class TransformEvidenceTests(unittest.TestCase):
         self.assertEqual(self.check(), [])
         data = guard.vector_cases(self.VECTORS)
         self.assertEqual({source: len(builds) for source, builds in data.items()},
-                         {"native": 18, "golden": 8, "recovered": 1})
+                         {"native": 18, "golden": 8, "recovered": 2})
 
     def test_each_miscounted_or_misranged_claim_fails(self):
         for old, new in (
-                ("cover all 27 registered", "cover all 26 registered"),
+                ("cover all 28 registered", "cover all 27 registered"),
                 ("The eighteen builds", "The seventeen builds"),
                 ("79 independently", "80 independently"),
                 ("the eight builds", "the nine builds"),
@@ -125,24 +125,24 @@ class TransformEvidenceTests(unittest.TestCase):
 
     def test_a_registered_build_without_vectors_fails_even_when_counted(self):
         registry = self.REGISTRY.replace(
-            '    V1310 V13_10', '    V1311 V13_11 "13.11" 0x0 0x0: not;\n    V1310 V13_10', 1)
-        doc = self.mutated("cover all 27", "cover all 28")
+            '    V1310 V13_10', '    V1312 V13_12 "13.12" 0x0 0x0: not;\n    V1310 V13_10', 1)
+        doc = self.mutated("cover all 28", "cover all 29")
         self.assertEqual(self.check(doc=doc, registry=registry),
-                         ["BUILD_VERIFICATION.md: no group lists ['13.11']; listed twice: []"])
+                         ["BUILD_VERIFICATION.md: no group lists ['13.12']; listed twice: []"])
 
     def test_main_fails_on_a_miscounted_paragraph(self):
         real = guard.read
 
         def miscounted(path):
             text = real(path)
-            return (text.replace("cover all 27", "cover all 26")
+            return (text.replace("cover all 28", "cover all 27")
                     if path.name == "BUILD_VERIFICATION.md" else text)
 
         with patch.object(guard, "read", side_effect=miscounted):
             code, output, err = run_cli(guard.main, "--fast", prog="check_docs.py",
                                         merged=True)
         self.assertEqual(code, 1, output)
-        self.assertIn("transform tests must claim all 27 registered builds", output)
+        self.assertIn("transform tests must claim all 28 registered builds", output)
 
     def test_a_missing_section_or_registry_cannot_pass(self):
         self.assertTrue(self.check(doc=self.DOC.replace("## Arithmetic evidence", "## Arithmetic")))
@@ -150,7 +150,7 @@ class TransformEvidenceTests(unittest.TestCase):
 
     def test_a_new_build_or_a_lost_vector_fails_the_unchanged_paragraph(self):
         registry = self.REGISTRY.replace(
-            '    V1310 V13_10', '    V1311 V13_11 "13.11" 0x0 0x0: not;\n    V1310 V13_10', 1)
+            '    V1310 V13_10', '    V1312 V13_12 "13.12" 0x0 0x0: not;\n    V1310 V13_10', 1)
         self.assertTrue(self.check(registry=registry))
         native = self.VECTORS["native_vectors.rs"]
         first = native.index('    ("++Ares-Core+release-13.09"')

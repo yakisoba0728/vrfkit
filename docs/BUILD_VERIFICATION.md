@@ -305,14 +305,25 @@ or player identities, and is written even when the strict gate exits nonzero.
 The source, runner and evidence digests hash working-tree bytes, so they depend
 on line endings: compare sources with Git, not by digest alone.
 
+## 13.11
+
+The 13.11 supplement checked four unique private replays with ReplayData
+validation, checkpoint-enabled export, and independent typed/raw evidence.
+The decoder reuses the measured 13.10 CombatReport and damage life-change
+layouts for 13.11, but does not admit optional array expansion routes without
+separate evidence. The game files are not distributed with this repository.
+
 ## Arithmetic evidence
 
-The shared replay audit supplements the transform tests, which cover all 27
+The shared replay audit supplements the transform tests, which cover all 28
 registered builds. The eighteen builds 11.06--12.09, 13.08 and 13.09 have 79
 independently captured native-machine-code cases each; the eight builds
 12.10--13.06 have eleven golden cases each; 13.10 has eleven fixed boundary
 vectors, of which the 1-, 7-, 8-, 31- and 32-bit cases were checked against its
 native reader (`crates/vrf-transform/tests/data/recovered_1310_vectors.rs`).
+13.11 has eleven fixed boundary vectors and five additional published pairs
+from the MIT-licensed [reference implementation](https://github.com/michel-giehl/ValorantReplayParser/releases/tag/v0.1.0-alpha.3).
+The boundary cases are derived from the reference algorithm, not native executable captures.
 These remain
 different sources of arithmetic evidence, not substitutes for the replay
 checks; [LEGACY_BUILD_SUPPORT.md](LEGACY_BUILD_SUPPORT.md) records the 48
