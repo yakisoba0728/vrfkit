@@ -6,6 +6,7 @@
 include!("data/golden_vectors.rs");
 include!("data/native_vectors.rs");
 include!("data/recovered_1310_vectors.rs");
+include!("data/recovered_1311_vectors.rs");
 
 use vrf_bitio::BitReader;
 use vrf_transform::sbox::{SBOX_8, SBOX_32, SBOX_64};
@@ -31,6 +32,22 @@ fn vectors() -> impl Iterator<Item = (&'static str, usize, u32, &'static str, &'
                 "++Ares-Core+release-13.10",
                 bits,
                 seed,
+                PAYLOAD_HEX,
+                expected,
+            )
+        }))
+        .chain(
+            RECOVERED_1311_VECTORS
+                .iter()
+                .map(|&(bits, seed, input, expected)| {
+                    ("++Ares-Core+release-13.11", bits, seed, input, expected)
+                }),
+        )
+        .chain(STAGING_1311_VECTORS.iter().map(|&(bits, expected)| {
+            (
+                "++Ares-Core+release-13.11",
+                bits,
+                seed_for(bits, ACTOR_NET_GUID),
                 PAYLOAD_HEX,
                 expected,
             )

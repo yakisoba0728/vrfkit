@@ -294,6 +294,8 @@ mod tests {
         ("++Ares-Core+release-13.08", B1308),
         ("++Ares-Core+release-13.09", ALL),
         ("++Ares-Core+release-13.10", ALL),
+        // Leave optional array expansion routes off until independently measured.
+        ("++Ares-Core+release-13.11", &[]),
     ];
 
     #[test]

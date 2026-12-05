@@ -763,7 +763,7 @@ Take only the layer you need. Every crate is `#![forbid(unsafe_code)]`, and
 | Layer | Crate | Feature flags |
 |---|---|---|
 | Bit reader / UE wire format | `vrf-bitio` | `alloc` (default; drop it for `no_std`) |
-| Payload transform (27 builds) | `vrf-transform` | none |
+| Payload transform (28 builds) | `vrf-transform` | none |
 | Container (info/header/chunk/event/checkpoint, Oodle) | `vrf-container` | `oodle` `event` `checkpoint` |
 | DemoFrame traversal | `vrf-frame` | none |
 | Dynamic schema + GUID cache + checkpoint tables | `vrf-schema` | `checkpoint` |
@@ -1346,7 +1346,7 @@ The per-build table is the README's
 ([Supported VALORANT builds](../README.md#supported-valorant-builds)), and every
 row uses the [common audit](BUILD_VERIFICATION.md). The historical 1,018
 replays through 13.06 were all strictly clean; in separate runs, 2 of 3 13.08,
-5 of 5 13.09 and 28 of 28 13.10 replays are clean.
+5 of 5 13.09, 28 of 28 13.10 and 4 of 4 13.11 replays are clean.
 Every
 replay passes block validation and checkpoint export; all observed evidence
 values match the independent Python decoder. `Clean/checked` also requires
