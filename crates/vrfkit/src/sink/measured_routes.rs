@@ -240,14 +240,25 @@ mod tests {
         RequestedIgnoreActors,
         ProjectilePath,
     ];
-    /// Only builds with positive evidence for all nine routes.
-    const ALL_WITH_FOCUS: &[Route] = &[
+    /// The public 12.05 fixture qualifies FocusProjectiles but not ActiveBlinds.
+    const B1205: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
         SelectedV2,
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ProjectilePath,
+        FocusProjectiles,
+    ];
+    const B1311: &[Route] = &[
+        PlayerInfo,
+        TrackedRewards,
+        SelectedV2,
+        KillData,
+        ServerActiveEffects,
+        RequestedIgnoreActors,
+        ActiveBlinds,
         ProjectilePath,
         FocusProjectiles,
     ];
@@ -288,7 +299,7 @@ mod tests {
         ("++Ares-Core+release-12.02", B1109),
         ("++Ares-Core+release-12.03", B1109),
         ("++Ares-Core+release-12.04", B1204),
-        ("++Ares-Core+release-12.05", ALL_WITH_FOCUS),
+        ("++Ares-Core+release-12.05", B1205),
         ("++Ares-Core+release-12.06", B1206),
         ("++Ares-Core+release-12.07", B1206),
         ("++Ares-Core+release-12.08", B1204),
@@ -304,7 +315,7 @@ mod tests {
         ("++Ares-Core+release-13.08", B1308),
         ("++Ares-Core+release-13.09", ALL),
         ("++Ares-Core+release-13.10", ALL),
-        ("++Ares-Core+release-13.11", ALL_WITH_FOCUS),
+        ("++Ares-Core+release-13.11", B1311),
     ];
 
     #[test]
