@@ -28,6 +28,48 @@ const WRITER_BATCH_ROWS: usize = 16_384;
 /// 10 MB.
 const WRITER_QUEUE_DEPTH: usize = 4;
 
+/// Use the same table encoder in both modes. Inline writing needs neither
+/// the worker nor a queue of pending record batches.
+pub(super) enum TableSink<T: Table, W: Write + Send> {
+    Inline(Box<TableWriter<T, W>>),
+    Worker(WriterThread<T::Row>),
+}
+
+impl<T: Table, W: Write + Send> TableSink<T, W> {
+    pub(super) fn new(name: &'static str, writer: TableWriter<T, W>, serial: bool) -> Self
+    where
+        T: 'static,
+        T::Row: Send + 'static,
+        W: 'static,
+    {
+        if serial {
+            Self::Inline(Box::new(writer))
+        } else {
+            Self::Worker(WriterThread::spawn_table(name, writer))
+        }
+    }
+
+    pub(super) fn append(&mut self, rows: &mut Vec<T::Row>) -> Result<(), CliError>
+    where
+        T::Row: Send + 'static,
+    {
+        match self {
+            Self::Inline(writer) => Ok(writer.push_batch(rows.drain(..))?),
+            Self::Worker(worker) => worker.append(rows),
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<(), CliError>
+    where
+        T::Row: Send + 'static,
+    {
+        match self {
+            Self::Inline(writer) => Ok(writer.finish()?),
+            Self::Worker(worker) => worker.finish(),
+        }
+    }
+}
+
 /// A writer running on its own thread, plus the handle needed to collect its
 /// result. `T` is the record type of the table it owns.
 pub(super) struct WriterThread<T> {

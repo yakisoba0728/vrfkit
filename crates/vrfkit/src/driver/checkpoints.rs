@@ -19,7 +19,7 @@ use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
-use super::writers::WriterThread;
+use super::writers::TableSink;
 use crate::checkpoints::{CheckpointOutput, decode_checkpoint};
 use crate::error::CliError;
 use crate::pass::{Replay, net_guid_rows};
@@ -75,7 +75,7 @@ impl CheckpointStats {
 }
 
 pub(super) struct CheckpointWriters<W: Write + Send> {
-    pub fields: WriterThread<CheckpointFieldRecord>,
+    pub fields: TableSink<vrf_export::CheckpointFieldsTable, W>,
     pub actors: CheckpointActorWriter<W>,
     pub net_guids: CheckpointNetGuidWriter<W>,
     pub blocks: CheckpointBlockWriter<W>,
@@ -86,13 +86,17 @@ pub(super) struct CheckpointWriters<W: Write + Send> {
 
 impl<W: Write + Send + 'static> CheckpointWriters<W> {
     /// Every checkpoint table's writer, over `create(file name)`.
-    pub fn new(mut create: impl FnMut(&str) -> Result<W, CliError>) -> Result<Self, CliError> {
+    pub fn new(
+        mut create: impl FnMut(&str) -> Result<W, CliError>,
+        serial: bool,
+    ) -> Result<Self, CliError> {
         Ok(Self {
             // The one checkpoint table large enough to take off the decode
             // thread, for the reason `writers` gives for fields and movement.
-            fields: WriterThread::spawn_table(
+            fields: TableSink::new(
                 "checkpoint_fields",
                 CheckpointFieldWriter::new(create("checkpoint_fields.parquet")?)?,
+                serial,
             ),
             actors: CheckpointActorWriter::new(create("checkpoint_actors.parquet")?)?,
             net_guids: CheckpointNetGuidWriter::new(create("checkpoint_net_guids.parquet")?)?,
@@ -253,7 +257,7 @@ mod tests {
             data.extend(chunk(2, &checkpoint(index, &snapshot, 0)));
         }
         let preamble = parse_preamble(&data).unwrap();
-        let writers = CheckpointWriters::new(|_| Ok(Vec::new())).unwrap();
+        let writers = CheckpointWriters::new(|_| Ok(Vec::new()), false).unwrap();
         let replay = Replay::new(&preamble);
         let out = run(&replay, writers, |on_checkpoint| {
             for chunk in replay.chunks(&data) {

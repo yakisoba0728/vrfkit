@@ -11,7 +11,8 @@ USAGE:
     vrfkit inspect  <file.vrf> [--redact-identifiers]
     vrfkit validate <file.vrf> [--diagnostics]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
-    vrfkit export   <file.vrf> --out <dir> [--checkpoints]
+    vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
+                    [--progress] [--cancel-file <path>]
     vrfkit --help | -h       Print this text (also `vrfkit <subcommand> --help`)
     vrfkit --version | -V    Print the vrfkit version (also after a subcommand)
 
@@ -31,6 +32,9 @@ SUBCOMMANDS:
               net_guids, events, partials) + manifest.json into --out,
               which must be new, empty or hold only export output:
               anything else in it is refused, never deleted
+              --low-resource  Decode and write serially on one thread
+              --progress     Print file progress and export stages to stderr
+              --cancel-file  Stop before publication if this path appears
               --checkpoints  Also parse Checkpoint chunks into
                              checkpoint_fields, checkpoint_actors,
                              checkpoint_net_guids, checkpoint_blocks,
@@ -102,7 +106,7 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
 const SUBCOMMANDS: [&str; 4] = ["inspect", "validate", "diag", "export"];
 
 /// Every option that takes the next argument as its value, whatever it looks like.
-const VALUED: [&str; 2] = ["--json", "--out"];
+const VALUED: [&str; 3] = ["--json", "--out", "--cancel-file"];
 
 fn print_version() {
     println!("vrfkit {}", env!("CARGO_PKG_VERSION"));
@@ -139,7 +143,7 @@ type Parsed<'a, const F: usize, const V: usize> = (&'a str, [bool; F], [Option<&
 
 /// Split `<subcommand> <file.vrf> [options]`. Each of `flags` may appear
 /// once. Each of `valued` may appear once and takes the next argument as its
-/// value, whatever it looks like; the pair's second element is the message
+/// value, unless it names another option of this command. The pair's second element is the message
 /// when there is none. Anything else is refused.
 fn parse<'a, const F: usize, const V: usize>(
     args: &'a [String],
@@ -164,6 +168,10 @@ fn parse<'a, const F: usize, const V: usize>(
             }
             let value = rest
                 .next()
+                .filter(|v| {
+                    !flags.contains(&v.as_str())
+                        && !valued.iter().any(|(key, _)| *key == v.as_str())
+                })
                 .ok_or_else(|| CliError::Usage(valued[i].1.to_string()))?;
             values[i] = Some(value.as_str());
         } else {
@@ -178,14 +186,26 @@ fn parse<'a, const F: usize, const V: usize>(
 
 #[cfg(feature = "export")]
 fn export(args: &[String]) -> Result<(), CliError> {
-    let (file, [with_checkpoints], [out_dir]) = parse(
+    let (file, [checkpoints, serial, progress], [out_dir, cancel]) = parse(
         args,
-        ["--checkpoints"],
-        [("--out", "--out requires a directory path")],
+        ["--checkpoints", "--low-resource", "--progress"],
+        [
+            ("--out", "--out requires a directory path"),
+            ("--cancel-file", "--cancel-file requires a path"),
+        ],
     )?;
     let out_dir =
         out_dir.ok_or_else(|| CliError::Usage("export requires --out <dir>".to_string()))?;
-    crate::driver::run(file, out_dir, with_checkpoints)
+    crate::driver::run(
+        file,
+        out_dir,
+        crate::driver::Options {
+            checkpoints,
+            serial,
+            progress,
+            cancel: cancel.map(std::path::Path::new),
+        },
+    )
 }
 
 /// Refusal, not silence: without the `export` feature there are no writers,
@@ -217,6 +237,18 @@ mod tests {
         if cfg!(feature = "export") {
             cases.push((&["export", "m.vrf", "--out", "a", "--out", "b"], true));
             cases.push((&["export", "m.vrf", "--out", "o", CP, CP], true));
+            cases.push((&["export", "m.vrf", "--out", CP], true));
+            cases.push((
+                &[
+                    "export",
+                    "m.vrf",
+                    "--out",
+                    "o",
+                    "--cancel-file",
+                    "--progress",
+                ],
+                true,
+            ));
         }
         for (args, refused) in cases {
             let argv: Vec<String> = ["vrfkit"]

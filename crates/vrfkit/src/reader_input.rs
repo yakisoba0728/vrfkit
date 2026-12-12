@@ -99,6 +99,17 @@ impl FileInput {
         checkpoints: bool,
         on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
     ) -> Result<u64, CliError> {
+        self.walk(replay, checkpoints, false, &mut |_, _| Ok(()), on_chunk)
+    }
+
+    pub(crate) fn walk(
+        self,
+        replay: &Replay<'_>,
+        checkpoints: bool,
+        serial: bool,
+        progress: &mut dyn FnMut(u64, u64) -> Result<(), CliError>,
+        on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
+    ) -> Result<u64, CliError> {
         let (compressed, encrypted) = (replay.compressed, replay.encrypted);
         let Self {
             mut main,
@@ -110,39 +121,50 @@ impl FileInput {
             // chunks on this rendezvous would stop looking ahead at every
             // event, serializing decompression with the packet decode pass.
             let (tx, rx) = sync_channel(0);
-            scope.spawn(move || {
-                let mut encoded = Vec::new();
-                loop {
-                    let next = (|| {
-                        while let Some((kind, size)) = ahead.next_header()? {
-                            if kind == ChunkType::ReplayData {
-                                encoded.resize(size, 0);
-                                ahead.file.read_exact(&mut encoded)?;
-                                return Ok(Some(decompress_replay_data_with_trailing(
-                                    &encoded, compressed, encrypted,
-                                )?));
+            if !serial {
+                scope.spawn(move || {
+                    let mut encoded = Vec::new();
+                    loop {
+                        let next = (|| {
+                            while let Some((kind, size)) = ahead.next_header()? {
+                                if kind == ChunkType::ReplayData {
+                                    encoded.resize(size, 0);
+                                    ahead.file.read_exact(&mut encoded)?;
+                                    return Ok(Some(decompress_replay_data_with_trailing(
+                                        &encoded, compressed, encrypted,
+                                    )?));
+                                }
+                                ahead.skip_payload()?;
                             }
-                            ahead.skip_payload()?;
-                        }
-                        Ok::<_, CliError>(None)
-                    })();
-                    match next {
-                        Ok(Some(plain)) => {
-                            if tx.send(Ok(plain)).is_err() {
+                            Ok::<_, CliError>(None)
+                        })();
+                        match next {
+                            Ok(Some(plain)) => {
+                                if tx.send(Ok(plain)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                let _ = tx.send(Err(error));
                                 break;
                             }
                         }
-                        Ok(None) => break,
-                        Err(error) => {
-                            let _ = tx.send(Err(error));
-                            break;
-                        }
                     }
-                }
-            });
+                });
+            }
             let mut unknown = 0;
             let mut payload = Vec::new();
             while let Some((kind, size)) = main.next_header()? {
+                if serial && kind == ChunkType::ReplayData {
+                    payload.resize(size, 0);
+                    main.file.read_exact(&mut payload)?;
+                    let (plain, unread) =
+                        decompress_replay_data_with_trailing(&payload, compressed, encrypted)?;
+                    on_chunk(Chunk::ReplayData(plain, unread))?;
+                    progress(main.position, main.len)?;
+                    continue;
+                }
                 if kind == ChunkType::Event || (checkpoints && kind == ChunkType::Checkpoint) {
                     payload.resize(size, 0);
                     main.file.read_exact(&mut payload)?;
@@ -151,6 +173,7 @@ impl FileInput {
                     } else {
                         Chunk::Checkpoint(&payload)
                     })?;
+                    progress(main.position, main.len)?;
                     continue;
                 }
                 main.skip_payload()?;
@@ -167,6 +190,7 @@ impl FileInput {
                     ChunkType::Header => {}
                     ChunkType::Event => unreachable!(),
                 }
+                progress(main.position, main.len)?;
             }
             Ok(unknown)
         })

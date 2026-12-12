@@ -175,5 +175,42 @@ fn export_reports_each_pass_frame_skips_in_summary_and_manifest() {
         CHECKPOINT_NON_FINITE
     );
     assert_eq!(json_u64(&manifest, "unknown_chunks"), 1);
+    let serial = dir.join("serial");
+    let cancel = dir.join("cancel");
+    let path = replay(&dir);
+    let args = [
+        "export",
+        path_arg(&path),
+        "--out",
+        path_arg(&serial),
+        "--checkpoints",
+        "--progress",
+        "--low-resource",
+        "--cancel-file",
+        path_arg(&cancel),
+    ];
+    let second = vrfkit(&args);
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert!(second.stderr.contains("export: main 100%"));
+    assert!(second.stderr.contains("export: complete"));
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let file = entry.unwrap().file_name();
+        if file != "manifest.json" {
+            assert_eq!(
+                std::fs::read(out.join(&file)).unwrap(),
+                std::fs::read(serial.join(&file)).unwrap(),
+                "{file:?}"
+            );
+        }
+    }
+    let published = std::fs::read(serial.join("manifest.json")).unwrap();
+    std::fs::write(&cancel, []).unwrap();
+    let stopped = vrfkit(&args);
+    assert_eq!(stopped.code, Some(1));
+    assert!(stopped.stderr.contains("export cancelled"));
+    assert_eq!(
+        published,
+        std::fs::read(serial.join("manifest.json")).unwrap()
+    );
     std::fs::remove_dir_all(dir).ok();
 }

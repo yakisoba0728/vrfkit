@@ -34,7 +34,7 @@ use crate::pass::{Chunk, Pass, Replay, net_guid_rows};
 use crate::reader_input::FileInput;
 use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
-use writers::WriterThread;
+use writers::TableSink;
 
 /// The six tables every export writes. With [`CHECKPOINT_TABLES`] and
 /// [`MANIFEST`], every name `run` creates: `publish` refuses a destination
@@ -61,7 +61,35 @@ const CHECKPOINT_TABLES: [&str; 7] = [
 /// Written after every table is complete.
 const MANIFEST: &str = "manifest.json";
 
-pub fn run(vrf_path: &str, out_dir: &str, with_checkpoints: bool) -> Result<(), CliError> {
+pub struct Options<'a> {
+    pub checkpoints: bool,
+    pub serial: bool,
+    pub progress: bool,
+    pub cancel: Option<&'a Path>,
+}
+
+impl Options<'_> {
+    fn check(&self) -> Result<(), CliError> {
+        if let Some(path) = self.cancel {
+            if path.try_exists()? {
+                return Err(CliError::Usage(
+                    "export cancelled before publication".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage(&self, message: &str) {
+        if self.progress {
+            eprintln!("export: {message}");
+        }
+    }
+}
+
+pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), CliError> {
+    options.check()?;
+    let with_checkpoints = options.checkpoints;
     let start = Instant::now();
 
     eprintln!("reading {vrf_path}...");
@@ -93,62 +121,102 @@ pub fn run(vrf_path: &str, out_dir: &str, with_checkpoints: bool) -> Result<(), 
     let mut event_writer = EventWriter::new(create("events.parquet")?)?;
     let mut partial_writer = PartialWriter::new(create("partials.parquet")?)?;
     let checkpoint_writers = with_checkpoints
-        .then(|| checkpoints::CheckpointWriters::new(create))
+        .then(|| checkpoints::CheckpointWriters::new(create, options.serial))
         .transpose()?;
 
-    let mut fields =
-        WriterThread::spawn_table("fields", FieldWriter::new(create("fields.parquet")?)?);
-    let mut movement = WriterThread::spawn_table(
+    let mut fields = TableSink::new(
+        "fields",
+        FieldWriter::new(create("fields.parquet")?)?,
+        options.serial,
+    );
+    let mut movement = TableSink::new(
         "movement",
         MovementWriter::new(create("movement.parquet")?)?,
+        options.serial,
     );
 
     let mut pass = Pass::new(&replay)?;
     let mut totals = RunTotals::default();
 
-    // Independent file cursors keep checkpoint decoding beside the main pass
-    // without retaining the full input; a main-pass error waits for it and wins.
+    let mut last = start;
+    let mut progress = |position: u64, len: u64| {
+        options.check()?;
+        if options.progress && (position == len || last.elapsed().as_millis() >= 500) {
+            eprintln!(
+                "export: main {}% ({position}/{len} bytes)",
+                position.saturating_mul(100) / len.max(1)
+            );
+            last = Instant::now();
+        }
+        Ok(())
+    };
+    options.stage("main");
+    // Serial mode starts the snapshot pass only after a successful main pass.
     let (main, checkpoints) = thread::scope(|scope| {
-        let worker = checkpoint_writers
-            .zip(checkpoint_input)
-            .map(|(writers, checkpoint_input)| {
-                scope.spawn(|| {
-                    checkpoints::run(&replay, writers, |on_checkpoint| {
-                        checkpoint_input.for_each_chunk(on_checkpoint)
-                    })
-                })
-            });
-        let main = input.for_each_chunk(&replay, &mut |chunk| {
-            match chunk {
-                Chunk::Event(payload) => write_event(payload, &mut event_writer, &mut totals)?,
-                Chunk::ReplayData(frames, unread) => {
-                    totals.replay_data_trailing_bytes += unread as u64;
-                    pass.walk(&frames, &mut totals.sink, |buffers| {
-                        fields.append(&mut buffers.fields)?;
-                        totals.movement_rows += buffers.movement.len() as u64;
-                        movement.append(&mut buffers.movement)?;
-                        actor_writer.push_batch(buffers.actors.drain(..))?;
-                        push_partials(
-                            &mut partial_writer,
-                            buffers.partials.drain(..),
-                            &mut totals.partial_rows,
-                            &mut totals.partial_bits,
-                        )
-                    })?;
-                    totals.chunks_processed += 1;
+        let mut task =
+            checkpoint_writers
+                .zip(checkpoint_input)
+                .map(|(writers, checkpoint_input)| {
+                    let replay = &replay;
+                    let control = &options;
+                    move || {
+                        checkpoints::run(replay, writers, |on_checkpoint| {
+                            checkpoint_input.for_each_chunk(&mut |payload| {
+                                control.check()?;
+                                on_checkpoint(payload)
+                            })
+                        })
+                    }
+                });
+        let worker = if options.serial {
+            None
+        } else {
+            task.take().map(|run| scope.spawn(run))
+        };
+        let main = input.walk(
+            &replay,
+            false,
+            options.serial,
+            &mut progress,
+            &mut |chunk| {
+                match chunk {
+                    Chunk::Event(payload) => write_event(payload, &mut event_writer, &mut totals)?,
+                    Chunk::ReplayData(frames, unread) => {
+                        totals.replay_data_trailing_bytes += unread as u64;
+                        pass.walk(&frames, &mut totals.sink, |buffers| {
+                            fields.append(&mut buffers.fields)?;
+                            totals.movement_rows += buffers.movement.len() as u64;
+                            movement.append(&mut buffers.movement)?;
+                            actor_writer.push_batch(buffers.actors.drain(..))?;
+                            push_partials(
+                                &mut partial_writer,
+                                buffers.partials.drain(..),
+                                &mut totals.partial_rows,
+                                &mut totals.partial_bits,
+                            )
+                        })?;
+                        totals.chunks_processed += 1;
+                    }
+                    Chunk::Checkpoint(_) => {}
                 }
-                Chunk::Checkpoint(_) => {}
-            }
-            Ok(())
-        });
-        let checkpoints = worker.map(|worker| {
-            (worker.join())
-                .unwrap_or_else(|_| Err(CliError::Usage("checkpoint pass panicked".to_owned())))
-        });
+                Ok(())
+            },
+        );
+        if with_checkpoints && main.is_ok() {
+            options.stage("checkpoints");
+        }
+        let checkpoints = worker
+            .map(|worker| {
+                (worker.join())
+                    .unwrap_or_else(|_| Err(CliError::Usage("checkpoint pass panicked".to_owned())))
+            })
+            .or_else(|| task.filter(|_| main.is_ok()).map(|run| run()));
         (main, checkpoints.transpose())
     });
     totals.unknown_chunks = main?;
     let mut checkpoints = checkpoints?;
+    options.check()?;
+    options.stage("finishing tables");
 
     // Joined before the elapsed time is taken and any file size is read, so
     // both files are complete and both results are checked.
@@ -221,7 +289,9 @@ pub fn run(vrf_path: &str, out_dir: &str, with_checkpoints: bool) -> Result<(), 
 
     // Every table and the manifest are complete and closed. A run that failed
     // before here dropped the guard, removing staging only.
+    options.check()?;
     output.publish()?;
+    options.stage("complete");
     let manifest_path = destination.join(MANIFEST);
 
     summary::print(
