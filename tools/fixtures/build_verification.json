@@ -6868,6 +6868,8 @@
       "provenance": {
         "date_utc": "2026-12-05T01:48:56.378747+00:00",
         "parser_commit": "868dcda75f0fe0213edfff2d356d4a22e99ad98e",
+          "verified_source_commit": "f9f64f5f28b606503935e842f2fc008b039f0ddf",
+          "corpus_sha256": "b4c20ac04da450182360cfd10f5d94cf3e0905c15c6c57d66b2c3ae4bfbfc0bc",
         "parser_sources_sha256": "b99ccd16d3739ebacb2574b52720e0b8ea515a81a14db8067590bb5ebdaa3f52",
         "exe_sha256": "de31e4f5dd02cb3480c793b59dea48209c17c61abc4d39c5b42a22b4c44772bf",
         "runner_sha256": "8331a0ae3804c2c9fa77c932b9036db669e1be221f835194feebae106897ed7b",

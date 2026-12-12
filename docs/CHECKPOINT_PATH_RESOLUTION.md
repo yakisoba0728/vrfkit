@@ -67,7 +67,14 @@ the two sources for one export:
    same main value. A null is never read as 0, so a main table that started
    writing 0 would fail.
 
-The check fails on any path or outer difference, on an index past the
+5. Count a case-only indexed leaf difference as `indexed_case_alias` only
+   when both spellings are ASCII identifiers, the contributing literal
+   exactly matches its own main GUID, and both GUIDs match their distinct,
+   nonzero outer GUIDs. This preserves both source spellings. Literal path
+   differences and differences in package paths always fail.
+
+Use `verify_build_corpus.py --strict-guid-case` to fail these aliases too.
+The check fails on any other path or outer difference, on an index past the
 preceding literals, and when no indexed entry joined at all. It prints every
 count, zeros included. `check_export_baseline.py --checkpoints` runs it after
 the export and exits non-zero on failure; `verify_build_corpus.py` runs it on

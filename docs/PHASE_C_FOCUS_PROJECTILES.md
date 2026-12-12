@@ -1,14 +1,14 @@
 # 0.6.0: the 12.05 FocusProjectiles array route
 
-0.6.0 decodes Clay's `FocusProjectiles` array into child rows on build 12.05
-only. This page states what the route accepts, what it emits, which counters
+The route first shipped for 12.05. The [13.11 integration run](BUILD_VERIFICATION.md#1311-integration-run)
+extends it to 13.11. This page states what the route accepts, what it emits, which counters
 report it, and the evidence behind it.
 
 ## Evidence and support boundary
 
 The `Clay_PC_C.FocusProjectiles` route has bounded public-input evidence.
-The route is enabled only for the exact branch string
-`++Ares-Core+release-12.05` and group
+The route is enabled only for the exact branches
+`++Ares-Core+release-12.05` and `++Ares-Core+release-13.11` and group
 `/Game/Characters/Clay/Clay_PC.Clay_PC_C`. Both declarations must be present:
 
 | Role | Handle | Declared name | Compatible checksum |
@@ -27,7 +27,7 @@ does not resolve these references, so no final-path lookup or gameplay
 credit is inferred. Eighteen checkpoint parents are ordinary empty deltas;
 no populated checkpoint child is observed in this fixture.
 
-Other builds remain unsupported by this route, and on 12.05 the route
+Other builds remain unsupported by this route. On both builds the route
 applies only to the Clay group above.
 
 ## Decoder and output contract
@@ -93,7 +93,7 @@ match.
 Baselines require these counters; a missing count is never read as zero. The
 committed 13.01 export and checkpoint baselines were remeasured with the 0.6.0
 decoder and pin all three, main and checkpoint, as measured zeros (the route
-is admitted on 12.05 only).
+is admitted on 12.05 and 13.11).
 
 ## Local verification
 

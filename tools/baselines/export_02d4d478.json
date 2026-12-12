@@ -72,10 +72,10 @@
   "cnc_bruteforce_payloads_unwalked": 0,
   "rep_layout_cnc_tails_decoded": 218,
   "rep_layout_cnc_tails_preserved": 114,
-  "overlay_decoded_ok": 822251,
+  "overlay_decoded_ok": 825132,
   "overlay_decode_errors": 0,
   "overlay_raw_skip": 24747,
-  "overlay_not_in_table": 140748,
+  "overlay_not_in_table": 137867,
   "overlay_no_field_name": 1249,
   "overlay_rows_offered": 988995,
   "effect_blobs_decoded": 61617
@@ -83,8 +83,8 @@
  "parquet": {
   "fields": {
    "rows": 1296660,
-   "bytes": 12692351,
-   "sha256": "115cb1b08de5e4d64808f6aeee6eea9768447119cb522bde112a021dfa6637c5"
+   "bytes": 12696596,
+   "sha256": "4fb14a4da1465786e0f693f0449f09bf2b66e43f6e6a047cc50200ce67920c7e"
   },
   "movement": {
    "rows": 1844147,

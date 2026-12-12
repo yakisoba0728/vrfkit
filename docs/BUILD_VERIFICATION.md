@@ -307,6 +307,9 @@ on line endings: compare sources with Git, not by digest alone.
 
 ## 13.11
 
+See the [upstream comparison](UPSTREAM_AUDIT_2026_12.md) for the transform
+and published test cases.
+
 The 13.11 supplement checked four unique private replays with ReplayData
 validation, checkpoint-enabled export, and independent typed/raw evidence.
 The decoder reuses the measured 13.10 CombatReport and damage life-change
@@ -366,15 +369,17 @@ omitting a child or changing its raw bytes.
   rows, 526 had no simultaneous component clear. Two Wingman starts had
   timestamp offsets of 44.751 and 63.043 seconds relative to the inventory
   clock. Treating that clock as universal would shift those events.
-- All nine optional array routes are disabled on 13.11. The kill observation
+- In variant C all nine optional array routes were disabled on 13.11. The kill observation
   tool refused all 49 inputs. The player effects tool returned zero blind
   updates despite 3,099 main `ActiveBlinds` parents across 43 inputs. One
   independent check found 80 elements in a sample with zero reported updates.
-  Consumers need an explicit unsupported result until expansion is verified.
+  The follow-up player effects report distinguishes `parents_without_children`,
+  `children_observed` and `no_rows` in `totals.blind_coverage`.
 - The 13.01 reference export and checkpoint baselines already differ on
   main. The main overlay decoded 824,391 rows versus 822,251 pinned, a
   difference matching the 2,140 zoom level values. C added 741 more main
-  values and 792 checkpoint values. The existing baselines were left intact.
+  values and 792 checkpoint values. The follow-up baselines pin 825,132
+  decoded main rows and refresh the two affected Parquet files.
 
 ### Cache measurements
 

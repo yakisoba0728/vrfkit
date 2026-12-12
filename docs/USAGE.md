@@ -278,14 +278,14 @@ Redirect `2>` to capture an export summary.
 belongs to the overlay block printed after the counters. The values are
 `02d4d478`'s, a 13.01 replay, from `tools/baselines/export_02d4d478.json`;
 its FocusProjectiles counts are measured zeros, since the route is admitted
-on 12.05 only.)
+on 12.05 and 13.11.)
 
 `Sink tally` counts what the sink wrote (its `fields` equals the
 `fields.parquet` rows); `Route children` counts each measured array route's
 child rows, and `RPC param walks` the RPC parameter walks that `Truncated
 RPCs` is a share of. `--checkpoints` prints the same lines as `Checkpoint
 route children:` and `Checkpoint RPC walks:`. `FocusProjectiles refused`
-(`Checkpoint FocusProjectiles refused`) counts 12.05 `FocusProjectiles`
+(`Checkpoint FocusProjectiles refused`) counts 12.05 and 13.11 `FocusProjectiles`
 parent updates (one per update, not per distinct declaration) whose parent handle or member declaration differs from the measured
 one; they stay raw and add no child. Both lines print even at zero.
 
@@ -317,11 +317,11 @@ member and handle by name.
 #### Reading the `Typed` ratio
 
 ```
-  Typed:            83.1% (properties + RPC parameters)
+  Typed:            83.4% (properties + RPC parameters)
 ```
 
 (That figure is `02d4d478`'s, from `tools/baselines/export_02d4d478.json`:
-`overlay_decoded_ok / overlay_rows_offered` = 822,251 / 988,995. It moves as
+`overlay_decoded_ok / overlay_rows_offered` = 825,132 / 988,995. It moves as
 overlay entries are added -- re-measure before quoting it.)
 
 The denominator is **every row offered** to the overlay, and thanks to RPC
@@ -340,13 +340,13 @@ Measured on `02d4d478` (48,215,213 bytes):
 
 | File | Rows | Bytes | Notes |
 |---|---|---|---|
-| `fields.parquet` | 1,296,660 | 12,692,351 | |
+| `fields.parquet` | 1,296,660 | 12,696,596 | |
 | `movement.parquet` | 1,844,147 | 19,984,802 | |
 | `actors.parquet` | 3,827 | 76,830 | |
 | `net_guids.parquet` | 16,167 | 114,423 | |
 | `events.parquet` | 195 | 12,455 | |
 | `partials.parquet` | 0 | 2,505 | main-only; with checkpoints: 0 rows, 2,505 bytes |
-| `checkpoint_fields.parquet` | 352,089 | 1,193,006 | requires `--checkpoints` |
+| `checkpoint_fields.parquet` | 352,089 | 1,194,095 | requires `--checkpoints` |
 | `checkpoint_actors.parquet` | 3,014 | 25,848 | requires `--checkpoints` |
 | `checkpoint_net_guids.parquet` | 74,270 | 175,916 | requires `--checkpoints` |
 | `checkpoint_blocks.parquet` | 22,247 | 112,649 | requires `--checkpoints` |
@@ -714,9 +714,9 @@ Every loss and fallback counter for the run, including the checkpoint pass when
 | `movement_component_envelopes`, `movement_component_payload_bytes`, `movement_component_unused_bits` | Valid signed-32-bit native envelopes, their payload bytes and declared unused high bits. A valid envelope can still contain an unsupported or malformed body; unused bits are outside its logical payload. |
 | `movement_component_input_headers`, `movement_component_discrepancy_headers` | Recognized A3 input headers and optional A4 discrepancy headers. Only header-only bodies are decoded. These replace the former movement tail/trailer counters; see the [migration and measured layout](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration). |
 | `active_blinds_empty_trailers` | In each `sink` block: empty `ActiveBlinds` deltas whose one trailing zero byte the strict array walker was spared; the parent row keeps it. Printed as `ActiveBlinds trailers:` (`Checkpoint ActiveBlinds trailers:`). |
-| `route_children_focus_projectiles` | In each `sink` block: child rows emitted by the exact measured 12.05 Clay `FocusProjectiles` route; the original raw parent remains. This required key is present even at zero. See [the route and evidence](PHASE_C_FOCUS_PROJECTILES.md). |
+| `route_children_focus_projectiles` | In each `sink` block: child rows emitted by the exact measured 12.05 and 13.11 Clay `FocusProjectiles` route; the original raw parent remains. This required key is present even at zero. See [the route and evidence](PHASE_C_FOCUS_PROJECTILES.md). |
 | `focus_projectiles_empty_trailers` | In each `sink` block: empty deltas from that exact route with one final zero byte retained in the raw parent. Printed as `FocusProjectiles trailers:` (`Checkpoint FocusProjectiles trailers:`); this required key is present even at zero. |
-| `focus_projectiles_declaration_refusals` | In each `sink` block: parent updates routed on 12.05 by group, name and checksum but refused because the parent handle is not 45 or the handle-46 member's name or checksum differs; the raw parent remains and no child row is emitted. Printed as `FocusProjectiles refused:` (`Checkpoint FocusProjectiles refused:`); this required key is present even at zero. |
+| `focus_projectiles_declaration_refusals` | In each `sink` block: parent updates routed on 12.05 and 13.11 by group, name and checksum but refused because the parent handle is not 45 or the handle-46 member's name or checksum differs; the raw parent remains and no child row is emitted. Printed as `FocusProjectiles refused:` (`Checkpoint FocusProjectiles refused:`); this required key is present even at zero. |
 | `frame_non_finite_times` | DemoFrames whose time was NaN or infinite; their packets carry 0 ms. `checkpoints.checkpoint_frame_non_finite_times` counts the snapshot frames. Printed as `Frame times:` (`Checkpoint frame times:`), and by `validate`. |
 | `checkpoints.checkpoint_trailing_bytes` | Checkpoint bytes no reader consumed: bytes after an archive inside its chunk, and archive bytes the Oodle codec never read -- the checkpoint twin of `replay_data_trailing_bytes`. Printed as `Trailing bytes:` under `=== Checkpoints ===`, and by `diag --json` as `checkpoint_meta.trailing_bytes`. 0 in all 19,166 checkpoint archives of 1,014 replays, 11.06-13.06; `verify_build_corpus.py` fails a replay where it is not. |
 
@@ -1402,7 +1402,7 @@ The [adoption limits](ADOPTION.md#support-and-preservation-limits) distinguish
 historical corpus audits, current public checks, raw-window availability and
 the optional gameplay layer's deliberately unresolved identities.
 
-- **Untyped residual** -- the [`export`](#export) `Typed` is ~83.1% (denominator
+- **Untyped residual** -- the [`export`](#export) `Typed` is ~83.4% (denominator
   including RPC parameters). **Untyped != lost** (`raw_bits` preserved). Each
   remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
   corrections are conservative").

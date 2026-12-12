@@ -200,8 +200,9 @@ the nine measured routes (all but `FocusProjectiles`) on 13.01--13.06, 13.09
 and 13.10, those eight but the projectile path on 13.08, and a measured subset
 on 11.06--13.00, where only 12.05 adds `FocusProjectiles`
 ([legacy route table](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
-On 13.11 all nine optional routes retain raw parents without child rows.
-In particular, a zero blind-update count cannot establish absence of blinds.
+On 13.11 all nine routes emit child rows and retain their raw parents.
+For older exports, check `totals.blind_coverage` in the player effects output.
+A parent without children can also represent an empty delta.
 
 All branches are `++Ares-Core+release-<build>`. Adding a build is one
 `transforms!` line; see [Adding a new build](#supported-builds-and-the-cost-of-a-new-build).
@@ -419,13 +420,13 @@ and the scoped types miss -- a claim about Unreal, not about one Blueprint.
 committed export baseline `tools/baselines/export_02d4d478.json`:
 
 ```
-Decoded OK:   822,251      Decode errors:      0
-Raw/Skip:      24,747      Not in table: 140,748
-No field name:  1,249      Typed:          83.1%
+Decoded OK:   825,132      Decode errors:      0
+Raw/Skip:      24,747      Not in table: 137,867
+No field name:  1,249      Typed:          83.4%
 Effect blobs:  61,617
 ```
 
-The four buckets partition `Rows offered` exactly (822,251 + 24,747 + 140,748 +
+The four buckets partition `Rows offered` exactly (825,132 + 24,747 + 137,867 +
 1,249 = 988,995), and `Typed` is `Decoded OK / Rows offered`. `check_docs.py`
 compares these counters and USAGE's Parquet row/byte table with that baseline.
 
@@ -438,7 +439,7 @@ prints identically.
 
 Physical value coverage -- `fields.parquet` rows with a non-null `value_*` --
 is a different population from the overlay's input rows: the reference
-baseline has 939,474 typed rows out of 1,296,660 (72.45%), measured from its
+baseline has 942,421 typed rows out of 1,296,660 (72.68%), measured from its
 columns, and it is not a fraction of all game information understood.
 `Typed`, the overlay counter, the `compatible_checksum` buckets that separate
 "nobody described this" from "we missed this", and
