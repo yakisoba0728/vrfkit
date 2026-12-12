@@ -5,7 +5,7 @@
 use crate::decode::FieldType;
 
 /// Sorted by checksum; binary-searched by `lookup_checksum`.
-pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
+pub static CHECKSUM_TYPES: [(u32, FieldType); 466] = [
     (5646457, FieldType::Float),
     (6302035, FieldType::EnumByte),
     (24357661, FieldType::ObjectNetGuid),
@@ -101,6 +101,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
     (946882298, FieldType::Float),
     (959494593, FieldType::EnumByte),
     (969419109, FieldType::Float),
+    (985368745, FieldType::EnumByte),
     (1022089157, FieldType::ObjectNetGuid),
     (1046079544, FieldType::Float),
     (1046360960, FieldType::EnumByte),
@@ -158,6 +159,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
     (1492247966, FieldType::ObjectNetGuid),
     (1492572385, FieldType::Float),
     (1524582522, FieldType::Float),
+    (1526373506, FieldType::Float),
     (1530135658, FieldType::Float),
     (1533792624, FieldType::Int32),
     (1543508200, FieldType::VectorDouble),
@@ -194,8 +196,10 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
     (1759610743, FieldType::VectorNetQuantize { scale: 1 }),
     (1767712565, FieldType::EnumByte),
     (1769298539, FieldType::ObjectNetGuid),
+    (1771532671, FieldType::ObjectNetGuid),
     (1801693496, FieldType::VectorNetQuantize { scale: 100 }),
     (1801758633, FieldType::Float),
+    (1804051860, FieldType::Int32),
     (1829184726, FieldType::Bool),
     (1835148649, FieldType::Int32),
     (1838996567, FieldType::Float),
@@ -252,6 +256,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
     (2272326398, FieldType::Float),
     (2292253072, FieldType::Float),
     (2316259323, FieldType::Float),
+    (2319860043, FieldType::Float),
     (2324864779, FieldType::Float),
     (2327969556, FieldType::Float),
     (2340855891, FieldType::Int64),
@@ -321,6 +326,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
     (2953681393, FieldType::ObjectNetGuid),
     (2967469237, FieldType::Bool),
     (2972976959, FieldType::Float),
+    (2976205367, FieldType::ObjectNetGuid),
     (2979173670, FieldType::FName),
     (2983776962, FieldType::VectorDouble),
     (2991234449, FieldType::Int32),
@@ -401,6 +407,7 @@ pub static CHECKSUM_TYPES: [(u32, FieldType); 459] = [
     (3575627530, FieldType::Bool),
     (3589631714, FieldType::EnumByte),
     (3603416596, FieldType::Float),
+    (3631242266, FieldType::Int32),
     (3653658445, FieldType::Bool),
     (3668710569, FieldType::Float),
     (3678384854, FieldType::Float),

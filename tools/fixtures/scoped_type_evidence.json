@@ -1983,6 +1983,110 @@
       "type": "ObjectNetGuid",
       "observed_builds": ["++Ares-Core+release-13.09"],
       "evidence": "1 replay (13.09): 37 main rows, all 16 bits, consumed exactly as IntPacked by validate_type_evidence.py with 0 failures; all 53 values over the five Hush ability items resolve to a Paprika_PC_C actor in the same export. 2035145197 is in no checksum map, so only this group/name/checksum identity is accepted."
+    },
+    {
+      "group": "/Game/Ceremonies/CloserCeremony.CloserCeremony_C",
+      "field": "CloserPlayer",
+      "checksum": 951985780,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact ObjectNetGuid read on 49 exports: 191 main and 583 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/CloserCeremony.CloserCeremony_C",
+      "field": "bShouldDisplayCeremony",
+      "checksum": 2636440541,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 177 main and 583 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/ClutchCeremony.ClutchCeremony_C",
+      "field": "ClutchPlayer",
+      "checksum": 829915424,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact ObjectNetGuid read on 49 exports: 105 main and 402 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/ClutchCeremony.ClutchCeremony_C",
+      "field": "bShouldDisplayCeremony",
+      "checksum": 2636440541,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 103 main and 402 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/DefaultCeremony.DefaultCeremony_C",
+      "field": "bShouldDisplayCeremony",
+      "checksum": 2636440541,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 49 main and 888 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/FlawlessCeremony.FlawlessCeremony_C",
+      "field": "FlawlessTeam",
+      "checksum": 3355379499,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact ObjectNetGuid read on 49 exports: 83 main and 318 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/FlawlessCeremony.FlawlessCeremony_C",
+      "field": "bShouldDisplayCeremony",
+      "checksum": 2636440541,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 82 main and 318 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/TeamAceCeremony.TeamAceCeremony_C",
+      "field": "TeamAcingTeam",
+      "checksum": 1655581842,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact ObjectNetGuid read on 49 exports: 25 main and 125 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/TeamAceCeremony.TeamAceCeremony_C",
+      "field": "bShouldDisplayCeremony",
+      "checksum": 2636440541,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 24 main and 125 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/ThriftyCeremony.ThriftyCeremony_C",
+      "field": "BlueTeamStartingAvgInventoryValue",
+      "checksum": 2511444522,
+      "type": "Int32",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Int32 read on 49 exports: 11 main and 99 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/ThriftyCeremony.ThriftyCeremony_C",
+      "field": "RedTeamStartingAvgInventoryValue",
+      "checksum": 1159482238,
+      "type": "Int32",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Int32 read on 49 exports: 11 main and 99 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/ThriftyCeremony.ThriftyCeremony_C",
+      "field": "SalvagingTeam",
+      "checksum": 936511401,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact ObjectNetGuid read on 49 exports: 21 main and 99 checkpoint windows."
+    },
+    {
+      "group": "/Game/Ceremonies/ThriftyCeremony.ThriftyCeremony_C",
+      "field": "bShouldDisplayCeremony",
+      "checksum": 2636440541,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-13.11"],
+      "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 20 main and 99 checkpoint windows."
     }
   ]
 }

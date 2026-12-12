@@ -384,6 +384,29 @@ omitting a child or changing its raw bytes.
   values and 792 checkpoint values. The follow-up baselines pin 825,132
   decoded main rows and refresh the two affected Parquet files.
 
+### Follow-up changes
+
+The nine measured routes retain the raw parents and emit child rows on the
+exact global 13.11 branch. The kill observation reader accepts that branch.
+`verify_build_corpus.py` reports all nine child counts for both passes.
+The ability evidence reader treats the high bit of `EffectID` as signed and
+keeps `BlindId` unsigned.
+
+The checksum table gained the seven InteractableUserComponent entries from
+#88. To regenerate them, use `tools/extract_checksum_types.py`'s `learn`
+on the 49 manifests and five controls, retain the checksums declared by
+`/Script/ShooterGame.InteractableUserComponent`, then `merge` and `render`.
+Each checksum appeared under just one group and wire name. The remaining
+110 candidate checksums from unrelated groups were outside this change.
+
+The paths of Closer, Clutch, Default, Flawless, TeamAce and Thrifty moved
+from `/Game/` to `/Game/Ceremonies/`. The [scoped evidence](../tools/fixtures/scoped_type_evidence.json)
+adds 13 identities with the same class, field and checksum as the older
+paths. Independent reads of the original 49 exports consumed 902 main and
+4,140 checkpoint windows exactly. Object references used one packed GUID,
+display flags used one bit and inventory values used signed 32-bit integers.
+The old paths and the separate HUD Ace ceremony are unchanged.
+
 ### Cache measurements
 
 After other checks finished, the 9th, 25th and 45th inputs by ascending

@@ -1363,6 +1363,9 @@ fn interactable_user_fields_decode_their_wire_payloads() {
     const USER: &str = "/Script/ShooterGame.InteractableUserComponent";
     let mut stats = OverlayStats::default();
     let mut apply = |field: &str, handle: u32, checksum: u32, raw: &[u8], bits| {
+        // A missing name entry must not be masked by the checksum fallback.
+        let declared = TABLE.lookup(USER, field).expect("missing interaction type");
+        assert_checksum(checksum, Some(declared));
         apply_scoped(&mut stats, USER, field, handle, checksum, raw, bits)
     };
     // Start: a BombDestination's `Usable` component, used by the row's own pawn.
