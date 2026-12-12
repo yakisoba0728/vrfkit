@@ -5,7 +5,8 @@ revisions named in each section. The 0.6.0 decoder and counter contract were
 measured separately on the archived private corpus; see
 [0.6.0 revalidation](#060-revalidation). The 13.01 export and checkpoint
 baselines under `tools/baselines` (`*_02d4d478.json`) were remeasured with the
-0.6.0 decoder. The `build_*.json` corpus baselines were rechecked with the
+0.6.0 decoder and refreshed for the [integration branch](#1311-integration-run).
+The `build_*.json` corpus baselines were rechecked with the
 0.7.0 decoder: 12.10, 12.11, 13.00, 13.04, 13.05 and 13.06 match unchanged,
 and 11.06-12.09, 13.01 and 13.08-13.10 were pinned new. `build_1302.json` was
 not rechecked: its replay is not in the archived private corpus.
@@ -312,9 +313,9 @@ and published test cases.
 
 The 13.11 supplement checked four unique private replays with ReplayData
 validation, checkpoint-enabled export, and independent typed/raw evidence.
-The decoder reuses the measured 13.10 CombatReport and damage life-change
-layouts for 13.11, but does not admit optional array expansion routes without
-separate evidence. The game files are not distributed with this repository.
+The original decoder reused the measured 13.10 CombatReport and damage
+life-change layouts for 13.11. The integration branch also expands the nine
+measured arrays. The game files are not distributed with this repository.
 
 ## 13.11 integration run
 
@@ -343,7 +344,9 @@ remain unresolved.
 **The strict audit exited 1 in all three runs.** Two replays had one and
 eleven indexed checkpoint paths respectively reading `Sphere` where the
 main stream declared `sphere`. All 12 outer GUIDs agreed. The same kind of
-case difference occurred on [13.08](#1308). The check remains case-sensitive.
+case difference occurred on [13.08](#1308). Use `--strict-guid-case` to
+reproduce this verdict with the current runner. See the
+[alias checks](CHECKPOINT_PATH_RESOLUTION.md) for the default comparison.
 For each run the audit compared 1,061,983 typed values before accounting for
 the two stopped inputs. Running `validate_type_evidence.py --compare-typed`
 separately on those exports added 27,218 and 25,601 values. All 1,114,802

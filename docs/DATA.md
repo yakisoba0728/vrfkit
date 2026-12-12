@@ -721,7 +721,7 @@ cannot resolve prints `NO CARRIER` rather than a guess.
 ## Structured-array children
 
 A measured array route expands one exact (group, parent, checksum) identity
-into additive child rows that follow the raw parent, which is kept. A route
+into additive child rows emitted before the retained raw parent. A route
 runs only on the builds `MeasuredArrayRoutes::for_branch`
 (`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are nine routes:
 eight (every route but `FocusProjectiles`) run on 13.01--13.06, 13.09 and
