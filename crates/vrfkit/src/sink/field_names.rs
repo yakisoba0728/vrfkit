@@ -221,6 +221,18 @@ mod tests {
             &*entry.qualified(&mut interner, 2, "Fir", "e.Amount"),
             "Fir.e.Amount"
         );
+        // The same byte length, function prefix and parameter suffix still
+        // need a separator in the right place. Check the function text too.
+        for (function, param, expected) in [
+            ("Fire", "Amount", "Fire.Amount"),
+            ("Fir", ".Amount", "Fir..Amount"),
+            ("Win", ".Amount", "Win..Amount"),
+        ] {
+            assert_eq!(
+                &*entry.qualified(&mut interner, 2, function, param),
+                expected
+            );
+        }
         // Past the remembered handles the answer is still right.
         assert_eq!(&*entry.name(&mut interner, u32::MAX, "Far"), "Far");
     }
