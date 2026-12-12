@@ -532,6 +532,13 @@ class LoadTests(TempDirTestCase):
         empty = tmp / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
         report = tmp / "report.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            focused = ["--root", str(root), "--compare", "13.01", "13.02"]
+            self.assertEqual(guard.main(focused + ["--root", str(root), "--json", str(report)]), 0)
+            self.assertEqual(guard.main(focused + ["--expected", str(empty)]), 1)
+            self.assertEqual(guard.main(focused + ["--json", str(empty), "--expected", str(empty)]), 2)
+            self.assertEqual(guard.main(["--root", str(root), "--compare", "13.01", "13.11"]), 2)
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["stale_expected"], [])
         with contextlib.redirect_stdout(io.StringIO()) as out:
             listed = guard.main(["--root", str(root), "--json", str(report)])
         with contextlib.redirect_stderr(io.StringIO()) as err:

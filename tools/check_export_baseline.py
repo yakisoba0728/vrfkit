@@ -305,7 +305,7 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
         if is_literal:
             literals.append((literal, guid, outer))
             kind, path = "literal", literal
-        elif index < len(literals):
+        elif type(index) is int and 0 <= index < len(literals):
             kind, path = "indexed", literals[index][0]
         else:
             counts["indexed_unresolved"] += 1

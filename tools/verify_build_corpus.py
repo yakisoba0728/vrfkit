@@ -149,6 +149,12 @@ def validation_counts(text, returncode):
     return branch[1], {"oracle_passed_blocks": passed, "oracle_scored_blocks": total}
 
 
+class ExportMismatch(ValueError):
+    def __init__(self, errors, counts):
+        self.counts = counts
+        super().__init__("; ".join([*errors, baseline.format_guid_crosscheck(counts)]))
+
+
 def check_export(text, directory):
     printed = summary_counters.read(text, summary_counters.WHERE)
     missing = [key for key, value in printed.items() if value is None]
@@ -161,7 +167,7 @@ def check_export(text, directory):
     errors, guid_counts = baseline.export_errors(directory, printed, True)
     errors = baseline.cross_checks(printed, tables) + errors
     if errors:
-        raise ValueError("; ".join(errors + [baseline.format_guid_crosscheck(guid_counts)]))
+        raise ExportMismatch(errors, guid_counts)
     return tables, guid_counts
 
 
@@ -187,7 +193,11 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         counts, failures = manifest_counts(manifest)
         result["counts"].update(counts)
         result["failures"].extend(failures)
-        result["tables"], guid_counts = check_export(text, export)
+        try:
+            result["tables"], guid_counts = check_export(text, export)
+        except ExportMismatch as exc:
+            result["counts"].update({f"guid_crosscheck_{key}": value for key, value in exc.counts.items()})
+            raise
         # Every count, zeros included, so the report shows how many entries
         # each build actually compared rather than only that nothing failed.
         result["counts"].update({f"guid_crosscheck_{key}": value
@@ -223,6 +233,15 @@ def summarize(rows):
                                           "counts": Counter(), "evidence_fields": Counter(),
                                           "tables": {}, "input_sha256": []})
         build["replays"] += 1
+        aliases = row["counts"].get("guid_crosscheck_indexed_case_alias")
+        cases = build.setdefault("guid_case", dict(exact_pass=0, alias_pass=0, affected_replays=0,
+                                                   unmeasured=0))
+        if aliases is None:
+            cases["unmeasured"] += 1
+        else:
+            cases["affected_replays"] += int(aliases > 0)
+            if not row["failures"]:
+                cases["alias_pass" if aliases else "exact_pass"] += 1
         build["failed" if row["failures"] else "passed"] += 1
         build["counts"].update(row["counts"])
         build["evidence_fields"].update(row.get("evidence_fields", {}))
@@ -264,6 +283,7 @@ def _check_report_location(parser, work, report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--parser-commit", help="full build commit from the executable's build record")
     parser.add_argument("--corpus", type=Path, action="append", required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -272,6 +292,8 @@ def main(argv=None):
     parser.add_argument("--strict-guid-case", action="store_true",
                         help="also fail corroborated indexed FName case aliases")
     args = parser.parse_args(argv)
+    if args.parser_commit and not re.fullmatch("[0-9a-fA-F]{40}", args.parser_commit):
+        parser.error("--parser-commit must be a full Git commit hash")
     if args.jobs < 1 or not args.exe.is_file() or any(not p.is_dir() for p in args.corpus):
         parser.error("positive jobs, an executable and existing corpus directories are required")
     if not args.evidence.is_file():
@@ -296,11 +318,11 @@ def main(argv=None):
         f"{p.relative_to(REPO).as_posix()} {sha256_file(p)}" for p in tracked_sources).encode()).hexdigest()
     exe_hash = sha256_file(args.exe)
     provenance = {"date_utc": datetime.now(timezone.utc).isoformat(),
-                  # Strict: parsed into the report, and a commit hash is ASCII.
-                  "parser_commit": subprocess.check_output(
+                  "parser_commit": args.parser_commit,
+                  "checkout_commit": subprocess.check_output(
                       ["git", "rev-parse", "HEAD"], cwd=REPO, text=True,
                       encoding="utf-8", errors="strict").strip(),
-                  "parser_sources_sha256": source_digest, "exe_sha256": exe_hash,
+                  "checkout_sources_sha256": source_digest, "exe_sha256": exe_hash,
                   "runner_sha256": sha256_file(Path(__file__)),
                   "evidence_sha256": sha256_file(args.evidence),
                   "discovered_paths": len(files), "unique_replays": len(unique),

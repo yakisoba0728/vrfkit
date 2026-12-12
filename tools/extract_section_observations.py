@@ -251,6 +251,9 @@ def parse_group(route, key, rows, paths, segments, declared):
             expected = -rounded_once if relation == "damage" else rounded_once
             report["scalar"] = scalar
             report["relation"] = {"kind": "damage scalar equals negative rounded-once f64 delta sum" if relation == "damage" else "scalar equals rounded-once f64 delta sum", "f64_delta_sum": f64_sum, "f32_rounded_once_delta_sum": rounded_once, "iterative_f32_delta_sum": iterative, "expected_scalar": expected, "matches": struct.pack("<f", scalar) == struct.pack("<f", expected)}
+            iterative_expected = -iterative if relation == "damage" else iterative
+            report["relation"]["matches_iterative_f32"] = (
+                struct.pack("<f", scalar) == struct.pack("<f", iterative_expected))
             if not report["relation"]["matches"]: reasons.append("scalar_delta_relation_mismatch")
     except IntegrityError: raise
     except InputError as e:
@@ -298,6 +301,9 @@ def extract(export):
         route_rows = [x for x in observations if x["route"] == route]
         by_route[route] = {"coordinate_groups": len(route_rows), "selected_rows": sum(len(x["source_rows"]) for x in route_rows), **tally(route_rows, "ambiguous")}
     counts = {"main_coordinate_groups": len(observations), "main_selected_rows": len(selected), "checkpoint_selected_rows": len(checkpoint), **tally(observations, "ambiguous_groups"), "by_route": by_route}
+    counts["iterative_only_matches"] = sum(
+        "scalar_delta_relation_mismatch" in obs["ambiguity_reasons"]
+        and obs["section_state"]["relation"]["matches_iterative_f32"] for obs in observations)
     invalid_reasons = collections.Counter()
     for obs in observations:
         reasons = {e["error"] for e in obs["schema_errors"]}

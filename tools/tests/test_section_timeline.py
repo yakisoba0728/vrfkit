@@ -113,6 +113,13 @@ class TimelineTests(TempDirTestCase):
             self.assertIn("persistent_barrier_epoch", result["nodes"][-1][view]["reasons"])
 
     def test_disjoint_raw_group_retains_values_but_censors_both_edges(self):
+        invalid = observation(1, 1)
+        invalid["source_rows"].append({"physical_row_ordinal": 3})
+        invalid["schema_errors"] = ["invalid parent"]
+        interleaved = run([invalid, observation(2, 2), observation(4, 4), observation(5, 5)])["nodes"]
+        for view in ("continuity", "packet_view"):
+            self.assertIn("persistent_barrier_epoch", interleaved[1][view]["reasons"])
+            self.assertTrue(interleaved[2][view]["eligible"])
         item = observation(2, 2); item["ambiguity_reasons"] = ["disjoint_physical_segments"]
         nodes = run([observation(1, 1), item, observation(3, 3)])["nodes"]
         self.assertEqual(len(nodes), 3)

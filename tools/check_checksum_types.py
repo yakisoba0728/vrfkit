@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import overlay_mirror
+from atomic_io import atomic_write_text, export_inputs, refuse_input_path
 from export_scan import is_generated_sibling
 
 REPO = Path(__file__).resolve().parents[1]
@@ -398,6 +399,8 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
         for group, name, handle, checksum in main_declared:
             add(build, group, name, handle, checksum, seen)
         groups_pq, fields_pq = d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet"
+        if groups_pq.is_file() != fields_pq.is_file():
+            raise TableError(f"{d}: incomplete checkpoint declaration table pair")
         if groups_pq.is_file() and fields_pq.is_file():
             counts["exports with checkpoint declarations"] += 1
             declared, orphans, unique = checkpoint_declarations(groups_pq, fields_pq)
@@ -1308,12 +1311,21 @@ def main(argv=None) -> int:
     ap.add_argument("--json", type=Path, help="also write every classified identity here")
     ap.add_argument("--expected", type=Path, default=EXPECTED_JSON,
                     help="the reasoned expected-mismatch list (default: %(default)s)")
+    ap.add_argument("--require-complete", action="store_true",
+                    help="fail for orphan checkpoint fields or no testable identities")
     args = ap.parse_args(argv)
 
     if args.corpus is not None and not args.corpus.is_dir():
         print(f"FAILED: --corpus {args.corpus} is not a directory", file=sys.stderr)
         return 2
     dirs, skipped = export_dirs(args.corpus, args.export)
+    if args.json:
+        try:
+            refuse_input_path(args.json, [args.expected, Path(__file__), *(
+                p for d in dirs for p in export_inputs(d))])
+        except (ValueError, OSError) as exc:
+            print(f"FAILED: {exc}", file=sys.stderr)
+            return 2
     if not dirs:
         print("FAILED: no export to read (give --export or --corpus)", file=sys.stderr)
         return 2
@@ -1362,6 +1374,8 @@ def main(argv=None) -> int:
     print_report(report, table_counts, table_bad, checker, declared_counts, skipped, len(ids),
                  siblings, outcome, args.expected)
 
+    orphans = declared_counts["checkpoint declarations without a group"]
+    tested = report.by_verdict["match"] + len(report.mismatches)
     if args.json is not None:
         listed = {id(row) for row in outcome.expected_rows}
         rows = [{**r, "builds": sorted(r["builds"]), "expected": id(r) in listed}
@@ -1375,10 +1389,14 @@ def main(argv=None) -> int:
                              "expected": id(carrier) in listed})
         items = [{**r.item._asdict(), "state": r.state, "identities": len(r.identities),
                   "carriers": len(r.carriers), "why": r.why} for r in outcome.results]
-        args.json.write_text(json.dumps({"identities": rows, "checksum_table_mismatches": carriers,
-                                         "expected_items": items}, indent=1), encoding="utf-8")
+        atomic_write_text(args.json, json.dumps({"identities": rows, "checksum_table_mismatches": carriers,
+                                                "expected_items": items, "tested_identities": tested,
+                                                "orphan_checkpoint_fields": orphans}, indent=1))
 
     code, message = exit_status(report, table_bad, outcome, args.expected.name)
+    if args.require_complete and (orphans or not tested):
+        print(f"FAILED: {orphans} orphan checkpoint fields, {tested} testable identities", file=sys.stderr)
+        return 1
     print(message, file=sys.stderr if code else sys.stdout)
     return code
 

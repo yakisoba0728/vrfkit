@@ -76,6 +76,7 @@ ROUND_KEYS = (
     "round ends: equal",
     "round ends: equal, a round-start grant added after E",
     "round ends: equal, the round-start grant already in E",
+    "round ends: equal, save grant in E and missing-player grant after E",
     "round ends: equal, reset to the GameStart/OvertimeStart credits",
     "round ends: of the equal, capped at 9000",
     "round ends: balance already the expected value, no Money row",
@@ -295,7 +296,10 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
 
     if children:
         problems.append(f"{len(children)} child Rewards row(s) have no leaf in their parent window")
-    checked = sum(counts[key] for key in ROUND_KEYS[1:9] if "of the equal" not in key)
+    checked = sum(counts[key] for key in ROUND_KEYS if key.startswith("round ends: equal"))
+    checked += sum(counts[key] for key in (
+        "round ends: balance already the expected value, no Money row",
+        "round ends: player not connected or AFK", "round ends: unexplained"))
     if counts["round ends: unexplained"] * 100 > checked * MAX_UNEXPLAINED_PERCENT:
         problems.append(f"{counts['round ends: unexplained']} of {checked} checked round ends are "
                         f"unexplained, over {MAX_UNEXPLAINED_PERCENT}%")
@@ -379,6 +383,18 @@ def _check_round_ends(counts, writes, snapshots, state, money, connection):
             key = "equal, the round-start grant already in E" if granted else "equal"
         elif granted and after == with_grant:
             key = "equal, a round-start grant added after E"
+        elif (previous is not None and len(now) == 2
+              and {e["RewardName"] for e in now} in (
+                  {"LoseSaveRoundAttacker", "MissingPlayer(s)"},
+                  {"LoseSaveRoundDefender", "MissingPlayer(s)"})):
+            # Two immediate grants can straddle E. Require independent
+            # evidence of both balance steps, not just a matching subset.
+            missing = next(e["rewards"][CREDITS_INDEX] for e in now
+                           if e["RewardName"] == "MissingPlayer(s)")
+            save = granted - missing
+            key = ("equal, save grant in E and missing-player grant after E"
+                   if save > 0 and missing > 0 and previous + save == before_rewards
+                   and after == min(MAX_CREDITS, expected + missing) else None)
         else:
             key = None
         if key is not None:

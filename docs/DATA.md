@@ -787,6 +787,8 @@ The figures above describe the original audit. The current check uses time,
 packet and physical row order at the round-end write. Missing windows and
 unobserved slots are counted separately. Truncating an unseen slot emits no
 reward life. Connection state expires when its viewer slot changes or disappears.
+When a save grant and a missing-player grant straddle the balance write,
+the separate split-grant category requires both observed balance steps.
 
 Under the same controls the connection category stays at 20-38, so it does
 not absorb a wrong reading.

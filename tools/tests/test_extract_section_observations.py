@@ -85,6 +85,7 @@ class SectionObservationTests(support.TempDirTestCase):
                     self.assertTrue(state["eligible_for_state_comparison"])
                     if shifted:
                         self.assertEqual(state["scalar"], 10.0)
+                        self.assertTrue(state["relation"]["matches_iterative_f32"])
                         self.assertEqual(state["sections"][0]["delta_life"], -10.0)
 
     def test_shifted_damage_requires_exact_branch_and_checksums(self):

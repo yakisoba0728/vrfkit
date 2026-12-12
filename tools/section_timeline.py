@@ -170,6 +170,7 @@ def build(raw, actor_rows):
         r["physical_row_ordinal"] for r in o["source_rows"]))
     scope_epochs, actor_epochs = collections.Counter(), collections.Counter()
     last_objects, last_clocks, previous = {}, {}, {}
+    barrier_ends = {}
     time_counts = collections.Counter()
     for obs in observations:
         ident = obs["identity"]
@@ -184,14 +185,23 @@ def build(raw, actor_rows):
         scope = actor_id, object_id
         clock = ident["time_ms"], ident["packet_id"]
         object_changed = actor_id in last_objects and last_objects[actor_id] != object_id
-        clock_regressed = actor_id in last_clocks and clock < last_clocks[actor_id]
+        clock_regressed = actor_id in last_clocks and any(
+            now < before for now, before in zip(clock, last_clocks[actor_id]))
         if object_changed or clock_regressed:
             actor_epochs[actor_id] += 1
         last_objects[actor_id], last_clocks[actor_id] = object_id, clock
         ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
+        # An invalid group can straddle a valid one. Break adjacency again
+        # after its final row, so a node inside it cannot seed the next link.
+        if scope in barrier_ends:
+            scope_epochs[scope] += 1
+            if min(ordinals) > barrier_ends[scope]:
+                del barrier_ends[scope]
         origin = {"physical_row_ordinals": ordinals, "route": obs["route"], "coordinate": ident}
         if state["status"] != "validated_array" or obs.get("schema_errors"):
             scope_epochs[scope] += 1
+            if len(ordinals) > 1:
+                barrier_ends[scope] = max(barrier_ends.get(scope, -1), max(ordinals))
             barriers.append({"kind": "schema_invalid" if obs.get("schema_errors") else state["status"],
                 "actor_object": list(scope), "epoch_after": scope_epochs[scope], "origin": origin,
                 "schema_errors": obs.get("schema_errors", []),

@@ -378,6 +378,15 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         counts, errors = self.crosscheck(rows)
         self.assert_rejected(counts, errors, indexed_unresolved=1, indexed_joined=4)
         self.assertIn("index 99, 3 preceding literals", " ".join(errors))
+        out = self.tmp()
+        write_guid_tables(out, rows)
+        path = out / "checkpoint_guid_entries.parquet"
+        rows[4]["name_index"] = -1
+        schema = GUID_ENTRY_SCHEMA.set(GUID_ENTRY_SCHEMA.get_field_index("name_index"),
+                                       pa.field("name_index", pa.int32()))
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+        counts, errors = guard.checkpoint_guid_crosscheck(out)
+        self.assert_rejected(counts, errors, indexed_unresolved=1, indexed_joined=4)
 
     def test_nothing_joined_is_a_failure_not_a_vacuous_pass(self):
         without_indexed = {g: v for g, v in MAIN_GUIDS.items() if g not in (5, 9, 13, 12, 16)}

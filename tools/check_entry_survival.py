@@ -80,6 +80,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import overlay_mirror as mirror
+from atomic_io import atomic_write_text, export_inputs, refuse_input_path
 from check_component_remaps import remap_entries, table_source, unparsed_entries
 from export_scan import child_exports
 
@@ -387,15 +388,17 @@ def discover(roots: list[Path], exports: list[Path], stats: LoadStats) -> list[P
         if not (export / "manifest.json").is_file():
             raise InputError(f"--export {export} holds no manifest.json")
         found.append(export)
-    return found
+    # Repeating --root or naming an export twice must not inflate the sample.
+    return list(dict.fromkeys(path.resolve() for path in found))
 
 
 def _intern(value):
     return sys.intern(value) if isinstance(value, str) else value
 
 
-def load_export(directory: Path, stats: LoadStats) -> Replay:
-    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+def load_export(directory: Path, stats: LoadStats, manifest=None) -> Replay:
+    if manifest is None:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     build = manifest.get("replay_build")
     if not isinstance(build, str) or not build:
         raise InputError(f"{directory}: manifest has no replay_build")
@@ -1104,8 +1107,7 @@ def run(replays: list[Replay], catalog: Catalog, expected: list[dict], stats: Lo
         for line in show_lines(t, catalog, show):
             print(line)
     if json_path is not None:
-        json_path.write_text(json.dumps(to_json(t, catalog, judgement, stale), indent=1),
-                             encoding="utf-8")
+        atomic_write_text(json_path, json.dumps(to_json(t, catalog, judgement, stale), indent=1))
 
     failing = [f for f in judgement.findings if f.fails]
     problems = []
@@ -1145,6 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="one export directory (repeatable)")
     ap.add_argument("--expected", type=Path, default=EXPECTED_JSON,
                     help="the reasoned expected-findings list")
+    ap.add_argument("--compare", nargs=2, metavar=("FROM", "TO"),
+                    help="compare only these two releases (e.g. 13.10 13.11), checking TO exceptions")
     ap.add_argument("--show", metavar="REGEX",
                     help="print the per-build counts of every entry whose key matches")
     ap.add_argument("--json", type=Path, help="also write the complete result here")
@@ -1170,8 +1174,29 @@ def main(argv: list[str] | None = None) -> int:
                   + ", ".join(map(str, args.root + args.export)) if args.root + args.export
                   else "FAILED: name exports with --root or --export", file=sys.stderr)
             return 2
-        replays = [load_export(d, stats) for d in dirs]
-    except InputError as exc:
+        if args.json:
+            refuse_input_path(args.json, [args.expected, Path(__file__), *(
+                p for d in dirs for p in export_inputs(d))])
+        if args.compare:
+            previous, target = args.compare
+            if not all(re.fullmatch(r"[0-9]+\.[0-9]{2}", v) for v in args.compare) or (
+                    build_version("release-" + previous) >= build_version("release-" + target)):
+                raise InputError("--compare requires two increasing releases, e.g. 13.10 13.11")
+            replays = []
+            for d in dirs:
+                manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                build = manifest.get("replay_build")
+                if not isinstance(build, str):
+                    raise InputError(f"{d}: manifest has no replay_build")
+                if short(build) in args.compare:
+                    replays.append(load_export(d, stats, manifest))
+            if len({r.build for r in replays}) != 2 or {short(r.build) for r in replays} != set(args.compare):
+                raise InputError("--compare requires one distinct build per requested release")
+            expected = [item for item in expected if item["build"] == target]
+            print(f"focused comparison {previous} -> {target}, {len(dirs)-len(replays)} other exports excluded")
+        else:
+            replays = [load_export(d, stats) for d in dirs]
+    except (InputError, OSError, ValueError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
     try:

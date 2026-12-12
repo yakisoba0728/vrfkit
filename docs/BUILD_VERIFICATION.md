@@ -358,6 +358,33 @@ on A matched 10,203,753 raw leaves and 2,606,554 typed values. All 12
 negative controls were detected across four routes by changing a value,
 omitting a child or changing its raw bytes.
 
+### Serial export and analysis follow-up
+
+On the same 49 inputs, Windows release build `fc2061a` ran with
+`--low-resource --checkpoints`. All 637 Parquet files were byte-identical
+to the default exports from `4fc05e9`. Only `elapsed_ms` differed in the
+manifests. The GUID comparison on the original exports gave 47 exact
+passes and two passes with corroborated aliases. Strict mode still flags
+the same 12 spellings. The earlier supplemental array and observation
+check also completed on all 49 intermediate exports.
+
+The analysis tools checked these exports with the following results.
+
+| Check | Observations |
+|---|---|
+| Section arrays | 215,021 validated arrays, including 30,333 Point and 14,752 Base damage arrays. No invalid array or schema errors. 138 RPC groups without a parent remain uninterpreted. |
+| Damage arithmetic | Five Point scalars differed from the sum rounded once. All five matched iterative f32 accumulation. The original comparison is retained alongside `matches_iterative_f32`. |
+| Player effects | 1,574 verified blind deltas, 1,525 empty, zero incomplete or unknown and zero orphan child rows. |
+| Spike | 4,595 intervals, including two proxy intervals. No unresolved plants. |
+| Rewards | 8,692 player round-end writes, zero unexplained. One save grant of 1,000 moved the previous balance from 1,350 to 2,350 before the missing-player grant of 200 brought it to 2,550. |
+
+The 13.10 to 13.11 focused comparison judged 1,256 declaration pairs
+on one earlier and 49 later exports. The sparse six-build comparison
+cannot reproduce the full historical audit. It lacks the original
+13.02 transition from `TeamEconomy` to `TeamStates` and sufficient
+13.01 samples to reproduce the earlier `HasStopped` move. The full
+historical guard still fails on this subset. Its exception list is unchanged.
+
 ### Output and interpretation
 
 - A and B produced identical SHA-256 digests for all 637 Parquet files.

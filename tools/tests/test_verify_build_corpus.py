@@ -302,6 +302,8 @@ class AuditExecutionTests(TempDirTestCase):
         result, _ = self.run_audit(strict=True)
         self.assertEqual(result["failures"], ["indexed GUID case aliases=1"])
         self.assertEqual(result["counts"]["typed_values_compared"], 4)
+        cases = audit.summarize([result])[result["branch"]]["guid_case"]
+        self.assertEqual((cases["affected_replays"], cases["alias_pass"]), (1, 0))
 
     def test_failed_validation_does_not_continue_to_export(self):
         self.codes[0] = 1
@@ -444,6 +446,8 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report["provenance"]["unique_replays"], 1)
         self.assertEqual(report["provenance"]["duplicates"], 1)
+        self.assertIsNone(report["provenance"]["parser_commit"])
+        self.assertIn("checkout_commit", report["provenance"])
         self.assertEqual(report["build_errors"], [])
 
     def test_missing_checkpoint_work_fails_the_entire_command(self):

@@ -172,6 +172,18 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(problems, [])
         self.assertEqual(counts["round ends: equal"], 1)
 
+    def test_split_grants_require_both_observed_balance_steps(self):
+        for previous, errors in ((1350, 0), (1300, 1)):
+            _, counts, problems = self.build([
+                money(5, previous),
+                rewards_window(10, 2, [(0, element("LoseSaveRoundAttacker", 0, 1000)),
+                                       (1, element("MissingPlayer(s)", 0, 200))]),
+                end_of_round(10, 2350), money(10, 2550)])
+            self.assertEqual(len(problems), errors)
+            self.assertEqual(counts["round ends: unexplained"], errors)
+            self.assertEqual(counts["round ends: equal, save grant in E and missing-player grant after E"],
+                             1 - errors)
+
     def test_a_money_balance_off_the_rewards_is_unexplained_and_fails_the_run(self):
         out = self.tmp() / "round_rewards.parquet"
         self.write(won_round(money_after=3801))

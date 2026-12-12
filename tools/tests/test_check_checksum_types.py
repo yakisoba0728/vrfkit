@@ -773,6 +773,8 @@ class MainTests(TempDirTestCase):
         code, out, _ = run_main("--export", str(d))
         self.assertEqual(code, 0, out)
         self.assertIn("2 checkpoint declarations (1 exports carry them, 1 without a group)", out)
+        self.assertEqual(run_main("--export", str(d), "--require-complete")[0], 1)
+        self.assertEqual(run_main("--export", str(d), "--json", str(d / "manifest.json"))[0], 2)
         self.assertIn("      1  match", out)
         write_checkpoint(d, ((0, INVENTORY), (0, INVENTORY)), **fields)
         self.assertEqual(run_main("--export", str(d))[0], 2)

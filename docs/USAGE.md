@@ -45,7 +45,7 @@ nothing.
 vrfkit inspect  <file.vrf> [--redact-identifiers]
 vrfkit validate <file.vrf> [--diagnostics]
 vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
-vrfkit export   <file.vrf> --out <dir> [--checkpoints]
+vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource] [--progress] [--cancel-file <path>]
 vrfkit --help | -h       # also `vrfkit <subcommand> --help`
 vrfkit --version | -V    # also `vrfkit <subcommand> --version`
 ```
@@ -65,6 +65,47 @@ unchanged until the command completes. This avoids retaining the complete
 replay, but it does not impose a fixed process-memory limit. `inspect` and
 `diag` retain their existing whole-file paths. See [CLI input](CLI_INPUT_STREAMING.md)
 for buffering, failure and publication details.
+
+For a single-threaded export add `--low-resource`. This disables parallel
+decompression, table workers and concurrent checkpoint decoding. The same
+Parquet encoders run synchronously. This limits concurrency, not memory or
+CPU percentage. `--progress` reports the main file cursor on stderr, then
+checkpoint and table completion. Only `export: complete` means publication
+succeeded. Create the file named by `--cancel-file` to request cancellation
+at a chunk boundary or before publication. Keep it outside the export and
+remove it before restarting.
+
+### Incremental folders and replay timelines
+
+```bash
+python tools/export_replays.py --exe ./target/release/vrfkit --corpus demos --out processed --low-resource --checkpoints
+python tools/replay_timeline.py --export <export-directory> --out timeline.json --from-ms 60000 --to-ms 90000 --pawn 1234 --abilities --effects
+python tools/check_entry_survival.py --root exports --compare 13.10 13.11 --json patch.json
+```
+
+The folder command reads top-level VRFs one at a time. Each result contains
+`export/` and a receipt keyed by replay contents, executable and checkpoint
+mode. A rerun checks the saved output hashes before skipping a replay.
+Add `--watch 15` to poll every 15 seconds. New files must be stable across
+two polls. Ctrl+C requests cooperative cancellation of the current child.
+Use a fresh output root if you edited a saved table.
+
+The timeline includes round starts, deaths and spike events. The interval
+includes its start and excludes its end. Optional actor/effect markers
+refer to record indices in the lifecycle and player effects extractors.
+Treat them as observations. Equal timestamps do not establish cross-table
+order. `--pawn` selects movement rows by character NetGUID only. Omit it
+to skip reading movement. Event and movement indices are zero-based file rows.
+
+Use `--compare FROM TO` for a specific patch transition. It requires both
+releases and checks exceptions for the target. The full historical check
+still requires the complete reference corpus. With `verify_build_corpus.py`,
+pass `--parser-commit` only when the executable's build commit is known.
+The checkout commit and source digest are tracked separately.
+The per-build `guid_case` breakdown separates exact and alias-assisted
+passes, affected files and unmeasured files. Use `check_checksum_types.py
+--require-complete` to reject orphan checkpoint fields or a sample with
+no testable identities. A lone checkpoint declaration table is always an error.
 
 ### `inspect`
 
@@ -1231,7 +1272,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-914 Rust tests (Windows), 913 Rust tests (non-Windows), and 1279 Python tests.
+914 Rust tests (Windows), 913 Rust tests (non-Windows), and 1284 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
