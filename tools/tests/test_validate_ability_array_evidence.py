@@ -20,6 +20,14 @@ def path_point(fields=((1, 32), (2, 192), (3, 192))):
 
 
 class AbilityArrayEvidenceTests(unittest.TestCase):
+    def test_high_bit_is_signed_only_for_effect_id(self):
+        for handle, raw, expected in ((3, b"\xff" * 4, 2**32 - 1),
+                                      (4, b"\xff" * 8, -1),
+                                      (4, b"\0" * 7 + b"\x80", -(2**63))):
+            with self.subTest(handle=handle, expected=expected):
+                self.assertEqual(evidence.member_value(handle, raw, len(raw) * 8, False),
+                                 ("value_i64", expected))
+
     def test_blind_empty_delta_admits_only_one_zero_trailer(self):
         key = next(key for key in evidence.ROUTES if key[1] == "ActiveBlinds")
         for raw in (b"\x02\0", b"\x02\0\0", b"\x04\0\0"):

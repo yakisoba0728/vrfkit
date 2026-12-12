@@ -102,6 +102,7 @@ def manifest_counts(manifest):
                              "cnc_bruteforce_payloads_attempted",
                              *summary_counters.MOVEMENT_COUNTERS,
                              "active_blinds_empty_trailers",
+                             *summary_counters.ROUTES,
                              *summary_counters.FOCUS_PROJECTILES_COUNTERS))
             if category == "sink" and prefix == "checkpoint":
                 zero_keys = zero_keys + CHECKPOINT_SINK_ZERO

@@ -33,6 +33,7 @@ def manifest():
                unresolved_rpc_payloads_preserved=2, rpcs=40, actor_opens=7,
                actor_closes=5)
     sink = dict.fromkeys(audit.SINK_ZERO, 0)
+    sink.update(dict.fromkeys(audit.summary_counters.ROUTES, 0))
     sink.update(overlay_decoded_ok=80, overlay_raw_or_skip=3, overlay_not_in_table=12,
                 overlay_no_field_name=5, struct_blobs_decoded=2,
                 rpc_suffix_bits_dropped=4, overlay_handle_conflicts_refused=1,

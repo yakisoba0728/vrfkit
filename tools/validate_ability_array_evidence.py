@@ -59,7 +59,11 @@ def member_value(handle: int, data: bytes, width: int, path_point: bool):
     if path_point:
         result = ("value_f64", bits.ieee(32)) if handle == 1 else ("value_str", tuple(bits.ieee(64) for _ in range(3)))
     elif handle in (3, 4):
-        result = ("value_i64", bits.bits(width))
+        # BlindId is uint32. EffectID's declaration is int64.
+        number = bits.bits(width)
+        if handle == 4 and number >= 1 << 63:
+            number -= 1 << 64
+        result = ("value_i64", number)
     elif handle == 5:
         result = ("value_str", fname(bits))
     elif handle in (6, 7):
