@@ -129,6 +129,10 @@ class ExtractionTests(TempDirTestCase):
         self.assertEqual(counts["partial_updates"], 2)
 
     def test_observed_empty_assistant_container_is_an_empty_list(self):
+        _, parent = fixture()
+        raw, bits = array([(0, [(7, 8, b"\0")])])
+        with self.assertRaisesRegex(tool.InputError, "unexpected KillData handle 7"):
+            self.run_rows([dict(parent, raw_bits=raw, bit_count=bits)])
         inner, inner_width = array([])
         outer, outer_width = array([(0, [(6, inner_width, inner)])])
         container = row(

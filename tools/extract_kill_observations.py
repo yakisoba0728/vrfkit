@@ -249,7 +249,8 @@ def extract_table(export, table, declared, refs):
             _, _, parts = parse_array(row["raw_bits"], row["bit_count"])
             expected = []
             for index, handle, width, raw in parts:
-                if handle not in DECL:
+                # Handle 7 is legal only inside the handle-6 assistant array.
+                if handle == 7 or handle not in DECL:
                     raise InputError(f"{table}: unexpected KillData handle {handle}")
                 if scope_decl.get(handle) != DECL[handle]:
                     raise InputError(

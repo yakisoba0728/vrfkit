@@ -561,6 +561,10 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
                         if compare_typed:
                             exported = exported_value(row, type_name)
                             matched, detail = values_match(type_name, value, exported)
+                            extra = [key for key in ("value_i64", "value_f64", "value_bool", "value_str")
+                                     if row[key] is not None and key != TYPED_COLUMNS[type_name]]
+                            if extra:
+                                matched, detail = False, None
                             if detail is not None:
                                 location_scales[label][detail] += 1
                             if not matched:
@@ -570,6 +574,7 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
                                         "file": str(path), "field": label,
                                         "decoded": value,
                                         "exported": row[TYPED_COLUMNS[type_name]],
+                                        "unexpected_columns": extra,
                                     })
                         summary = _summary(type_name, value)
                         if isinstance(summary, tuple):

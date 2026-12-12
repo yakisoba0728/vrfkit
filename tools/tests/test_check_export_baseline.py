@@ -543,7 +543,7 @@ class ContentIdentityTests(unittest.TestCase):
 
 #: A manifest `quality` block carrying every MANIFEST_CHECKS count, distinct
 #: values in each pass, and the summary counters that agree with it.
-MAIN_SINK = {"tracked_rewards_opaque_empty_variants": 4470,
+MAIN_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0), "tracked_rewards_opaque_empty_variants": 4470,
              "targeting_world_locations_decoded": 12, "active_blinds_empty_trailers": 13,
              "route_children_focus_projectiles": 31, "focus_projectiles_empty_trailers": 2,
              "focus_projectiles_declaration_refusals": 5,
@@ -552,7 +552,8 @@ MAIN_SINK = {"tracked_rewards_opaque_empty_variants": 4470,
              "movement_component_envelopes": 11, "movement_component_payload_bytes": 300,
              "movement_component_unused_bits": 40, "movement_component_input_headers": 10,
              "movement_component_discrepancy_headers": 9}
-CP_SINK = {"tracked_rewards_opaque_empty_variants": 7, "targeting_world_locations_decoded": 0,
+CP_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0),
+           "tracked_rewards_opaque_empty_variants": 7, "targeting_world_locations_decoded": 0,
            "active_blinds_empty_trailers": 23,
            "route_children_focus_projectiles": 41, "focus_projectiles_empty_trailers": 3,
            "focus_projectiles_declaration_refusals": 6,
@@ -812,7 +813,11 @@ Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effe
                 "stage.mkdir()\n"
                 "for name in ('actors', 'fields', 'movement', 'net_guids', 'events', 'partials'):\n"
                 "    pq.write_table(pa.table({'value': [1]}), stage / (name + '.parquet'))\n"
-                "(stage / 'manifest.json').write_text(json.dumps({'quality': {'sink': {'tracked_rewards_opaque_empty_variants': 0, 'targeting_world_locations_decoded': 0, 'movement_rpc_errors': 0, **dict.fromkeys(('movement_component_streams', 'movement_component_complete', 'movement_component_errors', 'movement_component_empty', 'movement_component_envelopes', 'movement_component_payload_bytes', 'movement_component_unused_bits', 'movement_component_input_headers', 'movement_component_discrepancy_headers'), 0), 'active_blinds_empty_trailers': 0, 'route_children_focus_projectiles': 0, 'focus_projectiles_empty_trailers': 0, 'focus_projectiles_declaration_refusals': 0}, 'frame_external_data_blobs': 0, 'frame_external_data_bytes': 0, 'frame_game_specific_bytes': 0, 'frame_non_finite_times': 0}}), encoding='utf-8')\n"
+                f"sink = {dict.fromkeys(guard.SINK_TALLY_KEYS, 0)!r}\n"
+                "sink.update(tracked_rewards_opaque_empty_variants=0, targeting_world_locations_decoded=0, movement_rpc_errors=0)\n"
+                f"quality = {dict.fromkeys(('frame_' + k for k in guard.FRAME_SKIP_KEYS), 0)!r}\n"
+                "quality['sink'] = sink\n"
+                "(stage / 'manifest.json').write_text(json.dumps({'quality': quality}), encoding='utf-8')\n"
                 "os.replace(out, backup)\n"
                 "os.replace(stage, out)\n"
                 "shutil.rmtree(backup)\n"

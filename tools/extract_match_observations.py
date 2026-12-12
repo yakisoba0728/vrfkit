@@ -18,8 +18,10 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from atomic_io import run_json_cli
+from player_identity import PLAYER_STATE_GROUPS
 from wire_bits import load_net_guids, read_parquet
 
 
@@ -124,21 +126,24 @@ def _value_at(timeline, time_ms: int, packet_id: int):
 
 
 def _read_columns(path: Path, columns: list[str], *, observation_fields=False) -> dict[str, list]:
-    table = read_parquet(path, columns=columns)
-    if observation_fields:
-        # Filtered in Arrow before millions of Python objects; order is kept.
-        names = pc.cast(table.column("field_name"), pa.string())
-        scalar_names = pa.array(sorted(PURCHASE_FIELDS | {
-            "AuthResourceAmount", "CurrentEquippable", "NewCurrentEquippable",
-            "CurrentState", "Money", "DefuseProgress", "LoadoutValue",
-            "AverageLoadoutValue", "Owner", SHOT_EFFECT_ID, WEAPON_RPC,
-        }))
-        indexed = pc.match_substring_regex(
-            names, "^(?:" + ROUND_MONEY_RE.pattern + "|" + TEAM_ECONOMY_RE.pattern + ")"
-        )
-        table = table.filter(pc.fill_null(pc.or_kleene(
-            pc.is_in(names, value_set=scalar_names), indexed), False))
-    return {name: table.column(name).to_pylist() for name in columns}
+    if not observation_fields:
+        return read_parquet(path, columns=columns).to_pydict()
+    # Keep selected rows in physical order without retaining all field columns.
+    result = {name: [] for name in columns}
+    scalar_names = pa.array(sorted(PURCHASE_FIELDS | {
+        "AuthResourceAmount", "CurrentEquippable", "NewCurrentEquippable",
+        "CurrentState", "Money", "DefuseProgress", "LoadoutValue",
+        "AverageLoadoutValue", "Owner", SHOT_EFFECT_ID, WEAPON_RPC,
+    }))
+    pattern = "^(?:" + ROUND_MONEY_RE.pattern + "|" + TEAM_ECONOMY_RE.pattern + ")"
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        for batch in source.iter_batches(columns=columns, batch_size=65536, use_threads=False):
+            names = pc.cast(batch["field_name"], pa.string())
+            selected = batch.filter(pc.fill_null(pc.or_kleene(
+                pc.is_in(names, value_set=scalar_names), pc.match_substring_regex(names, pattern)), False))
+            for name in columns:
+                result[name].extend(selected[name].to_pylist())
+    return result
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
@@ -196,6 +201,7 @@ def build(export_dir: Path) -> dict:
     purchase_updates = defaultdict(list)
     owner_info_controllers = defaultdict(list)
     player_controllers = defaultdict(list)
+    state_groups = {}
     shot_times = []
     weapon_rpc_times = defaultdict(list)
 
@@ -233,9 +239,10 @@ def build(export_dir: Path) -> dict:
         elif group.endswith("OwnerExclusivePlayerInfo") and name == "Owner" and integer is not None:
             # The owning controller; 0 (cleared) is kept so it ends the join.
             owner_info_controllers[actor].append((time_ms, packet_id, row, integer))
-        elif group.endswith("BombPlayerState_C") and name == "Owner" and integer is not None:
+        elif group in PLAYER_STATE_GROUPS and name == "Owner" and integer is not None:
             # The inverse controller -> player state link.
             player_controllers[actor].append((time_ms, packet_id, row, integer))
+            state_groups[actor] = group
         elif group.endswith("BaseTeamState") and name in ("LoadoutValue", "AverageLoadoutValue"):
             if integer is not None:
                 team_samples[(
@@ -277,13 +284,24 @@ def build(export_dir: Path) -> dict:
     ammo_changes = []
     ambiguous_ammo_packets = 0
     weapon_rpc_tally = dict.fromkeys(WEAPON_RPC_TALLY, 0)
+    positive_magazine_by_weapon = defaultdict(list)
     for component, samples in magazine.items():
         weapon = outer_of.get(component)
-        changes, ambiguous = _changes(samples)
+        compact, ambiguous = _collapse(samples)
         ambiguous_ammo_packets += ambiguous
-        for time_ms, before, after, delta in changes:
-            if not delta:
+        for (before_ms, before_packet, before), (time_ms, packet_id, after) in zip(compact, compact[1:]):
+            if before is None or after is None or before == after:
                 continue
+            delta = after - before
+            if weapon is not None and delta > 0:
+                start = bisect.bisect_left(round_starts, before_ms)
+                if start == len(round_starts) or round_starts[start] > time_ms:
+                    positive_magazine_by_weapon[weapon].append({
+                        "time_ms": time_ms, "packet_id": packet_id,
+                        "before_ms": before_ms, "before_packet_id": before_packet,
+                        "magazine_component_guid": component,
+                        "before": before, "after": after, "delta": delta,
+                    })
             rpcs = None
             if delta < 0:
                 rpcs = _near(weapon_rpc_times.get(weapon, []), time_ms, 300) if weapon else None
@@ -303,24 +321,6 @@ def build(export_dir: Path) -> dict:
                 ),
                 "weapon_rpc_within_300ms": rpcs,
             })
-
-    # Raw counter observations, joined to reload state intervals only through
-    # one non-null weapon outer GUID; never a completed reload or a shot.
-    positive_magazine_by_weapon = defaultdict(list)
-    for component, samples in magazine.items():
-        weapon = outer_of.get(component)
-        if weapon is None:
-            continue
-        compact, _ = _collapse(samples)
-        for (before_ms, before_packet, before), (time_ms, packet_id, after) in zip(compact, compact[1:]):
-            reset = any(before_ms <= start <= time_ms for start in round_starts)
-            if before is not None and after is not None and after > before and not reset:
-                positive_magazine_by_weapon[weapon].append({
-                    "time_ms": time_ms, "packet_id": packet_id,
-                    "before_ms": before_ms, "before_packet_id": before_packet,
-                    "magazine_component_guid": component,
-                    "before": before, "after": after, "delta": after - before,
-                })
 
     equip_intervals = []
     ambiguous_inventory_packets = 0
@@ -473,6 +473,8 @@ def build(export_dir: Path) -> dict:
                     "OwnerExclusivePlayerInfo.Owner@time -> BombPlayerState.Owner@time"
                     if player is not None else "unavailable"
                 )
+                if player is not None and state_groups[player] == PLAYER_STATE_GROUPS[1]:
+                    join_source = "OwnerExclusivePlayerInfo.Owner@time -> Swiftplay_EoRCredits_PlayerState.Owner@time"
                 round_balances.append({
                     "time_ms": time_ms,
                     "packet_id": packet_id,
@@ -565,7 +567,7 @@ def build(export_dir: Path) -> dict:
             buyer = state.get("PurchasingPlayerState")
             item = state.get("Purchaseable")
             pair = (buyer, item)
-            if buyer is None or item is None:
+            if not buyer or not item:
                 previous_pair = object()
             elif pair != previous_pair:
                 previous_pair = pair

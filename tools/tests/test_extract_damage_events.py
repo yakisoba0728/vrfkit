@@ -89,6 +89,10 @@ class ExtractDamageEventsTests(TempDirTestCase):
         rows, counts, problems = damage.build(self.write(kills, [(100, PAWN)]))
         self.assertEqual((counts["kill feed pairs"], problems), (1, []))
         self.assertEqual(self.run_main()[0], 0)
+        _, counts, problems = damage.build(self.write(
+            invocation(1010, PAWN, killed=True), [(100, PAWN), (1000, PAWN)]))
+        self.assertEqual((counts["kill feed pairs"], counts["deaths without a killing blow"]), (1, 1))
+        self.assertTrue(problems)
         _, counts, problems = damage.build(self.write(kills, []))
         self.assertEqual(counts["killing blows without a death"], 1)
         self.assertEqual(problems, ["the kill feed does not pair one to one with characterDeath"])

@@ -311,28 +311,27 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
               f"vrfkit movement columns: {vk_columns}",
               f"\nSampling first {MOVEMENT_SAMPLE:,} C# rows for value comparison..."]
 
-    cs_sample: list[tuple[int, int, dict]] = []
-    for obj in itertools.islice(iter_ndjson(cs_movement_path), MOVEMENT_SAMPLE):
-        time_ms, char_guid = obj.get("time_ms"), obj.get("shooter_character_net_guid")
-        if time_ms is not None and char_guid is not None:
-            cs_sample.append((time_ms, char_guid, obj))
-    if not cs_sample:
-        lines.append("No C# samples found.")
-        return "\n".join(lines)
-
-    min_time = min(row[0] for row in cs_sample)
-    max_time = max(row[0] for row in cs_sample)
-    # movement.parquet's schema is fixed and non-nullable (vrf-export's movement_schema).
-    columns = ["time_ms", "character_net_guid", "pos_x", "pos_y", "pos_z", "yaw", "pitch",
-               "vel_x", "vel_y", "vel_z"]
     identity_columns = {"packet_id", "timestamp"}.issubset(vk_columns)
 
     def has_identity(row):
         return (identity_columns and row.get("packet_id") is not None
                 and row.get("timestamp") is not None)
 
-    candidate_filter = ((ds.field("time_ms") >= max(0, min_time - 1))
-                        & (ds.field("time_ms") <= max_time + 1))
+    cs_sample: list[tuple[int | None, int, dict]] = []
+    for obj in itertools.islice(iter_ndjson(cs_movement_path), MOVEMENT_SAMPLE):
+        time_ms, char_guid = obj.get("time_ms"), obj.get("shooter_character_net_guid")
+        if char_guid is not None and (time_ms is not None or has_identity(obj)):
+            cs_sample.append((time_ms, char_guid, obj))
+    if not cs_sample:
+        lines.append("No C# samples found.")
+        return "\n".join(lines)
+
+    times = [t for t, _, row in cs_sample if not has_identity(row)]
+    # movement.parquet's schema is fixed and non-nullable (vrf-export's movement_schema).
+    columns = ["time_ms", "character_net_guid", "pos_x", "pos_y", "pos_z", "yaw", "pitch",
+               "vel_x", "vel_y", "vel_z"]
+    candidate_filter = (((ds.field("time_ms") >= max(0, min(times) - 1))
+                         & (ds.field("time_ms") <= max(times) + 1)) if times else ds.scalar(False))
     if identity_columns:
         columns += ["packet_id", "timestamp"]
         strong_packet_ids = {row["packet_id"] for _t, _g, row in cs_sample if has_identity(row)}
@@ -363,7 +362,13 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
     used: set[int] = set()
     reserved: set[int] = set()
     # Reserve strong identities before any legacy row can consume a candidate.
-    for t, g, cs_row in sorted(cs_sample, key=lambda sample: not has_identity(sample[2])):
+    def priority(sample):
+        t, guid, row = sample
+        if has_identity(row):
+            return 0
+        return 1 if (t, guid) in vk_rows else 2
+
+    for t, g, cs_row in sorted(cs_sample, key=priority):
         strong = has_identity(cs_row)
         if strong:
             candidates = available(vk_identity.get((cs_row["packet_id"], g, cs_row["timestamp"]), ()))

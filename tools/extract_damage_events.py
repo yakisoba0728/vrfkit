@@ -153,7 +153,14 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             deaths[event["word1"]].append(event["time1"])
     for victim in blows.keys() | deaths.keys():
         blow_times, death_times = sorted(blows[victim]), sorted(deaths[victim])
-        paired = sum(0 <= b - d <= KILL_FEED_SLACK_MS for b, d in zip(blow_times, death_times))
+        # Skip expired deaths without shifting every later match by one.
+        paired = cursor = 0
+        for blow in blow_times:
+            while cursor < len(death_times) and death_times[cursor] < blow - KILL_FEED_SLACK_MS:
+                cursor += 1
+            if cursor < len(death_times) and death_times[cursor] <= blow:
+                paired += 1
+                cursor += 1
         counts["killing blows on a player body"] += len(blow_times)
         counts["characterDeath events"] += len(death_times)
         counts["kill feed pairs"] += paired

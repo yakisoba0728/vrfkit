@@ -385,6 +385,22 @@ cannot reproduce the full historical audit. It lacks the original
 13.01 samples to reproduce the earlier `HasStopped` move. The full
 historical guard still fails on this subset. Its exception list is unchanged.
 
+Two further checks reproduced the historical exceptions with additional
+archive samples. The 13.01 to 13.02 comparison used 12 and 10 inputs
+respectively and judged 1,700 pairs. A separate 39-export run covered
+11.06 (3), 11.11 (3), 13.01 (22) and 13.02 (11). It judged 4,570 pairs
+and reproduced both expected changes. An earlier selection of 37 exports
+favoured short matches and missed the side-switch RPC on 13.01. Adding a
+longer match on each of the two 13.x builds supplied the missing context.
+These targeted runs do not replace the original 1,018-export audit.
+
+On the same Windows host, six alternating pairs of checkpoint exports
+on three 13.11 inputs compared the default and serial modes of `fc2061a`.
+Median peak working set was 104.3 vs 69.2 MiB, median elapsed time 1.11 vs
+2.94 seconds, and median CPU time divided by elapsed time 2.91 vs 0.99.
+These are sample measurements, not fixed limits. A cancellation marker
+created during a live export preserved all 14 previously published files.
+
 ### Output and interpretation
 
 - A and B produced identical SHA-256 digests for all 637 Parquet files.

@@ -388,6 +388,13 @@ class MovementMultiplicityTests(TempDirTestCase):
         self.assertIn("Legacy rows (identity metadata absent): 1", report)
 
     def test_both_neighboring_legacy_candidates_are_ambiguous(self):
+        report = self.compare([self.csharp_row(1), dict(self.csharp_row(2), time_ms=101)], [
+            {"time_ms": 101, "character_net_guid": 42, "pos_x": 2}])
+        self.assertIn("Joined: 1 / 2", report)
+        self.assertIn("Position (max axis) (1 rows): max=0.0000", report)
+        report = self.compare([dict(self.csharp_row(2), time_ms=None, packet_id=7, timestamp=10.0)], [
+            {"time_ms": 101, "character_net_guid": 42, "pos_x": 2, "packet_id": 7, "timestamp": 10.0}])
+        self.assertIn("Joined: 1 / 1", report)
         report = self.compare([self.csharp_row(1)], [
             {"time_ms": 99, "character_net_guid": 42, "pos_x": 1},
             {"time_ms": 101, "character_net_guid": 42, "pos_x": 2}])

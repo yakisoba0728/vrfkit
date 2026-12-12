@@ -342,12 +342,19 @@ class MatchObservationTests(TempDirTestCase):
         write_export(root)
         append_field_rows(root, [
             (82, 1, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[5].EndOfRoundMoney", 1200, None),
+            (95, 1, 700, 0, observations.PLAYER_STATE_GROUPS[1], "Owner", 101, None),
+            (96, 1, 701, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 101, None),
+            (97, 1, 701, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[6].EndOfRoundMoney", 700, None),
+            (104, 4, 910, 911, "/Script/ShooterGame.PurchasedItemComponent", "Purchaseable", 0, None),
         ])
         result = observations.build(root)
 
         balance = next(row for row in result["round_balances"]
                        if row["round_info_slot"] == 5)
         self.assertEqual(balance["packet_id"], 1)
+        self.assertEqual(next(r["player_state_guid"] for r in result["round_balances"]
+                              if r["round_info_slot"] == 6), 700)
+        self.assertEqual(len(result["transaction_snapshots"]), 1)
         self.assertEqual(balance["owner_controller_guid"], 42)
         self.assertEqual(balance["player_state_guid"], 600)
 

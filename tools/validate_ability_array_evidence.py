@@ -160,7 +160,7 @@ def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
             raise ValueError(f"child path {child['field_name']} != {name}")
         if any(child[key] != parent[key] for key in scope):
             raise ValueError(f"{name}: child context differs from parent")
-        if child["handle"] != (0 if path_point else handle):
+        if child["handle"] != (parent["handle"] if path_point else handle):
             raise ValueError(f"{name}: wrong exported handle {child['handle']}")
         if child["compatible_checksum"] is not None:
             raise ValueError(f"{name}: nested child has a top-level checksum")

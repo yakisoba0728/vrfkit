@@ -16,7 +16,8 @@ from wire_fixtures import array
 
 def path_point(fields=((1, 32), (2, 192), (3, 192))):
     raw, count = array([(0, [(handle, width, bytes(width // 8)) for handle, width in fields])])
-    return {"field_name": "MulticastSetPath.NetworkedProjectilePath", "raw_bits": raw, "bit_count": count}
+    return {"field_name": "MulticastSetPath.NetworkedProjectilePath", "handle": 0,
+            "raw_bits": raw, "bit_count": count}
 
 
 class AbilityArrayEvidenceTests(unittest.TestCase):
@@ -122,6 +123,7 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
                 child[column] = value
             emitted.append(child)
         evidence.compare_children(row, expected, emitted)
+        evidence.compare_children(dict(row, handle=8), expected, [dict(c, handle=8) for c in emitted])
         emitted[0]["value_f64"] = None
         with self.assertRaisesRegex(ValueError, "null typed value"):
             evidence.compare_children(row, expected, emitted)
@@ -136,7 +138,7 @@ def export_rows(parent):
     _, _, expected = evidence.inspect(parent, evidence.ROUTES[PATH_KEY])
     rows = []
     for name, (_handle, width, raw, column, value) in expected.items():
-        child = {"field_name": name, "handle": 0, "compatible_checksum": None,
+        child = {"field_name": name, "handle": 1, "compatible_checksum": None,
                  "bit_count": width, "raw_bits": raw}
         child[column] = "(0,0,0)" if isinstance(value, tuple) else value
         rows.append(child)

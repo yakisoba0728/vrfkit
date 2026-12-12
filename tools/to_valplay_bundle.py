@@ -2011,21 +2011,26 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
 
     events += _build_property_events(
         cols, prop_groups, tally, _combat_report_declared_names(manifest))
+    del prop_groups
 
     shot_ctx = _ShotContext(_build_tag_table(manifest), guid_outer, guid_path, guid_class)
     rpc_events, shot_count, resolved_weapon_count = _build_rpc_events(
         cols, rpc_groups, shot_ctx, tally
     )
     events += rpc_events
+    del rpc_events, rpc_groups
 
     timeline_events, server_timeline_rows_read = _build_server_timeline_events(
         export_dir, cols, verbose
     )
     events += timeline_events
+    timeline_count, field_count = len(timeline_events), cols.n_rows
+    del timeline_events, cols
 
     # An empty tag table costs only a replay with shots.
     if shot_count and not shot_ctx.tag_table:
         tally.bump("empty_gameplay_tag_table")
+    del shot_ctx, guid_outer, guid_path, guid_class
 
     if verbose:
         print(f"  {len(events):,} total events built in {time.time()-t0:.1f}s")
@@ -2034,6 +2039,7 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
         print(f"  {resolved_weapon_count:,} with a resolved weapon ({pct:.2f}%)")
 
     events_written, time_ms_regressions = _write_events(events, output_dir, verbose)
+    del events  # Movement encoding no longer needs the event graph.
     if time_ms_regressions:
         # Not a loss (every event is written), but it breaks the consumer's
         # (time_ms, line index) tie-break, so it is surfaced with the losses.
@@ -2076,8 +2082,8 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
         "movement_rows_written": movement_written,
         "net_guid_rows_read": net_guid_rows_read,
         "server_timeline_rows_read": server_timeline_rows_read,
-        "server_timeline_events_written": len(timeline_events),
-        "field_rows_read": cols.n_rows,
+        "server_timeline_events_written": timeline_count,
+        "field_rows_read": field_count,
         "field_rows_unresolved_class_net_cache": unresolved_cnc_rows,
         "upstream_row_counts": upstream_row_counts,
         # Every counter, zeros included.

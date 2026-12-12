@@ -228,6 +228,8 @@ class BitLevelTypeTests(TempDirTestCase):
 
         clean = run(rows)
         self.assertEqual((clean["failure_count"], clean["typed_mismatch_count"]), (0, 0))
+        extra = run([dict(rows[0], value_bool=False), *rows[1:]])
+        self.assertEqual(extra["typed_mismatch_count"], 1)
         self.assertEqual(clean["missing"], [])
         self.assertEqual(clean["fields"]["g::m"]["location_scales"], {"/100": 1})
         wrong = [{**rows[0], "value_i64": 4}, {**rows[1], "value_str": "Blue"},
