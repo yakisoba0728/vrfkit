@@ -272,7 +272,7 @@ class AuditExecutionTests(TempDirTestCase):
         return subprocess.CompletedProcess(args, self.codes[command == "export"],
                                            stdout=ValidationTests.TEXT if command == "validate" else "export", stderr="")
 
-    def run_audit(self, *, error=None, compare_error=None, mutate_input=False):
+    def run_audit(self, *, error=None, compare_error=None, mutate_input=False, strict=False):
         def evidence_result(*args, **kwargs):
             self.assertTrue(kwargs["compare_typed"])
             if mutate_input:
@@ -284,7 +284,8 @@ class AuditExecutionTests(TempDirTestCase):
                                             return_value=({"fields": {"rows": 4, "bytes": 80}},
                                                           self.guid_counts)))
             stack.enter_context(patch.object(audit.evidence, "validate", side_effect=evidence_result))
-            result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [])
+            result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [],
+                                     strict_guid_case=strict)
         saved = json.loads((self.work / self.digest / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(result, saved)
         return result, run
@@ -294,6 +295,12 @@ class AuditExecutionTests(TempDirTestCase):
         self.assertEqual(result["failures"], [])
         self.assertEqual(result["counts"]["typed_values_compared"], 4)
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ["validate", "export"])
+
+    def test_strict_case_keeps_the_evidence_and_fails_on_aliases(self):
+        self.guid_counts.update(indexed_case_alias=1, indexed_path_equal=4)
+        result, _ = self.run_audit(strict=True)
+        self.assertEqual(result["failures"], ["indexed GUID case aliases=1"])
+        self.assertEqual(result["counts"]["typed_values_compared"], 4)
 
     def test_failed_validation_does_not_continue_to_export(self):
         self.codes[0] = 1

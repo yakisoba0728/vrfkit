@@ -315,6 +315,27 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                         literal_unjoined=1)
         self.assertEqual(counts, expected)
 
+    def test_indexed_case_alias_needs_independent_outer_and_literal_evidence(self):
+        def check(path="Sphere", target="sphere", donor=("Sphere", 7), outer=9, main_outer=9):
+            entries = encode_guid_entries(declarations=((0, 3, 7, path), (0, 5, outer, 0)))
+            main = {5: (target, main_outer)}
+            if donor:
+                main[3] = donor
+            return self.crosscheck(entries, main)
+
+        counts, errors = check()
+        self.assertEqual(errors, [])
+        self.assertEqual(counts["indexed_case_alias"], 1)
+        self.assertEqual(counts["indexed_path_equal"], 0)
+        for change in (dict(donor=None), dict(donor=("sphere", 7)), dict(donor=("Sphere", 6)),
+                       dict(main_outer=8), dict(outer=7, main_outer=7), dict(target="Cube"),
+                       dict(outer=0, main_outer=0), dict(path="/A", target="/a", donor=("/A", 7))):
+            with self.subTest(change=change):
+                counts, errors = check(**change)
+                self.assertTrue(errors)
+                self.assertEqual(counts["indexed_case_alias"], 0)
+                self.assertEqual(counts["indexed_path_differs"], 1)
+
     def test_rows_are_ordered_by_checkpoint_and_ordinal_not_file_order(self):
         rows = encode_guid_entries()
         counts, errors = self.crosscheck(list(reversed(rows)))

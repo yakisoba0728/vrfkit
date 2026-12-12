@@ -181,11 +181,12 @@ GUID_ENTRY_COLUMNS = ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid
 MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
 
 #: Every count `checkpoint_guid_crosscheck` returns, in print order, zeros
-#: included. Per kind, joined = path_equal + path_differs = outer_equal +
+#: included. Per kind, joined = path_equal + indexed_case_alias (indexed
+#: entries only) + path_differs = outer_equal +
 #: outer_value_differs + outer_presence_differs; indexed entries are joined,
 #: unjoined or unresolved.
 GUID_CROSSCHECK_KEYS = (
-    "indexed_joined", "indexed_path_equal", "indexed_path_differs",
+    "indexed_joined", "indexed_path_equal", "indexed_case_alias", "indexed_path_differs",
     "indexed_unresolved", "indexed_outer_equal", "indexed_outer_value_differs",
     "indexed_outer_presence_differs", "indexed_unjoined",
     "literal_joined", "literal_path_equal", "literal_path_differs",
@@ -228,6 +229,19 @@ def _outer_verdict(checkpoint_outer: int, main_outer: int | None) -> str:
     return "outer_equal"
 
 
+def _indexed_case_alias(path, main_path, outer, main_outer, donor, main_rows):
+    """A literal interned under another outer can supply an FName leaf.
+
+    Both GUIDs must independently join their own main-stream outer, and the
+    donor must have the literal's exact spelling. Never fold a package path.
+    """
+    donor_guid, donor_outer = donor
+    return (outer > 0 and donor_outer > 0 and outer != donor_outer and outer == main_outer
+            and main_rows.get(donor_guid) == (path, donor_outer)
+            and isinstance(main_path, str) and path.isascii() and main_path.isascii()
+            and path.isidentifier() and path.lower() == main_path.lower())
+
+
 def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
     """`(counts, errors)`: every GUID_CROSSCHECK_KEYS count, and one message
     per reason the check fails (none is a pass).
@@ -238,7 +252,8 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
     `checkpoint_id`, which repeats), rows ordered by (checkpoint_index,
     ordinal). Each entry joins net_guids.parquet -- the main stream's own
     reader, never the index rule -- by `net_guid`, and path and outer are
-    compared. Fails on any difference, an index past the preceding literals,
+    compared. Corroborated indexed FName aliases are counted separately.
+    Fails on any other difference, an index past the preceding literals,
     duplicate main GUIDs, malformed rows or ordinal gaps, and when no
     indexed entry joined at all.
     """
@@ -288,17 +303,17 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
             first[key] = (f"checkpoint_index {row[0]} ordinal {row[1]} "
                           f"net_guid {row[2]}: {detail}")
 
-    literals: list[str] = []
+    literals: list[tuple[str, int, int]] = []
     current = None
     for row in well_formed:
         checkpoint, _, guid, outer, is_literal, literal, index = row
         if checkpoint != current:
             current, literals = checkpoint, []
         if is_literal:
-            literals.append(literal)
+            literals.append((literal, guid, outer))
             kind, path = "literal", literal
         elif index < len(literals):
-            kind, path = "indexed", literals[index]
+            kind, path = "indexed", literals[index][0]
         else:
             counts["indexed_unresolved"] += 1
             note("indexed_unresolved", row, f"index {index}, {len(literals)} preceding literals")
@@ -310,6 +325,9 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
         main_path, main_outer = main_rows[guid]
         if path == main_path:
             counts[f"{kind}_path_equal"] += 1
+        elif kind == "indexed" and _indexed_case_alias(
+                path, main_path, outer, main_outer, literals[index][1:], main_rows):
+            counts["indexed_case_alias"] += 1
         else:
             counts[f"{kind}_path_differs"] += 1
             note(f"{kind}_path_differs", row, f"checkpoint {path!r}, main {main_path!r}")

@@ -27,7 +27,7 @@ pub(super) enum MeasuredArrayRoute {
     ActiveBlinds,
     /// `MulticastSetPath.NetworkedProjectilePath` (an RPC parameter array).
     NetworkedProjectilePath,
-    /// `Clay_PC_C.FocusProjectiles`, measured only on the public 12.05 fixture.
+    /// `Clay_PC_C.FocusProjectiles`, gated on both live declarations.
     FocusProjectiles,
 }
 
@@ -81,8 +81,7 @@ impl MeasuredArrayRoutes {
     ///   9-bit hardcoded-name `SourceID`s from 12.05; refusals move `array_leaf_decode_errors`.
     /// - Any route with no child observed on a build (the path on 11.06, 12.06, 12.07, 13.08).
     ///
-    /// 13.08 rests on one replay, 13.09 on two and 13.10 on 27, main stream and
-    /// checkpoints.
+    /// See BUILD_VERIFICATION.md for the 13.11 check of all nine routes.
     pub(super) fn for_branch(branch: &str) -> Self {
         use MeasuredArrayRoute::{
             ActiveBlinds, AllPlayersObfuscatedPlayerInformation as PlayerInfo, FocusProjectiles,
@@ -90,6 +89,17 @@ impl MeasuredArrayRoutes {
             ServerActiveEffects, TrackedRewards,
         };
         match branch {
+            "++Ares-Core+release-13.11" => Self::of(&[
+                PlayerInfo,
+                TrackedRewards,
+                SelectedV2,
+                KillData,
+                ServerActiveEffects,
+                RequestedIgnoreActors,
+                ActiveBlinds,
+                ProjectilePath,
+                FocusProjectiles,
+            ]),
             "++Ares-Core+release-11.06" => {
                 Self::of(&[KillData, ServerActiveEffects, RequestedIgnoreActors])
             }
@@ -230,8 +240,8 @@ mod tests {
         RequestedIgnoreActors,
         ProjectilePath,
     ];
-    /// 12.05: the public fixture also qualifies the FocusProjectiles route.
-    const B1205: &[Route] = &[
+    /// Only builds with positive evidence for all nine routes.
+    const ALL_WITH_FOCUS: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
         SelectedV2,
@@ -278,7 +288,7 @@ mod tests {
         ("++Ares-Core+release-12.02", B1109),
         ("++Ares-Core+release-12.03", B1109),
         ("++Ares-Core+release-12.04", B1204),
-        ("++Ares-Core+release-12.05", B1205),
+        ("++Ares-Core+release-12.05", ALL_WITH_FOCUS),
         ("++Ares-Core+release-12.06", B1206),
         ("++Ares-Core+release-12.07", B1206),
         ("++Ares-Core+release-12.08", B1204),
@@ -294,8 +304,7 @@ mod tests {
         ("++Ares-Core+release-13.08", B1308),
         ("++Ares-Core+release-13.09", ALL),
         ("++Ares-Core+release-13.10", ALL),
-        // Leave optional array expansion routes off until independently measured.
-        ("++Ares-Core+release-13.11", &[]),
+        ("++Ares-Core+release-13.11", ALL_WITH_FOCUS),
     ];
 
     #[test]
@@ -327,6 +336,7 @@ mod tests {
             "",
             "13.05",
             "++Ares-Core+release-13.07",
+            "++Ares-Core+release-13.12",
             "++Ares-Core+release-12.12",
             "++Ares-Core+release-13.05 ",
         ] {

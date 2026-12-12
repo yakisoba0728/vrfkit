@@ -42,6 +42,13 @@ class PlayerEffectTests(TempDirTestCase):
                 self.row(actor, "ActiveBlinds[0].CausingActor", 100, packet),
                 self.row(actor, "ActiveBlinds", packet=packet)]
 
+    def test_blind_coverage_distinguishes_parent_only_exports_from_absence(self):
+        for rows, expected in (([], "no_rows"), ([self.row(20, "ActiveBlinds")],
+                                                 "parents_without_children"),
+                               (self.blind(20), "children_observed")):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.export(rows)["totals"]["blind_coverage"], expected)
+
     def test_possessed_devices_keep_evidence_without_player_hits(self):
         for device in (412, 798, 1170, 1534, 1884):
             with self.subTest(device=device):

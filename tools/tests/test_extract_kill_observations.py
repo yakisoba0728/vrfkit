@@ -78,9 +78,9 @@ def build_export(root, build):
 
 class BuildScopeTests(unittest.TestCase):
     def test_measured_builds_are_accepted(self):
-        for build in (*LEGACY_BUILDS, "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.09", "13.10"):
+        for build in (*LEGACY_BUILDS, "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.09", "13.10", "13.11"):
             self.assertIn(f"++Ares-Core+release-{build}", tool.MEASURED_BUILDS)
-        for build in ("11.06", "13.06"):
+        for build in ("11.06", "13.06", "13.11"):
             branch = f"++Ares-Core+release-{build}"
             with self.subTest(build=build), tempfile.TemporaryDirectory() as t:
                 export = build_export(Path(t) / "export", branch)
@@ -101,7 +101,7 @@ class BuildScopeTests(unittest.TestCase):
         # every measured identity, but a build must be measured before it is read.
         for build in ("++Ares-Core+release-12.10", "++Ares-Core+release-12.11",
                       "++Ares-Core+release-13.00", "++Ares-Core+release-13.07",
-                      "12.09", "++Ares-Core+release-12.09 ", None):
+                      "++Ares-Core+release-13.12", "12.09", "++Ares-Core+release-12.09 ", None):
             with self.subTest(build=build), tempfile.TemporaryDirectory() as t:
                 export = build_export(Path(t) / "export", build)
                 with self.assertRaisesRegex(tool.InputError, "outside the measured"):

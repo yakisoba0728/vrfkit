@@ -116,6 +116,9 @@ def build(export_dir: Path) -> dict:
         "semantics": "main-stream observations, not unique hits or inferred intervals",
         "records": records,
         "totals": {**{key: tally[key] for key in counters},
+                   "blind_coverage": ("children_observed" if tally["blind_update"] else
+                                      "parents_without_children" if tally["blind_parent_rows"] else
+                                      "no_rows"),
                    "conflicting_manifest_character_guids": len(conflicts),
                    "player_identity": bodies.counts},
     }

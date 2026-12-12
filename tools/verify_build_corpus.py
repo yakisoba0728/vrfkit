@@ -164,7 +164,7 @@ def check_export(text, directory):
     return tables, guid_counts
 
 
-def audit_one(entry, exe, work, specifications):
+def audit_one(entry, exe, work, specifications, strict_guid_case=False):
     digest, replay = entry
     directory = work / digest
     directory.mkdir()
@@ -191,6 +191,8 @@ def audit_one(entry, exe, work, specifications):
         # each build actually compared rather than only that nothing failed.
         result["counts"].update({f"guid_crosscheck_{key}": value
                                  for key, value in guid_counts.items()})
+        if strict_guid_case and guid_counts["indexed_case_alias"]:
+            result["failures"].append(f"indexed GUID case aliases={guid_counts['indexed_case_alias']}")
         checked = evidence.validate(export, specifications, compare_typed=True)
         (directory / "type-evidence.json").write_text(json.dumps(checked, indent=2), encoding="utf-8")
         result["evidence_fields"] = {name: value["rows"] for name, value in checked["fields"].items()}
@@ -245,6 +247,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--strict-guid-case", action="store_true",
+                        help="also fail corroborated indexed FName case aliases")
     args = parser.parse_args(argv)
     if args.jobs < 1 or not args.exe.is_file() or any(not p.is_dir() for p in args.corpus):
         parser.error("positive jobs, an executable and existing corpus directories are required")
@@ -279,10 +283,12 @@ def main(argv=None):
                   "corpus_sha256": hashlib.sha256("\n".join(sorted(unique)).encode()).hexdigest()}
     rows = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(), specifications)
+        tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(),
+                             specifications, args.strict_guid_case)
                  for entry in sorted(unique.items())]
         for task in as_completed(tasks):
-            rows.append(task.result())
+            row = task.result()
+            rows.append(row)
             if len(rows) % 10 == 0 or len(rows) == len(unique):
                 print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
             atomic_write_text(args.work_dir / "progress.json", json.dumps(summarize(rows), indent=2) + "\n")
@@ -292,6 +298,7 @@ def main(argv=None):
                     for branch, build in builds.items()
                     if build["checkpoint_evidence"] != "observed"]
     report = {"provenance": provenance, "executable_changed": changed,
+              "strict_guid_case": args.strict_guid_case,
               "builds": builds, "build_errors": build_errors,
               "failures": [{"sha256": row["sha256"], "branch": row["branch"], "errors": row["failures"]}
                            for row in rows if row["failures"]]}

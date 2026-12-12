@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+#[cfg(feature = "export")]
 use std::process::Command;
 
 use common::*;
