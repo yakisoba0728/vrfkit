@@ -212,12 +212,64 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertEqual((loose["holder_kind"], loose["carrier_pawn_guid"]), ("loose", None))
         self.assertIsNone(loose["carrier_subject"])
 
+    def test_proxy_changes_split_custody_without_retroactive_or_nested_attribution(self):
+        root = self.export()
+        actors = read_parquet(root / "actors.parquet")
+        rows = actors.to_pylist()
+        rows[-1]["class_path"] = WINGMAN
+        rows.append(dict(rows[-1], time_ms=900, event="close", class_path=None))
+        pq.write_table(pa.Table.from_pylist(rows, schema=actors.schema), root / "actors.parquet")
+        fields = read_parquet(root / "fields.parquet")
+        rows = fields.to_pylist()
+
+        def instigator(t, pawn, obj=None):
+            return dict(rows[2], actor_net_guid=950, object_net_guid=obj, group_path=WINGMAN,
+                        field_name="Instigator", value_i64=pawn, time_ms=t, packet_id=t)
+
+        rows.extend([instigator(400, 1510), instigator(450, 45530, obj=123),
+                     instigator(500, 45530), instigator(600, 0), instigator(700, 1510)])
+        pq.write_table(pa.Table.from_pylist(rows, schema=fields.schema), root / "fields.parquet")
+        result = spike.build(root)[0]
+        self.assertEqual([(r["from_ms"], r["carrier_pawn_guid"]) for r in result
+                          if r["owner_net_guid"] == 950],
+                         [(300, None), (400, 1510), (500, 45530), (600, None),
+                          (700, 1510), (900, None)])
+        self.assertIsNone(spike.carrier_at(result, 350))
+        self.assertEqual(spike.carrier_at(result, 475)["holder_kind"], "proxy")
+        self.assertIsNone(spike.carrier_at(result, 500))
+        self.assertIsNone(spike.carrier_at(result, 650))
+        self.assertIsNone(spike.carrier_at(result, 950))
+
+    def test_late_same_packet_proxy_write_cannot_rewrite_the_previous_owner(self):
+        log = [((100, 1, 3), 950), ((200, 2, 7), 870)]
+        histories = {950: [((100, 1, 4), 576), ((200, 2, 8), 870)]}
+        changes = list(spike._custody_changes(log, histories, None, {950: WINGMAN}, PAWNS))
+        self.assertEqual([(t, owner, pawn) for t, owner, _, pawn, _ in changes],
+                         [(100, 950, None), (100, 950, 576), (200, 870, 870)])
+
+    def test_owner_after_bomb_close_does_not_publish_negative_duration(self):
+        root = self.export()
+        actors = read_parquet(root / "actors.parquet")
+        rows = actors.to_pylist()
+        rows.append(dict(rows[1], time_ms=250, event="close", class_path=None))
+        pq.write_table(pa.Table.from_pylist(rows, schema=actors.schema), root / "actors.parquet")
+        output = root / "custody.parquet"
+        output.write_bytes(b"previous")
+        code, _, err = run_cli(spike.main, "--export", root, "--out", output,
+                               prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("follows actor close", err)
+        self.assertEqual(output.read_bytes(), b"previous")
+
     def test_input_paths_and_symlink_aliases_are_refused_before_build(self):
-        for name in ("fields.parquet", "actors.parquet", "manifest.json", "events.parquet"):
+        for name in ("fields.parquet", "actors.parquet", "manifest.json", "events.parquet",
+                     "movement.parquet", "checkpoint_fields.parquet"):
             for alias in (False, True):
                 with self.subTest(name=name, alias=alias):
                     root = self.export()
                     source = root / name
+                    if not source.exists():
+                        source.write_bytes(b"unread export input")
                     before = source.read_bytes()
                     target = root / "alias.parquet" if alias else source
                     if alias:

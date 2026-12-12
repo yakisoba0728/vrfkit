@@ -84,11 +84,14 @@ ROUND_KEYS = (
     "round ends: no Money at or after E",
     "round ends: an element without Rewards",
     "round ends: info not joined to a PlayerState",
+    "round ends: no TrackedRewards window yet",
+    "round ends: unobserved reward slots",
 )
 COUNT_KEYS = (
     "TrackedRewards windows", "windows with a zero trailer", "Rewards leaves",
     "child Rewards rows", "child Rewards rows equal to their leaf", "parent leaves without a child row",
     "element lives", "lives ended by truncation", "lives ended by rename", "lives open at the end",
+    "unobserved slots truncated",
     "info actors", "info actors joined to a PlayerState", "players without a manifest subject",
     "SubjectUniqueId leaves not read", "child status rows equal to their leaf",
     *ROUND_KEYS,
@@ -157,7 +160,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
 
     windows, children = defaultdict(list), {}
     eorb, owners, state_owners, money = defaultdict(list), defaultdict(set), defaultdict(set), defaultdict(list)
-    slot_subject, status, parent_status, child_status = {}, defaultdict(list), {}, []
+    player_windows, parent_status, child_status = [], {}, []
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
                "bit_count", "raw_bits", "value_i64", "value_bool"]
     for ordinal, row in iter_selected(export / "fields.parquet", columns, _mask):
@@ -172,23 +175,26 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             windows[actor].append((t, row["packet_id"], ordinal, row["raw_bits"], row["bit_count"]))
         elif name == EORB:
             if row["value_i64"] is not None:
-                eorb[actor].append((t, row["value_i64"]))
+                eorb[actor].append(((t, row["packet_id"], ordinal), row["value_i64"]))
         elif name == "Owner":
             if row["value_i64"]:
                 owners[actor].add(row["value_i64"])
         elif name == PLAYERS:
-            (_, _, leaves), _ = array_window(row["raw_bits"], row["bit_count"])
+            (length, _, leaves), _ = array_window(row["raw_bits"], row["bit_count"])
+            updates = defaultdict(dict)
             for index, handle, width, payload in leaves:
-                member, key = declared.get(handle), (actor, index)
+                member = declared.get(handle)
                 if member == "SubjectUniqueId":
                     try:
-                        slot_subject[key] = subject_unique_id(payload, width)
+                        updates[index][member] = subject_unique_id(payload, width)
                     except ValueError:
+                        updates[index][member] = None
                         counts["SubjectUniqueId leaves not read"] += 1
                 elif member in ("ConnectionStatus", "bIsAfk"):
                     value = leaf_int(payload, width, signed=False)
-                    status[key].append((t, member, value))
+                    updates[index][member] = value
                     parent_status[(actor, row["packet_id"], t, index, member)] = value
+            player_windows.append(((t, row["packet_id"], ordinal), actor, length, updates))
         elif name.startswith(PLAYERS + "["):
             slot, _, member = name[len(PLAYERS) + 1:].partition("].")
             if member in ("ConnectionStatus", "bIsAfk"):
@@ -204,15 +210,12 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             problems.append(f"child {key[4]} row at {key[2]} ms differs from its parent leaf")
         else:
             counts["child status rows equal to their leaf"] += 1
-    # A player's connection state: (time, member, value) from every viewer's slot naming them.
-    by_subject = defaultdict(list)
-    for key, events in status.items():
-        if key in slot_subject:
-            by_subject[slot_subject[key]].extend((t, key, member, value) for t, member, value in events)
-    for events in by_subject.values():
-        events.sort(key=lambda e: e[0])
+    by_subject = _connection_history(player_windows)
 
     rows, base = [], rewards[0] if rewards else None
+    # A round end without a reward window is still an observation.
+    for actor in eorb:
+        windows.setdefault(actor, [])
     counts["info actors"] = len(windows)
     for actor, actor_windows in windows.items():
         joined = set().union(*(state_owners[o] for o in owners[actor])) if owners[actor] else set()
@@ -232,12 +235,16 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                          "grant_strategy": element["RewardGrantStrategy"], "source": element["Source"],
                          "credits": element["rewards"][CREDITS_INDEX], "rewards": list(element["rewards"])})
 
-        for t, packet, _, raw, bit_count in sorted(actor_windows, key=lambda w: (w[0], w[1], w[2])):
+        for t, packet, ordinal, raw, bit_count in sorted(actor_windows, key=lambda w: w[:3]):
             counts["TrackedRewards windows"] += 1
             (length, _, leaves), trailer = array_window(raw, bit_count)
             counts["windows with a zero trailer"] += trailer
             while len(slots) > length:
-                close(slots.pop(), "ended by truncation")
+                element = slots.pop()
+                if element is None:
+                    counts["unobserved slots truncated"] += 1
+                else:
+                    close(element, "ended by truncation")
             while len(slots) < length:
                 slots.append(None)
             changed = defaultdict(dict)
@@ -278,7 +285,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                     else:
                         element[key] = value
                 slots[index] = element
-            snapshots.append((t, [dict(e, rewards=list(e["rewards"])) for e in slots if e is not None]))
+            observed = [dict(e, rewards=list(e["rewards"])) for e in slots if e is not None]
+            snapshots.append(((t, packet, ordinal), observed, len(observed) != length))
         for element in slots:
             if element is not None:
                 close(element, "open")
@@ -294,14 +302,41 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     return rows, counts, problems
 
 
-def _disconnected_at(events, t) -> bool:
+def _connection_history(windows):
+    """Bind status to the subject at each delta, clearing a reused viewer slot."""
+    by_subject, viewers = defaultdict(list), defaultdict(dict)
+    for position, actor, length, updates in sorted(windows, key=lambda w: w[0]):
+        slots = viewers[actor]
+        for index in list(slots):
+            if index >= length:
+                by_subject[slots.pop(index)].append((position, (actor, index), None, None))
+        for index, delta in updates.items():
+            key = (actor, index)
+            old = slots.get(index)
+            subject = delta.get("SubjectUniqueId", old)
+            if old and old != subject:
+                by_subject[old].append((position, key, None, None))
+                del slots[index]
+            if subject:
+                slots[index] = subject
+                for member in ("ConnectionStatus", "bIsAfk"):
+                    if member in delta:
+                        by_subject[subject].append((position, key, member, delta[member]))
+    return by_subject
+
+
+def _disconnected_at(events, position) -> bool:
     """Whether any viewer's latest slot for the player says DISCONNECTED or
-    bIsAfk at `t`. Viewers disagree on 2 and 3, so only these two count."""
+    bIsAfk at this write. Viewers disagree on 2 and 3, so only these two count."""
     latest = {}
     for when, viewer, member, value in events:
-        if when > t:
+        if when > position:
             break
-        latest[(viewer, member)] = value
+        if member is None:
+            latest.pop((viewer, "ConnectionStatus"), None)
+            latest.pop((viewer, "bIsAfk"), None)
+        else:
+            latest[(viewer, member)] = value
     return any(value == DISCONNECTED if member == "ConnectionStatus" else bool(value)
                for (_, member), value in latest.items())
 
@@ -309,17 +344,24 @@ def _disconnected_at(events, t) -> bool:
 def _check_round_ends(counts, writes, snapshots, state, money, connection):
     money = sorted(money)
     times = [s[0] for s in snapshots]
-    for t, before_rewards in writes:
+    for position, before_rewards in writes:
+        t = position[0]
         counts["round ends"] += 1
         if state is None:
             counts["round ends: info not joined to a PlayerState"] += 1
             continue
-        at = bisect.bisect_right(times, t)
-        elements = snapshots[at - 1][1] if at else []
+        at = bisect.bisect_right(times, position)
+        if not at:
+            counts["round ends: no TrackedRewards window yet"] += 1
+            continue
+        _, elements, incomplete = snapshots[at - 1]
+        if incomplete:
+            counts["round ends: unobserved reward slots"] += 1
+            continue
         if any(e["rewards"][CREDITS_INDEX] is None for e in elements):
             counts["round ends: an element without Rewards"] += 1
             continue
-        i = bisect.bisect_left(money, (t,))
+        i = bisect.bisect_left(money, position)
         if i == len(money):
             counts["round ends: no Money at or after E"] += 1
             continue
@@ -345,7 +387,7 @@ def _check_round_ends(counts, writes, snapshots, state, money, connection):
             continue
         if previous in (expected, with_grant) and money[i][0] > t:
             counts["round ends: balance already the expected value, no Money row"] += 1
-        elif _disconnected_at(connection, t):
+        elif _disconnected_at(connection, position):
             counts["round ends: player not connected or AFK"] += 1
         else:
             counts["round ends: unexplained"] += 1

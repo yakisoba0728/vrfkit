@@ -1,6 +1,7 @@
-import struct
-import unittest
 import copy
+import json
+import struct
+from unittest import mock
 
 import support  # puts tools/ on sys.path
 import extract_section_observations as tool
@@ -22,11 +23,13 @@ RULES = {
 }
 
 
-def fixture(route="MulticastNotifyHeal", sections=None):
+def fixture(route="MulticastNotifyHeal", sections=None, *, build=None, shifted=False):
     """Independent bit writer for a complete parent and its emitted children."""
     if sections is None:
         sections = [(1, 50.0, -10.0 if "Damage_" in route else 10.0, True)]
     outer, outer_crc, parent, scalar, parent_handle, checksums = RULES[route]
+    if shifted:
+        parent_handle = 10
     member_names = ("ChangedComponent", "LifeResult", "DeltaLife", "bAliveAfterChange")
     manifest_fields = [(parent_handle, parent, checksums[1])]
     manifest_fields += [(parent_handle + i + 1, n, checksums[i + 2]) for i, n in enumerate(member_names)]
@@ -54,7 +57,7 @@ def fixture(route="MulticastNotifyHeal", sections=None):
         wire.packed(0)
     payload, width = wire.packed(0).to_bytes()
     rows.append(row(route + "." + parent, payload, width, handle=outer, compatible_checksum=checksums[1]))
-    manifest = {"net_field_export_groups": [
+    manifest = {"replay_build": build, "net_field_export_groups": [
         {"path": tool.OUTER_GROUP, "fields": [{"handle": outer, "name": route, "compatible_checksum": outer_crc}]},
         {"path": "/Script/ShooterGame.DamageableComponent:" + route,
          "fields": [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in manifest_fields]},
@@ -70,7 +73,61 @@ def parse_fixture(data, paths=None, segments=1):
                             segments, tool.declarations(manifest))
 
 
-class SectionObservationTests(unittest.TestCase):
+class SectionObservationTests(support.TempDirTestCase):
+    def test_damage_shift_is_scoped_to_build_and_rpc(self):
+        for build in ("++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-13.09"):
+            for route in RULES:
+                with self.subTest(build=build, route=route):
+                    shifted = "Damage_" in route and not build.endswith("13.09")
+                    result = parse_fixture(fixture(route, build=build, shifted=shifted))
+                    self.assertEqual(result["schema_errors"], [])
+                    state = result["section_state"]
+                    self.assertTrue(state["eligible_for_state_comparison"])
+                    if shifted:
+                        self.assertEqual(state["scalar"], 10.0)
+                        self.assertEqual(state["sections"][0]["delta_life"], -10.0)
+
+    def test_shifted_damage_requires_exact_branch_and_checksums(self):
+        route = "MulticastNotifyDamage_Point"
+        for build in (None, "13.11", "++Ares-Core+release-13.11-extra", "++Ares-Core+release-13.12"):
+            with self.subTest(build=build):
+                result = parse_fixture(fixture(route, build=build, shifted=True))
+                self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+                self.assertIn("unsupported damage array layout for replay build",
+                              [e["error"] for e in result["schema_errors"]])
+        data = fixture(route, build="++Ares-Core+release-13.11", shifted=True)
+        data[2]["net_field_export_groups"][1]["fields"][4]["compatible_checksum"] ^= 1
+        result = parse_fixture(data)
+        self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+        self.assertEqual(result["schema_errors"][0]["error"], "section child declaration/handle differs")
+
+    def test_legacy_damage_bits_stay_invalid_with_shifted_declaration(self):
+        route = "MulticastNotifyDamage_Base"
+        _, legacy_rows, _ = fixture(route)
+        _, _, manifest = fixture(route, build="++Ares-Core+release-13.10", shifted=True)
+        result = parse_fixture((route, legacy_rows, manifest))
+        self.assertEqual(result["schema_errors"], [])
+        self.assertEqual(result["section_state"]["error"], "unexpected nested handle 10")
+        self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+
+    def test_cli_reports_wrong_damage_layout_and_retains_source(self):
+        route, rows, manifest = fixture("MulticastNotifyDamage_Base", build="++Ares-Core+release-13.11")
+        export = self.tmp()
+        for name in tool.INPUT_NAMES:
+            (export / name).touch()
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        out = export / "sections.json"
+        with mock.patch.object(tool, "selected_rows", side_effect=[rows, []]), \
+                mock.patch.object(tool, "load_net_guids", return_value={}):
+            code, stdout, stderr = support.run_cli(tool.main, "--export", export, "--out", out)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("invalid arrays=1", stdout)
+        self.assertIn("unsupported damage array layout for replay build", stdout)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["counts"]["invalid_reasons"]["section child declaration/handle differs"], 1)
+        self.assertEqual(len(document["observations"][0]["source_rows"]), len(rows))
+        self.assertEqual(set(document["route_declarations"][route]), {"outer", "parameters"})
+
     def test_all_five_complete_raw_arrays_match(self):
         for route in RULES:
             with self.subTest(route=route):

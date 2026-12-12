@@ -77,7 +77,10 @@ def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
         if code != 0:
             return None, stage, f"rc={code}: {sc.tail(text, 3, 300) or 'no output'}"
     try:
-        return json.loads(metrics.read_text(encoding="utf-8")), "ok", ""
+        data = json.loads(metrics.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data, "ok", ""
     except (OSError, ValueError) as exc:
         return None, "metrics", f"metrics.json: {exc}"
 
@@ -199,8 +202,9 @@ def merged_metrics(stored: dict, fresh: dict, only) -> dict:
 def compare(build: str, got: dict, want: dict) -> list[str]:
     drift = []
     for key in sorted(set(got) | set(want)):
-        a, b = got.get(key, "<absent>"), want.get(key, "<absent>")
-        if a != b:
+        if key not in got or key not in want or got[key] != want[key]:
+            a = repr(got[key]) if key in got else "<absent>"
+            b = repr(want[key]) if key in want else "<absent>"
             drift.append(f"{build} {key}: got {a}, baseline {b}")
     return drift
 
@@ -215,6 +219,11 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from this run")
     args = ap.parse_args()
+
+    unknown = sorted(set(args.only or ()) - set(REPLAYS))
+    if unknown:
+        print(f"unknown build(s): {', '.join(unknown)}; known: {sorted(REPLAYS)}", file=sys.stderr)
+        return 2
 
     if not args.exe.is_file():
         print(f"executable not found: {args.exe}\n"

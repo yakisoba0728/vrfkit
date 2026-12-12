@@ -103,6 +103,15 @@ class TimelineTests(TempDirTestCase):
         self.assertEqual(result["counts"]["nodes"], 2)
         self.assertFalse(result["nodes"][-1]["continuity"]["eligible"])
 
+    def test_invalid_damage_array_preserves_wire_error_and_blocks_both_views(self):
+        gap = observation(2, 2, route="MulticastNotifyDamage_Base")
+        gap["section_state"].update(status="invalid", error="unexpected nested handle 10")
+        result = run([observation(1, 1), gap, observation(3, 3)])
+        self.assertEqual(result["barriers"][0]["array_error"], "unexpected nested handle 10")
+        self.assertEqual(result["counts"]["nodes"], 2)
+        for view in ("continuity", "packet_view"):
+            self.assertIn("persistent_barrier_epoch", result["nodes"][-1][view]["reasons"])
+
     def test_disjoint_raw_group_retains_values_but_censors_both_edges(self):
         item = observation(2, 2); item["ambiguity_reasons"] = ["disjoint_physical_segments"]
         nodes = run([observation(1, 1), item, observation(3, 3)])["nodes"]

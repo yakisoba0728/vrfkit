@@ -192,11 +192,54 @@ class MainWiringTests(TempDirTestCase):
         self.assertIn("FAILED", output)
         self.assertIn("b", output)
 
+    def test_pinned_summary_alias_is_refused_before_work_starts(self):
+        out = self.root / "out"
+        (out / "nested").mkdir(parents=True)
+        pinned = out / "xval_summary.json"
+        original = b'{"always_exact": ["economy"]}'
+        pinned.write_bytes(original)
+        for alias in (pinned, out / "nested" / ".." / pinned.name):
+            with self.subTest(alias=alias):
+                code, output = self.run_main(("a",), ["--expect-exact", alias])
+                self.assertEqual(code, 2, output)
+                self.assertIn("aliases the output summary", output)
+                self.assertEqual(pinned.read_bytes(), original)
+                self.assertFalse((out / "xval").exists())
+                self.assertEqual(self.run_calls, [])
+
+    def test_pinned_file_in_either_work_directory_is_preserved(self):
+        for name in ("xval", "xval_bundle"):
+            with self.subTest(name=name):
+                pinned = self.root / "out" / name / "a" / "nested" / "pinned.json"
+                pinned.parent.mkdir(parents=True)
+                original = b'{"always_exact": ["combat"]}'
+                pinned.write_bytes(original)
+                code, output = self.run_main(("a",), ["--expect-exact", pinned])
+                self.assertEqual(code, 2, output)
+                self.assertIn("inside a work directory", output)
+                self.assertEqual(pinned.read_bytes(), original)
+                self.assertEqual(self.run_calls, [])
+
+    def test_deduplicate_before_limit_and_keep_requested_order(self):
+        code, output = self.run_main(("a", "a", "b"), ["--limit", "2"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("b  FAILED", output)
+        self.assertEqual(len(self.run_calls), 3)
+
+    def test_missing_section_differs_from_explicit_null_in_either_direction(self):
+        reference = guard.EXPORTS / "a" / "metrics.json"
+        reference.write_text('{"reference_only":null,"both":null}', encoding="utf-8")
+        ours = {"output_only": None, "both": None}
+        with mock.patch.object(guard.cmb, "run_pipeline", return_value=(ours, "ok", "")):
+            result = guard.process("a")
+        self.assertEqual(result["sections"], {
+            "reference_only": "differs", "output_only": "differs", "both": "EXACT"})
+
     def test_a_section_expected_exact_that_is_not_fails_the_run(self):
         """`combat` is EXACT and `economy` differs; `rounds` was never produced."""
         pinned = self.root / "expected.json"
         for expected, code in ((["combat"], 0), (["combat", "economy"], 1), (["rounds"], 1),
-                               ("combat", 2)):
+                               ("combat", 2), ([{"combat": 1}], 2)):
             with self.subTest(expected=expected):
                 pinned.write_text(json.dumps({"always_exact": expected}), encoding="utf-8")
                 got, output = self.run_main(("a",), ["--expect-exact", str(pinned)])

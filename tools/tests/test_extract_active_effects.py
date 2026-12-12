@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, retained_parquet_readers
+from support import TempDirTestCase, retained_parquet_readers, run_cli
 import extract_active_effects as effects
 
 CLASS = "/Game/Characters/Pandemic/S0/Ability_Q/GameObject_Pandemic_Q_Smoke.GameObject_X_C"
@@ -190,3 +192,69 @@ class TracksTests(TempDirTestCase):
                                  "--tracks", str(self.root / tracks)])
             self.assertEqual(code, 1)
         self.assertEqual({path: path.read_bytes() for path in self.export.iterdir()}, inputs)
+
+    def test_reserves_unread_and_optional_tables_before_writing_either_output(self):
+        movement = self.export / "movement.parquet"
+        movement.write_bytes(b"original movement")
+        generated = self.export / "active_effects.parquet"
+        before = {p: p.read_bytes() for p in self.export.iterdir()}
+        for name in ("movement.parquet", "checkpoint_guid_entries.parquet", "manifest.json"):
+            protected = self.export / name
+            for out, tracks in ((protected, generated), (generated, protected)):
+                with self.subTest(out=out, tracks=tracks):
+                    code, stdout, stderr = run_cli(effects.main, "--export", self.export,
+                                                   "--out", out, "--tracks", tracks)
+                    self.assertEqual(code, 1)
+                    self.assertIn("FAILED", stderr)
+                    self.assertFalse(stdout)
+                    self.assertEqual({p: p.read_bytes() for p in self.export.iterdir()}, before)
+
+    def test_regenerates_both_derived_tables_inside_the_export(self):
+        out = self.export / "active_effects.parquet"
+        tracks = self.export / "actor_tracks.parquet"
+        for _ in range(2):
+            code, _, _ = run_cli(effects.main, "--export", self.export, "--out", out, "--tracks", tracks)
+            self.assertEqual(code, 0)
+        self.assertEqual(pq.read_schema(out), effects.SCHEMA)
+        self.assertEqual(pq.read_schema(tracks), effects.TRACK_SCHEMA)
+        self.assertEqual(set(self.export.iterdir()), {out, tracks, self.export / "fields.parquet",
+                                                      self.export / "actors.parquet"})
+
+    def test_track_encoding_failure_preserves_both_previous_outputs(self):
+        out, tracks = self.root / "effects.parquet", self.root / "tracks.parquet"
+        out.write_bytes(b"old effects")
+        tracks.write_bytes(b"old tracks")
+        write = pq.write_table
+
+        def fail_tracks(table, *args, **kwargs):
+            if table.schema == effects.TRACK_SCHEMA:
+                self.assertEqual(out.read_bytes(), b"old effects")
+                raise OSError("track encoding failure")
+            write(table, *args, **kwargs)
+
+        with mock.patch.object(pq, "write_table", side_effect=fail_tracks):
+            with self.assertRaisesRegex(OSError, "track encoding failure"):
+                run_cli(effects.main, "--export", self.export, "--out", out, "--tracks", tracks)
+        self.assertEqual((out.read_bytes(), tracks.read_bytes()), (b"old effects", b"old tracks"))
+        self.assertEqual(set(self.root.iterdir()), {out, tracks, self.export})
+
+    def test_second_publish_failure_rolls_back_the_first_file(self):
+        out, tracks = self.root / "effects.parquet", self.root / "tracks.parquet"
+        tracks.write_bytes(b"old tracks")
+        replace = os.replace
+
+        def refuse_tracks(src, dst):
+            if Path(dst) == tracks:
+                raise OSError("tracks in use")
+            replace(src, dst)
+
+        for prior in (False, True):
+            if prior:
+                out.write_bytes(b"old effects")
+            with mock.patch.object(os, "replace", side_effect=refuse_tracks):
+                with self.assertRaisesRegex(OSError, "tracks in use"):
+                    run_cli(effects.main, "--export", self.export, "--out", out, "--tracks", tracks)
+            self.assertEqual(tracks.read_bytes(), b"old tracks")
+            if prior:
+                self.assertEqual(out.read_bytes(), b"old effects")
+            self.assertEqual(set(self.root.iterdir()), {tracks, self.export} | ({out} if prior else set()))

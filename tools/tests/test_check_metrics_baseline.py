@@ -106,6 +106,14 @@ class InvariantTests(unittest.TestCase):
 
 
 class DriftTests(unittest.TestCase):
+    def test_absence_is_distinct_from_null_and_the_display_placeholder(self):
+        for value in (None, "<absent>"):
+            with self.subTest(value=value):
+                present = {"kills": value}
+                self.assertTrue(guard.compare("13.02", {}, present))
+                self.assertTrue(guard.compare("13.02", present, {}))
+                self.assertEqual(guard.compare("13.02", present, present), [])
+
     def test_identical_runs_do_not_drift(self):
         self.assertEqual(guard.compare("13.02", HEALTHY, HEALTHY), [])
 
@@ -145,6 +153,14 @@ class UpdateScopeTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
+    def test_non_object_output_is_a_metrics_failure(self):
+        with mock.patch.object(guard.sc, "run", return_value=(0, "")), \
+                mock.patch.object(Path, "read_text", return_value="null"):
+            data, stage, why = guard.run_pipeline(Path("vrfkit"), Path("m.vrf"), Path("e"), Path("b"))
+        self.assertIsNone(data)
+        self.assertEqual(stage, "metrics")
+        self.assertIn("JSON object", why)
+
     def test_a_stage_that_fails_or_times_out_is_a_controlled_stage_error(self):
         for effect, stage, why in (([(0, ""), (3, "a\nboom")], "bundle", "rc=3: a | boom"),
                                    (subprocess.TimeoutExpired("x", 1), "export",
@@ -342,6 +358,18 @@ class MainWiringTests(TempDirTestCase):
         code, output = self.run_main(["--baseline", str(baseline)])
 
         self.assertEqual(code, 0, output)
+
+    def test_mixed_known_and_unknown_builds_fail_before_running_or_pinning(self):
+        baseline = self.root / "baseline.json"
+        original = b'{"metrics": {}}'
+        baseline.write_bytes(original)
+        with mock.patch.object(guard, "ThreadPoolExecutor") as workers:
+            code, output = self.run_main(["--baseline", baseline, "--update",
+                                          "--only", "unknown-b", "--only", "unknown-a"])
+        self.assertEqual(code, 2, output)
+        self.assertIn("unknown-a, unknown-b", output)
+        workers.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), original)
 
     def test_an_invariant_violation_fails_the_run_and_refuses_to_update(self):
         """The headline case: R1/R2 fire (see `InvariantTests`), and `main()`

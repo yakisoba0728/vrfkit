@@ -18,8 +18,7 @@ class AbilityLifecycleTests(TempDirTestCase):
             ("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
             ("channel_index", pa.uint32()), ("actor_net_guid", pa.uint32()),
             ("event", pa.string()), ("class_path", pa.string())])
-        # `object_net_guid` is null on every row here, as on an actor-level
-        # property of a real export; the player-body join reads it.
+        # Only actor-level properties have a null object_net_guid.
         field_schema = pa.schema([
             ("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
             ("channel_index", pa.uint32()), ("actor_net_guid", pa.uint32()),
@@ -133,6 +132,14 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertIsNone(row["linked_player_net_guid"])
         self.assertIn("component_reference_rows_ignored", row["unresolved_reasons"])
 
+    def test_nested_reference_is_not_actor_evidence_even_with_same_group(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        field = dict(self.field(11, 2, 7, 100, "Instigator", 50), object_net_guid=101)
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path)], [field])
+        row = doc["records"][0]
+        self.assertIsNone(row["linked_player_net_guid"])
+        self.assertIn("component_reference_rows_ignored", row["unresolved_reasons"])
+
     def test_conflicting_manifest_subjects_fail_closed(self):
         (self.root / "manifest.json").write_text(json.dumps({"players": [
             {"character_net_guid": 50, "subject": "one"},
@@ -175,6 +182,20 @@ class AbilityLifecycleTests(TempDirTestCase):
                       reopened["unresolved_reasons"])
         self.assertIsNone(reopened["linked_player_net_guid"])
         self.assertIsNone(doc["records"][0]["linked_player_net_guid"])
+
+    def test_later_reuse_preserves_ambiguity_at_open_only_for_affected_instances(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path),
+                          self.actor(20, 2, 7, 100, "close"),
+                          self.actor(20, 2, 7, 200, "open", path),
+                          self.actor(30, 3, 7, 300, "open", path)],
+                         [self.field(20, 2, 7, 200, "Owner", 50),
+                          self.field(30, 3, 7, 300, "Owner", 50)])
+        _, middle, last = doc["records"]
+        self.assertIn("same_packet_channel_reopen_ambiguous", middle["unresolved_reasons"])
+        self.assertIn("channel_reused_without_close", middle["unresolved_reasons"])
+        self.assertIsNone(middle["linked_player_net_guid"])
+        self.assertEqual(last["linked_player_net_guid"], 50)
 
     def test_conflict_in_one_role_blocks_stable_other_role_link(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"

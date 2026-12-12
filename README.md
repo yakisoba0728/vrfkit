@@ -30,7 +30,7 @@ only measured compatible behaviors are ported. See [`NOTICE.md`](NOTICE.md).
 Not affiliated with, endorsed by, or approved by Riot Games.
 
 **Test suites:** **914 Rust tests (Windows)**,
-**913 Rust tests (non-Windows)** and **1240 Python tests**.
+**913 Rust tests (non-Windows)** and **1279 Python tests**.
 The historical audit of the 24 builds through 13.06 used the same verification
 on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
 checked the same way on 3 replays, and 2 meet every criterion; all 5
@@ -201,8 +201,9 @@ and 13.10, those eight but the projectile path on 13.08, and a measured subset
 on 11.06--13.00, where only 12.05 adds `FocusProjectiles`
 ([legacy route table](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
 On 13.11 all nine routes emit child rows and retain their raw parents.
-For older exports, check `totals.blind_coverage` in the player effects output.
-A parent without children can also represent an empty delta.
+Check `totals.blind_coverage_counts` in the player effects output for verified,
+empty, incomplete and unknown deltas. Re-export if `missing_or_partial` or
+`blind_orphan_child_rows` is nonzero.
 
 All branches are `++Ares-Core+release-<build>`. Adding a build is one
 `transforms!` line; see [Adding a new build](#supported-builds-and-the-cost-of-a-new-build).
@@ -314,7 +315,7 @@ changes.
 Fresh local `cargo +1.86.0 test --workspace --locked` passes all
 **913 Rust tests (non-Windows)**, with zero failures or ignored tests. The
 Windows suite contains **914 Rust tests (Windows)**. The full Python suite has
-**1240 Python tests**. The documentation guard
+**1279 Python tests**. The documentation guard
 measures the executing platform's suites. The historical [common build audit](docs/BUILD_VERIFICATION.md)
 records replay validation, checkpoint export and independent value checks for
 each supported build.

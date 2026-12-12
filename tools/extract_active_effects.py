@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -27,7 +30,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, refuse_input_path
+from atomic_io import atomic_write_file, export_inputs, refuse_input_path
 from wire_bits import iter_selected, text
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -258,6 +261,56 @@ SCHEMA = pa.schema([
 ])
 
 
+def _write_table(target: Path, table: pa.Table) -> None:
+    atomic_write_file(target, lambda out: pq.write_table(table, out, compression="zstd"))
+
+
+def _write_pair(out: Path, effects: pa.Table, track_path: Path, movements: pa.Table) -> None:
+    """Finish both files before publication, even across different volumes."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    track_path.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(dir=out.parent) as first,
+          tempfile.TemporaryDirectory(dir=track_path.parent) as second):
+        staged = Path(first) / "effects"
+        staged_tracks = Path(second) / "tracks"
+        _write_table(staged, effects)
+        _write_table(staged_tracks, movements)
+        # Keep a sibling backup outside the temporary directories so even a
+        # failed rollback leaves a recoverable copy.
+        backup = Path(first).with_suffix(".previous")
+        had_output = out.exists()
+        if had_output:
+            try:
+                os.link(out, backup)
+            except OSError:
+                # FAT and some network volumes do not support hard links.
+                with out.open("rb") as source:
+                    atomic_write_file(backup, lambda dest: shutil.copyfileobj(source, dest))
+        try:
+            os.replace(staged, out)
+        except BaseException:
+            if had_output:
+                backup.unlink()
+            raise
+        try:
+            os.replace(staged_tracks, track_path)
+        except BaseException:
+            if had_output:
+                try:
+                    os.replace(backup, out)
+                except OSError:
+                    print(f"FAILED: restore the previous effects file from {backup}", file=sys.stderr)
+                    raise
+            else:
+                out.unlink()
+            raise
+        if had_output:
+            try:
+                backup.unlink()
+            except OSError as exc:
+                print(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--export", type=Path, required=True,
@@ -267,11 +320,18 @@ def main(argv=None) -> int:
     ap.add_argument("--tracks", type=Path, help="also write actor_tracks.parquet here")
     args = ap.parse_args(argv)
     outputs = [args.out, *([args.tracks] if args.tracks else [])]
-    # Only the inputs: a previous output inside the export directory is replaced.
-    inputs = [args.export / name for name in ("actors.parquet", "fields.parquet", "manifest.json")]
+    # Reserve even optional export tables while allowing derived files to be regenerated.
+    inputs = [*export_inputs(args.export), Path(__file__)]
     try:
         for i, out in enumerate(outputs):
             refuse_input_path(out, inputs + outputs[:i])
+            if out.is_symlink() or (out.exists() and not out.is_file()):
+                raise ValueError(f"output must be a regular file: {out}")
+            target = out.resolve()
+            if any(path.resolve() in target.parents for path in inputs + outputs[:i]):
+                raise ValueError(f"output lies under a reserved file: {out}")
+            if any(target in path.resolve().parents for path in outputs[:i]):
+                raise ValueError("one output cannot contain the other")
     except ValueError as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
@@ -279,7 +339,12 @@ def main(argv=None) -> int:
     rows, tally = build_with_tally(args.export)
     cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
     table = pa.Table.from_pydict(cols, schema=SCHEMA)
-    atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
+    if args.tracks:
+        track_rows, untyped = tracks(args.export)
+        track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
+        _write_pair(args.out, table, args.tracks, track_table)
+    else:
+        _write_table(args.out, table)
 
     by_type = Counter(r["effect_type"] for r in rows)
     by_kind = Counter(r["actor_kind"] for r in rows)
@@ -295,9 +360,6 @@ def main(argv=None) -> int:
     print(f"  {'':12s} ({tally['went_dormant']} instance(s) went dormant at "
           f"some point, open-ended or not)")
     if args.tracks:
-        track_rows, untyped = tracks(args.export)
-        table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
-        atomic_write_file(args.tracks, lambda out: pq.write_table(table, out, compression="zstd"))
         print(f"wrote {args.tracks} ({len(track_rows)} track rows)")
         for field in TRACK_FIELDS:
             source = field.split(".", 1)[0]

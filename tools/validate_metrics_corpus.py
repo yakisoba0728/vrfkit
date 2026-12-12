@@ -7,8 +7,8 @@ metrics.json under VRFKIT_VALPLAY_DIR, then diffs them section by section: a
 section EXACT on one replay and different on ten is not EXACT, it is lucky.
 Nothing under valplay/ is written; outputs go to out/xval/<id>/ and
 out/xval_bundle/<id>/, and the sections exact on every replay to
-out/xval_summary.json, which `--expect-exact` reads back to fail a run where
-one of them no longer is.
+out/xval_summary.json. Pin a separate copy outside the work directories
+and pass it to `--expect-exact` to detect regressions.
 
 Usage:
     python tools/validate_metrics_corpus.py [--limit N] [--only <id>]
@@ -76,6 +76,23 @@ def failures(results: list[dict]) -> list[str]:
             for r in results if r["stage"] != "ok"]
 
 
+def work_dirs(replay_id: str) -> tuple[Path, Path]:
+    out = REPO / "out"
+    return out / "xval" / replay_id, out / "xval_bundle" / replay_id
+
+
+def protect_expected(pinned: Path, summary: Path, ids: list[str]) -> None:
+    """Keep both the pinned file and its directory entry out of worker cleanup."""
+    paths = {pinned.resolve(), pinned.parent.resolve() / pinned.name, Path(os.path.abspath(pinned))}
+    if summary.resolve() in paths:
+        raise ValueError("pinned file aliases the output summary; use a separate copy")
+    for replay_id in ids:
+        for directory in work_dirs(replay_id):
+            root = directory.resolve()
+            if any(path.is_relative_to(root) for path in paths):
+                raise ValueError(f"pinned file is inside a work directory: {directory}")
+
+
 def process(replay_id: str) -> dict:
     """Export, adapt and compute metrics for one replay. Returns a result dict."""
     t0 = time.time()
@@ -95,15 +112,12 @@ def process(replay_id: str) -> dict:
     if not isinstance(ref, dict):
         return {"id": replay_id, "stage": "input", "error": "reference is not an object"}
 
-    export_root = REPO / "out" / "xval"
-    bundle_parent = REPO / "out" / "xval_bundle"
-    export_dir = export_root / replay_id
-    bundle_root = bundle_parent / replay_id
+    export_dir, bundle_root = work_dirs(replay_id)
     try:
-        require_descendant(export_dir, export_root)
-        require_descendant(bundle_root, bundle_parent)
-        fresh_dir(export_dir, export_root)
-        fresh_dir(bundle_root, bundle_parent)
+        require_descendant(export_dir, export_dir.parent)
+        require_descendant(bundle_root, bundle_root.parent)
+        fresh_dir(export_dir, export_dir.parent)
+        fresh_dir(bundle_root, bundle_root.parent)
     except (OSError, ValueError) as exc:
         return {"id": replay_id, "stage": "input", "error": str(exc)}
 
@@ -111,7 +125,8 @@ def process(replay_id: str) -> dict:
     if ours is None:
         return {"id": replay_id, "stage": stage, "error": error}
     sections = sorted((set(ours) | set(ref)) - NON_METRIC_KEYS)
-    status = {s: ("EXACT" if ours.get(s) == ref.get(s) else "differs") for s in sections}
+    status = {s: ("EXACT" if s in ours and s in ref and ours[s] == ref[s] else "differs")
+              for s in sections}
     return {
         "id": replay_id,
         "stage": "ok",
@@ -127,28 +142,38 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=3,
                     help="parallel replays; each uses ~2 GB, so keep it small")
     ap.add_argument("--expect-exact", type=Path, default=None,
-                    help="a JSON with an always_exact list (a pinned xval_summary.json): "
+                    help="a separate pinned JSON with an always_exact list: "
                          "fail when one of its sections is not EXACT on every replay")
     args = ap.parse_args()
 
-    expected = []
-    if args.expect_exact:
-        try:
-            expected = json.loads(args.expect_exact.read_text(encoding="utf-8"))["always_exact"]
-            if not isinstance(expected, list):
-                raise TypeError("always_exact is not a list")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"--expect-exact {args.expect_exact}: {exc!r}", file=sys.stderr)
-            return 2
-    if cmb.sc.no_exe(VRFKIT):
-        return 2
-
-    ids = args.only or discover()
+    # Resolve duplicate selections before --limit and before any workers start.
+    unique = {}
+    for replay_id in args.only or discover():
+        unique.setdefault(os.path.normcase(replay_id), replay_id)
+    ids = list(unique.values())
     if args.limit:
         ids = ids[: args.limit]
     if not ids:
         print("no replays with both a reference bundle and a source .vrf",
               file=sys.stderr)
+        return 2
+
+    for replay_id in ids:
+        if not REPLAY_ID_RE.fullmatch(replay_id):
+            print(f"invalid replay id: {replay_id!r}", file=sys.stderr)
+            return 2
+    summary = REPO / "out" / "xval_summary.json"
+    expected = []
+    if args.expect_exact:
+        try:
+            protect_expected(args.expect_exact, summary, ids)
+            expected = json.loads(args.expect_exact.read_text(encoding="utf-8"))["always_exact"]
+            if not isinstance(expected, list) or not all(isinstance(s, str) for s in expected):
+                raise TypeError("always_exact must be a list of section names")
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            print(f"--expect-exact {args.expect_exact}: {exc!r}", file=sys.stderr)
+            return 2
+    if cmb.sc.no_exe(VRFKIT):
         return 2
 
     print(f"cross-validating {len(ids)} replays with {args.jobs} workers")
@@ -197,7 +222,6 @@ def main() -> int:
         print("  NOTE: 'ALL' is one replay here; that is the single-replay "
               "claim this run was supposed to generalise.")
 
-    summary = REPO / "out" / "xval_summary.json"
     atomic_write_text(summary, json.dumps(
         {"replays": order, "always_exact": always}, indent=1))
     print(f"\nwrote {summary}")

@@ -146,6 +146,32 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(counts["child Rewards rows"], 0)
         self.assertEqual(counts["parent leaves without a child row"], 9)
 
+    def test_sparse_growth_and_truncation_do_not_invent_lives_or_zero_credits(self):
+        rows, counts, problems = self.build([
+            rewards_window(10, 1, []), rewards_window(20, 0, []),
+            rewards_window(30, 3, [(1, element("WinRound", 1, 3000))]),
+            end_of_round(40, 800), money(40, 3800), rewards_window(50, 0, [])])
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["slot"], r["end"]) for r in rows], [(1, "ended by truncation")])
+        self.assertEqual(counts["unobserved slots truncated"], 3)
+        self.assertEqual(counts["lives ended by truncation"], 1)
+        self.assertEqual(counts["round ends: unobserved reward slots"], 1)
+        self.assertEqual(counts["round ends: equal"], 0)
+
+    def test_round_end_without_a_window_is_counted_separately(self):
+        rows, counts, problems = self.build([end_of_round(50, 800), money(50, 800)])
+        self.assertEqual((rows, problems), ([], []))
+        self.assertEqual(counts["round ends"], 1)
+        self.assertEqual(counts["round ends: no TrackedRewards window yet"], 1)
+        self.assertEqual(counts["round ends: equal"], 0)
+
+    def test_same_packet_money_and_truncation_respect_physical_order(self):
+        _, counts, problems = self.build([
+            rewards_window(10, 1, [(0, element("WinRound", 1, 3000))]),
+            money(20, 800), end_of_round(20, 800), money(20, 3800), rewards_window(20, 0, [])])
+        self.assertEqual(problems, [])
+        self.assertEqual(counts["round ends: equal"], 1)
+
     def test_a_money_balance_off_the_rewards_is_unexplained_and_fails_the_run(self):
         out = self.tmp() / "round_rewards.parquet"
         self.write(won_round(money_after=3801))
@@ -193,6 +219,15 @@ class ExtractRoundRewardsTests(TempDirTestCase):
             _, counts, _ = self.build([players_window(10, 4, afk), *won_round(money_after=800)])
             self.assertEqual(counts["round ends: player not connected or AFK"], named)
             self.assertEqual(counts["round ends: unexplained"], 1 - named)
+
+    def test_reassigned_or_removed_viewer_slot_expires_only_at_the_change(self):
+        for length, delta in ((0, {}), (1, {0: {"SubjectUniqueId": "other"}})):
+            history = rr._connection_history([
+                ((20, 2, 4), INFO, length, delta),
+                ((10, 1, 1), INFO, 1, {0: {"SubjectUniqueId": SUBJECT, "bIsAfk": 1}})])
+            self.assertTrue(rr._disconnected_at(history[SUBJECT], (20, 2, 3)))
+            self.assertFalse(rr._disconnected_at(history[SUBJECT], (20, 2, 5)))
+            self.assertFalse(rr._disconnected_at(history["other"], (20, 2, 5)))
 
     def test_a_money_row_written_at_the_round_end_is_not_an_unchanged_balance(self):
         _, counts, _ = self.build([money(10, 3800), *won_round(money_after=3500)])

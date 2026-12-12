@@ -454,16 +454,9 @@ class TransactionalConversionTests(TempDirTestCase):
     def test_conversion_failure_preserves_an_existing_complete_bundle(self):
         root = self.tmp()
         export = write_export(root / "export")
-        (export / "fields.parquet").write_bytes(b"not parquet")
         output = root / "bundle"
-        output.mkdir()
-        for name, content in {
-            "manifest.json": "{\"replay_version\":\"old\"}",
-            "events.ndjson": "{\"type\":\"old\"}\n",
-            "movement.ndjson": "",
-            ".complete": "old marker",
-        }.items():
-            (output / name).write_text(content, encoding="utf-8")
+        bundle.convert(export, output)
+        (export / "fields.parquet").write_bytes(b"not parquet")
         before = self.snapshot(output)
 
         with self.assertRaises(Exception):
@@ -473,6 +466,91 @@ class TransactionalConversionTests(TempDirTestCase):
         self.assertEqual(
             [p for p in root.iterdir() if p.name.startswith(".bundle.")], []
         )
+
+    def test_empty_directory_and_same_replay_can_be_published(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        output.mkdir()
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        bundle.convert(export, output)
+        self.assertEqual(self.snapshot(output), before)
+        self.assertFalse(list(root.glob(".bundle.*")))
+
+    def test_same_filename_different_replay_refused_before_conversion(self):
+        root = self.tmp()
+        export = write_export(root / "export", manifest={"source_file": "match.vrf",
+                                                         "guid": [1, 2, 3, 4]})
+        output = root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        (export / "manifest.json").write_text(
+            json.dumps({"source_file": "match.vrf", "guid": [1, 2, 3, 5]}), encoding="utf-8")
+        with mock.patch.object(bundle, "_convert_into") as convert, self.assertRaises(ValueError):
+            bundle.convert(export, output)
+        convert.assert_not_called()
+        self.assertEqual(self.snapshot(output), before)
+
+    def test_extra_files_and_legacy_or_incomplete_outputs_are_protected(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        for case in ("extra", "nested", "legacy", "foreign", "missing", "malformed"):
+            with self.subTest(case=case):
+                output = root / case
+                bundle.convert(export, output)
+                path = output / "manifest.json"
+                manifest = json.loads(path.read_bytes())
+                if case == "extra":
+                    (output / ".complete").write_bytes(b"marker")
+                elif case == "nested":
+                    (output / "user").mkdir()
+                    (output / "user" / "notes").write_bytes(b"keep")
+                elif case == "legacy":
+                    del manifest["adapter"]["source_key"]
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                elif case == "foreign":
+                    manifest["converter"] = "another-tool"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                elif case == "missing":
+                    (output / "events.ndjson").unlink()
+                else:
+                    path.write_bytes(b"invalid json")
+                before = self.snapshot(output)
+                with self.assertRaisesRegex(ValueError, "new -o"):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+
+    def test_file_added_during_conversion_rolls_back_the_entire_bundle(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+
+        def add_note(*args, **kwargs):
+            (output / "notes.txt").write_bytes(b"keep")
+
+        with (mock.patch.object(bundle, "_convert_into", side_effect=add_note),
+              self.assertRaises(ValueError)):
+            bundle.convert(export, output)
+        self.assertEqual(self.snapshot(output), {**before, "notes.txt": b"keep"})
+        self.assertFalse(list(root.glob(".bundle.*")))
+
+    def test_link_to_an_empty_directory_is_not_replaced(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        target = root / "target"
+        target.mkdir()
+        output = root / "bundle"
+        try:
+            output.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaises(ValueError):
+            bundle.convert(export, output)
+        self.assertTrue(output.is_symlink())
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_success_never_modifies_the_source_manifest(self):
         root = self.tmp()
@@ -512,26 +590,24 @@ class TransactionalConversionTests(TempDirTestCase):
         root = self.tmp()
         staging = root / ".bundle.staging"
         output = root / "bundle"
+        export = write_export(root / "export")
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        key = json.loads(before["manifest.json"])["adapter"]["source_key"]
         staging.mkdir()
-        output.mkdir()
         (staging / "manifest.json").write_text("new", encoding="utf-8")
-        (output / "manifest.json").write_text("old", encoding="utf-8")
-
-        def fail_cleanup(path, parent):
-            raise OSError(f"cannot remove {path} under {parent}")
 
         stderr = io.StringIO()
-        with mock.patch.object(bundle, "remove_tree", fail_cleanup), contextlib.redirect_stderr(stderr):
-            bundle._publish_bundle(staging, output)
+        with (mock.patch.object(bundle, "_remove_old_bundle", side_effect=OSError("busy")),
+              contextlib.redirect_stderr(stderr)):
+            bundle._publish_bundle(staging, output, key)
 
         self.assertEqual(
             (output / "manifest.json").read_text(encoding="utf-8"), "new"
         )
         backups = list(root.glob(".bundle.backup.*"))
         self.assertEqual(len(backups), 1, backups)
-        self.assertEqual(
-            (backups[0] / "manifest.json").read_text(encoding="utf-8"), "old"
-        )
+        self.assertEqual(self.snapshot(backups[0]), before)
         self.assertIn("backup", stderr.getvalue().lower())
 
 
@@ -544,7 +620,20 @@ class DefaultOutputTests(TempDirTestCase):
               mock.patch.object(bundle.gc, "disable"),
               mock.patch.object(bundle, "convert") as convert):
             bundle.main()
-        self.assertEqual(convert.call_args.args[1].name, "match")
+        self.assertRegex(convert.call_args.args[1].name, r"^match-[0-9a-f]{12}$")
+
+    def test_same_stem_different_sources_have_distinct_stable_names(self):
+        tmp = self.tmp()
+        first = {"source_file": "one/match.vrf", "elapsed_ms": 100}
+        second = {"source_file": "two/match.vrf", "elapsed_ms": 100}
+        name = bundle._default_output(tmp, first)
+        self.assertNotEqual(name, bundle._default_output(tmp, second))
+        self.assertEqual(name, bundle._default_output(tmp, dict(first, elapsed_ms=200)))
+        self.assertNotEqual(name, bundle._default_output(tmp / "other", first))
+        for source in ("..", "../D:unsafe.vrf", r"..\..\E:other.vrf"):
+            path = bundle._default_output(tmp, {"source_file": source})
+            self.assertEqual(path.parent, name.parent)
+            self.assertNotIn(":", path.name)
 
 
 class ShotEventTests(unittest.TestCase):

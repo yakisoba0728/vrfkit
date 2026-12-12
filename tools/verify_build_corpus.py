@@ -240,6 +240,27 @@ def summarize(rows):
     return dict(sorted(builds.items()))
 
 
+def _new_path(parser, path):
+    # Check the canonical name too: missing/../existing can fail exists()
+    # until the parent is created, then alias a replay or the executable.
+    resolved = path.resolve()
+    if (path.is_symlink() or resolved.exists() or resolved.is_symlink()
+            or any(parent.exists() and not parent.is_dir() for parent in resolved.parents)):
+        parser.error("work directory and report must be new paths")
+    return resolved
+
+
+def _check_report_location(parser, work, report):
+    if work.is_relative_to(report):
+        parser.error("report cannot be the work directory or its ancestor")
+    if report.is_relative_to(work):
+        # Reserve all replay subtrees before hashing. Ordinary report names
+        # inside the work directory remain valid. Include Windows aliases.
+        first = report.relative_to(work).parts[0].partition(":")[0].rstrip(". ").casefold()
+        if first in {"inputs.json", "progress.json"} or re.fullmatch(r"[0-9a-f]{64}", first):
+            parser.error("report conflicts with a reserved work path")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
@@ -253,13 +274,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.jobs < 1 or not args.exe.is_file() or any(not p.is_dir() for p in args.corpus):
         parser.error("positive jobs, an executable and existing corpus directories are required")
-    if args.work_dir.exists() or args.output.exists():
-        parser.error("work directory and report must be new paths")
-    args.work_dir.mkdir(parents=True)
+    if not args.evidence.is_file():
+        parser.error("an existing evidence file is required")
+    args.work_dir = _new_path(parser, args.work_dir)
+    args.output = _new_path(parser, args.output)
+    _check_report_location(parser, args.work_dir, args.output)
     files = sorted({p.resolve() for root in args.corpus for p in find_replays(root, True)})
     if not files:
         parser.error("no replay files found")
     specifications = json.loads(args.evidence.read_text(encoding="utf-8"))
+    args.work_dir.mkdir(parents=True)
     unique = {}
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for path, digest in zip(files, pool.map(sha256_file, files)):
@@ -303,6 +327,9 @@ def main(argv=None):
               "builds": builds, "build_errors": build_errors,
               "failures": [{"sha256": row["sha256"], "branch": row["branch"], "errors": row["failures"]}
                            for row in rows if row["failures"]]}
+    # An audit can run for hours. Refuse a report occupied during that time.
+    if _new_path(parser, args.output) != args.output:
+        parser.error("report path changed during verification")
     atomic_write_text(args.output, json.dumps(report, indent=2) + "\n")
     return int(changed or bool(report["failures"]) or bool(build_errors))
 

@@ -21,7 +21,7 @@ from wire_bits import read_parquet
 
 ACTOR_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
                  "event", "class_path")
-FIELD_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
+FIELD_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
                  "group_path", "field_name", "value_i64")
 UNRESOLVED_REASONS = (
     "channel_reused_without_close", "same_packet_channel_reopen_ambiguous",
@@ -107,8 +107,8 @@ def build(export_dir: Path) -> dict:
                    and _position(row) >= start
                    and (end is None or _position(row) <= end)
                    and (evidence_end is None or _position(row) < evidence_end)]
-        related = [row for row in bounded if row.get("group_path") == open_row["class_path"]]
-        mismatched = [row for row in bounded if row.get("group_path") != open_row["class_path"]]
+        related = [row for row in bounded if row["object_net_guid"] is None
+                   and row.get("group_path") == open_row["class_path"]]
         owner = _reference(related, "Owner")
         instigator = _reference(related, "Instigator")
         player_refs = {ref["net_guid"] for ref in (owner, instigator)
@@ -118,7 +118,7 @@ def build(export_dir: Path) -> dict:
             unresolved.append("channel_reused_without_close")
         if open_row.get("same_packet_reopen"):
             unresolved.append("same_packet_channel_reopen_ambiguous")
-        if mismatched:
+        if len(related) != len(bounded):
             unresolved.append("component_reference_rows_ignored")
         if any(ref["net_guid"] in conflicting_player_guids
                for ref in (owner, instigator) if ref["net_guid"] is not None):
@@ -188,7 +188,8 @@ def build(export_dir: Path) -> dict:
                     ]
                 ))
             if previous is not None:
-                previous["same_packet_reopen"] = same_packet
+                # Reuse can be ambiguous at either end of this instance.
+                previous["same_packet_reopen"] |= same_packet
                 finish(previous, None, True, _position(row))
             if classification:
                 open_instances[key] = {**row, "classification": classification,

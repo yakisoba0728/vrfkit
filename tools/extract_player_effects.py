@@ -5,21 +5,27 @@ The player-body distinction: only a SpawnedCharacter value proves a player
 target (player_identity.py). Every
 observation is kept, blinds on non-player actors included. These are
 replicated updates and RPC observations, not hit counts, cast attribution or
-effect intervals; checkpoint snapshots are excluded.
+effect intervals; checkpoint snapshots are excluded. blind_coverage_counts
+checks each ActiveBlinds parent against its emitted children. Re-export if
+missing_or_partial is nonzero. Unknown means the evidence was insufficient.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from collections import Counter
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from atomic_io import run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
+import validate_ability_array_evidence as arrays
 from wire_bits import load_net_guids, read_parquet
 
 
-BLIND_GROUP = "/Script/ShooterGame.BlindManagerComponent"
+BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
 EFFECT_GROUP = "/Script/ShooterGame.EffectManagerComponent_ClassNetCache"
 RPC_KINDS = {
     "MulticastPlayContinuousEffect": "continuous_start",
@@ -28,6 +34,31 @@ RPC_KINDS = {
 COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
            "object_net_guid", "group_path", "field_name", "value_i64",
            "value_f64", "value_bool", "value_str"]
+EVIDENCE_COLUMNS = ["handle", "compatible_checksum", "bit_count", "raw_bits"]
+
+
+def blind_coverage(parent: dict, children: list[dict]) -> str:
+    """Classify one delta without inferring missing records or their targets."""
+    if (parent.get("compatible_checksum") != BLIND_CHECKSUM
+            or parent.get("handle") != 2 or parent.get("bit_count") is None
+            or parent.get("raw_bits") is None):
+        return "unknown"
+    try:
+        _, _, expected = arrays.inspect(parent, arrays.ROUTES[arrays.BLINDS])
+    except ValueError:
+        return "unknown"
+    if len(expected) != len(children):
+        return "missing_or_partial"
+    if not expected:
+        return "empty_delta"
+    if any(child["raw_bits"] is None or child["bit_count"] is None
+           or child["handle"] is None for child in children):
+        return "unknown"
+    try:
+        arrays.compare_children(parent, expected, children)
+    except ValueError:
+        return "missing_or_partial"
+    return "verified"
 
 
 def build(export_dir: Path) -> dict:
@@ -36,11 +67,17 @@ def build(export_dir: Path) -> dict:
     players = bodies.subjects
     conflicts = bodies.conflicts
     paths = load_net_guids(export_dir, "path")
-    fields = read_parquet(export_dir / "fields.parquet", columns=COLUMNS,
+    path = export_dir / "fields.parquet"
+    # Older exports may have only the typed columns.
+    available = pq.read_schema(path).names
+    columns = COLUMNS + EVIDENCE_COLUMNS if set(EVIDENCE_COLUMNS) <= set(available) else COLUMNS
+    fields = read_parquet(path, columns=columns,
                            filters=[("group_path", "in", [BLIND_GROUP, EFFECT_GROUP])])
     records = []
     pending = None
     tally = Counter()
+    coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown"), 0)
+    children = []
 
     def finish() -> None:
         nonlocal pending
@@ -72,12 +109,22 @@ def build(export_dir: Path) -> dict:
         for row in batch.to_pylist():
             name = row["field_name"] or ""
             context = {key: row[key] for key in COLUMNS[:6]}
+            blind_child = name.startswith("ActiveBlinds[") and "]." in name
+            # Orphan rows remain observations for their original target. Never
+            # borrow them to satisfy a parent in another packet or on another actor.
+            if children and (any(children[0][k] != v for k, v in context.items())
+                             or (name != BLIND_PARENT and not blind_child)):
+                tally["blind_orphan_child_rows"] += len(children)
+                children.clear()
             if row["group_path"] == BLIND_GROUP:
-                if not name.startswith("ActiveBlinds[") or "]." not in name:
+                if not blind_child:
                     finish()
-                    if name == "ActiveBlinds":
+                    if name == BLIND_PARENT:
                         tally["blind_parent_rows"] += 1
+                        coverage[blind_coverage(row, children)] += 1
+                        children.clear()
                     continue
+                children.append(row)
                 prefix, member = name.split("].", 1)
                 kind, source = "blind_update", prefix + "]"
             else:
@@ -105,11 +152,12 @@ def build(export_dir: Path) -> dict:
                 pending["untyped_members"].append(member)
                 tally["untyped_members"] += 1
     finish()
+    tally["blind_orphan_child_rows"] += len(children)
     counters = ["blind_update", "continuous_start", "continuous_stop",
                 "player_blind_update", "player_continuous_start", "player_continuous_stop",
                 "player_body_via_non_final_spawned_character",
                 "unconfirmed_target_observations", "blind_parent_rows", "other_effect_rows",
-                "same_packet_parameter_restarts", "untyped_members"]
+                "same_packet_parameter_restarts", "untyped_members", "blind_orphan_child_rows"]
     return {
         "schema_version": 1,
         "source": str(export_dir.resolve()),
@@ -119,13 +167,21 @@ def build(export_dir: Path) -> dict:
                    "blind_coverage": ("children_observed" if tally["blind_update"] else
                                       "parents_without_children" if tally["blind_parent_rows"] else
                                       "no_rows"),
+                   "blind_coverage_counts": coverage,
                    "conflicting_manifest_character_guids": len(conflicts),
                    "player_identity": bodies.counts},
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    return run_json_cli(__doc__, build, lambda d, out: [json.dumps(d["totals"], sort_keys=True)],
+    def summary(doc, out):
+        totals = doc["totals"]
+        if totals["blind_coverage_counts"]["missing_or_partial"] or totals["blind_orphan_child_rows"]:
+            print("WARNING: incomplete or inconsistent ActiveBlinds evidence. "
+                  "Re-export before interpreting blind counts.", file=sys.stderr)
+        return [json.dumps(totals, sort_keys=True)]
+
+    return run_json_cli(__doc__, build, summary,
                         argv, sources=[Path(__file__)], indent=2, allow_nan=False)
 
 

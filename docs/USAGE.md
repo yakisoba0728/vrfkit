@@ -821,7 +821,7 @@ the list. `check_docs.py` checks both figures.
 | Script | What it watches |
 |---|---|
 | `validate_corpus.py` | Framing (preserved corpus, top level; `--recursive` for subdirectories), and every replay that still skips bits, most first |
-| `validate_metrics_corpus.py` | Metrics pipeline passes; `--expect-exact FILE` fails a run whose summary differs from a pinned one |
+| `validate_metrics_corpus.py` | Pin a copy outside the work folders and `out/xval_summary.json`. With `--expect-exact FILE`, every pinned section must still match on every replay. |
 | `check_corpus_baseline.py` | Per-build corpus baseline |
 | `check_export_baseline.py` | Export counters + per-file rows/bytes/SHA-256 content identity, and the `Sink tally` fields against the `fields.parquet` rows; with `--checkpoints`, also every checkpoint GUID path against the main stream's own declaration of that GUID ([method](CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream)) |
 | `check_baseline_schemas.py` | All committed baseline schemas, measured SHA-256 hashes, and cross-file replay/counter/table identities. |
@@ -1043,6 +1043,12 @@ python tools/to_valplay_bundle.py <export_dir> -o <bundle_dir>
 python "<valplay>/pipeline/metrics/compute_metrics.py" <bundle_dir> -o metrics.json
 ```
 
+Without `-o`, the adapter uses `out/valplay_bundle/<stem>-<12 hex digits>`.
+The suffix comes from the replay metadata. Minimal exports without identifiers
+also use the export directory. Regeneration requires an empty directory or
+the three generated files with the same `adapter.source_key`. Choose a new
+output directory for legacy bundles or directories containing extra files.
+
 **The slowest stage is valplay's `compute_metrics.py`; the slowest one
 vrfkit owns is `to_valplay_bundle.py`.** On `02d4d478`, three sequential runs
 each: `vrfkit export` 0.84 s, `to_valplay_bundle.py` 6.02 s, `compute_metrics.py`
@@ -1064,6 +1070,13 @@ controlled camera, drone or targeting form does not become a player through
 possession, ownership or its own `PlayerState`. Missing/conflicting identities
 remain explicit. Non-player observations stay in the output, preserving flash
 source evidence even when no player was affected.
+
+`totals.blind_coverage` retains the original presence indicator. Check
+`totals.blind_coverage_counts` for the per-parent breakdown. A `verified`
+delta matches its emitted children, `empty_delta` requires none, and
+`unknown` means insufficient raw or schema evidence. Re-export if
+`missing_or_partial` or `totals.blind_orphan_child_rows` is nonzero.
+An unverified zero does not establish that a player was never blinded.
 
 Totals count observations, not unique hits. Array re-replication is retained;
 there is no inferred cast attribution, explosion timing or start/stop interval
@@ -1218,7 +1231,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-914 Rust tests (Windows), 913 Rust tests (non-Windows), and 1240 Python tests.
+914 Rust tests (Windows), 913 Rust tests (non-Windows), and 1279 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

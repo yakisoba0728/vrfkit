@@ -19,10 +19,12 @@ from __future__ import annotations
 import argparse
 import base64
 import gc
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import struct as _struct
 import sys
 import tempfile
@@ -1255,6 +1257,8 @@ def _normalize_rpc_param(rpc_name: str, param: str, value, is_raw: bool,
 #: not that (valplay matches exact types and ignores unknown keys), nor is a
 #: removed `losses` key (valplay forwards `losses` without reading its keys).
 BUNDLE_SCHEMA_VERSION = 2
+BUNDLE_CONVERTER = "vrfkit/tools/to_valplay_bundle.py"
+BUNDLE_FILES = ("manifest.json", "events.ndjson", "movement.ndjson")
 
 
 def _upstream_row_check(declared, observed) -> dict:
@@ -1308,7 +1312,7 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
         "replay_changelist": manifest.get("replay_changelist", 0),
         "source_file": manifest.get("source_file", ""),
         "source_size_bytes": manifest.get("source_size_bytes"),
-        "converter": "vrfkit/tools/to_valplay_bundle.py",
+        "converter": BUNDLE_CONVERTER,
         "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
         "quality": quality if isinstance(quality, dict) else None,
         "net_field_export_groups": groups if isinstance(groups, list) else None,
@@ -1976,10 +1980,10 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
 # ---------------------------------------------------------------------------
 # Main conversion
 # ---------------------------------------------------------------------------
-def _convert_into(export_dir: Path, output_dir: Path, *, verbose: bool = False):
+def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
+                  source_key: str, *, verbose: bool = False):
     """Read vrfkit Parquet export and write valplay-compatible bundle."""
     tally = _Tally()
-    manifest = json.loads((export_dir / "manifest.json").read_text(encoding='utf-8'))
     upstream_quality = manifest.get("quality")
     if not isinstance(upstream_quality, dict):
         # Published as `"quality": null` ("nobody counted"), never a zero.
@@ -2065,6 +2069,7 @@ def _convert_into(export_dir: Path, output_dir: Path, *, verbose: bool = False):
 
     adapter_accounting = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
+        "source_key": source_key,
         "events_written": events_written,
         "events_time_ms_regressions": time_ms_regressions,
         "movement_rows_read": movement_rows_read,
@@ -2102,8 +2107,44 @@ def _print_summary(output_dir: Path, result: dict) -> None:
         print(line)
 
 
+def _source_key(export_dir: Path, manifest: dict) -> str:
+    """Stable across re-exports. Ignore run timings and adapter diagnostics."""
+    identity = {key: manifest.get(key) for key in (
+        "source_file", "source_size_bytes", "replay_build", "duration_ms",
+        "timestamp_ticks", "guid",
+    )}
+    # Old/minimal exports can lack the replay identifiers. Scope those to
+    # their export path without copying that path into the bundle.
+    if not identity["timestamp_ticks"] and not any(identity["guid"] or ()):
+        identity["export_dir"] = str(export_dir)
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _default_output(export_dir: Path, manifest: dict) -> Path:
+    source = manifest.get("source_file")
+    stem = PureWindowsPath(source).stem if source else export_dir.name
+    # A manifest can contain a drive-qualified leaf even after taking the
+    # stem. Keep the generated name a single relative component on both OSes.
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(". ")
+    name = f"{stem or 'replay'}-{_source_key(export_dir, manifest)[:12]}"
+    return Path(__file__).resolve().parent.parent / "out" / "valplay_bundle" / name
+
+
+def _reject_link(output_dir: Path) -> None:
+    try:
+        info = output_dir.lstat()
+    except FileNotFoundError:
+        return
+    # Path.is_junction is unavailable before Python 3.12.
+    if stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    ):
+        raise ValueError(f"refusing linked bundle directory: {output_dir}")
+
+
 def _validate_separate_trees(export_dir: Path, output_dir: Path) -> tuple[Path, Path]:
     """Reject equal, nested, and aliased input/output trees before any write."""
+    _reject_link(output_dir)
     source = export_dir.resolve()
     destination = output_dir.resolve()
     # is_relative_to holds for equal paths too.
@@ -2114,7 +2155,44 @@ def _validate_separate_trees(export_dir: Path, output_dir: Path) -> tuple[Path, 
     return source, destination
 
 
-def _publish_bundle(staging: Path, output_dir: Path) -> None:
+def _check_destination(output_dir: Path, source_key: str) -> None:
+    """Allow an empty directory or exactly this adapter's same-source files."""
+    _reject_link(output_dir)
+    if not output_dir.exists():
+        return
+    error = f"refusing to replace unrelated or modified bundle: {output_dir}. Choose a new -o path"
+    if not output_dir.is_dir():
+        raise ValueError(error)
+    names = set()
+    for item in output_dir.iterdir():
+        if item.name not in BUNDLE_FILES or item.is_symlink() or not item.is_file():
+            raise ValueError(error)
+        names.add(item.name)
+    if not names:
+        return
+    if names != set(BUNDLE_FILES):
+        raise ValueError(error)
+    try:
+        previous = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if not (isinstance(previous, dict)
+            and previous.get("converter") == BUNDLE_CONVERTER
+            and previous.get("bundle_schema_version") == BUNDLE_SCHEMA_VERSION
+            and isinstance(previous.get("adapter"), dict)
+            and previous["adapter"].get("source_key") == source_key):
+        raise ValueError(error)
+
+
+def _remove_old_bundle(backup: Path) -> None:
+    # Never recursively remove a formerly user-visible directory. Any late
+    # additions survive and rmdir reports the leftover backup.
+    for name in BUNDLE_FILES:
+        (backup / name).unlink(missing_ok=True)
+    backup.rmdir()
+
+
+def _publish_bundle(staging: Path, output_dir: Path, source_key: str) -> None:
     """Publish a verified staged bundle, rolling back an existing bundle."""
     parent = output_dir.parent.resolve()
     require_descendant(staging, parent)
@@ -2124,17 +2202,21 @@ def _publish_bundle(staging: Path, output_dir: Path) -> None:
     backup.rmdir()
     moved_old = False
     try:
+        _reject_link(output_dir)
         if output_dir.exists():
             os.replace(output_dir, backup)
             moved_old = True
+            # Conversion can take minutes. Recheck the exact tree moved
+            # aside, rolling it back if its contents changed meanwhile.
+            _check_destination(backup, source_key)
         os.replace(staging, output_dir)
     except BaseException:
         if moved_old and backup.exists() and not output_dir.exists():
             os.replace(backup, output_dir)
         raise
-    if backup.exists():
+    if moved_old:
         try:
-            remove_tree(backup, parent)
+            _remove_old_bundle(backup)
         except OSError as exc:
             # Past the commit point, failure would be false and invite a retry
             # over the new bundle; the old one is left recoverable.
@@ -2155,13 +2237,16 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
         if not (export_dir / name).is_file():
             raise FileNotFoundError(f"{name} not found in {export_dir}")
 
+    manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+    source_key = _source_key(export_dir, manifest)
+    _check_destination(output_dir, source_key)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     parent = output_dir.parent.resolve()
     require_descendant(output_dir, parent)
     staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=parent))
     try:
-        result = _convert_into(export_dir, staging, verbose=verbose)
-        _publish_bundle(staging, output_dir)
+        result = _convert_into(export_dir, staging, manifest, source_key, verbose=verbose)
+        _publish_bundle(staging, output_dir, source_key)
     except BaseException:
         if staging.exists():
             remove_tree(staging, parent)
@@ -2184,19 +2269,17 @@ def main():
     parser.add_argument("export_dir", type=Path,
                         help="vrfkit export directory")
     parser.add_argument("-o", "--output", type=Path, default=None,
-                        help="Output bundle directory (default: out/valplay_bundle/<stem>)")
+                        help="Output directory (default: out/valplay_bundle/<stem>-<source key>)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Print progress messages")
     args = parser.parse_args()
 
     export_dir = args.export_dir.resolve()
     if args.output:
-        output_dir = args.output.resolve()
+        output_dir = args.output
     else:
         manifest = json.loads((export_dir / "manifest.json").read_text(encoding='utf-8'))
-        source = manifest.get("source_file")
-        stem = PureWindowsPath(source).stem if source else export_dir.name
-        output_dir = Path(__file__).resolve().parent.parent / "out" / "valplay_bundle" / stem
+        output_dir = _default_output(export_dir, manifest)
 
     convert(export_dir, output_dir, verbose=args.verbose)
 

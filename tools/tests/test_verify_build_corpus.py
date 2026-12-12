@@ -468,6 +468,60 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertEqual(self.output.read_text(encoding="utf-8"), "keep me")
 
+    def test_reserved_paths_are_rejected_before_hashing_or_writing(self):
+        work = self.root / "work"
+        digest = "ab" * 32
+        for path in (work, work / "inputs.json", work / "PROGRESS.JSON",
+                     work / "sub" / ".." / "Inputs.json", work / "progress.json" / "report",
+                     work / digest, work / digest.upper() / "export" / "manifest.json"):
+            with self.subTest(path=path), patch.object(audit, "sha256_file") as hash_file:
+                self.args[-1] = str(path)
+                with self.assertRaises(SystemExit) as raised:
+                    audit.main(self.args)
+                self.assertEqual(raised.exception.code, 2)
+                hash_file.assert_not_called()
+                self.assertFalse(work.exists())
+        self.args[-1] = str(work)
+        self.args[self.args.index("--work-dir") + 1] = str(work / "nested")
+        with self.assertRaises(SystemExit):
+            audit.main(self.args)
+        self.assertFalse(work.exists())
+
+    def test_report_cannot_alias_inputs_through_a_missing_parent(self):
+        evidence = self.root / "evidence.json"
+        evidence.write_bytes(b"{}")
+        for path in (self.exe, evidence, self.corpus / "a.vrf"):
+            with self.subTest(path=path):
+                before = path.read_bytes()
+                self.args[-1] = str(path.parent / "missing" / ".." / path.name)
+                with self.assertRaises(SystemExit) as raised:
+                    audit.main(self.args + ["--evidence", str(evidence)])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((self.root / "work").exists())
+
+    def test_ordinary_report_inside_work_does_not_replace_private_files(self):
+        work = self.root / "work"
+        self.output = work / "report.json"
+        self.args[-1] = str(self.output)
+        code, report = self.run_command()
+        self.assertEqual(code, 0)
+        self.assertIn("provenance", report)
+        for name in ("inputs.json", "progress.json"):
+            self.assertNotIn("provenance", json.loads((work / name).read_bytes()))
+
+    def test_report_created_during_audit_is_preserved(self):
+        real_write = audit.atomic_write_text
+
+        def write(path, text):
+            if path.name == "progress.json":
+                self.output.write_bytes(b"keep")
+            real_write(path, text)
+
+        with patch.object(audit, "atomic_write_text", side_effect=write), self.assertRaises(SystemExit):
+            self.run_command()
+        self.assertEqual(self.output.read_bytes(), b"keep")
+
     def test_empty_corpus_is_an_error(self):
         empty = self.root / "empty"
         empty.mkdir()

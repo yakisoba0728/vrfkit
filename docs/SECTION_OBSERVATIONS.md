@@ -26,6 +26,13 @@ measured handle/name/checksum declarations. An observation groups rows by
 time, packet, channel, actor, object, export group and outer RPC handle. That
 is not an RPC invocation ID, so group counts are not unique gameplay actions.
 
+For the Point and Base damage RPCs, the exact manifest builds
+`++Ares-Core+release-13.10` and `++Ares-Core+release-13.11` use
+`LifeChangeEvents` at handle 10 and members 11 through 14. Other builds
+use the legacy parent 9 and members 10 through 13. Both layouts keep
+`DamageTaken` at 0 and require the same checksums. A conflicting declaration
+or wire layout breaks timeline continuity.
+
 `LifeResult` is reported section state. The amount comparison sums section
 deltas in f64, rounds once to f32 and compares exact f32 bits, signed zero
 included (iterative f32 accumulation is reported beside it, never
@@ -54,7 +61,11 @@ physical ordinal. Check `section_state.eligible_for_state_comparison`,
 Parentless RPCs, orphan children, non-health sections and unresolved section
 references are distinguished, and `RespawnNumber`, `VictimRespawnNumber` and
 `LifeChangeEventIndex` stay raw tokens. Counts include every route and zero
-bucket.
+bucket. Both the sections and timeline commands print counts of invalid
+arrays and groups with schema errors. Each entry in `counts.invalid_reasons`
+counts a group once per distinct reason, so these counts can overlap.
+Timeline output keeps these counts under `provenance.raw_observation_counts`
+and preserves the decoder's `array_error` on each affected barrier.
 
 ## Healing
 

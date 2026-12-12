@@ -703,11 +703,12 @@ team wipe after the plant, so the fuse never ran out. `BombEquippable` actors
 open 1,317 times against 1,317 `roundStarted` events -- one bomb per round,
 exactly.
 
-`extract_spike_carrier.py` resolves a carrier for every plant: through the
-whole `SpawnedCharacter` history (`tools/player_identity.py`) it reports
-`NO CARRIER` 0 times on all 1,018 audit exports, and an interval owned through
-a player's earlier pawn carries `carrier_identity_provenance`. A carrier it
-cannot resolve prints `NO CARRIER` rather than a guess.
+The earlier 1,018-export audit resolved all plants using the full
+`SpawnedCharacter` history. The current `extract_spike_carrier.py` also
+splits proxy custody on actor-level `Instigator` changes, clears and closes.
+A later write cannot assign an earlier plant to a player. Ambiguous boundary
+ties report `NO UNAMBIGUOUS CARRIER`. See `carrier_identity_provenance` for
+an interval owned through an earlier pawn.
 
 ## Actor / GUID / structure
 
@@ -781,6 +782,11 @@ min(9000, E + credits of elements with `RewardGrantStrategy` 1):
 | player `ConnectionStatus` 1 or `bIsAfk` on some viewer's slot | 25 |
 | unexplained | 0 |
 | no Money after E | 1 |
+
+The figures above describe the original audit. The current check uses time,
+packet and physical row order at the round-end write. Missing windows and
+unobserved slots are counted separately. Truncating an unseen slot emits no
+reward life. Connection state expires when its viewer slot changes or disappears.
 
 Under the same controls the connection category stays at 20-38, so it does
 not absorb a wrong reading.

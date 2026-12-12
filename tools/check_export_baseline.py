@@ -38,7 +38,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import sha256_file
+from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file
 from wire_bits import read_parquet
 
 REPO = Path(__file__).resolve().parent.parent
@@ -54,13 +54,6 @@ FRAME_SKIP_KEYS = ("external_data_blobs", "external_data_bytes", "game_specific_
 #: `sink` blocks (checkpoint summary keys use `cp_`).
 SINK_TALLY_KEYS = (*sc.MOVEMENT_COUNTERS, "active_blinds_empty_trailers",
                    *sc.FOCUS_PROJECTILES_COUNTERS)
-
-
-PARQUET_FILES = ("fields", "movement", "actors", "net_guids", "events", "partials")
-CHECKPOINT_PARQUET_FILES = (
-    "checkpoint_fields", "checkpoint_actors", "checkpoint_net_guids", "checkpoint_blocks",
-    "checkpoint_guid_entries", "checkpoint_export_groups", "checkpoint_export_fields",
-)
 
 
 def cross_check_identities(counters: dict, parquet: dict) -> list:

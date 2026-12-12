@@ -195,6 +195,7 @@ def build(raw, actor_rows):
             barriers.append({"kind": "schema_invalid" if obs.get("schema_errors") else state["status"],
                 "actor_object": list(scope), "epoch_after": scope_epochs[scope], "origin": origin,
                 "schema_errors": obs.get("schema_errors", []),
+                "array_error": state.get("error"),
                 "raw_lifecycle_tokens": obs.get("raw_lifecycle_tokens", {})})
             continue
         reset = obs["route"] == RESET
@@ -355,7 +356,8 @@ def extract(export):
 def main(argv=None):
     return run_json_cli(__doc__, extract, lambda d, out: [
         f"wrote {out} ({d['packet_counts']['eligible']} packet-eligible, "
-        f"{d['packet_counts']['resolved_from_strict_ineligible']} resolved)"],
+        f"{d['packet_counts']['resolved_from_strict_ineligible']} resolved)",
+        *extract_section_observations.diagnostics(d["provenance"]["raw_observation_counts"])],
         argv, sources=SOURCES, indent=2, sort_keys=True, allow_nan=False)
 
 

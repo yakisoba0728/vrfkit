@@ -3,24 +3,23 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, run_cli
 import extract_player_effects as effects
+from wire_fixtures import FIELD_SCHEMA, array
 
 
 class PlayerEffectTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
-    def export(self, fields, players=None):
+    def export(self, fields, players=None, *, legacy=False):
         if players is None:
             players = [{"character_net_guid": 20, "subject": "target",
                         "possessed_character": 412}]
         (self.root / "manifest.json").write_text(json.dumps({"players": players}),
                                                  encoding="utf-8")
-        schema = pa.schema([(name, pa.string() if name in ("group_path", "field_name", "value_str")
-                             else pa.float64() if name == "value_f64"
-                             else pa.bool_() if name == "value_bool" else pa.int64())
-                            for name in effects.COLUMNS])
+        schema = (pa.schema([FIELD_SCHEMA.field(name) for name in effects.COLUMNS])
+                  if legacy else FIELD_SCHEMA)
         pq.write_table(pa.Table.from_pylist(fields, schema=schema), self.root / "fields.parquet")
         pq.write_table(pa.table({"net_guid": [99],
                                 "path": ["FXC_Wraith_Q_NearsightMissile_Nearsight_C"]}),
@@ -48,6 +47,62 @@ class PlayerEffectTests(TempDirTestCase):
                                (self.blind(20), "children_observed")):
             with self.subTest(expected=expected):
                 self.assertEqual(self.export(rows)["totals"]["blind_coverage"], expected)
+
+    def wire_blind(self):
+        effect = b"\xff" * 8
+        actor = b"\x00"
+        raw, width = array([(0, [(4, 64, effect), (11, 8, actor)])])
+        return [
+            dict(self.row(20, "ActiveBlinds[0].EffectID", -1),
+                 handle=4, bit_count=64, raw_bits=effect),
+            dict(self.row(20, "ActiveBlinds[0].CausingActor", 0),
+                 handle=11, bit_count=8, raw_bits=actor),
+            dict(self.row(20, "ActiveBlinds"), handle=2,
+                 compatible_checksum=3853965310, bit_count=width, raw_bits=raw),
+        ]
+
+    def test_coverage_distinguishes_partial_and_empty_deltas_in_a_mixed_export(self):
+        effect, actor, parent = self.wire_blind()
+        empty = dict(parent, raw_bits=b"\x02\0\0", bit_count=24)
+        unsupported = dict(parent, compatible_checksum=17)
+        malformed = dict(parent, raw_bits=b"\x02", bit_count=8)
+        doc = self.export([effect, actor, parent, effect, parent, parent, empty,
+                           unsupported, malformed])
+        totals = doc["totals"]
+        self.assertEqual(totals["blind_coverage"], "children_observed")
+        self.assertEqual(totals["blind_coverage_counts"],
+                         {"verified": 1, "empty_delta": 1, "missing_or_partial": 2, "unknown": 2})
+        self.assertEqual(sum(totals["blind_coverage_counts"].values()), totals["blind_parent_rows"])
+        self.assertEqual(totals["blind_orphan_child_rows"], 0)
+        self.assertEqual([r["values"] for r in doc["records"]],
+                         [{"EffectID": -1, "CausingActor": 0}, {"EffectID": -1}])
+
+    def test_legacy_or_unavailable_wire_evidence_is_unknown(self):
+        effect, actor, parent = self.wire_blind()
+        for doc in (self.export([effect, actor, parent], legacy=True),
+                    self.export([effect, actor, dict(parent, raw_bits=None)]),
+                    self.export([effect, dict(actor, raw_bits=None), parent])):
+            self.assertEqual(doc["totals"]["blind_coverage_counts"]["unknown"], 1)
+            self.assertEqual(doc["totals"]["player_blind_update"], 1)
+
+    def test_blind_coverage_checks_values_and_actor_context(self):
+        effect, actor, parent = self.wire_blind()
+        doc = self.export([dict(effect, value_i64=0), actor, parent,
+                           dict(effect, actor_net_guid=412), dict(actor, actor_net_guid=412),
+                           parent, effect])
+        self.assertEqual(doc["totals"]["blind_coverage_counts"]["missing_or_partial"], 2)
+        self.assertEqual(doc["totals"]["blind_orphan_child_rows"], 3)
+        self.assertEqual([r["target_subject"] for r in doc["records"]], ["target", None, "target"])
+
+    def test_cli_warns_on_missing_children_and_preserves_json_stdout(self):
+        parent = self.wire_blind()[-1]
+        for row, warn in ((parent, True), (dict(parent, raw_bits=b"\x02\0", bit_count=16), False)):
+            totals = self.export([row])["totals"]
+            code, stdout, stderr = run_cli(effects.main, "--export", self.root,
+                                           "--out", self.root / "effects.json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(stdout), totals)
+            self.assertEqual("Re-export" in stderr, warn)
 
     def test_possessed_devices_keep_evidence_without_player_hits(self):
         for device in (412, 798, 1170, 1534, 1884):

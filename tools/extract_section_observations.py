@@ -34,6 +34,9 @@ VALUE_CHECKSUMS = {
     "MulticastNotifyOverhealDecay": {0: 1863096949, 1: 163390906, 2: 432306714, 3: 1180204994, 4: 3211876783, 5: 2136162893},
     "MulticastSectionLifeChange": {0: 785272984, 1: 1916404200, 2: 2548634715, 3: 1295195562, 4: 68895389},
 }
+# Matches the exact branches selected by ExportSink::enable_measured_array_routes.
+# The damage array moved one slot. Its checksums, scalar and outer RPC did not.
+SHIFTED_DAMAGE_BUILDS = ("++Ares-Core+release-13.10", "++Ares-Core+release-13.11")
 COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
 FIELDS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle", "field_name", "compatible_checksum", "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
@@ -94,6 +97,16 @@ def selected_rows(path, columns):
     return iter_selected(path, columns, lambda b: pc.match_substring_regex(text(b, "field_name"), pattern))
 
 
+def array_layout(route, replay_build):
+    _, _, _, parent, _, scalar, members, relation = ROUTES[route]
+    checksums = VALUE_CHECKSUMS[route]
+    if relation == "damage" and replay_build in SHIFTED_DAMAGE_BUILDS:
+        parent += 1
+        members = {h + 1: name for h, name in members.items()}
+        checksums = {h if h == scalar else h + 1: crc for h, crc in checksums.items()}
+    return parent, members, checksums
+
+
 def declarations(manifest, routes=ROUTES):
     groups = collections.defaultdict(list)
     for group in manifest.get("net_field_export_groups", []): groups[group.get("path")].append(group)
@@ -118,11 +131,13 @@ def declarations(manifest, routes=ROUTES):
                 if h in fields: raise InputError("duplicate route declaration handle: " + route)
                 fields[h] = (x.get("name"), x.get("compatible_checksum"))
         result[route] = {"outer": None if outer_entry is None else {"handle": handle, "name": outer_entry[0], "compatible_checksum": outer_entry[1]}, "parameters": None if fields is None else [{"handle": h, "name": n, "compatible_checksum": c} for h, (n, c) in sorted(fields.items())], "_fields": fields}
+        result[route]["_layout"] = array_layout(route, manifest.get("replay_build"))
     return result
 
 
 def parse_group(route, key, rows, paths, segments, declared):
-    handle, crc, parent_name, parent_handle, scalar_name, scalar_handle, members, relation = ROUTES[route]
+    handle, crc, parent_name, _, scalar_name, scalar_handle, _, relation = ROUTES[route]
+    parent_handle, members, checksums = declared[route].get("_layout") or array_layout(route, None)
     expected_parent = route + "." + parent_name
     child_rx = re.compile("^" + re.escape(expected_parent) + r"\[(\d+)\]\.([A-Za-z0-9_]+)$")
     name_to_handle = {v: h for h, v in members.items()}
@@ -146,12 +161,15 @@ def parse_group(route, key, rows, paths, segments, declared):
                 member_handle = name_to_handle.get(child_name)
                 if member_handle is None:
                     errors.append({"source_row": ordinal, "error": "unknown section child name"})
-                elif fields.get(member_handle) != (child_name, VALUE_CHECKSUMS[route][member_handle]):
+                elif fields.get(member_handle) != (child_name, checksums[member_handle]):
                     errors.append({"source_row": ordinal, "error": "section child declaration/handle differs"})
             elif top_name in (parent_name, scalar_name):
                 expected_handle = parent_handle if top_name == parent_name else scalar_handle
-                expected = (top_name, VALUE_CHECKSUMS[route][expected_handle])
-                if fields.get(expected_handle) != expected or r.get("compatible_checksum") != expected[1]:
+                expected = (top_name, checksums[expected_handle])
+                if (relation == "damage" and top_name == parent_name
+                        and fields.get(parent_handle) != expected and expected in fields.values()):
+                    errors.append({"source_row": ordinal, "error": "unsupported damage array layout for replay build"})
+                elif fields.get(expected_handle) != expected or r.get("compatible_checksum") != expected[1]:
                     errors.append({"source_row": ordinal, "error": "interpreted parameter declaration differs"})
             elif top_name is None or not any(identity == (top_name, r.get("compatible_checksum")) for identity in fields.values()):
                 errors.append({"source_row": ordinal, "error": "top-level declaration/checksum differs"})
@@ -271,7 +289,7 @@ def extract(export):
     observations=[parse_group(route,key,rows,paths,segments[(route,key)],decl) for (route,key),rows in groups.items()]
     after={p.name:sha(p) for p in inputs}
     if before != after: raise IntegrityError("input changed during extraction")
-    public_decl={k:{n:v for n,v in x.items() if n != "_fields"} for k,x in decl.items()}
+    public_decl={k:{n:v for n,v in x.items() if not n.startswith("_")} for k,x in decl.items()}
     def tally(obs, ambiguous_key):
         status = collections.Counter(x["section_state"]["status"] for x in obs)
         return {"validated_arrays": status["validated_array"], "invalid_arrays": status["invalid"], "parentless_rpcs": status["parentless_rpc"], "schema_invalid": sum(bool(x["schema_errors"]) for x in obs), ambiguous_key: sum(bool(x["ambiguity_reasons"]) for x in obs), "relation_mismatch": sum("scalar_delta_relation_mismatch" in x["ambiguity_reasons"] for x in obs)}
@@ -280,11 +298,25 @@ def extract(export):
         route_rows = [x for x in observations if x["route"] == route]
         by_route[route] = {"coordinate_groups": len(route_rows), "selected_rows": sum(len(x["source_rows"]) for x in route_rows), **tally(route_rows, "ambiguous")}
     counts = {"main_coordinate_groups": len(observations), "main_selected_rows": len(selected), "checkpoint_selected_rows": len(checkpoint), **tally(observations, "ambiguous_groups"), "by_route": by_route}
+    invalid_reasons = collections.Counter()
+    for obs in observations:
+        reasons = {e["error"] for e in obs["schema_errors"]}
+        if obs["section_state"]["status"] == "invalid":
+            reasons.add(obs["section_state"]["error"])
+        invalid_reasons.update(reasons)
+    counts["invalid_reasons"] = dict(invalid_reasons)
     return {"schema_version":SCHEMA_VERSION,"kind":"vrfkit_section_observations","export_id":export.name,"source":str(export.resolve()),"route_declarations":public_decl,"provenance":{"replay_build":manifest.get("replay_build"),"input_sha256_before":before,"input_sha256_after":after,"implementation_sha256":{p.name:sha(p) for p in SOURCES}},"observations":observations,"checkpoint_observations":checkpoint,"counts":counts}
 
 
+def diagnostics(counts):
+    yield (f"observations={counts['main_coordinate_groups']}, invalid arrays={counts['invalid_arrays']}, "
+           f"groups with schema errors={counts['schema_invalid']}")
+    for reason, count in sorted(counts["invalid_reasons"].items()):
+        yield f"  {reason} (groups={count})"
+
+
 def main(argv=None):
-    return run_json_cli(__doc__, extract, lambda d, out: [f"wrote {out} ({d['counts']['main_coordinate_groups']} observations)"],
+    return run_json_cli(__doc__, extract, lambda d, out: [f"wrote {out}", *diagnostics(d["counts"])],
                         argv, sources=SOURCES, indent=2, sort_keys=True, allow_nan=False)
 
 

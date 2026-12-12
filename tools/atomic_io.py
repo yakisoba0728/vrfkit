@@ -12,6 +12,19 @@ import tempfile
 from pathlib import Path
 
 
+PARQUET_FILES = ("fields", "movement", "actors", "net_guids", "events", "partials")
+CHECKPOINT_PARQUET_FILES = (
+    "checkpoint_fields", "checkpoint_actors", "checkpoint_net_guids", "checkpoint_blocks",
+    "checkpoint_guid_entries", "checkpoint_export_groups", "checkpoint_export_fields",
+)
+
+
+def export_inputs(export: Path) -> list[Path]:
+    """Reserve the export's own files while allowing derived views to be refreshed."""
+    tables = PARQUET_FILES + CHECKPOINT_PARQUET_FILES
+    return [export / "manifest.json", *(export / f"{name}.parquet" for name in tables)]
+
+
 def sha256_file(path: Path) -> str:
     """Stream a file's SHA-256."""
     with path.open("rb") as stream:
