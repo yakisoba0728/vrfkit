@@ -34,7 +34,9 @@ Not affiliated with, endorsed by, or approved by Riot Games.
 The historical audit of the 24 builds through 13.06 used the same verification
 on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
 checked the same way on 3 replays, and 2 meet every criterion; all 5
-13.09, all 28 13.10 and all four 13.11 replays meet every strict criterion. See
+13.09, all 28 13.10 and the initial four 13.11 replays meet every strict criterion.
+A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
+exported 49 more replays. Two failed the strict checkpoint GUID comparison. See
 [build verification](docs/BUILD_VERIFICATION.md) for the measured scope, common
 checks and remaining limits.
 
@@ -182,7 +184,7 @@ strictly clean; see
 | **11.06** | `release-11.06` | 3/3 | Validation + checkpoints + typed/raw |
 
 Measured on all **1,018 unique available replays** across the 24
-branches through 13.06, plus 3 13.08, 5 13.09 and 28 13.10 replays in separate runs, every row by the
+branches through 13.06, plus 3 13.08, 5 13.09, 28 13.10 and 4 13.11 replays in separate runs, every row by the
 [same acceptance rule](docs/BUILD_VERIFICATION.md):
 ReplayData validation, checkpoint-enabled export, the independent comparisons on
 observed evidence fields, and the strict array and array-leaf error counters.
@@ -198,6 +200,8 @@ the nine measured routes (all but `FocusProjectiles`) on 13.01--13.06, 13.09
 and 13.10, those eight but the projectile path on 13.08, and a measured subset
 on 11.06--13.00, where only 12.05 adds `FocusProjectiles`
 ([legacy route table](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
+On 13.11 all nine optional routes retain raw parents without child rows.
+In particular, a zero blind-update count cannot establish absence of blinds.
 
 All branches are `++Ares-Core+release-<build>`. Adding a build is one
 `transforms!` line; see [Adding a new build](#supported-builds-and-the-cost-of-a-new-build).
@@ -481,8 +485,9 @@ S-box stage is used) plus these constants:
 | release-13.08 | `0x3c17a9fa` | `0x06` | - | used |
 | release-13.09 | `0x7e8cb50f` | `0x0f` | **+** | used |
 | release-13.10 | `0x2c249eb3` | `0x33` | **+** | unused |
+| release-13.11 | `0x1a9ce28d` | `0x0d` | **+** | unused |
 
-In all twenty-seven registered builds the **tail-XOR byte equals the low byte of the seed
+In all twenty-eight registered builds the **tail-XOR byte equals the low byte of the seed
 addend.** It is a derived value, not an independent constant: `SeededTransform`
 in `crates/vrf-transform/src/lib.rs` defaults `TAIL_XOR` to `SEED_ADDEND as
 u8`, and a build that broke the pattern would fail its 1- and 7-bit vectors,

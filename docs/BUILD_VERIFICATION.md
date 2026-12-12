@@ -313,6 +313,94 @@ The decoder reuses the measured 13.10 CombatReport and damage life-change
 layouts for 13.11, but does not admit optional array expansion routes without
 separate evidence. The game files are not distributed with this repository.
 
+## 13.11 integration run
+
+On 2026-12-13, three Windows x64 release builds (Rust 1.86.0) were
+compared on the same 49 private global 13.11 replays. None overlapped the
+four above. The historical fixture and README table retain the original run.
+The original supplement records the base commit `868dcda` as its checkout.
+Its source digest matches the 13.11 implementation in `f9f64f5`.
+
+| Variant | Changes from main at `868dcda` | Strict passes |
+|---|---|---:|
+| A | #90, global 13.11 support for #89 | 47/49 |
+| B | A plus #86, field name and overlay caching | 47/49 |
+| C | B plus #88, seven InteractableUserComponent types | 47/49 |
+
+The combined source snapshot matches `5934822`. To reproduce the strict
+audit, use the [commands above](#reproduce) with the 49 inputs as the only
+corpus and a fresh output directory for each variant. The corpus SHA-256 is
+`acc1af55e910b19a4e47fcefcf1e44e7bf1c91beff1705ba79bb59ce1ef56f48`.
+
+Each variant validated 33,223,253/33,223,253 scored main blocks, walked
+1,237,776 checkpoint blocks and exported all 49 replays. Content blocks
+lost were zero. The raw payloads of 317,261 main and 61 checkpoint RPCs
+remain unresolved.
+
+**The strict audit exited 1 in all three runs.** Two replays had one and
+eleven indexed checkpoint paths respectively reading `Sphere` where the
+main stream declared `sphere`. All 12 outer GUIDs agreed. The same kind of
+case difference occurred on [13.08](#1308). The check remains case-sensitive.
+For each run the audit compared 1,061,983 typed values before accounting for
+the two stopped inputs. Running `validate_type_evidence.py --compare-typed`
+separately on those exports added 27,218 and 25,601 values. All 1,114,802
+matched, with zero width failures. The extra checks leave the strict verdict
+unchanged.
+
+An independent walk of the CombatReport, damage and temporary-death arrays
+on A matched 10,203,753 raw leaves and 2,606,554 typed values. All 12
+negative controls were detected across four routes by changing a value,
+omitting a child or changing its raw bytes.
+
+### Output and interpretation
+
+- A and B produced identical SHA-256 digests for all 637 Parquet files.
+  Summary counters and manifests agreed after excluding source paths and
+  elapsed time. Five controls (one each from 12.10, 12.11, 13.00, 13.01 and
+  13.10) also produced 65 identical tables across main, A and B.
+- Comparing A with C, 42,062 main and 46,810 checkpoint values appeared
+  in the seven interaction fields. All matched an independent read of the
+  raw bits. The other 84,611,444 field rows, all non-value columns and 539
+  other tables were preserved. The five controls gained 3,321 checked values.
+- Match uses to state changes and RPCs. Of 1,955 main `UseFinishType=1`
+  rows, 526 had no simultaneous component clear. Two Wingman starts had
+  timestamp offsets of 44.751 and 63.043 seconds relative to the inventory
+  clock. Treating that clock as universal would shift those events.
+- All nine optional array routes are disabled on 13.11. The kill observation
+  tool refused all 49 inputs. The player effects tool returned zero blind
+  updates despite 3,099 main `ActiveBlinds` parents across 43 inputs. One
+  independent check found 80 elements in a sample with zero reported updates.
+  Consumers need an explicit unsupported result until expansion is verified.
+- The 13.01 reference export and checkpoint baselines already differ on
+  main. The main overlay decoded 824,391 rows versus 822,251 pinned, a
+  difference matching the 2,140 zoom level values. C added 741 more main
+  values and 792 checkpoint values. The existing baselines were left intact.
+
+### Cache measurements
+
+After other checks finished, the 9th, 25th and 45th inputs by ascending
+file size were run four times per mode, alternating A/B order after one
+warmup per binary and mode. Each entry is the median of 12 paired changes
+from A to B. CPU includes child user and kernel time.
+
+| Command | CPU time | Wall time | Peak working set |
+|---|---:|---:|---:|
+| `validate` | -9.66% | -8.12% | +4.98% |
+| `export` | -3.62% | -7.01% | +1.92% |
+| `export --checkpoints` | +1.03% | -7.21% | -0.04% |
+
+Checkpoint export used less CPU in only four pairs. Repeat across builds
+before claiming a general CPU improvement.
+
+### Local checks
+
+Variant C passed 914 Rust tests, 27 feature combinations, formatting, Clippy,
+strict rustdoc, core-only CLI and container tests, and PyArrow interoperability.
+Python 3.12 ran 1,236 tests with no failures and five symlink-related skips.
+Those skips prevent a full documentation check from passing. The fast
+documentation check passed. Linux and the whole private archive were outside
+this run.
+
 ## Arithmetic evidence
 
 The shared replay audit supplements the transform tests, which cover all 28

@@ -11,7 +11,9 @@ stated observation scope. Absence in a sample is not proof of format-wide absenc
 
 Current validation is [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md): one
 acceptance rule on 1,018 replays of the 24 builds through 13.06, applied in
-separate runs to 3 13.08, 5 13.09 and 28 13.10 replays (27 builds in all).
+separate runs to 3 13.08, 5 13.09, 28 13.10 and 4 13.11 replays (28 builds in all).
+The [13.11 integration run](BUILD_VERIFICATION.md#1311-integration-run)
+covers 49 additional replays and records the limits of derived observations.
 Structured-array children are
 admitted per build and per route ([below](#structured-array-children)).
 Physical row ratios are not semantic completeness.
@@ -111,10 +113,11 @@ resurrection count; `Rounds[N].Reports[1]` existing marks such a round.
 | Health / armour / overheal, absolute | `DamageableComponent` RPCs → `LifeChangeEvents[]` / `LifeChangeBySection[]` | ✅ typed section updates; actor/section timelines require joins, see below |
 | Heal / overheal-decay source references | `MulticastNotifyHeal` `HealCauser`, `EventInstigator`, `EventInstigatorPawn`; `MulticastNotifyOverhealDecay` `DecayCauser`, `EventInstigator`, `EventInstigatorPawn` | ✅ `ObjectNetGuid` by exact group/name/checksum. `EventInstigator` is the instigator's PlayerController: it never joins to `actors.parquet` (join through the pawn's `Controller`/`Owner`), and that is expected, not a decode fault. `DecayCauser` = 0 means no causer. No heal credit is implied |
 
-On exact global 13.10, `MulticastReceivePlayerTemporaryDeathEvent_Point`
+On global 13.10 and 13.11, `MulticastReceivePlayerTemporaryDeathEvent_Point`
 also emits the four `LifeChangeEvents[]` members while retaining the raw
-parent. The measured route has five calls in four replays, with 60 member
-leaves; Base, Downed and other builds keep their previous raw-array behavior.
+parent. On 13.10 the measured route has five calls in four replays, with
+60 member leaves. On 13.11, 28 arrays in 11 replays yielded 336 checked values.
+Base, Downed and other builds keep their previous raw-array behavior.
 `DamageIconOverride` is a separate wire name: the observed zero-only payloads
 do not establish its type, so it remains raw.
 
