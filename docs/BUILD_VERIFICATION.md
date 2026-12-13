@@ -319,6 +319,13 @@ measured arrays. The game files are not distributed with this repository.
 
 ## 13.11 integration run
 
+The [upstream changes through 3e46cfa](https://github.com/michel-giehl/ValorantReplayParser/compare/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8...3e46cfa12c4bb811c1517c462293e08c3e07c186)
+added the global 13.11 transform and its registry entry. The five published
+[test cases](https://github.com/michel-giehl/ValorantReplayParser/blob/3e46cfa12c4bb811c1517c462293e08c3e07c186/tests/Replay.Encoding.Tests/PayloadEncryption/ValorantSeededTransformTests.cs)
+match the [Rust fixtures](../crates/vrf-transform/tests/data/recovered_1311_vectors.rs)
+on bit count, seed, input and expected output. The remaining upstream changes
+cover .NET packaging, the build workflow and documentation.
+
 On 2026-12-13, three Windows x64 release builds (Rust 1.86.0) were
 compared on the same 49 private global 13.11 replays. None overlapped the
 four above. The historical fixture and README table retain the original run.

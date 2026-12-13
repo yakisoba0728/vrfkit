@@ -2,7 +2,29 @@
 
 ## Unreleased
 
+### Planned for 0.8.0
+
+- Support global VALORANT 13.11 replays, including nine measured array
+  routes. Keep the parent payloads and emit child rows for supported
+  layouts. See [verification results](docs/BUILD_VERIFICATION.md#1311-integration-run)
+  for the two checkpoint GUID spelling differences in the 49-replay run.
+- Add `export --low-resource`, `--progress` and `--cancel-file <path>`.
+  The single-threaded mode trades throughput for lower CPU and memory use.
+  Cancellation preserves previously published output.
+- Add [incremental folder exports and replay timelines](docs/USAGE.md#incremental-folders-and-replay-timelines).
+  These Python tools run from a source checkout. The Windows ZIP ships the CLI.
+- Decode seven interaction fields and zoom level, cache field names and
+  overlay lookups, and restore scoped decoding on six ceremony classes.
+  Regenerate earlier exports to pick up the additional typed values.
+- Correct damage, blind, reward, purchase and spike ownership observations.
+  Reduce peak memory in match extraction and Valplay bundle conversion,
+  and guard existing tables and baselines against output path collisions.
+
 ### Breaking changes
+
+CLI options that take paths reject another option of the same command
+in place of the value. Use `--out ./--progress` for a directory literally
+named `--progress`.
 
 Rust API: `vrf_net::stats::NetStats::rpc_payloads_lost` returns
 `Option<u64>`, `None` when more unresolved RPC payloads were preserved than
@@ -10,7 +32,8 @@ RPC streams failed. It used to saturate to 0 there. `validate` and the export
 summary print that case as `?` (`RPC payload lost:`, `Content failures:` and
 `Checkpoint loss:`), and `lost_content_blocks` (manifest
 `content_blocks_lost`) adds the excess as loss instead of netting it to 0.
-Output on a replay whose counts are consistent is unchanged.
+Handle `Some(0)` as zero loss and `None` as inconsistent counters.
+Summary consumers must accept `?` in the affected count fields.
 
 ## 0.7.0
 

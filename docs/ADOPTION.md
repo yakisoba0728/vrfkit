@@ -5,7 +5,8 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-This guide describes release 0.7.0. Upgrading from 0.5.x or earlier, read
+This guide describes the 0.8.0 development branch. For changes since 0.7.0,
+read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
 the [output counter and Reader API migration](PHASE_C_MIGRATION.md) and the
 [error, network and publication changes](FINAL_CONSOLIDATION_MIGRATION.md).
 The crates are not published to a registry.
@@ -23,20 +24,19 @@ The crates are not published to a registry.
 
 ## Select and record the source
 
-This guide describes the `v0.7.0` tag. Select it explicitly when cloning.
-Its source API and examples should not be assumed to exist in an older tagged
-binary, or to stay unchanged on a later `main`.
+Select the integration branch explicitly when cloning. Its source API and
+examples can change as the branch advances.
 
 ```bash
-git clone --branch v0.7.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch codex/vrf-13.11-integration --single-branch https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 rustup toolchain install 1.86.0 --profile minimal
 cargo +1.86.0 build --release -p vrfkit --locked
 ```
 
-Cloning a tag leaves a detached checkout at the tagged commit. Save the full
-revision printed above with your analysis.
+Save the full revision printed above with your analysis. To reproduce that
+build, run `git switch --detach <revision>` in a clean checkout.
 The repository lockfile and Rust 1.86.0 pin the documented build inputs;
 record platform and enabled features too when comparing measurements.
 

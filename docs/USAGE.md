@@ -24,8 +24,8 @@ When upgrading an existing consumer to 0.6.0, review the
 
 ## 1. Build
 
-The API and examples documented here are those of release 0.7.0 (tag
-`v0.7.0`). Use the [source checkout instructions](ADOPTION.md#select-and-record-the-source)
+The API and examples documented here target the 0.8.0 development branch.
+Use the [source checkout instructions](ADOPTION.md#select-and-record-the-source)
 and record `git rev-parse HEAD`; a later checkout of `main` can have a
 different interface. Source API compatibility is not promised across revisions,
 and the crates are not yet published to crates.io.
@@ -53,6 +53,10 @@ vrfkit --version | -V    # also `vrfkit <subcommand> --version`
 `--help` and `--version` print to stdout and exit 0. An input or output that
 cannot be opened is reported with its path (`error: I/O error: <path>: ...`),
 and a directory given as the replay says `is a directory`.
+
+When a path matches another option of the same command, prefix it with
+`./`. For example, `--out ./--progress` names a directory, while
+`--out --progress` reports a missing output path.
 
 The commands below use `vrfkit` as executable shorthand. After a source build,
 use `./target/release/vrfkit` on Linux/macOS or

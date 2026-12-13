@@ -25,8 +25,11 @@ Derived from [ValorantReplayParser](https://github.com/michel-giehl/ValorantRepl
 [`400f729`](https://github.com/michel-giehl/ValorantReplayParser/commit/400f7295964a7f6486378eac6decda3cefe42acb)
 (2026-11-07) in [`docs/UPSTREAM_AUDIT_2026_11.md`](docs/UPSTREAM_AUDIT_2026_11.md),
 and through [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/commit/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8)
-(2026-11-11) in [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/UPSTREAM_AUDIT_2026_11_16.md);
-only measured compatible behaviors are ported. See [`NOTICE.md`](NOTICE.md).
+(2026-11-11) in [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/UPSTREAM_AUDIT_2026_11_16.md).
+The [13.11 integration](docs/BUILD_VERIFICATION.md#1311-integration-run)
+covers the global transform and five published test cases through
+[`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186).
+See [`NOTICE.md`](NOTICE.md) for attribution.
 Not affiliated with, endorsed by, or approved by Riot Games.
 
 **Test suites:** **914 Rust tests (Windows)**,
@@ -52,19 +55,19 @@ checks and remaining limits.
 
 ## Quick start
 
-These examples describe release **0.7.0**. Check out the `v0.7.0` tag; an
-older release package may expose different APIs, and `main` moves on after
-the release. Record the full source revision when reproducing a result or
-embedding the library.
+These examples target the **0.8.0 development branch**. Build from the
+checkout below for global 13.11 support. Record the full source revision
+when reproducing a result or embedding the library.
 
 0.6.0 changed manifest counters, summary lines and the Rust API; see the
 [migration guide](docs/PHASE_C_MIGRATION.md) before upgrading a consumer from
-0.5.x. 0.7.0 makes two more Rust enums `#[non_exhaustive]`; see
+0.5.x. 0.7.0 made two more Rust enums `#[non_exhaustive]`. For the 0.8.0
+CLI and Rust API changes, see
 [`CHANGELOG.md`](CHANGELOG.md).
 The version number does not claim a measured performance improvement.
 
 ```bash
-git clone --branch v0.7.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch codex/vrf-13.11-integration --single-branch https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 
