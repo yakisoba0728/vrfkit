@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
-### Planned for 0.8.0
+### Highlights
 
 - Support global VALORANT 13.11 replays, including nine measured array
   routes. Keep the parent payloads and emit child rows for supported
