@@ -75,10 +75,13 @@ would add avoidable delay to short runs.
 On Unix, resource measurements use `getrusage(RUSAGE_CHILDREN)`. CPU time may
 include descendants waited for by the measured command. On Linux, peak RSS is
 reported by the OS in KiB and multiplied by 1,024; on macOS it is already in
-bytes. Other platforms with unknown RSS units report `null` for RSS. The
-standard-library implementation reports `null` for CPU, RSS and block I/O on
-Windows, where the `resource` module is unavailable. It does not substitute a
-machine-wide measurement or fabricate zero usage.
+bytes. On Windows, CPU times (`GetProcessTimes`) and peak working set
+(`K32GetProcessMemoryInfo` / `GetProcessMemoryInfo`, in bytes) are queried from
+the exited child handle before it is closed; only the launched process is
+measured (not descendants), and POSIX block I/O counts remain `null`. Other
+platforms with unknown RSS units report `null` for RSS. Any failed OS query
+reports `null` rather than substituting a machine-wide measurement or
+fabricating zero usage.
 
 Child peak RSS is the largest reported process peak, **not the sum of
 simultaneously resident processes**. The harness is intended for the vrfkit

@@ -77,8 +77,7 @@ class MeasurementTests(TempDirTestCase):
         usage.ru_maxrss = 0
         self.assertIsNone(bench.resource_metrics(usage, 4.0, "Windows")["peak_rss_bytes"])
 
-    @unittest.skipUnless(sys.platform == "win32", "Win32 process accounting")
-    def test_windows_worker_measures_positive_cpu_and_peak_working_set(self):
+    def test_worker_measures_positive_cpu_and_peak_rss(self):
         code = ("x=bytearray(b'x')*(48*1024*1024)\n"
                 "import time\nend=time.perf_counter()+0.3\n"
                 "while time.perf_counter()<end: sum(range(1000))\n")
@@ -90,15 +89,18 @@ class MeasurementTests(TempDirTestCase):
                                values["cpu_user_seconds"] + values["cpu_system_seconds"])
         self.assertGreater(values["cpu_utilization_percent"], 0)
         self.assertGreater(values["peak_rss_bytes"], 48 * 1024 * 1024)
-        self.assertIsNone(values["io_input_blocks"])
-        self.assertIsNone(values["io_output_blocks"])
+        if sys.platform == "win32":
+            self.assertIsNone(values["io_input_blocks"])
+            self.assertIsNone(values["io_output_blocks"])
         bench.validate_measurements(values)
 
-    @unittest.skipUnless(sys.platform == "win32", "Win32 process accounting")
     def test_windows_measurement_failure_is_null_not_zero(self):
-        self.assertIsNone(bench.windows_usage(SimpleNamespace(_handle=0)))
+        if sys.platform == "win32":
+            self.assertIsNone(bench.windows_usage(SimpleNamespace(_handle=0)))
         for failure in (OSError("denied"), AttributeError("no handle")):
-            with self.subTest(failure=failure), mock.patch.object(bench, "windows_usage", side_effect=failure):
+            with self.subTest(failure=failure), \
+                    mock.patch.object(bench.sys, "platform", "win32"), \
+                    mock.patch.object(bench, "windows_usage", side_effect=failure):
                 result = bench.measure([MEASURED_PYTHON, "-c", "pass"], self.tmp() / "p.log", 30)
             self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
             values = result["measurements"]

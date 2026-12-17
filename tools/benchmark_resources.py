@@ -252,7 +252,7 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
         except OSError:
             status, code = "launch_error", None
             elapsed = time.perf_counter() - start
-    if resource:
+    if sys.platform != "win32" and resource:
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     values = {"wall_seconds": elapsed, **resource_metrics(usage, elapsed, platform.system())}
     return {"status": status, "exit_code": code, "measurements": values}
