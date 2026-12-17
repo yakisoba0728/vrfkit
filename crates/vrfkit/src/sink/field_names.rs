@@ -47,7 +47,13 @@ pub(super) struct FieldNameMemo {
     /// Keyed by the address of the interned path's text. The entry holds the
     /// `Arc` itself, so the address cannot be freed and reused by other text
     /// while its entry exists.
-    groups: FxHashMap<usize, GroupNames>,
+    index: FxHashMap<usize, usize>,
+    /// The entries, in the order they were created; `index` and `last` hold
+    /// positions in it.
+    groups: Vec<GroupNames>,
+    /// The key and position of the entry the last call returned: a block's
+    /// fields all name one path, so most calls skip the hash probe.
+    last: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,19 +121,33 @@ impl FieldNameMemo {
     pub(super) fn group(&mut self, cache: &NetGuidCache, path: &Arc<str>) -> &mut GroupNames {
         let generation = cache.schema_generation();
         if self.schema_generation != generation || self.groups.len() >= MAX_GROUPS {
+            self.index.clear();
             self.groups.clear();
+            self.last = None;
             self.schema_generation = generation;
         }
         let key = Arc::as_ptr(path).cast::<u8>() as usize;
-        self.groups.entry(key).or_insert_with(|| GroupNames {
-            path: Arc::clone(path),
-            group: cache.group_index_by_path(path),
-            hash: group_hash_state(path),
-            plans: Vec::new(),
-            params: Vec::new(),
-            overlay: Vec::new(),
-            param_groups: Vec::new(),
-        })
+        let position = match self.last {
+            Some((last_key, position)) if last_key == key => position,
+            _ => {
+                let groups = &mut self.groups;
+                let position = *self.index.entry(key).or_insert_with(|| {
+                    groups.push(GroupNames {
+                        path: Arc::clone(path),
+                        group: cache.group_index_by_path(path),
+                        hash: group_hash_state(path),
+                        plans: Vec::new(),
+                        params: Vec::new(),
+                        overlay: Vec::new(),
+                        param_groups: Vec::new(),
+                    });
+                    groups.len() - 1
+                });
+                self.last = Some((key, position));
+                position
+            }
+        };
+        &mut self.groups[position]
     }
 
     /// `resolve_overlay` against the static table for a field of the group

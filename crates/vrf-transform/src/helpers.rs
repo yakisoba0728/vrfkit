@@ -81,6 +81,24 @@ pub const fn reverse_bits64_without_final_16bit_swap(mut v: u64) -> u64 {
     v.rotate_left(32)
 }
 
+/// `table` applied twice: `table[table[b]]`, for the `sbox2` step.
+const fn twice(table: &[u8; 256]) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let mut b = 0;
+    while b < 256 {
+        out[b] = table[table[b] as usize];
+        b += 1;
+    }
+    out
+}
+
+/// The byte table applied twice: two adjacent `sbox` steps as one lookup.
+pub static SBOX_8_TWICE: [u8; 256] = twice(&crate::sbox::SBOX_8);
+/// [`SBOX_8_TWICE`] for the 32-bit word's table.
+pub static SBOX_32_TWICE: [u8; 256] = twice(&crate::sbox::SBOX_32);
+/// [`SBOX_8_TWICE`] for the 64-bit word's table.
+pub static SBOX_64_TWICE: [u8; 256] = twice(&crate::sbox::SBOX_64);
+
 /// Apply a byte substitution table to each byte of a 64-bit word.
 #[inline]
 #[must_use]
@@ -142,4 +160,26 @@ pub fn write_u64(buf: &mut [u8], offset: usize, value: u64) {
 #[inline]
 pub fn write_u32(buf: &mut [u8], offset: usize, value: u32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sbox::{SBOX_8, SBOX_32, SBOX_64};
+
+    #[test]
+    fn the_twice_tables_are_two_lookups_of_their_table() {
+        for (twice, table) in [
+            (&SBOX_8_TWICE, &SBOX_8),
+            (&SBOX_32_TWICE, &SBOX_32),
+            (&SBOX_64_TWICE, &SBOX_64),
+        ] {
+            for b in 0..=255u8 {
+                assert_eq!(
+                    twice[usize::from(b)],
+                    table[usize::from(table[usize::from(b)])]
+                );
+            }
+        }
+    }
 }

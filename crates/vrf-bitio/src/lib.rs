@@ -447,7 +447,9 @@ impl<'a> BitReader<'a> {
     /// arithmetic: do not restyle it.
     /// A zero `scale` returns [`BitError::InvalidVectorScale`] before reading
     /// the header, even if that header would select an unscaled encoding.
-    #[inline]
+    /// Always inlined: out of line, the `Result` of three `f64`s came back
+    /// through memory (`validate` -1.3% with it inlined).
+    #[inline(always)]
     pub fn read_quantized_vector(&mut self, scale: u32) -> Result<[f64; 3]> {
         if scale == 0 {
             return Err(BitError::InvalidVectorScale { scale });
@@ -564,7 +566,9 @@ impl<'a> BitReader<'a> {
 
     /// Copy `count` bits into `dst`, LSB-first, and advance past them. The final
     /// byte's padding is zero-filled: vrf-net reuses one buffer across blocks and
-    /// hands the final byte on whole.
+    /// hands the final byte on whole. `#[inline]`: `validate` -1.2% with its
+    /// three callers inlined.
+    #[inline]
     pub fn copy_bits_to(&mut self, dst: &mut [u8], count: u64) -> Result<()> {
         if (dst.len() as u64) < count.div_ceil(8) {
             return Err(BitError::InvalidBitLength {
@@ -646,15 +650,31 @@ impl<'a> BitReader<'a> {
 
 /// [`BitReader::load_u64`] with fewer than 8 bytes left. It takes the slice so the
 /// reader is never address-taken: docs/PERFORMANCE_NOTES.md#cold-path-builders-stay-free-functions.
-#[cold]
+///
+/// Not `#[cold]`: a block's reads in its last word all come here, and the
+/// memcpy this replaced was ~5% of `validate`'s main-thread samples on the
+/// reference replay. The last eight bytes of `data` shifted down are the bytes
+/// from `byte` on with zeros above, one load and no copy; only a slice shorter
+/// than a word is assembled bytewise.
 #[inline(never)]
 fn load_u64_padded(data: &[u8], byte: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    if let Some(tail) = data.get(byte..) {
-        let n = tail.len().min(8);
-        buf[..n].copy_from_slice(&tail[..n]);
+    debug_assert!(byte + 8 > data.len(), "the caller found a whole word");
+    let Some(last) = data.last_chunk::<8>() else {
+        return data
+            .get(byte..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .fold(0, |word, (i, &b)| word | u64::from(b) << (8 * i));
+    };
+    // `byte` is past `data.len() - 8` here, so the shift is at least 8; it
+    // reaches 64 only when no byte is left.
+    let shift = byte.saturating_sub(data.len() - 8).saturating_mul(8);
+    if shift >= 64 {
+        0
+    } else {
+        u64::from_le_bytes(*last) >> shift
     }
-    u64::from_le_bytes(buf)
 }
 
 /// The low `count` bits set, `count` in `1..=64`: a right shift is defined at 64,
