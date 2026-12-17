@@ -695,7 +695,11 @@ mod tests {
 
     #[test]
     fn temporary_death_measured_point_adds_typed_children_and_keeps_raw_parent() {
-        for branch in ["++Ares-Core+release-13.10", "++Ares-Core+release-13.11"] {
+        for branch in [
+            "++Ares-Core+release-13.10",
+            "++Ares-Core+release-13.11",
+            "++Ares-Core+release-china-13.11",
+        ] {
             let array = temporary_death_array(32);
             let (records, stats) = parse_temporary_death(
                 branch,

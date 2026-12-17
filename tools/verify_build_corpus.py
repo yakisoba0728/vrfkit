@@ -139,7 +139,7 @@ def manifest_counts(manifest):
 def validation_counts(text, returncode):
     if returncode:
         raise ValueError(f"validate exit {returncode}")
-    branch = re.search(r"Branch:\s+(\+\+Ares-Core\+release-[\d.]+)", text)
+    branch = re.search(r"Branch:\s+(\+\+Ares-Core\+release-(?:china-)?[\d.]+)", text)
     match = re.search(r"ORACLE PASS RATE:\s+[\d.]+% \((\d+) / (\d+) blocks passed\)", text)
     if not branch or not match:
         raise ValueError("validation omits branch or oracle counters")

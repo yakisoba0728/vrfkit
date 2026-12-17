@@ -28,7 +28,10 @@ and through [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/com
 (2026-11-11) in [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/UPSTREAM_AUDIT_2026_11_16.md).
 The [13.11 integration](docs/BUILD_VERIFICATION.md#1311-integration-run)
 covers the global transform and five published test cases through
-[`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186).
+[`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186),
+and [China 13.11 support](docs/BUILD_VERIFICATION.md#china-1311) covers the
+China 13.11 transform and six published test cases through
+[`c125de3`](https://github.com/michel-giehl/ValorantReplayParser/commit/c125de3).
 See [`NOTICE.md`](NOTICE.md) for attribution.
 Not affiliated with, endorsed by, or approved by Riot Games.
 
@@ -37,7 +40,8 @@ Not affiliated with, endorsed by, or approved by Riot Games.
 The historical audit of the 24 builds through 13.06 used the same verification
 on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
 checked the same way on 3 replays, and 2 meet every criterion; all 5
-13.09, all 28 13.10 and the initial four 13.11 replays meet every strict criterion.
+13.09, all 28 13.10, the initial four 13.11 and all five china-13.11 replays
+meet every strict criterion.
 A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
 exported 49 more replays. Two failed the strict checkpoint GUID comparison. See
 [build verification](docs/BUILD_VERIFICATION.md) for the measured scope, common
@@ -158,6 +162,7 @@ strictly clean; see
 | 🎮 Build | 🌿 Branch | ✅ Clean/checked | 🔎 Verified by |
 |---|---|---:|---|
 | **13.11** | `release-13.11` | 4/4 | Validation + checkpoints + typed/raw |
+| **china-13.11** | `release-china-13.11` | 5/5 | Validation + checkpoints + typed/raw |
 | **13.10** | `release-13.10` | 28/28 | Validation + checkpoints + typed/raw |
 | **13.09** | `release-13.09` | 5/5 | Validation + checkpoints + typed/raw |
 | **13.08** | `release-13.08` | 2/3 | Validation + checkpoints + typed/raw |
@@ -455,7 +460,7 @@ prints no overlay counters.
 ## Supported builds and the cost of a new build
 
 The payload transform changes per game build, but far more is **constant**
-across registered releases 11.06 through 13.11: the PRNG and its multipliers, the seed-mix
+across registered releases 11.06 through 13.11 (including china-13.11): the PRNG and its multipliers, the seed-mix
 skeleton, the 64 -> 32 -> 8 -> tail staging, the tail-XOR handling, and even
 the S-box table itself. Each build supplies its own `word64` / `word32` /
 `byte` operation sequence (order, rotations, complements, and whether the
@@ -491,8 +496,9 @@ S-box stage is used) plus these constants:
 | release-13.09 | `0x7e8cb50f` | `0x0f` | **+** | used |
 | release-13.10 | `0x2c249eb3` | `0x33` | **+** | unused |
 | release-13.11 | `0x1a9ce28d` | `0x0d` | **+** | unused |
+| release-china-13.11 | `0x801d636c` | `0x6c` | **+** | used |
 
-In all twenty-eight registered builds the **tail-XOR byte equals the low byte of the seed
+In all twenty-nine registered builds the **tail-XOR byte equals the low byte of the seed
 addend.** It is a derived value, not an independent constant: `SeededTransform`
 in `crates/vrf-transform/src/lib.rs` defaults `TAIL_XOR` to `SEED_ADDEND as
 u8`, and a build that broke the pattern would fail its 1- and 7-bit vectors,

@@ -89,7 +89,7 @@ impl MeasuredArrayRoutes {
             ServerActiveEffects, TrackedRewards,
         };
         match branch {
-            "++Ares-Core+release-13.11" => Self::of(&[
+            "++Ares-Core+release-13.11" | "++Ares-Core+release-china-13.11" => Self::of(&[
                 PlayerInfo,
                 TrackedRewards,
                 SelectedV2,
@@ -316,6 +316,7 @@ mod tests {
         ("++Ares-Core+release-13.09", ALL),
         ("++Ares-Core+release-13.10", ALL),
         ("++Ares-Core+release-13.11", B1311),
+        ("++Ares-Core+release-china-13.11", B1311),
     ];
 
     #[test]
