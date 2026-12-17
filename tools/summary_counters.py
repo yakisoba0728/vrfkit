@@ -47,6 +47,31 @@ OBSOLETE_MOVEMENT_CONTRACT = (
     "obsolete movement counter contract: native component envelopes require genuine "
     "remeasurement; archived tail/trailer counts cannot be converted")
 
+#: Decoder error counters that must be 0 in every pass of a clean export; one
+#: definition shared by verify_build_corpus.py and benchmark_resources.py.
+#: `net` counts come from the parser, `sink` counts from the Parquet sink.
+NET_ZERO = (
+    "malformed_packets", "partial_errors", "unfinished_partials",
+    "unfinished_partial_bits", "bunch_header_failures",
+    "content_block_framing_failures", "malformed_content_blocks",
+    "transform_failures", "field_stream_failures", "channel_reopens_while_open",
+    "actor_opens_missing_spawn", "channel_state_limit_failures",
+    "partial_resource_limit_failures", "failed_reopens_while_open",
+    "bunches_on_unopened_channel", "unopened_channel_bits",
+    # Nothing after the exports is read: 0 in both passes of all 1,018 replays.
+    "package_map_exports", "rep_layout_export_bunches",
+)
+SINK_ZERO = (
+    "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors",
+    "array_truncations", "array_errors", "array_unconsumed_nested_bits",
+    "array_unconsumed_root_bits", "array_implicit_terminations",
+    "array_leaf_decode_errors", "truncated_rpcs",
+    # The brute force rests on one empirical constant (fc=34). Native
+    # component errors include malformed envelopes and unrepresented bodies.
+    "cnc_bruteforce_payloads_unwalked",
+    "movement_component_errors",
+)
+
 #: Who reads a line. P: check_export_baseline.py pins every key. G:
 #: check_decode_errors_corpus.py gates on it. `cp_` keys are the
 #: `=== Checkpoints ===` block, printed only

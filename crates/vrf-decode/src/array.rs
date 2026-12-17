@@ -10,7 +10,9 @@
 //!
 //! Limits: [`MAX_ELEMENTS`] 4096 (real data peaks ~50), [`MAX_FIELDS_PER_ELEMENT`]
 //! 128 and [`MAX_RECURSION_DEPTH`] 12 (real data is 4-5 deep). A limit hit keeps
-//! the remaining bits and counts a truncation; nothing panics.
+//! the remaining bits and counts a truncation; nothing panics. The leaves of
+//! one decode are capped too ([`MAX_TOTAL_LEAVES`]): the per-level limits
+//! multiply across nesting, so they alone bound nothing.
 //!
 //! One [`FlattenedField`] per leaf, with a path such as
 //! `Rounds[3].Reports[1].DamageDealt`, or `Rounds[0]._h18` where no name is known.
@@ -34,6 +36,10 @@ pub const MAX_ELEMENTS: u32 = 4096;
 pub const MAX_FIELDS_PER_ELEMENT: u32 = 128;
 /// Maximum recursion depth for nested arrays.
 pub const MAX_RECURSION_DEPTH: u32 = 12;
+/// Maximum leaves one struct-array decode emits across every level (real data
+/// peaks in the hundreds). Past it leaves are dropped and counted as one
+/// truncation, bounding the output of a payload that nests many full levels.
+pub const MAX_TOTAL_LEAVES: usize = 65_536;
 
 /// A single flattened field emitted from array decoding.
 #[derive(Debug, Clone)]
@@ -161,6 +167,7 @@ fn decode_struct_array_window(
         depth: 0,
         path: String::with_capacity(64),
         output: Vec::with_capacity(32),
+        leaf_cap_hit: false,
     };
     // An empty window is no array and no anomaly.
     if bit_count != 0 {
@@ -364,6 +371,8 @@ struct StructSink<'a, 'd> {
     depth: u32,
     path: String,
     output: Vec<FlattenedField>,
+    /// The leaf cap was reached and its truncation already counted.
+    leaf_cap_hit: bool,
 }
 
 impl StructSink<'_, '_> {
@@ -375,6 +384,13 @@ impl StructSink<'_, '_> {
         mut sub: BitReader<'_>,
         label: impl FnOnce(&mut String),
     ) {
+        if self.output.len() >= MAX_TOTAL_LEAVES {
+            // One truncation however many leaves follow: the walk goes on
+            // without allocating, so the rest of the stream is still tallied.
+            stats.truncations += u64::from(!self.leaf_cap_hit);
+            self.leaf_cap_hit = true;
+            return;
+        }
         let bit_count = sub.bits_remaining();
         let mut raw_bits = vec![0u8; (bit_count as usize).div_ceil(8)];
         let _ = sub.copy_bits_to(&mut raw_bits, bit_count);
@@ -1420,6 +1436,46 @@ mod tests {
             assert_eq!(guids, want, "{name}");
             assert_eq!(anomalies(&stats), counters, "{name}: {stats:?}");
         }
+    }
+
+    /// `elements` elements of `fields` zero-width fields each, at one level.
+    fn many_leaves(elements: u32, fields: u32) -> (Vec<u8>, u32) {
+        let mut bits = BitWriter::new();
+        bits.int_packed(elements);
+        for index in 0..elements {
+            bits.int_packed(index + 1);
+            zero_width_fields(&mut bits, fields);
+            bits.int_packed(0); // element terminator
+        }
+        bits.int_packed(0); // array terminator
+        bits.finish()
+    }
+
+    /// Per-level limits multiply: 4096 elements of 20 fields is 81,920 leaves
+    /// from a payload no per-level limit rejects.
+    #[test]
+    fn the_total_leaf_count_is_capped_and_counted_once() {
+        let (data, bit_count) = many_leaves(4096, 20);
+        let mut stats = ArrayDecodeStats::default();
+
+        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
+
+        assert_eq!(fields.len(), MAX_TOTAL_LEAVES);
+        assert_eq!(stats.fields_emitted, MAX_TOTAL_LEAVES as u64);
+        assert_eq!(stats.truncations, 1, "{stats:?}");
+        assert_eq!(stats.elements_decoded, 4096);
+        assert_eq!(stats.errors, 0, "{stats:?}");
+    }
+
+    #[test]
+    fn exactly_the_leaf_cap_is_not_a_truncation() {
+        let (data, bit_count) = many_leaves(512, 128);
+        let mut stats = ArrayDecodeStats::default();
+
+        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
+
+        assert_eq!(fields.len(), MAX_TOTAL_LEAVES);
+        assert!(stats.is_clean(), "{stats:?}");
     }
 
     #[test]

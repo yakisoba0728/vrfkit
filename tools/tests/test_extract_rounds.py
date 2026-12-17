@@ -1,6 +1,8 @@
 """`extract_rounds.py`: rows come from the phase RPCs, never from RoundResults."""
 from __future__ import annotations
 
+from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -28,6 +30,64 @@ def result_rows(t, index, team, role, result):
 
 EVENTS = [("roundStarted", 1011, 0), ("spikePlanted", 2200, None),
           ("spikeExploded", 2490, None), ("roundStarted", 2010, 1)]
+
+
+class ParquetCliGuardTests(TempDirTestCase):
+    """`parquet_cli` is shared by three scripts: each protects its own source
+    and reports a row that does not fit the schema instead of a traceback."""
+
+    def modules(self):
+        import extract_damage_events
+        import extract_round_rewards
+        return (rounds, extract_damage_events, extract_round_rewards)
+
+    def test_a_script_cannot_overwrite_its_own_source(self):
+        export = self.tmp() / "export"
+        export.mkdir()
+        for module in self.modules():
+            with self.subTest(module=module.__name__):
+                source = Path(module.__file__)
+                before = source.read_bytes()
+                code, stdout, stderr = run_cli(module.main, "--export", export, "--out", source)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED: output aliases an input or implementation file", stderr)
+                self.assertEqual(stdout, "")
+                self.assertEqual(source.read_bytes(), before)
+
+    def test_the_source_check_names_the_caller_not_extract_rounds(self):
+        """Another script's file is an ordinary path: only the caller's own
+        `source` is protected, so the guard is not a blanket refusal."""
+        export = self.tmp() / "export"
+        export.mkdir()
+        sentinel = export / "other.py"
+        sentinel.write_bytes(b"x")
+        built = ([], {}, [])
+        with mock.patch.object(rounds, "build", return_value=built):
+            code, _, _ = run_cli(rounds.main, "--export", export, "--out",
+                                 export / "rounds.parquet")
+        self.assertEqual(code, 0)
+        self.assertEqual(sentinel.read_bytes(), b"x")
+
+    def test_a_value_of_the_wrong_type_fails_cleanly_and_writes_nothing(self):
+        export = self.tmp() / "export"
+        export.mkdir()
+        out = export / "rounds.parquet"
+        row = dict.fromkeys(rounds.SCHEMA.names)
+        row["winning_team"] = 1.5  # a float where the schema wants a string
+        with mock.patch.object(rounds, "build", return_value=([row], {}, [])):
+            code, stdout, stderr = run_cli(rounds.main, "--export", export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED:", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(out.exists())
+
+    def test_a_type_error_raised_while_building_fails_cleanly(self):
+        export = self.tmp() / "export"
+        export.mkdir()
+        with mock.patch.object(rounds, "build", side_effect=pa.ArrowTypeError("bad column")):
+            code, _, stderr = run_cli(rounds.main, "--export", export, "--out",
+                                      export / "rounds.parquet")
+        self.assertEqual((code, "FAILED: bad column" in stderr), (1, True))
 
 
 class ExtractRoundsTests(TempDirTestCase):

@@ -43,6 +43,7 @@ const _: () = assert!(
 /// by a zero-sized marker per table (e.g. `FieldsTable`); the public writer
 /// names are type aliases over [`TableWriter`].
 pub trait Table {
+    /// The record one row of this table is written from.
     type Row;
 
     /// Rows per row group when the caller does not choose: peak memory

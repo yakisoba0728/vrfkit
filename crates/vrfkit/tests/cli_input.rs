@@ -249,3 +249,233 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A replay with one ReplayData chunk and one snapshot, and nothing a streaming
+/// reader would skip.
+fn compact_replay() -> Vec<u8> {
+    let mut data = preamble();
+    data.extend(main_chunk());
+    data.extend(chunk(
+        2,
+        &checkpoint(0, &checkpoint_tables(&frame(2.0, &[], 0, &[])), 0),
+    ));
+    data
+}
+
+/// `compact_replay`, then an unknown chunk declaring 128 MiB that is never
+/// written (a sparse hole), then a repeated Header chunk so the declared size
+/// fits the file. Whole-file input would hold all of it in memory.
+fn write_padded_replay(path: &std::path::Path) {
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(&compact_replay()).unwrap();
+    file.write_all(&99_u32.to_le_bytes()).unwrap();
+    file.write_all(&(128_i32 * 1024 * 1024).to_le_bytes())
+        .unwrap();
+    file.seek(SeekFrom::Current(128 * 1024 * 1024)).unwrap();
+    file.write_all(&chunk(0, &header_payload())).unwrap();
+}
+
+/// `text` without the lines that start (after indent) with one of `labels`.
+fn without_lines(text: &str, labels: &[&str]) -> String {
+    text.lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !labels.iter().any(|label| line.starts_with(label))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `inspect` and `diag` read the preamble and chunk headers from the file, and
+/// seek over every payload: a sparse unknown chunk changes only the counts that
+/// describe it, and the reported size is the file's real length.
+#[test]
+fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
+    let dir = scratch("cli-input", "inspect-diag-sparse");
+    let compact = dir.join("compact.vrf");
+    let padded = dir.join("padded.vrf");
+    fs::write(&compact, compact_replay()).unwrap();
+    write_padded_replay(&padded);
+    let compact_len = fs::metadata(&compact).unwrap().len();
+    let padded_len = fs::metadata(&padded).unwrap().len();
+    assert!(padded_len > 128 * 1024 * 1024);
+
+    let (control, run) = (
+        vrfkit(&["inspect", path_arg(&compact)]),
+        vrfkit(&["inspect", path_arg(&padded)]),
+    );
+    for (run, len, unknown, header) in [
+        (&control, compact_len, "0 chunks", "0 chunks"),
+        (&run, padded_len, "1 chunks", "1 chunks"),
+    ] {
+        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        assert_eq!(
+            line_value(&run.stdout, "File size:"),
+            format!("{len} bytes")
+        );
+        assert_eq!(line_value(&run.stdout, "Unknown:"), unknown);
+        assert_eq!(line_value(&run.stdout, "Header (extra):"), header);
+        assert_eq!(line_value(&run.stdout, "Checkpoint:"), "1 chunks");
+    }
+    let skipped = ["File size:", "Unknown:", "Header (extra):"];
+    assert_eq!(
+        without_lines(&control.stdout, &skipped),
+        without_lines(&run.stdout, &skipped),
+        "padding changes only the counts that describe it"
+    );
+
+    let mut reports = Vec::new();
+    for (path, len, unknown) in [(&compact, compact_len, 0), (&padded, padded_len, 1)] {
+        let json_path = dir.join("diag.json");
+        let run = vrfkit(&["diag", path_arg(path), "--json", path_arg(&json_path)]);
+        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        let json = fs::read_to_string(&json_path).unwrap();
+        assert_eq!(json_u64(&json, "file_size"), len);
+        assert_eq!(json_u64(&json, "unknown"), unknown);
+        assert_eq!(json_u64(&json, "replay_data"), 1);
+        assert_eq!(json_u64(&json, "replay_data_frames"), 1);
+        fs::remove_file(&json_path).unwrap();
+        reports.push(json);
+    }
+    let described = ["\"file\"", "\"file_size\"", "\"unknown\""];
+    assert_eq!(
+        without_lines(&reports[0], &described),
+        without_lines(&reports[1], &described),
+        "padding changes only the fields that describe it"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A malformed chunk header after the preamble ends `inspect` and `diag` with
+/// the container error, as `validate` reports it. `inspect` has printed the
+/// sections it read before the chunk walk, and `diag` has printed no report.
+#[test]
+fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
+    let dir = scratch("cli-input", "inspect-diag-malformed");
+    let path = dir.join("replay.vrf");
+    let mut bad_size = Vec::new();
+    add_u32(&mut bad_size, 99);
+    add_i32(&mut bad_size, -1);
+    let mut past_end = Vec::new();
+    add_u32(&mut past_end, 99);
+    add_i32(&mut past_end, 64);
+    for (suffix, message) in [
+        (
+            vec![0xAB; 4],
+            "container error: chunk header: needed 8 bytes, only 4 available",
+        ),
+        (bad_size, "container error: invalid chunk size: -1"),
+        (
+            past_end,
+            "container error: chunk payload: needed 64 bytes, only 0 available",
+        ),
+    ] {
+        let mut data = preamble();
+        data.extend(main_chunk());
+        data.extend(suffix);
+        fs::write(&path, &data).unwrap();
+        for command in ["inspect", "diag", "validate"] {
+            let run = vrfkit(&[command, path_arg(&path)]);
+            assert_eq!(run.code, Some(1), "{command}: {}", run.stderr);
+            assert!(
+                run.stderr
+                    .lines()
+                    .any(|line| line == format!("error: {message}")),
+                "{command}: {}",
+                run.stderr
+            );
+        }
+        let inspect = vrfkit(&["inspect", path_arg(&path)]);
+        assert!(
+            inspect.stdout.contains("=== Chunks ==="),
+            "{}",
+            inspect.stdout
+        );
+        assert!(
+            !inspect.stdout.contains("ReplayData:"),
+            "{}",
+            inspect.stdout
+        );
+        assert!(vrfkit(&["diag", path_arg(&path)]).stdout.is_empty());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A snapshot failure in `diag` carries the snapshot's zero-based position
+/// (and its wire id once read), as `export --checkpoints` reports it. The bad
+/// snapshot is the second, so the position is the number completed before it.
+#[test]
+fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
+    let dir = scratch("cli-input", "diag-checkpoint-context");
+    let path = dir.join("replay.vrf");
+    let empty_frame = frame(2.0, &[], 0, &[]);
+    let good = chunk(2, &checkpoint(0, &checkpoint_tables(&empty_frame), 0));
+
+    let mut trailing_frame_byte = empty_frame.clone();
+    trailing_frame_byte.push(0xff);
+    let mut bad_tables = checkpoint_tables(&empty_frame);
+    bad_tables[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    for (second, prefix) in [
+        // The chunk ends before its own id was read: the position stands in.
+        (chunk(2, &[1, 0]), "checkpoint #1: container error: "),
+        // A frame error inside the snapshot, not the main stream.
+        (
+            chunk(
+                2,
+                &checkpoint(1, &checkpoint_tables(&trailing_frame_byte), 0),
+            ),
+            "checkpoint checkpoint1: frame error: ",
+        ),
+        // A table error names the wire id.
+        (
+            chunk(2, &checkpoint(1, &bad_tables, 0)),
+            "checkpoint checkpoint1: checkpoint tables ended at ",
+        ),
+    ] {
+        let mut data = preamble();
+        data.extend(main_chunk());
+        data.extend(&good);
+        data.extend(second);
+        fs::write(&path, &data).unwrap();
+
+        let run = vrfkit(&["diag", path_arg(&path)]);
+        assert_eq!(
+            run.code,
+            Some(1),
+            "{prefix}: {}\n{}",
+            run.stdout,
+            run.stderr
+        );
+        let error = run
+            .stderr
+            .lines()
+            .find(|line| line.starts_with("error: "))
+            .unwrap_or_else(|| panic!("{prefix}: no error line in {}", run.stderr));
+        assert!(
+            error.starts_with(&format!("error: {prefix}")),
+            "{prefix}: {error}"
+        );
+        assert!(run.stdout.is_empty(), "{prefix}: no report: {}", run.stdout);
+
+        // The same snapshot fails the same way through the export adapter.
+        #[cfg(feature = "export")]
+        {
+            let out = dir.join("out");
+            let export = vrfkit(&[
+                "export",
+                path_arg(&path),
+                "--out",
+                path_arg(&out),
+                "--checkpoints",
+            ]);
+            assert_eq!(export.code, Some(1), "{prefix}: {}", export.stderr);
+            assert!(
+                export.stderr.lines().any(|line| line == error),
+                "{prefix}: diag said {error:?}, export said {}",
+                export.stderr
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

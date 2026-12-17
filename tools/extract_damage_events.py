@@ -172,7 +172,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
 
 
 def main(argv=None) -> int:
-    return parquet_cli(__doc__, build, SCHEMA, "damage invocation(s)", argv)
+    return parquet_cli(__doc__, build, SCHEMA, "damage invocation(s)", argv, source=Path(__file__))
 
 
 if __name__ == "__main__":

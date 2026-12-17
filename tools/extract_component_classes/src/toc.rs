@@ -14,6 +14,10 @@ pub const TOC_MAGIC: &[u8; 16] = b"-==--==--==--==-";
 pub const SUPPORTED_TOC_VERSION: u8 = 5;
 const TOC_HEADER_SIZE: u32 = 144;
 const COMPRESSED_BLOCK_ENTRY_SIZE: u32 = 12;
+/// A block entry stores its sizes in 24 bits, so no block holds more than this
+/// many bytes: a larger declared stride could never be filled, and would only
+/// size an allocation from an untrusted header.
+pub const MAX_COMPRESSION_BLOCK_SIZE: u32 = 1 << 24;
 /// `FIoStoreTocEntryMeta` before TOC version 8: a 32-byte hash and a flag byte.
 const META_SIZE: usize = 33;
 
@@ -128,6 +132,11 @@ pub fn parse_toc(bytes: &[u8]) -> Result<Toc> {
     }
     if compression_block_size == 0 {
         return fail("utoc: compression block size 0");
+    }
+    if compression_block_size > MAX_COMPRESSION_BLOCK_SIZE {
+        return fail(format!(
+            "utoc: compression block size {compression_block_size} exceeds the {MAX_COMPRESSION_BLOCK_SIZE}-byte limit of a 24-bit block size"
+        ));
     }
 
     let n = entry_count as usize;
@@ -465,6 +474,23 @@ pub(crate) mod tests {
         let mut bad = build_toc(&two_chunk_spec());
         bad[0] = b'x';
         assert!(parse_toc(&bad).is_err());
+    }
+
+    #[test]
+    fn a_compression_block_size_beyond_24_bits_is_refused() {
+        let at_limit = TocSpec {
+            block_size: MAX_COMPRESSION_BLOCK_SIZE,
+            ..TocSpec::default()
+        };
+        assert!(parse_toc(&build_toc(&at_limit)).is_ok());
+        for size in [MAX_COMPRESSION_BLOCK_SIZE + 1, u32::MAX] {
+            let spec = TocSpec {
+                block_size: size,
+                ..TocSpec::default()
+            };
+            let err = parse_toc(&build_toc(&spec)).unwrap_err();
+            assert!(err.0.contains("block size"), "{err}");
+        }
     }
 
     #[test]

@@ -9,6 +9,13 @@ use crate::reader::{Cursor, Result, fail};
 
 const NONE: u32 = u32::MAX;
 
+/// Most path bytes one [`DirectoryIndex::files`] walk may build, file paths and
+/// the directory prefixes it keeps for children together (256 MiB). Every path
+/// repeats its ancestors' names, so a deep chain of long names turns an index
+/// of n bytes into on the order of n squared bytes of paths; real containers
+/// build tens of MiB.
+pub const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy)]
 struct DirEntry {
     name: u32,
@@ -89,6 +96,21 @@ impl DirectoryIndex {
     /// Out-of-range links, cycles, repeated file identities and unreachable
     /// files are errors: the listing would otherwise be incomplete or endless.
     pub fn files(&self) -> Result<Vec<(String, u32)>> {
+        self.files_within(MAX_PATH_BYTES)
+    }
+
+    /// [`Self::files`] with the path-byte budget as a parameter.
+    fn files_within(&self, max_path_bytes: usize) -> Result<Vec<(String, u32)>> {
+        let mut path_bytes = self.mount_point.len();
+        let mut spend = |bytes: usize| -> Result<()> {
+            path_bytes = path_bytes.saturating_add(bytes);
+            if path_bytes > max_path_bytes {
+                return fail(format!(
+                    "directory index: paths exceed the {max_path_bytes}-byte limit"
+                ));
+            }
+            Ok(())
+        };
         let mut out = Vec::with_capacity(self.files.len());
         if self.dirs.is_empty() && self.files.is_empty() {
             return Ok(out);
@@ -114,7 +136,9 @@ impl DirectoryIndex {
                 if !files_seen.insert(f) {
                     return fail(format!("directory index: file {f} visited more than once"));
                 }
-                out.push((format!("{prefix}{}", self.name(file.name)?), file.user_data));
+                let name = self.name(file.name)?;
+                spend(prefix.len() + name.len())?;
+                out.push((format!("{prefix}{name}"), file.user_data));
                 f = file.next_file;
             }
             // Children are pushed in reverse so they pop in list order.
@@ -137,6 +161,7 @@ impl DirectoryIndex {
                 } else {
                     self.name(entry.name)?
                 };
+                spend(prefix.len() + name.len() + 1)?;
                 children.push((child, format!("{prefix}{name}/")));
                 child = entry.next_sibling;
             }
@@ -201,6 +226,40 @@ pub(crate) mod tests {
             &[(1, NONE, 7), (2, 2, 8), (3, NONE, 9)],
             &["Sub", "a.uasset", "b.uasset", "c.umap"],
         )
+    }
+
+    /// A chain of directories, each named by one `len`-byte string, ending in
+    /// one file: path length grows with depth, so total path bytes grow with
+    /// its square.
+    fn chain(depth: u32, len: usize) -> Vec<u8> {
+        let dirs: Vec<(u32, u32, u32, u32)> = (0..depth)
+            .map(|d| {
+                let name = if d == 0 { NONE } else { 0 };
+                let child = if d + 1 < depth { d + 1 } else { NONE };
+                let file = if d + 1 == depth { 0 } else { NONE };
+                (name, child, NONE, file)
+            })
+            .collect();
+        let long = "d".repeat(len);
+        build_index("/", &dirs, &[(1, NONE, 0)], &[&long, "f"])
+    }
+
+    #[test]
+    fn a_deep_chain_of_long_names_is_cut_off_at_the_path_byte_limit() {
+        let idx = parse_directory_index(&chain(50, 1000)).unwrap();
+        // About 1.3 MB of prefixes and paths, quadratic in the 50 KB index.
+        let err = idx.files_within(100_000).unwrap_err();
+        assert!(err.0.contains("100000-byte limit"), "{err}");
+        let files = idx.files_within(10_000_000).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0.len(), 1 + 49 * 1001 + 1);
+    }
+
+    #[test]
+    fn the_production_limit_admits_a_realistic_walk() {
+        const _: () = assert!(MAX_PATH_BYTES == 256 * 1024 * 1024);
+        let idx = parse_directory_index(&sample()).unwrap();
+        assert_eq!(idx.files().unwrap().len(), 3);
     }
 
     #[test]

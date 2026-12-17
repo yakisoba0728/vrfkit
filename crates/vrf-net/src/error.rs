@@ -30,6 +30,12 @@ pub enum NetError {
     #[error("package-map export declared {count} GUIDs (max {max})")]
     InvalidGuidCount { count: i32, max: u32 },
 
+    /// A schema failure `load_object` is not expected to produce. Carried as
+    /// an error instead of asserting unreachability: `SchemaError` is
+    /// `#[non_exhaustive]`, so a new variant must surface, never panic.
+    #[error("unexpected schema error while reading a net GUID: {0}")]
+    Schema(vrf_schema::SchemaError),
+
     /// Function count 0 is an unresolved group, not a class with no functions.
     #[error("ClassNetCache block for an unresolved group: function count unknown")]
     UnresolvedFunctionCount,

@@ -11,7 +11,7 @@ stated observation scope. Absence in a sample is not proof of format-wide absenc
 
 Current validation is [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md): one
 acceptance rule on 1,018 replays of the 24 builds through 13.06, applied in
-separate runs to 3 13.08, 5 13.09, 28 13.10 and 4 13.11 replays (28 builds in all).
+separate runs to 3 13.08, 5 13.09, 28 13.10, 4 13.11 and 5 china-13.11 replays (29 builds in all).
 The [13.11 integration run](BUILD_VERIFICATION.md#1311-integration-run)
 covers 49 additional replays and records the limits of derived observations.
 Structured-array children are

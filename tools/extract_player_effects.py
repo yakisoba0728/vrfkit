@@ -69,7 +69,8 @@ def build(export_dir: Path) -> dict:
     paths = load_net_guids(export_dir, "path")
     path = export_dir / "fields.parquet"
     # Older exports may have only the typed columns.
-    available = pq.read_schema(path).names
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        available = source.schema_arrow.names
     columns = COLUMNS + EVIDENCE_COLUMNS if set(EVIDENCE_COLUMNS) <= set(available) else COLUMNS
     fields = read_parquet(path, columns=columns,
                            filters=[("group_path", "in", [BLIND_GROUP, EFFECT_GROUP])])

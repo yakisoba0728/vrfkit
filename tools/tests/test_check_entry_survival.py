@@ -440,6 +440,77 @@ def write_export(directory: Path, build: str, main: dict, checkpoint=None):
         }), directory / "checkpoint_export_fields.parquet")
 
 
+class RegionTests(TempDirTestCase):
+    """`release-china-MM.mm` is its own lineage: it must neither crash the
+    version ordering nor be judged against (or collide with) the global builds."""
+
+    def test_regional_builds_have_a_version_and_a_region(self):
+        china = "++Ares-Core+release-china-13.11"
+        self.assertEqual(guard.build_version(china), (13, 11))
+        self.assertEqual(guard.build_region(china), "china")
+        self.assertEqual(guard.build_region("++Ares-Core+release-13.11"), "global")
+        self.assertEqual(guard.short(china), "13.11")
+        for bad in ("++Ares-Core+release-cn-13.11", "release-china-13", "13.11"):
+            with self.assertRaises(guard.InputError, msg=bad):
+                guard.build_version(bad)
+
+    def test_load_export_skips_and_counts_another_region(self):
+        d = self.tmp() / "e"
+        write_export(d, "china-13.11", {STATE: [("bArmed", 11, 3)]})
+        stats = guard.LoadStats()
+        self.assertIsNone(guard.load_export(d, stats, region="global"))
+        self.assertEqual(dict(stats.other_region), {"++Ares-Core+release-china-13.11": 1})
+        self.assertEqual((stats.exports, stats.main_groups), (0, 0))
+        self.assertIsNotNone(guard.load_export(d, stats, region="china"))
+        self.assertEqual(stats.exports, 1)
+
+    def write_mixed_root(self) -> Path:
+        root = self.tmp() / "exports"
+        write_committed_findings(root)
+        for i in range(2):
+            write_export(root / f"cn{i}", "china-13.02", {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "cn-old", "china-13.01", {STATE: [("bArmed", 11, 3)]})
+        return root
+
+    def test_a_china_export_in_the_root_does_not_fail_a_global_run(self):
+        root = self.write_mixed_root()
+        report = root.parent / "report.json"
+        for argv in (["--json", str(report)], ["--compare", "13.01", "13.02"]):
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = guard.main(["--root", str(root), *argv])
+                self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+                self.assertIn("region: global; exports skipped as another region: 3", out.getvalue())
+        # The skipped exports are listed per build.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            guard.main(["--root", str(root), "--json", str(report)])
+        self.assertIn("exports skipped as another region: 3", out.getvalue())
+        self.assertIn("  ++Ares-Core+release-china-13.02: 2", out.getvalue())
+        self.assertEqual([b["build"] for b in json.loads(report.read_text(encoding="utf-8"))["builds"]],
+                         ["12.08", "13.01", "13.02"])
+
+    def test_the_china_region_judges_only_china_and_reports_the_rest(self):
+        root = self.write_mixed_root()
+        empty = root.parent / "empty.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = guard.main(["--root", str(root), "--region", "china", "--expected", str(empty)])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        text = out.getvalue()
+        self.assertIn("region: china; exports skipped as another region: 36", text)
+        self.assertIn("entry survival: 3 export(s), 2 builds", text)
+
+    def test_a_region_with_no_export_fails_loudly(self):
+        root = self.tmp() / "exports"
+        write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = guard.main(["--root", str(root), "--region", "china"])
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED", err.getvalue())
+
+
 class LoadTests(TempDirTestCase):
     def test_a_checkpoint_only_declaration_counts_and_joins_on_the_ordinal(self):
         new = "/Game/New.New_C"

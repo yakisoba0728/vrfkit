@@ -6,15 +6,19 @@ gated. Only a comparison that measured nothing fails (`coverage_problems`).
 NDJSON is streamed.
 
 Usage:
-    python tools/compare_with_csharp.py CSHARP_DIR VRFKIT_DIR
+    python tools/compare_with_csharp.py CSHARP_DIR VRFKIT_DIR [--out REPORT]
 
     CSHARP_DIR   the C# export (manifest.json, events.ndjson, movement.ndjson)
     VRFKIT_DIR   vrfkit's export of the same replay (manifest.json,
                  fields.parquet, movement.parquet)
+    --out        where the report is written (default:
+                 VRFKIT_DIR/comparison_report.txt); it may not be one of the
+                 inputs above
 """
 
 from __future__ import annotations
 
+import argparse
 import itertools
 import json
 import statistics
@@ -28,7 +32,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from atomic_io import atomic_write_text  # noqa: E402
+from atomic_io import atomic_write_text, refuse_input_path  # noqa: E402
 from wire_bits import read_parquet  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
     CLASS_NET_CACHE_SUFFIX,
@@ -454,10 +458,32 @@ def compare_raw_blobs(cs_events_path: Path) -> str:
     return "\n".join(lines)
 
 
-def main():
-    if len(sys.argv) != 3:
-        sys.exit(f"Usage: python {sys.argv[0]} <csharp_dir> <vrfkit_dir>")
-    cs_dir, vk_dir = Path(sys.argv[1]), Path(sys.argv[2])
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Compare vrfkit's export of a replay with the C# reference parser's.",
+        epilog="Exit 1 when the comparison measured nothing; the report is otherwise "
+               "informational.")
+    parser.add_argument("csharp_dir", type=Path, help="the C# export directory")
+    parser.add_argument("vrfkit_dir", type=Path, help="vrfkit's export of the same replay")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="report path (default: <vrfkit_dir>/comparison_report.txt)")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    cs_dir, vk_dir = args.csharp_dir, args.vrfkit_dir
+    out_path = args.out if args.out is not None else vk_dir / "comparison_report.txt"
+    try:
+        # An --out naming an input would replace the data being compared.
+        refuse_input_path(out_path, [
+            Path(__file__),
+            *(cs_dir / name for name in ("manifest.json", "events.ndjson", "movement.ndjson")),
+            *(vk_dir / name for name in ("manifest.json", "fields.parquet", "movement.parquet")),
+        ])
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     cs_events = cs_dir / "events.ndjson"
     vk_fields = vk_dir / "fields.parquet"
     cs_manifest = json.loads((cs_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -481,7 +507,6 @@ def main():
 
     full_report = "\n".join(report_parts)
     print(full_report)
-    out_path = vk_dir / "comparison_report.txt"
     atomic_write_text(out_path, full_report)
     print(f"\n[Report written to {out_path}]")
 

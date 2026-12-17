@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -378,3 +380,59 @@ class BuildTests(unittest.TestCase):
         labels = ["13.06", "9.10", "12.10", "13.05", "11.06", "13.06", "10.01"]
         self.assertEqual(raw_inventory.newest_builds(labels), ("12.10", "13.05", "13.06"))
         self.assertEqual(raw_inventory.newest_builds(["13.10", "13.2", "13.06"], 2), ("13.06", "13.10"))
+
+    def test_china_builds_parse_and_validate(self):
+        text = "Branch: ++Ares-Core+release-china-13.11"
+        self.assertEqual(raw_inventory.parse_build(text), "china-13.11")
+        args = raw_inventory.parse_args(["vrfkit", "corpus", "--build", "china-13.11", "--build", "13.10"])
+        self.assertEqual(args.builds, ["china-13.11", "13.10"])
+        for bad in ("china-", "cn-13.11", "china-13", "13.11.1"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit, msg=bad):
+                raw_inventory.parse_args(["vrfkit", "corpus", "--build", bad])
+
+    def test_newest_builds_orders_by_region_then_number(self):
+        """A regional label must not crash the numeric sort, and 13.10 still beats 13.9."""
+        labels = ["13.9", "china-13.11", "13.10", "china-13.2", "12.10"]
+        self.assertEqual(
+            raw_inventory.newest_builds(labels, 3), ("13.10", "china-13.2", "china-13.11")
+        )
+        self.assertEqual(raw_inventory.newest_builds(["china-13.11"]), ("china-13.11",))
+        self.assertEqual(
+            raw_inventory.build_sort_key("china-13.11"), ("china", 13, 11)
+        )
+        self.assertEqual(raw_inventory.build_sort_key("13.04"), ("", 13, 4))
+
+
+class SubprocessTimeoutTests(TempDirTestCase):
+    def test_inspect_and_export_pass_a_timeout(self):
+        replay = raw_inventory.ReplayCandidate(Path("private.vrf"), "13.04", 1)
+        with mock.patch.object(raw_inventory.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="Branch: release-13.04", stderr="")
+            self.assertEqual(raw_inventory.inspect_build(Path("vrfkit"), replay.path), "13.04")
+            self.assertEqual(run.call_args.kwargs["timeout"], raw_inventory.INSPECT_TIMEOUT_SECONDS)
+            run.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+            with self.assertRaises(RuntimeError):
+                raw_inventory.export_and_analyze(
+                    Path("vrfkit"), replay, raw_inventory.Inventory(), 1
+                )
+            self.assertEqual(run.call_args.kwargs["timeout"], raw_inventory.EXPORT_TIMEOUT_SECONDS)
+
+    def test_an_inspect_timeout_is_an_unreadable_header_not_a_traceback(self):
+        expired = subprocess.TimeoutExpired(["vrfkit", "private.vrf"], 1)
+        with mock.patch.object(raw_inventory.subprocess, "run", side_effect=expired):
+            self.assertIsNone(raw_inventory.inspect_build(Path("vrfkit"), Path("private.vrf")))
+
+    def test_an_export_timeout_is_reported_without_the_path(self):
+        script = self.tmp() / "vrfkit.exe"
+        script.write_bytes(b"")
+        corpus = self.tmp()
+        (corpus / "private-name.vrf").write_bytes(b"x")
+        expired = subprocess.TimeoutExpired(["vrfkit", "private-name.vrf"], 1)
+        error = io.StringIO()
+        with mock.patch.object(raw_inventory, "inspect_build", return_value="13.04"), \
+                mock.patch.object(raw_inventory, "export_and_analyze", side_effect=expired), \
+                redirect_stderr(error):
+            code = raw_inventory.main([str(script), str(corpus)])
+        self.assertEqual(code, 1)
+        self.assertIn("TimeoutExpired", error.getvalue())
+        self.assertNotIn("private-name", error.getvalue())

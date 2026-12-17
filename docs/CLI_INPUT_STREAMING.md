@@ -1,10 +1,16 @@
 # CLI file input
 
-`vrfkit validate` and `vrfkit export` read container chunks from read-only
-file handles. They share the file input source of `ReplayReader::read_path`
-([Reader file input](READER_INPUT_STREAMING.md)), along with the existing
-decode pass. They do not retain an owned copy of the complete replay. `inspect` and `diag` still use their
-existing whole-file paths.
+`vrfkit validate`, `export`, `inspect` and `diag` read container chunks from
+read-only file handles. They share the file input source of
+`ReplayReader::read_path` ([Reader file input](READER_INPUT_STREAMING.md)),
+along with the existing decode pass. They do not retain an owned copy of the
+complete replay. `inspect` reads only the preamble and each chunk header and
+seeks over every body. `diag` reads the Event and Checkpoint bodies it walks on
+its one main cursor, one buffer at a time, with the ReplayData lookahead
+described below; unlike `export --checkpoints` it has no third cursor, so its
+snapshots are decoded in file order between the main chunks. The historical
+measurements below were taken when `inspect` and `diag` still read the whole
+file.
 
 ## Input and parallelism
 
@@ -112,3 +118,27 @@ published its empty tables. This is a
 skipped-input memory proof, not a bound on decoded chunks or a claim of
 real-replay throughput or peak-RSS improvement. Such measurements require
 separate, correctly attributed repeated runs.
+
+### `inspect` and `diag` file input
+
+`inspect` and `diag` moved to the same input source after the measurements
+above, so none of them describe it. Their evidence is separate:
+
+- The `cli_input` tests run both commands on a replay with and without a
+  declared 128 MiB sparse unknown chunk and require the same output except for
+  the lines that describe the padding (`File size`, `Unknown`, `Header
+  (extra)`; `file_size`, `unknown`), the file's real length, and the container
+  errors for a truncated header, a negative size and a payload past the end.
+  They also require `diag` to report a failing snapshot as `checkpoint
+  <id>:` or `checkpoint #<index>:` with its container, frame or table error,
+  the way `export --checkpoints` does.
+- A release build of the parent commit (`4672df3`) and of this tree ran
+  `inspect` and `diag` on all 54 replays of the private 13.11 and china-13.11
+  corpora (`inspect`), six of them under `diag --json`, 11 truncated or
+  extended copies of one replay under both commands, a missing path and a directory. Exit code,
+  stdout, stderr and the JSON file were byte-identical in every case.
+- Peak commit (`PeakPagefileUsage` of the child process, polled every 5 ms
+  until exit; one run each, so not a timing or throughput claim) on a 15.5 MiB
+  china-13.11 replay followed by a declared 1 GiB unknown chunk of zeros and an
+  empty Header chunk: `inspect` 1042 MiB before and 1.1 MiB after, `diag` 1063
+  MiB before and 27 MiB after.

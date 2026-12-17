@@ -108,7 +108,8 @@ need a corpus — see [Environment](#environment) below.
   cover only the fields they contain. The report and logs are kept 14 days as
   an artifact, failures included; replays and Parquet are not uploaded.
 - **`linux-rust`** (Ubuntu 24.04, Rust 1.86): all-feature workspace tests,
-  core-only CLI tests, and the same three pinned, SHA-256-checked public
+  core-only CLI tests, `check_docs.py` in full (verifying the non-Windows Rust
+  and Python suite counts on Linux), and the same three pinned, SHA-256-checked public
   fixtures as Windows. It runs the corpus baselines, main and checkpoint
   export audit, and the independent typed/raw evidence comparison. The
   aggregate `linux-public-replay-verification` reports are retained 14 days,
@@ -129,7 +130,7 @@ need a corpus — see [Environment](#environment) below.
 `CI complete` succeeds only when every job above succeeds; a failure,
 cancellation or skip cannot pass it. Only the 12.10, 12.11 and 13.00 corpus
 baselines have a public fixture; every other `build_*.json` (11.06-12.09,
-13.01, 13.02, 13.04-13.06, 13.08-13.10) names a private corpus under
+13.01, 13.02, 13.04-13.06, 13.08-13.11 and `build_china_1311.json`) names a private corpus under
 `%LOCALAPPDATA%\vrfkit\baseline-corpora` and is still yours to run.
 
 These checks live in the reusable `ci.yml`, so Linux runtime and replay

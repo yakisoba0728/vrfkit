@@ -1,0 +1,456 @@
+{
+ "corpus": "%LOCALAPPDATA%\\vrfkit\\baseline-corpora\\build_1311",
+ "branches": {
+  "++Ares-Core+release-13.11": 49
+ },
+ "totals": {
+  "blocks": 33223367,
+  "fields": 24161833,
+  "rpcs": 18183503,
+  "malformed": 0,
+  "skipped": 443943145
+ },
+ "per_file": {
+  "00c4d7b4-79b0-4e5c-a5de-42f2e96ca4f6.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 888125,
+   "fields": 649074,
+   "rpcs": 484798,
+   "malformed": 0,
+   "skipped": 49599369
+  },
+  "0184d57f-19d2-4cba-b7a3-97398905eabd.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 711460,
+   "fields": 527887,
+   "rpcs": 392298,
+   "malformed": 0,
+   "skipped": 29376337
+  },
+  "020940b3-64d2-4e97-a452-fa6e7682824b.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 418194,
+   "fields": 285349,
+   "rpcs": 248969,
+   "malformed": 0,
+   "skipped": 2445046
+  },
+  "067a7c01-8ba6-41e0-9821-2529a79f119e.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 768959,
+   "fields": 590323,
+   "rpcs": 390082,
+   "malformed": 0,
+   "skipped": 4171892
+  },
+  "0e6d9f6f-3d9d-4f88-87da-da11ad4bc77c.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 833232,
+   "fields": 610298,
+   "rpcs": 426123,
+   "malformed": 0,
+   "skipped": 29661305
+  },
+  "0ec0a682-2bc8-43d8-ad2a-7da668f919f2.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 855208,
+   "fields": 637494,
+   "rpcs": 460201,
+   "malformed": 0,
+   "skipped": 8384059
+  },
+  "24269054-d02a-42cf-9c8a-d21eb80c10be.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 580288,
+   "fields": 436686,
+   "rpcs": 317386,
+   "malformed": 0,
+   "skipped": 2306786
+  },
+  "28052966-d718-490d-b111-e66710c2f21c.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 691637,
+   "fields": 497092,
+   "rpcs": 374084,
+   "malformed": 0,
+   "skipped": 5962214
+  },
+  "294c39c7-482b-4114-9f7e-19e1c6c052ce.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 758842,
+   "fields": 542371,
+   "rpcs": 411743,
+   "malformed": 0,
+   "skipped": 2864544
+  },
+  "3172e2f4-24eb-474e-aa23-1c1836dbcbe9.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 488374,
+   "fields": 333361,
+   "rpcs": 300952,
+   "malformed": 0,
+   "skipped": 2463696
+  },
+  "388ce656-c84e-4ca8-815a-50bf078dea04.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 326162,
+   "fields": 238773,
+   "rpcs": 180910,
+   "malformed": 0,
+   "skipped": 1552264
+  },
+  "4066efb1-e46c-4c80-8754-d92acb5553fd.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 721833,
+   "fields": 534303,
+   "rpcs": 399679,
+   "malformed": 0,
+   "skipped": 3558010
+  },
+  "48ddaf71-bc2b-4d11-9b23-05c20f828fe0.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 175751,
+   "fields": 124611,
+   "rpcs": 95294,
+   "malformed": 0,
+   "skipped": 623296
+  },
+  "51c77264-96e7-405c-89cf-c3f873f37a5d.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 739148,
+   "fields": 536091,
+   "rpcs": 407993,
+   "malformed": 0,
+   "skipped": 3643115
+  },
+  "520aa1f9-5497-4d59-9b0a-d2e37a34a311.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 797499,
+   "fields": 595421,
+   "rpcs": 433090,
+   "malformed": 0,
+   "skipped": 4777382
+  },
+  "5511bddb-2fb9-4f3a-8938-e14f616a94db.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 760455,
+   "fields": 551320,
+   "rpcs": 421043,
+   "malformed": 0,
+   "skipped": 24116066
+  },
+  "55e727da-4045-484c-abba-14c1a5dbbef5.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 686802,
+   "fields": 492439,
+   "rpcs": 390212,
+   "malformed": 0,
+   "skipped": 4160008
+  },
+  "5641b325-5d25-40de-a2f5-13e59c114e3c.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 431549,
+   "fields": 322417,
+   "rpcs": 220979,
+   "malformed": 0,
+   "skipped": 3330135
+  },
+  "66355b64-4da1-426c-adac-b03c648c808e.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 808348,
+   "fields": 593770,
+   "rpcs": 417437,
+   "malformed": 0,
+   "skipped": 31177975
+  },
+  "7122120d-a2ea-413a-ada5-00231827496d.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 659048,
+   "fields": 485040,
+   "rpcs": 360521,
+   "malformed": 0,
+   "skipped": 4835353
+  },
+  "73422b1e-410d-4c94-9a61-814707a9f72b.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 586574,
+   "fields": 422565,
+   "rpcs": 324257,
+   "malformed": 0,
+   "skipped": 2611461
+  },
+  "74dad956-578a-402c-82eb-130bcc72448d.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 781079,
+   "fields": 573445,
+   "rpcs": 420674,
+   "malformed": 0,
+   "skipped": 5218650
+  },
+  "751d086d-712a-4728-9199-235adb6363db.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 630149,
+   "fields": 459267,
+   "rpcs": 339929,
+   "malformed": 0,
+   "skipped": 4770906
+  },
+  "760b5d9d-aa5c-4219-8340-75d2cac3db4f.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 672656,
+   "fields": 483609,
+   "rpcs": 376854,
+   "malformed": 0,
+   "skipped": 4336847
+  },
+  "76e7b6a6-eb10-40e2-a984-2799d8e5a2ee.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 965362,
+   "fields": 711956,
+   "rpcs": 546116,
+   "malformed": 0,
+   "skipped": 12030361
+  },
+  "7a3b62c9-48ea-4586-b437-c644286e9da1.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 206368,
+   "fields": 151414,
+   "rpcs": 109510,
+   "malformed": 0,
+   "skipped": 1606675
+  },
+  "7b938d56-2043-489c-a91a-1dc891a76f15.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 767538,
+   "fields": 569683,
+   "rpcs": 400015,
+   "malformed": 0,
+   "skipped": 13951182
+  },
+  "7cc08235-01ea-4d0a-aa2a-8543f45e8144.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 293815,
+   "fields": 215584,
+   "rpcs": 154903,
+   "malformed": 0,
+   "skipped": 3485423
+  },
+  "7feb7af1-4ef9-480f-b3bd-b811303ff39b.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 769111,
+   "fields": 525617,
+   "rpcs": 454444,
+   "malformed": 0,
+   "skipped": 16908149
+  },
+  "80e81b32-0715-4351-bfd0-9cf2ac2b51fa.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 503095,
+   "fields": 343089,
+   "rpcs": 281849,
+   "malformed": 0,
+   "skipped": 3074449
+  },
+  "948b2f37-a57f-4fe4-a62e-12f9abc6f57b.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 828088,
+   "fields": 582264,
+   "rpcs": 464564,
+   "malformed": 0,
+   "skipped": 5546213
+  },
+  "959813fc-19ed-4333-b7ca-e06e02afa8e7.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 820436,
+   "fields": 595933,
+   "rpcs": 449203,
+   "malformed": 0,
+   "skipped": 5814467
+  },
+  "9ff526c9-a9cb-4f3c-964d-51720fc3b542.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 567400,
+   "fields": 416701,
+   "rpcs": 297564,
+   "malformed": 0,
+   "skipped": 8602368
+  },
+  "a0c5233a-a968-48b7-95ac-f9ccf59db6de.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 497422,
+   "fields": 358473,
+   "rpcs": 277901,
+   "malformed": 0,
+   "skipped": 2025194
+  },
+  "a34393f4-ec80-4ea9-8b5e-d1e2bf21ac33.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 585397,
+   "fields": 408013,
+   "rpcs": 329174,
+   "malformed": 0,
+   "skipped": 4281224
+  },
+  "a6d68dc1-52b2-48d3-9c95-77ad77c3d473.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 647641,
+   "fields": 460256,
+   "rpcs": 354833,
+   "malformed": 0,
+   "skipped": 6022565
+  },
+  "a9552d6d-41f1-486b-9f64-1d71ef9393f7.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 702714,
+   "fields": 503932,
+   "rpcs": 390695,
+   "malformed": 0,
+   "skipped": 3152053
+  },
+  "b0de9fef-9cbe-4881-a1b8-e6b3bd7fcfaf.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 780580,
+   "fields": 558368,
+   "rpcs": 436511,
+   "malformed": 0,
+   "skipped": 7453337
+  },
+  "cf82f70c-309b-4dad-a50b-1cddb1f83281.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 749595,
+   "fields": 543990,
+   "rpcs": 413654,
+   "malformed": 0,
+   "skipped": 6232995
+  },
+  "d1290f86-fff7-4fc5-a06c-7c06229e03f4.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 709370,
+   "fields": 526071,
+   "rpcs": 379696,
+   "malformed": 0,
+   "skipped": 4091747
+  },
+  "d1ebcb38-8772-4af8-993d-13f15cef9c20.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 854621,
+   "fields": 646379,
+   "rpcs": 450402,
+   "malformed": 0,
+   "skipped": 4689914
+  },
+  "d3f8a378-92d0-4d9c-84f8-ca7d810f824f.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 804662,
+   "fields": 609352,
+   "rpcs": 417189,
+   "malformed": 0,
+   "skipped": 3882790
+  },
+  "d81d466a-95f0-46cf-9add-9029da81dd7a.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 1132370,
+   "fields": 849405,
+   "rpcs": 608115,
+   "malformed": 0,
+   "skipped": 33769241
+  },
+  "da76bb85-c71d-43b8-b4e1-8e20b43a8b16.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 827285,
+   "fields": 627603,
+   "rpcs": 447413,
+   "malformed": 0,
+   "skipped": 7240645
+  },
+  "e583c56d-92fc-46d9-a703-c9642788cf0e.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 697421,
+   "fields": 480143,
+   "rpcs": 399020,
+   "malformed": 0,
+   "skipped": 2952211
+  },
+  "ef6bba3c-6c8d-4e17-b9d1-11a9ef686edc.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 482441,
+   "fields": 346513,
+   "rpcs": 266248,
+   "malformed": 0,
+   "skipped": 29894925
+  },
+  "f1ad6053-aee0-4be0-949a-f305e8fbcbad.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 904283,
+   "fields": 641159,
+   "rpcs": 508000,
+   "malformed": 0,
+   "skipped": 14932059
+  },
+  "f5160995-ba7f-4815-814c-d1a6928a884c.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 924776,
+   "fields": 668519,
+   "rpcs": 506329,
+   "malformed": 0,
+   "skipped": 4451835
+  },
+  "f6823b62-1f6a-48dc-8a98-7b8c1b01f798.vrf": {
+   "branch": "++Ares-Core+release-13.11",
+   "rate": "100.000000",
+   "blocks": 430204,
+   "fields": 298410,
+   "rpcs": 244647,
+   "malformed": 0,
+   "skipped": 1904407
+  }
+ }
+}

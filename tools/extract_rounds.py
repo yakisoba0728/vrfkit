@@ -158,18 +158,20 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     return rounds, counts, problems
 
 
-def parquet_cli(description, build, schema, noun, argv=None) -> int:
+def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     """The --export/--out command of a Parquet view: print `build`'s counts and
     each column's non-null count, then write its rows atomically -- unless it
-    reports a problem or --out names an export table: FAILED, exit 1, no file."""
+    reports a problem, a row does not fit `schema`, or --out names an export
+    table or `source` (the calling script): FAILED, exit 1, no file."""
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--export", type=Path, required=True, help="directory written by `vrfkit export`")
     ap.add_argument("--out", type=Path, required=True, help="output .parquet path")
     args = ap.parse_args(argv)
     try:
-        refuse_input_path(args.out, [*args.export.glob("*.parquet"), args.export / "manifest.json"])
+        refuse_input_path(args.out, [*args.export.glob("*.parquet"), args.export / "manifest.json",
+                                     source])
         rows, counts, problems = build(args.export)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"{len(rows)} {noun}")
@@ -181,14 +183,19 @@ def parquet_cli(description, build, schema, noun, argv=None) -> int:
         print(f"FAILED: {problem}", file=sys.stderr)
     if problems:
         return 1
-    table = pa.Table.from_pylist(rows, schema=schema)
-    atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
+    try:
+        table = pa.Table.from_pylist(rows, schema=schema)
+        atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
+    except (pa.ArrowTypeError, pa.ArrowInvalid) as exc:
+        # A row value of the wrong type for its column: a failed run, not a traceback.
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
     print(f"wrote {args.out}")
     return 0
 
 
 def main(argv=None) -> int:
-    return parquet_cli(__doc__, build, SCHEMA, "played round(s)", argv)
+    return parquet_cli(__doc__, build, SCHEMA, "played round(s)", argv, source=Path(__file__))
 
 
 if __name__ == "__main__":

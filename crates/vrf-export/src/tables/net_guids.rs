@@ -15,6 +15,7 @@ use crate::writer::{Table, TableWriter};
 /// Rows per row group by default; the ~16 K rows of a match fit in one.
 pub const DEFAULT_NET_GUID_ROW_GROUP_SIZE: usize = 131_072;
 
+/// The `net_guids` table: marker for [`TableWriter`], rows are [`NetGuidRecord`].
 pub struct NetGuidsTable;
 
 /// Streaming Parquet writer for NetGUID registrations.

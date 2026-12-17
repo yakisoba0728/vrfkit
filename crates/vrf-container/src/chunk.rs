@@ -8,14 +8,20 @@ use crate::io::le_u32;
 /// 0-3 are kept in `Unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkType {
+    /// Raw value 0: the replay header; must be the first chunk.
     Header,
+    /// Raw value 1: a block of frames, usually Oodle-compressed.
     ReplayData,
+    /// Raw value 2: a full snapshot of replication state.
     Checkpoint,
+    /// Raw value 3: a labelled server event.
     Event,
+    /// Any other raw value, kept as read.
     Unknown(u32),
 }
 
 impl ChunkType {
+    /// The kind a raw discriminant names; values other than 0-3 are `Unknown`.
     #[must_use]
     pub const fn from_raw(raw: u32) -> Self {
         match raw {
@@ -27,6 +33,7 @@ impl ChunkType {
         }
     }
 
+    /// The raw discriminant, the inverse of [`Self::from_raw`].
     #[must_use]
     pub const fn to_raw(self) -> u32 {
         match self {
@@ -42,7 +49,10 @@ impl ChunkType {
 /// A single chunk's type and byte range, without owning its payload.
 #[derive(Debug, Clone)]
 pub struct RawChunk {
+    /// The chunk's kind.
     pub chunk_type: ChunkType,
+    /// Declared payload length in bytes, as read: never negative and within
+    /// the input.
     pub size_in_bytes: i32,
     /// Offset of the payload in the input slice, past the 8-byte chunk header.
     pub data_offset: usize,
@@ -62,11 +72,13 @@ impl<'a> ChunkIterator<'a> {
         Self { data, pos: offset }
     }
 
+    /// Offset in the input of the next chunk header.
     #[must_use]
     pub const fn position(&self) -> usize {
         self.pos
     }
 
+    /// Whether no byte remains after the last chunk read.
     #[must_use]
     pub const fn at_end(&self) -> bool {
         self.pos >= self.data.len()

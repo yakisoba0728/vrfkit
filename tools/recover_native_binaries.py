@@ -16,6 +16,8 @@ from pathlib import Path
 import re
 import struct
 
+from atomic_io import atomic_write_file
+
 CATALOG = Path(__file__).with_name("fixtures") / "native_recovery.json"
 BINARY_PATH = Path("ShooterGame/Binaries/Win64/VALORANT-Win64-Shipping.exe")
 M = 0xffffffff
@@ -221,6 +223,15 @@ class PageCipher:
         return bytes(vm.mem_read(self.page, 4096))
 
 
+def write_new_file(destination, data):
+    """Write a file that does not exist yet, all or nothing: a temporary file in
+    the same directory replaces the destination only once it is complete, so an
+    interrupted run leaves no truncated image for the next run to verify."""
+    if destination.exists():
+        raise FileExistsError(f"refusing to overwrite {destination}")
+    atomic_write_file(destination, lambda handle: handle.write(data))
+
+
 def recover(binaries, output, entry):
     import numpy as np
     import pefile
@@ -264,8 +275,7 @@ def recover(binaries, output, entry):
     if hashlib.sha256(result).hexdigest() != entry["recovered_sha256"]:
         raise ValueError(f"{build}: recovered image hash mismatch; no output written")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb") as stream:
-        stream.write(result)
+    write_new_file(destination, result)
     print(f"{build}: recovered image hash verified", flush=True)
 
 

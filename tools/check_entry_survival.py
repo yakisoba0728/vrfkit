@@ -62,6 +62,11 @@ when there is nothing to judge: no export, no declarations, a build with no
 version, or fewer than two builds. A new build is judged against the builds
 before it, so export it into the same --root as they are.
 
+A regional build (`release-china-13.11`) is a separate lineage: it is not
+judged against the global builds, and the two cannot be ordered together. A run
+judges one region (`--region`, default `global`); exports of any other region
+are skipped, counted and listed per build in the report, never dropped quietly.
+
 Usage:
     python tools/check_entry_survival.py --root <exports-root> [--root ...]
     python tools/check_entry_survival.py --root <root> --show 'Gumshoe'
@@ -113,7 +118,9 @@ KINDS = ("table", "handle", "scoped", "checksum", "route", "remap", "alias")
 #: field-missing.
 GROUP_ONLY = ("remap", "alias")
 
-BUILD_RE = re.compile(r"release-(\d+)\.(\d+)\Z")
+BUILD_RE = re.compile(r"release-(?:(china)-)?(\d+)\.(\d+)\Z")
+#: The lineages a run may judge; `global` is every unprefixed `release-MM.mm`.
+REGIONS = ("global", "china")
 STR, unescape, is_fname_index = mirror.STR, mirror.unescape, mirror.is_fname_index
 #: A Rust table did not parse completely: fail rather than check fewer.
 EntryParseError = mirror.ParseError
@@ -363,6 +370,9 @@ class LoadStats:
     path_index_mismatches: int = 0
     repeated_checkpoint_groups: int = 0
     skipped: list = field(default_factory=list)
+    region: str = "global"
+    #: build -> exports left out because they belong to another region
+    other_region: collections.Counter = field(default_factory=collections.Counter)
 
 
 @dataclass
@@ -396,12 +406,18 @@ def _intern(value):
     return sys.intern(value) if isinstance(value, str) else value
 
 
-def load_export(directory: Path, stats: LoadStats, manifest=None) -> Replay:
+def load_export(directory: Path, stats: LoadStats, manifest=None,
+                region: str | None = None) -> Replay | None:
+    """One export, or None (counted in `stats.other_region`) when `region` is
+    given and the export's build belongs to another one."""
     if manifest is None:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     build = manifest.get("replay_build")
     if not isinstance(build, str) or not build:
         raise InputError(f"{directory}: manifest has no replay_build")
+    if region is not None and build_region(build) != region:
+        stats.other_region[build] += 1
+        return None
     declared = manifest.get("net_field_export_groups")
     if not isinstance(declared, list):
         raise InputError(f"{directory}: manifest has no net_field_export_groups")
@@ -460,11 +476,22 @@ def load_export(directory: Path, stats: LoadStats, manifest=None) -> Replay:
     return Replay(str(directory), build, frozenset(groups), frozenset(fields))
 
 
-def build_version(build: str) -> tuple[int, int]:
+def _build_match(build: str) -> re.Match:
     m = BUILD_RE.search(build)
     if m is None:
-        raise InputError(f"build {build!r} carries no release-MM.mm version to order it by")
-    return int(m.group(1)), int(m.group(2))
+        raise InputError(
+            f"build {build!r} carries no release-MM.mm or release-china-MM.mm version to order it by")
+    return m
+
+
+def build_version(build: str) -> tuple[int, int]:
+    m = _build_match(build)
+    return int(m.group(2)), int(m.group(3))
+
+
+def build_region(build: str) -> str:
+    """`china` for `release-china-MM.mm`, else `global`."""
+    return _build_match(build).group(1) or "global"
 
 
 def short(build: str) -> str:
@@ -1088,6 +1115,10 @@ def run(replays: list[Replay], catalog: Catalog, expected: list[dict], stats: Lo
     print(f"skipped generated directories: {len(stats.skipped)}")
     for s in stats.skipped:
         print(f"  {s}")
+    print(f"region: {stats.region}; exports skipped as another region: "
+          f"{sum(stats.other_region.values())}")
+    for build, count in sorted(stats.other_region.items()):
+        print(f"  {build}: {count}")
     print()
     for line in summary_lines(t, judgement):
         print(line)
@@ -1145,6 +1176,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="directory whose child directories are exports (repeatable)")
     ap.add_argument("--export", type=Path, action="append", default=[],
                     help="one export directory (repeatable)")
+    ap.add_argument("--region", choices=REGIONS, default="global",
+                    help="judge this build lineage only; exports of another region are "
+                         "skipped and reported (default: global)")
     ap.add_argument("--expected", type=Path, default=EXPECTED_JSON,
                     help="the reasoned expected-findings list")
     ap.add_argument("--compare", nargs=2, metavar=("FROM", "TO"),
@@ -1166,7 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"FAILED: expected list: {exc}", file=sys.stderr)
         return 1
-    stats = LoadStats()
+    stats = LoadStats(region=args.region)
     try:
         dirs = discover(args.root, args.export, stats)
         if not dirs:
@@ -1189,13 +1223,16 @@ def main(argv: list[str] | None = None) -> int:
                 if not isinstance(build, str):
                     raise InputError(f"{d}: manifest has no replay_build")
                 if short(build) in args.compare:
-                    replays.append(load_export(d, stats, manifest))
+                    replay = load_export(d, stats, manifest, region=args.region)
+                    if replay is not None:
+                        replays.append(replay)
             if len({r.build for r in replays}) != 2 or {short(r.build) for r in replays} != set(args.compare):
                 raise InputError("--compare requires one distinct build per requested release")
             expected = [item for item in expected if item["build"] == target]
             print(f"focused comparison {previous} -> {target}, {len(dirs)-len(replays)} other exports excluded")
         else:
-            replays = [load_export(d, stats) for d in dirs]
+            replays = [r for r in (load_export(d, stats, region=args.region) for d in dirs)
+                       if r is not None]
     except (InputError, OSError, ValueError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2

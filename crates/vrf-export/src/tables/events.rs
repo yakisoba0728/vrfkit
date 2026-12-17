@@ -15,6 +15,7 @@ use crate::writer::{Table, TableWriter};
 /// Rows per row group by default; a match's couple of hundred rows fit in one.
 pub const DEFAULT_EVENT_ROW_GROUP_SIZE: usize = 131_072;
 
+/// The `events` table: marker for [`TableWriter`], rows are [`EventRecord`].
 pub struct EventsTable;
 
 /// Streaming Parquet writer for Event chunks.

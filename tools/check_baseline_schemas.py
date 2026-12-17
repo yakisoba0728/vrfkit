@@ -24,16 +24,25 @@ MAIN_PARQUET = tuple(PARQUET_FILES)
 CORPUS_TOTALS = ("blocks", "fields", "rpcs", "malformed", "skipped")
 #: Builds pinned by metrics_builds.json; each also has a corpus baseline.
 BUILDS = ("12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06")
-#: Builds pinned by a corpus baseline. 12.10, 12.11 and 13.00 are the public
-#: fixtures CI fetches; every other corpus is private and checked locally.
+#: Builds pinned by a corpus baseline: every build in the transform registry.
+#: 12.10, 12.11 and 13.00 are the public fixtures CI fetches; every other
+#: corpus is private and checked locally.
 CORPUS_BUILDS = (
     "11.06", "11.07", "11.08", "11.09", "11.10", "11.11",
     "12.00", "12.01", "12.02", "12.03", "12.04", "12.05", "12.06", "12.07",
     "12.08", "12.09", "12.10", "12.11",
     "13.00", "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.09", "13.10",
+    "13.11", "china-13.11",
 )
-CORPUS_BASELINES = {build: f"build_{build.replace('.', '')}.json"
-                    for build in CORPUS_BUILDS}
+
+
+def corpus_baseline_name(build: str) -> str:
+    """`13.11` -> `build_1311.json`, `china-13.11` -> `build_china_1311.json`.
+    The branch is `++Ares-Core+release-<build>` either way."""
+    return f"build_{build.replace('-', '_').replace('.', '')}.json"
+
+
+CORPUS_BASELINES = {build: corpus_baseline_name(build) for build in CORPUS_BUILDS}
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 KNOWN_BASELINES = {
     "bench.json", "metrics_builds.json", "export_02d4d478.json",

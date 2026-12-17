@@ -16,13 +16,14 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use vrf_container::{decompress_checkpoint_with_trailing, parse_checkpoint_chunk, parse_preamble};
+use vrf_container::{decompress_checkpoint_with_trailing, parse_checkpoint_chunk};
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
 use vrf_schema::read_checkpoint_tables;
 
-use crate::error::{CliError, io_at, read_input};
-use crate::pass::{Chunk, Pass, Replay, for_each_chunk};
+use crate::error::{CliError, io_at};
+use crate::pass::{Chunk, Pass, Replay};
+use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
 
 /// The checkpoint pass's counters and per-chunk metadata.
@@ -56,9 +57,8 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         reject_input_output_alias(path, output)?;
     }
     eprintln!("reading {path}...");
-    let data = read_input(Path::new(path))?;
-    let file_size = data.len();
-    let preamble = parse_preamble(&data)?;
+    let (preamble, input) = FileInput::open(Path::new(path))?;
+    let file_size = input.len();
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
     eprintln!("branch: {branch}");
@@ -75,7 +75,7 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         ..DiagCheckpointStats::default()
     };
 
-    let unknown_chunks = for_each_chunk(&data, &replay, |chunk| {
+    let unknown_chunks = input.for_each_chunk_with_checkpoints(&replay, true, &mut |chunk| {
         match chunk {
             // Independent of replication, with no stream-failure signal.
             Chunk::Event(_) => event_chunks += 1,
@@ -286,27 +286,44 @@ fn publish_json_file(staged: &Path, destination: &Path) -> std::io::Result<()> {
 /// Walk one Checkpoint chunk as `export --checkpoints` does, minus the
 /// writers: a fresh GUID cache, export map, reader and channel state per
 /// archive.
+///
+/// Failures are labelled as `checkpoints.rs` labels them: a container or frame
+/// error carries the snapshot's zero-based index and, once read, its wire id
+/// ([`CliError::Checkpoint`]), and a table error names the id
+/// ([`CliError::CheckpointSchema`]). Anything else, such as an unsupported
+/// branch, stays bare.
 fn process_checkpoint_chunk(
     payload: &[u8],
     replay: &Replay<'_>,
     include_payloads: bool,
     cp: &mut DiagCheckpointStats,
 ) -> Result<(), CliError> {
-    let cp_chunk = parse_checkpoint_chunk(payload)?;
+    // Every failure ends the run, so the snapshots counted so far are exactly
+    // the ones before this one.
+    let index = u32::try_from(cp.chunks)
+        .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
+    let cp_chunk = parse_checkpoint_chunk(payload)
+        .map_err(|error| CliError::from(error).in_checkpoint(index, None))?;
     let (plain, unread) =
-        decompress_checkpoint_with_trailing(cp_chunk.archive, replay.compressed, replay.encrypted)?;
+        decompress_checkpoint_with_trailing(cp_chunk.archive, replay.compressed, replay.encrypted)
+            .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp_chunk.id)))?;
     cp.trailing_bytes += (cp_chunk.trailing_bytes + unread) as u64;
 
     let mut pass = Pass::new(replay)?;
     pass.channels.enable_failure_aggregate(include_payloads);
-    let tables = read_checkpoint_tables(&plain, &mut pass.cache)
-        .map_err(|e| CliError::Usage(format!("checkpoint {}: {e}", cp_chunk.id)))?;
+    let tables = read_checkpoint_tables(&plain, &mut pass.cache).map_err(|error| {
+        CliError::CheckpointSchema {
+            checkpoint: cp_chunk.id.clone(),
+            error,
+        }
+    })?;
     pass.walk(&plain[tables.frame_offset..], &mut cp.sink, |buffers| {
         cp.field_rows_dropped += buffers.fields.len() as u64;
         cp.actor_rows_dropped += buffers.actors.len() as u64;
         cp.movement_rows_dropped += buffers.movement.len() as u64;
         Ok(())
-    })?;
+    })
+    .map_err(|error| error.in_checkpoint(index, Some(&cp_chunk.id)))?;
     pass.finish();
     cp.net.absorb(&mut pass.reader.stats().clone());
     cp.failures

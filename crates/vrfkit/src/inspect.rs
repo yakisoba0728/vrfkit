@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
-use vrf_container::{ChunkIterator, ChunkType, parse_preamble};
+use vrf_container::ChunkType;
 
-use crate::error::{CliError, read_input};
+use crate::error::CliError;
+use crate::reader_input::FileInput;
 
 fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
     if redact_identifiers {
@@ -15,15 +16,15 @@ fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
 }
 
 pub fn run(path: &str, redact_identifiers: bool) -> Result<(), CliError> {
-    let data = read_input(Path::new(path))?;
-    let preamble = parse_preamble(&data)?;
+    // The preamble and each chunk header are read from the file; no payload is.
+    let (preamble, input) = FileInput::open(Path::new(path))?;
 
     let info = &preamble.info;
     let header = &preamble.header;
     let ver = &header.replay_version;
 
     println!("=== Replay Info ===");
-    println!("  File size:        {} bytes", data.len());
+    println!("  File size:        {} bytes", input.len());
     println!("  Duration:         {} ms", info.length_in_ms);
     println!("  Compressed:       {}", info.compressed);
     println!("  Encrypted:        {}", info.encrypted);
@@ -62,7 +63,6 @@ pub fn run(path: &str, redact_identifiers: bool) -> Result<(), CliError> {
 
     println!();
     println!("=== Chunks ===");
-    let mut iter = ChunkIterator::new(&data, preamble.remaining_offset);
     let mut replay_data_count = 0u32;
     let mut checkpoint_count = 0u32;
     let mut event_count = 0u32;
@@ -70,19 +70,17 @@ pub fn run(path: &str, redact_identifiers: bool) -> Result<(), CliError> {
     let mut header_count = 0u32;
     let mut total_replay_data_bytes: u64 = 0;
 
-    while let Some(chunk) = iter.next_chunk()? {
-        match chunk.chunk_type {
-            ChunkType::ReplayData => {
-                replay_data_count += 1;
-                total_replay_data_bytes += chunk.size_in_bytes as u64;
-            }
-            ChunkType::Checkpoint => checkpoint_count += 1,
-            ChunkType::Event => event_count += 1,
-            ChunkType::Unknown(_) => unknown_count += 1,
-            // After the one `parse_preamble` read: no reader reads these.
-            ChunkType::Header => header_count += 1,
+    input.for_each_header(&mut |kind, size| match kind {
+        ChunkType::ReplayData => {
+            replay_data_count += 1;
+            total_replay_data_bytes += size as u64;
         }
-    }
+        ChunkType::Checkpoint => checkpoint_count += 1,
+        ChunkType::Event => event_count += 1,
+        ChunkType::Unknown(_) => unknown_count += 1,
+        // After the one preamble read: no reader reads these.
+        ChunkType::Header => header_count += 1,
+    })?;
 
     println!("  ReplayData:   {replay_data_count:>6} chunks ({total_replay_data_bytes} bytes)");
     println!("  Checkpoint:   {checkpoint_count:>6} chunks");

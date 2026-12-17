@@ -410,7 +410,7 @@ def _check_round_ends(counts, writes, snapshots, state, money, connection):
 
 
 def main(argv=None) -> int:
-    return parquet_cli(__doc__, build, SCHEMA, "reward element(s)", argv)
+    return parquet_cli(__doc__, build, SCHEMA, "reward element(s)", argv, source=Path(__file__))
 
 
 if __name__ == "__main__":

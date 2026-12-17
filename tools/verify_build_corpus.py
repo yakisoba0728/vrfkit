@@ -30,30 +30,9 @@ import validate_type_evidence as evidence
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_EVIDENCE = REPO / "tools/fixtures/public_fixture_type_evidence.json"
-NET_ZERO = (
-    "malformed_packets", "partial_errors", "unfinished_partials",
-    "unfinished_partial_bits", "bunch_header_failures",
-    "content_block_framing_failures", "malformed_content_blocks",
-    "transform_failures", "field_stream_failures", "channel_reopens_while_open",
-    "actor_opens_missing_spawn", "channel_state_limit_failures",
-    "partial_resource_limit_failures", "failed_reopens_while_open",
-    "bunches_on_unopened_channel", "unopened_channel_bits",
-    # Nothing after the exports is read: 0 in both passes of all 1,018 replays.
-    "package_map_exports", "rep_layout_export_bunches",
-)
-SINK_ZERO = (
-    "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors",
-    "array_truncations", "array_errors", "array_unconsumed_nested_bits",
-    "array_unconsumed_root_bits", "array_implicit_terminations",
-    "array_leaf_decode_errors", "truncated_rpcs",
-    # The brute force rests on one empirical constant (fc=34). Native
-    # component errors include malformed envelopes and unrepresented bodies.
-    "cnc_bruteforce_payloads_unwalked",
-    "movement_component_errors",
-)
+NET_ZERO, SINK_ZERO = summary_counters.NET_ZERO, summary_counters.SINK_ZERO
 #: Zero in the checkpoint pass only: main-pass suffix bits are the measured
-#: ActiveGameplayEffects delta (nonzero on 24 of 27 builds), but no checkpoint
-#: RPC has carried one (0 on all 27 builds, 11.06-13.10).
+#: ActiveGameplayEffects delta, but no checkpoint RPC has carried one.
 CHECKPOINT_SINK_ZERO = ("rpc_suffix_bits_dropped",)
 #: Each sink event tally and the NetStats counter it must equal: vrf-net calls
 #: the sink beside its own increment, so a difference is broken bookkeeping.
@@ -171,6 +150,18 @@ def check_export(text, directory):
     return tables, guid_counts
 
 
+def checkout_commit():
+    """`git rev-parse HEAD` of this checkout, or None for a copy without .git
+    (a source archive): provenance then records the absence, not a crash after
+    the hashing and before any replay is audited."""
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO, text=True, encoding="utf-8",
+            errors="strict", stderr=subprocess.DEVNULL, timeout=60).strip()
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
 def audit_one(entry, exe, work, specifications, strict_guid_case=False):
     digest, replay = entry
     directory = work / digest
@@ -217,8 +208,11 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
             result["failures"].append("no observed evidence values to compare")
         if sha256_file(replay) != digest:
             result["failures"].append("input changed during verification")
-    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-        # Details and paths remain private. Public reports identify this input by digest.
+    except Exception as exc:
+        # Any failure, expected or not, is this replay's failure: one unforeseen
+        # error (a malformed manifest shape, an unforeseen decode error) must not
+        # abort a multi-hour audit before --output is written. Details and paths
+        # remain private. Public reports identify this input by digest.
         (directory / "error.txt").write_text(str(exc), encoding="utf-8")
         result["failures"].append(f"{type(exc).__name__}: see private error.txt")
     atomic_write_text(directory / "result.json", json.dumps(result, indent=2) + "\n")
@@ -319,9 +313,7 @@ def main(argv=None):
     exe_hash = sha256_file(args.exe)
     provenance = {"date_utc": datetime.now(timezone.utc).isoformat(),
                   "parser_commit": args.parser_commit,
-                  "checkout_commit": subprocess.check_output(
-                      ["git", "rev-parse", "HEAD"], cwd=REPO, text=True,
-                      encoding="utf-8", errors="strict").strip(),
+                  "checkout_commit": checkout_commit(),
                   "checkout_sources_sha256": source_digest, "exe_sha256": exe_hash,
                   "runner_sha256": sha256_file(Path(__file__)),
                   "evidence_sha256": sha256_file(args.evidence),

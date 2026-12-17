@@ -365,6 +365,20 @@ class AuditExecutionTests(TempDirTestCase):
         self.assertNotIn(str(self.root), json.dumps(result))
         self.assertIn(repr(str(self.replay)), (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
+    def test_an_unexpected_exception_is_this_replays_failure_not_the_audits(self):
+        """An error nobody listed (here a RuntimeError) must still leave a
+        recorded failure and result.json, or one replay aborts the whole audit
+        before --output is written."""
+        result, _ = self.run_audit(error=RuntimeError("secret " + str(self.replay)))
+        self.assertEqual(result["failures"], ["RuntimeError: see private error.txt"])
+        self.assertNotIn(str(self.root), json.dumps(result))
+        self.assertIn(str(self.replay),
+                      (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
+
+    def test_an_interrupt_still_stops_the_audit(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_audit(error=KeyboardInterrupt())
+
     def test_guid_crosscheck_counts_reach_the_result_zeros_included(self):
         result, _ = self.run_audit()
         self.assertEqual(result["failures"], [])
@@ -413,6 +427,24 @@ class CheckExportTests(unittest.TestCase):
             self.assertIn("indexed path differs 2", str(raised.exception))
 
 
+class CheckoutCommitTests(unittest.TestCase):
+    def test_the_shared_zero_counters_are_the_one_definition(self):
+        self.assertIs(audit.NET_ZERO, audit.summary_counters.NET_ZERO)
+        self.assertIs(audit.SINK_ZERO, audit.summary_counters.SINK_ZERO)
+
+    def test_a_checkout_without_git_records_none_instead_of_crashing(self):
+        for error in (FileNotFoundError("git"),
+                      subprocess.CalledProcessError(128, ["git"]),
+                      subprocess.TimeoutExpired(["git"], 60)):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(audit.subprocess, "check_output", side_effect=error):
+                self.assertIsNone(audit.checkout_commit())
+
+    def test_a_git_checkout_records_its_commit(self):
+        with patch.object(audit.subprocess, "check_output", return_value="abc123\n"):
+            self.assertEqual(audit.checkout_commit(), "abc123")
+
+
 class AuditCommandTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
@@ -449,6 +481,12 @@ class AuditCommandTests(TempDirTestCase):
         self.assertIsNone(report["provenance"]["parser_commit"])
         self.assertIn("checkout_commit", report["provenance"])
         self.assertEqual(report["build_errors"], [])
+
+    def test_a_source_copy_without_git_still_writes_the_report(self):
+        with patch.object(audit, "checkout_commit", return_value=None):
+            code, report = self.run_command()
+        self.assertEqual(code, 0)
+        self.assertIsNone(report["provenance"]["checkout_commit"])
 
     def test_missing_checkpoint_work_fails_the_entire_command(self):
         code, report = self.run_command(checkpoint=False)

@@ -15,6 +15,7 @@ use crate::writer::{Table, TableWriter};
 /// Rows per row group by default; the ~4 K rows of a match fit in one.
 pub const DEFAULT_ACTOR_ROW_GROUP_SIZE: usize = 131_072;
 
+/// The `actors` table: marker for [`TableWriter`], rows are [`ActorRecord`].
 pub struct ActorsTable;
 
 /// Streaming Parquet writer for actor lifecycle records.

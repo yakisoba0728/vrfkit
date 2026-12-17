@@ -1,5 +1,6 @@
-//! Primitives shared by every build's payload transform, identical from
-//! release-11.06 through release-13.10: the PRNG, its seed mixing, the bit
+//! Primitives shared by every build's payload transform, identical across
+//! every registered build, release-11.06 through release-13.11 and
+//! release-china-13.11: the PRNG, its seed mixing, the bit
 //! permutations the steps use and little-endian word IO.
 
 /// Multiplier used by both PRNG seeds.
@@ -53,12 +54,14 @@ pub const fn swap_adjacent_bits_u64(v: u64) -> u64 {
     ((v & 0x5555_5555_5555_5555) << 1) | ((v >> 1) & 0x5555_5555_5555_5555)
 }
 
+/// [`swap_adjacent_bits_u64`] for a 32-bit word.
 #[inline]
 #[must_use]
 pub const fn swap_adjacent_bits_u32(v: u32) -> u32 {
     ((v & 0x5555_5555) << 1) | ((v >> 1) & 0x5555_5555)
 }
 
+/// [`swap_adjacent_bits_u64`] for a byte.
 #[inline]
 #[must_use]
 pub const fn swap_adjacent_bits_u8(v: u8) -> u8 {

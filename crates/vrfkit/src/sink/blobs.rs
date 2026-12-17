@@ -529,7 +529,7 @@ impl ExportSink<'_> {
         let flattened = match route {
             None => {
                 let schema = match kind {
-                    ArrayKind::Rounds if self.release_1310_layouts => &COMBAT_ROUNDS_SCHEMA_1310,
+                    ArrayKind::Rounds if self.release_1310_layouts() => &COMBAT_ROUNDS_SCHEMA_1310,
                     ArrayKind::Rounds => &COMBAT_ROUNDS_SCHEMA,
                     ArrayKind::AbilityCasts => &ABILITY_CASTS_SCHEMA,
                     ArrayKind::Measured(_) => unreachable!("measured route handled separately"),

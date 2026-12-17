@@ -16,6 +16,7 @@ mod writers;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -87,6 +88,50 @@ impl Options<'_> {
     }
 }
 
+/// The abort the main pass raises against a concurrent snapshot pass.
+fn check_not_aborted(abort: &AtomicBool) -> Result<(), CliError> {
+    if abort.load(Ordering::Acquire) {
+        return Err(CliError::Usage(
+            "checkpoint pass stopped: the main pass failed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Run the main pass on this thread and the snapshot `task` beside it (or,
+/// `serial`, after it and only if it succeeded). A failed main pass raises
+/// `abort` before the worker is joined, so the worker can stop at its next
+/// chunk. `after_main` sees the main result before the worker is awaited.
+/// Returns the main result and the task's, `None` when it never ran.
+fn run_passes<M, C: Send>(
+    serial: bool,
+    abort: &AtomicBool,
+    main: impl FnOnce() -> Result<M, CliError>,
+    task: Option<impl FnOnce() -> Result<C, CliError> + Send>,
+    after_main: impl FnOnce(&Result<M, CliError>),
+) -> (Result<M, CliError>, Result<Option<C>, CliError>) {
+    thread::scope(|scope| {
+        let mut task = task;
+        let worker = if serial {
+            None
+        } else {
+            task.take().map(|run| scope.spawn(run))
+        };
+        let main = main();
+        if main.is_err() {
+            abort.store(true, Ordering::Release);
+        }
+        after_main(&main);
+        let checkpoints = worker
+            .map(|worker| {
+                (worker.join())
+                    .unwrap_or_else(|_| Err(CliError::Usage("checkpoint pass panicked".to_owned())))
+            })
+            .or_else(|| task.filter(|_| main.is_ok()).map(|run| run()));
+        (main, checkpoints.transpose())
+    })
+}
+
 pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), CliError> {
     options.check()?;
     let with_checkpoints = options.checkpoints;
@@ -152,67 +197,69 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     };
     options.stage("main");
     // Serial mode starts the snapshot pass only after a successful main pass.
-    let (main, checkpoints) = thread::scope(|scope| {
-        let mut task =
-            checkpoint_writers
-                .zip(checkpoint_input)
-                .map(|(writers, checkpoint_input)| {
-                    let replay = &replay;
-                    let control = &options;
-                    move || {
-                        checkpoints::run(replay, writers, |on_checkpoint| {
-                            checkpoint_input.for_each_chunk(&mut |payload| {
-                                control.check()?;
-                                on_checkpoint(payload)
-                            })
-                        })
+    // Raised when the main pass fails, so a concurrent snapshot pass stops at
+    // its next chunk instead of decoding the rest of a replay whose export
+    // is already lost.
+    let abort = AtomicBool::new(false);
+    let task = checkpoint_writers
+        .zip(checkpoint_input)
+        .map(|(writers, checkpoint_input)| {
+            let replay = &replay;
+            let control = &options;
+            let abort = &abort;
+            move || {
+                checkpoints::run(replay, writers, |on_checkpoint| {
+                    checkpoint_input.for_each_chunk(&mut |payload| {
+                        control.check()?;
+                        check_not_aborted(abort)?;
+                        on_checkpoint(payload)
+                    })
+                })
+            }
+        });
+    let (main, checkpoints) = run_passes(
+        options.serial,
+        &abort,
+        || {
+            input.walk(
+                &replay,
+                false,
+                options.serial,
+                &mut progress,
+                &mut |chunk| {
+                    match chunk {
+                        Chunk::Event(payload) => {
+                            write_event(payload, &mut event_writer, &mut totals)?
+                        }
+                        Chunk::ReplayData(frames, unread) => {
+                            totals.replay_data_trailing_bytes += unread as u64;
+                            pass.walk(&frames, &mut totals.sink, |buffers| {
+                                fields.append(&mut buffers.fields)?;
+                                totals.movement_rows += buffers.movement.len() as u64;
+                                movement.append(&mut buffers.movement)?;
+                                actor_writer.push_batch(buffers.actors.drain(..))?;
+                                push_partials(
+                                    &mut partial_writer,
+                                    buffers.partials.drain(..),
+                                    &mut totals.partial_rows,
+                                    &mut totals.partial_bits,
+                                )
+                            })?;
+                            totals.chunks_processed += 1;
+                        }
+                        Chunk::Checkpoint(_) => {}
                     }
-                });
-        let worker = if options.serial {
-            None
-        } else {
-            task.take().map(|run| scope.spawn(run))
-        };
-        let main = input.walk(
-            &replay,
-            false,
-            options.serial,
-            &mut progress,
-            &mut |chunk| {
-                match chunk {
-                    Chunk::Event(payload) => write_event(payload, &mut event_writer, &mut totals)?,
-                    Chunk::ReplayData(frames, unread) => {
-                        totals.replay_data_trailing_bytes += unread as u64;
-                        pass.walk(&frames, &mut totals.sink, |buffers| {
-                            fields.append(&mut buffers.fields)?;
-                            totals.movement_rows += buffers.movement.len() as u64;
-                            movement.append(&mut buffers.movement)?;
-                            actor_writer.push_batch(buffers.actors.drain(..))?;
-                            push_partials(
-                                &mut partial_writer,
-                                buffers.partials.drain(..),
-                                &mut totals.partial_rows,
-                                &mut totals.partial_bits,
-                            )
-                        })?;
-                        totals.chunks_processed += 1;
-                    }
-                    Chunk::Checkpoint(_) => {}
-                }
-                Ok(())
-            },
-        );
-        if with_checkpoints && main.is_ok() {
-            options.stage("checkpoints");
-        }
-        let checkpoints = worker
-            .map(|worker| {
-                (worker.join())
-                    .unwrap_or_else(|_| Err(CliError::Usage("checkpoint pass panicked".to_owned())))
-            })
-            .or_else(|| task.filter(|_| main.is_ok()).map(|run| run()));
-        (main, checkpoints.transpose())
-    });
+                    Ok(())
+                },
+            )
+        },
+        task,
+        |main| {
+            if with_checkpoints && main.is_ok() {
+                options.stage("checkpoints");
+            }
+        },
+    );
     totals.unknown_chunks = main?;
     let mut checkpoints = checkpoints?;
     options.check()?;
@@ -388,4 +435,92 @@ fn push_partials<W: Write + Send>(
         record
     }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    const CHUNKS: usize = 1_000;
+
+    /// A snapshot pass over `CHUNKS` chunks, gated like the real one. Before
+    /// its second chunk it waits up to `wait` for the abort, so the outcome
+    /// does not depend on how fast the main pass fails.
+    fn snapshot_pass<'a>(
+        abort: &'a AtomicBool,
+        processed: &'a AtomicUsize,
+        wait: Duration,
+    ) -> impl FnOnce() -> Result<(), CliError> + Send + 'a {
+        move || {
+            for chunk in 0..CHUNKS {
+                if chunk == 1 {
+                    let deadline = Instant::now() + wait;
+                    while !abort.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                }
+                check_not_aborted(abort)?;
+                processed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_main_pass_stops_the_concurrent_snapshot_pass_early() {
+        let abort = AtomicBool::new(false);
+        let processed = AtomicUsize::new(0);
+        let (main, checkpoints) = run_passes(
+            false,
+            &abort,
+            || Err::<(), _>(CliError::Usage("main pass failed".to_owned())),
+            Some(snapshot_pass(&abort, &processed, Duration::from_secs(5))),
+            |_| {},
+        );
+        assert!(main.is_err());
+        assert!(checkpoints.is_err(), "the worker saw the abort");
+        // The abort can land before or after its first chunk, never later.
+        assert!(processed.load(Ordering::Relaxed) <= 1);
+    }
+
+    #[test]
+    fn a_successful_main_pass_lets_the_snapshot_pass_finish() {
+        for serial in [false, true] {
+            let abort = AtomicBool::new(false);
+            let processed = AtomicUsize::new(0);
+            let (main, checkpoints) = run_passes(
+                serial,
+                &abort,
+                || {
+                    // Parallel: the worker may be waiting on an abort that never
+                    // comes; the bounded wait in `snapshot_pass` ends it.
+                    Ok(7)
+                },
+                Some(snapshot_pass(&abort, &processed, Duration::ZERO)),
+                |_| {},
+            );
+            assert_eq!(main.unwrap(), 7);
+            assert_eq!(checkpoints.unwrap(), Some(()), "serial={serial}");
+            assert_eq!(processed.load(Ordering::Relaxed), CHUNKS);
+            assert!(!abort.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn a_serial_run_skips_the_snapshot_pass_after_a_failed_main_pass() {
+        let abort = AtomicBool::new(false);
+        let processed = AtomicUsize::new(0);
+        let (main, checkpoints) = run_passes(
+            true,
+            &abort,
+            || Err::<(), _>(CliError::Usage("main pass failed".to_owned())),
+            Some(snapshot_pass(&abort, &processed, Duration::ZERO)),
+            |_| {},
+        );
+        assert!(main.is_err());
+        assert_eq!(checkpoints.unwrap(), None);
+        assert_eq!(processed.load(Ordering::Relaxed), 0);
+    }
 }

@@ -163,6 +163,23 @@ class ReleasePackageTests(TempDirTestCase):
             release.create_package(self.exe, self.output, self.TAG, self.COMMIT, repository=self.root)
         self.assertEqual(archive.read_bytes(), original)
 
+    def test_a_failure_after_the_directory_exists_removes_it_so_a_rerun_works(self):
+        with patch.object(release, "verify_package", side_effect=ValueError("smoke failed")):
+            with self.assertRaises(ValueError):
+                release.create_package(self.exe, self.output, self.TAG, self.COMMIT,
+                                       repository=self.root)
+        self.assertFalse(self.output.exists())
+        # The same command, rerun, now succeeds instead of hitting FileExistsError.
+        self.assertTrue(self.create().is_file())
+
+    def test_cleanup_never_removes_a_directory_it_did_not_create(self):
+        self.output.mkdir()
+        keep = self.output / "keep.txt"
+        keep.write_text("mine", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            release.create_package(self.exe, self.output, self.TAG, self.COMMIT, repository=self.root)
+        self.assertEqual(keep.read_text(encoding="utf-8"), "mine")
+
     def test_missing_notice_fails_before_creating_output(self):
         (self.root / "NOTICE.md").unlink()
         with self.assertRaises(FileNotFoundError):

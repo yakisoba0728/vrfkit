@@ -25,6 +25,11 @@ class DiscoverTests(TempDirTestCase):
         self.assertEqual(len(scan.files), 5)
         self.assertEqual((scan.excluded, scan.recursive), (0, True))
 
+    def test_recursive_never_lists_the_top_level_twice(self):
+        scan = corpus_scan.discover(self.root, recursive=True)
+        self.assertEqual(len(scan.files), len(set(scan.files)))
+        self.assertTrue(scan.recursive)
+
     def test_a_flat_corpus_excludes_nothing_either_way(self):
         """No subdirectory at all: both modes must agree, and say so."""
         root = self.tmp()

@@ -32,13 +32,20 @@ pub fn internal_load_object(
     sink: &mut dyn GuidPathSink,
 ) -> Result<NetworkGuid> {
     let mut register = |guid, path: String, outer| sink.register_path(guid, &path, outer);
-    vrf_schema::load_object(reader, is_exporting, 4096, depth, &mut register).map_err(|e| match e {
+    vrf_schema::load_object(reader, is_exporting, 4096, depth, &mut register)
+        .map_err(|e| net_error(e, depth))
+}
+
+/// `load_object` fails only on a read or its depth limit; any other
+/// `SchemaError` is carried as [`NetError::Schema`] rather than a panic.
+fn net_error(error: SchemaError, depth: u32) -> NetError {
+    match error {
         SchemaError::Bitio(e) => NetError::Bit(e),
         SchemaError::RecursionLimitExceeded { limit } => NetError::GuidRecursionLimit {
             depth: limit.max(depth),
         },
-        e => unreachable!("load_object fails only on a read or its depth limit, not {e}"),
-    })
+        other => NetError::Schema(other),
+    }
 }
 
 #[cfg(test)]
@@ -47,6 +54,19 @@ mod tests {
     use crate::test_bits::{BitWrite, pack};
 
     type Paths = Vec<(u32, String, NetworkGuid)>;
+
+    #[test]
+    fn an_unexpected_schema_error_is_an_error_not_a_panic() {
+        let unexpected = SchemaError::UnknownPathIndex { index: 7 };
+        assert_eq!(
+            net_error(unexpected.clone(), 3),
+            NetError::Schema(unexpected)
+        );
+        assert_eq!(
+            net_error(SchemaError::RecursionLimitExceeded { limit: 5 }, 9),
+            NetError::GuidRecursionLimit { depth: 9 }
+        );
+    }
 
     impl GuidPathSink for Paths {
         fn register_path(&mut self, guid: u32, path: &str, outer: NetworkGuid) {

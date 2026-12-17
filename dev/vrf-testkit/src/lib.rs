@@ -42,22 +42,27 @@ pub trait BitWrite {
         self
     }
 
+    /// `value` as 8 bits.
     fn u8(&mut self, value: u8) -> &mut Self {
         self.bits(u64::from(value), 8)
     }
 
+    /// `value` as 16 bits.
     fn u16(&mut self, value: u16) -> &mut Self {
         self.bits(u64::from(value), 16)
     }
 
+    /// `value` as 32 bits.
     fn u32(&mut self, value: u32) -> &mut Self {
         self.bits(u64::from(value), 32)
     }
 
+    /// `value` as 32 bits, two's complement.
     fn i32(&mut self, value: i32) -> &mut Self {
         self.u32(value as u32)
     }
 
+    /// The IEEE 754 bits of `value`.
     fn f32(&mut self, value: f32) -> &mut Self {
         self.u32(value.to_bits())
     }
@@ -105,6 +110,7 @@ pub trait BitWrite {
         self
     }
 
+    /// The number of bits written so far.
     fn bit_len(&self) -> u32 {
         self.as_bits().len() as u32
     }
@@ -171,6 +177,7 @@ pub fn add_fstring_utf16(buf: &mut Vec<u8>, s: &str) {
     }
 }
 
+/// Append `guid`'s four words, little-endian.
 pub fn add_guid(buf: &mut Vec<u8>, guid: [u32; 4]) {
     for word in guid {
         add_u32(buf, word);
@@ -189,11 +196,17 @@ pub const LOCAL_REPLAY: [u32; 4] = [0x95A4_F03E, 0x7E0B_49E4, 0xBA43_D356, 0x94F
 /// version 7, 60000 ms, network version 19, changelist 1234, not live, no
 /// encryption key.
 pub struct Info {
+    /// The file magic.
     pub magic: u32,
+    /// Custom versions as (GUID, version) pairs, in order.
     pub custom_versions: Vec<([u32; 4], i32)>,
+    /// The friendly name.
     pub friendly_name: &'static str,
+    /// The recording time stamp.
     pub timestamp: i64,
+    /// The compression flag.
     pub compressed: bool,
+    /// The encryption flag (without a key, an encrypted replay is invalid).
     pub encrypted: bool,
 }
 

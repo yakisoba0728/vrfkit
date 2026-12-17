@@ -32,20 +32,7 @@ CHECKPOINT_TABLES = ("checkpoint_actors", "checkpoint_blocks", "checkpoint_expor
                      "checkpoint_export_groups", "checkpoint_fields",
                      "checkpoint_guid_entries", "checkpoint_net_guids")
 # Same zero-error contract as verify_build_corpus, without its PyArrow dependency.
-NET_ZERO = (
-    "malformed_packets", "partial_errors", "unfinished_partials", "unfinished_partial_bits",
-    "bunch_header_failures", "content_block_framing_failures", "malformed_content_blocks",
-    "transform_failures", "field_stream_failures", "channel_reopens_while_open",
-    "actor_opens_missing_spawn", "channel_state_limit_failures", "partial_resource_limit_failures",
-    "failed_reopens_while_open", "bunches_on_unopened_channel", "unopened_channel_bits",
-    "package_map_exports", "rep_layout_export_bunches",
-)
-SINK_ZERO = (
-    "overlay_decoded_err", "struct_blobs_failed", "movement_rpc_errors", "array_truncations",
-    "array_errors", "array_unconsumed_nested_bits", "array_unconsumed_root_bits",
-    "array_implicit_terminations", "array_leaf_decode_errors", "truncated_rpcs",
-    "cnc_bruteforce_payloads_unwalked", "movement_component_errors",
-)
+NET_ZERO, SINK_ZERO = sc.NET_ZERO, sc.SINK_ZERO
 QUALITY_ZERO = ("content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
                 "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
                 "unknown_chunks", "frame_non_finite_times")

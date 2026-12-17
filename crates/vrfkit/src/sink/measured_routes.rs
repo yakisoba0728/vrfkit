@@ -51,6 +51,73 @@ impl MeasuredArrayRoute {
     }
 }
 
+/// Which nested-array wire layout family a replay branch uses.
+///
+/// Releases 13.10 and later move the members of the combat-round and
+/// life-change struct arrays, so those arrays decode with a second schema
+/// ([`Self::Release1310`]). Every supported branch is classified by name in
+/// [`Self::pinned`], so a new build must be placed in a family deliberately.
+/// Pinned by `layouts_are_pinned_for_every_supported_branch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NestedArrayLayout {
+    /// 11.06-13.09 member layout, and the fallback for an unregistered branch.
+    Legacy,
+    /// The 13.10, 13.11 and China 13.11 member layout.
+    Release1310,
+}
+
+impl NestedArrayLayout {
+    /// The family measured for `branch`; `None` for a branch with no pin, which
+    /// the tests pin as exactly the branches `vrf_transform` does not register.
+    /// No wildcard arm covers a supported branch: each is listed.
+    pub(super) fn pinned(branch: &str) -> Option<Self> {
+        match branch {
+            "++Ares-Core+release-11.06"
+            | "++Ares-Core+release-11.07"
+            | "++Ares-Core+release-11.08"
+            | "++Ares-Core+release-11.09"
+            | "++Ares-Core+release-11.10"
+            | "++Ares-Core+release-11.11"
+            | "++Ares-Core+release-12.00"
+            | "++Ares-Core+release-12.01"
+            | "++Ares-Core+release-12.02"
+            | "++Ares-Core+release-12.03"
+            | "++Ares-Core+release-12.04"
+            | "++Ares-Core+release-12.05"
+            | "++Ares-Core+release-12.06"
+            | "++Ares-Core+release-12.07"
+            | "++Ares-Core+release-12.08"
+            | "++Ares-Core+release-12.09"
+            | "++Ares-Core+release-12.10"
+            | "++Ares-Core+release-12.11"
+            | "++Ares-Core+release-13.00"
+            | "++Ares-Core+release-13.01"
+            | "++Ares-Core+release-13.02"
+            | "++Ares-Core+release-13.04"
+            | "++Ares-Core+release-13.05"
+            | "++Ares-Core+release-13.06"
+            | "++Ares-Core+release-13.08"
+            | "++Ares-Core+release-13.09" => Some(Self::Legacy),
+            "++Ares-Core+release-13.10"
+            | "++Ares-Core+release-13.11"
+            | "++Ares-Core+release-china-13.11" => Some(Self::Release1310),
+            _ => None,
+        }
+    }
+
+    /// The layout to decode `branch` with: an unpinned branch keeps the legacy
+    /// layout, as it did before the family was named (its routes stay off
+    /// through [`MeasuredArrayRoutes::for_branch`] as well).
+    pub(super) fn for_branch(branch: &str) -> Self {
+        Self::pinned(branch).unwrap_or(Self::Legacy)
+    }
+
+    /// Whether the 13.10 member layouts apply.
+    pub(super) const fn is_release_1310(self) -> bool {
+        matches!(self, Self::Release1310)
+    }
+}
+
 /// The set of routes admitted for one replay branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct MeasuredArrayRoutes(u16);
@@ -197,6 +264,7 @@ impl MeasuredArrayRoutes {
 mod tests {
     use super::MeasuredArrayRoute as Route;
     use super::MeasuredArrayRoutes;
+    use super::NestedArrayLayout::{self, Legacy, Release1310};
     use Route::{
         ActiveBlinds, AllPlayersObfuscatedPlayerInformation as PlayerInfo, FocusProjectiles,
         KillData, NetworkedProjectilePath as ProjectilePath, RequestedIgnoreActors, SelectedV2,
@@ -339,6 +407,78 @@ mod tests {
                     "{branch}: {route:?}"
                 );
             }
+        }
+    }
+
+    /// Every supported branch and its nested-array layout family, in the order
+    /// of `vrf_transform::ALL_VERSIONS`. A new build is a new row here, with
+    /// the measurement that puts it in a family.
+    const LAYOUTS: &[(&str, NestedArrayLayout)] = &[
+        ("++Ares-Core+release-11.06", Legacy),
+        ("++Ares-Core+release-11.07", Legacy),
+        ("++Ares-Core+release-11.08", Legacy),
+        ("++Ares-Core+release-11.09", Legacy),
+        ("++Ares-Core+release-11.10", Legacy),
+        ("++Ares-Core+release-11.11", Legacy),
+        ("++Ares-Core+release-12.00", Legacy),
+        ("++Ares-Core+release-12.01", Legacy),
+        ("++Ares-Core+release-12.02", Legacy),
+        ("++Ares-Core+release-12.03", Legacy),
+        ("++Ares-Core+release-12.04", Legacy),
+        ("++Ares-Core+release-12.05", Legacy),
+        ("++Ares-Core+release-12.06", Legacy),
+        ("++Ares-Core+release-12.07", Legacy),
+        ("++Ares-Core+release-12.08", Legacy),
+        ("++Ares-Core+release-12.09", Legacy),
+        ("++Ares-Core+release-12.10", Legacy),
+        ("++Ares-Core+release-12.11", Legacy),
+        ("++Ares-Core+release-13.00", Legacy),
+        ("++Ares-Core+release-13.01", Legacy),
+        ("++Ares-Core+release-13.02", Legacy),
+        ("++Ares-Core+release-13.04", Legacy),
+        ("++Ares-Core+release-13.05", Legacy),
+        ("++Ares-Core+release-13.06", Legacy),
+        ("++Ares-Core+release-13.08", Legacy),
+        ("++Ares-Core+release-13.09", Legacy),
+        ("++Ares-Core+release-13.10", Release1310),
+        ("++Ares-Core+release-13.11", Release1310),
+        ("++Ares-Core+release-china-13.11", Release1310),
+    ];
+
+    #[test]
+    fn layouts_are_pinned_for_every_supported_branch() {
+        let supported: Vec<&str> = vrf_transform::ALL_VERSIONS
+            .iter()
+            .map(|version| version.branch())
+            .collect();
+        let pinned: Vec<&str> = LAYOUTS.iter().map(|(branch, _)| *branch).collect();
+        assert_eq!(
+            pinned, supported,
+            "classify every registered build's layout family"
+        );
+        for (branch, layout) in LAYOUTS {
+            assert_eq!(NestedArrayLayout::pinned(branch), Some(*layout), "{branch}");
+            assert_eq!(NestedArrayLayout::for_branch(branch), *layout, "{branch}");
+            assert_eq!(layout.is_release_1310(), *layout == Release1310, "{branch}");
+        }
+        // Not vacuous: both families are in use.
+        assert!(LAYOUTS.iter().any(|(_, layout)| *layout == Legacy));
+        assert!(LAYOUTS.iter().any(|(_, layout)| *layout == Release1310));
+    }
+
+    #[test]
+    fn unknown_branches_have_no_pinned_layout_and_decode_legacy() {
+        for branch in [
+            "",
+            "13.11",
+            "++Ares-Core+release-13.07",
+            "++Ares-Core+release-13.12",
+            "++Ares-Core+release-china-13.12",
+            "++Ares-Core+release-china-13.10",
+            "++Ares-Core+release-13.11 ",
+        ] {
+            assert_eq!(NestedArrayLayout::pinned(branch), None, "{branch:?}");
+            assert_eq!(NestedArrayLayout::for_branch(branch), Legacy, "{branch:?}");
         }
     }
 

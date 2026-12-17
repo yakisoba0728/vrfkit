@@ -35,8 +35,8 @@ China 13.11 transform and six published test cases through
 See [`NOTICE.md`](NOTICE.md) for attribution.
 Not affiliated with, endorsed by, or approved by Riot Games.
 
-**Test suites:** **914 Rust tests (Windows)**,
-**913 Rust tests (non-Windows)** and **1284 Python tests**.
+**Test suites:** **948 Rust tests (Windows)**,
+**947 Rust tests (non-Windows)** and **1409 Python tests**.
 The historical audit of the 24 builds through 13.06 used the same verification
 on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
 checked the same way on 3 replays, and 2 meet every criterion; all 5
@@ -192,7 +192,7 @@ strictly clean; see
 | **11.06** | `release-11.06` | 3/3 | Validation + checkpoints + typed/raw |
 
 Measured on all **1,018 unique available replays** across the 24
-branches through 13.06, plus 3 13.08, 5 13.09, 28 13.10 and 4 13.11 replays in separate runs, every row by the
+branches through 13.06, plus 3 13.08, 5 13.09, 28 13.10, 4 13.11 and 5 china-13.11 replays in separate runs, every row by the
 [same acceptance rule](docs/BUILD_VERIFICATION.md):
 ReplayData validation, checkpoint-enabled export, the independent comparisons on
 observed evidence fields, and the strict array and array-leaf error counters.
@@ -266,7 +266,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
 - **Workspace unsafe-code policy** — `#![forbid(unsafe_code)]` in every crate.
   Dependencies have separate policies; default Parquet compression includes
   native Zstd. The core-only Reader excludes Arrow, Parquet and Zstd.
-- **914 Rust tests (Windows)** / **913 Rust tests (non-Windows)** plus
+- **948 Rust tests (Windows)** / **947 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode
   errors / semantics).
 
@@ -321,9 +321,9 @@ The [changelog](CHANGELOG.md) and
 changes.
 
 Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**913 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **914 Rust tests (Windows)**. The full Python suite has
-**1284 Python tests**. The documentation guard
+**947 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **948 Rust tests (Windows)**. The full Python suite has
+**1409 Python tests**. The documentation guard
 measures the executing platform's suites. The historical [common build audit](docs/BUILD_VERIFICATION.md)
 records replay validation, checkpoint export and independent value checks for
 each supported build.

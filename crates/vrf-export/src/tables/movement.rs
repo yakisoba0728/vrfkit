@@ -16,6 +16,7 @@ use crate::writer::{Table, TableWriter};
 /// ~13 MB a group, a good ZSTD chunk.
 pub const DEFAULT_MOVEMENT_ROW_GROUP_SIZE: usize = 262_144;
 
+/// The `movement` table: marker for [`TableWriter`], rows are [`MovementRecord`].
 pub struct MovementTable;
 
 /// Streaming Parquet writer for movement records.

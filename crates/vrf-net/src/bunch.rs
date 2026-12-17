@@ -337,13 +337,19 @@ impl PartialBunchAccumulator {
     /// Drop and return every assembly still awaiting fragments, at end of
     /// stream (until then an abandoned one looks in progress). A complete but
     /// untaken entry is not a loss and is skipped.
+    ///
+    /// Returned in ascending channel order, so the result never depends on
+    /// the hash map's insertion history.
     pub fn drain_unfinished(&mut self) -> Vec<PreservedPartial> {
         self.total_buffered_bits = 0;
-        self.fragments
+        let mut unfinished: Vec<(u32, PreservedPartial)> = self
+            .fragments
             .drain()
             .filter(|(_, state)| !state.is_complete)
-            .map(|(_, state)| state.partial)
-            .collect()
+            .map(|(ch_index, state)| (ch_index, state.partial))
+            .collect();
+        unfinished.sort_unstable_by_key(|(ch_index, _)| *ch_index);
+        unfinished.into_iter().map(|(_, partial)| partial).collect()
     }
 
     /// Remove the channel's assembly, finished or not, and return it; its bits
@@ -447,9 +453,14 @@ pub(crate) fn continues(reliable: bool, prev: i32, next: i32) -> bool {
 /// Append `bit_count` bits of `src` to `dst`, which ends on a byte boundary
 /// (only a final fragment is unaligned, and nothing follows it), clearing the
 /// last byte's unused high bits. `false` when the reservation fails.
+///
+/// The reservation is amortized (`try_reserve`, not `try_reserve_exact`): an
+/// exact one reallocates and copies the whole buffer on every fragment, which
+/// makes an assembly of many small fragments quadratic. The total stays
+/// bounded by the caller's `max_buffered_bits` check, made before this call.
 fn append_bytes(dst: &mut Vec<u8>, src: &[u8], bit_count: usize) -> bool {
     let byte_count = bit_count.div_ceil(8);
-    if dst.try_reserve_exact(byte_count).is_err() {
+    if dst.try_reserve(byte_count).is_err() {
         return false;
     }
     dst.extend_from_slice(&src[..byte_count]);
@@ -463,6 +474,72 @@ fn append_bytes(dst: &mut Vec<u8>, src: &[u8], bit_count: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many one-byte fragments must grow the buffer geometrically: an exact
+    /// reservation reallocates on every fragment (4096 capacities seen), which
+    /// is quadratic copying. Counts distinct capacities rather than timing.
+    #[test]
+    fn many_small_fragments_reassemble_with_amortized_growth() {
+        const FRAGMENTS: usize = 4_096;
+        let mut acc = PartialBunchAccumulator::new();
+        let mut c = Counters::default();
+        c.add(&mut acc, initial(1, 1, false), &[0], 8);
+        let mut capacities = std::collections::BTreeSet::new();
+        for i in 1..FRAGMENTS {
+            let last = i + 1 == FRAGMENTS;
+            let result = c.add(&mut acc, continuation(1, 1, last), &[i as u8], 8);
+            assert_eq!(result.error_kind, None);
+            assert_eq!(result.resource_limit, None);
+            assert_eq!(result.should_process, last);
+            if let Some(state) = acc.fragments.get(&1) {
+                capacities.insert(state.partial.buffer.capacity());
+            }
+        }
+        assert_eq!(c.errs, 0);
+        assert_eq!(acc.total_buffered_bits(), FRAGMENTS * 8);
+        let (buffer, bits, _) = acc.take_completed(1).unwrap();
+        assert_eq!(bits, FRAGMENTS * 8);
+        assert!(buffer.iter().enumerate().all(|(i, b)| *b == i as u8));
+        assert!(
+            capacities.len() <= 24,
+            "{} distinct capacities for {FRAGMENTS} fragments: growth is not amortized",
+            capacities.len()
+        );
+    }
+
+    /// Amortized growth must not weaken the aggregate cap.
+    #[test]
+    fn amortized_growth_still_respects_the_buffered_bits_cap() {
+        let mut acc = PartialBunchAccumulator::with_limits(2, 64);
+        let mut c = Counters::default();
+        c.add(&mut acc, initial(1, 1, false), &[0; 4], 32);
+        c.add(&mut acc, continuation(1, 1, false), &[0; 4], 32);
+        let refused = c.add(&mut acc, continuation(1, 1, false), &[0; 1], 8);
+        assert_eq!(
+            refused.resource_limit,
+            Some(PartialResourceLimit::BufferedBits)
+        );
+        assert_eq!(acc.total_buffered_bits(), 0);
+    }
+
+    #[test]
+    fn drain_unfinished_is_ordered_by_channel() {
+        let mut acc = PartialBunchAccumulator::new();
+        let mut c = Counters::default();
+        for ch in [900, 3, 77, 12, 5000, 1] {
+            c.add(&mut acc, initial(ch, 1, false), &[ch as u8], 8);
+        }
+        // A completed assembly is not a loss and is skipped.
+        c.add(&mut acc, initial(40, 1, false), &[1], 8);
+        c.add(&mut acc, continuation(40, 1, true), &[2], 8);
+        let order: Vec<u32> = acc
+            .drain_unfinished()
+            .iter()
+            .map(|p| p.header.ch_index)
+            .collect();
+        assert_eq!(order, [1, 3, 12, 77, 900, 5000]);
+        assert_eq!(acc.total_buffered_bits(), 0);
+    }
 
     #[test]
     fn append_bytes_keeps_only_the_declared_bits() {

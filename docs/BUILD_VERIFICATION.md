@@ -9,7 +9,11 @@ baselines under `tools/baselines` (`*_02d4d478.json`) were remeasured with the
 The `build_*.json` corpus baselines were rechecked with the
 0.7.0 decoder: 12.10, 12.11, 13.00, 13.04, 13.05 and 13.06 match unchanged,
 and 11.06-12.09, 13.01 and 13.08-13.10 were pinned new. `build_1302.json` was
-not rechecked: its replay is not in the archived private corpus.
+not rechecked: its replay is not in the archived private corpus. 13.11 and
+china-13.11 were pinned new with the 0.8.1 decoder: `build_1311.json` holds 49
+13.11 replays and `build_china_1311.json` 5 china-13.11 replays, all at oracle
+pass rate 100.000000 with zero malformed framing (`check_corpus_baseline.py
+--update`, then the same script without it to confirm the match).
 `metrics_builds.json` was not remeasured with either decoder.
 
 All **1,018 unique available replays**, spanning **24 supported builds**, were

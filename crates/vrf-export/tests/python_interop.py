@@ -48,7 +48,9 @@ def interop_dir() -> Path:
 
 
 def problems_in(path: Path, rows, columns, nullable, dictionary) -> list[str]:
-    table = pq.read_table(path)
+    # An owned reader: its handle is closed before the checks run.
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        table = source.read()
     found = []
     if table.num_rows != rows:
         found.append(f"{path.name}: {table.num_rows} rows, expected {rows}")
