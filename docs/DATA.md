@@ -18,6 +18,20 @@ Structured-array children are
 admitted per build and per route ([below](#structured-array-children)).
 Physical row ratios are not semantic completeness.
 
+## Topic index
+
+| Topic | Sections |
+|---|---|
+| Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
+| Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
+| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
+| Abilities and effects | [Abilities](#abilities), [`CastTime` is not measured from `roundStarted`](#casttime-is-not-measured-from-roundstarted), [Status effects](#status-effects-and-where-they-actually-live), [Callout regions](#callout-regions-the-export-names-the-actor-not-the-callout), [Slows in the movement data](#slows-are-visible-in-the-movement-data-itself) |
+| Position and time | [Movement & position](#movement--position), [The 128 Hz tick](#the-tick-is-128-hz-by-a-313-pattern-not-by-alternating), [Minimap projection](#minimap-projection), [World units](#replicatedmovementlocation-is-world-units-at-a-per-class-level), [Rotation quaternions](#rpc-transforms-249-is-a-rotation-quaternion-not-a-rotator) |
+| Rounds, score and the spike | [Rounds & score](#rounds--score), [Spike & objective](#spike--objective) |
+| Structure and typing | [Actor / GUID / structure](#actor--guid--structure), [Structured-array children](#structured-array-children), [TrackedRewards](#trackedrewards-rewards-is-derived-not-typed), [FText history trees](#ftext-history-trees) |
+| What is not recoverable | [Limitations](#limitations-replay-format-not-parser-bugs), [Other](#other) |
+| Open work and how classes were mapped | [What's next](#whats-next-where-to-start), [Reading component classes out of the game](#reading-component-classes-out-of-the-game), [Closed investigations](#closed-what-the-three-mechanisms-cannot-reach) |
+
 ---
 
 ## Player identity

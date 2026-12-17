@@ -1,0 +1,80 @@
+# vrfkit documentation index
+
+Every document under `docs/`, grouped by what you are trying to do. The
+[project README](../README.md) is the front page; [`CONTRIBUTING.md`](../CONTRIBUTING.md)
+covers building, testing and opening a PR, and
+[`CLAUDE.md`](../CLAUDE.md) orients an AI agent working in the repository.
+
+Most claims here are measurements of a reverse-engineered format that changes
+every game build, so each one is dated or tied to a revision. Where two
+documents disagree, the one nearest the code (its doc comment, then `docs/USAGE.md`
+and `docs/DATA.md`) is newer than the README's summary.
+
+## Start here
+
+| I want to... | Read |
+|---|---|
+| Build vrfkit from source, pin a revision, run a first Rust or Python recipe | [`ADOPTION.md`](ADOPTION.md) |
+| Run the CLI, read a table schema, or find the right `tools/` script | [`USAGE.md`](USAGE.md) |
+| Know what a replay can yield and whether each value is typed | [`DATA.md`](DATA.md) |
+
+## User and API reference
+
+| Document | What it covers |
+|---|---|
+| [`RUST_API.md`](RUST_API.md) | `ReplayReader`: callbacks, ownership, errors, buffering, checkpoints and quality counters |
+| [`GAMEPLAY_API.md`](GAMEPLAY_API.md) | Optional `vrfkit::gameplay` projections: round starts, deaths, spike events, identity timeline |
+| [`JSONL.md`](JSONL.md) | `tools/export_jsonl.py`: schema header, exact integer tokens, binary and null encodings |
+| [`CLI_INPUT_STREAMING.md`](CLI_INPUT_STREAMING.md) | How `inspect`, `validate`, `export` and `diag` read a replay file |
+| [`READER_INPUT_STREAMING.md`](READER_INPUT_STREAMING.md) | How `read_path` reads container chunks from a file, with the design and measurements |
+| [`SCHEMA_LIMITS.md`](SCHEMA_LIMITS.md) | Group and field-slot budgets that reject excess schema declarations |
+| [`MOVEMENT_PROVENANCE.md`](MOVEMENT_PROVENANCE.md) | Per-sample wire and transport context returned with decoded movement |
+| [`KILL_OBSERVATIONS.md`](KILL_OBSERVATIONS.md) | `KillData` array rows and the kill ledger |
+| [`SECTION_OBSERVATIONS.md`](SECTION_OBSERVATIONS.md) | Section, healing and timeline views of the `DamageableComponent` routes |
+
+## Format and wire-layout investigations
+
+| Document | What it covers |
+|---|---|
+| [`NATIVE_MOVEMENT_COMPONENTS.md`](NATIVE_MOVEMENT_COMPONENTS.md) | Native movement component envelopes and the counter and source API migration |
+| [`CHECKPOINT_PATH_RESOLUTION.md`](CHECKPOINT_PATH_RESOLUTION.md) | How checkpoint GUID entries encode and resolve paths |
+| [`CHECKSUM_TYPES.md`](CHECKSUM_TYPES.md) | The replay's `compatible_checksum` as independent type evidence |
+| [`OVERLAY_RESOLUTION.md`](OVERLAY_RESOLUTION.md) | Why the overlay resolution code is shaped the way it is |
+| [`GAS_AND_PATCHVOLUME_INVESTIGATION.md`](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `AbilitiesAndBuffs` FastArray windows and what remains unverified |
+| [`GROUND_VOLUMES.md`](GROUND_VOLUMES.md) | `GroundVolumeComponent` cells and the tool that decodes them |
+| [`LEGACY_BUILD_SUPPORT.md`](LEGACY_BUILD_SUPPORT.md) | Builds 11.06 through 13.00: transforms, vectors and measured array routes |
+| [`PHASE_C_FOCUS_PROJECTILES.md`](PHASE_C_FOCUS_PROJECTILES.md) | The `FocusProjectiles` array route: what it accepts, emits and counts |
+
+## Verification and benchmarks
+
+| Document | What it covers |
+|---|---|
+| [`BUILD_VERIFICATION.md`](BUILD_VERIFICATION.md) | The common per-build audit, its acceptance rule, arithmetic evidence and limits |
+| [`PERFORMANCE_NOTES.md`](PERFORMANCE_NOTES.md) | Optimizations kept and rejected, with the measurements behind each |
+| [`RESOURCE_BENCHMARKS.md`](RESOURCE_BENCHMARKS.md) | Paired CPU, memory and exact-output comparisons of two executables |
+| [`REFERENCE_COMPARISON.md`](REFERENCE_COMPARISON.md) | What a comparison with the pinned C# reference parser does and does not show |
+| [`MOVEMENT_COMPARISON.md`](MOVEMENT_COMPARISON.md) | Complete latest-move comparison of two compatible exports |
+| [`FOLLOWUP.md`](FOLLOWUP.md) | Open work and the decisions deliberately not taken |
+
+## Migration guides
+
+Read these when moving an existing consumer between releases; per-release notes
+are in [`CHANGELOG.md`](../CHANGELOG.md).
+
+| Document | What it covers |
+|---|---|
+| [`PHASE_C_MIGRATION.md`](PHASE_C_MIGRATION.md) | 0.6.0: output counters and the Reader API |
+| [`FINAL_CONSOLIDATION_MIGRATION.md`](FINAL_CONSOLIDATION_MIGRATION.md) | 0.6.0: errors, network callers and publication |
+
+## Upstream audits and review records
+
+Historical records. Each is a snapshot at the revision it names; none is a
+claim that the current tree still matches it.
+
+| Document | What it covers |
+|---|---|
+| [`UPSTREAM_AUDIT_2026_10.md`](UPSTREAM_AUDIT_2026_10.md) | ValorantReplayParser delta audit, 2026-10-30 |
+| [`UPSTREAM_AUDIT_2026_11.md`](UPSTREAM_AUDIT_2026_11.md) | Continuation of the October audit, 2026-11-09 |
+| [`UPSTREAM_AUDIT_2026_11_16.md`](UPSTREAM_AUDIT_2026_11_16.md) | Audit through upstream `fbf24b6`, 2026-11-16 |
+| [`UPSTREAM_AUDIT_2026_12.md`](UPSTREAM_AUDIT_2026_12.md) | Upstream changes through 2026-12-13 and their vrfkit coverage |
+| [`CODE_REVIEW.md`](CODE_REVIEW.md) | The 2026-10-16 pre-fix review (F01--F14) and its resolution ledger |

@@ -20,8 +20,9 @@ cargo +1.86.0 build --release -p vrfkit --no-default-features --locked # inspect
 
 Edition 2024. `#![forbid(unsafe_code)]` is in every crate — do not add `unsafe`.
 
-Python tooling under `tools/` needs `pip install -r requirements.txt`
-(pyarrow, numpy) -- without it most tools test modules fail to import.
+Python tooling under `tools/` needs Python 3.11 or newer (CI tests 3.12 and
+3.13) and `pip install -r requirements.txt` (pyarrow, numpy) -- without it most
+tools test modules fail to import.
 
 **MSRV is 1.86, and the main Rust CI job pins exactly that.** A newer local
 toolchain accepts syntax 1.86 rejects — `let` chains are the one that has already broken a build —
@@ -35,7 +36,11 @@ cargo +1.86.0 clippy --workspace --all-targets --all-features --locked -- -D war
 
 ## Before you open a PR
 
-Run the full sweep. Every one of these must exit 0:
+Run the full sweep. Every one of these must exit 0. The commands are Bash; in
+PowerShell set an environment variable with `$env:NAME = "value"` on its own
+line before the command (for example `$env:VRFKIT_INTEROP_DIR = "<private-root>"`
+or `$env:RUSTDOCFLAGS = "-D warnings"`), and run `python` from a Python 3.11+
+environment:
 
 ```bash
 cargo +1.86.0 fmt --check
@@ -58,6 +63,13 @@ python -W error tools/check_docs.py   # runs cargo test --workspace and the tool
 (`cargo +1.86.0 test --workspace --locked`, or
 `python -W error -m unittest discover -b -s tools/tests -p "test_*.py"`) for
 its full output.
+
+**On Windows,** the full `check_docs.py` also fails locally if the tools suite
+skips a test, and the symlink-alias tests (`test_export_jsonl.py`,
+`test_extract_spike_carrier.py`) skip when the process cannot create symbolic
+links. Turn on Developer Mode, or run the shell elevated, to execute them; CI
+runs them on its runners without skips. `--fast` does not run the suites, so it
+is unaffected.
 
 The suite-size claims distinguish `(Windows)` and `(non-Windows)`: one
 publication test exercises a Windows-only filesystem refusal. The full guard
@@ -129,9 +141,10 @@ need a corpus — see [Environment](#environment) below.
 
 `CI complete` succeeds only when every job above succeeds; a failure,
 cancellation or skip cannot pass it. Only the 12.10, 12.11 and 13.00 corpus
-baselines have a public fixture; every other `build_*.json` (11.06-12.09,
-13.01, 13.02, 13.04-13.06, 13.08-13.11 and `build_china_1311.json`) names a private corpus under
-`%LOCALAPPDATA%\vrfkit\baseline-corpora` and is still yours to run.
+baselines have a public fixture. Every other `build_*.json` names a private
+corpus under `%LOCALAPPDATA%\vrfkit\baseline-corpora` and is still yours to
+run: 11.06 through 12.09, 13.01, 13.02, 13.04 through 13.06, 13.08 through
+13.11, and `build_china_1311.json` for china-13.11.
 
 These checks live in the reusable `ci.yml`, so Linux runtime and replay
 validation are required on main, main-targeted PRs, manual runs and tagged
@@ -212,15 +225,17 @@ publish releases. No release is made merely by merging the workflow.
 ## Environment
 
 The corpus guards read their inputs from environment variables rather than
-hardcoded paths, so nothing in the tree points at one person's disk. None of
-them are needed for the sweep above; all of them are needed for §6.
+hardcoded paths, so nothing in the tree points at one person's disk. The
+sweep above needs only `VRFKIT_INTEROP_DIR`, a private scratch root; the
+corpus variables are needed for §6 and nothing else.
 
 | Variable | What it points at | Read by |
 |---|---|---|
 | `VRFKIT_CORPUS_DIR` | Directory of `.vrf` replays; a bare filename in a baseline resolves against it | `check_export_baseline.py`, `check_corpus_baseline.py`, `check_metrics_baseline.py` |
+| `VRFKIT_INTEROP_DIR` | Private scratch root: the `write_interop_files` test writes `<root>/interop`, which `python_interop.py` reads (it also takes that directory as its argument). Unset, the Rust test falls back to the target directory and the script refuses to guess | `crates/vrf-export/tests/roundtrip.rs`, `crates/vrf-export/tests/python_interop.py` |
 | `VRFKIT_VALPLAY_DIR` | valplay checkout root | `check_metrics_baseline.py`, `validate_metrics_corpus.py` |
 | `VRFKIT_JOBS` | Worker count for the corpus sweeps; default is cores - 2, capped at 16 | `validate_corpus.py` |
-| `VRFKIT_REQUIRE_CORPUS` | Set to anything to turn "corpus absent, skipping" into a failure | `crates/vrf-container/tests/corpus.rs`, `check_export_baseline.py`, `check_corpus_baseline.py`, `bench_export.py` |
+| `VRFKIT_REQUIRE_CORPUS` | Set (to a non-empty value for the Python tools) to turn "corpus absent, skipping" into a failure | `crates/vrf-container/tests/corpus.rs`, `check_export_baseline.py`, `check_corpus_baseline.py`, `bench_export.py` |
 
 `compare_combat_report.py` and `compare_rpc_params.py` take `--reference` and
 `--ours` (a machine-local C# export, produced as

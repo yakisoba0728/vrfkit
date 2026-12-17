@@ -1,13 +1,5 @@
 # vrfkit
 
-A Rust toolkit that parses VALORANT replay files (`.vrf`, Unreal Engine network
-replay format), streams records through a Rust API and exports them to Parquet. A workspace of 10 crates (plus a
-test-only `dev/vrf-testkit` and the `extract-component-classes` tool) and a
-Python `tools/` validation suite. Every workspace crate forbids unsafe Rust;
-that policy does not extend to third-party dependencies. Oodle-format
-decompression uses the Rust `oozextract` implementation. Default Parquet
-output uses native Zstd through `zstd-sys`. Edition 2024, MSRV 1.86, Apache-2.0.
-
 ![CI](https://github.com/yakisoba0728/vrfkit/actions/workflows/ci.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![rust](https://img.shields.io/badge/rust-1.86%2B-orange.svg)
@@ -15,47 +7,59 @@ output uses native Zstd through `zstd-sys`. Edition 2024, MSRV 1.86, Apache-2.0.
 ![builds](https://img.shields.io/badge/builds-11.06--13.11-yellow.svg)
 ![workspace unsafe policy](https://img.shields.io/badge/workspace%20unsafe-forbidden-success.svg)
 
-Derived from [ValorantReplayParser](https://github.com/michel-giehl/ValorantReplayParser)
-(MIT), with the original reference at
-[`2e4d3ad`](https://github.com/michel-giehl/ValorantReplayParser/commit/2e4d3aded2e892cda21e0a66c4b55c73b3b7a07f)
-(2026-09-30). Subsequent upstream changes through
-[`09a8e1e`](https://github.com/michel-giehl/ValorantReplayParser/commit/09a8e1e1d81c48840b8810f523f1595e539b7d55)
-(2026-10-27) are inventoried in
-[`docs/UPSTREAM_AUDIT_2026_10.md`](docs/UPSTREAM_AUDIT_2026_10.md), and through
-[`400f729`](https://github.com/michel-giehl/ValorantReplayParser/commit/400f7295964a7f6486378eac6decda3cefe42acb)
-(2026-11-07) in [`docs/UPSTREAM_AUDIT_2026_11.md`](docs/UPSTREAM_AUDIT_2026_11.md),
-and through [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/commit/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8)
-(2026-11-11) in [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/UPSTREAM_AUDIT_2026_11_16.md).
-The [13.11 integration](docs/BUILD_VERIFICATION.md#1311-integration-run)
-covers the global transform and five published test cases through
-[`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186),
-and [China 13.11 support](docs/BUILD_VERIFICATION.md#china-1311) covers the
-China 13.11 transform and six published test cases through
-[`c125de3`](https://github.com/michel-giehl/ValorantReplayParser/commit/c125de3).
-See [`NOTICE.md`](NOTICE.md) for attribution.
-Not affiliated with, endorsed by, or approved by Riot Games.
+A Rust toolkit that parses VALORANT replay files (`.vrf`, Unreal Engine network
+replay format), streams records through a Rust API and exports them to Parquet.
+It reads 29 registered game builds, 11.06 through 13.11 (including
+china-13.11), and ships a Python `tools/` suite that validates the output and
+derives analytical views.
 
-**Test suites:** **960 Rust tests (Windows)**,
-**959 Rust tests (non-Windows)** and **1416 Python tests**.
-The historical audit of the 24 builds through 13.06 used the same verification
-on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
-checked the same way on 3 replays, and 2 meet every criterion; all 5
-13.09, all 28 13.10, the initial four 13.11 and all five china-13.11 replays
-meet every strict criterion.
-A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
-exported 49 more replays. Two failed the strict checkpoint GUID comparison. See
-[build verification](docs/BUILD_VERIFICATION.md) for the measured scope, common
-checks and remaining limits.
+- **Workspace:** 10 crates (plus a test-only `dev/vrf-testkit` and the
+  `extract-component-classes` tool). Edition 2024, MSRV 1.86, Apache-2.0.
+- **Safety:** every workspace crate forbids unsafe Rust; that policy does not
+  extend to third-party dependencies. Oodle-format decompression uses the Rust
+  `oozextract` implementation, and default Parquet output uses native Zstd
+  through `zstd-sys`.
 
-- First source build and Python/Rust recipes: [`docs/ADOPTION.md`](docs/ADOPTION.md)
-- Rust callbacks and ownership: [`docs/RUST_API.md`](docs/RUST_API.md)
-- Optional gameplay observations: [`docs/GAMEPLAY_API.md`](docs/GAMEPLAY_API.md)
-- JSONL conversion and encodings: [`docs/JSONL.md`](docs/JSONL.md)
-- Pinned comparison with ValorantReplayParser: [`docs/REFERENCE_COMPARISON.md`](docs/REFERENCE_COMPARISON.md)
-- Upgrading to 0.6.0: [output counters and Reader API](docs/PHASE_C_MIGRATION.md) and [error, network and publication changes](docs/FINAL_CONSOLIDATION_MIGRATION.md); release notes in [`CHANGELOG.md`](CHANGELOG.md)
-- Run it, every tool and every output column: [`docs/USAGE.md`](docs/USAGE.md)
-- What's extractable, and whether it is typed: [`docs/DATA.md`](docs/DATA.md)
-- Build it, test it, open a PR: [`CONTRIBUTING.md`](CONTRIBUTING.md) (agents: [`CLAUDE.md`](CLAUDE.md))
+> Derived from [ValorantReplayParser](https://github.com/michel-giehl/ValorantReplayParser)
+> (MIT); see [`NOTICE.md`](NOTICE.md) for attribution and [Provenance](#provenance)
+> for the audited upstream revisions.
+> Not affiliated with, endorsed by, or approved by Riot Games.
+
+## Where to read next
+
+| I want to... | Read |
+|---|---|
+| Browse every document by task | [`docs/README.md`](docs/README.md) |
+| Build from source, pin a revision, run a first Rust or Python recipe | [`docs/ADOPTION.md`](docs/ADOPTION.md) |
+| Run the CLI and read every tool and output column | [`docs/USAGE.md`](docs/USAGE.md) |
+| See what is extractable and whether it is typed | [`docs/DATA.md`](docs/DATA.md) |
+| Use the Rust reader: callbacks, ownership, errors | [`docs/RUST_API.md`](docs/RUST_API.md) |
+| Use the optional gameplay observations | [`docs/GAMEPLAY_API.md`](docs/GAMEPLAY_API.md) |
+| See which optimizations were kept and rejected | [`docs/PERFORMANCE_NOTES.md`](docs/PERFORMANCE_NOTES.md) |
+| Build, test and open a PR | [`CONTRIBUTING.md`](CONTRIBUTING.md) (agents: [`CLAUDE.md`](CLAUDE.md)) |
+
+**Upgrading:** release notes are in [`CHANGELOG.md`](CHANGELOG.md). Moving from
+0.5.x or earlier (0.6.0 changed manifest counters, summary lines and the Rust
+API) also needs the [output counter and Reader API migration](docs/PHASE_C_MIGRATION.md)
+and the [error, network and publication changes](docs/FINAL_CONSOLIDATION_MIGRATION.md).
+0.7.0 made two more Rust enums `#[non_exhaustive]`.
+
+## Table of contents
+
+- [Quick start](#quick-start)
+- [Why this exists](#why-this-exists)
+- [Supported VALORANT builds](#supported-valorant-builds)
+- [Highlights](#highlights)
+- [Output](#output)
+- [Status](#status)
+- [The Event chunk -- the server's own timeline](#the-event-chunk----the-servers-own-timeline)
+- [Whole-corpus robustness](#whole-corpus-robustness)
+- [Type overlay](#type-overlay)
+- [Supported builds and the cost of a new build](#supported-builds-and-the-cost-of-a-new-build)
+- [Design](#design)
+- [Generated files](#generated-files)
+- [Provenance](#provenance)
+- [License](#license)
 
 ## Quick start
 
@@ -63,12 +67,26 @@ These examples target [**0.8.1**](https://github.com/yakisoba0728/vrfkit/release
 Build from the tag below for global and China 13.11 support. Record the full source revision
 when reproducing a result or embedding the library.
 
-0.6.0 changed manifest counters, summary lines and the Rust API; see the
-[migration guide](docs/PHASE_C_MIGRATION.md) before upgrading a consumer from
-0.5.x. 0.7.0 made two more Rust enums `#[non_exhaustive]`. For the 0.8.0
-CLI and Rust API changes, see
-[`CHANGELOG.md`](CHANGELOG.md).
-The version number does not claim a measured performance improvement.
+### Download
+
+Tagged releases attach a Windows x64 CLI: `vrfkit-<tag>-windows-x64.zip` and its
+`.zip.sha256` checksum. The ZIP holds `vrfkit.exe`, `LICENSE`, `NOTICE.md` and
+`build-info.json` (tag, source commit, target and binary hash). Verify the
+checksum before running anything from the archive:
+
+```powershell
+(Get-FileHash .\vrfkit-<tag>-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+Get-Content .\vrfkit-<tag>-windows-x64.zip.sha256   # the two hashes must match
+Expand-Archive .\vrfkit-<tag>-windows-x64.zip -DestinationPath .\vrfkit
+.\vrfkit\vrfkit.exe --version
+```
+
+The ZIP is the CLI only. The Rust API and the Python tooling come from a
+source checkout, and a packaged version carries the features of its own tag;
+see [release maintenance](CONTRIBUTING.md#tagged-windows-releases) for how a
+release is built and verified.
+
+### Build from source
 
 ```bash
 git clone --branch v0.8.1 --single-branch https://github.com/yakisoba0728/vrfkit.git
@@ -85,22 +103,18 @@ cargo +1.86.0 build --release -p vrfkit --locked
 ```
 
 On Windows PowerShell, use `.\target\release\vrfkit.exe` for the executable.
-A source build does not automatically add the binary to `PATH`. The Rust API
-and Python tooling here are available from source; see tagged releases for the
-features of a particular packaged version. The workspace crates are not yet
-published to crates.io. The [adoption guide](docs/ADOPTION.md) covers an exact
-source pin, dependency flags and a first projected Python read.
+A source build does not automatically add the binary to `PATH`. The workspace
+crates are not published to crates.io: the [adoption guide](docs/ADOPTION.md)
+is the canonical place for an exact source pin, dependency flags and a first
+projected Python read.
 
 `inspect` parses container metadata and lists chunks without decoding packets.
 `validate` walks ReplayData content blocks and reports its structural verdict;
 it writes no files and does not establish checkpoint or semantic correctness.
 `export` writes the Parquet tables and manifest described under [Output](#output) into
 `--out`, which must be new, empty or a previous export: anything else in it
-is refused, never deleted.
-
-> Column schemas, the `tools/` scripts, the full validation suite, and
-> per-crate usage live in [`docs/USAGE.md`](docs/USAGE.md).
-> This document is about *why it is built this way*.
+is refused, never deleted. Column schemas, the `tools/` scripts, the full
+validation suite and per-crate usage are in [`docs/USAGE.md`](docs/USAGE.md).
 
 ### Rust applications
 
@@ -213,6 +227,11 @@ Check `totals.blind_coverage_counts` in the player effects output for verified,
 empty, incomplete and unknown deltas. Re-export if `missing_or_partial` or
 `blind_orphan_child_rows` is nonzero.
 
+A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
+exported 49 more replays; two failed the strict checkpoint GUID comparison. The
+[build verification](docs/BUILD_VERIFICATION.md) document records the measured
+scope, common checks and remaining limits.
+
 All branches are `++Ares-Core+release-<build>`. Adding a build is one
 `transforms!` line; see [Adding a new build](#supported-builds-and-the-cost-of-a-new-build).
 
@@ -270,22 +289,6 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   a layered validation suite (framing / bytes / decode
   errors / semantics).
 
-## Table of contents
-
-- [Supported VALORANT builds](#supported-valorant-builds)
-- [Highlights](#highlights)
-- [Extractable data](docs/DATA.md) — the full inventory of what each table carries
-- [Quick start](#quick-start)
-- [Output](#output)
-- [Status](#status)
-- [The Event chunk -- the server's own timeline](#the-event-chunk----the-servers-own-timeline)
-- [Whole-corpus robustness](#whole-corpus-robustness)
-- [Type overlay](#type-overlay)
-- [Supported builds and the cost of a new build](#supported-builds-and-the-cost-of-a-new-build)
-- [Design](#design)
-- [Generated files](#generated-files)
-- [License](#license)
-
 ## Output
 
 The main export writes six Parquet tables plus `manifest.json`; `--checkpoints`
@@ -315,12 +318,13 @@ row order; it does not infer gameplay events or retain Parquet physical encoding
 The current release is **0.8.1**. Controlled measurements during 0.6.0
 development found performance superiority inconclusive, and the single
 optimization experiment was withdrawn; 0.6.0 and 0.7.0 carry correctness and
-resource fixes, and no ordinary-replay speedup is implied.
+resource fixes, and no ordinary-replay speedup is implied. The version number
+does not claim a measured performance improvement.
 The [changelog](CHANGELOG.md) and
 [migration guide](docs/PHASE_C_MIGRATION.md) describe the API and output
 changes.
 
-Fresh local `cargo +1.86.0 test --workspace --locked` passes all
+**Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
 **959 Rust tests (non-Windows)**, with zero failures or ignored tests. The
 Windows suite contains **960 Rust tests (Windows)**. The full Python suite has
 **1416 Python tests**. The documentation guard
@@ -335,7 +339,8 @@ summary/manifest counter migration. Its
 found 0 component errors in 1,011 replays; the earlier build-audit totals are
 not measurements of this decoder.
 
-Tagged Windows releases provide a ZIP and SHA-256 checksum. The release
+Tagged Windows releases provide a ZIP and SHA-256 checksum (see
+[Download](#download)). The release
 workflow runs the complete CI on the tagged commit, checks the packaged binary
 against a public replay, and publishes the verified ZIP without rebuilding it.
 The same packaging checks run on PRs. See [release maintenance](CONTRIBUTING.md#tagged-windows-releases)
@@ -435,8 +440,9 @@ No field name:  1,249      Typed:          83.4%
 Effect blobs:  61,617
 ```
 
-The four buckets partition `Rows offered` exactly (825,132 + 24,747 + 137,867 +
-1,249 = 988,995), and `Typed` is `Decoded OK / Rows offered`. `check_docs.py`
+The five buckets (with `Decode errors: 0`) partition `Rows offered` exactly
+(825,132 + 0 + 24,747 + 137,867 + 1,249 = 988,995), and `Typed` is
+`Decoded OK / Rows offered`. `check_docs.py`
 compares these counters and USAGE's Parquet row/byte table with that baseline.
 
 **Effect decoding is additive and does not move these buckets.** The overlay
@@ -548,6 +554,27 @@ S-box and golden vectors are extracted tables whose integrity
 `extracted_tables_are_intact` (`crates/vrf-transform/tests/golden.rs`) checks.
 The overlay table (`crates/vrf-decode/src/table.rs`) and
 `tools/equippable_table.py` are maintained in the repository, not generated.
+
+## Provenance
+
+vrfkit is derived from [ValorantReplayParser](https://github.com/michel-giehl/ValorantReplayParser)
+(MIT), with the original reference at
+[`2e4d3ad`](https://github.com/michel-giehl/ValorantReplayParser/commit/2e4d3aded2e892cda21e0a66c4b55c73b3b7a07f)
+(2026-09-30). Later upstream changes are inventoried in dated audits:
+
+| Upstream through | Audit |
+|---|---|
+| [`09a8e1e`](https://github.com/michel-giehl/ValorantReplayParser/commit/09a8e1e1d81c48840b8810f523f1595e539b7d55) (2026-10-27) | [`docs/UPSTREAM_AUDIT_2026_10.md`](docs/UPSTREAM_AUDIT_2026_10.md) |
+| [`400f729`](https://github.com/michel-giehl/ValorantReplayParser/commit/400f7295964a7f6486378eac6decda3cefe42acb) (2026-11-07) | [`docs/UPSTREAM_AUDIT_2026_11.md`](docs/UPSTREAM_AUDIT_2026_11.md) |
+| [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/commit/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8) (2026-11-11) | [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/UPSTREAM_AUDIT_2026_11_16.md) |
+| [`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186) (through 2026-12-13) | [`docs/UPSTREAM_AUDIT_2026_12.md`](docs/UPSTREAM_AUDIT_2026_12.md) |
+
+The [13.11 integration](docs/BUILD_VERIFICATION.md#1311-integration-run)
+covers the global transform and five published test cases through `3e46cfa`,
+and [China 13.11 support](docs/BUILD_VERIFICATION.md#china-1311) covers the
+China 13.11 transform and six published test cases through
+[`c125de3`](https://github.com/michel-giehl/ValorantReplayParser/commit/c125de3).
+See [`NOTICE.md`](NOTICE.md) for attribution.
 
 ## License
 
