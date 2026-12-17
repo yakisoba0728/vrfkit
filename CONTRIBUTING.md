@@ -108,7 +108,8 @@ need a corpus — see [Environment](#environment) below.
   cover only the fields they contain. The report and logs are kept 14 days as
   an artifact, failures included; replays and Parquet are not uploaded.
 - **`linux-rust`** (Ubuntu 24.04, Rust 1.86): all-feature workspace tests,
-  core-only CLI tests, and the same three pinned, SHA-256-checked public
+  core-only CLI tests, `check_docs.py` in full (verifying the non-Windows Rust
+  and Python suite counts on Linux), and the same three pinned, SHA-256-checked public
   fixtures as Windows. It runs the corpus baselines, main and checkpoint
   export audit, and the independent typed/raw evidence comparison. The
   aggregate `linux-public-replay-verification` reports are retained 14 days,
