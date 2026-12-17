@@ -40,9 +40,9 @@ use vrf_schema::{FxHashMap, NetGuidCache};
 
 use field_names::FieldNameMemo;
 use intern::NameInterner;
+pub(crate) use measured_routes::ArrayRoutePlan;
 use measured_routes::{MeasuredArrayRoute, MeasuredArrayRoutes, NestedArrayLayout};
 use paths::{BlockPathMemo, ChannelArchetype};
-use rpc::RpcParamGroupMemo;
 
 static TABLE: OverlayTable = OverlayTable::with_handles(&OVERLAY_TABLE, &OVERLAY_HANDLE_TABLE);
 
@@ -69,13 +69,9 @@ pub struct PlayerIdentity {
 pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
     archetypes: FxHashMap<u32, ChannelArchetype>,
-    rpc_param_groups: RpcParamGroupMemo,
     block_paths: BlockPathMemo,
     field_names: FieldNameMemo,
     names: NameInterner,
-    /// Bumped when the archetype map changes: one of [`BlockPathMemo`]'s three
-    /// stamps (see [`paths`]).
-    resolution_generation: u64,
     /// One line per block whose inner stream did not walk, capped at
     /// [`MAX_STREAM_FAILURE_RECORDS`]: a wrong transform fails nearly every
     /// block and the first few dozen say it all; the population is in `failures`.
@@ -92,6 +88,13 @@ impl ChannelState {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
             self.stream_failures.push(line);
         }
+    }
+
+    /// Whether [`Self::push_stream_failure`] would keep another line, so a caller
+    /// can skip formatting one that would be dropped.
+    #[must_use]
+    pub fn has_stream_failure_room(&self) -> bool {
+        self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS
     }
 
     #[must_use]
@@ -116,13 +119,6 @@ impl ChannelState {
     #[must_use]
     pub fn players(&self) -> &FxHashMap<u32, PlayerIdentity> {
         &self.players
-    }
-
-    /// Declare that the archetype map changed (the cache's GUID maps have
-    /// `NetGuidCache::guid_generation`): a resolution input no stamp covers is
-    /// silent byte movement, not a test failure.
-    fn note_resolution_input_changed(&mut self) {
-        self.resolution_generation = self.resolution_generation.wrapping_add(1);
     }
 }
 
@@ -574,7 +570,9 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
-    pub stats: ExportStats,
+    /// The pass's running totals, lent for the sink's lifetime: counted in
+    /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
+    pub stats: &'a mut ExportStats,
     /// The checksum-gated structured-array routes this replay's branch admits.
     /// See [`measured_routes`]; empty until `enable_measured_array_routes`.
     measured_array_routes: MeasuredArrayRoutes,
@@ -606,11 +604,13 @@ pub struct ExportSink<'a> {
 }
 
 impl<'a> ExportSink<'a> {
-    /// Build a sink for one packet; clears `records` (see [`RecordBuffers`]).
+    /// Build a sink for one packet; clears `records` (see [`RecordBuffers`])
+    /// and counts into `stats`, which keeps what earlier packets added.
     pub fn new(
         cache: &'a mut NetGuidCache,
         channel_state: &'a mut ChannelState,
         records: &'a mut RecordBuffers,
+        stats: &'a mut ExportStats,
     ) -> Self {
         records.fields.clear();
         records.movement.clear();
@@ -626,7 +626,7 @@ impl<'a> ExportSink<'a> {
             time_ms: 0,
             packet_id: 0,
             records,
-            stats: ExportStats::default(),
+            stats,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -645,9 +645,16 @@ impl<'a> ExportSink<'a> {
     }
 
     /// Admit the structured-array routes measured for `branch` ([`measured_routes`]).
+    #[cfg(test)]
     pub(super) fn enable_measured_array_routes(&mut self, branch: &str) {
-        self.measured_array_routes = MeasuredArrayRoutes::for_branch(branch);
-        self.nested_array_layout = NestedArrayLayout::for_branch(branch);
+        self.set_array_routes(ArrayRoutePlan::for_branch(branch));
+    }
+
+    /// Admit a replay's routes and layout, resolved once by
+    /// [`ArrayRoutePlan::for_branch`] rather than per packet.
+    pub(crate) fn set_array_routes(&mut self, plan: ArrayRoutePlan) {
+        self.measured_array_routes = plan.routes();
+        self.nested_array_layout = plan.layout();
     }
 
     /// Whether this replay uses the member layouts measured on 13.10 and later.
@@ -674,6 +681,14 @@ impl<'a> ExportSink<'a> {
     /// [`current_group_hash`](Self::current_group_hash) goes stale.
     fn set_current_group_path(&mut self, path: Arc<str>) {
         self.current_group_hash = group_hash_state(&path);
+        self.current_group_path = path;
+    }
+
+    /// [`Self::set_current_group_path`] with `hash` already known to be
+    /// `group_hash_state` of `path` (a memoised resolution carries it).
+    fn set_current_group_path_hashed(&mut self, path: Arc<str>, hash: GroupHashState) {
+        debug_assert_eq!(hash, group_hash_state(&path));
+        self.current_group_hash = hash;
         self.current_group_path = path;
     }
 
@@ -752,7 +767,7 @@ mod test_fixtures {
     use vrf_net::types::NetworkGuid;
     use vrf_schema::NetGuidCache;
 
-    use super::{ChannelState, ExportSink, RecordBuffers};
+    use super::{ChannelState, ExportSink, ExportStats, RecordBuffers};
 
     /// What a sink borrows, owned by one test.
     #[derive(Default)]
@@ -760,11 +775,17 @@ mod test_fixtures {
         pub(super) cache: NetGuidCache,
         pub(super) state: ChannelState,
         pub(super) records: RecordBuffers,
+        pub(super) stats: ExportStats,
     }
 
     impl Rig {
         pub(super) fn sink(&mut self) -> ExportSink<'_> {
-            ExportSink::new(&mut self.cache, &mut self.state, &mut self.records)
+            ExportSink::new(
+                &mut self.cache,
+                &mut self.state,
+                &mut self.records,
+                &mut self.stats,
+            )
         }
     }
 

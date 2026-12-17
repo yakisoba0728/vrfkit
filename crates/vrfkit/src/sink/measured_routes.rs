@@ -118,6 +118,34 @@ impl NestedArrayLayout {
     }
 }
 
+/// A replay branch's admitted routes and nested-array layout, both resolved
+/// from the branch string. A pass computes it once; resolving it per packet
+/// compared the branch against every pinned name 530,000 times per replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArrayRoutePlan {
+    routes: MeasuredArrayRoutes,
+    layout: NestedArrayLayout,
+}
+
+impl ArrayRoutePlan {
+    /// The plan for `branch`; an unknown branch admits no route and keeps the
+    /// legacy layout.
+    pub(crate) fn for_branch(branch: &str) -> Self {
+        Self {
+            routes: MeasuredArrayRoutes::for_branch(branch),
+            layout: NestedArrayLayout::for_branch(branch),
+        }
+    }
+
+    pub(super) const fn routes(self) -> MeasuredArrayRoutes {
+        self.routes
+    }
+
+    pub(super) const fn layout(self) -> NestedArrayLayout {
+        self.layout
+    }
+}
+
 /// The set of routes admitted for one replay branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct MeasuredArrayRoutes(u16);
