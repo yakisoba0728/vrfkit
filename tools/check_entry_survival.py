@@ -206,17 +206,46 @@ def parse_routes(blobs: str, rpc: str, routes: str) -> list[Entry]:
     found = {v: Entry("route", unescape(g), unescape(n), int(c.replace("_", "")))
              for g, n, c, v in arms}
 
+    consts = {
+        cm.group(1): unescape(cm.group(2))
+        for cm in re.finditer(r"const\s+(\w+)\s*:\s*&str\s*=\s*" + STR + r"\s*;", rpc, re.S)
+    }
+
+    def extract_rpc_gate(text: str) -> tuple[list[str], list[str], list[str]]:
+        groups = [unescape(g) for g in re.findall(
+            r"param_group_path(?:_ref)?\s*==\s*Some\(\s*" + STR + r"\s*\)", text, re.S)]
+        for const_name in re.findall(
+                r"param_group_path(?:_ref)?\s*==\s*Some\(\s*([A-Z][A-Z0-9_]*)\s*\)", text):
+            if const_name not in consts:
+                raise EntryParseError(f"rpc.rs gate references unknown const {const_name}")
+            groups.append(consts[const_name])
+        names = [unescape(n) for n in re.findall(
+            r"param_name\s*==\s*Some\(\s*" + STR + r"\s*\)", text, re.S)]
+        checksums = re.findall(r"param_checksum\s*==\s*Some\(([\d_]+)\)", text)
+        return groups, names, checksums
+
     for gate in re.finditer(r"self\.admits\(MeasuredArrayRoute::(\w+)\)", rpc):
-        statement = rpc[gate.start():rpc.find(";", gate.start())]
-        group = re.findall(r"param_group_path_ref\s*==\s*Some\(\s*" + STR, statement, re.S)
-        name = re.findall(r"param_name\s*==\s*Some\(\s*" + STR, statement, re.S)
-        checksum = re.findall(r"param_checksum\s*==\s*Some\(([\d_]+)\)", statement)
+        stmt_start = rpc.rfind(";", 0, gate.start()) + 1
+        stmt_end = rpc.find(";", gate.start())
+        statement = rpc[stmt_start:stmt_end if stmt_end >= 0 else len(rpc)]
+        group, name, checksum = extract_rpc_gate(statement)
+        if not (group or name or checksum):
+            # Follow a ParamRoute.<field> flag back to ParamRoute::classify.
+            route_fields = re.findall(r"\broute\.(\w+)\b", statement)
+            c_start = rpc.find("fn classify(")
+            c_end = rpc.find("\n    }\n", c_start) if c_start >= 0 else -1
+            if len(route_fields) == 1 and c_start >= 0 and c_end >= 0:
+                classify_body = rpc[c_start:c_end]
+                fm = re.search(
+                    r"\b" + re.escape(route_fields[0]) + r"\s*:\s*([^,]+),", classify_body, re.S)
+                if fm is not None:
+                    group, name, checksum = extract_rpc_gate(fm.group(1))
         if not (len(group) == len(name) == len(checksum) == 1):
             raise EntryParseError(
                 f"rpc.rs gate for {gate.group(1)}: expected one group, name and checksum")
         if gate.group(1) in found:
             raise EntryParseError(f"route {gate.group(1)} is gated twice")
-        found[gate.group(1)] = Entry("route", unescape(group[0]), unescape(name[0]),
+        found[gate.group(1)] = Entry("route", group[0], name[0],
                                      int(checksum[0].replace("_", "")))
     if sorted(found) != sorted(variants):
         raise EntryParseError(

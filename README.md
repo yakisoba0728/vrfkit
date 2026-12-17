@@ -35,8 +35,8 @@ China 13.11 transform and six published test cases through
 See [`NOTICE.md`](NOTICE.md) for attribution.
 Not affiliated with, endorsed by, or approved by Riot Games.
 
-**Test suites:** **948 Rust tests (Windows)**,
-**947 Rust tests (non-Windows)** and **1409 Python tests**.
+**Test suites:** **960 Rust tests (Windows)**,
+**959 Rust tests (non-Windows)** and **1416 Python tests**.
 The historical audit of the 24 builds through 13.06 used the same verification
 on **1,018 unique replays**; all **1,018** meet every strict criterion. 13.08 was
 checked the same way on 3 replays, and 2 meet every criterion; all 5
@@ -266,7 +266,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
 - **Workspace unsafe-code policy** — `#![forbid(unsafe_code)]` in every crate.
   Dependencies have separate policies; default Parquet compression includes
   native Zstd. The core-only Reader excludes Arrow, Parquet and Zstd.
-- **948 Rust tests (Windows)** / **947 Rust tests (non-Windows)** plus
+- **960 Rust tests (Windows)** / **959 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode
   errors / semantics).
 
@@ -321,9 +321,9 @@ The [changelog](CHANGELOG.md) and
 changes.
 
 Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**947 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **948 Rust tests (Windows)**. The full Python suite has
-**1409 Python tests**. The documentation guard
+**959 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **960 Rust tests (Windows)**. The full Python suite has
+**1416 Python tests**. The documentation guard
 measures the executing platform's suites. The historical [common build audit](docs/BUILD_VERIFICATION.md)
 records replay validation, checkpoint export and independent value checks for
 each supported build.

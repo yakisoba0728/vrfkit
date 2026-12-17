@@ -407,6 +407,27 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(guard.EntryParseError):
             guard.parse_routes(blobs, "", routes)
 
+    def test_routes_follow_param_route_classify_and_string_consts(self):
+        routes = "pub(super) const ALL: [Self; 1] = [\n    Self::Two,\n];\n"
+        blobs = "fn measured_array_route() {\n}\n"
+        rpc = (
+            'const TWO_GROUP: &str = "/G:F";\n'
+            'impl ParamRoute {\n'
+            '    fn classify() -> Self {\n'
+            '        Self {\n'
+            '            two: param_group_path == Some(TWO_GROUP)\n'
+            '                && param_name == Some("N")\n'
+            '                && param_checksum == Some(3_4),\n'
+            '        }\n'
+            '    }\n'
+            '}\n'
+            'let x = route.two && self.admits(MeasuredArrayRoute::Two);\n'
+        )
+        parsed = guard.parse_routes(blobs, rpc, routes)
+        self.assertEqual([(e.group, e.name, e.checksum) for e in parsed], [("/G:F", "N", 34)])
+        with self.assertRaises(guard.EntryParseError):
+            guard.parse_routes(blobs, rpc.replace("TWO_GROUP", "MISSING_GROUP", 1), routes)
+
 
 def write_export(directory: Path, build: str, main: dict, checkpoint=None):
     """A minimal export: `manifest.json`, and optionally the two checkpoint
