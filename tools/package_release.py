@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -114,17 +115,23 @@ def create_package(executable: Path, directory: Path, tag: str, commit: str,
     data = {"vrfkit.exe": binary, "LICENSE": (repository / "LICENSE").read_bytes(),
             "NOTICE.md": (repository / "NOTICE.md").read_bytes(),
             "build-info.json": (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
+    # `exist_ok=False` is what refuses an existing directory, so past this line the
+    # directory is ours: a failure below removes it, or the rerun would be refused.
     directory.mkdir(parents=True, exist_ok=False)
-    archive = directory / archive_name(tag)
-    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
-        for name, payload in sorted(data.items()):
-            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            entry.create_system = 3
-            entry.external_attr = 0o100644 << 16
-            bundle.writestr(entry, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
-    return verify_package(directory, tag, commit, smoke=True, repository=repository)
+    try:
+        archive = directory / archive_name(tag)
+        with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+            for name, payload in sorted(data.items()):
+                entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                bundle.writestr(entry, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
+        return verify_package(directory, tag, commit, smoke=True, repository=repository)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
 
 
 def main(argv=None) -> int:

@@ -1,6 +1,7 @@
 """Native cipher oracle and archive integrity checks; no game files required."""
 import hashlib
 import json
+from unittest import mock
 
 from support import TempDirTestCase
 import recover_native_binaries as recovery
@@ -30,6 +31,26 @@ class RecoveryTests(TempDirTestCase):
             recovery.bulk_decode(bytes(63), source)
         with self.assertRaises(ValueError):
             recovery.bulk_decode(bytes(64), source[:-1])
+
+    def test_a_new_file_is_written_whole_or_not_at_all(self):
+        directory = self.tmp()
+        target = directory / "build" / "image.exe"
+        recovery.write_new_file(target, b"image")
+        self.assertEqual(target.read_bytes(), b"image")
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["image.exe"])
+        with self.assertRaises(FileExistsError):
+            recovery.write_new_file(target, b"other")
+        self.assertEqual(target.read_bytes(), b"image")
+
+    def test_an_interrupted_write_leaves_neither_a_file_nor_a_temporary(self):
+        target = self.tmp() / "image.exe"
+        with mock.patch.object(recovery, "atomic_write_file",
+                               wraps=recovery.atomic_write_file) as spy:
+            with mock.patch("os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    recovery.write_new_file(target, b"image")
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(list(target.parent.iterdir()), [])
 
     def test_hash_guard_rejects_changed_input(self):
         directory = self.tmp()

@@ -1,0 +1,377 @@
+"""wire_bits.py: the bit reader and array parsers every research extractor shares.
+
+Windows are built by wire_fixtures.py from the format, never by the module under
+test, so a reader that is wrong in the same way as its writer would still fail.
+"""
+import unittest
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, retained_parquet_readers
+from wire_fixtures import BitWriter, array, pack_bits, packed
+import wire_bits as wire
+
+
+def bits_of(*fields):
+    raw, count = pack_bits(*fields)
+    return wire.Bits(raw, count)
+
+
+class BitsConstructionTests(unittest.TestCase):
+    def test_a_window_must_be_bytes_of_exactly_the_declared_length(self):
+        for raw, count in ((b"\x00", 9), (b"\x00\x00", 8), (bytearray(1), 8), (None, 8),
+                           (b"", -1), (b"\x00", True), (b"\x00", 8.0)):
+            with self.subTest(raw=raw, count=count):
+                with self.assertRaises(wire.WireError) as raised:
+                    wire.Bits(raw, count)
+                self.assertEqual(str(raised.exception), "invalid_window")
+
+    def test_an_empty_window_is_valid_and_has_nothing_to_read(self):
+        bits = wire.Bits(b"", 0)
+        self.assertEqual(bits.remaining(), 0)
+        with self.assertRaises(wire.WireError):
+            bits.read(1)
+
+    def test_wire_errors_are_input_errors(self):
+        self.assertTrue(issubclass(wire.WireError, wire.InputError))
+        self.assertTrue(issubclass(wire.InputError, ValueError))
+
+
+class ReadTests(unittest.TestCase):
+    def test_bits_are_read_lsb_first_across_byte_boundaries(self):
+        bits = wire.Bits(bytes([0b10110101, 0b00000011]), 16)
+        self.assertEqual(bits.read(3), 0b101)
+        # The two bytes are the little-endian integer 0x03B5; bits 3..9 of it.
+        self.assertEqual(bits.read(7), (0x03B5 >> 3) & 0x7F)
+        self.assertEqual(bits.remaining(), 6)
+
+    def test_reads_round_trip_every_width_up_to_64(self):
+        for width in (1, 7, 8, 9, 31, 32, 33, 63, 64):
+            value = ((1 << width) - 1) ^ (0b101 & ((1 << width) - 1))
+            with self.subTest(width=width):
+                bits = bits_of((1, 3), (value, width), (0b11, 2))
+                self.assertEqual(bits.read(3), 1)
+                self.assertEqual(bits.read(width), value)
+                self.assertEqual(bits.read(2), 0b11)
+                self.assertEqual(bits.remaining(), 0)
+
+    def test_a_read_past_the_end_or_over_64_bits_or_negative_fails(self):
+        for width in (9, 65, -1):
+            with self.subTest(width=width):
+                bits = bits_of((0xFF, 8))
+                with self.assertRaises(wire.WireError) as raised:
+                    bits.read(width)
+                self.assertEqual(str(raised.exception), wire.Bits.TRUNCATED)
+                self.assertEqual(bits.remaining(), 8, "a failed read must not move the cursor")
+
+    def test_a_read_wider_than_64_bits_fails_even_when_the_bits_exist(self):
+        bits = wire.Bits(bytes(9), 72)
+        with self.assertRaises(wire.WireError):
+            bits.read(65)
+        self.assertEqual(bits.read(64), 0)
+
+    def test_a_zero_width_read_is_zero_and_free(self):
+        bits = bits_of((0xFF, 8))
+        self.assertEqual(bits.read(0), 0)
+        self.assertEqual(bits.remaining(), 8)
+
+    def test_i32_is_twos_complement(self):
+        for value in (0, 1, -1, 2**31 - 1, -2**31, 123456, -123456):
+            with self.subTest(value=value):
+                self.assertEqual(bits_of((value & 0xFFFFFFFF, 32)).i32(), value)
+
+    def test_a_short_i32_is_truncated(self):
+        with self.assertRaises(wire.WireError):
+            bits_of((1, 31)).i32()
+
+
+class TakeTests(unittest.TestCase):
+    def test_take_returns_a_bounded_reader_and_skips_the_parent(self):
+        parent = bits_of((0b1011, 4), (0xAB, 8), (0b1, 1))
+        parent.read(4)
+        child = parent.take(8)
+        self.assertEqual(parent.remaining(), 1)
+        self.assertEqual(child.remaining(), 8)
+        self.assertEqual(child.read(8), 0xAB)
+        with self.assertRaises(wire.WireError):
+            child.read(1)  # the child cannot see the parent's last bit
+        self.assertEqual(parent.read(1), 1)
+
+    def test_take_keeps_the_subclass_and_its_reasons(self):
+        bits = wire.ArrayBits(*pack_bits((0, 8)))
+        self.assertIsInstance(bits.take(4), wire.ArrayBits)
+        with self.assertRaises(wire.WireError) as raised:
+            bits.take(5)
+        self.assertEqual(str(raised.exception), wire.ArrayBits.OVERRUN)
+
+    def test_take_beyond_the_window_or_negative_is_an_overrun(self):
+        for width in (9, -1):
+            with self.subTest(width=width), self.assertRaises(wire.WireError) as raised:
+                bits_of((0, 8)).take(width)
+            self.assertEqual(str(raised.exception), wire.Bits.OVERRUN)
+
+    def test_take_bytes_is_lsb_first_and_pads_the_last_byte_with_zero(self):
+        bits = bits_of((0b101, 3), (0x1FF, 9))
+        bits.read(3)
+        self.assertEqual(bits.take_bytes(9), b"\xff\x01")
+        bits = bits_of((0x3FF, 10))
+        self.assertEqual(bits.take_bytes(10), b"\xff\x03")
+        self.assertEqual(bits_of((0, 8)).take_bytes(0), b"")
+        with self.assertRaises(wire.WireError):
+            bits_of((0, 8)).take_bytes(9)
+
+
+class PackedTests(unittest.TestCase):
+    def test_int_packed_round_trips_across_byte_counts(self):
+        for value in (0, 1, 127, 128, 16383, 16384, 2**21, 2**28 - 1, 2**28, 2**32 - 1):
+            with self.subTest(value=value):
+                raw = packed(value)
+                bits = wire.Bits(raw, len(raw) * 8)
+                self.assertEqual(bits.packed(), value)
+                self.assertEqual(bits.remaining(), 0)
+
+    def test_a_fifth_byte_over_u32_overflows(self):
+        # Four continuing bytes, then a fifth carrying 5 value bits (> 4 allowed).
+        raw = bytes([0xFF, 0xFF, 0xFF, 0xFF, 0x20])
+        with self.assertRaises(wire.WireError) as raised:
+            wire.Bits(raw, 40).packed()
+        self.assertEqual(str(raised.exception), wire.Bits.PACKED_OVERFLOW)
+        # The largest legal fifth byte is accepted.
+        self.assertEqual(wire.Bits(bytes([0xFF] * 4 + [0x1E]), 40).packed(), 2**32 - 1)
+
+    def test_five_continuing_bytes_are_unterminated(self):
+        with self.assertRaises(wire.WireError) as raised:
+            wire.Bits(bytes([0x01] * 5), 40).packed()
+        self.assertEqual(str(raised.exception), wire.Bits.PACKED_UNTERMINATED)
+
+    def test_a_truncated_packed_int_is_truncated(self):
+        with self.assertRaises(wire.WireError) as raised:
+            wire.Bits(bytes([0x01]), 8).packed()
+        self.assertEqual(str(raised.exception), wire.Bits.TRUNCATED)
+
+    def test_array_bits_name_the_array_reasons(self):
+        for reason, build in (
+                (wire.ArrayBits.TRUNCATED, lambda: wire.ArrayBits(b"\x01", 8)),
+                (wire.ArrayBits.PACKED_UNTERMINATED, lambda: wire.ArrayBits(bytes([1] * 5), 40)),
+                (wire.ArrayBits.PACKED_OVERFLOW, lambda: wire.ArrayBits(bytes([0xFF] * 4 + [0x20]), 40))):
+            with self.subTest(reason=reason), self.assertRaises(wire.WireError) as raised:
+                build().packed()
+            self.assertEqual(str(raised.exception), reason)
+        self.assertEqual(wire.ArrayBits.OVERRUN, "invalid leaf width")
+
+
+class SerializeIntTests(unittest.TestCase):
+    def test_width_depends_on_the_bits_read(self):
+        # max 5: bit 1, bit 2, then value+mask(4) < 5 only when value is 0.
+        self.assertEqual(bits_of((0b0, 1), (0b0, 1), (0b0, 1)).serialize_int(5), 0)
+        bits = bits_of((0b1, 1), (0b1, 1), (0b1, 1))
+        self.assertEqual(bits.serialize_int(5), 3)
+        self.assertEqual(bits.remaining(), 1, "value 3 + mask 4 >= 5 stops after two bits")
+
+    def test_every_value_below_the_maximum_round_trips(self):
+        for value_max in (2, 3, 5, 8, 100):
+            for value in range(value_max):
+                with self.subTest(max=value_max, value=value):
+                    writer, mask = BitWriter(), 1
+                    seen = 0
+                    while seen + mask < value_max:
+                        writer.write((value >> (mask.bit_length() - 1)) & 1, 1)
+                        if (value >> (mask.bit_length() - 1)) & 1:
+                            seen |= mask
+                        mask <<= 1
+                    raw, count = writer.to_bytes()
+                    raw = raw or b""
+                    self.assertEqual(wire.Bits(raw, count).serialize_int(value_max), value)
+
+    def test_a_maximum_below_two_is_refused(self):
+        for value_max in (1, 0, -3):
+            with self.subTest(value_max=value_max), self.assertRaises(wire.WireError) as raised:
+                bits_of((0, 8)).serialize_int(value_max)
+            self.assertEqual(str(raised.exception), "serialize_int_max")
+
+
+class FastArrayHeaderTests(unittest.TestCase):
+    def header(self, deletes, changed, *, support=1, array_key=7, base_key=3, tail_bits=0):
+        writer = BitWriter().write(support, 1)
+        for value in (array_key, base_key, len(deletes), changed):
+            writer.write(value & 0xFFFFFFFF, 32)
+        for item in deletes:
+            writer.write(item & 0xFFFFFFFF, 32)
+        writer.write(0, tail_bits)
+        raw, count = writer.to_bytes()
+        return wire.Bits(raw, count)
+
+    def test_the_header_reads_keys_deleted_ids_and_the_changed_count(self):
+        bits = self.header([5, 9], 1, tail_bits=40)
+        self.assertEqual(wire.fastarray_header(bits), (7, 3, [5, 9], 1))
+        self.assertEqual(bits.remaining(), 40)
+
+    def test_an_unsupported_support_bit_is_refused(self):
+        with self.assertRaisesRegex(wire.WireError, "unsupported_support_bit"):
+            wire.fastarray_header(self.header([], 0, support=0))
+
+    def test_negative_counts_are_refused(self):
+        with self.assertRaises(wire.WireError):
+            wire.fastarray_header(self.header([], -1))
+
+    def test_counts_that_cannot_fit_the_window_are_refused_before_reading(self):
+        with self.assertRaisesRegex(wire.WireError, "count_bounds"):
+            wire.fastarray_header(self.header([], 2, tail_bits=79))
+        self.assertEqual(wire.fastarray_header(self.header([], 2, tail_bits=80))[3], 2)
+
+
+class ParseArrayTests(unittest.TestCase):
+    def test_elements_and_leaves_come_back_in_wire_order(self):
+        raw, count = array([(0, [(1, 8, b"\x2a"), (4, 3, b"\x05")]), (2, [(0, 16, b"\x34\x12")])])
+        capacity, elements, leaves = wire.parse_array(raw, count)
+        self.assertEqual((capacity, elements), (3, 2))
+        self.assertEqual(leaves, [(0, 1, 8, b"\x2a"), (0, 4, 3, b"\x05"), (2, 0, 16, b"\x34\x12")])
+
+    def test_an_empty_array_has_capacity_zero_and_no_leaves(self):
+        raw, count = array([])
+        self.assertEqual(wire.parse_array(raw, count), (0, 0, []))
+
+    def test_allowed_handles_gate_the_nested_fields(self):
+        raw, count = array([(0, [(3, 8, b"\x01")])])
+        self.assertEqual(wire.parse_array(raw, count, allowed={3})[2], [(0, 3, 8, b"\x01")])
+        with self.assertRaisesRegex(wire.InputError, "unexpected nested handle 3"):
+            wire.parse_array(raw, count, allowed={4})
+
+    def test_a_window_that_disagrees_with_its_bit_count_is_refused(self):
+        raw, count = array([])
+        for args in ((None, 8), (raw, 0), (raw, count + 8), (raw, str(count))):
+            with self.subTest(args=args), self.assertRaisesRegex(wire.InputError, "invalid raw array window"):
+                wire.parse_array(*args)
+
+    def test_residual_root_bits_are_refused(self):
+        writer = BitWriter().packed(1).packed(0).write(1, 3)
+        with self.assertRaisesRegex(wire.InputError, "residual root bits"):
+            wire.parse_array(*writer.to_bytes())
+
+    def test_capacity_and_index_bounds(self):
+        raw = BitWriter().packed(wire.MAX_ELEMENTS + 1).packed(0).to_bytes()
+        with self.assertRaisesRegex(wire.InputError, "capacity exceeds limit"):
+            wire.parse_array(*raw)
+        beyond = BitWriter().packed(1).packed(2).packed(0).packed(0).to_bytes()
+        with self.assertRaisesRegex(wire.InputError, "duplicate or exceeds bound"):
+            wire.parse_array(*beyond)
+        twice = BitWriter().packed(2).packed(1).packed(0).packed(1).packed(0).packed(0).to_bytes()
+        with self.assertRaisesRegex(wire.InputError, "duplicate or exceeds bound"):
+            wire.parse_array(*twice)
+
+    def test_a_repeated_handle_and_a_zero_width_leaf_are_refused(self):
+        dup = BitWriter().packed(1).packed(1)
+        for _ in range(2):
+            dup.packed(1).packed(8).write(0, 8)
+        with self.assertRaisesRegex(wire.InputError, "duplicate array handle 0"):
+            wire.parse_array(*dup.packed(0).packed(0).to_bytes())
+        zero = BitWriter().packed(1).packed(1).packed(1).packed(0)
+        with self.assertRaisesRegex(wire.InputError, "invalid leaf width"):
+            wire.parse_array(*zero.to_bytes())
+
+    def test_a_truncated_leaf_is_a_wire_error(self):
+        short = BitWriter().packed(1).packed(1).packed(1).packed(16).write(0, 8)
+        with self.assertRaises(wire.WireError):
+            wire.parse_array(*short.to_bytes())
+
+    def test_too_many_fields_in_one_element_are_refused(self):
+        writer = BitWriter().packed(1).packed(1)
+        for handle in range(wire.MAX_FIELDS + 1):
+            writer.packed(handle + 1).packed(1).write(1, 1)
+        with self.assertRaisesRegex(wire.InputError, "field count exceeds limit"):
+            wire.parse_array(*writer.packed(0).packed(0).to_bytes())
+
+
+class LeafDecoderTests(unittest.TestCase):
+    def test_exact_ref_must_fill_its_leaf(self):
+        raw = packed(300)
+        self.assertEqual(wire.exact_ref(raw, len(raw) * 8), 300)
+        with self.assertRaisesRegex(wire.InputError, "did not consume"):
+            wire.exact_ref(raw + b"\x00", (len(raw) + 1) * 8)
+
+    def weapon(self, text, *, utf16=False, lead=1, terminate=True):
+        encoded = text.encode("utf-16-le" if utf16 else "utf-8") + (
+            (b"\0\0" if utf16 else b"\0") if terminate else b"")
+        units = len(encoded) // (2 if utf16 else 1)
+        length = -units if utf16 else units
+        writer = BitWriter().write(lead, 1).write(length & 0xFFFFFFFF, 32)
+        for byte in encoded:
+            writer.write(byte, 8)
+        raw, count = writer.to_bytes()
+        return raw, count
+
+    def test_weapon_theme_decodes_both_encodings(self):
+        self.assertEqual(wire.weapon_theme(*self.weapon("Prime")), "Prime")
+        self.assertEqual(wire.weapon_theme(*self.weapon("Prime", utf16=True)), "Prime")
+        self.assertEqual(wire.weapon_theme(*self.weapon("\uac00\ub098", utf16=True)), "\uac00\ub098")
+        self.assertEqual(wire.weapon_theme(*self.weapon("")), "")
+
+    def test_weapon_theme_rejects_each_framing_difference(self):
+        cases = {
+            "leading bit": self.weapon("Prime", lead=0),
+            "unterminated utf-8": self.weapon("Prime", terminate=False),
+            "unterminated utf-16": self.weapon("Prime", utf16=True, terminate=False),
+        }
+        for name, (raw, count) in cases.items():
+            with self.subTest(name=name), self.assertRaises(wire.InputError):
+                wire.weapon_theme(raw, count)
+        raw, count = self.weapon("Prime")
+        with self.assertRaisesRegex(wire.InputError, "length/framing"):
+            wire.weapon_theme(raw + b"\x00", count + 8)
+        with self.assertRaisesRegex(wire.InputError, "framing differs"):
+            wire.weapon_theme(b"\x01\x00\x00\x00", 32)
+
+
+class ParquetHelperTests(TempDirTestCase):
+    def export(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"net_guid": pa.array([1, 2, 3], pa.uint32()),
+                                 "path": ["/a", "/b", "/c"], "outer": [0, 1, 1]}),
+                       root / "net_guids.parquet")
+        return root
+
+    def test_load_net_guids_maps_one_column_to_its_value_and_several_to_tuples(self):
+        root = self.export()
+        self.assertEqual(wire.load_net_guids(root, "path"), {1: "/a", 2: "/b", 3: "/c"})
+        self.assertEqual(wire.load_net_guids(root, "path", "outer"),
+                         {1: ("/a", 0), 2: ("/b", 1), 3: ("/c", 1)})
+
+    def test_a_repeated_net_guid_raises_instead_of_keeping_one(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"net_guid": pa.array([1, 1], pa.uint32()), "path": ["/a", "/b"]}),
+                       root / "net_guids.parquet")
+        with self.assertRaisesRegex(wire.InputError, "repeats a NetGUID"):
+            wire.load_net_guids(root, "path")
+
+    def test_read_parquet_closes_its_input_before_returning(self):
+        root = self.export()
+        with retained_parquet_readers():
+            table = wire.read_parquet(root / "net_guids.parquet", columns=["net_guid"])
+        self.assertEqual(table.column("net_guid").to_pylist(), [1, 2, 3])
+        # The file is free to be replaced at once (the Windows failure this prevents).
+        (root / "net_guids.parquet").unlink()
+
+    def test_iter_selected_yields_physical_ordinals_across_batches(self):
+        root = self.tmp()
+        values = list(range(70000))
+        pq.write_table(pa.table({"v": pa.array(values, pa.int64())}), root / "t.parquet",
+                       row_group_size=65536)
+        rows = list(wire.iter_selected(
+            root / "t.parquet", ["v"],
+            lambda batch: wire.pc.equal(wire.pc.bit_wise_and(batch.column("v"), 32767), 5)))
+        self.assertEqual([ordinal for ordinal, _ in rows], [5, 32773, 65541])
+        self.assertEqual([row["v"] for _, row in rows], [5, 32773, 65541])
+        # A null mask is not a match.
+        none = list(wire.iter_selected(root / "t.parquet", ["v"],
+                                       lambda batch: wire.pa.nulls(batch.num_rows, wire.pa.bool_())))
+        self.assertEqual(none, [])
+
+    def test_text_casts_a_dictionary_column_to_strings(self):
+        batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])
+        self.assertEqual(wire.text(batch, "n").to_pylist(), ["a", "b", "a"])
+        self.assertEqual(wire.text(batch, "n").type, pa.string())
+
+
+if __name__ == "__main__":
+    unittest.main()

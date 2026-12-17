@@ -2,12 +2,10 @@
 an export that failed, decoded nothing, or printed a line the gate never read.
 The summary patterns themselves are test_summary_counters.py's.
 """
-import ast
 import contextlib
 import re
 import sys
 import unittest
-from pathlib import Path
 
 
 from support import TempDirTestCase, run_cli
@@ -244,12 +242,10 @@ class FailureTests(unittest.TestCase):
             guard.replay_failures(counters, checkpoints=False)
 
     def test_the_gates_are_verify_build_corpus_sink_zero(self):
-        """A counter added to its SINK_ZERO must be gated here too. Read, not
-        imported, so this module needs nothing beyond the standard library."""
-        tree = ast.parse((Path(guard.__file__).parent / "verify_build_corpus.py")
-                         .read_text(encoding="utf-8"))
-        sink_zero = next(ast.literal_eval(node.value) for node in tree.body
-                         if isinstance(node, ast.Assign) and node.targets[0].id == "SINK_ZERO")
+        """A counter added to the shared SINK_ZERO (summary_counters.py, which
+        verify_build_corpus.py and benchmark_resources.py both import and which
+        needs nothing beyond the standard library) must be gated here too."""
+        sink_zero = guard.sc.SINK_ZERO
         self.assertEqual({"overlay_decoded_err" if k == "overlay_decode_errors" else k
                           for k in guard.FAILURES}, set(sink_zero))
         self.assertEqual(guard.CHECKPOINT_FAILURES, tuple("cp_" + k for k in guard.FAILURES))
@@ -257,10 +253,7 @@ class FailureTests(unittest.TestCase):
     def test_the_network_gates_are_verify_build_corpus_net_zero_and_rpc_loss(self):
         """Every NET_ZERO counter the summary prints is gated here, and RPC
         loss stands for the `rpc_loss` verify_build_corpus.py nets itself."""
-        tree = ast.parse((Path(guard.__file__).parent / "verify_build_corpus.py")
-                         .read_text(encoding="utf-8"))
-        net_zero = next(ast.literal_eval(node.value) for node in tree.body
-                        if isinstance(node, ast.Assign) and node.targets[0].id == "NET_ZERO")
+        net_zero = guard.sc.NET_ZERO
         printed = set(guard.sc.keys("G", False))
         self.assertEqual(set(guard.NET_FAILURES) - {"rpc_payloads_lost"},
                          set(net_zero) & printed)

@@ -42,11 +42,10 @@ def find_replays(root: Path, recursive: bool) -> list[Path]:
 def discover(root: Path, recursive: bool) -> CorpusScan:
     """The `.vrf` files that make up the corpus at `root`; `excluded` is
     counted with one extra rglob, never guessed."""
-    top = find_replays(root, recursive=False)
     if recursive:
-        everything = find_replays(root, recursive=True)
-        return CorpusScan(files=everything, scanned_root=root, recursive=True,
-                          excluded=0)
+        return CorpusScan(files=find_replays(root, recursive=True), scanned_root=root,
+                          recursive=True, excluded=0)
+    top = find_replays(root, recursive=False)
     everything = find_replays(root, recursive=True)
     excluded = len(everything) - len(top)
     return CorpusScan(files=top, scanned_root=root, recursive=False,

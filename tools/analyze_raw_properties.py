@@ -43,7 +43,14 @@ import corpus_scan
 CLASS_NET_CACHE_SUFFIX = "_ClassNetCache"
 #: A run without --build samples the newest this many builds found.
 DEFAULT_BUILD_COUNT = 3
-BUILD_PATTERN = re.compile(r"(?:release-)(\d+\.\d+)")
+#: A build label is ``MM.mm`` or, for a regional branch, ``china-MM.mm``; the
+#: header spells them ``release-13.04`` / ``release-china-13.11``.
+BUILD_LABEL = r"(?:china-)?\d+\.\d+"
+BUILD_PATTERN = re.compile(rf"release-({BUILD_LABEL})")
+#: Seconds one ``vrfkit`` child may run: an inspect reads one header; an export
+#: decodes a whole replay. A hung child must end the run, not stall it.
+INSPECT_TIMEOUT_SECONDS = 120
+EXPORT_TIMEOUT_SECONDS = 3600
 FIELD_COLUMNS = (
     "packet_id",
     "channel_index",
@@ -154,23 +161,37 @@ def parse_build(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def build_sort_key(label: str) -> tuple[str, int, int]:
+    """``(region, major, minor)``: numeric, so 13.10 outranks 13.9, and the
+    unprefixed (global) builds sort before a regional one."""
+    region, _, version = label.rpartition("-")
+    major, minor = version.split(".")
+    return region, int(major), int(minor)
+
+
 def newest_builds(labels: Iterable[str], count: int = DEFAULT_BUILD_COUNT) -> tuple[str, ...]:
-    """The `count` highest release labels, oldest first, compared as numbers."""
-    return tuple(sorted(set(labels), key=lambda label: tuple(map(int, label.split("."))))[-count:])
+    """The `count` highest release labels, oldest first, compared as
+    ``(region, major, minor)``."""
+    return tuple(sorted(set(labels), key=build_sort_key)[-count:])
 
 
 def inspect_build(vrfkit: Path, replay: Path) -> str | None:
     """Inspect one header without allowing a private path into diagnostics."""
     # Strict: the build label is parsed out of this text, and vrfkit writes
     # UTF-8, so a decode failure means corrupt output and must be loud.
-    result = subprocess.run(
-        [str(vrfkit), "inspect", str(replay), "--redact-identifiers"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="strict",
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [str(vrfkit), "inspect", str(replay), "--redact-identifiers"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            check=False,
+            timeout=INSPECT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        # Counted as an unreadable header; the exception text carries the path.
+        return None
     if result.returncode != 0:
         return None
     return parse_build(result.stdout)
@@ -321,6 +342,7 @@ def export_and_analyze(
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=EXPORT_TIMEOUT_SECONDS,
         )
         if result.returncode != 0:
             # Do not include captured stdout/stderr: parsers often echo source
@@ -592,7 +614,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--build",
         action="append",
         dest="builds",
-        help=f"release label to include; repeatable (default: the newest {DEFAULT_BUILD_COUNT} builds found)",
+        help=f"release label to include, e.g. 13.04 or china-13.11; repeatable (default: the newest {DEFAULT_BUILD_COUNT} builds found)",
     )
     parser.add_argument("--recursive", action="store_true")
     selection = parser.add_mutually_exclusive_group()
@@ -616,8 +638,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.limit_per_build is not None and args.limit_per_build < 1:
         parser.error("--limit-per-build must be at least 1")
-    if any(re.fullmatch(r"\d+\.\d+", build) is None for build in args.builds or ()):
-        parser.error("--build must be a numeric release label such as 13.04")
+    if any(re.fullmatch(BUILD_LABEL, build) is None for build in args.builds or ()):
+        parser.error("--build must be a release label such as 13.04 or china-13.11")
     return args
 
 

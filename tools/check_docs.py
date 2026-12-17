@@ -11,7 +11,8 @@ passes every test. So this reads the repo and the docs and compares:
      beside a live one; `--fast` keeps only `contradicting_test_counts`
   5. no `MEASURED_RE` count in `ALL_DOCS` is stale, and a count that could not
      be measured is reported rather than skipped
-  6. every relative link in `ALL_DOCS` and docs/*.md resolves
+  6. every relative link in `ALL_DOCS`, docs/*.md, CHANGELOG.md and the PR
+     template resolves; a link inside a fenced code block is sample text
   7. CONTRIBUTING and the PR template name every generated target
   8. USAGE's export rows/bytes match the committed baseline JSON, whose five
      overlay buckets still partition `overlay_rows_offered`; no quoted overlay
@@ -24,6 +25,8 @@ passes every test. So this reads the repo and the docs and compares:
  10. every `#anchor` a doc links, and every `docs/<name>.md[#<anchor>]` a
      tracked .rs, .py or .json file names, exists by GitHub's slug rules;
      Setext headings are not read, so a link to one is reported
+ 11. README, docs/ADOPTION.md and docs/USAGE.md quote the Cargo workspace
+     version wherever they name the current release
 
 A number is guarded when something in the repo can be *run* to produce it;
 DATA.md's measurements come from analysis runs, so they are not. (8) reads
@@ -48,6 +51,8 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
+
+from package_release import workspace_version
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
@@ -266,8 +271,12 @@ def check_crates(usage: str) -> list[str]:
 
 
 def check_links(path: Path, text: str) -> list[str]:
+    """Relative links of one doc that do not resolve. Fenced code blocks are
+    blanked first (as `broken_markdown_anchors` skips them): a `[x](y)` in a
+    sample is not a link."""
+    visible = blank_fenced_lines(text)
     problems = []
-    for _label, target in LINK_RE.findall(text):
+    for _label, target in LINK_RE.findall(visible):
         if target.startswith(("http://", "https://", "#", "mailto:")):
             continue
         target = target.split("#", 1)[0]
@@ -294,9 +303,15 @@ def check_table_sizes(docs: dict[str, str]) -> list[str]:
                            (lengths[1], "handle table", ("USAGE.md",))):
         pretty = f"{int(n):,}"
         for name in where:
-            if n not in docs[name] and pretty not in docs[name]:
+            if not quotes_number(docs[name], n) and not quotes_number(docs[name], pretty):
                 problems.append(f"{name}: {what} is {pretty}, not quoted")
     return problems
+
+
+def quotes_number(text: str, number: str) -> bool:
+    """Whether `number` appears as a whole number: `1133` is not in `11330`,
+    `21133` or `1,1330`, and `1,133` is not in `11,133` or `1,133,000`."""
+    return re.search(rf"(?<!\d)(?<!\d,){re.escape(number)}(?!\d)(?!,\d)", text) is not None
 
 
 #: How prose states the two table sizes, narrow enough that a match is always
@@ -424,6 +439,21 @@ def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
 ALL_DOCS = ("README.md", "docs/USAGE.md", "docs/DATA.md", "CONTRIBUTING.md",
             "CLAUDE.md")
 
+#: Docs whose relative links are checked beyond `ALL_DOCS` and docs/*.md. They
+#: carry links only: no count obligation, so they are not in `ALL_DOCS`.
+LINK_ONLY_DOCS = ("CHANGELOG.md", ".github/PULL_REQUEST_TEMPLATE.md")
+
+#: Where a doc states the release it describes. Each pattern captures the
+#: version it quotes; every capture must equal the Cargo workspace version, and
+#: a doc with none is reported, so the check cannot pass by finding nothing.
+RELEASE_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+RELEASE_CLAIM_RES = (
+    re.compile(rf"(?:These examples target|The current release is) \[?\*\*({RELEASE_VERSION})\*\*"),
+    re.compile(rf"(?:releases/tag/|--branch |Select the `|\(tag `)v({RELEASE_VERSION})"),
+    re.compile(rf"(?:describes release|target release) ({RELEASE_VERSION})"),
+)
+RELEASE_DOCS = ("README.md", "docs/ADOPTION.md", "docs/USAGE.md")
+
 #: Numbers quoted in prose *and* produced by something runnable, as `(count
 #: pattern, context, context window)`, narrow enough that a match is always
 #: that claim. With a context, the count counts only when the context sits on
@@ -443,10 +473,25 @@ GOLDEN_LEN_RE = re.compile(r"pub const VECTORS: \[\(&str, usize, &str\); (\d+)\]
 
 
 def link_checked_docs() -> list[Path]:
-    """Every doc whose relative links are checked: `ALL_DOCS` plus docs/*.md."""
-    paths = {REPO / name for name in ALL_DOCS}
+    """Every doc whose relative links are checked: `ALL_DOCS`, docs/*.md and
+    `LINK_ONLY_DOCS`."""
+    paths = {REPO / name for name in (*ALL_DOCS, *LINK_ONLY_DOCS)}
     paths.update((REPO / "docs").glob("*.md"))
     return sorted(paths)
+
+
+def check_release_version(docs: dict[str, str], version: str) -> list[str]:
+    """Every release version a doc quotes as the current one is `version`, the
+    Cargo workspace version, and each doc quotes at least one."""
+    problems = []
+    for name, text in docs.items():
+        quoted = [(i, found) for i, line in enumerate(text.splitlines(), 1)
+                  for pattern in RELEASE_CLAIM_RES for found in pattern.findall(line)]
+        if not quoted:
+            problems.append(f"{name}: names no release version; expected {version}")
+        problems += [f"{name}:{i}: says release {found}, but the workspace version is {version}"
+                     for i, found in quoted if found != version]
+    return problems
 
 
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -457,6 +502,14 @@ INLINE_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 #: A source or fixture naming a doc, with or without a heading. A slug never
 #: holds a dot, so a sentence-ending `.` is not read as part of it.
 CODE_ANCHOR_RE = re.compile(r"\b(docs/(?:[\w.-]+/)*[\w.-]+\.md)(?:#([\w-]+))?")
+
+
+def blank_fenced_lines(text: str) -> str:
+    """`text` with every line of a fenced code block emptied, so line numbers
+    and the text around the block are unchanged."""
+    lines = text.splitlines()
+    keep = {i for i, _ in unfenced_lines(text)}
+    return "\n".join(line if i in keep else "" for i, line in enumerate(lines, 1))
 
 
 def unfenced_lines(text: str):
@@ -901,6 +954,8 @@ def main() -> int:
         stale_overlay_counters(every, overlay_counters),
         check_overlay_counters_present(readme, overlay_counters),
         [p for path in link_checked_docs() for p in check_links(path, read(path))],
+        check_release_version({name: read(REPO / name) for name in RELEASE_DOCS},
+                              workspace_version()),
         check_build_verification(
             readme, usage, read(REPO / "crates/vrf-transform/src/lib.rs"),
             json.loads(read(BUILD_AUDIT))),

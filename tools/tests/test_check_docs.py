@@ -68,6 +68,35 @@ class LinkTests(unittest.TestCase):
         text = "[a](../README.md#어쩌고)"
         self.assertEqual(guard.check_links(guard.USAGE, text), [])
 
+    def test_a_link_inside_a_fenced_block_is_sample_text_not_a_link(self):
+        for fence in ("```", "~~~", "````"):
+            with self.subTest(fence=fence):
+                text = f"{fence}md\n[x](no_such_file.md)\n{fence}\n"
+                self.assertEqual(guard.check_links(guard.USAGE, text), [])
+
+    def test_a_link_after_the_fence_is_still_checked(self):
+        text = "```\n[x](inside.md)\n```\n[y](after_the_fence.md)\n"
+        problems = guard.check_links(guard.USAGE, text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("after_the_fence.md", problems[0])
+
+    def test_an_unclosed_fence_hides_the_rest_like_the_anchor_check(self):
+        text = "[a](before.md)\n```\n[b](hidden.md)\n"
+        problems = guard.check_links(guard.USAGE, text)
+        self.assertEqual([("before.md" in p, "hidden.md" in p) for p in problems], [(True, False)])
+
+    def test_blanking_keeps_the_text_outside_a_fence_and_its_line_numbers(self):
+        text = "a\n```\nb\n```\nc\n"
+        self.assertEqual(guard.blank_fenced_lines(text).split("\n"), ["a", "", "", "", "c"])
+
+    def test_the_changelog_and_the_pr_template_are_link_checked_but_not_count_checked(self):
+        checked = {path.relative_to(guard.REPO).as_posix() for path in guard.link_checked_docs()}
+        self.assertLessEqual({"CHANGELOG.md", ".github/PULL_REQUEST_TEMPLATE.md"}, checked)
+        self.assertTrue(set(guard.LINK_ONLY_DOCS).isdisjoint(guard.ALL_DOCS))
+        for name in guard.LINK_ONLY_DOCS:
+            self.assertTrue((guard.REPO / name).is_file(), name)
+            self.assertEqual(guard.check_links(guard.REPO / name, guard.read(guard.REPO / name)), [])
+
 
 class AnchorTests(unittest.TestCase):
     """`check_links` checks only that a linked file exists; these check that a
@@ -199,6 +228,25 @@ class TableSizeTests(unittest.TestCase):
         comma = {"README.md": f"{int(n):,}", "USAGE.md": f"{int(n):,} {h}"}
         self.assertEqual(guard.check_table_sizes(plain), [])
         self.assertEqual(guard.check_table_sizes(comma), [])
+
+    def test_a_longer_number_does_not_count_as_the_quoted_size(self):
+        """1133 must not be satisfied by 11330, 21133 or 1,1330."""
+        table = guard.table_lengths()
+        n, h = table
+        for stale in (f"{n}0", f"9{n}", f"{int(n):,}0", f"9{int(n):,}", f"{int(n):,},000"):
+            with self.subTest(stale=stale):
+                docs = {"README.md": f"the table has {stale} entries",
+                        "USAGE.md": f"{stale} entries and {h} handles"}
+                problems = guard.check_table_sizes(docs)
+                self.assertTrue(any("overlay table" in p for p in problems), problems)
+
+    def test_the_size_in_a_sentence_still_counts(self):
+        n, h = guard.table_lengths()
+        for text in (f"({n} entries)", f"{int(n):,}, then", f"{n}.", f"x\n{n}\n"):
+            with self.subTest(text=text):
+                self.assertTrue(guard.quotes_number(text, n) or guard.quotes_number(text, f"{int(n):,}"))
+        self.assertFalse(guard.quotes_number("1,133,000", "1,133"))
+        self.assertFalse(guard.quotes_number("11,133", "1,133"))
 
 
 class SourceTableSizeTests(unittest.TestCase):
@@ -520,6 +568,54 @@ class BaselineFigureTests(unittest.TestCase):
         self.assertGreater(len(expected), 1, "the baseline lost its checkpoint tables")
         tables = guard.baseline_table_figures()
         self.assertEqual({name: tables.get(name) for name in expected}, expected)
+
+
+class ReleaseVersionTests(unittest.TestCase):
+    def docs(self, version="0.8.1", **overrides):
+        docs = {
+            "README.md": (f"These examples target [**{version}**](https://x/releases/tag/v{version}).\n"
+                          f"git clone --branch v{version} --single-branch x\n"
+                          f"The current release is **{version}**.\n"),
+            "docs/ADOPTION.md": (f"This guide describes release {version}. For\n"
+                                 f"Select the `v{version}` tag when cloning\n"),
+            "docs/USAGE.md": f"target release {version} (tag `v{version}`).\n",
+        }
+        docs.update(overrides)
+        return docs
+
+    def test_matching_versions_pass(self):
+        self.assertEqual(guard.check_release_version(self.docs(), "0.8.1"), [])
+        self.assertEqual(guard.check_release_version(self.docs("1.2.3-rc.1"), "1.2.3-rc.1"), [])
+
+    def test_each_quoting_shape_is_compared(self):
+        for name in guard.RELEASE_DOCS:
+            for old in ("0.8.0", "0.9.0", "0.8.10"):
+                with self.subTest(name=name, old=old):
+                    stale = self.docs(**{name: self.docs(old)[name]})
+                    problems = guard.check_release_version(stale, "0.8.1")
+                    self.assertTrue(problems)
+                    self.assertTrue(all(p.startswith(name) for p in problems), problems)
+
+    def test_one_stale_line_among_correct_ones_is_reported_with_its_number(self):
+        readme = self.docs()["README.md"].replace("--branch v0.8.1", "--branch v0.7.0")
+        problems = guard.check_release_version(self.docs(**{"README.md": readme}), "0.8.1")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("README.md:2:", problems[0])
+        self.assertIn("0.7.0", problems[0])
+
+    def test_a_doc_that_names_no_release_cannot_pass_by_silence(self):
+        problems = guard.check_release_version(self.docs(**{"docs/USAGE.md": "no version here"}), "0.8.1")
+        self.assertEqual(problems, ["docs/USAGE.md: names no release version; expected 0.8.1"])
+
+    def test_historical_versions_in_prose_are_not_current_release_claims(self):
+        usage = "Upgrading to 0.6.0 and v0.2.0 notes.\n" + self.docs()["docs/USAGE.md"]
+        self.assertEqual(guard.check_release_version(self.docs(**{"docs/USAGE.md": usage}), "0.8.1"), [])
+
+    def test_the_committed_docs_quote_the_workspace_version(self):
+        docs = {name: guard.read(guard.REPO / name) for name in guard.RELEASE_DOCS}
+        self.assertEqual(guard.check_release_version(docs, guard.workspace_version()), [])
+        for text in docs.values():
+            self.assertTrue(any(p.search(text) for p in guard.RELEASE_CLAIM_RES))
 
 
 class DocCoverageTests(unittest.TestCase):

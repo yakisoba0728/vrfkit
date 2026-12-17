@@ -62,6 +62,18 @@ class PhysicalCoverageTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, r"no direct child exports.*1 "):
             coverage.discover([self.root])
 
+    def test_jobs_are_capped_between_one_and_sixteen_like_the_sibling_tool(self):
+        self.write(self.root / "pub")
+        for jobs in ("0", "17", "-1"):
+            with self.subTest(jobs=jobs):
+                code, output, err = run_cli(coverage.main, self.root, "--jobs", jobs)
+                self.assertEqual(code, 2)
+                self.assertEqual(output, "")
+                self.assertIn("jobs must be between 1 and 16", err)
+        for jobs in ("1", "16"):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(run_cli(coverage.main, self.root, "--jobs", jobs)[0], 0)
+
     def test_bad_export_is_explicit_and_cli_fails(self):
         self.write(self.root / "good")
         broken = self.root / "broken"

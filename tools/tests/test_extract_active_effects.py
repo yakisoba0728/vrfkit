@@ -16,6 +16,13 @@ import pyarrow.parquet as pq
 from support import TempDirTestCase, retained_parquet_readers, run_cli
 import extract_active_effects as effects
 
+
+def schema_of(path):
+    """A file's schema through an owned reader, closed before it is compared."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        return source.schema_arrow
+
+
 CLASS = "/Game/Characters/Pandemic/S0/Ability_Q/GameObject_Pandemic_Q_Smoke.GameObject_X_C"
 
 
@@ -215,8 +222,8 @@ class TracksTests(TempDirTestCase):
         for _ in range(2):
             code, _, _ = run_cli(effects.main, "--export", self.export, "--out", out, "--tracks", tracks)
             self.assertEqual(code, 0)
-        self.assertEqual(pq.read_schema(out), effects.SCHEMA)
-        self.assertEqual(pq.read_schema(tracks), effects.TRACK_SCHEMA)
+        self.assertEqual(schema_of(out), effects.SCHEMA)
+        self.assertEqual(schema_of(tracks), effects.TRACK_SCHEMA)
         self.assertEqual(set(self.export.iterdir()), {out, tracks, self.export / "fields.parquet",
                                                       self.export / "actors.parquet"})
 

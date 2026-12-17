@@ -46,6 +46,10 @@ def valid_log(checkpoints=False, decoded=1):
 
 
 class MeasurementTests(TempDirTestCase):
+    def test_the_zero_counters_are_the_shared_definition(self):
+        self.assertIs(bench.NET_ZERO, sc.NET_ZERO)
+        self.assertIs(bench.SINK_ZERO, sc.SINK_ZERO)
+
     def test_known_rss_units_and_missing_resources(self):
         usage = SimpleNamespace(ru_utime=2.0, ru_stime=1.0, ru_maxrss=42,
                                 ru_inblock=7, ru_oublock=9)

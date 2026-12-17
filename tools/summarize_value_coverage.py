@@ -19,6 +19,8 @@ import pyarrow.parquet as pq
 
 from export_scan import discover_exports, skipped_report
 
+#: Most export scanners at once, as in summarize_unresolved_fields.py.
+MAX_JOBS = 16
 VALUE_COLUMNS = ("value_i64", "value_f64", "value_bool", "value_str")
 TABLES = ("fields", "checkpoint_fields")
 
@@ -56,8 +58,8 @@ def count_export(directory: Path) -> dict[str, dict[str, int]]:
 
 
 def summarize(exports: list[Path], jobs: int) -> dict:
-    if jobs < 1:
-        raise ValueError("jobs must be positive")
+    if jobs < 1 or jobs > MAX_JOBS:
+        raise ValueError(f"jobs must be between 1 and {MAX_JOBS}")
     totals = {name: {"exports_with_table": 0, "rows": 0, "typed_rows": 0,
                      "untyped_rows": 0, "multi_value_rows": 0} for name in TABLES}
     errors = []
@@ -86,7 +88,8 @@ def summarize(exports: list[Path], jobs: int) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, nargs="+")
-    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--jobs", type=int, default=4,
+                        help=f"parallel export scanners (1..{MAX_JOBS})")
     args = parser.parse_args(argv)
     try:
         skipped: list[Path] = []

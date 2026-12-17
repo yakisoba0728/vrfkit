@@ -2,8 +2,11 @@
 must not read an empty C# side as total coverage, and must exit nonzero when
 it measured nothing.
 """
+import contextlib
+import io
 import json
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -156,6 +159,66 @@ class InputLifetimeTests(TempDirTestCase):
         self.assertIs(raised.exception, failure)
         self.assertTrue(readers)
         self.assertTrue(all(reader.closed for reader in readers))
+
+
+class CliTests(TempDirTestCase):
+    """`--out` places the report; the default stays beside the vrfkit export."""
+
+    STUBS = {"compare_totals": "totals", "compare_group_paths": "groups",
+             "compare_group_field_coverage": ("coverage", []), "compare_rpc_names": "rpcs",
+             "compare_movement": "movement", "compare_raw_blobs": "raw"}
+
+    def exports(self):
+        root = self.tmp()
+        cs, vk = root / "cs", root / "vk"
+        for directory in (cs, vk):
+            directory.mkdir()
+            (directory / "manifest.json").write_text("{}", encoding="utf-8")
+        return root, cs, vk
+
+    def run_main(self, *argv):
+        with patch.multiple(guard, **{name: unittest.mock.Mock(return_value=value)
+                                      for name, value in self.STUBS.items()}):
+            return run_cli(guard.main, *argv)
+
+    def test_without_out_the_report_stays_in_the_vrfkit_export(self):
+        _, cs, vk = self.exports()
+        code, stdout, _ = self.run_main(cs, vk)
+        self.assertEqual(code, 0)
+        self.assertIn("coverage", (vk / "comparison_report.txt").read_text(encoding="utf-8"))
+        self.assertIn("comparison_report.txt", stdout)
+
+    def test_out_places_the_report_outside_the_export(self):
+        root, cs, vk = self.exports()
+        report = root / "elsewhere" / "report.txt"
+        report.parent.mkdir()
+        code, _, _ = self.run_main(cs, vk, "--out", report)
+        self.assertEqual(code, 0)
+        self.assertIn("coverage", report.read_text(encoding="utf-8"))
+        self.assertFalse((vk / "comparison_report.txt").exists())
+
+    def test_out_cannot_replace_an_input(self):
+        _, cs, vk = self.exports()
+        for target in (cs / "manifest.json", vk / "manifest.json", vk / "fields.parquet"):
+            with self.subTest(target=target.name):
+                before = target.read_bytes() if target.exists() else None
+                code, _, stderr = self.run_main(cs, vk, "--out", target)
+                self.assertEqual(code, 2)
+                self.assertIn("aliases an input", stderr)
+                self.assertEqual(target.read_bytes() if target.exists() else None, before)
+
+    def test_help_documents_out_and_wrong_arity_is_a_usage_error(self):
+        with self.assertRaises(SystemExit) as helped:
+            run_cli(guard.main, "--help")
+        self.assertEqual(helped.exception.code, 0)
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text), self.assertRaises(SystemExit):
+            guard.parse_args(["--help"])
+        self.assertIn("--out", text.getvalue())
+        self.assertIn("comparison_report.txt", text.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as bad:
+            guard.parse_args(["only-one-dir"])
+        self.assertEqual(bad.exception.code, 2)
 
 
 class RpcNameTests(TempDirTestCase):
