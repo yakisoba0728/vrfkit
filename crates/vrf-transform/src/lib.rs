@@ -242,6 +242,7 @@ macro_rules! transforms {
             pub use crate::SeededTransform;
             use crate::{helpers::*, sbox::*};
             $(
+                #[doc = concat!("The payload transform of build `", $build, "`.")]
                 pub struct $name;
 
                 impl SeededTransform for $name {

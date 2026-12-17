@@ -68,8 +68,12 @@ use crate::reader::{MAX_FIELDS_PER_GROUP, MAX_FSTRING_BYTES, read_fname};
 /// only for the callback; the cache receives its own owned copy afterwards.
 /// Every method defaults to a no-op.
 pub trait CheckpointTableSink {
+    /// The error an observer method may stop the read with.
     type Error;
 
+    /// One GUID cache entry, in table order (`ordinal` is its position).
+    /// `literal_path` is set when the path is a string, `name_index` when it is
+    /// an index into the literal path table.
     #[allow(clippy::too_many_arguments)]
     fn on_guid_entry(
         &mut self,
@@ -84,6 +88,7 @@ pub trait CheckpointTableSink {
         Ok(())
     }
 
+    /// One export group declaration, in table order.
     fn on_export_group(
         &mut self,
         _ordinal: u32,
@@ -94,6 +99,8 @@ pub trait CheckpointTableSink {
         Ok(())
     }
 
+    /// One field slot of the group `group_ordinal`; `slot` is its position
+    /// in the declaration, `handle` its replication handle.
     #[allow(clippy::too_many_arguments)]
     fn on_export_field(
         &mut self,
@@ -113,10 +120,14 @@ pub trait CheckpointTableSink {
     }
 }
 
+/// Why a checkpoint table read stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointReadError<E> {
+    /// The tables are malformed or exceed a resource limit.
     #[error(transparent)]
     Schema(#[from] SchemaError),
+    /// The [`CheckpointTableSink`] returned an error; nothing after the
+    /// record that raised it was read.
     #[error("checkpoint table observer failed")]
     Sink(E),
 }

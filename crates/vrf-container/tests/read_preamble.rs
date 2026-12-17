@@ -2,7 +2,7 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use vrf_container::{PreambleReadError, parse_preamble, read_preamble};
+use vrf_container::{ContainerError, PreambleReadError, parse_preamble, read_preamble};
 use vrf_testkit::*;
 
 fn preamble() -> Vec<u8> {
@@ -122,4 +122,90 @@ fn io_failures_remain_typed_and_distinct_from_container_errors() {
         PreambleReadError::Io(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
         other => panic!("lost typed I/O error: {other:?}"),
     }
+}
+
+/// A source whose length claims more than it holds, as a sparse or growing
+/// file can: bytes run out before the declared Header chunk does.
+struct ClaimsLength {
+    cursor: Cursor<Vec<u8>>,
+    claimed: u64,
+}
+
+impl Read for ClaimsLength {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.cursor.read(buf)
+    }
+}
+
+impl Seek for ClaimsLength {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::End(0) => Ok(self.claimed),
+            other => self.cursor.seek(other),
+        }
+    }
+}
+
+/// The info section followed by a Header chunk header declaring `size` bytes.
+fn header_declaring(size: i32) -> Vec<u8> {
+    let mut bytes = replay_info(&Info::default());
+    add_u32(&mut bytes, 0);
+    add_i32(&mut bytes, size);
+    bytes
+}
+
+#[test]
+fn a_tiny_file_declaring_a_huge_header_is_an_error() {
+    for size in [i32::MAX, i32::MAX - 1, 1 << 30] {
+        let bytes = header_declaring(size);
+        let error = read_preamble(&mut Cursor::new(&bytes)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PreambleReadError::Container(ContainerError::Truncated { .. })
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_header_over_the_cap_is_refused_before_it_is_allocated() {
+    let bytes = header_declaring(1 << 30);
+    let mut input = ClaimsLength {
+        claimed: bytes.len() as u64 + 8 + (2 << 30),
+        cursor: Cursor::new(bytes),
+    };
+    let error = read_preamble(&mut input).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PreambleReadError::Container(ContainerError::CountOverflow {
+                field: "header chunk bytes",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_source_shorter_than_its_declared_header_reports_truncation() {
+    let bytes = header_declaring(8 * 1024 * 1024);
+    let mut input = ClaimsLength {
+        claimed: bytes.len() as u64 + 8 * 1024 * 1024,
+        cursor: Cursor::new(bytes),
+    };
+    let error = read_preamble(&mut input).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PreambleReadError::Container(ContainerError::Truncated {
+                context: "header chunk payload",
+                available: 0,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
 }

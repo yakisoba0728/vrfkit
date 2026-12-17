@@ -137,27 +137,48 @@ pub struct StreamFailure {
     pub payload_preserved: bool,
 }
 
+/// Why a partial-bunch payload was dropped instead of decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartialPayloadReason {
+    /// A continuation arrived with no assembly in flight.
     MissingInitial,
+    /// A new initial replaced an assembly still awaiting its final.
     OverlappingInitial,
+    /// A continuation's reliability or sequence did not follow its assembly.
     MismatchedContinuation,
+    /// A non-final fragment was not a whole number of bytes.
     NonByteAlignedFragment,
+    /// The fragment declared more bits than its bytes hold.
     PayloadOverrun,
+    /// Too many channel assemblies were active at once.
     ActiveStateLimit,
+    /// The aggregate buffered-bits cap would have been exceeded.
     BufferedBitsLimit,
+    /// Reserving the assembly buffer failed.
     AllocationFailure,
+    /// The channel's reader state could not admit or advance it.
     ChannelStateLimit,
+    /// The channel closed with its assembly unfinished.
     ChannelClosed,
+    /// The stream ended with the assembly unfinished.
     EndOfStream,
 }
 
+/// A partial-bunch payload the pipeline refused, with the raw bits it held,
+/// lent to [`ReplicationSink::on_rejected_partial`] for preservation.
 pub struct RejectedPartialFragment<'a> {
+    /// The fragment's header: the initial fragment's for an accumulated
+    /// payload, the refused fragment's own for the current one.
     pub header: &'a RawBunchHeader,
+    /// `"accumulated_payload"` (the assembly so far) or `"current_fragment"`.
     pub payload_kind: &'static str,
+    /// Why it was refused.
     pub reason: PartialPayloadReason,
+    /// Valid bits in `payload`.
     pub bit_count: usize,
+    /// The raw bytes, `ceil(bit_count / 8)` of them or more.
     pub payload: &'a [u8],
+    /// Packet that triggered the refusal, when one did.
     pub rejection_packet_id: Option<i32>,
 }
 

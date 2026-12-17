@@ -7,11 +7,22 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::process::ExitCode;
+
+/// Exit status for a command line the CLI cannot read (not UTF-8).
+const EXIT_BAD_ARGS: u8 = 2;
 
 fn main() -> ExitCode {
     quiet_caught_codec_panics();
-    let args: Vec<String> = std::env::args().collect();
+    // `std::env::args()` panics on a non-UTF-8 argument; refuse it instead.
+    let args = match utf8_args(std::env::args_os()) {
+        Ok(args) => args,
+        Err(bad) => {
+            eprintln!("error: argument is not valid UTF-8: {bad:?}");
+            return ExitCode::from(EXIT_BAD_ARGS);
+        }
+    };
     match vrfkit::run_cli(&args) {
         // Not always SUCCESS: `validate` returns its own code (`oracle::Verdict`).
         Ok(code) => ExitCode::from(code),
@@ -20,6 +31,11 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Every argument as UTF-8, or the first one that is not.
+fn utf8_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, OsString> {
+    args.map(OsString::into_string).collect()
 }
 
 /// vrf-container turns a panic inside the Oodle codec into an error that
@@ -37,4 +53,38 @@ fn quiet_caught_codec_panics() {
             default(info);
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_arguments_pass_through() {
+        let args = ["vrfkit", "inspect", "a b.vrf"].map(OsString::from);
+        assert_eq!(
+            utf8_args(args.into_iter()),
+            Ok(vec!["vrfkit".into(), "inspect".into(), "a b.vrf".into()])
+        );
+    }
+
+    #[cfg(unix)]
+    fn invalid_utf8() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'x', 0xFF, 0xFE])
+    }
+
+    #[cfg(windows)]
+    fn invalid_utf8() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        // A lone surrogate is not representable in UTF-8.
+        OsString::from_wide(&[u16::from(b'x'), 0xD800])
+    }
+
+    #[test]
+    fn a_non_utf8_argument_is_returned_not_a_panic() {
+        let bad = invalid_utf8();
+        let args = vec![OsString::from("vrfkit"), bad.clone()];
+        assert_eq!(utf8_args(args.into_iter()), Err(bad));
+    }
 }

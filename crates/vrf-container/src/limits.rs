@@ -19,6 +19,12 @@ pub(crate) const MAX_GAME_SPECIFIC_DATA: i32 = 128;
 /// Declared decompressed size: bounds the output allocation against a corrupt field.
 pub(crate) const MAX_CHUNK_SIZE: i32 = 256 * 1024 * 1024;
 
+/// Largest Header chunk `read_preamble` buffers before parsing. A real Header
+/// is a few hundred bytes plus game-specific data (`MAX_GAME_SPECIFIC_DATA`
+/// entries); the bound keeps a corrupt declared size on a large file from
+/// becoming one allocation of that size.
+pub(crate) const MAX_HEADER_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
 /// A 16-byte GUID plus an `i32` version.
 pub(crate) const CUSTOM_VERSION_ENTRY_BYTES: u32 = 20;
 /// `LocalFileReplay`, `95A4F03E-7E0B-49E4-BA43-D35694FF87D9`, in serialisation order.

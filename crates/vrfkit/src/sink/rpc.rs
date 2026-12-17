@@ -521,6 +521,11 @@ pub(super) fn copy_raw_bits(
     if bit_count == 0 {
         return None;
     }
+    // Before the buffer is sized: a declared width the reader cannot supply
+    // would allocate up to 512 MiB only to fail the copy.
+    if u64::from(bit_count) > reader.bits_remaining() {
+        return None;
+    }
     let mut buf = smallvec![0u8; (bit_count as usize).div_ceil(8)];
     reader.copy_bits_to(&mut buf, u64::from(bit_count)).ok()?;
     Some(buf)
@@ -629,7 +634,20 @@ mod tests {
     use vrf_bitio::BitError;
     use vrf_testkit::{BitWrite, BitWriter};
 
-    use super::{EffectBlobError, effect_error_kind};
+    use super::{EffectBlobError, copy_raw_bits, effect_error_kind};
+
+    #[test]
+    fn copy_raw_bits_refuses_a_width_the_reader_cannot_supply() {
+        let data = [0xA5u8, 0x5A];
+        let reader = || vrf_bitio::BitReader::new(&data);
+        assert_eq!(copy_raw_bits(reader(), 0), None);
+        assert_eq!(
+            copy_raw_bits(reader(), 12).as_deref(),
+            Some(&[0xA5, 0x0A][..])
+        );
+        assert_eq!(copy_raw_bits(reader(), 17), None);
+        assert_eq!(copy_raw_bits(reader(), u32::MAX), None);
+    }
 
     fn temporary_death_array(float_width: u32) -> BitWriter {
         let mut bits = BitWriter::new();

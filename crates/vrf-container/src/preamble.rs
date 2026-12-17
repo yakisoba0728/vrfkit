@@ -5,7 +5,10 @@ use crate::chunk::{ChunkIterator, ChunkType};
 use crate::error::ContainerError;
 use crate::header::{self, ReplayHeader};
 use crate::info::{self, ReplayInfo};
-use crate::limits::{MAX_CUSTOM_VERSION_COUNT, MAX_ENCRYPTION_KEY_BYTES, MAX_FRIENDLY_NAME_BYTES};
+use crate::limits::{
+    MAX_CUSTOM_VERSION_COUNT, MAX_ENCRYPTION_KEY_BYTES, MAX_FRIENDLY_NAME_BYTES,
+    MAX_HEADER_CHUNK_BYTES,
+};
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -125,8 +128,29 @@ pub fn read_preamble<R: Read + Seek>(reader: &mut R) -> Result<Preamble, Preambl
         ChunkType::ReplayData => return Err(ContainerError::DataBeforeHeader.into()),
         _ => return Err(ContainerError::ChunkBeforeHeader { chunk_type: kind }.into()),
     }
-    let mut payload = vec![0; size as usize];
-    reader.read_exact(&mut payload)?;
+    if size as u64 > MAX_HEADER_CHUNK_BYTES {
+        return Err(ContainerError::CountOverflow {
+            field: "header chunk bytes",
+            count: size,
+            max: MAX_HEADER_CHUNK_BYTES as i32,
+        }
+        .into());
+    }
+    // Grown as bytes arrive, never sized from the declared length first: a
+    // source shorter than it claims fails with what it actually held.
+    let mut payload = Vec::new();
+    reader
+        .by_ref()
+        .take(size as u64)
+        .read_to_end(&mut payload)?;
+    if payload.len() != size as usize {
+        return Err(ContainerError::Truncated {
+            context: "header chunk payload",
+            needed: size as usize,
+            available: payload.len(),
+        }
+        .into());
+    }
     let header = header::parse_replay_header(&payload)?;
     let remaining_offset = info_end
         .checked_add(8)

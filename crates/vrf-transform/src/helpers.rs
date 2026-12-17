@@ -54,12 +54,14 @@ pub const fn swap_adjacent_bits_u64(v: u64) -> u64 {
     ((v & 0x5555_5555_5555_5555) << 1) | ((v >> 1) & 0x5555_5555_5555_5555)
 }
 
+/// [`swap_adjacent_bits_u64`] for a 32-bit word.
 #[inline]
 #[must_use]
 pub const fn swap_adjacent_bits_u32(v: u32) -> u32 {
     ((v & 0x5555_5555) << 1) | ((v >> 1) & 0x5555_5555)
 }
 
+/// [`swap_adjacent_bits_u64`] for a byte.
 #[inline]
 #[must_use]
 pub const fn swap_adjacent_bits_u8(v: u8) -> u8 {

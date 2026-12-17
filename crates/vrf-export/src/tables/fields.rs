@@ -16,6 +16,7 @@ use crate::writer::{Table, TableWriter};
 /// to reach steady state.
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
 
+/// The `fields` table: marker for [`TableWriter`], rows are [`FieldRecord`].
 pub struct FieldsTable;
 
 /// Streaming Parquet writer for field records.

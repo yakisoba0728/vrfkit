@@ -1,3 +1,6 @@
+//! The `partials` table: one row per rejected partial fragment or abandoned
+//! partial accumulator, with its exact raw bits (`schema::partials_schema`).
+
 use super::batch;
 use crate::schema::partials_schema_ref;
 use crate::writer::{Table, TableWriter};
@@ -6,7 +9,9 @@ use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use std::sync::Arc;
 
+/// The `partials` table: marker for [`TableWriter`], rows are [`PartialRecord`].
 pub struct PartialsTable;
+/// Streaming Parquet writer for rejected or abandoned partial payloads.
 pub type PartialWriter<W> = TableWriter<PartialsTable, W>;
 
 impl Table for PartialsTable {

@@ -13,7 +13,9 @@ use crate::decode::{DecodedValue, FieldType, decode_field};
 use index::{OverlayIndex, handle_hash, handle_hash_from_group, name_hash, name_hash_from_group};
 
 pub use index::{GroupHashState, group_hash_state};
-pub use stats::{DecodeErrorKind, OverlayErrorReport, OverlayErrorRow, OverlayStats};
+pub use stats::{
+    DecodeErrorKind, MAX_OVERLAY_ERROR_BUCKETS, OverlayErrorReport, OverlayErrorRow, OverlayStats,
+};
 
 /// A single entry in the overlay table, which is sorted by
 /// `(group_path, field_name)`.

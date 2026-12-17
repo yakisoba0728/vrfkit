@@ -118,14 +118,30 @@ impl DecodeErrorKind {
     }
 }
 
+/// Most distinct (group, field, type, bit_count, kind) buckets a report keeps.
+/// A genuine overlay has a few dozen; the bound stops a stream whose group
+/// paths or field names are all distinct from growing the report without
+/// limit. A failure past it joins [`OverlayErrorReport::overflow_errors`].
+pub const MAX_OVERLAY_ERROR_BUCKETS: usize = 4096;
+
+/// Innermost bucket key: (declared type, bit_count, error_kind).
+type BucketKey = (FieldType, u32, DecodeErrorKind);
+
 /// Per-(group, field, type, bit_count, error_kind) failure counts: call
 /// [`Self::record`] on every failure, then [`Self::top_n`] for the dominant
-/// sources.
+/// sources. At most [`MAX_OVERLAY_ERROR_BUCKETS`] distinct buckets are kept;
+/// failures that would open another are tallied in [`Self::overflow_errors`],
+/// so [`Self::total_errors`] stays exact.
 #[derive(Debug, Clone, Default)]
 pub struct OverlayErrorReport {
-    /// Key: (group_path, field_name, field_type_tag, bit_count, error_kind).
-    /// Value: occurrence count.
-    counts: HashMap<(String, String, String, u32, DecodeErrorKind), u64>,
+    /// Group path, then field name, then bucket key; value: occurrence count.
+    /// Nested so an existing bucket is found from borrowed `&str`s without
+    /// allocating its key.
+    counts: HashMap<String, HashMap<String, HashMap<BucketKey, u64>>>,
+    /// Distinct buckets in `counts`.
+    buckets: usize,
+    /// Failures whose bucket was refused at the cap.
+    overflow: u64,
 }
 
 /// One row from the error report, sorted by descending count.
@@ -150,35 +166,65 @@ impl OverlayErrorReport {
         bit_count: u32,
         kind: DecodeErrorKind,
     ) {
-        let key = (
-            group_path.to_owned(),
-            field_name.to_owned(),
-            format!("{field_type:?}"),
-            bit_count,
-            kind,
-        );
-        *self.counts.entry(key).or_insert(0) += 1;
+        self.add(group_path, field_name, (field_type, bit_count, kind), 1);
     }
 
-    /// Merge another report into this one (additive counts).
-    pub fn merge_from(&mut self, other: &Self) {
-        for (key, &count) in &other.counts {
-            *self.counts.entry(key.clone()).or_insert(0) += count;
+    /// Add `count` to a bucket, opening it only while under the cap.
+    fn add(&mut self, group_path: &str, field_name: &str, key: BucketKey, count: u64) {
+        if let Some(slot) = self
+            .counts
+            .get_mut(group_path)
+            .and_then(|fields| fields.get_mut(field_name))
+            .and_then(|buckets| buckets.get_mut(&key))
+        {
+            *slot += count;
+            return;
         }
+        if self.buckets >= MAX_OVERLAY_ERROR_BUCKETS {
+            self.overflow += count;
+            return;
+        }
+        self.buckets += 1;
+        self.counts
+            .entry(group_path.to_owned())
+            .or_default()
+            .entry(field_name.to_owned())
+            .or_default()
+            .insert(key, count);
+    }
+
+    /// Every bucket as (group, field, key, count), in no particular order.
+    fn iter(&self) -> impl Iterator<Item = (&str, &str, BucketKey, u64)> {
+        self.counts.iter().flat_map(|(group, fields)| {
+            fields.iter().flat_map(move |(field, buckets)| {
+                buckets
+                    .iter()
+                    .map(move |(key, &count)| (group.as_str(), field.as_str(), *key, count))
+            })
+        })
+    }
+
+    /// Merge another report into this one (additive counts). A bucket this
+    /// report would have to open past the cap joins the overflow tally, as does
+    /// everything `other` had already overflowed.
+    pub fn merge_from(&mut self, other: &Self) {
+        for (group, field, key, count) in other.iter() {
+            self.add(group, field, key, count);
+        }
+        self.overflow += other.overflow;
     }
 
     /// Return the top `n` error sources sorted by descending count.
     pub fn top_n(&self, n: usize) -> Vec<OverlayErrorRow> {
         let mut rows: Vec<OverlayErrorRow> = self
-            .counts
             .iter()
-            .map(|((gp, fn_, dt, bc, ek), &cnt)| OverlayErrorRow {
+            .map(|(gp, fn_, (field_type, bc, ek), cnt)| OverlayErrorRow {
                 count: cnt,
-                group_path: gp.clone(),
-                field_name: fn_.clone(),
-                declared_type: dt.clone(),
-                bit_count: *bc,
-                error_kind: *ek,
+                group_path: gp.to_owned(),
+                field_name: fn_.to_owned(),
+                declared_type: format!("{field_type:?}"),
+                bit_count: bc,
+                error_kind: ek,
             })
             .collect();
         // Descending count, then the row's identity: ties left in HashMap
@@ -197,14 +243,27 @@ impl OverlayErrorReport {
         rows
     }
 
-    /// Total number of distinct error buckets.
+    /// Total number of distinct error buckets kept (at most
+    /// [`MAX_OVERLAY_ERROR_BUCKETS`]; the overflow tally is not a bucket).
     pub fn bucket_count(&self) -> usize {
-        self.counts.len()
+        self.buckets
     }
 
-    /// Total errors across all buckets.
+    /// Failures that fell past the bucket cap: counted in
+    /// [`Self::total_errors`] but attributed to no field.
+    pub fn overflow_errors(&self) -> u64 {
+        self.overflow
+    }
+
+    /// Total errors across all buckets, including the overflow tally.
     pub fn total_errors(&self) -> u64 {
-        self.counts.values().sum()
+        self.overflow
+            + self
+                .counts
+                .values()
+                .flat_map(|fields| fields.values())
+                .flat_map(|buckets| buckets.values())
+                .sum::<u64>()
     }
 }
 
@@ -348,6 +407,82 @@ mod tests {
                 DecodeErrorKind::Rejected,
             ]
         );
+    }
+
+    /// Distinct keys past the cap are tallied, not kept: the count stays exact
+    /// and an existing bucket keeps counting.
+    #[test]
+    fn buckets_are_capped_and_the_overflow_is_tallied() {
+        let mut report = OverlayErrorReport::default();
+        let extra = 10;
+        for i in 0..MAX_OVERLAY_ERROR_BUCKETS + extra {
+            report.record(
+                &format!("Group{i}"),
+                "field",
+                FieldType::Int32,
+                32,
+                DecodeErrorKind::Eof,
+            );
+        }
+        assert_eq!(report.bucket_count(), MAX_OVERLAY_ERROR_BUCKETS);
+        assert_eq!(report.overflow_errors(), extra as u64);
+        assert_eq!(
+            report.total_errors(),
+            (MAX_OVERLAY_ERROR_BUCKETS + extra) as u64
+        );
+        assert_eq!(report.top_n(usize::MAX).len(), MAX_OVERLAY_ERROR_BUCKETS);
+
+        // A bucket already kept still counts; a refused one stays refused.
+        report.record(
+            "Group0",
+            "field",
+            FieldType::Int32,
+            32,
+            DecodeErrorKind::Eof,
+        );
+        report.record("Late", "field", FieldType::Int32, 32, DecodeErrorKind::Eof);
+        assert_eq!(report.bucket_count(), MAX_OVERLAY_ERROR_BUCKETS);
+        assert_eq!(report.overflow_errors(), extra as u64 + 1);
+        assert_eq!(report.top_n(1)[0].count, 2);
+        assert_eq!(
+            report.total_errors(),
+            (MAX_OVERLAY_ERROR_BUCKETS + extra) as u64 + 2
+        );
+    }
+
+    #[test]
+    fn merging_respects_the_cap_and_carries_the_overflow() {
+        let full = |prefix: &str, overflow: usize| {
+            let mut report = OverlayErrorReport::default();
+            for i in 0..MAX_OVERLAY_ERROR_BUCKETS + overflow {
+                report.record(
+                    &format!("{prefix}{i}"),
+                    "f",
+                    FieldType::Int32,
+                    8,
+                    DecodeErrorKind::Eof,
+                );
+            }
+            report
+        };
+        let mut left = full("L", 3);
+        let right = full("R", 5);
+        let (left_total, right_total) = (left.total_errors(), right.total_errors());
+        left.merge_from(&right);
+        assert_eq!(left.bucket_count(), MAX_OVERLAY_ERROR_BUCKETS);
+        assert_eq!(left.total_errors(), left_total + right_total);
+        assert_eq!(
+            left.overflow_errors(),
+            3 + 5 + MAX_OVERLAY_ERROR_BUCKETS as u64
+        );
+
+        // Under the cap a merge is additive, as before.
+        let mut a = tied_report();
+        a.merge_from(&tied_report());
+        assert_eq!(a.bucket_count(), TIED.len());
+        assert_eq!(a.total_errors(), 2 * TIED.len() as u64);
+        assert_eq!(a.overflow_errors(), 0);
+        assert!(a.top_n(TIED.len()).iter().all(|row| row.count == 2));
     }
 
     /// Every `BitError`, and only `Eof` is an EOF.

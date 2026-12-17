@@ -24,6 +24,11 @@ use vrf_bitio::BitReader;
 /// Maximum `function_count` to try; real groups declare at most a few dozen.
 const MAX_FC: u32 = 256;
 
+/// Largest payload, in bits, [`brute_force_function_count`] walks (2 MiB). It
+/// walks the whole buffer once per candidate count, so the work scales with
+/// payload size times 255; a real ClassNetCache payload is a few KiB at most.
+pub const MAX_BRUTE_FORCE_BITS: u32 = 16 * 1024 * 1024;
+
 /// One decoded RPC from a brute-forced ClassNetCache stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CncRpc {
@@ -50,9 +55,14 @@ pub struct BruteForceResult {
 
 /// The minimum `function_count` in 2..=256 whose walk consumes the whole
 /// buffer (the preservation row's bytes and bit length) with at least one
-/// RPC, or `None`. Gate it on a known group path.
+/// RPC, or `None`. Gate it on a known group path. A payload over
+/// [`MAX_BRUTE_FORCE_BITS`] is `None` without a walk: the caller keeps its
+/// preservation row, as for any payload no count explains.
 #[must_use]
 pub fn brute_force_function_count(payload: &[u8], bit_count: u32) -> Option<BruteForceResult> {
+    if bit_count > MAX_BRUTE_FORCE_BITS {
+        return None;
+    }
     // The whole range, for `ambiguous_with`.
     let mut chosen: Option<BruteForceResult> = None;
     for fc in 2..=MAX_FC {
@@ -229,6 +239,24 @@ mod tests {
         assert_eq!(result.rpcs[0].payload_bits, 16);
         assert_eq!(result.rpcs[1].handle, 7);
         assert_eq!(result.rpcs[1].payload_bits, 8);
+    }
+
+    /// The payload cap refuses a stream that would otherwise resolve, at the
+    /// exact boundary: the same one-RPC shape resolves at the cap and is
+    /// `None` one bit over it.
+    #[test]
+    fn a_payload_over_the_cap_is_not_walked() {
+        let framing_bits = 8 + 32; // one 8-bit handle band plus a 32-bit IntPacked at most
+        let at_cap = MAX_BRUTE_FORCE_BITS - framing_bits;
+        let (data, bit_count) = build_one_rpc_stream(34, at_cap);
+        assert!(bit_count <= MAX_BRUTE_FORCE_BITS, "{bit_count}");
+        assert!(brute_force_function_count(&data, bit_count).is_some());
+
+        let (data, bit_count) = build_one_rpc_stream(34, MAX_BRUTE_FORCE_BITS);
+        assert!(bit_count > MAX_BRUTE_FORCE_BITS);
+        assert!(brute_force_function_count(&data, bit_count).is_none());
+        // `bit_count` alone decides: no walk of the (oversized) buffer happens.
+        assert!(brute_force_function_count(&[], u32::MAX).is_none());
     }
 
     /// A zero-bit payload returns None (no RPCs).

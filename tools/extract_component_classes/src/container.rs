@@ -55,7 +55,10 @@ impl Container {
         let block_size = u64::from(self.toc.block_size);
         let first = chunk.offset / block_size;
         let last = (chunk.offset + want - 1) / block_size;
-        let mut out = Vec::with_capacity(((last - first + 1) * block_size) as usize);
+        // Grown a block at a time, each reservation checked: `chunk.length` and
+        // the block count come from the TOC, so sizing the buffer from them up
+        // front would let a corrupt entry abort the process.
+        let mut out = Vec::new();
         for index in first..=last {
             let block = self.read_block(ucas, index as usize)?;
             // Intermediate blocks must exactly fill their virtual stride; the
@@ -72,6 +75,13 @@ impl Container {
                     block.len()
                 ));
             }
+            out.try_reserve(block.len()).map_err(|_| {
+                Error(format!(
+                    "{}: cannot reserve {} bytes for block {index}",
+                    self.name,
+                    block.len()
+                ))
+            })?;
             out.extend_from_slice(&block);
         }
         let start = (chunk.offset - first * block_size) as usize;
@@ -176,6 +186,17 @@ mod tests {
             (4u8..22).collect::<Vec<_>>()
         );
         assert_eq!(c.read_chunk(&mut f, 0, 3).unwrap(), [4, 5, 6]);
+    }
+
+    /// The TOC's chunk length is untrusted: a 40-bit length must fail on the
+    /// blocks actually present, never size a buffer from the claim.
+    #[test]
+    fn a_huge_declared_chunk_length_is_an_error_not_an_allocation() {
+        let (mut c, ucas) = stored();
+        c.toc.chunks[0].length = (1 << 40) - 1;
+        let mut f = IoCursor::new(ucas);
+        let err = c.read_chunk(&mut f, 0, u64::MAX).unwrap_err();
+        assert!(err.0.contains("out of range"), "{err}");
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub struct ReplayDataMeta {
     /// Chunk start time in ms; chunks are contiguous and the last `time2` is the
     /// info's `length_in_ms`.
     pub time1: u32,
+    /// Chunk end time in ms.
     pub time2: u32,
     /// On-disk (compressed) size.
     pub size_in_bytes: i32,

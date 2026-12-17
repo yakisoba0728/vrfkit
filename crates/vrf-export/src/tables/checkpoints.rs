@@ -25,19 +25,40 @@ use crate::schema::{
 };
 use crate::writer::{Table, TableWriter};
 
+/// The `checkpoint_fields` table: marker for [`TableWriter`], rows are
+/// [`CheckpointFieldRecord`].
 pub struct CheckpointFieldsTable;
+/// The `checkpoint_actors` table: marker for [`TableWriter`], rows are
+/// [`CheckpointActorRecord`].
 pub struct CheckpointActorsTable;
+/// The `checkpoint_net_guids` table: marker for [`TableWriter`], rows are
+/// [`CheckpointNetGuidRecord`].
 pub struct CheckpointNetGuidsTable;
+/// The `checkpoint_blocks` table: marker for [`TableWriter`], rows are
+/// [`CheckpointBlockRecord`].
 pub struct CheckpointBlocksTable;
+/// The `checkpoint_guid_entries` table: marker for [`TableWriter`], rows are
+/// [`CheckpointGuidEntryRecord`].
 pub struct CheckpointGuidEntriesTable;
+/// The `checkpoint_export_groups` table: marker for [`TableWriter`], rows are
+/// [`CheckpointExportGroupRecord`].
 pub struct CheckpointExportGroupsTable;
+/// The `checkpoint_export_fields` table: marker for [`TableWriter`], rows are
+/// [`CheckpointExportFieldRecord`].
 pub struct CheckpointExportFieldsTable;
+/// Streaming Parquet writer for checkpoint field rows.
 pub type CheckpointFieldWriter<W> = TableWriter<CheckpointFieldsTable, W>;
+/// Streaming Parquet writer for checkpoint actor rows.
 pub type CheckpointActorWriter<W> = TableWriter<CheckpointActorsTable, W>;
+/// Streaming Parquet writer for checkpoint NetGUID rows.
 pub type CheckpointNetGuidWriter<W> = TableWriter<CheckpointNetGuidsTable, W>;
+/// Streaming Parquet writer for checkpoint content-block rows.
 pub type CheckpointBlockWriter<W> = TableWriter<CheckpointBlocksTable, W>;
+/// Streaming Parquet writer for checkpoint GUID-entry rows.
 pub type CheckpointGuidEntryWriter<W> = TableWriter<CheckpointGuidEntriesTable, W>;
+/// Streaming Parquet writer for checkpoint export-group rows.
 pub type CheckpointExportGroupWriter<W> = TableWriter<CheckpointExportGroupsTable, W>;
+/// Streaming Parquet writer for checkpoint export-field rows.
 pub type CheckpointExportFieldWriter<W> = TableWriter<CheckpointExportFieldsTable, W>;
 
 /// A batch of the two identity columns every checkpoint schema starts with,
@@ -109,6 +130,7 @@ impl Table for CheckpointExportFieldsTable {
 impl Table for CheckpointBlocksTable {
     type Row = CheckpointBlockRecord;
     const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
+    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
     // Listed numbers 0.76-0.91, unlisted 1.04-4.18.
     const DICTIONARY_COLUMNS: &'static [&'static str] = &[
         "checkpoint_id",
@@ -126,6 +148,21 @@ impl Table for CheckpointBlocksTable {
     ];
     fn schema() -> Arc<Schema> {
         checkpoint_blocks_schema_ref()
+    }
+    /// The owned path strings, the only per-row allocations: the checkpoint id
+    /// and resolved group path are `Arc`s shared with every sibling row.
+    fn retained_bytes(row: &Self::Row) -> usize {
+        [
+            &row.actor_archetype_path,
+            &row.actor_archetype_outer_path,
+            &row.actor_guid_path,
+            &row.class_guid_path,
+            &row.object_guid_path,
+            &row.object_outer_path,
+        ]
+        .into_iter()
+        .map(|path| path.as_ref().map_or(0, String::len))
+        .sum()
     }
     fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
         let columns = CheckpointBlockRecord::columns(rows.iter());
@@ -217,6 +254,77 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int64Type, UInt8Type, UInt32Type, UInt64Type};
     use smallvec::smallvec;
+
+    /// A block row whose only per-row allocation is `actor_guid_path`.
+    fn block_with_path(path_len: usize) -> CheckpointBlockRecord {
+        CheckpointBlockRecord {
+            checkpoint: CheckpointIdentity::new(0, "cp"),
+            block_index: 0,
+            time_ms: 0,
+            packet_id: 0,
+            channel_index: 0,
+            actor_net_guid: 1,
+            object_net_guid: None,
+            class_net_guid: None,
+            outer_net_guid: None,
+            has_rep_layout: false,
+            is_actor: true,
+            is_deleted: false,
+            is_stably_named: false,
+            delete_flags: 0,
+            resolved_group_path: Arc::from("Group"),
+            group_resolution_source: "replay_declared_group",
+            group_declared: true,
+            resolution_memo_hit: false,
+            function_count: 0,
+            function_count_source: "rep_layout_not_applicable",
+            actor_archetype_path: None,
+            actor_archetype_outer_path: Some("outer".to_owned()),
+            actor_guid_path: Some("x".repeat(path_len)),
+            class_guid_path: None,
+            object_guid_path: None,
+            object_outer_path: Some("y".repeat(2)),
+            field_row_start: 0,
+            field_row_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_block_retains_exactly_its_owned_path_strings() {
+        assert_eq!(
+            CheckpointBlocksTable::retained_bytes(&block_with_path(100)),
+            5 + 100 + 2
+        );
+    }
+
+    /// Without the budget these three rows share one row group, all their
+    /// paths held until it closes; with it each 5 MiB row is its own.
+    #[test]
+    fn the_byte_budget_closes_row_groups_of_large_blocks() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        const _: () = assert!(5 * 1024 * 1024 < CheckpointBlocksTable::MAX_BUFFERED_BYTES);
+        const _: () = assert!(2 * 5 * 1024 * 1024 > CheckpointBlocksTable::MAX_BUFFERED_BYTES);
+        let path = std::env::temp_dir().join(format!(
+            "vrfkit-checkpoint-blocks-budget-{}.parquet",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = TableWriter::<CheckpointBlocksTable, _>::new(file).unwrap();
+        for _ in 0..3 {
+            writer.push(block_with_path(5 * 1024 * 1024)).unwrap();
+        }
+        writer.finish().unwrap();
+        let groups: Vec<i64> = SerializedFileReader::new(std::fs::File::open(&path).unwrap())
+            .unwrap()
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|group| group.num_rows())
+            .collect();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(groups, vec![1, 1, 1]);
+    }
 
     fn identities() -> [CheckpointIdentity; 2] {
         [

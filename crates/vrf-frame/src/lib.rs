@@ -53,6 +53,8 @@ use sections::{read_external_data, read_game_specific_frame_data, read_streaming
 
 /// Replay header flags that control DemoFrame parsing.
 pub const FLAG_HAS_STREAMING_FIXES: u32 = 1 << 1;
+/// Replay header flag: each frame carries a length-prefixed game-specific
+/// payload after its external data.
 pub const FLAG_GAME_SPECIFIC_FRAME_DATA: u32 = 1 << 3;
 
 /// Unreal's `MaxPacketSizeInBits`, in bytes.
