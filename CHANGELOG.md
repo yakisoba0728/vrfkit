@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.1
+
+### Added
+
+- Support China VALORANT 13.11 replays (`++Ares-Core+release-china-13.11`),
+  including the payload transform and six published test cases from upstream
+  [ValorantReplayParser PR #26](https://github.com/michel-giehl/ValorantReplayParser/pull/26)
+  (`c125de3`), eleven independent staging boundary vectors, all nine measured
+  structured-array routes, and the 13.10+ damage/CombatReport layout.
+  See [China 13.11 verification](docs/BUILD_VERIFICATION.md#china-1311) for
+  the 5/5 strict replay audit results.
+- Extend `verify_build_corpus.py`, `extract_kill_observations.py`,
+  `extract_section_observations.py`, and `check_docs.py` to recognize
+  regional `release-china-*` builds.
+
 ## 0.8.0
 
 ### Highlights

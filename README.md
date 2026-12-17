@@ -59,8 +59,8 @@ checks and remaining limits.
 
 ## Quick start
 
-These examples target [**0.8.0**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.8.0).
-Build from the tag below for global 13.11 support. Record the full source revision
+These examples target [**0.8.1**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.8.1).
+Build from the tag below for global and China 13.11 support. Record the full source revision
 when reproducing a result or embedding the library.
 
 0.6.0 changed manifest counters, summary lines and the Rust API; see the
@@ -71,7 +71,7 @@ CLI and Rust API changes, see
 The version number does not claim a measured performance improvement.
 
 ```bash
-git clone --branch v0.8.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch v0.8.1 --single-branch https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 
@@ -312,7 +312,7 @@ row order; it does not infer gameplay events or retain Parquet physical encoding
 
 ## Status
 
-The current release is **0.8.0**. Controlled measurements during 0.6.0
+The current release is **0.8.1**. Controlled measurements during 0.6.0
 development found performance superiority inconclusive, and the single
 optimization experiment was withdrawn; 0.6.0 and 0.7.0 carry correctness and
 resource fixes, and no ordinary-replay speedup is implied.

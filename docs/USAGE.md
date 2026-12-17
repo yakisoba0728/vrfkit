@@ -24,7 +24,7 @@ When upgrading an existing consumer to 0.6.0, review the
 
 ## 1. Build
 
-The API and examples documented here target release 0.8.0 (tag `v0.8.0`).
+The API and examples documented here target release 0.8.1 (tag `v0.8.1`).
 Use the [source checkout instructions](ADOPTION.md#select-and-record-the-source)
 and record `git rev-parse HEAD`; a later checkout of `main` can have a
 different interface. Source API compatibility is not promised across revisions,
