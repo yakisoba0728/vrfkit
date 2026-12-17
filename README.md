@@ -63,7 +63,7 @@ and the [error, network and publication changes](docs/FINAL_CONSOLIDATION_MIGRAT
 
 ## Quick start
 
-These examples target [**0.8.1**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.8.1).
+These examples target [**0.8.2**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.8.2).
 Build from the tag below for global and China 13.11 support. Record the full source revision
 when reproducing a result or embedding the library.
 
@@ -89,7 +89,7 @@ release is built and verified.
 ### Build from source
 
 ```bash
-git clone --branch v0.8.1 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch v0.8.2 --single-branch https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 
@@ -285,7 +285,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
 - **Workspace unsafe-code policy** — `#![forbid(unsafe_code)]` in every crate.
   Dependencies have separate policies; default Parquet compression includes
   native Zstd. The core-only Reader excludes Arrow, Parquet and Zstd.
-- **960 Rust tests (Windows)** / **959 Rust tests (non-Windows)** plus
+- **961 Rust tests (Windows)** / **960 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode
   errors / semantics).
 
@@ -315,18 +315,19 @@ row order; it does not infer gameplay events or retain Parquet physical encoding
 
 ## Status
 
-The current release is **0.8.1**. Controlled measurements during 0.6.0
-development found performance superiority inconclusive, and the single
-optimization experiment was withdrawn; 0.6.0 and 0.7.0 carry correctness and
-resource fixes, and no ordinary-replay speedup is implied. The version number
-does not claim a measured performance improvement.
+The current release is **0.8.2**. It delivers Tier-1 main-thread
+optimizations (11.7-15.0% wall-time reduction on paired 11.06/13.01/13.11/china-13.11
+replays with 100% byte-identical Parquet output; see
+[performance notes](docs/PERFORMANCE_NOTES.md#tier-1-hot-path-pass-and-rejected-experiments-082)),
+decoder/tool hardening, streaming `inspect`/`diag`, and Windows CPU/RSS
+benchmark telemetry.
 The [changelog](CHANGELOG.md) and
 [migration guide](docs/PHASE_C_MIGRATION.md) describe the API and output
 changes.
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**959 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **960 Rust tests (Windows)**. The full Python suite has
+**960 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **961 Rust tests (Windows)**. The full Python suite has
 **1416 Python tests**. The documentation guard
 measures the executing platform's suites. The historical [common build audit](docs/BUILD_VERIFICATION.md)
 records replay validation, checkpoint export and independent value checks for

@@ -41,7 +41,7 @@ from 0.5.x or earlier also the
 
 ## 1. Build
 
-The API and examples documented here target release 0.8.1 (tag `v0.8.1`).
+The API and examples documented here target release 0.8.2 (tag `v0.8.2`).
 Use the [source checkout instructions](ADOPTION.md#select-and-record-the-source)
 and record `git rev-parse HEAD`; a later checkout of `main` can have a
 different interface. Source API compatibility is not promised across revisions,
@@ -1293,7 +1293,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-960 Rust tests (Windows), 959 Rust tests (non-Windows), and 1416 Python tests.
+961 Rust tests (Windows), 960 Rust tests (non-Windows), and 1416 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
