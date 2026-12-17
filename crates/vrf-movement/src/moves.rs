@@ -56,7 +56,10 @@ pub(crate) fn next_marker(marker: u8) -> u8 {
 }
 
 /// Parse one MovementMove. The fields it drops all vary on real data; their
-/// meaning is unknown.
+/// meaning is unknown. Always inlined into its one loop: out of line, the
+/// `Result<MovementMove>` was returned through memory and copied again into
+/// `emit` (`validate` -1.4% with it inlined).
+#[inline(always)]
 fn parse_single_move(
     reader: &mut BitReader<'_>,
     shooter_guid: u32,

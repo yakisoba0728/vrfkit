@@ -1,6 +1,7 @@
 //! The decode pass every subcommand runs: `validate`, `diag` and `export`, over
 //! the ReplayData stream and over each Checkpoint snapshot.
 
+use std::marker::PhantomData;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
@@ -13,7 +14,7 @@ use vrf_net::pipeline::ReplicationReader;
 use vrf_schema::{NetGuidCache, SchemaLimits};
 
 use crate::error::{CliError, replication_reader};
-use crate::sink::{ChannelState, ExportSink, ExportStats, RecordBuffers};
+use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
 
 /// What every pass needs from the preamble.
 pub(crate) struct Replay<'a> {
@@ -120,7 +121,8 @@ pub(crate) fn for_each_chunk(
 /// One replication stream -- the ReplayData stream, or one checkpoint
 /// snapshot -- and what walking it counted.
 pub(crate) struct Pass<'a> {
-    branch: &'a str,
+    /// The branch's measured array routes, resolved once rather than per packet.
+    array_routes: ArrayRoutePlan,
     flags: u32,
     pub cache: NetGuidCache,
     pub reader: ReplicationReader,
@@ -134,6 +136,8 @@ pub(crate) struct Pass<'a> {
     /// The snapshot's block rows' checkpoint and
     /// running field-row and block offsets, advanced after every packet.
     pub block_scope: Option<(CheckpointIdentity, u64, u32)>,
+    /// Ties the pass to the replay's branch borrow, which callers' types name.
+    branch: PhantomData<&'a str>,
 }
 
 impl<'a> Pass<'a> {
@@ -146,7 +150,7 @@ impl<'a> Pass<'a> {
         schema_limits: SchemaLimits,
     ) -> Result<Self, CliError> {
         Ok(Self {
-            branch: replay.branch,
+            array_routes: ArrayRoutePlan::for_branch(replay.branch),
             flags: replay.flags,
             cache: NetGuidCache::with_limits(schema_limits),
             reader: replication_reader(replay.branch)?,
@@ -157,6 +161,7 @@ impl<'a> Pass<'a> {
             frame_skips: FrameSkips::default(),
             non_finite_frame_times: 0,
             block_scope: None,
+            branch: PhantomData,
         })
     }
 
@@ -170,7 +175,7 @@ impl<'a> Pass<'a> {
         stats: &mut ExportStats,
         mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
-        let branch = self.branch;
+        let array_routes = self.array_routes;
         let Self {
             cache,
             reader,
@@ -185,17 +190,15 @@ impl<'a> Pass<'a> {
             if failed.is_some() {
                 return;
             }
-            let mut packet = ExportSink::new(cache, channels, buffers);
-            packet.enable_measured_array_routes(branch);
+            // Lent, not folded: the totals are counted in place.
+            let mut packet = ExportSink::new(cache, channels, buffers, stats);
+            packet.set_array_routes(array_routes);
             if let Some((checkpoint, fields, blocks)) = block_scope {
                 packet.enable_checkpoint_block_context(checkpoint.clone(), *fields, *blocks);
             }
             packet.time_ms = pkt.time_ms;
             packet.packet_id = *packets;
-            // Lent, not folded: the totals ride in the sink and come back.
-            std::mem::swap(&mut packet.stats, stats);
             reader.process_packet(pkt.data, *packets as i32, &mut packet);
-            std::mem::swap(&mut packet.stats, stats);
             *packets += 1;
             if let Some((_, fields, blocks)) = block_scope {
                 *fields += buffers.fields.len() as u64;
@@ -218,7 +221,13 @@ impl<'a> Pass<'a> {
     /// becomes a `buffers.partials` row. Until the stream stops, an
     /// unfinished partial cannot be told from one in flight.
     pub fn finish(&mut self) {
-        let mut sink = ExportSink::new(&mut self.cache, &mut self.channels, &mut self.buffers);
+        let mut stats = ExportStats::default();
+        let mut sink = ExportSink::new(
+            &mut self.cache,
+            &mut self.channels,
+            &mut self.buffers,
+            &mut stats,
+        );
         self.reader.finish_with_sink(&mut sink);
     }
 }

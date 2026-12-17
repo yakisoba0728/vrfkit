@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from atomic_io import atomic_write_text, sha256_file
 import summary_counters as sc
@@ -163,10 +164,50 @@ def resource_metrics(usage, wall: float, system: str) -> dict:
                   cpu_total_seconds=usage.ru_utime + usage.ru_stime,
                   cpu_utilization_percent=100 * (usage.ru_utime + usage.ru_stime) / wall,
                   io_input_blocks=usage.ru_inblock, io_output_blocks=usage.ru_oublock)
-    scale = {"Linux": 1024, "Darwin": 1}.get(system)
+    scale = {"Linux": 1024, "Darwin": 1, "Windows": 1}.get(system)
     if scale is not None and usage.ru_maxrss > 0:
         result["peak_rss_bytes"] = int(usage.ru_maxrss * scale)
     return result
+
+
+def windows_usage(process):
+    """CPU times and peak working set of one exited child, as a getrusage-shaped
+    object (maxrss in bytes, block counters unmeasured), or None.
+
+    The process handle must still be open: GetProcessTimes on a recycled or
+    closed handle is not evidence. Only that process is counted, not
+    descendants. A failed Win32 call yields None, never zeros.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = wintypes.HANDLE(int(process._handle))
+    filetimes = [wintypes.FILETIME() for _ in range(4)]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in filetimes)):
+        return None
+    kernel, user = (((t.dwHighDateTime << 32) | t.dwLowDateTime) / 1e7 for t in filetimes[2:])
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    query = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+    if query is None:
+        query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    peak = counters.PeakWorkingSetSize if query(handle, ctypes.byref(counters), counters.cb) else 0
+    # A zero peak is reported as unmeasured by resource_metrics, never as 0 bytes.
+    return SimpleNamespace(ru_utime=user, ru_stime=kernel, ru_maxrss=peak,
+                           ru_inblock=None, ru_oublock=None)
 
 
 def measure(command: list[str], log: Path, timeout: float) -> dict:
@@ -175,6 +216,7 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
         import resource
     except ImportError:
         resource = None
+    usage = None
     start = time.perf_counter()
     with log.open("xb") as stream:
         try:
@@ -201,10 +243,17 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
                     timer.cancel()
                     timer.join()
                 status = "timeout" if expired.is_set() else "completed"
+                if sys.platform == "win32":
+                    # Before the context exit can release the process handle.
+                    try:
+                        usage = windows_usage(process)
+                    except (OSError, AttributeError, ValueError, TypeError):
+                        usage = None
         except OSError:
             status, code = "launch_error", None
             elapsed = time.perf_counter() - start
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN) if resource else None
+    if sys.platform != "win32" and resource:
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     values = {"wall_seconds": elapsed, **resource_metrics(usage, elapsed, platform.system())}
     return {"status": status, "exit_code": code, "measurements": values}
 
@@ -328,7 +377,9 @@ def benchmark(argv=None) -> int:
                           "checkpoints": args.checkpoints, "timeout_seconds": args.timeout},
         "equivalence_scope": "exact Parquet bytes, all nonvolatile manifest values and required summary counters",
         "unmeasured": ["allocation_count", "allocated_bytes", "io_time_seconds", "independent_semantic_correctness"],
-        "resource_scope": "child CPU includes waited descendants; RSS is the largest reaped process peak, not summed process-tree memory",
+        "resource_scope": ("CPU and peak working set of the launched process only, so a launcher stub hides its child; descendants and block I/O are unmeasured"
+                           if sys.platform == "win32" else
+                           "child CPU includes waited descendants; RSS is the largest reaped process peak, not summed process-tree memory"),
         "samples": [], "failures": [],
     }
     expected = None

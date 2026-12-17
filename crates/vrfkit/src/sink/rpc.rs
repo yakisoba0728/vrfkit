@@ -13,22 +13,97 @@ use vrf_decode::{
     LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
     LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     apply_overlay_resolved, decode_effect_blob_json, decode_struct_array,
-    decode_struct_array_exact, group_hash_state,
+    decode_struct_array_exact,
 };
-use vrf_schema::{FxHashMap, NetGuidCache};
+use vrf_schema::NetGuidCache;
 
 use super::intern::put;
 use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute};
 
-/// Memo for [`ExportSink::find_rpc_param_group_path`], a pure function of (block
-/// group path, function name, declared group paths); clearing it when
-/// `NetGuidCache::schema_generation` moves keeps it exact. It spares a scan of
-/// every declared group per RPC. The outer key is the interned group path, so a
-/// hit allocates nothing.
-#[derive(Debug, Clone, Default)]
-pub(super) struct RpcParamGroupMemo {
-    generation: u64,
-    by_group: FxHashMap<Arc<str>, FxHashMap<String, Option<Arc<str>>>>,
+/// The map-click and projectile-path RPCs whose array parameters are expanded.
+const MAP_CLICK_FUNCTION: &str = "MulticastRespondToValidMapClick";
+const MAP_CLICK_GROUP: &str =
+    "/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick";
+const PROJECTILE_PATH_FUNCTION: &str = "MulticastSetPath";
+const PROJECTILE_PATH_GROUP: &str =
+    "/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath";
+const PROJECTILE_PATH_BLOCK_GROUP: &str =
+    "/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache";
+
+/// Which life-change struct array an RPC parameter is, before the branch picks
+/// its member layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum LifeChangeKind {
+    TemporaryDeathPoint,
+    Damage,
+    Section,
+    BySection,
+}
+
+impl LifeChangeKind {
+    /// The schema this array decodes with on a replay whose layout family is
+    /// `release_1310_layouts`, if it is admitted there.
+    fn schema(self, release_1310_layouts: bool) -> Option<&'static ArrayFieldSchema> {
+        match (self, release_1310_layouts) {
+            (Self::TemporaryDeathPoint, true) => {
+                Some(&LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310)
+            }
+            // Earlier temporary-death routes remain raw.
+            (Self::TemporaryDeathPoint, false) => None,
+            (Self::Damage, true) => Some(&LIFE_CHANGE_DAMAGE_SCHEMA_1310),
+            (Self::Damage, false) => Some(&LIFE_CHANGE_DAMAGE_SCHEMA),
+            (Self::Section, _) => Some(&LIFE_CHANGE_SECTION_SCHEMA),
+            (Self::BySection, _) => Some(&LIFE_CHANGE_BY_SECTION_SCHEMA),
+        }
+    }
+}
+
+/// Every additive pass's verdict on one RPC parameter, a pure function of the
+/// function, the parameter's name, handle and declared checksum and the
+/// parameter group, so the memo computes it once per parameter. Checks that read
+/// live cache state or the block's group stay at the use site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ParamRoute {
+    life_change: Option<LifeChangeKind>,
+    effect: Option<EffectArrayKind>,
+    /// The map-click world-location array's declared identity, before the
+    /// group's member declaration is read.
+    targeting: bool,
+    /// The projectile path's declared identity, before the block's group and
+    /// the branch are checked.
+    projectile_path: bool,
+}
+
+impl ParamRoute {
+    /// Whether the map-click identity matched, for the memo's tests.
+    #[cfg(test)]
+    pub(super) fn targeting_for_test(self) -> bool {
+        self.targeting
+    }
+
+    pub(super) fn classify(
+        function: &str,
+        param_name: Option<&str>,
+        param_handle: u32,
+        param_checksum: Option<u32>,
+        param_group_path: Option<&str>,
+    ) -> Self {
+        Self {
+            life_change: life_change_kind_for_param(function, param_name),
+            effect: param_name.and_then(EffectArrayKind::from_param_name),
+            targeting: function == MAP_CLICK_FUNCTION
+                && param_handle == 0
+                && param_name == Some("WorldLocation")
+                && param_checksum == Some(2_052_180_909)
+                && param_group_path == Some(MAP_CLICK_GROUP),
+            projectile_path: param_group_path == Some(PROJECTILE_PATH_GROUP)
+                && function == PROJECTILE_PATH_FUNCTION
+                && param_handle == 0
+                && param_name == Some("NetworkedProjectilePath")
+                && param_checksum == Some(2_930_105_559),
+        }
+    }
 }
 
 impl ExportSink<'_> {
@@ -67,7 +142,7 @@ impl ExportSink<'_> {
             return false;
         };
 
-        let param_group_path = self.find_rpc_param_group_path(func_name);
+        let param_group_path = self.find_rpc_param_group_path(rpc_handle, func_name);
         let mut rpc_reader = reader;
 
         if rpc_reader.read_bit().is_err() {
@@ -137,12 +212,23 @@ impl ExportSink<'_> {
 
             // "Function.Param", or "Function._h{N}" unnamed: a dot, because group
             // paths already use ':' and downstream splits on the first '.'.
-            let full_field_name = match (param_name, param_names.as_mut()) {
-                (Some(pn), Some(entry)) => entry.qualified(names, param_handle, func_name, pn),
-                _ => names.intern_fmt(|out| match param_name {
-                    Some(pn) => put(out, format_args!("{func_name}.{pn}")),
-                    None => put(out, format_args!("{func_name}._h{param_handle}")),
-                }),
+            let (full_field_name, route) = match (param_name, param_names.as_mut()) {
+                (Some(pn), Some(entry)) => {
+                    entry.param(names, param_handle, func_name, pn, param_checksum)
+                }
+                _ => (
+                    names.intern_fmt(|out| match param_name {
+                        Some(pn) => put(out, format_args!("{func_name}.{pn}")),
+                        None => put(out, format_args!("{func_name}._h{param_handle}")),
+                    }),
+                    ParamRoute::classify(
+                        func_name,
+                        param_name,
+                        param_handle,
+                        param_checksum,
+                        param_group_path_ref,
+                    ),
+                ),
             };
 
             let raw_bits = copy_raw_bits(sub, payload_bits);
@@ -150,8 +236,8 @@ impl ExportSink<'_> {
             // The overlay keys on the parameter group; only the
             // `current_group_path` fallback has a cached hash.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
-            let group_state = match param_group_path_ref {
-                Some(gp) => group_hash_state(gp),
+            let group_state = match param_names.as_ref() {
+                Some(entry) => entry.hash(),
                 None => self.current_group_hash,
             };
             // `param_name`, not `full_field_name`: the synthesized `{func}._h{N}`
@@ -188,10 +274,7 @@ impl ExportSink<'_> {
                 && value_bool.is_none()
                 && value_str.is_none()
             {
-                if let (Some(kind), Some(raw)) = (
-                    param_name.and_then(EffectArrayKind::from_param_name),
-                    raw_bits.as_deref(),
-                ) {
+                if let (Some(kind), Some(raw)) = (route.effect, raw_bits.as_deref()) {
                     // `payload_bits`, not `raw.len() * 8`: the padding is not data.
                     match decode_effect_blob_json(kind, raw, payload_bits) {
                         Ok(json) => {
@@ -215,37 +298,24 @@ impl ExportSink<'_> {
                 }
             }
 
-            let targeting_world_location_array = func_name == "MulticastRespondToValidMapClick"
-                && param_handle == 0
-                && param_name == Some("WorldLocation")
-                && param_checksum == Some(2052180909)
-                && param_group_path_ref
-                    == Some(
-                        "/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick",
-                    )
+            let targeting_world_location_array = route.targeting
                 && param_group_path_ref
                     .and_then(|path| self.cache.get_group_by_path(path))
                     .and_then(|group| group.get_field(1))
                     .is_some_and(|field| {
                         field.name == "WorldLocation" && field.compatible_checksum == 3965480401
                     });
-            let projectile_path_array = self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
-                && self.current_group_path.as_ref()
-                    == "/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache"
-                && param_group_path_ref
-                    == Some(
-                        "/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath",
-                    )
-                && func_name == "MulticastSetPath"
-                && param_handle == 0
-                && param_name == Some("NetworkedProjectilePath")
-                && param_checksum == Some(2_930_105_559);
+            let projectile_path_array = route.projectile_path
+                && self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
+                && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
 
             // Additive pass: the life-change arrays, outside the value gate on
             // purpose. That gate ranks decodes of the same bits; this pass only
             // adds rows, so typing the parent one day must not stop the children.
             if let (Some(schema), Some(raw)) = (
-                life_change_schema_for_param(func_name, param_name, self.release_1310_layouts()),
+                route
+                    .life_change
+                    .and_then(|kind| kind.schema(self.release_1310_layouts())),
                 raw_bits.as_deref(),
             ) {
                 self.emit_life_change_array(
@@ -446,34 +516,25 @@ impl ExportSink<'_> {
         pushed
     }
 
-    /// [`Self::compute_rpc_param_group_path`], memoised in [`RpcParamGroupMemo`].
-    fn find_rpc_param_group_path(&mut self, function_name: &str) -> Option<Arc<str>> {
+    /// [`Self::compute_rpc_param_group_path`], memoised on the block group's
+    /// [`FieldNameMemo`](super::field_names::FieldNameMemo) entry under the RPC's
+    /// handle and checked against its function name, so a hit hashes nothing.
+    fn find_rpc_param_group_path(
+        &mut self,
+        rpc_handle: u32,
+        function_name: &str,
+    ) -> Option<Arc<str>> {
         let Self {
             cache,
             channel_state,
             current_group_path,
             ..
         } = self;
-        let memo = &mut channel_state.rpc_param_groups;
-        let generation = cache.schema_generation();
-        if memo.generation != generation {
-            memo.by_group.clear();
-            memo.generation = generation;
-        }
-
-        if let Some(by_function) = memo.by_group.get(&**current_group_path) {
-            if let Some(hit) = by_function.get(function_name) {
-                return hit.clone();
-            }
-        }
-
-        let resolved = Self::compute_rpc_param_group_path(cache, current_group_path, function_name);
-        memo.by_group
-            // Cloning the interned handle, not the string.
-            .entry(Arc::clone(current_group_path))
-            .or_default()
-            .insert(function_name.to_owned(), resolved.clone());
-        resolved
+        let cache: &NetGuidCache = cache;
+        let entry = channel_state.field_names.group(cache, current_group_path);
+        entry.param_group(rpc_handle, function_name, || {
+            Self::compute_rpc_param_group_path(cache, current_group_path, function_name)
+        })
     }
 
     /// The RPC's parameter group: `<class>:<function>` from the block's
@@ -531,38 +592,30 @@ pub(super) fn copy_raw_bits(
     Some(buf)
 }
 
-/// Which life-change schema an RPC parameter takes, if any. Keyed on the
+/// Which life-change array an RPC parameter is, if any. Keyed on the
 /// function too: each struct array has its own handle space, so the same four
 /// members sit at 10-13, 1-4 or 2-5. The damage RPCs on 13.10 shift their
-/// four members to 11-14.
+/// four members to 11-14 ([`LifeChangeKind::schema`]).
 /// `MulticastNotifyHeal` and
 /// `MulticastNotifyOverhealDecay`, more than half the calls, name theirs
 /// `LifeChangeBySection`, not `LifeChangeEvents`.
 /// Temporary-death Point is admitted on measured builds 13.10 and 13.11.
 /// Earlier temporary-death and Downed routes
 /// remain raw because their layouts have not met the same check.
-fn life_change_schema_for_param(
+fn life_change_kind_for_param(
     function_name: &str,
     param_name: Option<&str>,
-    release_1310_layouts: bool,
-) -> Option<&'static ArrayFieldSchema> {
+) -> Option<LifeChangeKind> {
     match (function_name, param_name?) {
-        ("MulticastReceivePlayerTemporaryDeathEvent_Point", "LifeChangeEvents")
-            if release_1310_layouts =>
-        {
-            Some(&LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310)
-        }
-        ("MulticastNotifyDamage_Point" | "MulticastNotifyDamage_Base", "LifeChangeEvents")
-            if release_1310_layouts =>
-        {
-            Some(&LIFE_CHANGE_DAMAGE_SCHEMA_1310)
+        ("MulticastReceivePlayerTemporaryDeathEvent_Point", "LifeChangeEvents") => {
+            Some(LifeChangeKind::TemporaryDeathPoint)
         }
         ("MulticastNotifyDamage_Point" | "MulticastNotifyDamage_Base", "LifeChangeEvents") => {
-            Some(&LIFE_CHANGE_DAMAGE_SCHEMA)
+            Some(LifeChangeKind::Damage)
         }
-        ("MulticastSectionLifeChange", "LifeChangeEvents") => Some(&LIFE_CHANGE_SECTION_SCHEMA),
+        ("MulticastSectionLifeChange", "LifeChangeEvents") => Some(LifeChangeKind::Section),
         ("MulticastNotifyHeal" | "MulticastNotifyOverhealDecay", "LifeChangeBySection") => {
-            Some(&LIFE_CHANGE_BY_SECTION_SCHEMA)
+            Some(LifeChangeKind::BySection)
         }
         _ => None,
     }
@@ -634,7 +687,86 @@ mod tests {
     use vrf_bitio::BitError;
     use vrf_testkit::{BitWrite, BitWriter};
 
-    use super::{EffectBlobError, copy_raw_bits, effect_error_kind};
+    use super::{
+        EffectBlobError, LifeChangeKind, copy_raw_bits, effect_error_kind,
+        life_change_kind_for_param,
+    };
+    use vrf_decode::{
+        LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
+        LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
+    };
+
+    /// The cached kind plus the layout family picks exactly the schema each
+    /// (function, parameter) pair took before the kind was cached.
+    #[test]
+    fn life_change_kinds_pick_the_schema_each_pair_always_took() {
+        let cases: [(&str, &str, [Option<&vrf_decode::ArrayFieldSchema>; 2]); 8] = [
+            // (function, parameter, [legacy layout, release 13.10 layout])
+            (
+                "MulticastReceivePlayerTemporaryDeathEvent_Point",
+                "LifeChangeEvents",
+                [None, Some(&LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310)],
+            ),
+            (
+                "MulticastNotifyDamage_Point",
+                "LifeChangeEvents",
+                [
+                    Some(&LIFE_CHANGE_DAMAGE_SCHEMA),
+                    Some(&LIFE_CHANGE_DAMAGE_SCHEMA_1310),
+                ],
+            ),
+            (
+                "MulticastNotifyDamage_Base",
+                "LifeChangeEvents",
+                [
+                    Some(&LIFE_CHANGE_DAMAGE_SCHEMA),
+                    Some(&LIFE_CHANGE_DAMAGE_SCHEMA_1310),
+                ],
+            ),
+            (
+                "MulticastSectionLifeChange",
+                "LifeChangeEvents",
+                [Some(&LIFE_CHANGE_SECTION_SCHEMA); 2],
+            ),
+            (
+                "MulticastNotifyHeal",
+                "LifeChangeBySection",
+                [Some(&LIFE_CHANGE_BY_SECTION_SCHEMA); 2],
+            ),
+            (
+                "MulticastNotifyOverhealDecay",
+                "LifeChangeBySection",
+                [Some(&LIFE_CHANGE_BY_SECTION_SCHEMA); 2],
+            ),
+            ("MulticastNotifyHeal", "LifeChangeEvents", [None, None]),
+            (
+                "MulticastNotifyDamage_Point",
+                "LifeChangeBySection",
+                [None, None],
+            ),
+        ];
+        for (function, param, expected) in cases {
+            let kind = life_change_kind_for_param(function, Some(param));
+            for (layout, want) in [false, true].into_iter().zip(expected) {
+                let got = kind.and_then(|kind| kind.schema(layout));
+                match (got, want) {
+                    (None, None) => {}
+                    (Some(got), Some(want)) => {
+                        assert!(std::ptr::eq(got, want), "{function}.{param} {layout}")
+                    }
+                    other => panic!("{function}.{param} {layout}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            life_change_kind_for_param("MulticastNotifyHeal", None),
+            None
+        );
+        assert_eq!(
+            life_change_kind_for_param("MulticastSectionLifeChange", Some("LifeChangeEvents")),
+            Some(LifeChangeKind::Section)
+        );
+    }
 
     #[test]
     fn copy_raw_bits_refuses_a_width_the_reader_cannot_supply() {
@@ -706,7 +838,7 @@ mod tests {
                 vrf_bitio::BitReader::with_bit_len(&raw, u64::from(width)).unwrap(),
                 Some(function),
             ));
-            sink.stats
+            sink.stats.clone()
         };
         (rig.records, stats)
     }

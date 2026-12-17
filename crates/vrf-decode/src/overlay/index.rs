@@ -124,7 +124,7 @@ pub(super) fn handle_hash(group_path: &str, handle: u32) -> u64 {
 /// the final avalanche. Opaque. A stale state only turns hits into misses (raw
 /// bits), never a wrong value: the full string comparison still guards every
 /// hit.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupHashState {
     /// State after [`mix_bytes`] on the group path, seeded with [`HASH_SEED`].
     state: u64,

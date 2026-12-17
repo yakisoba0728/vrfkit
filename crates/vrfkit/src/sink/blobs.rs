@@ -442,9 +442,90 @@ fn measured_array_route(
     Some(route)
 }
 
+/// Which `PlayerIdentity` field a row is, on a BombPlayerState group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum PlayerField {
+    /// Not a BombPlayerState group (through `canonical_group`), or no name:
+    /// nothing is recorded.
+    NotPlayerState,
+    /// Another named field of that group: it still opens the actor's entry.
+    Other,
+    Subject,
+    SpawnedCharacter,
+}
+
+/// Every additive pass's verdict on one declared field, a pure function of the
+/// group path, the field's name and its declared checksum, so the memo computes
+/// it once per handle instead of string-matching each row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FieldRoute {
+    /// The flattened array this field is, before the branch admits it.
+    pub(super) array: Option<ArrayKind>,
+    pub(super) blob: Option<StructBlob>,
+    pub(super) multi_contents: bool,
+    pub(super) player: PlayerField,
+}
+
+impl FieldRoute {
+    /// A field no additive pass owns.
+    pub(super) const PLAIN: Self = Self {
+        array: None,
+        blob: None,
+        multi_contents: false,
+        player: PlayerField::NotPlayerState,
+    };
+}
+
+/// Classify a field of `group` named `name` with declared `checksum`. Must stay
+/// the one place these tests live: the memo's cached copy and the differential
+/// test both call it.
+pub(super) fn classify_field_route(
+    group: &str,
+    name: Option<&str>,
+    checksum: Option<u32>,
+) -> FieldRoute {
+    let Some(parent) = name else {
+        return FieldRoute::PLAIN;
+    };
+    let canonical = vrf_decode::canonical_group(group);
+    let player = if canonical == super::stream::BOMB_PLAYER_STATE {
+        match parent {
+            "Subject" => PlayerField::Subject,
+            "SpawnedCharacter" => PlayerField::SpawnedCharacter,
+            _ => PlayerField::Other,
+        }
+    } else {
+        PlayerField::NotPlayerState
+    };
+    let blob = match parent {
+        "RoundResults" if canonical.contains("BombGameState") => Some(StructBlob::RoundResults),
+        "TeamEconomy" if canonical.contains("BombGameState") => Some(StructBlob::TeamEconomy),
+        "RoundInfos" if group.contains("OwnerExclusivePlayerInfo") => Some(StructBlob::RoundInfos),
+        _ => None,
+    };
+    FieldRoute {
+        array: classify_array(group, parent, checksum),
+        blob,
+        multi_contents: parent == "MultiContents" && group.contains("MultiItemSlot"),
+        player,
+    }
+}
+
+/// Which array `parent` is on `group`, if any, before the branch's admission.
+fn classify_array(group: &str, parent: &str, checksum: Option<u32>) -> Option<ArrayKind> {
+    match parent {
+        "Rounds" if group.contains("CombatReportComponent") => Some(ArrayKind::Rounds),
+        "AbilityCastsThisRound" if group.contains("Comp_AbilityStatisticsReplicator") => {
+            Some(ArrayKind::AbilityCasts)
+        }
+        _ => measured_array_route(group, parent, checksum).map(ArrayKind::Measured),
+    }
+}
+
 /// A flattened array this module expands.
-#[derive(Clone, Copy, PartialEq)]
-enum ArrayKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArrayKind {
     /// `CombatReportComponent.Rounds`: the overlay, then [`decode_array_leaf`].
     Rounds,
     /// `AbilityCastsThisRound`, whose `Effects` array the walker sees only
@@ -455,8 +536,8 @@ enum ArrayKind {
 }
 
 /// The struct-blob fields that have a dedicated decoder in `vrf-decode`.
-#[derive(Clone, Copy)]
-enum StructBlob {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StructBlob {
     RoundResults,
     TeamEconomy,
     RoundInfos,
@@ -486,35 +567,30 @@ impl ExportSink<'_> {
             .unzip()
     }
 
-    /// Which array `parent` is on this group, if any: one classifier for the
-    /// schema, the walker and the leaf typing.
-    fn array_kind(&self, parent: &str, checksum: Option<u32>) -> Option<ArrayKind> {
-        let group = &*self.current_group_path;
-        match parent {
-            "Rounds" if group.contains("CombatReportComponent") => Some(ArrayKind::Rounds),
-            "AbilityCastsThisRound" if group.contains("Comp_AbilityStatisticsReplicator") => {
-                Some(ArrayKind::AbilityCasts)
-            }
-            _ => measured_array_route(group, parent, checksum)
-                .filter(|&route| self.admits(route))
-                .map(ArrayKind::Measured),
+    /// The array a field is on this replay: its cached route, minus a measured
+    /// route this branch does not admit.
+    fn admitted_array(&self, array: Option<ArrayKind>) -> Option<ArrayKind> {
+        match array {
+            Some(ArrayKind::Measured(route)) if !self.admits(route) => None,
+            other => other,
         }
     }
 
     /// Flatten a known array field and emit one row per leaf, each nested row
-    /// after its raw container.
+    /// after its raw container. `array` is the field's cached
+    /// [`FieldRoute::array`].
     pub(super) fn emit_flattened_array(
         &mut self,
         parent_handle: u32,
         field_name: Option<&str>,
-        checksum: Option<u32>,
+        array: Option<ArrayKind>,
         raw: &[u8],
         bit_count: u32,
     ) {
         let Some(parent) = field_name else {
             return;
         };
-        let Some(kind) = self.array_kind(parent, checksum) else {
+        let Some(kind) = self.admitted_array(array) else {
             return;
         };
         if kind == ArrayKind::Measured(MeasuredArrayRoute::FocusProjectiles) {
@@ -736,37 +812,13 @@ impl ExportSink<'_> {
         });
     }
 
-    /// Which dedicated decoder owns this field on this group, if any. The
-    /// group goes through `vrf_decode::canonical_group`, the overlay's own
-    /// alias table: Swiftplay carries `RoundResults` and `TeamEconomy` on
-    /// `Swiftplay_EoRCredits_GameState_C`, which a bare `BombGameState` test
-    /// misses.
-    fn struct_blob_kind(&self, field_name: Option<&str>) -> Option<StructBlob> {
-        let game_state =
-            || vrf_decode::canonical_group(&self.current_group_path).contains("BombGameState");
-        match field_name? {
-            "RoundResults" if game_state() => Some(StructBlob::RoundResults),
-            "TeamEconomy" if game_state() => Some(StructBlob::TeamEconomy),
-            "RoundInfos" if self.current_group_path.contains("OwnerExclusivePlayerInfo") => {
-                Some(StructBlob::RoundInfos)
-            }
-            _ => None,
-        }
-    }
-
     /// Decode a `MultiItemSlot.MultiContents` blob (`TArray<AAresItem*>`) into
     /// one `MultiContents[index]` row per item, the NetGUID in `value_i64` as
     /// for `ItemSlot.Contents`; the parent stays `Raw`. The wire element index
     /// labels the row: arrays are delta-replicated per element, so a re-send may
     /// carry only the changed slot, which arrival order would put in slot 0.
-    pub(super) fn emit_multi_contents(
-        &mut self,
-        field_name: Option<&str>,
-        raw: &[u8],
-        bit_count: u32,
-    ) {
-        if field_name != Some("MultiContents") || !self.current_group_path.contains("MultiItemSlot")
-        {
+    pub(super) fn emit_multi_contents(&mut self, owned: bool, raw: &[u8], bit_count: u32) {
+        if !owned {
             return;
         }
         let guids =
@@ -786,10 +838,11 @@ impl ExportSink<'_> {
     pub(super) fn decode_struct_blob(
         &mut self,
         field_name: Option<&str>,
+        kind: Option<StructBlob>,
         raw: &[u8],
         bit_count: u32,
     ) {
-        let (Some(name), Some(kind)) = (field_name, self.struct_blob_kind(field_name)) else {
+        let (Some(name), Some(kind)) = (field_name, kind) else {
             return;
         };
         // One nested array per RoundResults update, aligned to the flat rows.
@@ -1219,7 +1272,7 @@ mod tests {
             bits.len() as u32,
             BitReader::with_bit_len(&raw, bits.len() as u64).unwrap(),
         );
-        let stats = sink.stats;
+        let stats = sink.stats.clone();
         (rig.records, stats)
     }
 

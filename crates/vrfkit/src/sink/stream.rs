@@ -21,12 +21,14 @@ use vrf_net::pipeline::{
 };
 use vrf_net::types::{FVector, NetworkGuid};
 
+use super::blobs::PlayerField;
+use super::field_names::FieldInfo;
 use super::intern::put;
 use super::paths::{
     channel_archetype, combined_candidate, retire_channel_archetype, set_channel_archetype,
 };
 use super::rpc::copy_raw_bits;
-use super::{ExportSink, FieldValues, TABLE};
+use super::{ExportSink, FieldValues};
 
 /// The RPC whose payload is a movement batch rather than a parameter list.
 const MOVEMENT_RPC: &str = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous";
@@ -107,10 +109,11 @@ impl ExportSink<'_> {
         });
     }
 
-    /// The current group's name and `compatible_checksum` for `handle`, from one
-    /// schema walk (the checksum feeds the overlay's last-resort lookup; asking
-    /// separately would double the hottest loop's cost). The name is interned.
-    fn resolve_field_name_and_checksum(&mut self, handle: u32) -> (Option<Arc<str>>, Option<u32>) {
+    /// The current group's name, `compatible_checksum` and additive-pass route
+    /// for `handle`, from one schema walk (the checksum feeds the overlay's
+    /// last-resort lookup; asking separately would double the hottest loop's
+    /// cost). The name is interned.
+    fn resolve_field_info(&mut self, handle: u32) -> FieldInfo {
         let Self {
             cache,
             channel_state,
@@ -118,34 +121,33 @@ impl ExportSink<'_> {
             ..
         } = self;
         let entry = channel_state.field_names.group(cache, current_group_path);
-        let group = entry.group_index().and_then(|i| cache.groups().get(i));
-        if let Some(field) = group.and_then(|group| group.get_field(handle)) {
-            return (
-                Some(entry.name(&mut channel_state.names, handle, &field.name)),
-                Some(field.compatible_checksum),
-            );
-        }
+        let declared = entry
+            .group_index()
+            .and_then(|i| cache.groups().get(i))
+            .and_then(|group| group.get_field(handle))
+            .map(|field| (field.name.as_str(), field.compatible_checksum));
         // Groups declared without field names (e.g. `MagazineAmmo`) fall back to
         // the overlay's handle table, or the row stays unnamed though typed.
-        let Some(name) = TABLE.lookup_handle(current_group_path, handle) else {
-            return (None, None);
-        };
-        (Some(channel_state.names.intern(name)), None)
+        entry.field(&mut channel_state.names, handle, declared)
     }
 }
 
 impl FieldSink for ExportSink<'_> {
     fn on_field(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>) {
-        let (field_name, field_checksum) = self.resolve_field_name_and_checksum(handle);
+        let FieldInfo {
+            name: field_name,
+            checksum: field_checksum,
+            route,
+        } = self.resolve_field_info(handle);
         let raw_bits = copy_raw_bits(reader, bit_count);
 
         // Additive passes, each a no-op unless it owns the field; the parent row
         // with the whole payload is still emitted below.
         if let Some(raw) = raw_bits.as_deref() {
             let name = field_name.as_deref();
-            self.emit_flattened_array(handle, name, field_checksum, raw, bit_count);
-            self.decode_struct_blob(name, raw, bit_count);
-            self.emit_multi_contents(name, raw, bit_count);
+            self.emit_flattened_array(handle, name, route.array, raw, bit_count);
+            self.decode_struct_blob(name, route.blob, raw, bit_count);
+            self.emit_multi_contents(route.multi_contents, raw, bit_count);
         }
 
         let resolution = self.channel_state.field_names.resolve_overlay(
@@ -167,7 +169,7 @@ impl FieldSink for ExportSink<'_> {
         .map(|result| result.into_columns())
         .unwrap_or_default();
 
-        self.record_player_identity(field_name.as_deref(), value_str.as_deref(), value_i64);
+        self.record_player_field(route.player, value_str.as_deref(), value_i64);
 
         self.push_field(FieldValues {
             handle,
@@ -187,7 +189,7 @@ impl FieldSink for ExportSink<'_> {
         if self.records.capture_movement_provenance {
             self.next_rpc_index += 1;
         }
-        let field_name = self.resolve_field_name_and_checksum(handle).0;
+        let field_name = self.resolve_field_info(handle).name;
 
         if field_name.as_deref() == Some(MOVEMENT_RPC) && bit_count > 0 {
             let fallback_reader = reader.clone();
@@ -252,7 +254,7 @@ fn movement_record(mv: vrf_movement::MovementMove, time_ms: u32, packet_id: u32)
 
 /// Bomb-mode PlayerState, whose `Subject` and `SpawnedCharacter` feed the
 /// manifest `players` array (see `PlayerIdentity`).
-const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
+pub(super) const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
 
 /// The ClassNetCache function count for `AbilitiesAndBuffsComponent`, whose
 /// `_ClassNetCache` group no VALORANT replay declares: the minimum fc that walks
@@ -321,34 +323,47 @@ impl ExportSink<'_> {
         (combined.or(outer), arch_path)
     }
 
-    /// Capture one `PlayerIdentity` field of the current BombPlayerState actor.
+    /// Capture one `PlayerIdentity` field of the current BombPlayerState actor,
+    /// classifying it from the current group.
+    #[cfg(test)]
     fn record_player_identity(
         &mut self,
         field_name: Option<&str>,
         subject: Option<&str>,
         character: Option<i64>,
     ) {
-        // Through `canonical_group`: Swiftplay replicates these fields under
-        // `Swiftplay_EoRCredits_PlayerState_C`.
-        if vrf_decode::canonical_group(&self.current_group_path) != BOMB_PLAYER_STATE {
+        let player =
+            super::blobs::classify_field_route(&self.current_group_path, field_name, None).player;
+        self.record_player_field(player, subject, character);
+    }
+
+    /// Capture one `PlayerIdentity` field of the current BombPlayerState actor.
+    /// `player` is the cached [`FieldRoute::player`]: through `canonical_group`,
+    /// as Swiftplay replicates these fields under
+    /// `Swiftplay_EoRCredits_PlayerState_C`.
+    fn record_player_field(
+        &mut self,
+        player: PlayerField,
+        subject: Option<&str>,
+        character: Option<i64>,
+    ) {
+        if player == PlayerField::NotPlayerState {
             return;
         }
-        let Some(name) = field_name else {
-            return;
-        };
         let entry = self
             .channel_state
             .players
             .entry(self.current_actor_guid)
             .or_default();
-        match name {
-            "Subject" => {
+        match player {
+            PlayerField::NotPlayerState => {}
+            PlayerField::Subject => {
                 if let Some(s) = subject {
                     entry.subject = Some(s.to_owned());
                 }
             }
             // A disconnect replicates it again as 0, which is not a NetGUID.
-            "SpawnedCharacter" => {
+            PlayerField::SpawnedCharacter => {
                 if let Some(c) = character.filter(|c| *c != 0).map(|c| c as u32) {
                     entry.character_net_guids.retain(|&g| g != c);
                     entry.character_net_guids.push(c);
@@ -356,7 +371,7 @@ impl ExportSink<'_> {
             }
             // PossessedCharacter can be a camera, drone or other ability pawn.
             // It must never replace the body used to identify effect targets.
-            _ => {}
+            PlayerField::Other => {}
         }
     }
 
@@ -698,17 +713,21 @@ impl ReplicationSink for ExportSink<'_> {
     /// failure also goes to the bounded
     /// [`FailureAggregate`](super::failure_stats::FailureAggregate).
     fn on_stream_failure(&mut self, failure: StreamFailure) {
-        let line = format!(
-            "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={}",
-            failure.kind,
-            failure.actor_net_guid.0,
-            failure.bit_count,
-            failure.function_count,
-            failure.consumed_bits,
-            failure.remaining_bits,
-            self.current_group_path,
-        );
-        self.channel_state.push_stream_failure(line);
+        // The line is only kept while the list has room; a stream that fails
+        // every block would otherwise format and drop one per block.
+        if self.channel_state.has_stream_failure_room() {
+            let line = format!(
+                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={}",
+                failure.kind,
+                failure.actor_net_guid.0,
+                failure.bit_count,
+                failure.function_count,
+                failure.consumed_bits,
+                failure.remaining_bits,
+                self.current_group_path,
+            );
+            self.channel_state.push_stream_failure(line);
+        }
         if let Some(failures) = self.channel_state.failures.as_mut() {
             failures.note_failure(&failure, Arc::clone(&self.current_group_path));
         }
@@ -1589,14 +1608,13 @@ mod tests {
         let mut rig = movement_test_rig();
         rig.records.capture_movement_provenance = true;
         let starting_rpc_total = u64::from(u32::MAX) + 7;
-        let mut cumulative_stats = ExportStats {
+        // Pass::walk lends cumulative stats to each newly constructed sink.
+        rig.stats = ExportStats {
             rpcs_emitted: starting_rpc_total,
             ..ExportStats::default()
         };
         for (ordinal, packet_id) in [41, 43, 47].into_iter().enumerate() {
             let mut sink = rig.sink();
-            // Pass::walk lends cumulative stats to each newly constructed sink.
-            std::mem::swap(&mut sink.stats, &mut cumulative_stats);
             assert!(sink.records.movement_provenance.is_empty());
             sink.packet_id = packet_id;
             if packet_id != 47 {
@@ -1630,9 +1648,8 @@ mod tests {
             } else {
                 assert!(source.is_none(), "no framed source is an explicit absence");
             }
-            std::mem::swap(&mut sink.stats, &mut cumulative_stats);
         }
-        assert_eq!(cumulative_stats.rpcs_emitted, starting_rpc_total + 6);
+        assert_eq!(rig.stats.rpcs_emitted, starting_rpc_total + 6);
     }
 
     #[test]

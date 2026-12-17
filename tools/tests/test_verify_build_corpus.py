@@ -564,6 +564,64 @@ class AuditCommandTests(TempDirTestCase):
             self.run_command()
         self.assertEqual(self.output.read_bytes(), b"keep")
 
+    def progress_run(self, count, *, fail_at=None, jobs=1):
+        for number in range(count - 1):  # setUp already wrote a.vrf
+            (self.corpus / f"r{number:03d}.vrf").write_bytes(f"sample-{number}".encode())
+        calls = []
+        real_write = audit.atomic_write_text
+
+        def write(path, text):
+            if path.name == "progress.json":
+                calls.append(sum(b["replays"] for b in json.loads(text).values()))
+            real_write(path, text)
+
+        def inspect(entry, *args):
+            if fail_at is not None and len(calls_seen) == fail_at:
+                raise RuntimeError("simulated audit crash")
+            calls_seen.append(entry[0])
+            return {"sha256": entry[0], "branch": "b", "failures": [],
+                    "counts": {"checkpoint_content_blocks": 1, "checkpoint_overlay_decoded_ok": 1}}
+
+        calls_seen = []
+        with patch.object(audit, "atomic_write_text", side_effect=write), \
+                patch.object(audit, "audit_one", side_effect=inspect), \
+                patch.object(audit.time, "monotonic", return_value=100.0), \
+                patch.object(audit, "as_completed", side_effect=iter):  # submission order
+            try:
+                code = audit.main(self.args + ["--jobs", str(jobs)])
+            except RuntimeError:
+                code = None
+        written = json.loads((self.root / "work" / "progress.json").read_text(encoding="utf-8"))
+        return code, calls, sum(b["replays"] for b in written.values())
+
+    def test_progress_is_throttled_but_the_final_file_is_complete(self):
+        # The clock is frozen, so only the first replay and every 25th rewrite.
+        code, writes, final = self.progress_run(60)
+        self.assertEqual(code, 0)
+        self.assertEqual(writes, [1, 26, 51, 60])
+        self.assertEqual(final, 60)
+
+    def test_aborted_sweep_still_leaves_current_progress(self):
+        # Replays 1-3 complete, the 4th raises: progress.json must say 3, not
+        # the stale first write.
+        code, writes, final = self.progress_run(6, fail_at=3)
+        self.assertIsNone(code)
+        self.assertEqual((writes, final), ([1, 3], 3))
+
+    def test_progress_throttle_decisions(self):
+        now = [0.0]
+        throttle = audit.ProgressThrottle(seconds=2.0, rows=25, clock=lambda: now[0])
+        self.assertTrue(throttle.due(1))
+        throttle.wrote(1)
+        self.assertFalse(throttle.due(2))
+        now[0] = 1.9
+        self.assertFalse(throttle.due(3))
+        now[0] = 2.0
+        self.assertTrue(throttle.due(4))
+        throttle.wrote(4)
+        self.assertFalse(throttle.due(28))
+        self.assertTrue(throttle.due(29))
+
     def test_empty_corpus_is_an_error(self):
         empty = self.root / "empty"
         empty.mkdir()

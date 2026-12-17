@@ -86,9 +86,12 @@ pub struct NetGuidCache {
     /// Bumped whenever the set of group paths changes. See
     /// [`Self::schema_generation`].
     schema_generation: u64,
-    /// Bumped whenever `guid_to_path` or `guid_to_outer` changes. See
-    /// [`Self::guid_generation`].
-    guid_generation: u64,
+    /// Bumped when a NetGUID gains its first path. See
+    /// [`Self::guid_insert_generation`].
+    guid_insert_generation: u64,
+    /// Bumped when an existing NetGUID's path or outer changes, and by
+    /// [`Self::clear`]. See [`Self::guid_mutate_generation`].
+    guid_mutate_generation: u64,
     /// See [`Self::dropped_field_exports`].
     dropped_field_exports: u64,
     /// See [`Self::replaced_export_groups`].
@@ -371,17 +374,40 @@ impl NetGuidCache {
         self.by_path.get(path).copied()
     }
 
-    /// Changes whenever a NetGUID -> path or -> outer mapping does; a memo over
-    /// those maps stamps with it, as with [`Self::schema_generation`].
+    /// Changes whenever a NetGUID -> path or -> outer mapping does: the sum of
+    /// [`Self::guid_insert_generation`] and [`Self::guid_mutate_generation`]. A
+    /// memo that cannot tell the two apart stamps with it, as with
+    /// [`Self::schema_generation`].
     #[must_use]
     pub fn guid_generation(&self) -> u64 {
-        self.guid_generation
+        self.guid_insert_generation
+            .wrapping_add(self.guid_mutate_generation)
+    }
+
+    /// Changes whenever a NetGUID that had no path gains one (and its outer, if
+    /// any). Such a write only turns a lookup of that NetGUID from a miss into a
+    /// hit: every lookup that already found a value, and every lookup of another
+    /// NetGUID, answers as before. A memo over those lookups therefore has to
+    /// forget only the answers that depended on a miss.
+    #[must_use]
+    pub fn guid_insert_generation(&self) -> u64 {
+        self.guid_insert_generation
+    }
+
+    /// Changes whenever a NetGUID that already had a path has its path or outer
+    /// replaced, and on [`Self::clear`]: a lookup that found a value may now
+    /// find another, so a memo over the maps forgets everything.
+    #[must_use]
+    pub fn guid_mutate_generation(&self) -> u64 {
+        self.guid_mutate_generation
     }
 
     /// Register a NetGUID -> path mapping; an invalid outer removes the old
-    /// one. A write that changes nothing neither allocates nor bumps
-    /// [`Self::guid_generation`]: frame ExportData re-declares GUIDs every
-    /// frame, which would collapse a memo's hit rate.
+    /// one. A write that changes nothing neither allocates nor bumps a
+    /// generation: frame ExportData re-declares GUIDs every frame, which would
+    /// collapse a memo's hit rate. A new NetGUID bumps
+    /// [`Self::guid_insert_generation`], a changed one
+    /// [`Self::guid_mutate_generation`].
     pub fn set_net_guid_path(
         &mut self,
         net_guid: u32,
@@ -394,7 +420,7 @@ impl NetGuidCache {
         {
             return;
         }
-        self.guid_to_path.insert(net_guid, path.into());
+        let replaced = self.guid_to_path.insert(net_guid, path.into()).is_some();
         match outer {
             Some(g) => {
                 self.guid_to_outer.insert(net_guid, g);
@@ -403,7 +429,12 @@ impl NetGuidCache {
                 self.guid_to_outer.remove(&net_guid);
             }
         }
-        self.guid_generation = self.guid_generation.wrapping_add(1);
+        let generation = if replaced {
+            &mut self.guid_mutate_generation
+        } else {
+            &mut self.guid_insert_generation
+        };
+        *generation = generation.wrapping_add(1);
     }
 
     /// Resolve a NetGUID to its object path.
@@ -483,7 +514,7 @@ impl NetGuidCache {
     /// both generations. For tests or replay-boundary resets.
     pub fn clear(&mut self) {
         self.schema_generation = self.schema_generation.wrapping_add(1);
-        self.guid_generation = self.guid_generation.wrapping_add(1);
+        self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
         self.by_path.clear();
         self.by_index.clear();
         self.by_leaf.clear();
@@ -663,6 +694,52 @@ mod tests {
             cache.guid_generation(),
             after_first,
             "a real change must still bump"
+        );
+    }
+
+    /// A new NetGUID moves only the insert generation, a changed one only the
+    /// mutate generation, and `clear` the mutate one: the split a memo over the
+    /// GUID maps relies on to keep answers that found a value.
+    #[test]
+    fn guid_generations_separate_inserts_from_changes() {
+        let gens = |cache: &NetGuidCache| {
+            (
+                cache.guid_insert_generation(),
+                cache.guid_mutate_generation(),
+            )
+        };
+        let mut cache = NetGuidCache::new();
+        let start = gens(&cache);
+
+        cache.set_net_guid_path(5, "/Game/A", None);
+        cache.set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)));
+        assert_eq!(gens(&cache), (start.0 + 2, start.1), "two inserts");
+        assert_eq!(cache.guid_generation(), start.0 + start.1 + 2);
+
+        cache.set_net_guid_path(6, "/Game/B", Some(NetworkGuid(5)));
+        assert_eq!(
+            gens(&cache),
+            (start.0 + 2, start.1),
+            "unchanged is no write"
+        );
+
+        cache.set_net_guid_path(6, "/Game/B2", Some(NetworkGuid(5)));
+        cache.set_net_guid_path(6, "/Game/B2", None);
+        cache.set_net_guid_path(5, "/Game/A", Some(NetworkGuid(6)));
+        assert_eq!(
+            gens(&cache),
+            (start.0 + 2, start.1 + 3),
+            "path and outer changes"
+        );
+        assert_eq!(cache.guid_generation(), start.0 + start.1 + 5);
+
+        cache.clear();
+        assert_eq!(gens(&cache), (start.0 + 2, start.1 + 4), "clear mutates");
+        cache.set_net_guid_path(5, "/Game/A", None);
+        assert_eq!(
+            gens(&cache),
+            (start.0 + 3, start.1 + 4),
+            "a GUID after clear is new"
         );
     }
 

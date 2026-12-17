@@ -7,22 +7,31 @@
 //! # The memo
 //!
 //! [`BlockPathMemo`] caches the resolution, a pure function of the [`BlockKey`]
-//! and of three inputs with independent stamps: the declared group paths
+//! and of three inputs with their own stamps: the declared group paths
 //! (`NetGuidCache::schema_generation`); the GUID -> path and GUID -> outer maps
-//! (`NetGuidCache::guid_generation`, which also sees the frame-level
-//! `vrf_frame::read_export_data` writes that bypass `register_path`); and the
-//! channel -> (actor, archetype) map (`ChannelState::resolution_generation`,
-//! moved only by `on_actor_open`/`on_actor_close`). Any stamp moving discards
-//! the whole memo, so a hit is indistinguishable from a recomputation; some
-//! stamp moves every ~92 blocks, so the unbounded table never grows far. The
-//! value carries the function count because `resolve_function_count` can
-//! replace the path. Hit rate: docs/PERFORMANCE_NOTES.md#group-path-resolution-memo.
+//! (`NetGuidCache::guid_insert_generation` and `guid_mutate_generation`, which
+//! also see the frame-level `vrf_frame::read_export_data` writes that bypass
+//! `register_path`); and the channel -> (actor, archetype) map, whose one
+//! reading, the actor's archetype, is part of the key, so a channel's actor
+//! opening or closing moves no stamp.
+//!
+//! A schema or mutate stamp moving discards the whole memo. An insert (a GUID
+//! that had no path gains one) can only turn a lookup that found nothing into
+//! one that finds something, so only the entries that saw such a lookup are
+//! kept apart (`provisional`) and discarded; the rest survive. Either way a hit
+//! is indistinguishable from a recomputation. The value carries the function
+//! count because `resolve_function_count` can replace the path, and the path's
+//! hash state, so a hit hashes nothing. Hit rate:
+//! docs/PERFORMANCE_NOTES.md#group-path-resolution-memo.
 
 use std::sync::Arc;
 
+use vrf_decode::GroupHashState;
 use vrf_net::content::ContentBlockHeader;
 use vrf_net::types::NetworkGuid;
-use vrf_schema::{FxHashMap, NetFieldExportGroup, find_class_net_cache_key, find_replay_path_key};
+use vrf_schema::{
+    FxHashMap, NetFieldExportGroup, NetGuidCache, find_class_net_cache_key, find_replay_path_key,
+};
 
 use super::{ChannelState, ExportSink};
 
@@ -108,9 +117,12 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("AresAttributeSet_2", "/Script/ShooterGame.AresAttributeSet", GroupKind::RepLayout),
 ];
 
-/// Everything a block's resolution reads that is not cache state. All six stay
-/// in the key though each branch ignores some: dropping a field the resolution
-/// does read is silent byte movement, while an over-precise key costs entries.
+/// Everything a block's resolution reads that is not cache state. All six
+/// header fields stay in the key though each branch ignores some, and the
+/// channel's archetype joins them: it is the one thing the resolution reads from
+/// `ChannelState`, so keying on it is what lets an actor open or close leave the
+/// memo standing. Dropping a field the resolution does read is silent byte
+/// movement, while an over-precise key costs entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BlockKey {
     channel_index: u32,
@@ -119,35 +131,94 @@ struct BlockKey {
     object_net_guid: u32,
     is_actor: bool,
     has_rep_layout: bool,
+    /// [`channel_archetype`] of an actor block; `None` for a subobject block,
+    /// whose resolution never reads it.
+    archetype_net_guid: Option<u32>,
 }
 
 /// One block's resolution, as [`ExportSink::resolve_block`] memoises it.
 #[derive(Debug, Clone)]
 struct Resolution {
     path: Arc<str>,
+    /// `path`'s overlay hash state, so a hit does not hash the path again.
+    group_hash: GroupHashState,
     function_count: u32,
     group_source: &'static str,
     count_source: &'static str,
 }
 
+/// Entries one table of the memo holds before it starts over: distinct keys
+/// number in the thousands on the reference replay, and the bound stops a
+/// hostile stream of fresh GUIDs from growing the table without limit.
+const MAX_ENTRIES: usize = 16_384;
+
 /// Memo for [`ExportSink::resolve_block`]; see the module docs.
 #[derive(Debug, Clone, Default)]
 pub(super) struct BlockPathMemo {
-    /// The (schema, resolution, GUID) generations `entries` is valid for.
-    stamps: (u64, u64, u64),
-    entries: FxHashMap<BlockKey, Resolution>,
+    /// The (schema, GUID mutate) generations both tables are valid for.
+    stamps: (u64, u64),
+    /// The GUID insert generation `provisional` is valid for.
+    insert_stamp: u64,
+    /// Resolutions whose every GUID lookup found a value, or can only change
+    /// when the GUID's own entry is rewritten.
+    settled: FxHashMap<BlockKey, Resolution>,
+    /// Resolutions that saw a GUID with no path (or an outer with none): a new
+    /// GUID can change them.
+    provisional: FxHashMap<BlockKey, Resolution>,
 }
 
 impl BlockPathMemo {
-    /// Drop everything if any stamp has moved, then report the entry for `key`.
+    /// Drop what the stamps have outdated, then report the entry for `key`.
     fn get(&mut self, key: &BlockKey, stamps: (u64, u64, u64)) -> Option<Resolution> {
-        if self.stamps != stamps {
-            self.entries.clear();
-            self.stamps = stamps;
+        let (schema, mutate, insert) = stamps;
+        if self.stamps != (schema, mutate) {
+            self.settled.clear();
+            self.provisional.clear();
+            self.stamps = (schema, mutate);
+            self.insert_stamp = insert;
             return None;
         }
-        self.entries.get(key).cloned()
+        if self.insert_stamp != insert {
+            self.provisional.clear();
+            self.insert_stamp = insert;
+        }
+        self.settled
+            .get(key)
+            .or_else(|| self.provisional.get(key))
+            .cloned()
     }
+
+    /// Remember a resolution made under the stamps `get` last saw.
+    fn insert(&mut self, key: BlockKey, resolution: Resolution, saw_missing_guid: bool) {
+        let table = if saw_missing_guid {
+            &mut self.provisional
+        } else {
+            &mut self.settled
+        };
+        if table.len() >= MAX_ENTRIES {
+            table.clear();
+        }
+        table.insert(key, resolution);
+    }
+}
+
+/// `guid`'s path, noting in `missed` a lookup that found none: a GUID the cache
+/// may still learn.
+fn traced_path<'c>(cache: &'c NetGuidCache, guid: u32, missed: &mut bool) -> Option<&'c str> {
+    let path = cache.get_path_by_guid(guid);
+    *missed |= path.is_none();
+    path
+}
+
+/// `guid`'s outer path, noting in `missed` a lookup a new GUID could fill: an
+/// unknown `guid`, or an outer GUID with no path yet. A known GUID with no outer
+/// changes only when its own entry is rewritten, which the mutate stamp sees.
+fn traced_outer_path<'c>(cache: &'c NetGuidCache, guid: u32, missed: &mut bool) -> Option<&'c str> {
+    let outer = cache.get_outer_path(guid);
+    if outer.is_none() {
+        *missed |= cache.get_path_by_guid(guid).is_none() || cache.get_outer_guid(guid).is_some();
+    }
+    outer
 }
 
 impl ExportSink<'_> {
@@ -167,24 +238,30 @@ impl ExportSink<'_> {
             object_net_guid: header.object_net_guid.0,
             is_actor: header.is_actor,
             has_rep_layout: header.has_rep_layout,
+            archetype_net_guid: header
+                .is_actor
+                .then(|| channel_archetype(self.channel_state, channel_index, actor_net_guid))
+                .flatten()
+                .map(|guid| guid.0),
         };
         let stamps = (
             self.cache.schema_generation(),
-            self.channel_state.resolution_generation,
-            self.cache.guid_generation(),
+            self.cache.guid_mutate_generation(),
+            self.cache.guid_insert_generation(),
         );
         if let Some(hit) = self.channel_state.block_paths.get(&key, stamps) {
-            self.set_current_group_path(hit.path);
+            self.set_current_group_path_hashed(hit.path, hit.group_hash);
             self.current_group_resolution_source = hit.group_source;
             self.current_function_count_source = hit.count_source;
             self.current_resolution_memo_hit = true;
             return hit.function_count;
         }
 
+        let mut missed = false;
         let (path, group_source) = if header.is_actor {
-            self.resolve_actor_group_path(channel_index, actor_net_guid.0, header)
+            self.resolve_actor_group_path(channel_index, actor_net_guid.0, header, &mut missed)
         } else {
-            self.resolve_subobject_group_path(header)
+            self.resolve_subobject_group_path(header, &mut missed)
         };
         let interned = self.channel_state.names.intern(&path);
         self.set_current_group_path(interned);
@@ -204,14 +281,14 @@ impl ExportSink<'_> {
         self.current_resolution_memo_hit = false;
         let resolution = Resolution {
             path: Arc::clone(&self.current_group_path),
+            group_hash: self.current_group_hash,
             function_count,
             group_source,
             count_source,
         };
         self.channel_state
             .block_paths
-            .entries
-            .insert(key, resolution);
+            .insert(key, resolution, missed);
         function_count
     }
 
@@ -223,10 +300,11 @@ impl ExportSink<'_> {
         channel_index: u32,
         actor_guid: u32,
         header: &ContentBlockHeader,
+        missed: &mut bool,
     ) -> (String, &'static str) {
         let archetype =
             channel_archetype(self.channel_state, channel_index, NetworkGuid(actor_guid));
-        let (package_path, archetype_path) = self.archetype_paths(archetype);
+        let (package_path, archetype_path) = self.archetype_paths_traced(archetype, missed);
         let combined = combined_candidate(package_path.as_deref(), archetype_path.as_deref());
 
         // A ClassNetCache block accepts only a `_ClassNetCache` group: the key
@@ -248,7 +326,7 @@ impl ExportSink<'_> {
                 }
             }
         }
-        if let Some(actor_path) = self.cache.get_path_by_guid(actor_guid) {
+        if let Some(actor_path) = traced_path(self.cache, actor_guid, missed) {
             // A static actor arrives as a bare instance name (`AresWorldSettings`).
             return self.resolve_named_path(
                 actor_path,
@@ -275,12 +353,16 @@ impl ExportSink<'_> {
 
     /// Subobject blocks: the `class_net_guid` path, else the object's outer path
     /// as a group, then its own path.
-    fn resolve_subobject_group_path(&self, header: &ContentBlockHeader) -> (String, &'static str) {
+    fn resolve_subobject_group_path(
+        &self,
+        header: &ContentBlockHeader,
+        missed: &mut bool,
+    ) -> (String, &'static str) {
         let want = GroupKind::for_block(header);
         let (class_guid, object_guid) = (header.class_net_guid.0, header.object_net_guid.0);
 
         if class_guid != 0 {
-            if let Some(class_path) = self.cache.get_path_by_guid(class_guid) {
+            if let Some(class_path) = traced_path(self.cache, class_guid, missed) {
                 return self.resolve_named_path(
                     class_path,
                     want,
@@ -294,8 +376,8 @@ impl ExportSink<'_> {
             }
         }
         if object_guid != 0 {
-            if let Some(obj_path) = self.cache.get_path_by_guid(object_guid) {
-                let outer = self.cache.get_outer_path(object_guid);
+            if let Some(obj_path) = traced_path(self.cache, object_guid, missed) {
+                let outer = traced_outer_path(self.cache, object_guid, missed);
                 if let Some(hit) = self.match_group(outer, want) {
                     return (hit, "subobject_object_outer_path");
                 }
@@ -362,12 +444,22 @@ impl ExportSink<'_> {
         &self,
         archetype: Option<NetworkGuid>,
     ) -> (Option<String>, Option<String>) {
+        self.archetype_paths_traced(archetype, &mut false)
+    }
+
+    /// [`Self::archetype_paths`], noting in `missed` a lookup a new GUID could
+    /// fill (see [`BlockPathMemo`]).
+    fn archetype_paths_traced(
+        &self,
+        archetype: Option<NetworkGuid>,
+        missed: &mut bool,
+    ) -> (Option<String>, Option<String>) {
         let Some(guid) = archetype.filter(|guid| guid.is_valid()) else {
             return (None, None);
         };
         (
-            self.cache.get_outer_path(guid.0).map(str::to_owned),
-            self.cache.get_path_by_guid(guid.0).map(str::to_owned),
+            traced_outer_path(self.cache, guid.0, missed).map(str::to_owned),
+            traced_path(self.cache, guid.0, missed).map(str::to_owned),
         )
     }
 
@@ -499,8 +591,8 @@ pub(super) struct ChannelArchetype {
     archetype: NetworkGuid,
 }
 
-/// Register an archetype for a channel and, if that changed anything, tell the
-/// memo. Called from `on_actor_open`.
+/// Register an archetype for a channel. Called from `on_actor_open`. The memo
+/// needs no notice: it keys on the archetype each block reads.
 pub(super) fn set_channel_archetype(
     state: &mut ChannelState,
     channel_index: u32,
@@ -512,7 +604,6 @@ pub(super) fn set_channel_archetype(
         return;
     }
     state.archetypes.insert(channel_index, entry);
-    state.note_resolution_input_changed();
 }
 
 /// The archetype GUID recorded for `channel_index`, but only if it was read for
@@ -531,9 +622,7 @@ pub(super) fn channel_archetype(
 
 /// Retire the archetype state owned by a destroyed channel index.
 pub(super) fn retire_channel_archetype(state: &mut ChannelState, channel_index: u32) {
-    if state.archetypes.remove(&channel_index).is_some() {
-        state.note_resolution_input_changed();
-    }
+    state.archetypes.remove(&channel_index);
 }
 
 #[cfg(test)]
@@ -542,6 +631,7 @@ mod tests {
 
     use super::*;
     use crate::sink::test_fixtures::{Rig, actor_block, channel_open};
+    use vrf_decode::GroupHashState;
     use vrf_net::pipeline::ReplicationSink;
 
     /// Build a cache holding `groups` as declared export groups and mapping
@@ -830,5 +920,179 @@ mod tests {
             "a changed outer left the memo standing"
         );
         assert_eq!(sink.cache.get_outer_guid(42), None);
+    }
+
+    /// One block shape the differential test resolves after every change.
+    struct Probe {
+        name: &'static str,
+        channel: u32,
+        actor: u32,
+        header: ContentBlockHeader,
+    }
+
+    /// What a resolution decided, and whether the memo answered it.
+    type Outcome = (String, &'static str, &'static str, GroupHashState, bool);
+
+    fn resolve_through(sink: &mut ExportSink<'_>, probe: &Probe) -> Outcome {
+        sink.on_content_block(probe.channel, NetworkGuid(probe.actor), &probe.header);
+        (
+            sink.current_group_path.to_string(),
+            sink.current_group_resolution_source,
+            sink.current_function_count_source,
+            sink.current_group_hash,
+            sink.current_resolution_memo_hit,
+        )
+    }
+
+    /// Resolve `probe` through the rig's memo, then again from nothing (a copy
+    /// of the channel state with an empty memo), and demand the same answer.
+    fn resolve_both(rig: &mut Rig, probe: &Probe, step: &str) -> bool {
+        let memoised = resolve_through(&mut rig.sink(), probe);
+        let mut state = rig.state.clone();
+        state.block_paths = BlockPathMemo::default();
+        let mut sink =
+            ExportSink::new(&mut rig.cache, &mut state, &mut rig.records, &mut rig.stats);
+        let fresh = resolve_through(&mut sink, probe);
+        assert!(!fresh.4, "{step}/{}: an empty memo cannot hit", probe.name);
+        assert_eq!(
+            (&memoised.0, memoised.1, memoised.2, memoised.3),
+            (&fresh.0, fresh.1, fresh.2, fresh.3),
+            "{step}/{}: the memo answered differently from a full resolution",
+            probe.name
+        );
+        assert_eq!(
+            memoised.3,
+            vrf_decode::group_hash_state(&memoised.0),
+            "{step}/{}: the cached hash state is not the path's",
+            probe.name
+        );
+        memoised.4
+    }
+
+    fn probes() -> Vec<Probe> {
+        let actor = |name, channel, actor| Probe {
+            name,
+            channel,
+            actor,
+            header: actor_block(true),
+        };
+        let sub = |name, channel, actor, class_net_guid, object_net_guid| Probe {
+            name,
+            channel,
+            actor,
+            header: ContentBlockHeader {
+                class_net_guid: NetworkGuid(class_net_guid),
+                object_net_guid: NetworkGuid(object_net_guid),
+                has_rep_layout: true,
+                ..ContentBlockHeader::default()
+            },
+        };
+        vec![
+            actor("by-archetype", 5, 42),
+            actor("by-actor-path", 6, 77),
+            actor("archetype-unknown", 9, 90),
+            sub("class-known", 5, 42, 200, 0),
+            sub("object-unknown", 5, 42, 0, 300),
+            actor("outer-unknown", 11, 110),
+        ]
+    }
+
+    /// The memoised resolution equals a full one after every kind of change to
+    /// its inputs, and the memo still keeps what an insert or an actor
+    /// open/close cannot have changed.
+    #[test]
+    fn the_memo_matches_a_full_resolution_across_every_input_change() {
+        use vrf_net::net_guid::GuidPathSink;
+
+        let mut rig = smoke_rig();
+        rig.cache.set_net_guid_path(77, "SomeStaticProp", None);
+        rig.cache
+            .set_net_guid_path(200, "/Game/Effects/Smoke.Smoke_C", None);
+        let probes = probes();
+        let all = |rig: &mut Rig, step: &str| -> Vec<bool> {
+            probes
+                .iter()
+                .map(|probe| resolve_both(rig, probe, step))
+                .collect()
+        };
+        let [
+            by_arch,
+            by_actor,
+            arch_unknown,
+            class_known,
+            obj_unknown,
+            outer_unknown,
+        ] = [0, 1, 2, 3, 4, 5];
+
+        rig.sink().on_actor_open(&channel_open(5, 42, 8));
+        rig.sink().on_actor_open(&channel_open(6, 77, 0));
+        rig.sink().on_actor_open(&channel_open(9, 90, 55));
+        // A known archetype whose outer GUID has no path yet.
+        rig.cache
+            .set_net_guid_path(60, "Default__Smoke_C", Some(NetworkGuid(61)));
+        rig.cache.set_net_guid_path(110, "SomeOtherProp", None);
+        rig.sink().on_actor_open(&channel_open(11, 110, 60));
+        assert_eq!(all(&mut rig, "cold"), [false; 6], "nothing is memoised yet");
+        assert_eq!(all(&mut rig, "warm"), [true; 6], "every repeat is a hit");
+
+        // An insert unrelated to a probe leaves its entry alone, and settles
+        // only the answers that had seen no missing GUID.
+        rig.sink()
+            .register_path(500, "/Game/Unrelated", NetworkGuid(0));
+        let after_insert = all(&mut rig, "unrelated insert");
+        assert!(after_insert[by_arch] && after_insert[by_actor] && after_insert[class_known]);
+        assert!(
+            !after_insert[arch_unknown]
+                && !after_insert[obj_unknown]
+                && !after_insert[outer_unknown],
+            "an answer that saw a missing GUID cannot survive an insert: {after_insert:?}"
+        );
+        assert_eq!(all(&mut rig, "settled again"), [true; 6]);
+
+        // The GUIDs the missing answers waited for arrive.
+        rig.sink()
+            .register_path(300, "/Game/Effects/Smoke.Smoke_C", NetworkGuid(0));
+        all(&mut rig, "object guid inserted");
+        rig.sink()
+            .register_path(55, "Default__Smoke_C", NetworkGuid(9));
+        all(&mut rig, "archetype guid inserted");
+        assert_eq!(all(&mut rig, "after inserts"), [true; 6]);
+
+        // Actor opens and closes move no stamp: only the channel's own probe
+        // can change, and the others keep hitting.
+        rig.sink().on_actor_close(6, NetworkGuid(77), false);
+        let after_close = all(&mut rig, "close");
+        assert!(after_close[by_arch] && after_close[class_known] && after_close[obj_unknown]);
+        rig.sink().on_actor_open(&channel_open(6, 77, 8));
+        let after_open = all(&mut rig, "reopen with an archetype");
+        assert!(after_open[by_arch] && after_open[class_known] && after_open[arch_unknown]);
+        assert_eq!(all(&mut rig, "after open").len(), 6);
+        rig.sink().on_actor_close(5, NetworkGuid(42), true);
+        rig.sink().on_actor_open(&channel_open(5, 77, 0));
+        all(&mut rig, "channel reused by another actor");
+
+        // Rewriting a known GUID's path or outer invalidates everything.
+        rig.sink()
+            .register_path(9, "/Game/Effects/Other", NetworkGuid(0));
+        assert_eq!(
+            all(&mut rig, "mutated outer path"),
+            [false; 6],
+            "a mutation must discard the whole memo"
+        );
+        rig.sink()
+            .register_path(8, "Default__Smoke_C", NetworkGuid(0));
+        assert_eq!(all(&mut rig, "mutated outer link"), [false; 6]);
+
+        // A schema change discards it too, and a group declared late is found.
+        assert_eq!(all(&mut rig, "settled"), [true; 6]);
+        rig.cache
+            .add_export_group(vrf_schema::NetFieldExportGroup::new(
+                "/Game/Effects/Other.Smoke_C".to_owned(),
+                2,
+                4,
+            ));
+        assert_eq!(all(&mut rig, "schema update"), [false; 6]);
+        rig.cache.set_net_guid_path(90, "SomeStaticProp", None);
+        all(&mut rig, "actor guid path inserted");
     }
 }

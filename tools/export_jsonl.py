@@ -172,16 +172,18 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                 # the exact selected flat schema rather than exporting extras.
                 if batch.schema.names != names:
                     raise ValueError("Parquet batch columns differ from the selected schema")
-                arrays = [batch.column(index) for index in range(len(names))]
+                # One to_pylist() per column replaces a scalar object per cell;
+                # the batch is already bounded by batch_size rows.
+                columns_py = [batch.column(index).to_pylist() for index in range(len(names))]
                 for offset in range(batch.num_rows):
                     values = {
-                        name: encoded_value(array[offset].as_py(), encoding,
+                        name: encoded_value(column[offset], encoding,
                                             row=rows, column=name)
-                        for name, array, encoding in zip(names, arrays, encodings)
+                        for name, column, encoding in zip(names, columns_py, encodings)
                     }
                     write_line(handle, {"type": "row", "values": values})
                     rows += 1
-                del arrays, batch
+                del columns_py, batch
             if rows != expected_rows:
                 raise ValueError("decoded row count differs from Parquet metadata")
 

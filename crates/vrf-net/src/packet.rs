@@ -106,10 +106,14 @@ impl RawPacketReader {
         };
 
         while !reader.at_end() {
-            let Ok(mut header) = self.parse_bunch_header(&mut reader, packet_id) else {
+            let mut header = RawBunchHeader {
+                packet_id,
+                ..Default::default()
+            };
+            if self.parse_bunch_header(&mut reader, &mut header).is_err() {
                 result.is_malformed = true;
                 return result;
-            };
+            }
             if header.has_channel_limit_error {
                 result.channel_limit_count += 1;
             }
@@ -163,16 +167,16 @@ impl RawPacketReader {
     /// | PayloadBitCount    : SerializedInt(16384)                    |
     /// +--------------------------------------------------------------+
     /// ```
+    ///
+    /// Fills the caller's `header` (`packet_id` already set) rather than
+    /// returning one: returned by value, its flag bytes were stored singly and
+    /// re-read as one wide load, a store-forwarding stall that was ~1% of
+    /// `validate`'s main-thread samples.
     fn parse_bunch_header(
         &mut self,
         reader: &mut BitReader<'_>,
-        packet_id: i32,
-    ) -> Result<RawBunchHeader> {
-        let mut header = RawBunchHeader {
-            packet_id,
-            ..Default::default()
-        };
-
+        header: &mut RawBunchHeader,
+    ) -> Result<()> {
         let b_control = reader.read_bit()?;
         if b_control {
             header.b_open = reader.read_bit()?;
@@ -206,7 +210,7 @@ impl RawPacketReader {
                 None => 1,
             };
         } else if header.b_partial {
-            header.ch_sequence = packet_id;
+            header.ch_sequence = header.packet_id;
         }
 
         // Always present after bPartial: its position is corpus-verified,
@@ -238,7 +242,7 @@ impl RawPacketReader {
             }
         }
 
-        Ok(header)
+        Ok(())
     }
 
     /// Track partial bunch state across fragments; advisory, see
@@ -470,8 +474,12 @@ mod tests {
         {
             let mut bits = BitReader::with_bit_len(bytes, 31).unwrap();
             let mut packet_reader = RawPacketReader::new();
-            let header = packet_reader
-                .parse_bunch_header(&mut bits, packet_id)
+            let mut header = RawBunchHeader {
+                packet_id,
+                ..Default::default()
+            };
+            packet_reader
+                .parse_bunch_header(&mut bits, &mut header)
                 .unwrap();
             assert!(header.b_partial);
             assert_eq!(header.b_partial_initial, initial);

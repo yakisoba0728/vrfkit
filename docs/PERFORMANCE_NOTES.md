@@ -318,3 +318,89 @@ payload bytes (the pool would approach one entry per row), and an arena would
 have to travel with the rows to the writer thread; bounding the writer's
 buffer (`writer::MAX_BUFFERED_ROWS`) had already cut the live payload vectors
 from ~390,000 to ~90,000.
+
+## Tier-1 hot-path pass and rejected experiments (0.8.2)
+
+Measured on Windows 11 (Ryzen 7 8845HS, 8C/16T) with Rust 1.86.0 (`--release
+--locked`) using `tools/benchmark_resources.py` (1 warmup + 7 interleaved pairs
+on `02d4d478`, 1 warmup + 5 pairs on `11.06`/`13.11`/`china-13.11`) against the
+published `v0.8.1` release binary. Every kept change preserves 100%
+byte-identical Parquet SHA-256 digests and manifest values across all 6 main
+and 7 checkpoint tables (plus a 24-build cross-check from 11.06 through 13.10).
+
+### Kept (main-thread Rust and Python tools)
+
+- **Per-handle `FieldPlan` / `ParamPlan` memo** (`crates/vrfkit/src/sink/field_names.rs`):
+  caches per-handle pooled names, `GroupHashState`, RPC param-group resolution
+  (replacing `RpcParamGroupMemo`), and route classification behind the existing
+  schema stamp plus live name/checksum verification, with a last-key fast path
+  in `FieldNameMemo::group`.
+- **`BlockPathMemo` refinement** (`crates/vrfkit/src/sink/paths.rs`,
+  `crates/vrf-schema/src/cache.rs`): adds the channel archetype to `BlockKey`
+  (removing `resolution_generation` clears), splits `NetGuidCache` tracking
+  into insert vs mutate generations (so new GUIDs invalidate only missing-GUID
+  observations), and caches `GroupHashState` in `Resolution`. On `02d4d478`,
+  memo hits rose from 73.8% to 84.2% and whole-memo clears fell from 6,634 to
+  155.
+- **Per-replay route plan and borrowed `ExportStats`** (`crates/vrfkit/src/pass.rs`,
+  `crates/vrfkit/src/sink/mod.rs`): resolves `ArrayRoutePlan` once per replay
+  instead of per packet and lends `&mut ExportStats` instead of zeroing and
+  swapping stats twice per packet.
+- **Bit reader and packet/movement hot paths** (`crates/vrf-bitio/src/lib.rs`,
+  `crates/vrf-net/src/packet.rs`, `crates/vrf-movement/src/moves.rs`): 64-bit
+  register fast path for `read_int_packed` when >=40 bits remain (keeping the
+  byte loop near EOF for exact `Eof { requested: 8 }` semantics), shifted
+  last-word load in `load_u64_padded`, `#[inline]` on `copy_bits_to`,
+  `#[inline(always)]` on `parse_single_move` and `read_quantized_vector`, and
+  in-place `parse_bunch_header` fill into the caller's header.
+- **Adjacent S-box fusion** (`crates/vrf-transform/src/helpers.rs`, `lib.rs`):
+  fuses adjacent `sbox` steps into one 256-byte compile-time table on 11.06 and
+  13.08 (-1.1% on 11.06 `validate`, zero cost on builds without adjacent S-box
+  steps).
+- **Degenerate failure-line formatting cap** (`crates/vrfkit/src/sink/stream.rs`):
+  skips `format!` once the 32-entry failure list is full.
+- **Python tooling** (`tools/export_jsonl.py`, `tools/verify_build_corpus.py`,
+  `tools/benchmark_resources.py`): batch `column.to_pylist()` cut `export_jsonl.py`
+  median wall time on `02d4d478` `fields.parquet` (559.6 MB JSONL, 5 alternating
+  pairs) from 27.75 s to 19.91 s (-28.3%, SHA-256 identical); `ProgressThrottle`
+  bounds `progress.json` rewrites to every 2 s / 25 replays plus final write;
+  Windows `GetProcessTimes` + `K32GetProcessMemoryInfo` supplies real CPU and
+  peak working-set metrics in `benchmark_resources.py`.
+
+Paired medians vs published `v0.8.1` (all exports byte-identical):
+
+| Workload | `v0.8.1` wall | New wall | Delta | CPU delta | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `13.01` `02d4d478` `validate` | 635.8 ms | 540.3 ms | -15.0% | -11.1% | 30.3 -> 31.0 MiB |
+| `13.01` `02d4d478` `export` | 773.4 ms | 675.9 ms | -12.6% | -9.3% | 62.4 -> 65.1 MiB |
+| `13.01` `02d4d478` `export --checkpoints` | 793.2 ms | 687.3 ms | -13.4% | -2.7% | 101.0 -> 103.7 MiB |
+| `13.01` `02d4d478` `export --low-resource` | 1623.3 ms | 1518.0 ms | -6.5% | -5.8% | 47.5 -> 47.3 MiB |
+| `13.01` `02d4d478` `export --checkpoints --low-resource` | 1936.2 ms | 1836.0 ms | -5.2% | -4.9% | 63.1 -> 62.9 MiB |
+| `11.06` `sample-1` `export --checkpoints` | 890.3 ms | 786.1 ms | -11.7% | -4.6% | 97.8 -> 100.0 MiB |
+| `13.11` largest `export --checkpoints` | 1390.6 ms | 1221.7 ms | -12.1% | -4.1% | 114.0 -> 113.5 MiB |
+| `china-13.11` largest `export --checkpoints` | 1037.7 ms | 914.3 ms | -11.9% | -7.2% | 108.6 -> 112.6 MiB |
+
+### Measured and rejected (kept out of the tree)
+
+- **Single-pass AoS-to-Arrow `fields` batch builder (F1):** byte-identical,
+  but measured neutral (1758 -> 1760 ms `--low-resource`, 824 -> 827 ms default
+  on `02d4d478`). An 8,192-row batch already fits in L2 cache and ~60% of
+  `build_batch` is dictionary hashing (`field_name`, `value_str`, `group_path`).
+- **Bulk `TableWriter::push_rows` drain copy elimination (E):** byte-identical,
+  but within run-to-run noise (839 -> 836 ms default over 21 pairs; 1823 -> 1798
+  ms serial over 15 pairs). Writer threads already keep up with the main thread
+  (only ~13 ms lag on `fields` at publish).
+- **Per-column parallel row-group encoding (F2):** ceiling is the ~13 ms
+  `fields` writer tail while buffering a full 128 Ki-row group and spawning
+  extra threads.
+- **Tier-2 Parquet writer knobs (7 interleaved repeats rewriting `02d4d478`
+  `fields` and `movement` with parquet 59):** `zstd` level 1 is already the
+  fastest valid zstd level (`1..=22`); `zstd2`/`zstd3` saved <=3.4% bytes at
+  1.12x-1.55x writer time; `snappy` and `uncompressed` inflated file size by
+  +52-57% and +310-340%; `stats=None`, page-limit, row-group-size, and
+  dictionary overrides gave <=5% on one non-critical thread. None justifies
+  breaking baselines.
+- **Speculative inlining (`load_u64_padded` +4.2% worse, `FieldNameMemo::group`
+  +0.4%, `read_component_header` / `resolve_field_info` / `push_field` /
+  `copy_raw_bits` / `read_content_block_header` within +/-0.2% noise):**
+  reverted.

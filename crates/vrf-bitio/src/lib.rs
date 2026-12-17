@@ -29,6 +29,8 @@ use core::fmt;
 /// Five 7-bit chunks cover a `u32` (35 bits); a sixth means a malformed stream.
 const MAX_INT_PACKED_BYTES: u32 = 5;
 
+/// Bits of a longest packed integer: the window the register path needs.
+const INT_PACKED_REGISTER_BITS: u64 = 8 * MAX_INT_PACKED_BYTES as u64;
 const LAST_INT_PACKED_SHIFT: u32 = 7 * (MAX_INT_PACKED_BYTES - 1);
 
 /// The final chunk's largest legal payload: at shift 28 a `u32` has 4 bits left.
@@ -341,6 +343,54 @@ impl<'a> BitReader<'a> {
     /// runaway wins (docs/PERFORMANCE_NOTES.md#read_int_packed-peeling-the-overflow-check).
     #[inline]
     pub fn read_int_packed(&mut self) -> Result<u32> {
+        if self.bits_remaining() >= INT_PACKED_REGISTER_BITS {
+            return self.int_packed_in_register();
+        }
+        self.read_int_packed_bytewise()
+    }
+
+    /// [`Self::read_int_packed`] with all five possible bytes in the window:
+    /// one load, the position advanced once, and the same value, error and
+    /// final position as the byte loop. `load_u64` holds at least 57 bits after
+    /// the shift, and the window guarantees the 40 used are real stream bits.
+    #[inline]
+    fn int_packed_in_register(&mut self) -> Result<u32> {
+        let start = self.pos;
+        let abs = self.start_bit + start;
+        let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
+        // Byte k holds its continuation bit at bit 8k and 7 payload bits above.
+        let more = !word & 0x0101_0101;
+        if more != 0 {
+            // First byte whose continuation bit is clear: 1..=4 bytes, none is
+            // the fifth chunk, so nothing can overflow.
+            let bytes = (more.trailing_zeros() >> 3) + 1;
+            let payload = ((word >> 1) & 0x7F)
+                | ((word >> 2) & (0x7F << 7))
+                | ((word >> 3) & (0x7F << 14))
+                | ((word >> 4) & (0x7F << 21));
+            self.pos = start + u64::from(bytes) * 8;
+            return Ok((payload & ((1u64 << (7 * bytes)) - 1)) as u32);
+        }
+        self.pos = start + INT_PACKED_REGISTER_BITS;
+        let last = (word >> 32) as u8;
+        if last & 1 != 0 {
+            return Err(BitError::MalformedIntPacked { position: start });
+        }
+        let chunk = u32::from(last >> 1);
+        if chunk > LAST_INT_PACKED_MAX {
+            return Err(BitError::IntPackedOverflow { position: start });
+        }
+        let low = ((word >> 1) & 0x7F)
+            | ((word >> 2) & (0x7F << 7))
+            | ((word >> 3) & (0x7F << 14))
+            | ((word >> 4) & (0x7F << 21));
+        Ok(low as u32 | (chunk << LAST_INT_PACKED_SHIFT))
+    }
+
+    /// The byte loop: the only path within five bytes of the end, where its
+    /// `Eof { requested: 8 }` and the partly advanced position are what
+    /// callers classify.
+    fn read_int_packed_bytewise(&mut self) -> Result<u32> {
         let start = self.pos;
         let mut value: u32 = 0;
         let mut shift: u32 = 0;
@@ -397,7 +447,9 @@ impl<'a> BitReader<'a> {
     /// arithmetic: do not restyle it.
     /// A zero `scale` returns [`BitError::InvalidVectorScale`] before reading
     /// the header, even if that header would select an unscaled encoding.
-    #[inline]
+    /// Always inlined: out of line, the `Result` of three `f64`s came back
+    /// through memory (`validate` -1.3% with it inlined).
+    #[inline(always)]
     pub fn read_quantized_vector(&mut self, scale: u32) -> Result<[f64; 3]> {
         if scale == 0 {
             return Err(BitError::InvalidVectorScale { scale });
@@ -514,7 +566,9 @@ impl<'a> BitReader<'a> {
 
     /// Copy `count` bits into `dst`, LSB-first, and advance past them. The final
     /// byte's padding is zero-filled: vrf-net reuses one buffer across blocks and
-    /// hands the final byte on whole.
+    /// hands the final byte on whole. `#[inline]`: `validate` -1.2% with its
+    /// three callers inlined.
+    #[inline]
     pub fn copy_bits_to(&mut self, dst: &mut [u8], count: u64) -> Result<()> {
         if (dst.len() as u64) < count.div_ceil(8) {
             return Err(BitError::InvalidBitLength {
@@ -596,15 +650,31 @@ impl<'a> BitReader<'a> {
 
 /// [`BitReader::load_u64`] with fewer than 8 bytes left. It takes the slice so the
 /// reader is never address-taken: docs/PERFORMANCE_NOTES.md#cold-path-builders-stay-free-functions.
-#[cold]
+///
+/// Not `#[cold]`: a block's reads in its last word all come here, and the
+/// memcpy this replaced was ~5% of `validate`'s main-thread samples on the
+/// reference replay. The last eight bytes of `data` shifted down are the bytes
+/// from `byte` on with zeros above, one load and no copy; only a slice shorter
+/// than a word is assembled bytewise.
 #[inline(never)]
 fn load_u64_padded(data: &[u8], byte: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    if let Some(tail) = data.get(byte..) {
-        let n = tail.len().min(8);
-        buf[..n].copy_from_slice(&tail[..n]);
+    debug_assert!(byte + 8 > data.len(), "the caller found a whole word");
+    let Some(last) = data.last_chunk::<8>() else {
+        return data
+            .get(byte..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .fold(0, |word, (i, &b)| word | u64::from(b) << (8 * i));
+    };
+    // `byte` is past `data.len() - 8` here, so the shift is at least 8; it
+    // reaches 64 only when no byte is left.
+    let shift = byte.saturating_sub(data.len() - 8).saturating_mul(8);
+    if shift >= 64 {
+        0
+    } else {
+        u64::from_le_bytes(*last) >> shift
     }
-    u64::from_le_bytes(buf)
 }
 
 /// The low `count` bits set, `count` in `1..=64`: a right shift is defined at 64,
@@ -851,6 +921,215 @@ mod tests {
         let mut r = BitReader::new(&data);
         assert_eq!(r.read_int_packed().unwrap(), u32::MAX);
         assert_eq!(r.position(), 40);
+    }
+
+    /// The byte loop as it was before the register path, written out
+    /// independently of the production one.
+    fn reference_int_packed(r: &mut BitReader<'_>) -> Result<u32> {
+        let start = r.position();
+        let mut value = 0u32;
+        for i in 0..5u32 {
+            let byte = r.read_bits(8)? as u8;
+            if i == 4 {
+                if byte & 1 != 0 {
+                    return Err(BitError::MalformedIntPacked { position: start });
+                }
+                if u32::from(byte >> 1) > 15 {
+                    return Err(BitError::IntPackedOverflow { position: start });
+                }
+                return Ok(value | (u32::from(byte >> 1) << 28));
+            }
+            value |= u32::from(byte >> 1) << (7 * i);
+            if byte & 1 == 0 {
+                return Ok(value);
+            }
+        }
+        unreachable!()
+    }
+
+    /// Write `count` low bits of `value` LSB-first at absolute bit `at`.
+    fn put_bits(buf: &mut [u8], at: u64, value: u64, count: u32) {
+        for i in 0..count {
+            if (value >> i) & 1 != 0 {
+                let abs = at + u64::from(i);
+                buf[(abs >> 3) as usize] |= 1 << (abs & 7);
+            }
+        }
+    }
+
+    /// `value` as Unreal writes it: 7-bit chunks, continuation bit first.
+    fn encode_int_packed(value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = value;
+        loop {
+            let chunk = (rest & 0x7F) as u8;
+            rest >>= 7;
+            out.push((chunk << 1) | u8::from(rest != 0));
+            if rest == 0 {
+                return out;
+            }
+        }
+    }
+
+    /// Both readers must agree on result and final position.
+    #[track_caller]
+    fn assert_int_packed_matches(data: &[u8], skip: u64, bit_len: u64) {
+        let mut fast = BitReader::with_bit_len(data, bit_len).unwrap();
+        fast.skip_bits(skip).unwrap();
+        let mut slow = fast.clone();
+        let got = fast.read_int_packed();
+        let want = reference_int_packed(&mut slow);
+        assert_eq!(got, want, "{data:02x?} skip {skip} len {bit_len}");
+        assert_eq!(
+            fast.position(),
+            slow.position(),
+            "{data:02x?} skip {skip} len {bit_len}"
+        );
+    }
+
+    #[test]
+    fn int_packed_register_path_decodes_every_length_at_every_bit_offset() {
+        let values = [
+            0u32,
+            1,
+            63,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            2_097_151,
+            2_097_152,
+            268_435_455,
+            268_435_456,
+            0x7FFF_FFFF,
+            u32::MAX,
+        ];
+        for value in values {
+            let encoded = encode_int_packed(value);
+            let expect_len = match value {
+                0..=127 => 1,
+                128..=16_383 => 2,
+                16_384..=2_097_151 => 3,
+                2_097_152..=268_435_455 => 4,
+                _ => 5,
+            };
+            assert_eq!(encoded.len(), expect_len, "{value}");
+            for offset in 0..8u64 {
+                // Trailing zeros up to 8 bytes: from "exactly the varint" to
+                // plenty past it, so both sides of the 40-bit threshold run.
+                for tail in 0..=8usize {
+                    let bits = encoded.len() * 8;
+                    let mut buf = vec![0u8; (offset as usize + bits).div_ceil(8) + tail];
+                    for (i, byte) in encoded.iter().enumerate() {
+                        put_bits(&mut buf, offset + 8 * i as u64, u64::from(*byte), 8);
+                    }
+                    let full = buf.len() as u64 * 8;
+                    let mut r = BitReader::new(&buf);
+                    r.skip_bits(offset).unwrap();
+                    assert_eq!(r.read_int_packed(), Ok(value), "{value} @{offset}");
+                    assert_eq!(r.position(), offset + bits as u64, "{value} @{offset}");
+                    assert_int_packed_matches(&buf, offset, full);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int_packed_register_path_is_exact_at_every_truncation() {
+        // Every window length around the 40-bit threshold, for varints of all
+        // five lengths and every bit offset: EOF must still be `requested: 8`
+        // at the byte that is missing, with the bytes before it consumed.
+        for value in [5u32, 300, 70_000, 20_000_000, u32::MAX] {
+            let encoded = encode_int_packed(value);
+            for offset in 0..8u64 {
+                let mut buf = vec![0u8; (offset as usize + encoded.len() * 8).div_ceil(8) + 8];
+                for (i, byte) in encoded.iter().enumerate() {
+                    put_bits(&mut buf, offset + 8 * i as u64, u64::from(*byte), 8);
+                }
+                for bit_len in offset..=buf.len() as u64 * 8 {
+                    assert_int_packed_matches(&buf, offset, bit_len);
+                }
+            }
+        }
+        let mut r = BitReader::with_bit_len(&[0xFF; 8], 36).unwrap();
+        assert_eq!(
+            r.read_int_packed(),
+            Err(BitError::Eof {
+                position: 32,
+                length: 36,
+                requested: 8
+            })
+        );
+    }
+
+    #[test]
+    fn int_packed_register_path_keeps_malformed_and_overflow_errors() {
+        for offset in 0..8u64 {
+            for (tail, want) in [
+                (
+                    0x20u8,
+                    Some(BitError::IntPackedOverflow { position: offset }),
+                ),
+                (
+                    0x21,
+                    Some(BitError::MalformedIntPacked { position: offset }),
+                ),
+                (
+                    0xFF,
+                    Some(BitError::MalformedIntPacked { position: offset }),
+                ),
+                (0x1E, None),
+                (
+                    0x1F,
+                    Some(BitError::MalformedIntPacked { position: offset }),
+                ),
+            ] {
+                let mut buf = vec![0u8; 8];
+                for i in 0..4u64 {
+                    put_bits(&mut buf, offset + 8 * i, 0x01, 8);
+                }
+                put_bits(&mut buf, offset + 32, u64::from(tail), 8);
+                let mut r = BitReader::new(&buf);
+                r.skip_bits(offset).unwrap();
+                let got = r.read_int_packed();
+                match want {
+                    Some(err) => assert_eq!(got, Err(err), "tail {tail:#x} @{offset}"),
+                    None => assert_eq!(got, Ok(15 << 28), "tail {tail:#x} @{offset}"),
+                }
+                assert_eq!(r.position(), offset + 40, "tail {tail:#x} @{offset}");
+                assert_int_packed_matches(&buf, offset, 64);
+            }
+        }
+    }
+
+    #[test]
+    fn int_packed_register_path_matches_the_byte_loop_on_arbitrary_bytes() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4_000 {
+            let len = (next() % 14) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Bias toward long continuation runs, which reach the fifth byte.
+            if next() % 2 == 0 {
+                for byte in &mut buf {
+                    *byte |= 1;
+                }
+            }
+            let full = buf.len() as u64 * 8;
+            for offset in 0..8u64.min(full) {
+                for bit_len in [full, full.saturating_sub(3), offset + 39, offset + 40] {
+                    if (offset..=full).contains(&bit_len) {
+                        assert_int_packed_matches(&buf, offset, bit_len);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

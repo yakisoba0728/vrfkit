@@ -1276,7 +1276,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-948 Rust tests (Windows), 947 Rust tests (non-Windows), and 1409 Python tests.
+960 Rust tests (Windows), 959 Rust tests (non-Windows), and 1416 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

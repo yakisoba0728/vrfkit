@@ -229,6 +229,10 @@ macro_rules! step {
     (u64 $v:ident $s:ident sbox) => { substitute_bytes_u64($v, &SBOX_64) };
     (u32 $v:ident $s:ident sbox) => { substitute_bytes_u32($v, &SBOX_32) };
     (u8 $v:ident $s:ident sbox) => { SBOX_8[$v as usize] };
+    // Two consecutive `sbox` steps, as one lookup in the composed table.
+    (u64 $v:ident $s:ident sbox2) => { substitute_bytes_u64($v, &SBOX_64_TWICE) };
+    (u32 $v:ident $s:ident sbox2) => { substitute_bytes_u32($v, &SBOX_32_TWICE) };
+    (u8 $v:ident $s:ident sbox2) => { SBOX_8_TWICE[$v as usize] };
 }
 
 /// Emits one `versions` struct per build, [`TransformVersion`],
@@ -303,8 +307,9 @@ macro_rules! transforms {
 }
 
 // variant, struct, build, SEED_ADDEND, INIT_A_OFFSET (negative: subtracted): steps
+// `sbox2` is two adjacent `sbox` steps (`validate` of 11.06 -1.1%); a lone one stays `sbox`.
 transforms! {
-    V1106 V11_06 "11.06" 0x3325_e3bd  0x3d: add 8, sbox, xor 6, sbox, sbox, rev, swap;
+    V1106 V11_06 "11.06" 0x3325_e3bd  0x3d: add 8, sbox, xor 6, sbox2, rev, swap;
     V1107 V11_07 "11.07" 0x17b0_77d3 -0x2d: xor 8, sbox, rev, not, swap, xor 1;
     V1108 V11_08 "11.08" 0xacf2_cdff -0x01: not, rotr 7, rotl 6, rotl 5, sub 2, swap;
     V1109 V11_09 "11.09" 0x12cf_14e5 -0x1b: sbox, xor 7, xor 6, swap, rotl 3, swap, xor 1;
@@ -328,7 +333,7 @@ transforms! {
     V1304 V13_04 "13.04" 0x076d_c658 -0x28: rotr 7, xor 6, sub 5, swap, add 3, add 2, rotl 1;
     V1305 V13_05 "13.05" 0x48c2_6613  0x13: xor 8, sub 7, rotl 6, sub 5, xor 4, xor 3, rotl 2, rotl 1;
     V1306 V13_06 "13.06" 0xe974_593c  0x3c: swap, xor 7, swap, rev, sbox, not, add 2, sbox;
-    V1308 V13_08 "13.08" 0x3c17_a9fa -0x06: add 8, rev, rotl 6, sbox, rotr 4, sbox, sbox, rev;
+    V1308 V13_08 "13.08" 0x3c17_a9fa -0x06: add 8, rev, rotl 6, sbox, rotr 4, sbox2, rev;
     V1309 V13_09 "13.09" 0x7e8c_b50f  0x0f: add 8, add 7, sbox, sub 5, swap, sub 3, sbox, rev;
     V1310 V13_10 "13.10" 0x2c24_9eb3  0x33: sub 8, not, rotl 6, swap, xor 3, not, sub 1;
     V1311 V13_11 "13.11" 0x1a9c_e28d  0x0d: swap, rotl 6, rotl 5, sub 4, rotl 3, swap;
