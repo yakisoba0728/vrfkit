@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
 
 from atomic_io import atomic_write_text, sha256_file
@@ -253,6 +254,23 @@ def summarize(rows):
     return dict(sorted(builds.items()))
 
 
+class ProgressThrottle:
+    """Decide when summarize(rows) is worth rewriting: re-summarizing after
+    every replay is quadratic over a corpus. The first replay, then at most
+    every `seconds` or `rows` completions; the caller writes the final file."""
+
+    def __init__(self, seconds: float = 2.0, rows: int = 25, clock=time.monotonic):
+        self.seconds, self.rows, self.clock = seconds, rows, clock
+        self.written, self.last_time = 0, None
+
+    def due(self, completed: int) -> bool:
+        return (self.last_time is None or completed - self.written >= self.rows
+                or self.clock() - self.last_time >= self.seconds)
+
+    def wrote(self, completed: int) -> None:
+        self.written, self.last_time = completed, self.clock()
+
+
 def _new_path(parser, path):
     # Check the canonical name too: missing/../existing can fail exists()
     # until the parent is created, then alias a replay or the executable.
@@ -321,16 +339,26 @@ def main(argv=None):
                   "duplicates": len(files)-len(unique),
                   "corpus_sha256": hashlib.sha256("\n".join(sorted(unique)).encode()).hexdigest()}
     rows = []
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(),
-                             specifications, args.strict_guid_case)
-                 for entry in sorted(unique.items())]
-        for task in as_completed(tasks):
-            row = task.result()
-            rows.append(row)
-            if len(rows) % 10 == 0 or len(rows) == len(unique):
-                print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
-            atomic_write_text(args.work_dir / "progress.json", json.dumps(summarize(rows), indent=2) + "\n")
+    progress = ProgressThrottle()
+    progress_path = args.work_dir / "progress.json"
+    try:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            tasks = [pool.submit(audit_one, entry, args.exe.resolve(), args.work_dir.resolve(),
+                                 specifications, args.strict_guid_case)
+                     for entry in sorted(unique.items())]
+            for task in as_completed(tasks):
+                row = task.result()
+                rows.append(row)
+                if len(rows) % 10 == 0 or len(rows) == len(unique):
+                    print(f"{len(rows)}/{len(unique)} checked; {sum(bool(r['failures']) for r in rows)} failed", flush=True)
+                if progress.due(len(rows)):
+                    atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
+                    progress.wrote(len(rows))
+    finally:
+        # Throttled writes can leave the file behind the last completed
+        # replay; a finished or aborted sweep must never leave it stale.
+        if rows and progress.written != len(rows):
+            atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
     changed = sha256_file(args.exe) != exe_hash
     builds = summarize(rows)
     build_errors = [f"{branch}: no observed checkpoint decoding"

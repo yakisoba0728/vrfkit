@@ -13,6 +13,10 @@ from support import TempDirTestCase
 import benchmark_resources as bench
 import summary_counters as sc
 
+# A Windows venv's python.exe is a launcher that starts the real interpreter as a
+# child, and only the launcher's own process is measured: use the interpreter itself.
+MEASURED_PYTHON = sys._base_executable if sys.platform == "win32" else sys.executable
+
 
 def valid_manifest(checkpoints=False):
     def scope():
@@ -61,6 +65,47 @@ class MeasurementTests(TempDirTestCase):
         self.assertIsNone(bench.resource_metrics(usage, 2.0, "Unknown")["peak_rss_bytes"])
         self.assertTrue(all(v is None for v in bench.resource_metrics(None, 2.0, "Windows").values()))
 
+    def test_windows_usage_is_bytes_with_unmeasured_block_io_and_zero_peak_is_null(self):
+        usage = SimpleNamespace(ru_utime=1.5, ru_stime=0.5, ru_maxrss=123456,
+                                ru_inblock=None, ru_oublock=None)
+        values = bench.resource_metrics(usage, 4.0, "Windows")
+        self.assertEqual((values["peak_rss_bytes"], values["cpu_total_seconds"],
+                          values["cpu_utilization_percent"]), (123456, 2.0, 50.0))
+        self.assertIsNone(values["io_input_blocks"])
+        self.assertIsNone(values["io_output_blocks"])
+        bench.validate_measurements({"wall_seconds": 4.0, **values})
+        usage.ru_maxrss = 0
+        self.assertIsNone(bench.resource_metrics(usage, 4.0, "Windows")["peak_rss_bytes"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 process accounting")
+    def test_windows_worker_measures_positive_cpu_and_peak_working_set(self):
+        code = ("x=bytearray(b'x')*(48*1024*1024)\n"
+                "import time\nend=time.perf_counter()+0.3\n"
+                "while time.perf_counter()<end: sum(range(1000))\n")
+        result = bench.run_worker([MEASURED_PYTHON, "-c", code], self.tmp(), 30)
+        values = result["measurements"]
+        self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
+        self.assertGreater(values["cpu_user_seconds"] + values["cpu_system_seconds"], 0.1)
+        self.assertAlmostEqual(values["cpu_total_seconds"],
+                               values["cpu_user_seconds"] + values["cpu_system_seconds"])
+        self.assertGreater(values["cpu_utilization_percent"], 0)
+        self.assertGreater(values["peak_rss_bytes"], 48 * 1024 * 1024)
+        self.assertIsNone(values["io_input_blocks"])
+        self.assertIsNone(values["io_output_blocks"])
+        bench.validate_measurements(values)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 process accounting")
+    def test_windows_measurement_failure_is_null_not_zero(self):
+        self.assertIsNone(bench.windows_usage(SimpleNamespace(_handle=0)))
+        for failure in (OSError("denied"), AttributeError("no handle")):
+            with self.subTest(failure=failure), mock.patch.object(bench, "windows_usage", side_effect=failure):
+                result = bench.measure([MEASURED_PYTHON, "-c", "pass"], self.tmp() / "p.log", 30)
+            self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
+            values = result["measurements"]
+            self.assertGreater(values["wall_seconds"], 0)
+            self.assertTrue(all(values[key] is None for key in bench.resource_metrics(None, 1.0, "Windows")))
+            bench.validate_measurements(values)
+
     def test_worker_captures_private_output_and_process_failure(self):
         directory = self.tmp()
         result = bench.run_worker([sys.executable, "-c", "print('PRIVATE'); raise SystemExit(7)"], directory, 10)
@@ -81,8 +126,8 @@ class MeasurementTests(TempDirTestCase):
         self.assertIsNone(result["exit_code"])
 
     def test_worker_rss_is_not_a_previous_childs_high_water_mark(self):
-        high = bench.run_worker([sys.executable, "-c", "x=bytearray(64*1024*1024); print(len(x))"], self.tmp(), 10)
-        low = bench.run_worker([sys.executable, "-c", "print('small')"], self.tmp(), 10)
+        high = bench.run_worker([MEASURED_PYTHON, "-c", "x=bytearray(b'x')*(64*1024*1024); print(len(x))"], self.tmp(), 10)
+        low = bench.run_worker([MEASURED_PYTHON, "-c", "print('small')"], self.tmp(), 10)
         high_rss, low_rss = (x["measurements"]["peak_rss_bytes"] for x in (high, low))
         if high_rss is not None and low_rss is not None:
             self.assertGreater(high_rss - low_rss, 32 * 1024 * 1024)
