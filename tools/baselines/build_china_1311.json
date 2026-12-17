@@ -1,0 +1,60 @@
+{
+ "corpus": "%LOCALAPPDATA%\\vrfkit\\baseline-corpora\\build_china_1311",
+ "branches": {
+  "++Ares-Core+release-china-13.11": 5
+ },
+ "totals": {
+  "blocks": 2400659,
+  "fields": 1792484,
+  "rpcs": 1307555,
+  "malformed": 0,
+  "skipped": 44659249
+ },
+ "per_file": {
+  "311f7853-4db8-433b-8fd5-ab79249cb78e.vrf": {
+   "branch": "++Ares-Core+release-china-13.11",
+   "rate": "100.000000",
+   "blocks": 194937,
+   "fields": 143026,
+   "rpcs": 108178,
+   "malformed": 0,
+   "skipped": 7182803
+  },
+  "5eb08d3f-ce22-4d5a-822b-69a8de6ee253.vrf": {
+   "branch": "++Ares-Core+release-china-13.11",
+   "rate": "100.000000",
+   "blocks": 606101,
+   "fields": 449269,
+   "rpcs": 323987,
+   "malformed": 0,
+   "skipped": 5756433
+  },
+  "919965f1-b47b-41ea-9490-ac1194c30ac5.vrf": {
+   "branch": "++Ares-Core+release-china-13.11",
+   "rate": "100.000000",
+   "blocks": 648228,
+   "fields": 489045,
+   "rpcs": 342863,
+   "malformed": 0,
+   "skipped": 24251648
+  },
+  "950915e9-849a-4633-941c-e47a55b15fd4.vrf": {
+   "branch": "++Ares-Core+release-china-13.11",
+   "rate": "100.000000",
+   "blocks": 790244,
+   "fields": 585412,
+   "rpcs": 441218,
+   "malformed": 0,
+   "skipped": 5795926
+  },
+  "cbc6729f-5f9b-4cc1-a717-454a5c2af6c1.vrf": {
+   "branch": "++Ares-Core+release-china-13.11",
+   "rate": "100.000000",
+   "blocks": 161149,
+   "fields": 125732,
+   "rpcs": 91309,
+   "malformed": 0,
+   "skipped": 1672439
+  }
+ }
+}

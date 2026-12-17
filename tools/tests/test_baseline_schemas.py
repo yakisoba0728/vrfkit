@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 
@@ -79,6 +80,30 @@ class BaselineSchemaTests(TempDirTestCase):
 
     def test_every_metrics_build_has_a_corpus_baseline(self):
         self.assertLessEqual(set(schemas.BUILDS), set(schemas.CORPUS_BUILDS))
+
+    def test_regional_builds_name_their_baseline_and_branch(self):
+        self.assertEqual(schemas.corpus_baseline_name("13.11"), "build_1311.json")
+        self.assertEqual(schemas.corpus_baseline_name("china-13.11"), "build_china_1311.json")
+        self.assertEqual(schemas.CORPUS_BASELINES["china-13.11"], "build_china_1311.json")
+        self.assertIn("build_china_1311.json", schemas.KNOWN_BASELINES)
+        china = json.loads((schemas.BASELINES / "build_china_1311.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(china["branches"]), ["++Ares-Core+release-china-13.11"])
+
+    def test_every_registered_build_has_a_corpus_baseline(self):
+        lib = (schemas.REPO / "crates" / "vrf-transform" / "src" / "lib.rs").read_text(encoding="utf-8")
+        registered = re.findall(r'^\s+V\w+ \w+ "([^"]+)" 0x', lib, re.MULTILINE)
+        self.assertGreater(len(registered), 28, registered)
+        self.assertEqual(sorted(registered), sorted(schemas.CORPUS_BUILDS))
+        for build in registered:
+            self.assertTrue((schemas.BASELINES / schemas.CORPUS_BASELINES[build]).is_file(), build)
+
+    def test_a_regional_baseline_for_the_wrong_branch_fails(self):
+        root = self.tmp()
+        for path in schemas.BASELINES.glob("*.json"):
+            (root / path.name).write_bytes(path.read_bytes())
+        (root / "build_china_1311.json").write_bytes((root / "build_1311.json").read_bytes())
+        problems = schemas.validate_repository(root)
+        self.assertIn("build_china_1311.json: branch does not identify build china-13.11", problems)
 
     def test_a_missing_or_wrong_build_corpus_baseline_fails(self):
         root = self.tmp()

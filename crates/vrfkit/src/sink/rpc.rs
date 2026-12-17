@@ -245,7 +245,7 @@ impl ExportSink<'_> {
             // purpose. That gate ranks decodes of the same bits; this pass only
             // adds rows, so typing the parent one day must not stop the children.
             if let (Some(schema), Some(raw)) = (
-                life_change_schema_for_param(func_name, param_name, self.release_1310_layouts),
+                life_change_schema_for_param(func_name, param_name, self.release_1310_layouts()),
                 raw_bits.as_deref(),
             ) {
                 self.emit_life_change_array(
@@ -790,6 +790,40 @@ mod tests {
             );
             assert!(stats.array.is_clean());
         }
+    }
+
+    /// The sink reads the layout family from the branch for every registered
+    /// build: the temporary-death children appear on exactly the builds pinned
+    /// to the 13.10 layout, and on none of the others.
+    #[test]
+    fn temporary_death_children_follow_the_pinned_layout_of_every_supported_branch() {
+        let array = temporary_death_array(32);
+        let mut expanded = Vec::new();
+        for version in vrf_transform::ALL_VERSIONS {
+            let branch = version.branch();
+            let (records, stats) = parse_temporary_death(
+                branch,
+                "MulticastReceivePlayerTemporaryDeathEvent_Point",
+                "LifeChangeEvents",
+                &array,
+            );
+            let release_1310 = [
+                "++Ares-Core+release-13.10",
+                "++Ares-Core+release-13.11",
+                "++Ares-Core+release-china-13.11",
+            ]
+            .contains(&branch);
+            assert_eq!(
+                records.fields.len(),
+                if release_1310 { 5 } else { 1 },
+                "{branch}"
+            );
+            assert!(stats.array.is_clean(), "{branch}");
+            if release_1310 {
+                expanded.push(branch);
+            }
+        }
+        assert_eq!(expanded.len(), 3, "{expanded:?}");
     }
 
     #[test]

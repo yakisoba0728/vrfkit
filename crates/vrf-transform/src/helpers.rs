@@ -1,5 +1,6 @@
-//! Primitives shared by every build's payload transform, identical from
-//! release-11.06 through release-13.10: the PRNG, its seed mixing, the bit
+//! Primitives shared by every build's payload transform, identical across
+//! every registered build, release-11.06 through release-13.11 and
+//! release-china-13.11: the PRNG, its seed mixing, the bit
 //! permutations the steps use and little-endian word IO.
 
 /// Multiplier used by both PRNG seeds.

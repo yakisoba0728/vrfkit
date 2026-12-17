@@ -129,7 +129,7 @@ need a corpus — see [Environment](#environment) below.
 `CI complete` succeeds only when every job above succeeds; a failure,
 cancellation or skip cannot pass it. Only the 12.10, 12.11 and 13.00 corpus
 baselines have a public fixture; every other `build_*.json` (11.06-12.09,
-13.01, 13.02, 13.04-13.06, 13.08-13.10) names a private corpus under
+13.01, 13.02, 13.04-13.06, 13.08-13.11 and `build_china_1311.json`) names a private corpus under
 `%LOCALAPPDATA%\vrfkit\baseline-corpora` and is still yours to run.
 
 These checks live in the reusable `ci.yml`, so Linux runtime and replay

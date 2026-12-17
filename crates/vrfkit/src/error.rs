@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -107,17 +107,6 @@ pub(crate) fn open_input(path: &Path) -> io::Result<File> {
         Err(_) if path.is_dir() => Err(is_directory()),
         Err(error) => Err(io_at(path, error)),
     }
-}
-
-/// [`open_input`], then the whole file.
-pub(crate) fn read_input(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = open_input(path)?;
-    // The length is a hint, as in `fs::read`; the read decides.
-    let hint = file.metadata().map_or(0, |metadata| metadata.len());
-    let mut data = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
-    file.read_to_end(&mut data)
-        .map_err(|error| io_at(path, error))?;
-    Ok(data)
 }
 
 #[derive(Debug)]

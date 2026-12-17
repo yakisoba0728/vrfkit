@@ -64,7 +64,7 @@ impl FileInput {
         ))
     }
 
-    #[cfg(feature = "export")]
+    /// The file's length when it was opened, which every cursor holds fixed.
     pub fn len(&self) -> u64 {
         self.main.len
     }
@@ -91,6 +91,23 @@ impl FileInput {
         on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
     ) -> Result<u64, CliError> {
         self.for_each_chunk_with_checkpoints(replay, false, on_chunk)
+    }
+
+    /// Every chunk's type and declared size in file order, validated against
+    /// the file's length like every other walk, and no payload read or
+    /// decompressed: each body is seeked over. `inspect` counts with this.
+    pub fn for_each_header(
+        self,
+        on_header: &mut dyn FnMut(ChunkType, usize),
+    ) -> Result<(), CliError> {
+        let Self { mut main, ahead } = self;
+        // The prefetch cursor has no ReplayData to read ahead of.
+        drop(ahead);
+        while let Some((kind, size)) = main.next_header()? {
+            on_header(kind, size);
+            main.skip_payload()?;
+        }
+        Ok(())
     }
 
     pub fn for_each_chunk_with_checkpoints(
