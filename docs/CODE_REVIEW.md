@@ -1,5 +1,10 @@
 # Pre-fix code review findings
 
+> **Historical record.** The findings below are the 2026-10-16 pre-fix
+> snapshot, preserved as written. All fourteen (F01--F14) are resolved; the
+> [Resolution ledger](#resolution-ledger) at the end of this document records
+> each fix and its regression evidence.
+
 Recorded on 2026-10-16, before implementing any fixes.
 Reviewed revision: `c4d6cc0e5ec3904fdb64b350b2656b8e3ff33d53`.
 

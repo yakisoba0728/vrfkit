@@ -98,11 +98,22 @@ fn check_not_aborted(abort: &AtomicBool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Raises `abort` on drop so an error or panic in the main pass stops a
+/// concurrent snapshot pass at its next chunk instead of waiting for it to
+/// finish an export that will never be published.
+struct AbortOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Run the main pass on this thread and the snapshot `task` beside it (or,
-/// `serial`, after it and only if it succeeded). A failed main pass raises
-/// `abort` before the worker is joined, so the worker can stop at its next
-/// chunk. `after_main` sees the main result before the worker is awaited.
-/// Returns the main result and the task's, `None` when it never ran.
+/// `serial`, after it and only if it succeeded). A failed or panicking main
+/// pass raises `abort` before the worker is joined, so the worker can stop at
+/// its next chunk. `after_main` sees the main result before the worker is
+/// awaited. Returns the main result and the task's, `None` when it never ran.
 fn run_passes<M, C: Send>(
     serial: bool,
     abort: &AtomicBool,
@@ -117,9 +128,12 @@ fn run_passes<M, C: Send>(
         } else {
             task.take().map(|run| scope.spawn(run))
         };
+        let abort_guard = AbortOnDrop(abort);
         let main = main();
-        if main.is_err() {
-            abort.store(true, Ordering::Release);
+        if main.is_ok() {
+            std::mem::forget(abort_guard);
+        } else {
+            drop(abort_guard);
         }
         after_main(&main);
         let checkpoints = worker
@@ -522,5 +536,23 @@ mod tests {
         assert!(main.is_err());
         assert_eq!(checkpoints.unwrap(), None);
         assert_eq!(processed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_panicking_main_pass_stops_the_concurrent_snapshot_pass_early() {
+        let abort = AtomicBool::new(false);
+        let processed = AtomicUsize::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_passes(
+                false,
+                &abort,
+                || -> Result<(), CliError> { panic!("boom") },
+                Some(snapshot_pass(&abort, &processed, Duration::from_secs(5))),
+                |_| {},
+            )
+        }));
+        assert!(caught.is_err());
+        assert!(abort.load(Ordering::Acquire));
+        assert!(processed.load(Ordering::Relaxed) <= 1);
     }
 }

@@ -2,12 +2,29 @@
 
 The CLI, output schemas, library use, `tools/` scripts, and validation suite.
 
-Design rationale is in [`../README.md`](../README.md).
-For a first checkout, source pin and executable Rust/Python recipes, start
-with the [adoption guide](ADOPTION.md).
-When upgrading an existing consumer to 0.6.0, review the
+The project overview is [`../README.md`](../README.md); every document is
+indexed in [`README.md`](README.md). For a first checkout, source pin and
+executable Rust/Python recipes, start with the [adoption guide](ADOPTION.md).
+Upgrading an existing consumer: read the [changelog](../CHANGELOG.md), and
+from 0.5.x or earlier also the
 [output counter and Reader API migration](PHASE_C_MIGRATION.md) and the
 [error, network and publication changes](FINAL_CONSOLIDATION_MIGRATION.md).
+
+## Jump to a task
+
+| I want to... | Go to |
+|---|---|
+| Build the CLI and choose its features | [1. Build](#1-build) |
+| Check a replay's container or framing, or export it | [`inspect`](#inspect), [`validate`](#validate), [`export`](#export) |
+| Recover from an interrupted export | [If an export is interrupted](#if-an-export-is-interrupted) |
+| Process a folder of replays incrementally | [Incremental folders and replay timelines](#incremental-folders-and-replay-timelines) |
+| Look up a table, column or manifest key | [3. Output](#3-output), [`manifest.json`](#manifestjson) |
+| Read the export from Rust or depend on a crate | [4. Using it as a library](#4-using-it-as-a-library) |
+| Find the `tools/` script for a job | [5. `tools/` reference](#5-tools-reference) |
+| Convert an export for Python, JSONL or another consumer | [Downstream conversion tools](#downstream-conversion-tools) |
+| Derive rounds, damage, spike custody or effects | [Analysis helpers](#analysis-helpers) |
+| Prove a change did not move output | [6. Validation suite](#6-validation-suite), [Regression guards](#regression-guards----after-non-trivial-changes) |
+| See which builds are supported and what is not | [7. Supported builds](#7-supported-builds), [8. Known limits](#8-known-limits) |
 
 ## Table of contents
 
@@ -24,7 +41,7 @@ When upgrading an existing consumer to 0.6.0, review the
 
 ## 1. Build
 
-The API and examples documented here target release 0.8.1 (tag `v0.8.1`).
+The API and examples documented here target release 0.8.2 (tag `v0.8.2`).
 Use the [source checkout instructions](ADOPTION.md#select-and-record-the-source)
 and record `git rev-parse HEAD`; a later checkout of `main` can have a
 different interface. Source API compatibility is not promised across revisions,
@@ -1276,7 +1293,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-960 Rust tests (Windows), 959 Rust tests (non-Windows), and 1416 Python tests.
+961 Rust tests (Windows), 960 Rust tests (non-Windows), and 1416 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

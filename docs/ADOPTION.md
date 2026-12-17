@@ -5,11 +5,14 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-This guide describes release 0.8.1. For changes since 0.7.0,
+This guide describes release 0.8.2. For changes since 0.7.0,
 read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
 the [output counter and Reader API migration](PHASE_C_MIGRATION.md) and the
 [error, network and publication changes](FINAL_CONSOLIDATION_MIGRATION.md).
-The crates are not published to a registry.
+The crates are not published to crates.io, so a dependency is always an exact
+source revision: [Select and record the source](#select-and-record-the-source)
+and [Rust without Parquet](#rust-without-parquet) below are the canonical
+instructions for pinning.
 
 | Need | Entry point | Read next |
 | --- | --- | --- |
@@ -24,10 +27,10 @@ The crates are not published to a registry.
 
 ## Select and record the source
 
-Select the `v0.8.1` tag when cloning to match the API and examples in this guide.
+Select the `v0.8.2` tag when cloning to match the API and examples in this guide.
 
 ```bash
-git clone --branch v0.8.1 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch v0.8.2 --single-branch https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 rustup toolchain install 1.86.0 --profile minimal
@@ -152,8 +155,9 @@ required counter/output changes.
 ## Python, Parquet and JSONL
 
 The Python tools consume an existing export; there is no Python binding for
-the Rust Reader in this repository. Install the two declared dependencies
-with `python -m pip install -r requirements.txt`.
+the Rust Reader in this repository. The tools need Python 3.11 or newer (CI
+tests 3.12 and 3.13). Install the two declared dependencies with
+`python -m pip install -r requirements.txt`.
 
 For a direct, projected read, run the
 [aggregate example](examples/summarize_fields.py):

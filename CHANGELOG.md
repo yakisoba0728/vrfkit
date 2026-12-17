@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.8.2
+
+### Performance
+
+All optimizations keep **100% byte-identical** Parquet output across all six
+main and seven checkpoint tables, with zero `unsafe` code and zero new
+dependencies. On the reference 13.01 replay (`02d4d478`, paired medians vs
+`v0.8.1`), `validate` runs 15.0% faster (635.8 ms -> 540.3 ms), `export` runs
+12.6% faster (773.4 ms -> 675.9 ms), and `export --checkpoints` runs 13.4%
+faster (793.2 ms -> 687.3 ms), with matching 11.7-12.1% gains on 11.06, 13.11,
+and China 13.11 replays. See [performance notes](docs/PERFORMANCE_NOTES.md#tier-1-hot-path-pass-and-rejected-experiments-082)
+for methods, CPU/RSS metrics, and measured-rejected experiments.
+
+- Cache per-handle `FieldPlan` and `ParamPlan` metadata in `FieldNameMemo`
+  (pooled names, `GroupHashState`, RPC parameter group paths, and `#[repr(u8)]`
+  route classification) with a last-key fast path.
+- Refine `BlockPathMemo` by including the channel archetype in `BlockKey`,
+  splitting `NetGuidCache` into insert vs mutate generations (73.8% -> 84.2%
+  hit rate, 6,634 -> 155 whole-memo clears on `02d4d478`), and caching
+  `GroupHashState` in `Resolution`.
+- Resolve `ArrayRoutePlan` once per replay and lend `&mut ExportStats` across
+  packets instead of resetting and swapping per packet.
+- Add a 64-bit register fast path to `BitReader::read_int_packed` (>=40 bits
+  remaining), shifted last-word load in `load_u64_padded`, in-place
+  `parse_bunch_header` fill, targeted movement/bit-copy inlining, compile-time
+  adjacent S-box fusion on 11.06 and 13.08, and a 32-entry stream-failure
+  formatting cap.
+- Speed up `tools/export_jsonl.py` by 28.3% on `02d4d478` `fields.parquet`
+  (27.75 s -> 19.91 s, SHA-256 identical) via batched `column.to_pylist()`, and
+  throttle `progress.json` rewrites in `tools/verify_build_corpus.py`.
+
+### Security & Reliability
+
+- Replace O(n^2) `try_reserve_exact` with amortized `try_reserve` during
+  partial-bunch reassembly (`vrf-net`), eliminating multi-fragment CPU DoS.
+- Add an 8 MiB `retained_bytes` budget to `CheckpointBlocksTable`, cap
+  `OverlayErrorReport` distinct buckets at 4,096 with explicit
+  `quality.overlay_errors_unattributed` manifest accounting and unconditional
+  error-report printing, cap Header chunks at 16 MiB with incremental reads,
+  cap aggregate struct-array leaves (65,536) and CNC brute-force bits
+  (16 Mibit), bound `copy_raw_bits` preallocation, and bound `.utoc` block size
+  and directory-index path bytes in `extract-component-classes`.
+- Abort a concurrent checkpoint worker immediately when the main pass fails or
+  panics (`AbortOnDrop`), handle non-UTF-8 CLI arguments cleanly (exit 2),
+  sort `drain_unfinished` partials deterministically by channel index, replace
+  `unreachable!` on `#[non_exhaustive] SchemaError` with `NetError::Schema`,
+  and re-export `vrf_decode::OverlayResult`.
+- Pin `NestedArrayLayout` (`Legacy` / `Release1310`) and header layout rules
+  across all 29 registered builds with parity tests.
+- Move `vrfkit inspect` and `vrfkit diag` onto chunk-buffered `FileInput`
+  streaming and wrap `diag` checkpoint errors with `CliError::Checkpoint` /
+  `CliError::CheckpointSchema`.
+
+### Tooling, CI & Documentation
+
+- Add measured private corpus baselines `tools/baselines/build_1311.json` (49
+  replays) and `tools/baselines/build_china_1311.json` (5 replays) with schema
+  parity checks.
+- Add Windows `GetProcessTimes` and `K32GetProcessMemoryInfo` CPU and peak
+  working-set telemetry to `tools/benchmark_resources.py`.
+- Support regional `release-china-*` builds in `tools/analyze_raw_properties.py`
+  and `tools/check_entry_survival.py` (`--region {global,china}`), add `--out`
+  and `--help` to `tools/compare_with_csharp.py`, enforce owned Parquet readers
+  via a new AST test (`test_parquet_reader_ownership.py`), and expand Python
+  test coverage to 1,416 tests.
+- Run full `check_docs.py` on `linux-rust`, add Windows download retries in CI,
+  require tagged releases in `release.yml` to be ancestors of `origin/main`,
+  add a task-oriented [`docs/README.md`](docs/README.md) index, and polish
+  `README.md`, `CONTRIBUTING.md`, and core guides.
+
 ## 0.8.1
 
 ### Added

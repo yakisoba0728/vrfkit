@@ -221,6 +221,10 @@ fn quality_json(quality: &ManifestQuality<'_>) -> String {
             "overlay_errors_reported",
             quality.error_report.total_errors(),
         )
+        .add(
+            "overlay_errors_unattributed",
+            quality.error_report.overflow_errors(),
+        )
         .add("checkpoints_enabled", quality.checkpoints.is_some())
         .add("net", net_json(2, quality.net))
         .add("sink", sink_json(2, &run.sink));
@@ -527,6 +531,7 @@ mod tests {
             ("content_blocks_lost", net.lost_content_blocks().to_string()),
             ("overlay_error_buckets", "2".to_owned()),
             ("overlay_errors_reported", "3".to_owned()),
+            ("overlay_errors_unattributed", "0".to_owned()),
             ("checkpoints_enabled", "true".to_owned()),
             ("event_first_layout_mismatch", "\"event\"".to_owned()),
             (

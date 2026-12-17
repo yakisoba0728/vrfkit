@@ -59,7 +59,8 @@ def manifest_counts(manifest):
     counts, failures = {}, []
     for key in ("content_blocks_lost", "event_trailing_bytes",
                 "replay_data_trailing_bytes", "event_layout_mismatches",
-                "overlay_error_buckets", "overlay_errors_reported", "unknown_chunks"):
+                "overlay_error_buckets", "overlay_errors_reported",
+                "overlay_errors_unattributed", "unknown_chunks"):
         counts[key] = require_count(quality, key)
         if counts[key]:
             failures.append(f"{key}={counts[key]}")

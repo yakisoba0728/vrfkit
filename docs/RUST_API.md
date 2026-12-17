@@ -321,23 +321,27 @@ failed streams must not be treated as proof of a final gameplay state.
 
 ## Compatibility
 
-Introducing the reader leaves existing CLI arguments and Parquet column
-schemas unchanged. The library and CLI share the parser, so both inherit the
-fixes and resource policies of the source revision in use. Pin a revision
-when integrating the source API and review its migration notes before
-updating. Commit the application's Cargo lockfile for reproducible dependencies.
-The shared implementation does not add a second decoder. Rust consumers can
-replace subprocess execution with callbacks for main and checkpoint records;
-the CLI remains available for staged Parquet publication.
+The library and the CLI share one parser and decoder, so both inherit the
+fixes and resource policies of the source revision in use. The reader leaves
+CLI arguments and Parquet column schemas unchanged: Rust consumers can replace
+subprocess execution with callbacks for main and checkpoint records, and the
+CLI remains available for staged Parquet publication.
+
+Source API compatibility is not promised across revisions. Pin an exact
+revision ([adoption guide](ADOPTION.md#select-and-record-the-source)), commit
+the application's Cargo lockfile for reproducible dependencies, and review the
+[changelog](../CHANGELOG.md) and the
+[0.6.0 migration for errors, network callers and publication](FINAL_CONSOLIDATION_MIGRATION.md)
+before updating the pin.
 
 ### Typed schema errors
 
-`FrameError::Schema` now contains `vrf_schema::SchemaError` instead of a
-rendered `String`. This is a source API change for callers that construct or
-destructure that variant. Match the schema variant to distinguish resource
-policy from corrupt data; call `error.to_string()` when a string is needed.
-The formatted CLI message is unchanged. The standard error source chain now
-retains the schema cause instead of ending at the frame boundary.
+`FrameError::Schema` holds a `vrf_schema::SchemaError`, not a rendered
+`String`. A caller that constructs or destructures that variant matches the
+schema variant to tell resource policy from corrupt data, and calls
+`error.to_string()` when a string is needed. The formatted CLI message is
+unchanged, and the standard error source chain retains the schema cause rather
+than ending at the frame boundary.
 
 Existing `ReplayReader`, `ReplayReader::new()`, `Default`, `read` and
 `read_path` calls remain valid. The configurable methods are additive, and
