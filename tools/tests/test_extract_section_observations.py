@@ -75,7 +75,12 @@ def parse_fixture(data, paths=None, segments=1):
 
 class SectionObservationTests(support.TempDirTestCase):
     def test_damage_shift_is_scoped_to_build_and_rpc(self):
-        for build in ("++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-13.09"):
+        for build in (
+            "++Ares-Core+release-13.10",
+            "++Ares-Core+release-13.11",
+            "++Ares-Core+release-china-13.11",
+            "++Ares-Core+release-13.09",
+        ):
             for route in RULES:
                 with self.subTest(build=build, route=route):
                     shifted = "Damage_" in route and not build.endswith("13.09")

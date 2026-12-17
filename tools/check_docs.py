@@ -79,6 +79,15 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def registry_versions(registry: str) -> list[str]:
+    match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
+    if not match:
+        return []
+    return re.findall(
+        r'\bV(?:China)?\d\d\d\d\s+\S+\s+"((?:china-)?\d\d\.\d\d)"', match[1]
+    )
+
+
 def check_build_verification(readme: str, usage: str, registry: str, report: dict) -> list[str]:
     """README's build table must cover exactly the registered transforms with the
     audit's clean/checked counts and one acceptance rule; USAGE's layer table
@@ -87,7 +96,7 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
     if not match:
         return ["cannot read supported transform registry"]
-    versions = {f"{a}.{b}" for a, b in re.findall(r"\bV(\d\d)(\d\d)\b", match[1])}
+    versions = set(registry_versions(registry))
     if not versions:
         return ["supported transform registry is empty"]
     measured = {branch.removeprefix("++Ares-Core+release-"): row
@@ -119,7 +128,7 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     rows = {}
     for line in readme.splitlines():
         cells = [cell.strip().replace("**", "") for cell in line.strip().strip("|").split("|")]
-        if not cells or not re.fullmatch(r"\d{2}\.\d{2}", cells[0]):
+        if not cells or not re.fullmatch(r"(?:china-)?\d{2}\.\d{2}", cells[0]):
             continue
         version = cells[0]
         if version in rows:
@@ -148,7 +157,7 @@ VERSION_RE = re.compile(r"\d\d\.\d\d")
 #: One vector tuple per line, `("++Ares-Core+release-11.06", ...` or `(287, "...`.
 BRANCH_TUPLE_RE = re.compile(r'^\s*\("\+\+Ares-Core\+release-(\d\d\.\d\d)",', re.M)
 BIT_TUPLE_RE = re.compile(r'^\s*\(\d+,\s*"', re.M)
-RECOVERED_RE = re.compile(r"recovered_(\d\d)(\d\d)_vectors\.rs")
+RECOVERED_RE = re.compile(r"recovered_(?:(china)_)?(\d\d)(\d\d)_vectors\.rs")
 
 
 def number(text: str) -> int | None:
@@ -173,7 +182,8 @@ def vector_cases(vectors: dict[str, str]) -> dict[str, dict[str, int]]:
             for version in BRANCH_TUPLE_RE.findall(text):
                 source[version] = source.get(version, 0) + 1
         elif match := RECOVERED_RE.fullmatch(name):
-            out["recovered"][f"{match[1]}.{match[2]}"] = len(BIT_TUPLE_RE.findall(text))
+            prefix = f"{match[1]}-" if match[1] else ""
+            out["recovered"][f"{prefix}{match[2]}.{match[3]}"] = len(BIT_TUPLE_RE.findall(text))
     return out
 
 
@@ -183,9 +193,7 @@ def check_transform_evidence(build_doc: str, registry: str,
     registry and the vector files: the total, each group's build count and
     range, and its per-build case count. Every claim must parse; a group
     nobody claims, or a build no group covers, fails."""
-    match = re.search(r"^transforms! \{$(.*?)^\}$", registry, re.S | re.M)
-    order = sorted({f"{a}.{b}" for a, b in re.findall(r"\bV(\d\d)(\d\d)\b", match[1])}
-                   if match else ())
+    order = sorted(set(registry_versions(registry)))
     if not order:
         return ["BUILD_VERIFICATION.md: cannot read the transform registry"]
     section = re.search(r"^## Arithmetic evidence$(.*?)(?=^## |\Z)", build_doc, re.S | re.M)
@@ -201,7 +209,9 @@ def check_transform_evidence(build_doc: str, registry: str,
 
     def expand(listed: str) -> list[str]:
         builds = []
-        for first, last in re.findall(r"(\d\d\.\d\d)(?:--(\d\d\.\d\d))?", listed):
+        for first, last in re.findall(
+            r"((?:china-)?\d\d\.\d\d)(?:--((?:china-)?\d\d\.\d\d))?", listed
+        ):
             last = last or first
             if first not in order or last not in order:
                 problems.append(f"BUILD_VERIFICATION.md: {first}--{last} is not registered")
@@ -214,7 +224,7 @@ def check_transform_evidence(build_doc: str, registry: str,
                   r"[Tt]he (\S+) builds ((?:\d\d\.\d\d|--|, | and )+?) have (\S+) "
                   r"([\w -]*?) cases each", text)]
     claims += [("recovered", "one", version, cases) for version, cases in re.findall(
-        r"(\d\d\.\d\d) has (\S+) fixed boundary vectors", text)]
+        r"((?:china-)?\d\d\.\d\d) has (\S+) fixed boundary vectors", text)]
     data = vector_cases(vectors)
     covered: list[str] = []
     for source, count, listed, cases in claims:

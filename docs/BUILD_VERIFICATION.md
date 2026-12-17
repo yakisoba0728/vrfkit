@@ -482,9 +482,48 @@ Those skips prevent a full documentation check from passing. The fast
 documentation check passed. Linux and the whole private archive were outside
 this run.
 
+## China 13.11
+
+The China 13.11 transform (`++Ares-Core+release-china-13.11`) and six published
+known-plaintext test cases come from
+[ValorantReplayParser PR #26](https://github.com/michel-giehl/ValorantReplayParser/pull/26)
+(`c125de3`). The six published pairs match the
+[Rust fixtures](../crates/vrf-transform/tests/data/recovered_china_1311_vectors.rs)
+on bit count, seed, input and expected output, alongside eleven staging boundary
+vectors derived from a separate translation of the reference algorithm.
+
+The China 13.11 supplement checked five unique private China 13.11 replays
+(changelist `2153565009`, corpus SHA-256
+`b75084a887ac400584fc11d6ee8cef8242b2749fd85030b89b9bcd3666a24dbb`) with
+`verify_build_corpus.py --strict-guid-case` using a Windows x64 release build
+(Rust 1.86.0). All **5/5** replays meet every strict criterion (exit 0):
+
+- ReplayData validation oracle: **2,400,620/2,400,620** scored main blocks
+  (100%), zero content blocks lost, zero transform, framing, field-stream,
+  packet or partial failures.
+- Checkpoints: **70** checkpoint chunks and **91,944** checkpoint blocks walked
+  with zero trailing bytes, zero decode errors and zero dropped RPC suffix bits.
+  The strict checkpoint GUID cross-check matched **78,541** indexed and
+  **252,756** literal entries with zero case aliases (`exact_pass: 5/5`).
+- Typed overlay and independent evidence: **3,562,666/4,236,632** main (84.1%)
+  and **280,186** checkpoint overlay values decoded with zero decode errors;
+  `validate_type_evidence.py --compare-typed` matched **87,228** observed
+  values with zero width failures or typed mismatches.
+- Measured structured-array routes: all nine routes were observed across the
+  five replays (`PlayerInfo`, `TrackedRewards`, `SelectedV2`, `KillData`,
+  `ServerActiveEffects`, `RequestedIgnoreActors`, `ActiveBlinds`,
+  `ProjectilePath`, and `FocusProjectiles`), with zero array errors,
+  truncations, leaf decode errors or declaration refusals.
+- High-level Python extractors (`extract_rounds`, `extract_kill_observations`,
+  `extract_kill_ledger`, `extract_damage_events`,
+  `extract_section_observations`, `extract_match_observations`,
+  `extract_ability_lifecycle`, `extract_spike_carrier`,
+  `extract_round_rewards`) succeeded on all five exports with zero invalid
+  arrays and zero schema errors.
+
 ## Arithmetic evidence
 
-The shared replay audit supplements the transform tests, which cover all 28
+The shared replay audit supplements the transform tests, which cover all 29
 registered builds. The eighteen builds 11.06--12.09, 13.08 and 13.09 have 79
 independently captured native-machine-code cases each; the eight builds
 12.10--13.06 have eleven golden cases each; 13.10 has eleven fixed boundary
@@ -492,6 +531,8 @@ vectors, of which the 1-, 7-, 8-, 31- and 32-bit cases were checked against its
 native reader (`crates/vrf-transform/tests/data/recovered_1310_vectors.rs`).
 13.11 has eleven fixed boundary vectors and five additional published pairs
 from the MIT-licensed [reference implementation](https://github.com/michel-giehl/ValorantReplayParser/releases/tag/v0.1.0-alpha.3).
+china-13.11 has eleven fixed boundary vectors and six additional published pairs
+from the MIT-licensed [reference implementation](https://github.com/michel-giehl/ValorantReplayParser/commit/c125de3).
 The boundary cases are derived from the reference algorithm, not native executable captures.
 These remain
 different sources of arithmetic evidence, not substitutes for the replay

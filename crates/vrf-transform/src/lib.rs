@@ -5,8 +5,9 @@
 //! each block's transform is independent of the others. The key comes from the stream:
 //! `seed = (bit_count as u32) ^ actor_net_guid` ([`seed_for`]).
 //!
-//! The skeleton is shared from release-11.06 to release-13.11; a build is one
-//! line of the `transforms!` registry at the end of this file.
+//! The skeleton is shared across all registered builds (11.06 through 13.11
+//! and china-13.11); a build is one line of the `transforms!` registry at the
+//! end of this file.
 //!
 //! # Example
 //!
@@ -330,6 +331,7 @@ transforms! {
     V1309 V13_09 "13.09" 0x7e8c_b50f  0x0f: add 8, add 7, sbox, sub 5, swap, sub 3, sbox, rev;
     V1310 V13_10 "13.10" 0x2c24_9eb3  0x33: sub 8, not, rotl 6, swap, xor 3, not, sub 1;
     V1311 V13_11 "13.11" 0x1a9c_e28d  0x0d: swap, rotl 6, rotl 5, sub 4, rotl 3, swap;
+    VChina1311 VChina13_11 "china-13.11" 0x801d_636c  0x6c: xor 8, sub 7, rotl 6, add 5, sbox, sub 3, xor 2, swap;
 }
 
 #[cfg(test)]
@@ -346,9 +348,14 @@ mod tests {
     fn branch_lookup_round_trips() {
         for v in ALL_VERSIONS.iter().copied() {
             assert_eq!(TransformVersion::from_branch(v.branch()), Some(v));
-            // check_docs reads the registry's builds from the variant names.
+            // check_docs reads the registry's builds from the transforms! lines.
             let build = v.branch().trim_start_matches("++Ares-Core+release-");
-            assert_eq!(format!("{v:?}"), format!("V{}", build.replace('.', "")));
+            let expected = if let Some(rest) = build.strip_prefix("china-") {
+                format!("VChina{}", rest.replace('.', ""))
+            } else {
+                format!("V{}", build.replace('.', ""))
+            };
+            assert_eq!(format!("{v:?}"), expected);
         }
     }
 

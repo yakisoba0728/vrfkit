@@ -36,7 +36,11 @@ VALUE_CHECKSUMS = {
 }
 # Matches the exact branches selected by ExportSink::enable_measured_array_routes.
 # The damage array moved one slot. Its checksums, scalar and outer RPC did not.
-SHIFTED_DAMAGE_BUILDS = ("++Ares-Core+release-13.10", "++Ares-Core+release-13.11")
+SHIFTED_DAMAGE_BUILDS = (
+    "++Ares-Core+release-13.10",
+    "++Ares-Core+release-13.11",
+    "++Ares-Core+release-china-13.11",
+)
 COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
 FIELDS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle", "field_name", "compatible_checksum", "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]

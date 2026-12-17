@@ -648,7 +648,9 @@ impl<'a> ExportSink<'a> {
         self.measured_array_routes = MeasuredArrayRoutes::for_branch(branch);
         self.release_1310_layouts = matches!(
             branch,
-            "++Ares-Core+release-13.10" | "++Ares-Core+release-13.11"
+            "++Ares-Core+release-13.10"
+                | "++Ares-Core+release-13.11"
+                | "++Ares-Core+release-china-13.11"
         );
     }
 
