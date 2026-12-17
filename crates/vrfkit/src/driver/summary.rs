@@ -648,14 +648,13 @@ fn print_decode_errors(error_report: &OverlayErrorReport) {
             row.count, row.error_kind, row.bit_count, row.declared_type, row.field_name, gp_display
         );
     }
-    // Counted in the total above but attributed to no field: the bucket cap.
-    if error_report.overflow_errors() > 0 {
-        eprintln!(
-            "  {:>7}  errors past the {}-bucket cap, not attributed to a field",
-            error_report.overflow_errors(),
-            vrf_decode::MAX_OVERLAY_ERROR_BUCKETS
-        );
-    }
+    // Printed even when zero so an absent cap line cannot be confused with
+    // skipped accounting; the whole report still returns early on zero errors.
+    eprintln!(
+        "  {:>7}  errors past the {}-bucket cap, not attributed to a field",
+        error_report.overflow_errors(),
+        vrf_decode::MAX_OVERLAY_ERROR_BUCKETS
+    );
 }
 
 /// The last `width - 3` chars after an ellipsis. Chars, not bytes: byte

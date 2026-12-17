@@ -51,7 +51,7 @@ def manifest():
     quality = dict.fromkeys(("content_blocks_lost", "event_trailing_bytes",
                             "replay_data_trailing_bytes", "event_layout_mismatches",
                             "overlay_error_buckets", "overlay_errors_reported",
-                            "unknown_chunks"), 0)
+                            "overlay_errors_unattributed", "unknown_chunks"), 0)
     quality.update(checkpoints_enabled=True, net=net, sink=sink,
                    checkpoints={"net": deepcopy(net),
                                 "sink": dict(deepcopy(sink), rpc_suffix_bits_dropped=0),
@@ -116,7 +116,8 @@ class ManifestTests(unittest.TestCase):
                     self.assertIn(f"{scope}_{key}=1", audit.manifest_counts(data)[1])
 
     def test_each_run_level_count_must_be_zero(self):
-        for key in ("content_blocks_lost", "unknown_chunks", "overlay_errors_reported"):
+        for key in ("content_blocks_lost", "unknown_chunks", "overlay_errors_reported",
+                    "overlay_errors_unattributed"):
             with self.subTest(key=key):
                 data = manifest()
                 data["quality"][key] = 2
