@@ -27,7 +27,8 @@ time, packet, channel, actor, object, export group and outer RPC handle. That
 is not an RPC invocation ID, so group counts are not unique gameplay actions.
 
 For the Point and Base damage RPCs, the exact manifest builds
-`++Ares-Core+release-13.10` and `++Ares-Core+release-13.11` use
+`++Ares-Core+release-13.10`, `++Ares-Core+release-13.11` and
+`++Ares-Core+release-china-13.11` use
 `LifeChangeEvents` at handle 10 and members 11 through 14. Other builds
 use the legacy parent 9 and members 10 through 13. Both layouts keep
 `DamageTaken` at 0 and require the same checksums. A conflicting declaration

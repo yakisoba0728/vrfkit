@@ -1,5 +1,108 @@
 # Changelog
 
+## [0.9.0] - 2026-12-18
+
+Minor release: the Rust API changed (`FieldRecord.value`, several wire types), the
+CLI gained `inspect --json` and order-independent arguments, and sixteen more
+fields and three more array routes are typed on every build that carries them.
+Rust API migration: [RUST_API.md](docs/RUST_API.md#migrating-from-082-to-090).
+New output columns and manifest keys: [DATA.md](docs/DATA.md#whats-new-in-090).
+Measurements and method: [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass).
+
+### Security & Reliability
+
+- Cap every chunk body a file reader buffers at `MAX_ENCODED_CHUNK_SIZE`
+  (256 MiB) with a fallible reservation, refuse Oodle input too short or
+  mis-framed for its declared output before sizing it, and catch codec panics in
+  the component-class scanner.
+- Read non-hardcoded channel FNames as `FString` + `i32`, and count a short
+  net-player-index byte as a bunch-header failure.
+- Normalize a trailing-dot export destination (`out/.`) that failed after a full
+  decode on Unix.
+- The CLI accepts the replay path and options in any order, `--name=value` and
+  `--` to end options, keeping every existing refusal.
+
+### Performance & memory
+
+Paired medians on the reference replay `02d4d478` against `v0.8.2`: `validate`
+537.8 -> 519.4 ms (-3.4%), `export` 671.8 -> 645.5 ms (-3.9%) with peak RSS
+64.1 -> 59.9 MiB (-6.6%), `export --checkpoints` 685.9 -> 658.2 ms (-4.0%) with
+peak RSS 102.9 -> 94.3 MiB (-8.4%), and `export --checkpoints --low-resource`
+peak RSS 64.1 -> 48.2 MiB (-24.8%).
+
+- Fuse overlay resolution into `FieldPlan`/`ParamPlan` (one memo lookup per
+  field row), monomorphize the replication pipeline over its sink, use dense
+  channel tables and a one-lookup reliable sequence, and build dictionary columns
+  with an inline Fx-hashed dictionary.
+- Keep decompression output lazily resident, release the main pass before a
+  serial snapshot pass in `--low-resource`, and shrink writer queues.
+- Python: `tools/export_jsonl.py` 19.29 -> 7.79 s (-59.6%) and
+  `to_valplay_bundle.py` peak RSS 1,325 -> 473 MB (-64.3%) on a 61 MB 13.11
+  export; the lightweight extractors drop 48--67% (for example
+  `extract_player_effects.py` 587 -> 197 MB). Outputs match, apart from
+  implementation hashes embedded in provenance sections.
+- Parquet and manifest output of the performance commits was byte-identical to
+  `v0.8.2` on ten corpus specs; the typed fields and routes below change output
+  by design.
+
+### Rust API (breaking; see the [migration notes](docs/RUST_API.md#migrating-from-082-to-090))
+
+- `vrf-export`: `FieldRecord` stores its typed value as one `FieldValue` enum
+  (record <= 128 bytes) with `value_i64()`/`value_f64()`/`value_bool()`/`value_str()`
+  getters; the six path columns of `CheckpointBlockRecord` are
+  `Option<Arc<str>>` shared with `NetGuidCache`.
+- `vrf-container`: `decompress_replay_data_into`/`decompress_checkpoint_into`,
+  `ReplayHeader.custom_versions`, `valorant_header_extension(_raw)`; removed
+  `ContainerError::UnregisteredCustomVersion`.
+- `vrf-net`: replication entry points are generic over `S: Trait + ?Sized`;
+  `ReplicationReader::into_stats`; `RawBunchHeader.raw_close_reason`.
+- `vrf-movement`: `MovementWire`/`MovementMoveRaw`/`decode_movement_rpc_raw`;
+  removed `MovementUpdate`, `MovementError::UpdateIndexOutOfRange` and
+  `MovementMove::mode_flags`.
+- `vrf-frame`: `FrameMeta`, `DetailedPacket`, `walk_frames_detailed`.
+
+### Output
+
+- `vrfkit inspect --json` prints the header, custom versions and chunk list as
+  one JSON document; `--redact-identifiers` nulls `friendly_name`.
+- New manifest keys: `header_network_version`, `engine_network_protocol_version`,
+  `custom_version_count`, `info_custom_version_count`,
+  `valorant_header_extension`.
+- Sixteen newly typed fields (the `DamageableComponent` `DamageIconOverride` and
+  section life-change members, `ServerFrameTimeMs`, `NumCollisions`,
+  `AuthInitialRandomSeed`, `ReplayRecordOneShotEffect`, `bCanBeExploited`,
+  `OwnerActor`/`AvatarActor`, `AresInventory.ItemSlots`), each with zero decode
+  errors on every build that carries it ([list](docs/DATA.md#newly-typed-fields)).
+- Three property-array routes (`SpawnedAttributes`, `AuthUsingCharacters`,
+  `VisibleCharacterOverrides`) emit child rows per build where verified, with
+  `route_children_*` counters in the summary and manifest
+  ([routes](docs/DATA.md#structured-array-routes)).
+
+### Tools
+
+- New streaming extractors: `extract_economy.py`, `extract_ability_stats.py`,
+  `extract_player_profiles.py`.
+- `extract_rounds.py` names the plant site from the `BombDestination` actor and
+  adds plant position, planter, defuser, half-defuse, plant-attempt,
+  defuse-tap, ceremony and ultimate columns; `extract_damage_events.py`
+  resolves ability weapons and adds damage type, kill credit, zoom and focus
+  mode; `extract_active_effects.py` writes `actor_net_guid` as `int64`;
+  `extract_ground_volumes.py` and `extract_fastarray_observations.py` accept
+  13.08--china-13.11 where their windows decode exactly.
+- Fixes: `round_rewards` null child, `replay_timeline` bookmark names,
+  `check_metrics_baseline.py --baseline`, `check_entry_survival.py` regional
+  `--compare`, `check_docs.py` recursive scan.
+
+### Documentation
+
+- Nine resolved point-in-time documents moved to [`docs/archive/`](docs/archive/)
+  (indexed in [`docs/README.md`](docs/README.md)); links into them were updated.
+- `README.md` and `docs/USAGE.md` were condensed and refreshed for 0.9.0.
+- `tools/check_docs.py` now always runs its mojibake check (Hangul or U+FFFD in a
+  checked doc); `--check-mojibake` is accepted and does nothing extra. One
+  mis-decoded `[0,1]^2` in `docs/USAGE.md` was repaired.
+- Suite sizes: 1003 Rust tests (Windows), 1002 (non-Windows) and 1622 Python tests.
+
 ## 0.8.2
 
 ### Performance

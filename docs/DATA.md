@@ -22,6 +22,7 @@ Physical row ratios are not semantic completeness.
 
 | Topic | Sections |
 |---|---|
+| What changed in 0.9.0 | [What's new in 0.9.0](#whats-new-in-090) |
 | Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
 | Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
 | Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
@@ -31,6 +32,80 @@ Physical row ratios are not semantic completeness.
 | Structure and typing | [Actor / GUID / structure](#actor--guid--structure), [Structured-array children](#structured-array-children), [TrackedRewards](#trackedrewards-rewards-is-derived-not-typed), [FText history trees](#ftext-history-trees) |
 | What is not recoverable | [Limitations](#limitations-replay-format-not-parser-bugs), [Other](#other) |
 | Open work and how classes were mapped | [What's next](#whats-next-where-to-start), [Reading component classes out of the game](#reading-component-classes-out-of-the-game), [Closed investigations](#closed-what-the-three-mechanisms-cannot-reach) |
+
+---
+
+## What's new in 0.9.0
+
+Re-export to pick up the typed values, array children and manifest keys below;
+none changes a CLI argument or an existing column's meaning. Each typing is
+scoped to its exact group, name and checksum and was checked with zero decode
+errors and zero typed-versus-independent mismatches on every build that
+carries it; each array route is admitted per build (see
+[the route table](LEGACY_BUILD_SUPPORT.md#property-array-routes-090)).
+
+### Newly typed fields
+
+| Group | Field | Type | Notes |
+|---|---|---|---|
+| `DamageableComponent:MulticastNotifyDamage_{Point,Base}` | `DamageIconOverride` | `Byte` | Previously raw (an earlier zero-only sample left its type open). The icon is not established as weapon identity or credit |
+| `DamageableComponent:MulticastSectionLifeChange` | `Character`, `LifeChangeEventIndex`, `NetTimestamp`, `RespawnNumber`, `bAliveOnServer` | `ObjectNetGuid`, `Int32`, `Float`, `Int32`, `Bool` | Five of the reset broadcast's parameters; `LifeResult` stays the trustworthy value there (see [health](#health-is-absolute-not-a-subtraction)) |
+| `AresInventory` | `ItemSlots` | `ObjectNetGuid` | The 16 (17 from 13.09) slots of a static array, each its own declaration (handles 2..17, one checksum each); all 143,766 rows (41 exports, 29 builds, main and checkpoint) consume as one IntPacked NetGUID, none null, all dynamic |
+| `ShooterGameState:MulticastUpdateServerPerformanceInfo` | `ServerFrameTimeMs` | `Float` | Server frame time; `extract_player_profiles.py` summarizes it |
+| `FiniteSpeedMovementComponent` | `NumCollisions` | `UInt32` | |
+| `NetworkedRandomNumberGeneratorComponent` | `AuthInitialRandomSeed` | `Int32` | |
+| `EffectManagerComponent:ReplayRecordOneShotEffect` | `TimeStamp`, `bLocalOnly` | `Float`, `Bool` | |
+| `CorpseExploitationComponent` | `bCanBeExploited` | `Bool` | |
+| `AresAbilitySystemComponent` | `OwnerActor`, `AvatarActor` | `ObjectNetGuid` | Still not a separately established player owner: every measured value equals the enclosing actor GUID |
+
+### Structured-array routes
+
+Three property-array routes join the nine structured ones, verified across
+1,068 replays with every array counter at zero and an independent decoder
+matching every child. Each emits additive children before the retained raw
+parent, and has its own `route_children_*` counter in the summary
+(`visible overrides` / `using characters` / `spawned attributes`), the
+manifest and the tools.
+
+| Array | Members | Column | Admitted |
+|---|---|---|---|
+| `AresAbilitySystemComponent.SpawnedAttributes` | one object reference per element | `value_i64` | all 29 builds |
+| `UsableComponent.AuthUsingCharacters` | one object reference per element | `value_i64` | all but 12.10, 12.11, 13.00 |
+| `ShooterCharacterVisionComponent.VisibleCharacterOverrides` | one object reference per element | `value_i64` | all but 11.09, 12.06, 12.09, 12.10, 12.11, 13.00 |
+
+`VisibleCharacterOverrides` spares the one trailing zero byte an empty delta
+carries (counted as `visible_character_overrides_empty_trailers`, printed as
+`VisibleOverrides trailers:`; the parent row keeps the byte), as `ActiveBlinds`
+does. An unobserved route is off, not verified.
+
+### Manifest keys added in 0.9.0
+
+| Key | Meaning |
+|---|---|
+| `header_network_version` | The header's validated network version (19 on `02d4d478`); `info_network_version` is the info section's unvalidated copy, which differs per build |
+| `engine_network_protocol_version` | The header's engine protocol version (32 on `02d4d478`) |
+| `custom_version_count`, `info_custom_version_count` | Entries in the header's and the info section's custom-version tables; the entries themselves are `vrfkit inspect --json`'s |
+| `valorant_header_extension` | The 12.06+ header extension text; `null` for the legacy layout and for an extension that is not exactly one NUL-terminated string |
+
+### Derived views
+
+- `extract_rounds.py` names the plant site from the `BombDestination` actor that
+  plays the site effects (UE delta compression never replicates site A through
+  `PlantedAtSite`; 8 of 12 plants on one 13.11 export carried no site), with
+  `PlantedAtSite` and `BombPlantedRPC.PlantSite` as cross-checked fallbacks, and
+  adds `plant_x/y/z`, `planter_guid`, `defuser_guid`, `defuse_reached_half`,
+  `plant_attempts`, `defuse_taps`, `ceremony` and `ultimates_used`.
+- `extract_damage_events.py` resolves ability weapons through `net_guids` and
+  `DamageCauser` (`weapon_source`), and appends `damage_type`, `damage_type_name`,
+  `kill_credit_player_state`, `is_zoomed`, `is_focus_mode` and `impact_normal_{x,y,z}`.
+- `extract_active_effects.py` writes `actor_net_guid` as `int64` (it was `int32`).
+- New: `extract_economy.py` (per-player round snapshots from `RoundInfos`, plus
+  the purchase log), `extract_ability_stats.py` (the per-cast utility table of
+  `AbilityCastsThisRound`) and `extract_player_profiles.py` (loadout, tier,
+  crosshair, ultimate, ping, callout regions, force modules, server frame
+  time); see [USAGE.md](USAGE.md#analysis-helpers).
+- `extract_ground_volumes.py` and `extract_fastarray_observations.py` accept the
+  builds whose windows decoded exactly (volumes on 13.08 through china-13.11).
 
 ---
 
@@ -83,7 +158,7 @@ criterion: 1,236 pawns carry a player's PlayerState without being a
 | Which round | `time_ms` vs `events.roundStarted` | ◐ derivable |
 | Cost | Temporally matched credit changes and item evidence | ◐ ambiguous grants/refunds and unmatched candidates must remain explicit |
 | Source (buy/ability/etc.) | `PurchasableTransactionSource` | ◐ partial (some rows) |
-| Inventory slot → item | `ItemSlot.Contents`, `AresInventory.ItemSlots` | ✅ / ◐ (MultiItemSlot raw) |
+| Inventory slot → item | `ItemSlot.Contents`, `AresInventory.ItemSlots` (`ObjectNetGuid` since 0.9.0) | ✅ / ◐ (MultiItemSlot raw) |
 | Charges purchasable this round | `EquipmentChargeComponent.TotalChargesAllowedToPurchaseThisRound` | ✅ |
 | Inventory correction counters | `AresInventory.CorrectionIndex` / `LastSeenClientCorrectionIndex` | ✅ Int32; strictly increasing per inventory, `LastSeen` always below `Correction`. What they count is inferred from the names only |
 
@@ -132,8 +207,8 @@ also emits the four `LifeChangeEvents[]` members while retaining the raw
 parent. On 13.10 the measured route has five calls in four replays, with
 60 member leaves. On 13.11, 28 arrays in 11 replays yielded 336 checked values.
 Base, Downed and other builds keep their previous raw-array behavior.
-`DamageIconOverride` is a separate wire name: the observed zero-only payloads
-do not establish its type, so it remains raw.
+`DamageIconOverride` is a separate wire name, typed `Byte` since 0.9.0
+([newly typed fields](#newly-typed-fields)).
 
 **The "multiset-identical" figures compare against an independent parser on
 build 13.01 or earlier.** A result from that fixture does not establish
@@ -219,7 +294,7 @@ with 100.
 | Cooldown / start time | `Comp_Ability_CooldownComponent` | ✅ Double |
 | Ability cast observations | `Comp_AbilityStatisticsReplicator.AbilityCastsThisRound[]` — `Player` (subject UUID), `Slot`, `Round`, `RoundPhase`, `CastTime`, `CastLocation` | ✅ cast records repeated in array snapshots; deduplicate by cast identity before counting. In the reference sample, `Player` matches a manifest subject 352/352. |
 | Ability state stream | `AbilitiesAndBuffsComponent` (`_cnc_h1`); bodies recovered from RepLayout tails: `/Script/ShooterGame.AresAbilitySystemComponent` (`__vrfkit_chained_cnc_h1__`) | ◐ FastArray numeric structure: replication keys, deleted/changed item IDs and raw field boundaries. On 1,018 exports all 3,999,493 `_cnc_h1` main windows (22 builds) and all 250,053 main and 181,108 checkpoint chained windows (24 builds) were consumed exactly. Available through `extract_fastarray_observations.py` on those routes, streams and builds. 12.10 and 12.11 have only chained rows; `_cnc_h1` checkpoint rows were never observed and remain unvalidated. Ability/effect names and field meanings remain unverified. |
-| GAS owner / avatar / attribute sets | `AresAbilitySystemComponent` (OwnerActor, AvatarActor, SpawnedAttributes, CachedAttributeSet) | ◐ Component remap exposes these names. OwnerActor/AvatarActor remain raw: all 629,578 measured packed values equal the enclosing actor GUID, not a separately established player owner. See [the reference audit](GAS_AND_PATCHVOLUME_INVESTIGATION.md). |
+| GAS owner / avatar / attribute sets | `AresAbilitySystemComponent` (OwnerActor, AvatarActor, SpawnedAttributes, CachedAttributeSet) | ◐ Component remap exposes these names. OwnerActor/AvatarActor are typed `ObjectNetGuid` since 0.9.0, but all 629,578 measured packed values equal the enclosing actor GUID, so they are not a separately established player owner; `SpawnedAttributes` is a measured array route ([0.9.0](#structured-array-routes)). See [the reference audit](GAS_AND_PATCHVOLUME_INVESTIGATION.md). |
 | Status effects on a player (nearsight / slow / detain / ...) | `EffectManagerComponent:MulticastPlayContinuousEffect` + `MulticastStopContinuousEffect`, on the **affected** player's actor | ✅ named, with start and end — see below |
 | Active effects on a component | `EffectManagerComponent.ServerActiveEffects[i]` children (`FloatValues`, `ObjectValues`, `VectorValues`) | ✅ `FloatValues` / `ObjectValues` carry the effect decoder's JSON in `value_str`, raw bits kept; `VectorValues` stays raw |
 | Active gameplay effects (GAS array) | `AresAbilitySystemComponent.ActiveGameplayEffects` | ◐ No named rows in the ordinary property group in a 714-file audit (checkpoints included). Entries with that name and child handles occur under `AresAbilitySystemComponent_ClassNetCache` (49,076 rows). CNC framing can carry custom-delta properties as well as RPCs, so this location does not prove a function or an absent replicated array. This named array's item decoding remains unverified. |
@@ -282,24 +357,15 @@ resolves through `net_guids.parquet` to a named effect, and
 every one of the 55 nearsight applications has a matching stop, so start, end
 and victim are all recovered.
 
-The names say what the effect is and the measured durations match the game:
+On the reference replay every one of the 55 nearsight applications has a
+matching stop, so start, end and victim are all recovered, and an AoE applies
+to several victims in the same tick, each as its own row ("who was affected" is
+per player, not per cast). The names say what the effect is and the durations
+match the game:
 
-| effect | applications | median duration |
-|---|---|---|
-| `FXC_Wraith_Q_NearsightMissile_Nearsight_C` (Paranoia) | 13 | 2.37 s |
-| `FXC_Vampire_4_NearsightAOE_Nearsight_C` (Leer) | 15 | 0.31 s |
-| `FXC_Wushu_4_SmokeNearsight_C` | 15 | 0.95 s |
-| `FXC_Deadeye_4_Trap_Slowed_C` (trap slow) | 2 | 2.01 s |
-| `FXC_Aggrobot_X_DetainDebuff_C` (detain) | 1 | 3.15 s |
-
-An AoE applies to several victims in the same tick, each as its own row, so
-"who was affected" comes out per player rather than per cast.
-
-Over 71 demo replays the Play/Stop pairs give a much larger duration sample.
-These are not corrections to the table above -- that one is honest about being a
-single replay -- but they are the numbers to quote. **Durations only:** this
-pass paired by `EffectID` to measure length and did not account for every
-unpaired Play, so it says nothing about the termination rate above.
+Durations over 71 demo replays' Play/Stop pairs (**durations only**: the pass
+paired by `EffectID` to measure length and did not account for every unpaired
+Play, so it says nothing about the termination rate):
 
 | effect container | n | median |
 |---|---|---|
@@ -356,63 +422,41 @@ so a Vandal headshot reads 320 = 40 x 4 x 2. Use `DamageDealt`, not
 ### Callout regions: the export names the actor, not the callout
 
 `CalloutRegionTrackingComponent.CurrentRegion` resolves through `net_guids` to
-the region actor a player stands in, which gives a position as a map callout
-rather than as centimetres. What the export carries is correct: the actor's
-object name, `CalloutRegion_A_Short`, whose outer chain ends at the map's
-callout level, `/Game/Maps/Triad/Triad_Callout_Volumes`. That name is a level
-designer's label, not the callout. The game's name for the region is the
-actor's `RegionName`, a string-table text stored in that level; the replay
-does not carry it, and nothing in this repository reads it.
+the region actor a player stands in. What the export carries is correct: the
+actor's object name (`CalloutRegion_A_Short`, outer chain ending at the map's
+callout level, e.g. `/Game/Maps/Triad/Triad_Callout_Volumes`). That name is a
+level designer's label, not the callout: the game's name is the actor's
+`RegionName`, a string-table text stored in that level, which the replay does
+not carry and nothing in this repository reads.
 
-Actor names come in two forms. The split was first measured over 64 demo
-replays covering 12 maps; the 13.06 game files confirm it for all 13, Bind
-included (160 region actors on the first seven maps, 140 on the other six):
-
-| letters left after the prefix | numbered |
-|---|---|
-| Ascent, Bonsai (Split), Duality (Bind), Infinity (Abyss), Port (Icebox), Rook (Corrode), Triad (Haven) | Canyon (Fracture), Foxtrot (Breeze), Jam (Lotus), Juliett (Sunset), Pitt (Pearl), Plummet (Summit) |
-
-The prefix varies independently (`BP_`, `InfinityCallout`, bare), so the
-form is whether letters survive after stripping it. A numbered name
-(`BP_CalloutRegion10`, `BP_CalloutRegion_C_0`) has nothing behind it. A
-lettered name is not a label either: on 9 of the 160 lettered actors the
-game's `RegionName` is another word.
+Actor names come in two forms, measured over 64 demo replays covering 12 maps
+and confirmed for all 13 maps by the 13.06 game files (160 region actors on the
+first seven maps, 140 on the other six): *lettered* (Ascent, Bonsai/Split,
+Duality/Bind, Infinity/Abyss, Port/Icebox, Rook/Corrode, Triad/Haven) and
+*numbered* (Canyon/Fracture, Foxtrot/Breeze, Jam/Lotus, Juliett/Sunset,
+Pitt/Pearl, Plummet/Summit). A numbered name (`BP_CalloutRegion10`) has nothing
+behind it, and a lettered one is not a label either: on 9 of the 160 lettered
+actors the game's `RegionName` is another word.
 
 | map | actor | `RegionName` |
 |---|---|---|
 | Ascent | `CalloutRegion_A_Link` | Tree |
-| Ascent | `CalloutRegion_Back_B` | Boat House |
 | Split | `BP_CalloutRegion_B_Main` | Garage |
 | Haven | `CalloutRegion_A_Short` | Sewer |
-| Haven | `CalloutRegion_C_Short` | Garage |
 | Icebox | `BP_Callout_B_Angled_Container` | Yellow |
 | Bind | `CalloutRegion_B_Lobby` | Fountain |
-| Ascent, Haven | `CalloutRegion_Mid` | Courtyard |
 
-Another word is not necessarily another place -- some may be synonyms -- but a
-label read off the actor name is not the game's. Take names from `RegionName`
-on every map; the two forms only say where the actor name is legible.
-valorant-api.com lists the same names -- its callouts matched the game's
-`RegionName` and super-region on all 300 regions of the 13 maps in 13.06 --
-but keyed by a point location, not by the actor.
+Take names from `RegionName` on every map; valorant-api.com lists the same
+names (matching on all 300 regions of 13 maps in 13.06) keyed by a point
+location, not by the actor. Method: the callout levels of the installed 13.06
+game were read statically and each actor's `RegionName` resolved through the
+map's string table; no game file is in this repository. The region id is stable
+within a map, and its extent can be recovered by pooling player positions.
 
-Method and provenance: the callout levels of the installed 13.06 game were
-read statically and each region actor's `RegionName` resolved
-through the map's string table; no game file or extract is in this
-repository. Lettered means letters remain after stripping `BP_CalloutRegion`,
-`CalloutRegion`, `BP_Callout`, `InfinityCallout` or `BP_`; another word means
-neither name contains the other once the site letter and non-letters are
-dropped (`AttackerSpawn` against "Spawn" counts as the same).
-
-Spike sites have the same trap: a `BombDestination` actor's name does not
-give its site. In Icebox's bomb-mode level, `BombDestination_A_0` has
-`BombSite` B and `BombDestination_B2` has A. Use `TimedBomb.PlantedAtSite`,
-which agreed with the game's plant volumes on all 50 plants of nine 13.06
-replays.
-
-The regions are still usable without names -- the id is stable within a map
-and the spatial extent can be recovered by pooling player positions per
-region.
+Spike sites have the same trap: a `BombDestination` actor's name does not give
+its site (Icebox's `BombDestination_A_0` has `BombSite` B). Use
+`TimedBomb.PlantedAtSite`, which agreed with the game's plant volumes on all 50
+plants of nine 13.06 replays, or `extract_rounds.py`'s `plant_site`.
 
 ### Slows are visible in the movement data itself
 
@@ -682,7 +726,7 @@ otherwise reports a 999-round reserve.
 
 | Data | Source | Status |
 |---|---|---|
-| One row per played round (phases, `buy_end_ms`, result) | `tools/extract_rounds.py` -> `rounds.parquet` | ✅ derived view; a surrender pads `RoundResults` with awarded rounds nobody played (12 on each public fixture), which make no row |
+| One row per played round (phases, `buy_end_ms`, result, plant site and location, planter, defuser, ceremony, ultimates) | `tools/extract_rounds.py` -> `rounds.parquet` | ✅ derived view; a surrender pads `RoundResults` with awarded rounds nobody played (12 on each public fixture), which make no row |
 | Round result (winning team) | `RoundResults` struct blob | ✅ name-based (survives handle shifts) |
 | Per-team round results (13.09) | `RoundResults[round].TeamResults[index].{TeamName,TeamNumber,TeamRole,TeamOutcome}` | ✅ additive, sparse and declaration-driven; the enum outcome is kept numeric, and the raw parent blob is preserved |
 | Team score | derived / `BaseTeamState.Wins`/`Points` | ✅ (R1–R5 invariants verified) |
@@ -738,10 +782,12 @@ an interval owned through an earlier pawn.
 A measured array route expands one exact (group, parent, checksum) identity
 into additive child rows emitted before the retained raw parent. A route
 runs only on the builds `MeasuredArrayRoutes::for_branch`
-(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are nine routes:
-eight (every route but `FocusProjectiles`) run on 13.01--13.06, 13.09 and
-13.10; those eight but the projectile path on 13.08; a measured subset on
-11.06--13.00. All nine run on 13.11. `FocusProjectiles` runs on 12.05 and 13.11
+(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are twelve routes:
+nine structured ones, of which eight (every route but `FocusProjectiles`) run on
+13.01--13.06, 13.09 and 13.10, those eight but the projectile path on 13.08, a
+measured subset on 11.06--13.00, and all nine on 13.11 and china-13.11
+(`FocusProjectiles` also on 12.05); and the three property arrays of
+[0.9.0](#structured-array-routes)
 ([route table](LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
 
 | Array | Members | Column | Meaning |
@@ -758,13 +804,31 @@ eight (every route but `FocusProjectiles`) run on 13.01--13.06, 13.09 and
 | `KillData` | `WeaponTheme` | `value_str` | A true prefix, then a terminated FString (not an FName) |
 | `RequestedIgnoreActors` | its child | `value_i64` | Packed NetGUID |
 | `TrackedRewards` | `LocalizedRewardName` | `value_str` | The FText history tree as JSON, below |
-| `FocusProjectiles` (12.05 and 13.11 `Clay_PC_C` only) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
+| `FocusProjectiles` (12.05, 13.11 and china-13.11 `Clay_PC_C` only) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
+
+The three 0.9.0 property arrays are tabled under
+[Structured-array routes](#structured-array-routes).
 
 A reference of 0 is a null reference; a null `value_i64` means nothing was
 decoded. Checkpoint rows also join on `checkpoint_index`. A malformed window
 stays raw and moves `array_leaf_decode_errors`. `TransitionContext`
 (`EquippableStateMachineComponent`) is a packed NetGUID in `value_i64` too, and
 all its checkpoint observations are 0.
+
+### `FocusProjectiles` route in brief
+
+- Group `Clay_PC_C`, admitted on 12.05, 13.11 and china-13.11 only; the parent
+  at handle 45 (checksum 957945936) and member at 46 (831657485) must both be
+  declared, or the parent stays raw and `focus_projectiles_declaration_refusals`
+  moves.
+- Grammar: a capacity, then changed indices each carrying one IntPacked NetGUID
+  member at encoded handle 47; every element and the array end on an explicit
+  zero terminator, and one empty-delta zero byte is spared (counted).
+- Output: additive `value_i64` children before the retained raw parent, counted
+  in `route_children_focus_projectiles`; references are not resolved to paths
+  and imply no gameplay credit.
+- Evidence is bounded (one public 12.05 fixture: 102 main parents, 53 populated):
+  [route, counters and evidence](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 ### TrackedRewards: Rewards is derived, not typed
 
@@ -861,6 +925,7 @@ every row.
 | Build / branch / version / changelist | `manifest` |
 | Duration, timestamp (FDateTime), encryption/compression flags | `manifest` |
 | Platform, build config, network checksum/GUID | `manifest` |
+| Network and header versions, custom-version counts, header extension | `manifest` (`header_network_version`, `engine_network_protocol_version`, `custom_version_count`, `info_custom_version_count`, `valorant_header_extension`; every entry via `vrfkit inspect --json`) |
 | Stats (packets / bunches / blocks / fields / RPCs / malformed / skipped) | `manifest` |
 | playerLoadouts (subject → agent/skin/spray), matchID | `manifest` game_specific_data |
 

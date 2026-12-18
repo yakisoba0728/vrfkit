@@ -65,10 +65,13 @@ hashed before and after; a changed input fails the run.
 
 ## Measured builds
 
-Both tools accept 11.06--12.09, 13.01--13.06 and 13.08--13.10 (`MEASURED_BUILDS`) and refuse
+Both tools accept 11.06--12.09, 13.01--13.06 and 13.08--13.11 plus china-13.11 (`MEASURED_BUILDS`) and refuse
 12.10, 12.11, 13.00 and any future build before reading a row, even one whose
 declarations happen to match: parser support is not enough, and those three
 builds emit no KillData children.
+
+The join table below stops at 13.10; 13.11 and china-13.11 are admitted by the
+same build gate without a row of their own here.
 
 | Exports | Validated deaths | Complete main entities | Joins | Unmatched deaths / observations | Finisher revisions | Checkpoint snapshots matched | Lag (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|

@@ -5,12 +5,13 @@ main-stream parser, raw preservation and typed overlay as `validate` and
 `export`, with synchronous callbacks instead of output files. There is no
 second decoder to keep in sync.
 
-This API is currently available from source. The workspace crates are not
-published to crates.io; API compatibility follows the source revision you pin.
-The [final consolidation migration](archive/FINAL_CONSOLIDATION_MIGRATION.md) describes
-new direct-network error cases and the checkpoint path budget. The earlier
-[API and counter migration](archive/PHASE_C_MIGRATION.md) remains applicable.
-For a neighboring checkout:
+Available from source only: the workspace crates are not published to
+crates.io, and API compatibility follows the source revision you pin (this
+page describes 0.9.0). Moving from 0.8.2: [Migrating to 0.9.0](#migrating-from-082-to-090).
+From 0.5.x or earlier also read the
+[final consolidation migration](archive/FINAL_CONSOLIDATION_MIGRATION.md) and
+the [API and counter migration](archive/PHASE_C_MIGRATION.md). For a
+neighboring checkout:
 
 ```toml
 [dependencies]
@@ -25,22 +26,20 @@ feature also builds the CLI's Parquet writers.
 
 ```rust
 use std::convert::Infallible;
-use vrfkit::{ReplayEvent, ReplayReader};
+use vrfkit::{FieldValue, ReplayEvent, ReplayReader};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut unknown = 0_u64;
     let summary = ReplayReader::new().read_path("match.vrf", |event| {
         if let ReplayEvent::Records(batch) = event {
             for field in batch.fields {
-                if field.value_i64.is_none()
-                    && field.value_f64.is_none()
-                    && field.value_bool.is_none()
-                    && field.value_str.is_none()
-                {
+                if matches!(field.value, FieldValue::None) {
                     unknown += 1;
                     // field.raw_bits and field.bit_count still describe the
                     // preserved window. Clone a row only if you need to keep it.
                 }
+                // field.value_i64() / value_f64() / value_bool() / value_str()
+                // read the typed slot as Option<_> (see "Typed values").
             }
         }
         Ok::<(), Infallible>(())
@@ -52,6 +51,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Typed values
+
+`FieldRecord.value` is a `FieldValue` (re-exported by `vrf_export` and
+`vrfkit`): `None | I64(i64) | F64(f64) | Bool(bool) | Str(String)`. At most one
+`value_*` column is filled per row, so one tagged slot replaces four
+`Option`s and keeps the record at 128 bytes or less. `value_i64()`,
+`value_f64()`, `value_bool()` and `value_str()` return `Option<_>`; `None` means
+the field has no overlay type or its decode failed and `raw_bits` stands alone.
+
 The complete runnable example prints aggregate counts without printing
 player identifiers or payload contents:
 
@@ -60,8 +68,9 @@ cargo +1.86.0 run --release -p vrfkit --no-default-features --example stream_rep
 ```
 
 `read_path` opens the file read-only and reads it one container chunk at a
-time. It retains a reusable encoded-chunk buffer, the current decompressed
-chunk and at most one prepared chunk ahead. Checkpoint, repeated Header and
+time. It retains a reusable encoded-chunk buffer (a body is capped at
+`vrf_container::MAX_ENCODED_CHUNK_SIZE`, 256 MiB, reserved fallibly), the
+current decompressed chunk and at most one prepared chunk ahead. Checkpoint, repeated Header and
 unknown payloads are range-checked before seeking past them. Checkpoints are
 counted as skipped by default. `read_path_with_options` can explicitly enable
 snapshot callbacks, as described below. Metadata parsing buffers the format's
@@ -69,9 +78,9 @@ bounded info prefix and the declared Header payload, then releases them.
 
 If you already have the bytes, `reader.read(&bytes, callback)` borrows them
 without another whole-file copy. Both input paths use the same decode pass,
-callback ordering and quality counters. The CLI's `validate` and `export`
-commands now reuse the same file input source; `export --checkpoints` adds an
-independent checkpoint cursor. See [CLI file input](CLI_INPUT_STREAMING.md).
+callback ordering and quality counters. The CLI commands (`inspect`, `validate`, `diag`, `export`) use the same file
+input source; `export --checkpoints` adds an independent checkpoint cursor. See
+[CLI file input](CLI_INPUT_STREAMING.md).
 
 File-input memory scales with the largest encoded chunk, current and prefetched
 decoded chunks, metadata and parser state, rather than total file size.
@@ -135,30 +144,20 @@ cargo +1.86.0 run -p vrfkit --no-default-features --example read_bounded_stdin -
 | First `Ok(0)` from a nonempty read request | Treat it as EOF; do not poll for later data. |
 | Consumer rejection | Return the original `ReadError::Consumer(E)` and stop further callbacks. The complete input has already been consumed. |
 
-The retained encoded length and requested vector capacity are capped at the
-given limit. Allocation grows as bytes arrive; even a very large limit is not
-reserved up front. The input loop also uses an 8 KiB scratch buffer. Allocation
-refusal reports an I/O error with `ErrorKind::OutOfMemory`. Allocator overhead
-and transient allocation behavior, decompressed chunks, parser state, GUID
-maps, schema storage and data retained by callbacks are separate costs. The
-encoded-byte cap is not a fixed bound on total process memory; choose it for
-the application's input policy and continue to apply schema limits as needed.
+The retained encoded length and requested capacity are capped at the limit,
+and allocation grows as bytes arrive (a large limit is not reserved up front).
+Allocation refusal is an I/O error with `ErrorKind::OutOfMemory`. The cap bounds
+encoded bytes only, not decompressed chunks, parser state, GUID maps or data a
+callback retains.
 
-This synchronous method may wait for EOF indefinitely. Configure timeouts or
-cancellation on the source when needed; consumer callbacks cannot cancel the
-buffering phase. It consumes the source from its current position and never
-rewinds it. For caller-supplied wrappers that read ahead, the byte count applies
-to what their `Read` implementation delivers to this method; underlying reads
-remain controlled by that wrapper. A source error or excess byte takes priority
-over any parser or consumer error because decoding has not started yet.
-
-EOF and the size check do not validate the replay as a whole. Later structural
-errors can still follow provisional callbacks. Checkpoint decoding and schema
-limits use the supplied `ReadOptions`, with the same independent snapshot
-state and file-order error policy as the slice API. Existing `read` and
-`read_path` defaults are unchanged. `ReadError` was already non-exhaustive;
-handle the additive `InputLimit` variant if input policy refusals need a
-separate application response. This mode works without default features.
+The method may wait for EOF indefinitely and cannot be cancelled by a
+callback: put timeouts on the source. It reads from the source's current
+position and never rewinds it. A source error or excess byte outranks any
+parser or consumer error, because decoding has not started. EOF and the size
+check do not validate the replay: later structural errors can still follow
+provisional callbacks. Existing `read` and `read_path` defaults are unchanged,
+`ReadError` is non-exhaustive (handle `InputLimit` if input refusals need their
+own response), and the mode works without default features.
 
 ## Callback and ownership contract
 
@@ -446,3 +445,22 @@ Its displayed text is unchanged, and its source retains the typed
 failures inside a snapshot. See the
 [final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
 Parquet columns and existing main counters are unchanged.
+
+## Migrating from 0.8.2 to 0.9.0
+
+CLI arguments and Parquet column schemas are unchanged (new manifest keys and
+summary lines are additive); only the Rust source API moved. Pin an exact
+revision and fix these at compile time:
+
+| Crate | Change |
+|---|---|
+| `vrf-export` | `FieldRecord.value_i64` / `value_f64` / `value_bool` / `value_str` fields became getters over one `FieldRecord.value: FieldValue` (`None`, `I64`, `F64`, `Bool`, `Str`). Replace `rec.value_i64` with `rec.value_i64()` and construct with `value: FieldValue::I64(..)`. `CheckpointBlockRecord`'s six path fields are `Option<Arc<str>>` (shared with `NetGuidCache`; `get_path_arc_by_guid` / `get_outer_path_arc` are new) instead of `Option<String>`: deref or `.to_string()` where a `String` was expected. |
+| `vrf-net` | `ReplicationReader::process_packet`, `finish_with_sink`, `parse_rep_layout`, `parse_class_net_cache`, `read_content_block_header` and `internal_load_object` take `S: Trait + ?Sized` instead of `&mut dyn Trait`, so the pipeline monomorphizes over its sink; `&mut dyn Trait` callers still compile. New `ReplicationReader::into_stats` consumes the reader and returns `NetStats`. `RawBunchHeader.raw_close_reason: u8` sits beside the folded `close_reason`. |
+| `vrf-container` | New `MAX_ENCODED_CHUNK_SIZE`, `decompress_replay_data_into` and `decompress_checkpoint_into` (reuse one plaintext buffer across chunks), `ReplayInfo.custom_versions`, `ReplayHeader.custom_versions` (`Vec<([u32; 4], i32)>`), `valorant_header_extension_raw` (bytes, 12.06+) and `valorant_header_extension` (text only when exactly one NUL-terminated string). Removed `ContainerError::UnregisteredCustomVersion`: match arms naming it must go. |
+| `vrf-movement` | Opt-in `MovementWire`, `MovementMoveRaw` and `decode_movement_rpc_raw` keep the raw rotation-input, yaw-multiplier and flag bytes (their meaning is not established); the ordinary `decode_movement_rpc` path is unchanged. Removed the dead `MovementUpdate`, `MovementError::UpdateIndexOutOfRange` and `MovementMove::mode_flags`. |
+| `vrf-frame` | New `FrameMeta` (frame index, exact `timeSeconds`, level index, streaming levels), `DetailedPacket` and `walk_frames_detailed`; `walk_demo_frames` is a wrapper over the same walk. |
+
+`vrfkit` itself adds `inspect --json` (see [USAGE](USAGE.md#inspect)) and the
+manifest keys listed in [DATA.md](DATA.md#manifest-keys-added-in-090); `FieldValue`
+is re-exported from the crate root. The 0.6.0 notes above still apply to older
+consumers. For output differences, read the [changelog](../CHANGELOG.md).
