@@ -153,6 +153,21 @@ class HolderTests(GunfightFixture):
         self.assertIsNone(document["ammo"][0]["subject"])
         self.assertIsNone(document["ammo"][0]["owner_net_guid"])
         self.assertEqual(document["counts"]["records whose owner is zero"], 1)
+        self.assertEqual(document["counts"]["records whose owner is null"], 0)
+
+    def test_same_packet_owner_writes_keep_file_order_even_when_guid_decreases(self):
+        document = self.build([owner(1500, 20, B["pawn"]), owner(1500, 20, A["pawn"]),
+                               ammo(1600, 25, MAG, 24)])
+        self.assertEqual(document["ammo"][0]["owner_net_guid"], A["pawn"])
+        self.assertEqual(document["ammo"][0]["subject"], "subject-a")
+
+    def test_a_null_owner_write_is_counted_separately_and_sorts_beside_an_int_owner(self):
+        document = self.build([owner(1500, 20, B["pawn"]), owner(1500, 20, None),
+                               ammo(1600, 25, MAG, 24)])
+        self.assertIsNone(document["ammo"][0]["subject"])
+        self.assertIsNone(document["ammo"][0]["owner_net_guid"])
+        self.assertEqual(document["counts"]["records whose owner is null"], 1)
+        self.assertEqual(document["counts"]["records whose owner is zero"], 0)
 
     def test_an_owner_that_is_not_a_player_body_is_kept_and_counted(self):
         document = self.build([owner(1500, 20, 777), ammo(1600, 25, MAG, 24)])

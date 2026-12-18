@@ -22,9 +22,9 @@ Three components are read, each a sub-object of an equippable actor
   `ClientResetStateMachine` RPC (counted per player).
 
 The holder is the equippable's own `Owner` as written at or before the row's
-packet (the last write of that actor; GUID 0 is unowned), joined to a player
-through `player_identity.py`. A row whose owner is unwritten, zero or not a
-player body is counted and kept with a null subject.
+packet (the last write of that actor in file order; GUID 0 is unowned), joined
+to a player through `player_identity.py`. A row whose owner is unwritten, null,
+zero or not a player body is counted and kept with a null subject.
 
 Same-packet writes are never overwritten: two writes of one ammo component in a
 packet stay two records, and a zoom or state-machine member that repeats in a
@@ -76,7 +76,8 @@ COUNT_KEYS = (
     "state machine unrecognised members", "state machine float rows read from raw bits",
     "state machine object references read from raw bits",
     "state machine rows without a usable value", "state machine reset RPCs",
-    "state machine rows of other RPCs", "records without an owner write", "records whose owner is zero",
+    "state machine rows of other RPCs", "records without an owner write",
+    "records whose owner is null", "records whose owner is zero",
     "records whose owner is not a player body", "records before the first round",
     "equippable actors without an actors row", "equippable actors with more than one class path",
     "rows out of packet order",
@@ -236,8 +237,10 @@ def build(export: Path) -> dict:
                                                           "transition_context")):
             record[label] = names.get(record.get(guid)) if record.get(guid) else None
 
-    histories = {actor: ([p for p, _ in sorted(w)], [o for _, o in sorted(w)])
-                 for actor, w in owner_writes.items()}
+    histories = {}
+    for actor, writes in owner_writes.items():
+        ordered = sorted(writes, key=lambda x: x[0])
+        histories[actor] = ([p for p, _ in ordered], [o for _, o in ordered])
 
     def owner_of(actor, packet):
         packets, owners = histories.get(actor, ((), ()))
@@ -254,12 +257,14 @@ def build(export: Path) -> dict:
         subject = None
         if why:
             counts["records without an owner write"] += 1
-        elif not owner:
+        elif owner is None:
+            counts["records whose owner is null"] += 1
+        elif owner == 0:
             counts["records whose owner is zero"] += 1
             owner = None
         else:
             subject = bodies.get(owner)
-            counts["records whose owner is not a player body"] += subject is None
+            counts["records whose owner is not a player body"] += int(subject is None)
         index = bisect.bisect_right(starts, time_ms) - 1
         if index < 0:
             counts["records before the first round"] += 1

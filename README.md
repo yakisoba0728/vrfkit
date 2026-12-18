@@ -197,13 +197,15 @@ A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-r
 exported 49 more replays; two failed the strict checkpoint GUID comparison.
 
 Structured-array child rows are admitted per build and per route. Fourteen routes
-are measured: nine structured ones, of which eight (all but `FocusProjectiles`)
-run on 13.01--13.06, 13.09 and 13.10, those eight but the projectile path on
-13.08, a measured subset on 11.06--13.00, and all nine on 13.11 and china-13.11
-(`FocusProjectiles` also on [twelve more builds](docs/LEGACY_BUILD_SUPPORT.md#routes-added-after-090)); 0.9.0 adds three property-array routes
-(`SpawnedAttributes`, `AuthUsingCharacters`, `VisibleCharacterOverrides`) and
-the unreleased tree two more (`SoundTheAlarm.SpottedCharactersOnDeath`, the
-nested `EffectLocations`), each admitted only on builds where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
+are measured: nine structured ones, of which all nine run on 13.01--13.06,
+13.10, 13.11 and china-13.11, eight on 13.08 (no projectile path) and 13.09 (no
+`FocusProjectiles`), and a measured subset on 11.06--13.00 (`FocusProjectiles`
+on 12.05, 12.06, 12.08 and 12.09 as well -- 13 builds total,
+[ten more than 0.9.0](docs/LEGACY_BUILD_SUPPORT.md#routes-added-after-090));
+0.9.0 adds three property-array routes (`SpawnedAttributes`,
+`AuthUsingCharacters`, `VisibleCharacterOverrides`) and the unreleased tree two
+more (`SoundTheAlarm.SpottedCharactersOnDeath`, the nested `EffectLocations`),
+each admitted only on builds where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
 [0.9.0 routes](docs/DATA.md#structured-array-routes)). Check
 `totals.blind_coverage_counts` in the player effects output for verified,
 empty, incomplete and unknown deltas; re-export if `missing_or_partial` or
@@ -285,7 +287,7 @@ everything else: the [changelog](CHANGELOG.md).
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
 **1016 Rust tests (non-Windows)**, with zero failures or ignored tests. The
 Windows suite contains **1017 Rust tests (Windows)**. The full Python suite has
-**1774 Python tests**. The documentation guard measures the executing platform's
+**1778 Python tests**. The documentation guard measures the executing platform's
 suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)

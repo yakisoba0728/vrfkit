@@ -270,6 +270,22 @@ class CasterTests(TargetingFixture):
         self.assertEqual([c["subject"] for c in document["clicks"]], ["subject-a", "subject-b", None])
         c = document["counts"]
         self.assertEqual(c["records whose owner is zero"], 1)
+        self.assertEqual(c["records whose owner is null"], 0)
+
+    def test_same_packet_owner_writes_keep_file_order_even_when_guid_decreases(self):
+        document = self.build(owner(2500, 10, B["pawn"]), owner(2500, 10, A["pawn"]),
+                              single(3000, 15, P1))
+        self.assertEqual(document["clicks"][0]["owner_net_guid"], A["pawn"])
+        self.assertEqual(document["clicks"][0]["subject"], "subject-a")
+
+    def test_a_null_owner_write_is_counted_separately_and_sorts_beside_an_int_owner(self):
+        document = self.build(owner(2500, 10, B["pawn"]), owner(2500, 10, None),
+                              single(3000, 15, P1))
+        self.assertIsNone(document["clicks"][0]["owner_net_guid"])
+        self.assertIsNone(document["clicks"][0]["subject"])
+        c = document["counts"]
+        self.assertEqual(c["records whose owner is null"], 1)
+        self.assertEqual(c["records whose owner is zero"], 0)
 
     def test_an_owner_that_is_no_body_and_an_actor_with_no_owner_are_counted(self):
         document = self.build(owner(1500, 4, 777), single(2000, 5, P1), single(2100, 6, P2, actor=OTHER),
