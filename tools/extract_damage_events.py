@@ -11,6 +11,15 @@ a `SpawnedCharacter` pawn one player claims (player_identity.py). `NetTimestamp`
 -3.4028e38 and `RespawnNumber` -1 are sentinels and become null (210 of 632
 records on 13.01).
 
+The weapon is `EquippableUsed`'s class (actors.parquet, then net_guids.parquet
+for a GUID the actor table never opened). When the RPC names none, an
+agent-ability object that `DamageCauser` names (a class path holding `/Ability_`:
+Tejo's missile explosion) stands in for it -- never a pawn or a kill volume --
+and `weapon_source` says which route resolved the row. `weapon_name` is the
+equippable table's name, else `ABILITY_NAMES`' (the equippable table prices
+weapons by name, so its entries are not extended here). `damage_type` is the
+DamageType class's NetGUID and `damage_type_name` its net_guids.parquet path.
+
 Killing blows on a player body (conflicting claims included) must pair one to
 one, in time order per victim, with `events.characterDeath` (victim = word1);
 anything unpaired fails the run.
@@ -44,6 +53,54 @@ SCALARS = {
 _TYPES = {"value_i64": pa.int64(), "value_f64": pa.float64(), "value_str": pa.string(),
           "value_bool": pa.bool_()}
 VECTORS = {"DamageOrigin": "origin", "DamageImpactLocation": "impact", "DamageDirection": "direction"}
+#: Columns appended after the vectors: already typed by the overlay, on _Point
+#: and (but the normal) _Base alike.
+EXTRA_SCALARS = {
+    "KillCreditPlayerState": ("kill_credit_player_state", "value_i64"),
+    "DamageType": ("damage_type", "value_i64"),
+    "bEquippableUsedZoomed": ("is_zoomed", "value_bool"),
+    "bEquippableUsedInFocusMode": ("is_focus_mode", "value_bool"),
+}
+NORMAL = ("DamageImpactNormal", "impact_normal")
+#: A GUID of 0 is the null reference in these columns.
+GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_state", "damage_type")
+#: Agent ability class -> display name, for the weapons equippable_table.py does
+#: not list. Chosen from the class names, not the wire: every class here was
+#: seen as `EquippableUsed` or `DamageCauser` in a 13.01-13.11 export.
+ABILITY_NAMES = {
+    "/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C":
+        "Guided Salvo",
+    "/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion.GameObject_Cashew_E_Explosion_C":
+        "Guided Salvo",
+    "/Game/Characters/Cashew/S0/Ability_Q/GameObject_Cashew_Q_ShellShockGrenade."
+    "GameObject_Cashew_Q_ShellShockGrenade_C": "Special Delivery",
+    "/Game/Characters/Cashew/S0/Ability_X/Ability_Cashew_X_Airstrike.Ability_Cashew_X_Airstrike_C":
+        "Armageddon",
+    "/Game/Characters/Sprinter/S0/Ability_X/Gun_Sprinter_X_HeavyLightningGun_Production."
+    "Gun_Sprinter_X_HeavyLightningGun_Production_C": "Overdrive",
+    "/Game/Characters/Grenadier/S0/Ability_Q/Ability_Grenadier_Q_BasicSemtex."
+    "Ability_Grenadier_Q_BasicSemtex_C": "FRAG/ment",
+    "/Game/Characters/Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production."
+    "Ability_Wushu_X_Dagger_Production_C": "Blade Storm",
+    "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C":
+        "Paint Shells",
+    "/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary."
+    "Projectile_Clay_4_Projectile_Secondary_C": "Paint Shells",
+    "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C":
+        "Showstopper",
+    "/Game/Characters/Hunter/S0/Ability_X/Ability_Hunter_X_LaserMulti.Ability_Hunter_X_LaserMulti_C":
+        "Hunter's Fury",
+    "/Game/Characters/Hunter/S0/Ability_4/GameObject_Hunter_4_ExplosiveBolt_Explosion."
+    "GameObject_Hunter_4_ExplosiveBolt_Explosion_C": "Shock Bolt",
+    "/Game/Characters/Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production."
+    "Ability_Phoenix_4_Molotov_Production_C": "Hot Hands",
+    "/Game/Characters/AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch."
+    "Ability_Aggrobot_C_ExplodeyPatch_C": "Mosh Pit",
+}
+#: A `DamageCauser` class standing in for a missing `EquippableUsed` is an
+#: agent ability object; a pawn, controller or kill volume is not a weapon.
+ABILITY_CAUSER_MARK = "/Ability_"
+WEAPON_SOURCES = ("equippable", "net_guid", "damage_causer")
 SENTINELS = {"net_timestamp": -3.4028234663852886e38, "respawn_number": -1}
 #: A killing blow lands 8-31 ms after its characterDeath (3,148 pairs, 22 exports).
 KILL_FEED_SLACK_MS = 100
@@ -55,10 +112,15 @@ SCHEMA = pa.schema([
                                         "weapon_class_path", "weapon_name")),
     *((column, _TYPES[value]) for column, value in SCALARS.values()),
     *((f"{v}_{axis}", pa.float64()) for v in VECTORS.values() for axis in "xyz"),
+    *((column, _TYPES[value]) for column, value in EXTRA_SCALARS.values()),
+    *((f"{NORMAL[1]}_{axis}", pa.float64()) for axis in "xyz"),
+    ("damage_type_name", pa.string()), ("weapon_source", pa.string()),
 ])
 COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
               "untyped parameter rows", "unparsed vectors", "actor GUIDs with two classes",
-              "weapon GUIDs without a class", "killing blows on a player body",
+              "weapon GUIDs without a class", "weapon classes from net_guids",
+              "weapon classes from DamageCauser", "weapon classes without a display name",
+              "damage types without a name", "killing blows on a player body",
               "characterDeath events", "kill feed pairs", "killing blows without a death",
               "deaths without a killing blow", *(f"player_identity {k}" for k in IDENTITY_KEYS))
 
@@ -73,6 +135,34 @@ def actor_classes(export: Path, counts: Counter) -> dict:
             counts["actor GUIDs with two classes"] += 1
             classes[guid] = None
     return classes
+
+
+def net_guid_paths(export: Path) -> dict:
+    """NetGUID -> path from net_guids.parquet, or {} when the export has none."""
+    path = export / "net_guids.parquet"
+    if not path.exists():
+        return {}
+    table = read_parquet(path, columns=["net_guid", "path"])
+    return dict(zip(table.column("net_guid").to_pylist(),
+                    pc.cast(table.column("path"), pa.string()).to_pylist()))
+
+
+def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter):
+    """`(class path, source)` of a weapon: the equippable's class, else its
+    net_guids path, else the ability object `DamageCauser` names."""
+    if guid:
+        if classes.get(guid):
+            return classes[guid], "equippable"
+        if net_paths.get(guid):
+            counts["weapon classes from net_guids"] += 1
+            return net_paths[guid], "net_guid"
+        counts["weapon GUIDs without a class"] += 1
+        return None, None
+    path = classes.get(causer) if causer else None
+    if path and ABILITY_CAUSER_MARK in path:
+        counts["weapon classes from DamageCauser"] += 1
+        return path, "damage_causer"
+    return None, None
 
 
 def invocations(export: Path, counts: Counter):
@@ -106,6 +196,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     bodies = identity.subjects
     subject_of_state = {p.get("actor_net_guid"): p.get("subject") for p in manifest.get("players", [])}
     classes = actor_classes(export, counts)
+    net_paths = net_guid_paths(export)
     rows = []
     for first, parameters in invocations(export, counts):
         function = first["field_name"].split(".", 1)[0]
@@ -126,22 +217,34 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 counts["sentinels nulled"] += 1
                 value = None
             out[column] = value
-        for parameter, prefix in VECTORS.items():
+        for parameter, (column, value_column) in EXTRA_SCALARS.items():
+            row = parameters.get(parameter)
+            if row is None:
+                continue
+            if row[value_column] is None:
+                counts["untyped parameter rows"] += 1
+            out[column] = row[value_column]
+        for parameter, prefix in {**VECTORS, NORMAL[0]: NORMAL[1]}.items():
             if parameter in parameters:
                 try:
                     out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = map(
                         float, parameters[parameter]["value_str"].strip("()").split(","))
                 except (AttributeError, ValueError):
                     counts["unparsed vectors"] += 1
-        for column in ("weapon_net_guid", "damager_player_state"):
+        for column in GUID_COLUMNS:
             out[column] = out[column] or None  # GUID 0 is the null reference
         out["damager_subject"] = subject_of_state.get(out["damager_player_state"])
-        if out["weapon_net_guid"]:
-            out["weapon_class_path"] = classes.get(out["weapon_net_guid"])
-            if out["weapon_class_path"] is None:
-                counts["weapon GUIDs without a class"] += 1
+        causer = parameters.get("DamageCauser")
+        out["weapon_class_path"], out["weapon_source"] = resolve_weapon(
+            out["weapon_net_guid"], causer["value_i64"] if causer else None,
+            classes, net_paths, counts)
+        if out["weapon_class_path"]:
             hit = EQUIPPABLE_BY_PATH.get(out["weapon_class_path"])
-            out["weapon_name"] = hit[0] if hit else None
+            out["weapon_name"] = ABILITY_NAMES.get(out["weapon_class_path"]) or (hit[0] if hit else None)
+            counts["weapon classes without a display name"] += out["weapon_name"] is None
+        if out["damage_type"]:
+            out["damage_type_name"] = net_paths.get(out["damage_type"])
+            counts["damage types without a name"] += out["damage_type_name"] is None
         rows.append(out)
 
     blows, deaths = defaultdict(list), defaultdict(list)

@@ -136,3 +136,126 @@ class ExtractDamageEventsTests(TempDirTestCase):
         self.assertEqual(read_parquet(out).schema, damage.SCHEMA)
         for key in damage.COUNT_KEYS:
             self.assertIn(f"  {key}: ", stdout)
+
+
+SALVO = "/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C"
+EXPLOSION = ("/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion."
+             "GameObject_Cashew_E_Explosion_C")
+SALVO_GUID, CAUSER, KILLER_PC, DMG_TYPE = 61, 62, 63, 64
+
+
+def replace_params(rows, **values):
+    """`rows` with each named parameter's (i64, f64, bool, str) replaced."""
+    return [(t, a, n, *values.get(n.partition(".")[2], v)) for t, a, n, *v in rows]
+
+
+def extras(t, actor, **values):
+    """invocation() plus the newly appended parameters, each overridable."""
+    base = {"KillCreditPlayerState": (STATE + 5, None, None, None),
+            "DamageType": (DMG_TYPE, None, None, None),
+            "bEquippableUsedZoomed": (None, None, True, None),
+            "bEquippableUsedInFocusMode": (None, None, False, None),
+            "DamageImpactNormal": (None, None, None, "(0.5,-0.25,1)")}
+    base.update(values)
+    rows = [(t, actor, f"{POINT}.{name}", *v) for name, v in base.items()]
+    return invocation(t, actor) + rows
+
+
+class AppendedColumnsTests(TempDirTestCase):
+    setUp = ExtractDamageEventsTests.setUp
+    write = ExtractDamageEventsTests.write
+    run_main = ExtractDamageEventsTests.run_main
+
+    def write_tables(self, rows, *, actors=None, net_guids=None):
+        self.write(rows, [])
+        classes = {PAWN: "/Game/Characters/Wushu/Wushu_PC.Wushu_PC_C", WALL: "/Game/X/Wall.Wall_C",
+                   GUN: VANDAL, SALVO_GUID: SALVO, CAUSER: EXPLOSION,
+                   KILLER_PC: "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"}
+        classes = classes if actors is None else actors
+        pq.write_table(pa.table({"actor_net_guid": list(classes), "class_path": list(classes.values())}),
+                       self.export / "actors.parquet")
+        paths = {DMG_TYPE: "DmgType_Cashew_E_Missile_C"} if net_guids is None else net_guids
+        pq.write_table(pa.table({"net_guid": pa.array(list(paths), pa.uint32()),
+                                 "path": pa.array(list(paths.values()), pa.string())}),
+                       self.export / "net_guids.parquet")
+        return self.export
+
+    def only(self, rows, **kwargs):
+        built, counts, problems = damage.build(self.write_tables(rows, **kwargs))
+        self.assertEqual(problems, [])
+        return built[0], counts
+
+    def test_the_already_typed_combat_columns_are_appended(self):
+        row, _ = self.only(extras(100, WALL))
+        self.assertEqual((row["kill_credit_player_state"], row["damage_type"], row["is_zoomed"],
+                          row["is_focus_mode"]), (STATE + 5, DMG_TYPE, True, False))
+        self.assertEqual((row["impact_normal_x"], row["impact_normal_y"], row["impact_normal_z"]),
+                         (0.5, -0.25, 1.0))
+        self.assertEqual(row["damage_type_name"], "DmgType_Cashew_E_Missile_C")
+        self.assertEqual(damage.SCHEMA.names[-9:], [
+            "kill_credit_player_state", "damage_type", "is_zoomed", "is_focus_mode",
+            "impact_normal_x", "impact_normal_y", "impact_normal_z", "damage_type_name",
+            "weapon_source"])
+
+    def test_a_null_reference_stays_null_and_an_unnamed_type_is_counted(self):
+        rows = replace_params(extras(100, WALL), KillCreditPlayerState=(0, None, None, None))
+        row, counts = self.only(rows, net_guids={})
+        self.assertEqual((row["kill_credit_player_state"], row["damage_type_name"]), (None, None))
+        self.assertEqual(counts["damage types without a name"], 1)
+        row, _ = self.only(replace_params(extras(100, WALL), DamageType=(0, None, None, None)))
+        self.assertEqual((row["damage_type"], row["damage_type_name"]), (None, None))
+
+    def test_an_ability_weapon_gets_its_name_and_a_gun_keeps_the_equippable_table_name(self):
+        rows = replace_params(extras(100, WALL), EquippableUsed=(SALVO_GUID, None, None, None))
+        rows += extras(200, WALL)
+        built, counts, _ = damage.build(self.write_tables(rows))
+        self.assertEqual([(r["weapon_name"], r["weapon_source"]) for r in built],
+                         [("Guided Salvo", "equippable"), ("Vandal", "equippable")])
+        self.assertEqual(counts["weapon classes without a display name"], 0)
+
+    def test_an_unlisted_ability_weapon_has_a_class_but_no_name_and_is_counted(self):
+        unknown = "/Game/Characters/Pine/S0/Ability_E/Ability_Pine_E_RadEater.Ability_Pine_E_RadEater_C"
+        rows = replace_params(extras(100, WALL), EquippableUsed=(SALVO_GUID, None, None, None))
+        row, counts = self.only(rows, actors={WALL: "/Game/X/Wall.Wall_C", SALVO_GUID: unknown})
+        self.assertEqual((row["weapon_class_path"], row["weapon_name"]), (unknown, None))
+        self.assertEqual(counts["weapon classes without a display name"], 1)
+
+    def test_a_guid_the_actor_table_never_opened_resolves_through_net_guids(self):
+        rows = replace_params(extras(100, WALL), EquippableUsed=(GUN + 9, None, None, None))
+        row, counts = self.only(rows, net_guids={DMG_TYPE: "DmgType_AK_C", GUN + 9: "Default__AssaultRifle_AK_C"},
+                                actors={WALL: "/Game/X/Wall.Wall_C"})
+        self.assertEqual((row["weapon_name"], row["weapon_source"]), ("Vandal", "net_guid"))
+        self.assertEqual((counts["weapon classes from net_guids"], counts["weapon GUIDs without a class"]), (1, 0))
+        row, counts = self.only(rows, net_guids={}, actors={WALL: "/Game/X/Wall.Wall_C"})
+        self.assertEqual((row["weapon_class_path"], row["weapon_source"]), (None, None))
+        self.assertEqual(counts["weapon GUIDs without a class"], 1)
+
+    def test_an_ability_object_causer_stands_in_for_a_missing_equippable(self):
+        rows = replace_params(extras(100, WALL), EquippableUsed=(0, None, None, None))
+        rows += [(100, WALL, f"{POINT}.DamageCauser", CAUSER, None, None, None)]
+        row, counts = self.only(rows)
+        self.assertEqual((row["weapon_net_guid"], row["weapon_class_path"], row["weapon_name"],
+                          row["weapon_source"]), (None, EXPLOSION, "Guided Salvo", "damage_causer"))
+        self.assertEqual(counts["weapon classes from DamageCauser"], 1)
+
+    def test_a_pawn_causer_is_never_a_weapon(self):
+        rows = replace_params(extras(100, WALL), EquippableUsed=(0, None, None, None))
+        rows += [(100, WALL, f"{POINT}.DamageCauser", KILLER_PC, None, None, None)]
+        row, counts = self.only(rows)
+        self.assertEqual((row["weapon_class_path"], row["weapon_name"], row["weapon_source"]),
+                         (None, None, None))
+        self.assertEqual(counts["weapon classes from DamageCauser"], 0)
+
+    def test_ability_names_never_shadow_the_equippable_table(self):
+        """to_valplay_bundle prices weapons by equippable_table's name."""
+        from equippable_table import EQUIPPABLE_BY_PATH
+        self.assertEqual(set(damage.ABILITY_NAMES) & set(EQUIPPABLE_BY_PATH), set())
+        self.assertTrue(all(damage.ABILITY_CAUSER_MARK in path for path in damage.ABILITY_NAMES))
+
+    def test_the_cli_schema_round_trips_the_new_columns(self):
+        self.write_tables(extras(100, WALL))
+        code, stdout, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(read_parquet(out).schema, damage.SCHEMA)
+        self.assertIn("kill_credit_player_state 1", stdout)
+        self.assertIn("  weapon classes from DamageCauser: 0", stdout)
