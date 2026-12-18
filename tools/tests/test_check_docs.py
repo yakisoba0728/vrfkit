@@ -620,8 +620,7 @@ class ReleaseVersionTests(unittest.TestCase):
 
 class MojibakeTests(unittest.TestCase):
     """A CP949 byte read as something else leaves Hangul or U+FFFD in a doc
-    written in English; the check names the line, and is opt-in until the one
-    known line is fixed."""
+    written in English; the check names the line and always runs."""
 
     BAD = "ok\ninside [0,1]\uc9fc here\nalso \ufffd\n"
 
@@ -641,14 +640,24 @@ class MojibakeTests(unittest.TestCase):
         self.assertEqual(guard.mojibake_lines(clean), [])
         self.assertEqual(guard.check_mojibake({"a.md": clean, "b.md": ""}), [])
 
-    def test_the_flag_is_what_makes_it_fail_a_run(self):
-        # The check runs over every link-checked doc: it must fail exactly when
-        # one of them holds a mis-decoded byte, and only when asked to.
+    def test_a_mis_decoded_byte_in_a_checked_doc_fails_every_run(self):
+        # The check runs over every link-checked doc without any flag; the
+        # legacy flag changes nothing.
         broken = any(guard.mojibake_lines(guard.read(path)) for path in guard.link_checked_docs())
-        code, _, err = run_cli(guard.main, "--fast", "--check-mojibake", prog="check_docs.py")
-        self.assertEqual(code, int(broken), err)
-        self.assertEqual("mis-decoded byte" in err, broken)
-        self.assertEqual(run_cli(guard.main, "--fast", prog="check_docs.py")[0], 0)
+        for argv in (("--fast",), ("--fast", "--check-mojibake")):
+            code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
+            self.assertEqual("mis-decoded byte" in err, broken, err)
+            if broken:
+                self.assertEqual(code, 1, err)
+        self.assertFalse(broken, "a checked doc holds Hangul or U+FFFD")
+
+    def test_the_check_is_wired_into_main_without_a_flag(self):
+        with patch.object(guard, "link_checked_docs", return_value=[]), \
+                patch.object(guard, "check_mojibake", return_value=["X.md:1: bad"]) as spy:
+            code, _, err = run_cli(guard.main, "--fast", prog="check_docs.py")
+        self.assertTrue(spy.called)
+        self.assertEqual(code, 1)
+        self.assertIn("X.md:1: bad", err)
 
 
 class CargoToolchainTests(unittest.TestCase):
@@ -737,12 +746,11 @@ class CheckCountTests(unittest.TestCase):
 
     def test_the_printed_count_is_the_number_of_checks_combined(self):
         listed, appended = self.checks_in_main()
-        # Two optional checks are appended: the doc-text check and the suite run.
-        self.assertEqual(appended, 2)
+        # One optional check is appended: the suite run.
+        self.assertEqual(appended, 1)
         self.assertEqual(self.printed_count("--fast"), listed)
-        self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed + 1)
-        self.assertEqual(self.printed_count(), listed + 1)
-        self.assertEqual(self.printed_count("--check-mojibake"), listed + appended)
+        self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed)
+        self.assertEqual(self.printed_count(), listed + appended)
 
 
 if __name__ == "__main__":

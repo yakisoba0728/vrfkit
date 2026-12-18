@@ -37,7 +37,9 @@ Python matrix.
 Usage:
     python tools/check_docs.py
     python tools/check_docs.py --fast     # skip (4)'s suite runs
-    python tools/check_docs.py --fast --check-mojibake   # also refuse Hangul / U+FFFD
+
+Every run also refuses Hangul and U+FFFD in a checked doc (a mis-decoded
+byte); `--check-mojibake` is accepted and does nothing extra.
 
 VRFKIT_CARGO_TOOLCHAIN overrides the `+1.86.0` toolchain (4) runs cargo with;
 set it empty for the default toolchain.
@@ -498,7 +500,7 @@ def mojibake_lines(text: str) -> list[tuple[int, str]]:
 
 
 def check_mojibake(docs: dict[str, str]) -> list[str]:
-    """One problem per doc line a mis-decoded byte reached (`--check-mojibake`)."""
+    """One problem per doc line a mis-decoded byte reached."""
     return [f"{name}:{i}: contains {chars!r}, likely a mis-decoded byte"
             for name, text in sorted(docs.items()) for i, chars in mojibake_lines(text)]
 
@@ -948,7 +950,7 @@ def main() -> int:
     ap.add_argument("--fast", action="store_true",
                     help="skip the test-count check (does not run the suites)")
     ap.add_argument("--check-mojibake", action="store_true",
-                    help="also fail on Hangul or U+FFFD in any checked doc")
+                    help="accepted for compatibility; the mojibake check always runs")
     args = ap.parse_args()
 
     if not USAGE.is_file():
@@ -996,11 +998,9 @@ def main() -> int:
             read(REPO / "crates/vrf-transform/src/lib.rs"),
             {path.name: read(path) for path in TRANSFORM_VECTORS.glob("*.rs")}),
         anchor_problems(anchors_checked),
+        check_mojibake({path.relative_to(REPO).as_posix(): read(path)
+                        for path in link_checked_docs()}),
     ]
-
-    if args.check_mojibake:
-        checks.append(check_mojibake({path.relative_to(REPO).as_posix(): read(path)
-                                      for path in link_checked_docs()}))
 
     if not args.fast:
         rust, tools_n, run_problems = measure_tests()

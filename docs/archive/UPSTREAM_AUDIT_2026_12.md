@@ -9,5 +9,5 @@ changed seven files on the upstream default branch.
 | `ValorantSeededTransformTests.cs` | All five published input/output pairs match `crates/vrf-transform/tests/data/recovered_1311_vectors.rs`. Eleven local boundary cases supplement them. |
 | `.github/workflows/build.yml`, `build/LibraryPackage.props`, `README.md`, `CHANGELOG.md` | NuGet release metadata, packaging and documentation for 0.1.0-alpha.3. No further parser changes. |
 
-The [integration results](BUILD_VERIFICATION.md#1311-integration-run) describe
+The [integration results](../BUILD_VERIFICATION.md#1311-integration-run) describe
 the additional vrfkit work on 13.11 array expansion and checkpoint comparison.

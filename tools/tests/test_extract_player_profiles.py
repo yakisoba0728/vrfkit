@@ -220,6 +220,14 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual(document["summary"]["force_modules_by_module"],
                          {"DeathForceModule_C": 1, "ForceModule_Tag_Heavy_C": 1})
         self.assertEqual(document["counts"]["force module applies with an unnamed module"], 0)
+        self.assertEqual(document["counts"]["force module applies sharing a packet"], 0)
+
+        # Two applies in the same packet split cleanly when a member repeats.
+        same_pkt = self.build([*self.apply(10, 2, module=7001), *self.apply(10, 2, module=7002)])
+        self.assertEqual([m["module"] for m in same_pkt["force_modules"]],
+                         ["ForceModule_Tag_Heavy_C", "DeathForceModule_C"])
+        self.assertEqual(same_pkt["counts"]["force module applies"], 2)
+        self.assertEqual(same_pkt["counts"]["force module applies sharing a packet"], 1)
 
     def test_an_apply_whose_module_cannot_be_named_is_counted_not_dropped(self):
         document = self.build(self.apply(10, 2, module=9999, source=9998))

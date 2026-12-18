@@ -81,7 +81,7 @@ This budget resets for each archive and is separate from the configurable
 group/field-slot `SchemaLimits`. It does not establish a total RSS limit or a
 live-stream GUID cap. Earlier observer callbacks are provisional when a later
 entry fails. Do not commit a checkpoint as complete until the read succeeds.
-See [schema allocation limits](SCHEMA_LIMITS.md).
+See [schema allocation limits](../SCHEMA_LIMITS.md).
 
 ## CLI publication
 

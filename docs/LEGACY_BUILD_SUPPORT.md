@@ -27,11 +27,15 @@ route is admitted on a build only when, on every available replay of it:
 - the route emits at least one child on that build. A route never observed
   there is unobserved, not verified, and stays off.
 
-In the table, "every route" means the eight routes other than
-`FocusProjectiles`. That ninth route, `Clay_PC_C.FocusProjectiles`, is
-admitted on 12.05 only and was added after these measurements, so no row
-count below includes it; its evidence is in
-[the FocusProjectiles route](PHASE_C_FOCUS_PROJECTILES.md).
+In the table, "every route" means the eight structured routes other than
+`FocusProjectiles`. That ninth route, `Clay_PC_C.FocusProjectiles`, is admitted
+on 12.05, 13.11 and china-13.11 only and was added after these measurements,
+so no row count below includes it; its evidence is in
+[the FocusProjectiles route](archive/PHASE_C_FOCUS_PROJECTILES.md).
+
+Three property-array routes (`VisibleCharacterOverrides`, `AuthUsingCharacters`,
+`SpawnedAttributes`) were added in 0.9.0 and are likewise outside every row
+below; see [Property-array routes](#property-array-routes-090).
 
 | Build | Replays | Admitted routes | Main rows added (typed) | Checkpoint rows added (typed) |
 |---|---:|---|---:|---:|
@@ -81,6 +85,25 @@ before the effect decoder filled `value_str` on `ServerActiveEffects[i]`
 typed figures are low; "Rows added" is unchanged. The 12.10, 12.11 and 13.00
 entries rest on one short public fixture each, where KillData,
 RequestedIgnoreActors, ActiveBlinds and the path never occur.
+
+### Property-array routes (0.9.0)
+
+Three object-reference property arrays are admitted per build by
+`property_routes` in `measured_routes.rs`, on the same all-or-nothing rule
+(exact walker, zero array counters, every child independently re-derived) and
+verified across 1,068 replays:
+
+| Route | Admitted on |
+|---|---|
+| `AresAbilitySystemComponent.SpawnedAttributes` | all 29 builds |
+| `UsableComponent.AuthUsingCharacters` | all but 12.10, 12.11 and 13.00 (unobserved there) |
+| `ShooterCharacterVisionComponent.VisibleCharacterOverrides` | all but 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00 (unobserved there) |
+
+An unobserved route is off, not verified. Each has its own
+`route_children_*` counter in the summary (`visible overrides`, `using
+characters`, `spawned attributes`), the manifest and the tools.
+`VisibleCharacterOverrides` also spares the one trailing zero byte of an empty
+delta, counted as `VisibleOverrides trailers`; the parent row keeps it.
 
 ### 13.08 and 13.09
 

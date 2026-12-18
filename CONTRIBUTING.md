@@ -38,9 +38,7 @@ cargo +1.86.0 clippy --workspace --all-targets --all-features --locked -- -D war
 
 Run the full sweep. Every one of these must exit 0. The commands are Bash; in
 PowerShell set an environment variable with `$env:NAME = "value"` on its own
-line before the command (for example `$env:VRFKIT_INTEROP_DIR = "<private-root>"`
-or `$env:RUSTDOCFLAGS = "-D warnings"`), and run `python` from a Python 3.11+
-environment:
+line before the command, and run `python` from a Python 3.11+ environment:
 
 ```bash
 cargo +1.86.0 fmt --check
@@ -58,29 +56,26 @@ python -W error tools/check_baseline_schemas.py
 python -W error tools/check_docs.py   # runs cargo test --workspace and the tools suite (-b), and checks their counts
 ```
 
-`check_docs.py` runs both test suites and fails on either, showing the last
-4,000 characters of a failing run; rerun that suite alone
+`check_docs.py` runs both test suites, fails on either and shows the last 4,000
+characters of a failing run; rerun that suite alone
 (`cargo +1.86.0 test --workspace --locked`, or
-`python -W error -m unittest discover -b -s tools/tests -p "test_*.py"`) for
-its full output.
+`python -W error -m unittest discover -b -s tools/tests -p "test_*.py"`) for the
+full output. It also fails on a mis-decoded byte (Hangul or U+FFFD) in any
+checked doc; `--check-mojibake` is accepted and does nothing extra.
 
 **On Windows,** the full `check_docs.py` also fails locally if the tools suite
-skips a test, and the symlink-alias tests (`test_export_jsonl.py`,
+skips a test: the symlink-alias tests (`test_export_jsonl.py`,
 `test_extract_spike_carrier.py`) skip when the process cannot create symbolic
-links. Turn on Developer Mode, or run the shell elevated, to execute them; CI
-runs them on its runners without skips. `--fast` does not run the suites, so it
-is unaffected.
+links, so turn on Developer Mode or run the shell elevated. `--fast` does not
+run the suites. Suite-size claims distinguish `(Windows)` and `(non-Windows)`
+(one publication test exercises a Windows-only filesystem refusal); an
+unqualified claim applies everywhere, and a local count is not a Windows runtime
+check.
 
-The suite-size claims distinguish `(Windows)` and `(non-Windows)`: one
-publication test exercises a Windows-only filesystem refusal. The full guard
-still runs both suites and checks the executing platform's counts; an
-unqualified claim applies everywhere. A local count is not a successful
-Windows runtime check.
-
-For the interop lines, point `VRFKIT_INTEROP_DIR` at a private root; the Rust
-test writes its files to that root's `interop` child, which is passed exactly
-to Python. The script refuses to search the system temp directory, because
-"newest" can be a stale fixture from another checkout.
+`VRFKIT_INTEROP_DIR` is a private root: the Rust test writes its `interop`
+child, which is passed exactly to Python. The script refuses to search the
+system temp directory, because "newest" can be a stale fixture from another
+checkout.
 
 Also check every crate with no default features and with each feature alone.
 The cases come from `cargo metadata`, so a new feature is covered without
@@ -98,129 +93,111 @@ print(len(cases), 'cases'); sys.exit(not cases)"
 ```
 
 If your change affects exported output, also run the regression guards in
-[`docs/USAGE.md`](docs/USAGE.md) §6 (`check_export_baseline.py`,
-`check_decode_errors_corpus.py`, `validate_corpus.py`) against a replay, and
-update baselines with `--update` only after explaining each changed line. Those
-need a corpus — see [Environment](#environment) below.
+[`docs/USAGE.md`](docs/USAGE.md#regression-guards----after-non-trivial-changes)
+(`check_export_baseline.py`, `check_decode_errors_corpus.py`,
+`validate_corpus.py`) against a replay, and update baselines with `--update`
+only after explaining each changed line. Those need a corpus; see
+[Environment](#environment).
 
 ### What CI runs
 
 - **`rust`** (Windows, Rust 1.86): fmt, clippy, the derived feature matrix,
-  strict rustdoc, the core-only `vrfkit` and `vrf-container` tests, the
-  interop test, and `check_docs.py` in full -- both suites with Python
-  warnings as errors; a failed process, a missing or zero count, or a skipped
-  Python test fails it. It then runs `check_corpus_baseline.py`,
-  `verify_build_corpus.py` (validation, checkpoint export, reconciled
-  counters, independent raw/typed comparisons, positive checkpoint decoding
-  per build) and `validate_type_evidence.py --compare-typed` on the 12.10,
-  12.11 and 13.00 fixtures, public test replays fetched from a pinned commit
-  and SHA-256 checked.
-  Every identity in `tools/fixtures/public_fixture_type_evidence.json` must
-  be observed and every independently decoded value must match; the fixtures
-  cover only the fields they contain. The report and logs are kept 14 days as
-  an artifact, failures included; replays and Parquet are not uploaded.
+  strict rustdoc, the core-only `vrfkit` and `vrf-container` tests, the interop
+  test, and `check_docs.py` in full (both suites with Python warnings as
+  errors; a failed process, a missing or zero count, or a skipped Python test
+  fails it). It then runs `check_corpus_baseline.py`, `verify_build_corpus.py`
+  (validation, checkpoint export, reconciled counters, independent raw/typed
+  comparisons, positive checkpoint decoding per build) and
+  `validate_type_evidence.py --compare-typed` on the 12.10, 12.11 and 13.00
+  fixtures, public test replays fetched from a pinned commit and SHA-256
+  checked. Every identity in `tools/fixtures/public_fixture_type_evidence.json`
+  must be observed and every independently decoded value must match; the report
+  and logs are kept 14 days (failures included), replays and Parquet are never
+  uploaded.
 - **`linux-rust`** (Ubuntu 24.04, Rust 1.86): all-feature workspace tests,
-  core-only CLI tests, `check_docs.py` in full (verifying the non-Windows Rust
-  and Python suite counts on Linux), and the same three pinned, SHA-256-checked public
-  fixtures as Windows. It runs the corpus baselines, main and checkpoint
-  export audit, and the independent typed/raw evidence comparison. The
-  aggregate `linux-public-replay-verification` reports are retained 14 days,
-  including failures; replay files, Parquet and detailed per-replay logs are
-  not uploaded by this job. The `vrfkit-source` artifact retains a tracked
-  source snapshot, its commit ID and SHA-256 for 3 days; replay and Parquet
-  paths are explicitly excluded from that snapshot.
+  core-only CLI tests, `check_docs.py` in full (the non-Windows counts), and the
+  same three pinned public fixtures, corpus baselines, main and checkpoint
+  export audit and typed/raw evidence comparison. Aggregate reports are kept
+  14 days; the `vrfkit-source` artifact keeps a tracked source snapshot, its
+  commit ID and SHA-256 for 3 days, with replay and Parquet paths excluded.
 - **`python-checks`** (Python 3.12 and 3.13, Windows and Ubuntu): the ASCII,
   generator and baseline-schema checks, the tools suite and
   `check_docs.py --fast`.
-- **`rust-stable`** (Windows): all-feature workspace tests and core-only CLI
-  tests.
-- **`workflow-lint`**: checksum-pinned actionlint. Actions are pinned to
-  commit IDs, permissions are read-only, superseded runs are cancelled and
-  every job has a time limit.
+- **`rust-stable`** (Windows): all-feature workspace tests and core-only CLI tests.
+- **`workflow-lint`**: checksum-pinned actionlint. Actions are pinned to commit
+  IDs, permissions are read-only, superseded runs are cancelled and every job
+  has a time limit.
 - **`windows-package`**: see [Tagged Windows releases](#tagged-windows-releases).
 
 `CI complete` succeeds only when every job above succeeds; a failure,
 cancellation or skip cannot pass it. Only the 12.10, 12.11 and 13.00 corpus
 baselines have a public fixture. Every other `build_*.json` names a private
 corpus under `%LOCALAPPDATA%\vrfkit\baseline-corpora` and is still yours to
-run: 11.06 through 12.09, 13.01, 13.02, 13.04 through 13.06, 13.08 through
-13.11, and `build_china_1311.json` for china-13.11.
-
-These checks live in the reusable `ci.yml`, so Linux runtime and replay
-validation are required on main, main-targeted PRs, manual runs and tagged
-release validation (`release.yml` calls `ci.yml` for a `v*` tag).
+run (11.06 through 12.09, 13.01, 13.02, 13.04 through 13.06, 13.08 through
+13.11, and `build_china_1311.json`). The checks live in the reusable `ci.yml`,
+required on main, main-targeted PRs, manual runs and tagged release validation
+(`release.yml` calls `ci.yml` for a `v*` tag).
 
 ### Replay evidence for parser changes
 
 For changes to parsing, payload transforms, decoding, or exported output,
-including support for a new game build, include actual replay validation
-results in the PR. Passing CI alone does not establish that real replays
-decode correctly. Before merging, the contributor or maintainer should run
-the affected validation and export paths on real replays and record:
+including support for a new game build, include actual replay validation results
+in the PR; passing CI alone does not establish that real replays decode
+correctly. Record:
 
 - The tested game build/branch and replay count for each build.
 - The code commit and exact commands used, including whether checkpoint
-  decoding was exercised when the change affects it.
+  decoding was exercised.
 - Successful and failed replay counts, relevant transform/framing/decode
   failure counts, and oracle pass rates where available.
 - A before/after comparison on the same replays, including a previously
-  supported build when shared parser code changes, with any output differences
-  or remaining failures explained.
+  supported build when shared parser code changes, with differences explained.
 
-State the scope of the check: a few samples or a full available corpus. If no
-replay is available, you can still open a PR; say that replay validation was
-not run and what input is needed so a maintainer can complete it before
-merging. A skipped corpus check is not replay validation. You do not need to
-upload replay files publicly to contribute; recorded commands and results
-can document a local run.
+State the scope (a few samples or the full available corpus). If no replay is
+available you can still open a PR; say that replay validation was not run and
+what input a maintainer needs. A skipped corpus check is not replay validation,
+and you need not upload replay files: recorded commands and results can document
+a local run.
 
 ## Tagged Windows releases
 
-Pushing a tag such as `v0.6.0` runs the same `ci.yml` as the branch/PR checks
-through `workflow_call`. The tag must be SemVer with a leading `v`; optional
-prerelease and build suffixes are allowed. It must also name the
-`[workspace.package] version` in `Cargo.toml`: without the leading `v` and
-ignoring any `+build` metadata on either side, tag and version must be equal,
-so a prerelease tag needs the same prerelease workspace version.
-`tools/package_release.py` refuses a mismatch when creating and when verifying
-the package; `python tools/package_release.py version` prints the version to
-tag. Untagged CI runs package as `v<version>+ci.<commit-sha>`, so the check
-runs on every PR too. The release job runs only after all
-checks succeed for that exact tagged commit. Only that publishing job receives
-`contents: write`; tests and builds retain read-only repository permissions.
+Pushing a tag such as `v0.9.0` runs the same `ci.yml` as the branch/PR checks
+through `workflow_call`. The tag must be SemVer with a leading `v` (prerelease
+and build suffixes allowed) and must equal the `[workspace.package] version` in
+`Cargo.toml` after dropping the `v` and any `+build` metadata, so a prerelease
+tag needs the same prerelease workspace version. `tools/package_release.py`
+refuses a mismatch when creating and verifying the package, and
+`python tools/package_release.py version` prints the version to tag. Untagged CI
+runs package as `v<version>+ci.<commit-sha>`, so the check runs on every PR. The
+release job runs only after all checks succeed for that exact tagged commit, and
+only it receives `contents: write`.
 
 Version numbers follow the CLI, which is what a release ships. A release bumps
 the patch version unless it breaks how `vrfkit` is invoked or what it writes;
-such a break bumps the minor version. New manifest keys and new summary lines
-do not count as breaks. The workspace crates are not yet published to crates.io. The `vrfkit` crate
-provides a public source API; consumers should pin an exact source revision.
-Source API compatibility is not currently promised across revisions, so
-document Rust API changes and migration steps even when CLI arguments and
-output schemas are unchanged. Every crate carries the workspace version.
-Define the registry package compatibility policy before the first crates.io
-release.
+such a break bumps the minor version. New manifest keys and summary lines do not
+count as breaks. The workspace crates are not published to crates.io, consumers
+should pin an exact source revision, and source API compatibility is not
+promised across revisions, so document Rust API changes and migration steps even
+when CLI arguments and output schemas are unchanged. Every crate carries the
+workspace version. Define the registry package compatibility policy before the
+first crates.io release.
 
 The Windows package job is also required on every PR and manual CI run. It
 builds and tests the optimized CLI for `x86_64-pc-windows-msvc` (and
 `vrf-movement`, whose width assertion must hold without debug assertions),
-creates a ZIP
-with `tools/package_release.py`, runs the extracted executable, and audits the
-pinned public 12.10 replay with the packaged binary, including checkpoints and
-independent typed/raw comparisons. The ZIP includes `vrfkit.exe`, `LICENSE`,
-`NOTICE.md` and `build-info.json` (tag, source commit, target and binary hash).
-It and its SHA-256 sidecar are retained for 14 days as `windows-release`.
-The corresponding replay report and diagnostic logs use a separate artifact.
+creates a ZIP with `tools/package_release.py`, runs the extracted executable,
+and audits the pinned public 12.10 replay with the packaged binary, including
+checkpoints and independent typed/raw comparisons. The ZIP (`vrfkit.exe`,
+`LICENSE`, `NOTICE.md`, `build-info.json`) and its SHA-256 sidecar are retained
+14 days as `windows-release`; the replay report and logs use a separate artifact.
 
-On tag pushes, the publishing job downloads those verified assets, checks the
-ZIP checksum and embedded provenance again, and publishes them without a
-second build. Prerelease tags produce GitHub prereleases. Release notes are
-generated automatically. Runs for the same tag are serialized; an existing
-release is not overwritten. Packaging rejects existing output directories.
-
-To validate a release commit before tagging or merging, run the **CI** workflow
-manually on its branch and inspect the `windows-release` and
-`release-replay-verification` artifacts. Branch, PR and manual CI runs do not
-publish releases. No release is made merely by merging the workflow.
+On tag pushes the publishing job downloads those verified assets, checks the ZIP
+checksum and embedded provenance again, and publishes them without a second
+build. Prerelease tags produce GitHub prereleases, release notes are generated
+automatically, runs for one tag are serialized, and an existing release is not
+overwritten. To validate a release commit before tagging, run the **CI**
+workflow manually on its branch and inspect the `windows-release` and
+`release-replay-verification` artifacts; merging a workflow makes no release.
 
 ## Environment
 
@@ -247,13 +224,11 @@ verify a row with `grep -rn "VRFKIT_" tools/*.py | grep environ`.
 **`tests/corpus.rs` is a container-level smoke test, not a decode sweep.** It
 parses each replay's preamble, walks every chunk, checks Event payloads against
 the measured layouts and decompresses the first ReplayData chunk; it never
-reaches a field. A green `cargo test` with the corpus present therefore says nothing
-about decoding. The sweeps that do are `validate_corpus.py` (RepLayout framing
-on every content block), `check_decode_errors_corpus.py` (the overlay), and
-`verify_build_corpus.py` (the common main/checkpoint audit). These are separate
-from `cargo test`. CI runs the common audit and the corpus baselines on the
-three public fixtures only ([What CI runs](#what-ci-runs)); the full private
-corpus audit remains a local check.
+reaches a field, so a green `cargo test` with the corpus present says nothing
+about decoding. The sweeps that do are `validate_corpus.py` (RepLayout framing),
+`check_decode_errors_corpus.py` (the overlay) and `verify_build_corpus.py` (the
+common main/checkpoint audit). CI runs the common audit and the corpus baselines
+on the three public fixtures only; the full private corpus audit stays local.
 
 ```bash
 export VRFKIT_CORPUS_DIR=/path/to/replays
@@ -261,19 +236,15 @@ python tools/check_decode_errors_corpus.py ./target/release/vrfkit "$VRFKIT_CORP
 ```
 
 **Without `VRFKIT_CORPUS_DIR` the guards skip and exit 0**, printing `SKIP:
-replay not present`. That is deliberate — the corpus lives outside the repo, so
-a contributor without one is not blocked — but it means an unset variable reads
-as a pass at a glance. If you meant to run them, read the output and check it
-says how many replays it walked.
+replay not present`. That is deliberate (the corpus lives outside the repo), but
+an unset variable reads as a pass at a glance: read the output and check it says
+how many replays it walked.
 
 `check_export_baseline.py` rejects an obsolete movement-counter baseline (a
-tail/trailer key from before the [native component migration](docs/NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration),
-main or checkpoint) before that missing-input skip, and
-`check_baseline_schemas.py` refuses one in the tree. The committed
-export/checkpoint baselines were remeasured with the 0.6.0 decoder; an obsolete
-baseline is replaced the same way, by a genuine export with `--update`, never
-by converting its old numbers into the new counters. The old summary/manifest
-fields were removed in 0.6.0, a minor version bump.
+tail/trailer key from before the [native component migration](docs/NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration))
+before that missing-input skip, and `check_baseline_schemas.py` refuses one in
+the tree. An obsolete baseline is replaced by a genuine export with `--update`,
+never by converting its old numbers into the new counters.
 
 ## The load-bearing invariants (do not break)
 

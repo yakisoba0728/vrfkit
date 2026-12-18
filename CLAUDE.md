@@ -25,9 +25,11 @@ derives analytical views.
 | How do I build, test, and what must pass? | `CONTRIBUTING.md` |
 | Why is the code shaped this way? | the doc comment next to it |
 | What was tried and rejected? | `docs/PERFORMANCE_NOTES.md`, the doc comment, `git log` |
+| What did a resolved, point-in-time review or audit conclude? | `docs/archive/` (indexed in `docs/README.md`; snapshots, not current claims) |
 
 `README.md` is the front page and repeats the highlights. When it disagrees
-with `docs/`, `docs/` is newer.
+with `docs/`, `docs/` is newer. `tools/check_docs.py` always rejects Hangul or
+U+FFFD (a mis-decoded byte) in a checked doc.
 
 **Read the doc comments.** This codebase carries long explanatory comments
 exactly where the code looks wrong at a glance — a byte reader that takes its

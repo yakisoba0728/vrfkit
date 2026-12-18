@@ -5,10 +5,10 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-This guide describes release 0.8.2. For changes since 0.7.0,
+This guide describes release 0.9.0. For changes since 0.7.0,
 read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
-the [output counter and Reader API migration](PHASE_C_MIGRATION.md) and the
-[error, network and publication changes](FINAL_CONSOLIDATION_MIGRATION.md).
+the [output counter and Reader API migration](archive/PHASE_C_MIGRATION.md) and the
+[error, network and publication changes](archive/FINAL_CONSOLIDATION_MIGRATION.md).
 The crates are not published to crates.io, so a dependency is always an exact
 source revision: [Select and record the source](#select-and-record-the-source)
 and [Rust without Parquet](#rust-without-parquet) below are the canonical
@@ -27,10 +27,10 @@ instructions for pinning.
 
 ## Select and record the source
 
-Select the `v0.8.2` tag when cloning to match the API and examples in this guide.
+Select the `v0.9.0` tag when cloning to match the API and examples in this guide.
 
 ```bash
-git clone --branch v0.8.2 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch v0.9.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 rustup toolchain install 1.86.0 --profile minimal
@@ -58,8 +58,9 @@ ensure that directory is on `PATH`.
 
 Keep the replay unchanged until a command returns. `validate` and `export`
 read seekable files in chunks; large individual payloads, decoded chunks,
-parser state and writers still require memory. `inspect` and `diag` use their
-whole-file paths. See [CLI input](CLI_INPUT_STREAMING.md) for details.
+parser state and writers still require memory. `inspect` and `diag` read the
+same chunk-buffered file input (`inspect` only chunk headers). See
+[CLI input](CLI_INPUT_STREAMING.md) for details.
 
 `--out` must be new, empty, or an existing export containing only the expected
 tables and manifest. Put derived files beside the export directory, because a
@@ -148,7 +149,7 @@ separate evidence. The [Rust contract](RUST_API.md#scope-and-quality) explains
 those distinctions and [schema budgets](RUST_API.md#resource-limits).
 
 Before adopting a new source revision, review the
-[0.6.0 migration guide](PHASE_C_MIGRATION.md). It covers
+[0.6.0 migration guide](archive/PHASE_C_MIGRATION.md). It covers
 checkpoint opt-in behavior, identity ordering, explicit input caps and the
 required counter/output changes.
 

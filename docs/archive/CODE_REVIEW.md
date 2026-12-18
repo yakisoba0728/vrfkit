@@ -100,7 +100,7 @@ clean failure counters. In the CLI sink that can retain the wrong class/schema.
 accounting and retire the previous actor; later bunches must be reported as
 unopened, without fabricating a close. Keep ordinary payload-less close behavior.
 This is separate from the rejected-partial-open limitation already recorded in
-[FOLLOWUP.md](FOLLOWUP.md).
+[FOLLOWUP.md](../FOLLOWUP.md).
 
 ## F03: RPC grouping merges different subobjects
 
@@ -416,7 +416,7 @@ results produced by writing this document:
 The private 1,018-replay audit was not rerun. Windows packaging/runtime checks
 and native executable recapture were not run. Generated vectors were not
 independently re-derived. This review does not replace the historical evidence
-in [BUILD_VERIFICATION.md](BUILD_VERIFICATION.md).
+in [BUILD_VERIFICATION.md](../BUILD_VERIFICATION.md).
 
 ## GitHub snapshot
 

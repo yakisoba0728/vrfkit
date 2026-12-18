@@ -50,6 +50,19 @@ a cold-storage benchmark. Hashing outputs between runs also warms the
 filesystem cache. Alternation reduces ordering bias but cannot remove machine
 noise or make runs on different hosts comparable.
 
+## Recorded comparisons
+
+| Release | Reference replay, paired medians | Where |
+|---|---|---|
+| 0.8.2 vs `v0.8.1` | `validate` -15.0%, `export` -12.6%, `export --checkpoints` -13.4% wall | [0.8.2 pass](PERFORMANCE_NOTES.md#tier-1-hot-path-pass-and-rejected-experiments-082) |
+| 0.9.0 vs `v0.8.2` | `validate` -3.4%, `export` -3.9% (RSS -6.6%), `export --checkpoints` -4.0% (RSS -8.4%), `export --checkpoints --low-resource` RSS -24.8% | [0.9.0 pass](PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass) |
+
+The exact-output gate below compares two executables that must write the same
+bytes, so it cannot span a release that adds typed values, array routes or
+manifest keys on purpose: compare against a baseline built from the same
+overlay, or retain both exports with `--keep-exports` and check values
+independently as described under the gates.
+
 ## Measurements and units
 
 Each export is launched by a fresh measurement worker. Its only child is the

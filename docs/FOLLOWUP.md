@@ -3,14 +3,14 @@
 The open work, the decisions deliberately not taken, and the one record the
 reference export lacks.
 
-## Recorded review findings
+## Resolved records
 
-[Pre-fix code review findings](CODE_REVIEW.md) preserves the fourteen findings
-from the 2026-10-16 review, with synthetic reproductions, observed behavior,
-fix acceptance criteria and the separate GitHub Issue/PR snapshot.
-Its [resolution ledger](CODE_REVIEW.md#resolution-ledger) records the F01--F14
-working-tree fixes, the separate Windows CI reader-lifetime fix, failing-before
-regressions, integrated checks and the remaining Windows/private-corpus limits.
+Point-in-time records live in [`archive/`](archive/): the
+[2026-10-16 code review](archive/CODE_REVIEW.md) (fourteen findings F01--F14;
+its [resolution ledger](archive/CODE_REVIEW.md#resolution-ledger) records every
+fix, the failing-before regressions and the remaining Windows and
+private-corpus limits) and the
+[`FocusProjectiles` route evidence](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 ## Remaining work
 
@@ -33,16 +33,18 @@ regressions, integrated checks and the remaining Windows/private-corpus limits.
   ([DATA.md](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level)):
   four need their rotator width from the native class, and Cypher's cage
   projectile needs its table `Skip` retyped with its 13.01 successor.
-- Extend `Clay_PC_C.FocusProjectiles` only when additional build-specific
-  evidence supports it. 0.6.0 added the exact
-  [12.05 measured route](PHASE_C_FOCUS_PROJECTILES.md), preserving raw parents
-  and accepting the proved empty-array zero trailer. The earlier broad audit
-  found 24,409 of 25,197 main payloads parsed exactly and all 12,837 elements
-  resolved to Raze actors; the other 788 carried an empty-array zero trailer.
-  Those historical figures are not a fresh audit of the route or evidence for
-  enabling this route on other builds. Further support needs exact live
-  declarations, complete payload consumption and independent malformed and
-  row-preservation comparisons.
+- Extend `Clay_PC_C.FocusProjectiles` beyond 12.05, 13.11 and china-13.11 only
+  when build-specific evidence supports it: exact live declarations, complete
+  payload consumption and independent malformed and row-preservation
+  comparisons. The [route](archive/PHASE_C_FOCUS_PROJECTILES.md) preserves raw
+  parents and accepts the proved empty-array zero trailer; the earlier broad
+  audit (24,409 of 25,197 main payloads parsed exactly, all 12,837 elements
+  resolved to Raze actors, 788 empty-array trailers) is historical, not a fresh
+  audit and not evidence for other builds.
+- The three 0.9.0 property-array routes are off where a build never carried
+  them (`AuthUsingCharacters` on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides`
+  on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00); admit one only after a
+  replay with the array and every counter at zero.
 
 ## Considered and not done
 

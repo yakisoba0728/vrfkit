@@ -170,9 +170,14 @@ fn parse<'a, const F: usize, const V: usize>(
     let mut options_ended = false;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
-        let surplus = || {
+        let surplus = |arg: &str, options_ended: bool| {
+            let hint = if !options_ended && arg.starts_with('-') && arg != "-" {
+                " (use -- before a path that starts with '-')"
+            } else {
+                ""
+            };
             CliError::Usage(format!(
-                "unknown {} option or surplus argument: {arg}",
+                "unknown {} option or surplus argument: {arg}{hint}",
                 args[1]
             ))
         };
@@ -181,7 +186,7 @@ fn parse<'a, const F: usize, const V: usize>(
             options_ended = true;
         } else if options_ended || !arg.starts_with('-') || arg == "-" {
             if file.replace(arg.as_str()).is_some() {
-                return Err(surplus());
+                return Err(surplus(arg, options_ended));
             }
         } else if let Some(i) = flags.iter().position(|flag| arg == flag) {
             if set[i] {
@@ -213,7 +218,7 @@ fn parse<'a, const F: usize, const V: usize>(
             }
             values[i] = Some(value);
         } else {
-            return Err(surplus());
+            return Err(surplus(arg, options_ended));
         }
     }
     let file = file.ok_or_else(|| CliError::Usage(format!("{} requires <file.vrf>", args[1])))?;
@@ -388,11 +393,15 @@ mod tests {
         );
         assert_eq!(
             usage_message(&["export", "a.vrf", "--bogus"]),
-            "unknown export option or surplus argument: --bogus"
+            "unknown export option or surplus argument: --bogus (use -- before a path that starts with '-')"
         );
         assert_eq!(
             usage_message(&["export", "a.vrf", "--checkpoints=1"]),
-            "unknown export option or surplus argument: --checkpoints=1"
+            "unknown export option or surplus argument: --checkpoints=1 (use -- before a path that starts with '-')"
+        );
+        assert_eq!(
+            usage_message(&["inspect", "-x.vrf"]),
+            "unknown inspect option or surplus argument: -x.vrf (use -- before a path that starts with '-')"
         );
         assert_eq!(
             usage_message(&["export", "a.vrf", "--checkpoints", "--checkpoints"]),

@@ -200,11 +200,13 @@ buffered rows share one copy. The Parquet bytes do not change.
 Code: the memo in `crates/vrfkit/src/sink/paths.rs`.
 
 Counted on 02d4d478 `validate` with stderr-only counters on
-`BlockPathMemo::get`: 608,071 probes, 448,937 hits (73.8%), and 6,634
-whole-memo clears -- the GUID stamp moved on 3,516, the resolution stamp on
-3,097, the schema stamp on 155 -- with 6 entries held at the end. The table is
-discarded about every 92 blocks, so it never grows although `actor_net_guid`
-is part of the key; which stamp to narrow first is the open question.
+`BlockPathMemo::get`: 608,071 probes. Before 0.8.2 the memo hit 73.8% and was
+cleared whole 6,634 times (GUID stamp 3,516, resolution stamp 3,097, schema
+stamp 155), about every 92 blocks. Since 0.8.2 the key includes the channel
+archetype and the GUID cache tracks insert and mutate generations apart, so a
+new GUID invalidates only missing-GUID observations: 84.2% hits and 155
+whole-memo clears (the schema stamp alone). What still clears the memo is the
+schema stamp; see [the 0.8.2 pass](#tier-1-hot-path-pass-and-rejected-experiments-082).
 
 ### RPC parameter walking
 
@@ -404,3 +406,67 @@ Paired medians vs published `v0.8.1` (all exports byte-identical):
   +0.4%, `read_component_header` / `resolve_field_info` / `push_field` /
   `copy_raw_bits` / `read_content_block_header` within +/-0.2% noise):**
   reverted.
+
+## 0.9.0 performance and peak-RSS pass
+
+Paired medians against the published `v0.8.2` binary on the reference replay
+`02d4d478` (13.01), measured with `tools/benchmark_resources.py`. The
+performance commits were verified byte-identical to `v0.8.2` (Parquet and
+manifest, ten corpus specs); the `FieldRecord` compaction was byte-identical to
+the commit before it on `02d4d478` and four other builds. The typed fields and
+array routes added in 0.9.0 change output on purpose
+([DATA.md](DATA.md#whats-new-in-090)), so rerun the exact-output gate of
+[RESOURCE_BENCHMARKS.md](RESOURCE_BENCHMARKS.md) only against a baseline built
+from the same overlay.
+
+| Workload | `v0.8.2` | 0.9.0 | Delta |
+| --- | ---: | ---: | ---: |
+| `validate` wall | 537.8 ms | 519.4 ms | -3.4% |
+| `export` wall | 671.8 ms | 645.5 ms | -3.9% |
+| `export` peak RSS | 64.1 MiB | 59.9 MiB | -6.6% |
+| `export --checkpoints` wall | 685.9 ms | 658.2 ms | -4.0% |
+| `export --checkpoints` peak RSS | 102.9 MiB | 94.3 MiB | -8.4% |
+| `export --checkpoints --low-resource` peak RSS | 64.1 MiB | 48.2 MiB | -24.8% |
+
+What changed (all kept; details in the code's doc comments):
+
+- **Monomorphized replication pipeline.** `vrf-net` is generic over its sink
+  (`S: ReplicationSink + ?Sized`), and `FieldPlan` / `ParamPlan` fuse the
+  overlay resolution, so a field row does one memo lookup and one validation.
+- **Smaller records.** `FieldRecord` holds one `FieldValue` instead of four
+  `Option`s (160 -> 128 bytes or less, asserted in a test), and checkpoint block
+  rows share `Arc<str>` GUID paths instead of cloning `String`s.
+- **Lazily resident decompression output.** A fresh output buffer is a zeroed
+  allocation (probed fallibly first) rather than a `resize`, because zero-filling
+  touched every page: with the helper thread one chunk ahead, `validate`'s peak
+  working set had risen from 31 to 39 MiB on a 48 MB replay. Each chunk gets its
+  own buffer and none is held past it, so `export --low-resource` stays at the
+  `v0.8.2` figure (47.0 MiB, paired median of 9).
+- **Release the main pass before the snapshot pass.** `--low-resource --checkpoints`
+  closes the main tables and drops the main pass's decode state before it opens
+  the snapshot writers, so the two never coexist (the -24.8% row above).
+  Writer batches are 8,192 rows and two deep: `export` -3.0% and
+  `export --checkpoints` -5.4% peak RSS for +0.7% to +1.6% wall (15 pairs).
+- **Dense channel tables and one-lookup reliable sequence**, untracked packet
+  reads, pointer-keyed dictionary columns built inline (Fx-hashed, string and
+  `Arc` pointer keyed) instead of Arrow's builder, one-lookup field exports,
+  a merged GUID path/outer table and `net_guids` written from borrowed sorted
+  entries.
+
+Python tooling: `export_jsonl.py` against `v0.8.2` on `02d4d478`
+`fields.parquet`; the other rows against the previous `main` (outputs identical
+apart from implementation hashes embedded in provenance sections):
+
+| Tool | Before | 0.9.0 |
+| --- | ---: | ---: |
+| `export_jsonl.py` on `fields.parquet` | 19.29 s | 7.79 s (-59.6%) |
+| `to_valplay_bundle.py` peak RSS | 1,325 MB | 473 MB (-64.3%) |
+| lightweight extractors peak RSS | -- | -48% to -67% |
+
+The lightweight extractors, measured on a 61 MB 13.11 export: `player_effects`
+587 -> 197 MB, `ability_lifecycle` 349 -> 116, `spike_carrier` 307 -> 107,
+`damage_events` 246 -> 122, `healing` 466 -> 243, `section_timeline` 388 -> 267.
+The levers: row-group pruning by statistics and column projection in
+`wire_bits`, batch reads, `numpy` grouping instead of per-index lists, building
+each event only when written, bisect-indexed histories in `section_timeline` /
+`healing` and `kill_state._clone` in place of `deepcopy`.

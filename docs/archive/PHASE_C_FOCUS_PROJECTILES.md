@@ -1,6 +1,6 @@
 # 0.6.0: the 12.05 FocusProjectiles array route
 
-The route first shipped for 12.05. The [13.11 integration run](BUILD_VERIFICATION.md#1311-integration-run)
+The route first shipped for 12.05. The [13.11 integration run](../BUILD_VERIFICATION.md#1311-integration-run)
 extends it to 13.11. This page states what the route accepts, what it emits, which counters
 report it, and the evidence behind it.
 
@@ -8,7 +8,8 @@ report it, and the evidence behind it.
 
 The `Clay_PC_C.FocusProjectiles` route has bounded public-input evidence.
 The route is enabled only for the exact branches
-`++Ares-Core+release-12.05` and `++Ares-Core+release-13.11` and group
+`++Ares-Core+release-12.05`, `++Ares-Core+release-13.11` and
+`++Ares-Core+release-china-13.11`, and group
 `/Game/Characters/Clay/Clay_PC.Clay_PC_C`. Both declarations must be present:
 
 | Role | Handle | Declared name | Compatible checksum |

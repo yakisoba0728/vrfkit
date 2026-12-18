@@ -312,7 +312,7 @@ on line endings: compare sources with Git, not by digest alone.
 
 ## 13.11
 
-See the [upstream comparison](UPSTREAM_AUDIT_2026_12.md) for the transform
+See the [upstream comparison](archive/UPSTREAM_AUDIT_2026_12.md) for the transform
 and published test cases.
 
 The 13.11 supplement checked four unique private replays with ReplayData

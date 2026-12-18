@@ -233,7 +233,9 @@ class CastTests(AbilityFixture):
     def test_a_build_without_the_component_gives_no_casts_and_says_so(self):
         document = self.build([], declared=False)
         self.assertEqual((document["casts"], document["summary"]["casts"]), ([], 0))
-        self.assertEqual(document["counts"]["exports whose build declares no ability statistics component"], 1)
+        missing = document["counts"]["exports whose build declares no ability statistics component"]
+        self.assertIs(type(missing), int)
+        self.assertEqual(missing, 1)
 
     def test_rows_without_a_declaration_fail_the_run(self):
         with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
