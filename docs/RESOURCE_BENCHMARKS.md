@@ -56,7 +56,7 @@ noise or make runs on different hosts comparable.
 |---|---|---|
 | 0.8.2 vs `v0.8.1` | `validate` -15.0%, `export` -12.6%, `export --checkpoints` -13.4% wall | [0.8.2 pass](PERFORMANCE_NOTES.md#tier-1-hot-path-pass-and-rejected-experiments-082) |
 | 0.9.0 vs `v0.8.2` | `validate` -3.4%, `export` -3.9% (RSS -6.6%), `export --checkpoints` -4.0% (RSS -8.4%), `export --checkpoints --low-resource` RSS -24.8% | [0.9.0 pass](PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass) |
-| Quiet Linux Xeon (`v0.8.1`..`0c9bc6c`) | `v0.8.1->v0.9.0`: `validate` -13.5%, `export` -14.8%, `export --checkpoints` -21.1% wall, `--low-resource --checkpoints` RSS -17.9%; post-0.9.0 additive work: `validate` -0.6%, `export` -3.8%, RSS within 0.5 MiB | [Linux Xeon pass](PERFORMANCE_NOTES.md#quiet-linux-measurements-64-core-xeon) |
+| Quiet Linux Xeon (`v0.8.1`..`0c9bc6c`) | `02d4d478` `v0.8.1->v0.9.0`: `validate` -13.5% (RSS +9.9%), `export` -14.8%, `export --checkpoints` -21.1% wall, `--low-resource --checkpoints` RSS -17.9%; post-0.9.0 additive work (`0c9bc6c` vs `v0.9.0`): `validate` -0.6%, `export` -3.8%, `export --checkpoints` +8.8% wall (CPU +1.8%, RSS -0.6 MiB), `--low-resource --checkpoints` RSS +1.9 MiB (+3.6%) | [Linux Xeon pass](PERFORMANCE_NOTES.md#quiet-linux-measurements-64-core-xeon) |
 
 The exact-output gate below compares two executables that must write the same
 bytes, so it cannot span a release that adds typed values, array routes or

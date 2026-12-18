@@ -497,6 +497,10 @@ and one local NVMe sample each of 11.06, 13.11 and china-13.11:
 | `13.11` sample `export --checkpoints` | 1581.8 ms | 1468.2 ms | 1372.4 ms | -13.2% | 126.1 -> 127.0 -> 133.8 MiB |
 | `china-13.11` sample `export --checkpoints` | 408.6 ms | 394.2 ms | 364.9 ms | -10.7% | 72.6 -> 73.1 -> 72.0 MiB |
 
+Wall time fell on every workload; peak RSS rose on `02d4d478` `validate`
+(33.4 -> 36.7 MiB, +9.9%) and the `13.11` sample (126.1 -> 133.8 MiB, +6.1%),
+while falling on `--low-resource --checkpoints` (67.7 -> 55.6 MiB, -17.9%).
+
 ### Post-0.9.0 additive routes and typing (`v0.9.0` vs `0c9bc6c`)
 
 Paired medians on the same idle host (load 0.07, 1 warmup + 7 interleaved
@@ -518,3 +522,10 @@ within each row):
 | `11.06` largest `export --checkpoints` | 1302.4 ms | 1320.7 ms | +1.4% | -1.1% | 113.1 -> 114.0 MiB (+0.8%) |
 | `13.11` largest `export --checkpoints` | 1349.3 ms | 1271.8 ms | -5.7% | -5.2% | 131.4 -> 131.2 MiB (-0.2%) |
 | `china-13.11` largest `export --checkpoints` | 1197.2 ms | 1249.7 ms | +4.4% | +4.3% | 120.8 -> 120.8 MiB (+0.1%) |
+
+Additive routes and typing add work on checkpoint passes (`02d4d478` `export
+--checkpoints` +8.8% wall / +1.8% CPU, `china-13.11` +4.4% wall / +4.3% CPU,
+`02d4d478` `--low-resource --checkpoints` +1.9 MiB / +3.6% RSS, `11.06` +0.9
+MiB RSS), while `02d4d478` `validate`/`export` and `13.11` `export
+--checkpoints` measured faster. Percentage deltas are computed from unrounded
+medians (so displayed 0.1-MiB columns can differ by 0.1 percentage point).
