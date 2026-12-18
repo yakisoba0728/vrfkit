@@ -23,8 +23,9 @@ the component):
   two must agree: a call that does not is counted and keeps the child rows.
 
 The caster is the ability actor's own `Owner` as written at or before the row's
-packet, joined to a player through `player_identity.py`; an owner that is
-unwritten, zero or no player body is counted and the row keeps a null subject.
+packet (in file order within a packet), joined to a player through
+`player_identity.py`; an owner that is unwritten, null, zero or no player body
+is counted and the row keeps a null subject.
 A location that is not on the wire is null, never 0.
 """
 
@@ -71,7 +72,7 @@ COUNT_KEYS = (
     "clear RPCs", "stop FX RPCs", "map closed RPCs", "map targeting unrecognised rows",
     "vector rows read from raw bits", "vector rows where typed and raw disagree",
     "vector rows that are not finite",
-    "records without an owner write", "records whose owner is zero",
+    "records without an owner write", "records whose owner is null", "records whose owner is zero",
     "records whose owner is not a player body", "records before the first round",
     "actors without an actors row", "actors with more than one class path", "rows out of packet order",
 )
@@ -181,8 +182,10 @@ def build(export: Path) -> dict:
 
     clicks = singles + [_finish_call(call, counts) for call in calls]
     actors = _classes(export, {r["actor_net_guid"] for r in (*cursor, *clicks, *rpcs)}, counts)
-    histories = {actor: ([p for p, _ in sorted(w)], [o for _, o in sorted(w)])
-                 for actor, w in owner_writes.items()}
+    histories = {}
+    for actor, writes in owner_writes.items():
+        ordered = sorted(writes, key=lambda x: x[0])
+        histories[actor] = ([p for p, _ in ordered], [o for _, o in ordered])
 
     def place(record):
         path = actors.get(record["actor_net_guid"])
@@ -191,12 +194,14 @@ def build(export: Path) -> dict:
         owner = subject = None
         if at < 0:
             counts["records without an owner write"] += 1
-        elif not owners[at]:
+        elif owners[at] is None:
+            counts["records whose owner is null"] += 1
+        elif owners[at] == 0:
             counts["records whose owner is zero"] += 1
         else:
             owner = owners[at]
             subject = bodies.get(owner)
-            counts["records whose owner is not a player body"] += subject is None
+            counts["records whose owner is not a player body"] += int(subject is None)
         index = bisect.bisect_right(starts, record["time_ms"]) - 1
         counts["records before the first round"] += index < 0
         record.update(round_number=round_numbers[index] if index >= 0 else None,

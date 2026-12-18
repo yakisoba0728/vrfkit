@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-Additive typing, two array routes, one component remap and typed Rust
-projections; no CLI or column change. Measurements and method:
-[DATA.md](docs/DATA.md#whats-new-after-090).
+Additive typing, two array routes, one component remap, typed Rust projections,
+and four streaming Python extractors; no `vrfkit` CLI or Parquet column change.
+Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090).
 
 - Type `PersonalizationComponent.SelectedV2[].{A,B,C,D}` (`Int32`),
   `Bomb_CombatReportComponent_C.HUDConfig` (`ObjectNetGuid`) and the Cypher cage
@@ -14,7 +14,7 @@ projections; no CLI or column change. Measurements and method:
   `AbilityCastsThisRound[].EffectLocations` array routes (`spotted characters` and
   `effect locations` in the `Route children:` line, `EffectLocations trailers:`
   and the `ability_effect_locations_empty_trailers` manifest key), and admit
-  `Clay_PC_C.FocusProjectiles` on twelve more builds.
+  `Clay_PC_C.FocusProjectiles` on ten more builds (13 builds total).
 - Remap `FizzleTimerStateMachine` to `EquippableStateMachineComponent`.
   `MapTargetingState` stays unmapped (the Blueprint and native classes share
   its name).
@@ -22,6 +22,10 @@ projections; no CLI or column change. Measurements and method:
   export writer (`Layout`) and `vrfkit::gameplay::native_event` (`Strict`).
   `vrfkit::gameplay` gains `damage_events`, `round_result_events`,
   `team_economy_events`, `kill_events` and `round_info_events`.
+- Add four streaming JSON extractors over `fields.parquet` (each printing every
+  counter including zeros): `extract_gunfight_state.py`,
+  `extract_spike_interactions.py`, `extract_map_targeting.py` and
+  `extract_input_events.py` (with `--include-events`).
 - `extract_ability_stats.py` reads the typed `EffectLocations` child rows.
 
 ## [0.9.0] - 2026-12-18

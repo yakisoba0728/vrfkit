@@ -201,6 +201,19 @@ counters are unchanged on every pair measured.
 (`damage_events`, `round_result_events`, `team_economy_events`, `kill_events`,
 `round_info_events`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections).
 
+### Derived views
+
+Four streaming JSON extractors join `tools/` (each reading `fields.parquet` in
+batches with `wire_bits.iter_selected` and printing every counter including
+zeros): `extract_gunfight_state.py` (per-equippable ammo, raw zoom enums and
+state-machine transitions with time-aware holder attribution),
+`extract_spike_interactions.py` (plant/defuse attempts paired with cancel or
+completion, site names and exact coordinates), `extract_map_targeting.py`
+(tactical map cursor tracks and single/multi clicks, cross-checking child rows
+against raw windows) and `extract_input_events.py` (input-event capture framing
+checks, tag-0 sequence tallies and `--include-events`); see
+[USAGE.md](USAGE.md#analysis-helpers).
+
 ---
 
 ## Player identity
@@ -875,10 +888,11 @@ A measured array route expands one exact (group, parent, checksum) identity
 into additive child rows emitted before the retained raw parent. A route
 runs only on the builds `MeasuredArrayRoutes::for_branch`
 (`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are fourteen routes:
-nine structured ones, of which eight (every route but `FocusProjectiles`) run on
-13.01--13.06, 13.09 and 13.10, those eight but the projectile path on 13.08, a
-measured subset on 11.06--13.00, and all nine on 13.11 and china-13.11
-(`FocusProjectiles` also on [twelve builds](#whats-new-after-090)); the three
+nine structured ones, of which all nine run on 13.01--13.06, 13.10, 13.11 and
+china-13.11, eight on 13.08 (no projectile path) and 13.09 (no
+`FocusProjectiles`), and a measured subset on 11.06--13.00 (`FocusProjectiles`
+on 12.05, 12.06, 12.08 and 12.09 as well -- 13 builds total,
+[ten more than 0.9.0](#whats-new-after-090)); the three
 property arrays of [0.9.0](#structured-array-routes); and the two
 [`SoundTheAlarm` / `EffectLocations`](#whats-new-after-090) routes
 ([route table](LEGACY_BUILD_SUPPORT.md#measured-array-routes)).

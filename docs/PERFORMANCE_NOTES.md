@@ -470,3 +470,62 @@ The levers: row-group pruning by statistics and column projection in
 `wire_bits`, batch reads, `numpy` grouping instead of per-index lists, building
 each event only when written, bisect-indexed histories in `section_timeline` /
 `healing` and `kill_state._clone` in place of `deepcopy`.
+
+## Quiet Linux measurements (64-core Xeon)
+
+Measured on an idle Ubuntu Linux host (64-core Intel Xeon Gold 6448Y, 179 GiB
+RAM, local NVMe, load average <= 0.20) with Rust 1.86.0 (`--release --locked`,
+separate target directories per revision), 1 warmup + 7 interleaved rounds per
+workload, and a fresh child worker per run (`getrusage(RUSAGE_CHILDREN)` for
+CPU and peak RSS). Because 0.9.0 and the unreleased tree emit additive typed
+values and route children, neither table is a byte-identical comparison across
+those overlay boundaries (see [RESOURCE_BENCHMARKS.md](RESOURCE_BENCHMARKS.md)).
+
+### Release trajectory (`v0.8.1` -> `v0.8.2` -> `v0.9.0`)
+
+Medians across 7 interleaved rounds on the reference replay `02d4d478` (13.01)
+and one local NVMe sample each of 11.06, 13.11 and china-13.11:
+
+| Workload | `v0.8.1` wall | `v0.8.2` wall | `v0.9.0` wall | Wall delta (`0.8.1->0.9.0`) | Peak RSS (`0.8.1->0.8.2->0.9.0`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `02d4d478` `validate` | 867.8 ms | 783.4 ms | 750.4 ms | -13.5% | 33.4 -> 34.9 -> 36.7 MiB |
+| `02d4d478` `export` | 1004.0 ms | 1002.2 ms | 855.0 ms | -14.8% | 77.4 -> 80.1 -> 77.0 MiB |
+| `02d4d478` `export --checkpoints` | 1092.7 ms | 1007.3 ms | 862.6 ms | -21.1% | 110.4 -> 114.8 -> 109.8 MiB |
+| `02d4d478` `export --low-resource` | 2159.7 ms | 2059.7 ms | 2002.5 ms | -7.3% | 54.3 -> 54.4 -> 52.7 MiB |
+| `02d4d478` `export --low-resource --checkpoints` | 2556.4 ms | 2463.2 ms | 2386.8 ms | -6.6% | 67.7 -> 69.0 -> 55.6 MiB (-17.9%) |
+| `11.06` sample `export --checkpoints` | 1115.3 ms | 1118.8 ms | 1064.2 ms | -4.6% | 109.5 -> 107.8 -> 104.9 MiB |
+| `13.11` sample `export --checkpoints` | 1581.8 ms | 1468.2 ms | 1372.4 ms | -13.2% | 126.1 -> 127.0 -> 133.8 MiB |
+| `china-13.11` sample `export --checkpoints` | 408.6 ms | 394.2 ms | 364.9 ms | -10.7% | 72.6 -> 73.1 -> 72.0 MiB |
+
+Wall time fell on every workload; peak RSS rose on `02d4d478` `validate`
+(33.4 -> 36.7 MiB, +9.9%) and the `13.11` sample (126.1 -> 133.8 MiB, +6.1%),
+while falling on `--low-resource --checkpoints` (67.7 -> 55.6 MiB, -17.9%).
+
+### Post-0.9.0 additive routes and typing (`v0.9.0` vs `0c9bc6c`)
+
+Paired medians on the same idle host (load 0.07, 1 warmup + 7 interleaved
+rounds) comparing `v0.9.0` (`db3989f`) against `0c9bc6c` (which adds the
+`SoundTheAlarm` and `EffectLocations` routes, ten more `FocusProjectiles`
+builds, `SelectedV2` A-D, `HUDConfig`, Cypher cage `ReplicatedMovement` and the
+`FizzleTimerStateMachine` remap). `02d4d478` is the same reference replay as
+above; the 11.06, 13.11 and china-13.11 rows use the largest replay in each
+local build folder (different files from the earlier sample rows above, paired
+within each row):
+
+| Workload | `v0.9.0` wall | `0c9bc6c` wall | Wall delta | CPU delta | Peak RSS (`0.9.0 -> 0c9bc6c`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `02d4d478` `validate` | 749.5 ms | 745.2 ms | -0.6% | -0.8% | 36.6 -> 36.6 MiB (+0.1%) |
+| `02d4d478` `export` | 888.1 ms | 854.1 ms | -3.8% | -1.9% | 76.3 -> 75.9 MiB (-0.5%) |
+| `02d4d478` `export --checkpoints` | 860.3 ms | 936.3 ms | +8.8% | +1.8% | 111.2 -> 110.6 MiB (-0.5%) |
+| `02d4d478` `export --low-resource` | 1987.9 ms | 1999.5 ms | +0.6% | +0.6% | 55.2 -> 55.2 MiB (0.0%) |
+| `02d4d478` `export --low-resource --checkpoints` | 2385.6 ms | 2403.7 ms | +0.8% | +0.8% | 53.7 -> 55.6 MiB (+3.6%) |
+| `11.06` largest `export --checkpoints` | 1302.4 ms | 1320.7 ms | +1.4% | -1.1% | 113.1 -> 114.0 MiB (+0.8%) |
+| `13.11` largest `export --checkpoints` | 1349.3 ms | 1271.8 ms | -5.7% | -5.2% | 131.4 -> 131.2 MiB (-0.2%) |
+| `china-13.11` largest `export --checkpoints` | 1197.2 ms | 1249.7 ms | +4.4% | +4.3% | 120.8 -> 120.8 MiB (+0.1%) |
+
+Additive routes and typing add work on checkpoint passes (`02d4d478` `export
+--checkpoints` +8.8% wall / +1.8% CPU, `china-13.11` +4.4% wall / +4.3% CPU,
+`02d4d478` `--low-resource --checkpoints` +1.9 MiB / +3.6% RSS, `11.06` +0.9
+MiB RSS), while `02d4d478` `validate`/`export` and `13.11` `export
+--checkpoints` measured faster. Percentage deltas are computed from unrounded
+medians (so displayed 0.1-MiB columns can differ by 0.1 percentage point).

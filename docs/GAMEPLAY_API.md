@@ -228,7 +228,7 @@ call them, and no row is changed.
 
 | Function | Item | Source rows |
 | --- | --- | --- |
-| `damage_events(&[FieldRecord])` | `DamageEvent` (kind `Point` or `Base`, damage taken and dealt, the instigator, damager, kill-credit, causer and equippable references, `killed_target`, `alive_after_damage`, bone, wall penetration, and each `LifeChange`) | `DamageableComponent_ClassNetCache` `MulticastNotifyDamage_{Point,Base}` and `MulticastSectionLifeChange` |
+| `damage_events(&[FieldRecord])` | `DamageEvent` (kind `Point` or `Base`, damage taken and dealt, the instigator, damager, kill-credit, causer and equippable references, `killed_target`, `alive_after_damage`, bone, wall penetration, and each `LifeChange`) | `DamageableComponent_ClassNetCache` `MulticastNotifyDamage_{Point,Base}` |
 | `round_result_events(&[FieldRecord])` | `RoundResultEvent` (round number, result, winning team, role and mode, and each `TeamResult`) | `BombGameState_C` `RoundResults` |
 | `team_economy_events(&[FieldRecord])` | `TeamEconomyEvent` (index, replication id, loadout value, average loadout value) | the legacy `BombGameState_C.TeamEconomy[]`, which 13.02 and later no longer replicate |
 | `kill_events(&[FieldRecord])` | `KillEvent` (victim, killing equippable, damage type, region, damage taken, timestamps, round, weapon theme, finisher flag, assisting players) | `PlayerMatchStatsComponent` `KillData[]` |
