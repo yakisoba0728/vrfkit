@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import unittest
 from pathlib import Path
 
 import pyarrow as pa
@@ -492,3 +493,23 @@ class MatchObservationTests(TempDirTestCase):
 
         self.assertEqual(result["money_decreases_in_team_switch_window"], [])
         self.assertIn(199, [row["time_ms"] for row in result["money_decreases"]])
+
+
+class StableRowsTests(unittest.TestCase):
+    def test_order_equals_sorting_every_row_on_time_then_json_text(self):
+        import json
+        import random
+        rng = random.Random(3)
+        for _ in range(300):
+            rows = [{"time_ms": rng.choice((1, 2, 2, 10, 9)), "v": rng.choice((9, 10, 100, "b", "a")),
+                     "k": rng.choice((None, 1, "x"))} for _ in range(rng.randint(0, 12))]
+            rows += [{"from_ms": rng.choice((1, 2)), "z": rng.randint(0, 3)} for _ in range(rng.randint(0, 3))]
+            rng.shuffle(rows)
+            expected = sorted(rows, key=lambda r: (r.get("time_ms", r.get("from_ms")),
+                                                   json.dumps(r, sort_keys=True, separators=(",", ":"))))
+            with self.subTest(rows=rows):
+                self.assertEqual(observations._stable_rows(list(rows)), expected)
+
+    def test_tie_break_is_the_text_not_the_numeric_value(self):
+        rows = [{"time_ms": 1, "v": 9}, {"time_ms": 1, "v": 10}]
+        self.assertEqual(observations._stable_rows(rows), [{"time_ms": 1, "v": 10}, {"time_ms": 1, "v": 9}])

@@ -350,7 +350,7 @@ class FastPathTests(TempDirTestCase):
                           "y": pa.array([1.5, 2.5], type=pa.float32())})
         export, output = self.export(table)
         export_jsonl.export_jsonl(export, output)
-        rows = [json.loads(line)["values"] for line in output.read_text("utf-8").splitlines()[1:]]
+        rows = [json.loads(line)["values"] for line in output.read_text(encoding="utf-8").splitlines()[1:]]
         self.assertEqual(rows, [{"x": None, "y": 1.5}, {"x": None, "y": 2.5}])
 
     def test_rows_across_write_blocks_and_batches_keep_their_order_and_bytes(self):

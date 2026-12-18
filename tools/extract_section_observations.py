@@ -7,7 +7,7 @@ pools, death, or player credit.
 """
 from __future__ import annotations
 
-import collections, json, math, re, struct
+import collections, functools, json, math, re, struct
 from pathlib import Path
 
 import pyarrow.compute as pc
@@ -139,11 +139,17 @@ def declarations(manifest, routes=ROUTES):
     return result
 
 
+@functools.lru_cache(maxsize=None)
+def _child_pattern(expected_parent):
+    """Compiled once per route, not once per coordinate group."""
+    return re.compile("^" + re.escape(expected_parent) + r"\[(\d+)\]\.([A-Za-z0-9_]+)$")
+
+
 def parse_group(route, key, rows, paths, segments, declared):
     handle, crc, parent_name, _, scalar_name, scalar_handle, _, relation = ROUTES[route]
     parent_handle, members, checksums = declared[route].get("_layout") or array_layout(route, None)
     expected_parent = route + "." + parent_name
-    child_rx = re.compile("^" + re.escape(expected_parent) + r"\[(\d+)\]\.([A-Za-z0-9_]+)$")
+    child_rx = _child_pattern(expected_parent)
     name_to_handle = {v: h for h, v in members.items()}
     by = collections.defaultdict(list); errors = []
     for ordinal, r in rows:
@@ -277,24 +283,27 @@ def result(route, key, rows, errors, reasons, report):
     return {"population": "main", "route": route, "identity": dict(zip(("time_ms","packet_id","channel_index","actor_net_guid","object_net_guid","group_path","outer_handle"), key)), "identity_semantics": "coordinate-grouped serialized observation; physical row order retained; not a proven gameplay event", "source_rows": [raw(r,o,"main") for o,r in rows], "raw_lifecycle_tokens": tokens, "schema_errors": errors, "ambiguity_reasons": sorted(set(reasons)), "section_state": report}
 
 
-def extract(export):
+def extract(export, *, hash_inputs=True):
+    """`hash_inputs=False` skips the before/after input hashing (and the
+    changed-input check) for a caller that already brackets the call with its
+    own; the provenance fields are then None."""
     inputs = [export / n for n in INPUT_NAMES]
-    before = {p.name: sha(p) for p in inputs}
+    before = {p.name: sha(p) for p in inputs} if hash_inputs else None
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     decl = declarations(manifest)
     paths = load_net_guids(export, "path")
-    groups = {}; segments = collections.Counter(); selected = []; last = None; last_o = None
+    groups = {}; segments = collections.Counter(); selected = 0; last = None; last_o = None
     for o, r in selected_rows(export / "fields.parquet", FIELDS):
         route = route_name(r.get("field_name"))
         key = (r["time_ms"],r["packet_id"],r["channel_index"],r["actor_net_guid"],r["object_net_guid"],r["group_path"],r["handle"])
-        groups.setdefault((route,key), []).append((o,r)); selected.append((o,r))
+        groups.setdefault((route,key), []).append((o,r)); selected += 1
         if (route,key) != last or last_o is None or o != last_o + 1: segments[(route,key)] += 1
         last=(route,key); last_o=o
     checkpoint=[]
     for o,r in selected_rows(export / "checkpoint_fields.parquet", CP_FIELDS):
         x=raw(r,o,"checkpoint"); x["state_interpretation"]="checkpoint state-only row; not a main event"; checkpoint.append(x)
     observations=[parse_group(route,key,rows,paths,segments[(route,key)],decl) for (route,key),rows in groups.items()]
-    after={p.name:sha(p) for p in inputs}
+    after = {p.name: sha(p) for p in inputs} if hash_inputs else None
     if before != after: raise IntegrityError("input changed during extraction")
     public_decl={k:{n:v for n,v in x.items() if not n.startswith("_")} for k,x in decl.items()}
     def tally(obs, ambiguous_key):
@@ -304,7 +313,7 @@ def extract(export):
     for route in ROUTES:
         route_rows = [x for x in observations if x["route"] == route]
         by_route[route] = {"coordinate_groups": len(route_rows), "selected_rows": sum(len(x["source_rows"]) for x in route_rows), **tally(route_rows, "ambiguous")}
-    counts = {"main_coordinate_groups": len(observations), "main_selected_rows": len(selected), "checkpoint_selected_rows": len(checkpoint), **tally(observations, "ambiguous_groups"), "by_route": by_route}
+    counts = {"main_coordinate_groups": len(observations), "main_selected_rows": selected, "checkpoint_selected_rows": len(checkpoint), **tally(observations, "ambiguous_groups"), "by_route": by_route}
     counts["iterative_only_matches"] = sum(
         "scalar_delta_relation_mismatch" in obs["ambiguity_reasons"]
         and obs["section_state"]["relation"]["matches_iterative_f32"] for obs in observations)

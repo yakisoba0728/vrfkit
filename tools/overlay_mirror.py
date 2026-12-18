@@ -119,6 +119,10 @@ def group_aliases(src: str) -> list[tuple[str, str]]:
     if start < 0:
         raise ParseError("GROUP_ALIASES: not found")
     end = src.find("\n];", start)
+    if end < 0:
+        # find() == -1 would slice off the last character and parse the rest
+        # of the file as if the array ended there.
+        raise ParseError("GROUP_ALIASES: array end not found")
     body = src[start:end]
     body = body[body.index("= &[") + 4:]
     pairs = [(unescape(a), unescape(b)) for a, b in re.findall(

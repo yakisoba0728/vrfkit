@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from atomic_io import atomic_write_text, export_inputs, sha256_file
+from atomic_io import atomic_write_json, export_inputs, sha256_file
 from corpus_scan import find_replays
 
 
@@ -60,7 +60,7 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
         if sha256_file(source) != digest or sha256_file(exe) != binary_hash:
             raise ValueError("replay or executable changed during export")
         data = dict(inputs=receipt, tables=table_hashes(directory, checkpoints))
-        atomic_write_text(stage / "receipt.json", json.dumps(data, indent=2) + "\n")
+        atomic_write_json(stage / "receipt.json", data, indent=2, ensure_ascii=True)
         stage.rename(target)
     return "exported"
 

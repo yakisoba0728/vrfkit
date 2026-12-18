@@ -24,7 +24,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from atomic_io import atomic_write_text, sha256_file
+from atomic_io import atomic_write_json, sha256_file, strict_json_loads
 import summary_counters as sc
 
 
@@ -45,18 +45,7 @@ METRICS = ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds", "cpu_total_
 
 
 def strict_json(text: str):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    def nonfinite(_):
-        raise ValueError("nonfinite JSON value")
-
-    return json.loads(text, object_pairs_hook=unique, parse_constant=nonfinite)
+    return strict_json_loads(text)
 
 
 def json_hash(value) -> str:
@@ -418,7 +407,7 @@ def benchmark(argv=None) -> int:
         report["samples"].append(sample)
         if not args.keep_exports and export.is_dir() and not export.is_symlink():
             shutil.rmtree(export)
-        atomic_write_text(args.output, json.dumps(report, indent=2, allow_nan=False) + "\n")
+        atomic_write_json(args.output, report, indent=2, ensure_ascii=True, allow_nan=False)
         print(f"{phase} {number + 1} {variant}: {'valid' if sample['valid'] else 'INVALID'}", flush=True)
         if not sample["valid"]:
             break
@@ -435,7 +424,7 @@ def benchmark(argv=None) -> int:
     if report["equivalent"]:
         report["comparison"] = paired_ratios(report["samples"])
         report["reference_output"] = expected
-    atomic_write_text(args.output, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    atomic_write_json(args.output, report, indent=2, ensure_ascii=True, allow_nan=False)
     print("COMPLETE: equivalent exports" if report["equivalent"] else "INVALID: no performance comparison")
     return 0 if report["equivalent"] else 1
 
@@ -454,6 +443,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--worker":
         request = strict_json(Path(sys.argv[2]).read_text(encoding="utf-8"))
         result = measure(request["command"], Path(sys.argv[4]), request["timeout"])
-        atomic_write_text(Path(sys.argv[3]), json.dumps(result, allow_nan=False) + "\n")
+        atomic_write_json(Path(sys.argv[3]), result, indent=None, ensure_ascii=True, allow_nan=False)
     else:
         raise SystemExit(main())

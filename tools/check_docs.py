@@ -37,6 +37,10 @@ Python matrix.
 Usage:
     python tools/check_docs.py
     python tools/check_docs.py --fast     # skip (4)'s suite runs
+    python tools/check_docs.py --fast --check-mojibake   # also refuse Hangul / U+FFFD
+
+VRFKIT_CARGO_TOOLCHAIN overrides the `+1.86.0` toolchain (4) runs cargo with;
+set it empty for the default toolchain.
 """
 from __future__ import annotations
 
@@ -476,8 +480,34 @@ def link_checked_docs() -> list[Path]:
     """Every doc whose relative links are checked: `ALL_DOCS`, docs/*.md and
     `LINK_ONLY_DOCS`."""
     paths = {REPO / name for name in (*ALL_DOCS, *LINK_ONLY_DOCS)}
-    paths.update((REPO / "docs").glob("*.md"))
+    paths.update((REPO / "docs").rglob("*.md"))
     return sorted(paths)
+
+
+#: Hangul (jamo, compatibility jamo, syllables) and U+FFFD: what a CP949 or
+#: otherwise mis-decoded Korean byte leaves in a document written in English.
+MOJIBAKE_RE = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3\ufffd]")
+
+
+def mojibake_lines(text: str) -> list[tuple[int, str]]:
+    """`(line number, the offending characters)` for each line of an English
+    doc holding Hangul or the replacement character. Fenced code is not exempt:
+    nothing in this repo's docs quotes Korean."""
+    return [(i, "".join(MOJIBAKE_RE.findall(line)))
+            for i, line in enumerate(text.splitlines(), 1) if MOJIBAKE_RE.search(line)]
+
+
+def check_mojibake(docs: dict[str, str]) -> list[str]:
+    """One problem per doc line a mis-decoded byte reached (`--check-mojibake`)."""
+    return [f"{name}:{i}: contains {chars!r}, likely a mis-decoded byte"
+            for name, text in sorted(docs.items()) for i, chars in mojibake_lines(text)]
+
+
+def cargo_toolchain() -> list[str]:
+    """`cargo`'s toolchain selector: `+1.86.0`, CI's, unless VRFKIT_CARGO_TOOLCHAIN
+    names another (`+stable`) or is set empty to use the default toolchain."""
+    chosen = os.environ.get("VRFKIT_CARGO_TOOLCHAIN", "+1.86.0")
+    return [chosen] if chosen else []
 
 
 def check_release_version(docs: dict[str, str], version: str) -> list[str]:
@@ -878,8 +908,8 @@ def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1) + 1) as pool:
         # CI's toolchain and lockfile: a newer default toolchain could measure
         # code that 1.86 rejects.
-        rust_run = pool.submit(_run, ["cargo", "+1.86.0", "test", "--workspace", "--locked",
-                                      "--quiet"], 3600)
+        rust_run = pool.submit(_run, ["cargo", *cargo_toolchain(), "test", "--workspace",
+                                      "--locked", "--quiet"], 3600)
         # `-b` keeps a passing test's output out of the capture.
         tool_runs = [(module, pool.submit(_run, [sys.executable, "-W", "error", "-m", "unittest",
                                                  "discover", "-b", "-s", "tools/tests", "-p",
@@ -917,6 +947,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true",
                     help="skip the test-count check (does not run the suites)")
+    ap.add_argument("--check-mojibake", action="store_true",
+                    help="also fail on Hangul or U+FFFD in any checked doc")
     args = ap.parse_args()
 
     if not USAGE.is_file():
@@ -965,6 +997,10 @@ def main() -> int:
             {path.name: read(path) for path in TRANSFORM_VECTORS.glob("*.rs")}),
         anchor_problems(anchors_checked),
     ]
+
+    if args.check_mojibake:
+        checks.append(check_mojibake({path.relative_to(REPO).as_posix(): read(path)
+                                      for path in link_checked_docs()}))
 
     if not args.fast:
         rust, tools_n, run_problems = measure_tests()

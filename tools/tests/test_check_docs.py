@@ -618,6 +618,90 @@ class ReleaseVersionTests(unittest.TestCase):
             self.assertTrue(any(p.search(text) for p in guard.RELEASE_CLAIM_RES))
 
 
+class MojibakeTests(unittest.TestCase):
+    """A CP949 byte read as something else leaves Hangul or U+FFFD in a doc
+    written in English; the check names the line, and is opt-in until the one
+    known line is fixed."""
+
+    BAD = "ok\ninside [0,1]\uc9fc here\nalso \ufffd\n"
+
+    def test_hangul_and_the_replacement_character_are_reported_with_their_line(self):
+        self.assertEqual(guard.mojibake_lines(self.BAD), [(2, "\uc9fc"), (3, "\ufffd")])
+        self.assertEqual(guard.check_mojibake({"notes/X.md": self.BAD}), [
+            "notes/X.md:2: contains '\uc9fc', likely a mis-decoded byte",
+            "notes/X.md:3: contains '\ufffd', likely a mis-decoded byte"])
+
+    def test_every_hangul_block_and_the_jamo_are_detected(self):
+        for char in ("\u1100", "\u11ff", "\u3131", "\u318e", "\uac00", "\ud7a3"):
+            with self.subTest(char=char):
+                self.assertEqual(len(guard.mojibake_lines("a" + char + "b")), 1)
+
+    def test_english_prose_symbols_and_other_scripts_are_not_flagged(self):
+        clean = "plain, \u2014 dashes, \u00e9, \u2713, \u2264, `code` and \u4e2d\u6587\n"
+        self.assertEqual(guard.mojibake_lines(clean), [])
+        self.assertEqual(guard.check_mojibake({"a.md": clean, "b.md": ""}), [])
+
+    def test_the_flag_is_what_makes_it_fail_a_run(self):
+        # The check runs over every link-checked doc: it must fail exactly when
+        # one of them holds a mis-decoded byte, and only when asked to.
+        broken = any(guard.mojibake_lines(guard.read(path)) for path in guard.link_checked_docs())
+        code, _, err = run_cli(guard.main, "--fast", "--check-mojibake", prog="check_docs.py")
+        self.assertEqual(code, int(broken), err)
+        self.assertEqual("mis-decoded byte" in err, broken)
+        self.assertEqual(run_cli(guard.main, "--fast", prog="check_docs.py")[0], 0)
+
+
+class CargoToolchainTests(unittest.TestCase):
+    def test_default_is_the_msrv_toolchain(self):
+        with patch.dict("os.environ", clear=False) as env:
+            env.pop("VRFKIT_CARGO_TOOLCHAIN", None)
+            self.assertEqual(guard.cargo_toolchain(), ["+1.86.0"])
+
+    def test_the_environment_overrides_it_and_empty_means_the_default_toolchain(self):
+        with patch.dict("os.environ", {"VRFKIT_CARGO_TOOLCHAIN": "+stable"}):
+            self.assertEqual(guard.cargo_toolchain(), ["+stable"])
+        with patch.dict("os.environ", {"VRFKIT_CARGO_TOOLCHAIN": ""}):
+            self.assertEqual(guard.cargo_toolchain(), [])
+
+    def test_the_measurement_runs_cargo_with_the_chosen_toolchain(self):
+        seen = []
+
+        def run(cmd, *a, **kw):
+            seen.append(cmd)
+            out = "test result: ok. 1 passed; 0 failed\n" if cmd[0] == "cargo" else ""
+            return CompletedProcess(cmd, 0, stdout=out, stderr="Ran 1 test in 0.01s\n\nOK\n")
+
+        for chosen, expected in (("+nightly", ["cargo", "+nightly", "test"]), ("", ["cargo", "test"])):
+            seen.clear()
+            with self.subTest(chosen=chosen), patch.dict("os.environ", {"VRFKIT_CARGO_TOOLCHAIN": chosen}), \
+                    patch.object(guard.subprocess, "run", side_effect=run):
+                guard.measure_tests(["test_a.py"])
+            [cargo] = [c for c in seen if c[0] == "cargo"]
+            self.assertEqual(cargo[:len(expected)], expected)
+
+
+class LinkedDocDiscoveryTests(unittest.TestCase):
+    def test_docs_in_subdirectories_are_link_checked_too(self):
+        checked = {p.relative_to(guard.REPO).as_posix() for p in guard.link_checked_docs()}
+        nested = {p.relative_to(guard.REPO).as_posix() for p in (guard.REPO / "docs").rglob("*.md")
+                  if p.parent != guard.REPO / "docs"}
+        self.assertLessEqual(nested, checked)
+        self.assertLessEqual({p.relative_to(guard.REPO).as_posix()
+                              for p in (guard.REPO / "docs").glob("*.md")}, checked)
+
+    def test_a_nested_doc_is_found_by_the_glob(self):
+        import tempfile
+        from pathlib import Path
+        folder = "docs"  # spelled apart so check_docs does not read a test string as a citation
+        with tempfile.TemporaryDirectory() as t, patch.object(guard, "REPO", Path(t)):
+            (Path(t) / folder / "deep" / "er").mkdir(parents=True)
+            for name in ("top.md", "deep/mid.md", "deep/er/low.md", "deep/x.txt"):
+                (Path(t) / folder / name).write_text("x", encoding="utf-8")
+            found = {p.relative_to(Path(t)).as_posix() for p in guard.link_checked_docs()}
+        self.assertLessEqual({f"{folder}/top.md", f"{folder}/deep/mid.md", f"{folder}/deep/er/low.md"}, found)
+        self.assertNotIn(f"{folder}/deep/x.txt", found)
+
+
 class DocCoverageTests(unittest.TestCase):
     def test_data_md_contributing_and_claude_md_are_covered(self):
         self.assertLessEqual({"docs/DATA.md", "CONTRIBUTING.md", "CLAUDE.md"},
@@ -653,8 +737,12 @@ class CheckCountTests(unittest.TestCase):
 
     def test_the_printed_count_is_the_number_of_checks_combined(self):
         listed, appended = self.checks_in_main()
+        # Two optional checks are appended: the doc-text check and the suite run.
+        self.assertEqual(appended, 2)
         self.assertEqual(self.printed_count("--fast"), listed)
-        self.assertEqual(self.printed_count(), listed + appended)
+        self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed + 1)
+        self.assertEqual(self.printed_count(), listed + 1)
+        self.assertEqual(self.printed_count("--check-mojibake"), listed + appended)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,27 @@ COMPUTE_METRICS = Path(
 REPLAYS = json.loads(DEFAULT_BASELINE.read_text(encoding="utf-8"))["replays"]
 
 
+def load_replays(baseline: Path) -> dict:
+    """The build -> replay map a run uses: the `replays` of the baseline it is
+    given (`--baseline custom.json` pins and checks that file's replays), else
+    the default baseline's, for a baseline that does not exist yet or names
+    none. ValueError for a file that is not a JSON object or a malformed map."""
+    if baseline.is_file():
+        try:
+            document = json.loads(baseline.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read baseline {baseline}: {exc}") from exc
+        if not isinstance(document, dict):
+            raise ValueError(f"baseline {baseline} is not a JSON object")
+        if "replays" in document:
+            replays = document["replays"]
+            if (not isinstance(replays, dict) or not replays
+                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in replays.items())):
+                raise ValueError(f"baseline {baseline}: `replays` must map build to a replay path")
+            return replays
+    return REPLAYS
+
+
 def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
                  metrics_out: Path | None = None) -> tuple[dict | None, str, str]:
     """export -> bundle -> compute_metrics: `(metrics.json, "ok", "")`, or
@@ -177,6 +198,8 @@ def run_one(build: str, replay: Path, exe: Path) -> tuple[str, dict | None, str]
     """`(build, extract(metrics), error)` from the pipeline, run in sibling
     scratch directories (the adapter's input and output never overlap) that
     are removed afterwards."""
+    if replay is None:
+        return build, None, "no replay path is configured for this build"
     if not replay.is_file():
         return build, None, f"replay not found: {replay}"
     out = Path(tempfile.mkdtemp(prefix=f"vrfkit-metrics-{build.replace('.', '_')}-"))
@@ -220,9 +243,14 @@ def main() -> int:
                     help="rewrite the baseline from this run")
     args = ap.parse_args()
 
-    unknown = sorted(set(args.only or ()) - set(REPLAYS))
+    try:
+        replays = load_replays(args.baseline)
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
+    unknown = sorted(set(args.only or ()) - set(replays))
     if unknown:
-        print(f"unknown build(s): {', '.join(unknown)}; known: {sorted(REPLAYS)}", file=sys.stderr)
+        print(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
         return 2
 
     if not args.exe.is_file():
@@ -235,10 +263,10 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    builds = {k: v for k, v in REPLAYS.items()
+    builds = {k: v for k, v in replays.items()
               if args.only is None or k in args.only}
     if not builds:
-        print(f"no builds selected; known: {sorted(REPLAYS)}", file=sys.stderr)
+        print(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
         return 2
 
     print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
@@ -291,7 +319,7 @@ def main() -> int:
             "note": "Semantic metrics per build. See the module docstring: "
                     "framing counters cannot see a decoder that stops "
                     "producing values.",
-            "replays": REPLAYS,
+            "replays": replays,
             "metrics": metrics,
         }
         atomic_write_text(

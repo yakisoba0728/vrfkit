@@ -265,10 +265,27 @@ def _source_receipt(observation: dict[str, Any], source_index: int) -> dict[str,
     }
 
 
+_ATOMS = frozenset((int, float, str, bool, bytes, type(None)))
+
+
+def _clone(value: Any) -> Any:
+    """An independent copy of a JSON-shaped value. `copy.deepcopy` keeps a memo
+    and dispatches per call; dicts, lists and immutable scalars need neither.
+    Any other type still goes through `copy.deepcopy`."""
+    kind = type(value)
+    if kind in _ATOMS:
+        return value
+    if kind is dict:
+        return {key: _clone(child) for key, child in value.items()}
+    if kind is list:
+        return [_clone(child) for child in value]
+    return copy.deepcopy(value)
+
+
 def _state(members: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
-    copied = copy.deepcopy(members)
+    copied = _clone(members)
     raw_members = copied.pop("raw_members")
-    return {"members": copied, "raw_members": raw_members, "source": copy.deepcopy(source)}
+    return {"members": copied, "raw_members": raw_members, "source": _clone(source)}
 
 
 def _state_token(state: dict[str, Any]) -> Any:
@@ -328,7 +345,7 @@ def project_kill_state(document: Any) -> dict[str, Any]:
                 "key": {"export_id": export_id, "object_net_guid": key[1], "element_index": key[2]},
                 "actor_net_guid": item["actor_net_guid"],
                 "base": base,
-                "latest": copy.deepcopy(base),
+                "latest": _clone(base),
                 "revisions": [],
             }
             entity_order.append(key)
@@ -341,17 +358,17 @@ def project_kill_state(document: Any) -> dict[str, Any]:
             raise KillStateError(f"observations[{index}] partial update has no prior exact-key base")
         entity = entities[key]
         latest = entity["latest"]
-        next_state = copy.deepcopy(latest)
-        next_state["source"] = copy.deepcopy(source)
+        next_state = _clone(latest)
+        next_state["source"] = _clone(source)
         changed_fields: list[str] = []
         for raw_name, raw_value in raw_members.items():
             member_name = _RAW_TO_MEMBER[raw_name]
             new_value = item["members"][member_name]
             if _typed_token(latest["members"].get(member_name)) != _typed_token(new_value) or _typed_token(latest["raw_members"].get(raw_name)) != _typed_token(raw_value):
                 changed_fields.append(member_name)
-            next_state["members"][member_name] = copy.deepcopy(new_value)
-            next_state["raw_members"][raw_name] = copy.deepcopy(raw_value)
-        revision = copy.deepcopy(next_state)
+            next_state["members"][member_name] = _clone(new_value)
+            next_state["raw_members"][raw_name] = _clone(raw_value)
+        revision = _clone(next_state)
         revision.update(
             {
                 "revision_index": len(entity["revisions"]) + 1,
@@ -408,7 +425,7 @@ def project_kill_state(document: Any) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "vrfkit_killdata_state_projection",
-        "provenance": copy.deepcopy(provenance),
+        "provenance": _clone(provenance),
         "counts": dict(sorted(counts.items())),
         "entities": [entities[key] for key in entity_order],
         "checkpoint_snapshots": {

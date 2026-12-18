@@ -39,7 +39,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import atomic_write_file, export_inputs, refuse_input_path
 from player_identity import EARLIER_PROVENANCE, load_player_bodies
-from wire_bits import read_parquet
+from wire_bits import read_parquet, read_selected, text
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -116,11 +116,11 @@ def load(out_dir: Path):
         if not (out_dir / name).exists():
             raise SystemExit(f"no {name} in {out_dir} -- run `vrfkit export` first")
 
-    # Table.filter keeps physical order within a timestamp/packet tie.
-    fields = read_parquet(out_dir / "fields.parquet", columns=list(FIELD_COLUMNS))
-    fields = fields.filter(pc.is_in(fields.column("field_name"),
-                                    value_set=pa.array(FIELD_NAMES)))
-    f = {c: fields.column(c).to_pylist() for c in FIELD_COLUMNS}
+    # Batches are filtered in order, which keeps physical order within a
+    # timestamp/packet tie, and only the selected rows are ever Python objects.
+    wanted = pa.array(FIELD_NAMES)
+    f = read_selected(out_dir / "fields.parquet", list(FIELD_COLUMNS),
+                      lambda batch: pc.is_in(text(batch, "field_name"), value_set=wanted))
 
     actors = read_parquet(out_dir / "actors.parquet")
     a = {c: actors.column(c).to_pylist() for c in
@@ -291,7 +291,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        refuse_input_path(args.out, export_inputs(args.export))
+        refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
         rows, events, malformed_round_meta, identity = build(args.export)
     except ValueError as exc:
         print(f"FAILED: {exc}", file=sys.stderr)

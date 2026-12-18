@@ -108,3 +108,30 @@ def leftover_note(skipped: Iterable[Path]) -> str:
     noun = "directory" if len(names) == 1 else "directories"
     return (f" (skipped {len(names)} vrfkit export staging/backup {noun}, which are "
             f"never exports: {', '.join(names)})")
+
+
+#: The join key of a checkpoint's field to its declaring group.
+CHECKPOINT_KEYS = ["checkpoint_index", "group_ordinal"]
+
+
+def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index: bool = False):
+    """`(groups, fields)` Arrow tables of the two checkpoint declaration files,
+    with the group's `ordinal` renamed `group_ordinal` so both join on
+    `CHECKPOINT_KEYS`. `path_index` also reads each side's `path_name_index`
+    (the group's as `group_path_index`). Each checker keeps its own join and
+    its own reading of what an unmatched field means."""
+    from wire_bits import read_parquet
+
+    group_columns = ["checkpoint_index", "ordinal", *(["path_name_index"] if path_index else []),
+                     "group_path"]
+    groups = read_parquet(groups_pq, columns=group_columns).rename_columns(
+        [*CHECKPOINT_KEYS, *(["group_path_index"] if path_index else []), "group_path"])
+    fields = read_parquet(fields_pq, columns=[
+        *CHECKPOINT_KEYS, *(["path_name_index"] if path_index else []),
+        "handle", "compatible_checksum", "rendered_name"])
+    return groups, fields
+
+
+def manifest_groups(manifest: dict) -> list:
+    """The `net_field_export_groups` a manifest declares, `[]` when it has none."""
+    return manifest.get("net_field_export_groups") or []

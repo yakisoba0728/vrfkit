@@ -50,6 +50,7 @@ from typing import NamedTuple
 
 import overlay_mirror
 from atomic_io import atomic_write_text, export_inputs, refuse_input_path
+import export_scan
 from export_scan import is_generated_sibling
 
 REPO = Path(__file__).resolve().parents[1]
@@ -431,7 +432,7 @@ def manifest_declarations(path: Path) -> tuple[str, list]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         build = str(manifest.get("replay_build") or "?").removeprefix("++Ares-Core+release-")
         declared = [(group["path"], f["name"], f["handle"], f["compatible_checksum"])
-                    for group in manifest.get("net_field_export_groups") or []
+                    for group in export_scan.manifest_groups(manifest)
                     for f in group.get("fields") or []]
     except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
         raise TableError(f"{path}: {type(exc).__name__}: {exc}") from exc
@@ -445,15 +446,10 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
     """
     import pyarrow as pa
     import pyarrow.compute as pc
-    from wire_bits import read_parquet
 
     try:
-        groups = read_parquet(groups_pq, columns=["checkpoint_index", "ordinal", "group_path"])
-        groups = groups.rename_columns(["checkpoint_index", "group_ordinal", "group_path"])
-        fields = read_parquet(fields_pq, columns=["checkpoint_index", "group_ordinal", "handle",
-                                                   "compatible_checksum", "rendered_name"])
-        joined = fields.join(groups, keys=["checkpoint_index", "group_ordinal"],
-                             join_type="left outer")
+        groups, fields = export_scan.read_checkpoint_declarations(groups_pq, fields_pq)
+        joined = fields.join(groups, keys=export_scan.CHECKPOINT_KEYS, join_type="left outer")
     except (pa.ArrowException, OSError) as exc:
         raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: "
                          f"{exc}") from exc

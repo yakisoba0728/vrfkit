@@ -14,9 +14,7 @@ pads it with awarded rounds nobody played (12 on each public fixture).
 
 from __future__ import annotations
 
-import argparse
 import bisect
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -24,7 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, refuse_input_path
+from atomic_io import parquet_cli  # also imported from here by the other Parquet views
 from wire_bits import iter_selected, text
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
@@ -156,42 +154,6 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             problems.append(f"RoundResults round {number} ({entry.get('RoundResult')}) "
                             "has no played round")
     return rounds, counts, problems
-
-
-def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
-    """The --export/--out command of a Parquet view: print `build`'s counts and
-    each column's non-null count, then write its rows atomically -- unless it
-    reports a problem, a row does not fit `schema`, or --out names an export
-    table or `source` (the calling script): FAILED, exit 1, no file."""
-    ap = argparse.ArgumentParser(description=description)
-    ap.add_argument("--export", type=Path, required=True, help="directory written by `vrfkit export`")
-    ap.add_argument("--out", type=Path, required=True, help="output .parquet path")
-    args = ap.parse_args(argv)
-    try:
-        refuse_input_path(args.out, [*args.export.glob("*.parquet"), args.export / "manifest.json",
-                                     source])
-        rows, counts, problems = build(args.export)
-    except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
-        return 1
-    print(f"{len(rows)} {noun}")
-    for key, value in counts.items():
-        print(f"  {key}: {value}")
-    print("  non-null: " + ", ".join(
-        f"{name} {sum(r[name] is not None for r in rows)}" for name in schema.names))
-    for problem in problems:
-        print(f"FAILED: {problem}", file=sys.stderr)
-    if problems:
-        return 1
-    try:
-        table = pa.Table.from_pylist(rows, schema=schema)
-        atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-    except (pa.ArrowTypeError, pa.ArrowInvalid) as exc:
-        # A row value of the wrong type for its column: a failed run, not a traceback.
-        print(f"FAILED: {exc}", file=sys.stderr)
-        return 1
-    print(f"wrote {args.out}")
-    return 0
 
 
 def main(argv=None) -> int:

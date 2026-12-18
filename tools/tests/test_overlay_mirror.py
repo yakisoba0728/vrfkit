@@ -1,0 +1,256 @@
+"""overlay_mirror.py: the Rust overlay-table parsers and the resolution order.
+
+Both checkers (check_checksum_types.py, check_entry_survival.py) trust these
+parsers to read a table whole, so each one is tested here on text shaped like
+the Rust source, including the shapes that must be refused, and against the
+repository's own tables so a rustfmt change that the pattern misses fails here
+instead of silently checking fewer entries.
+"""
+import unittest
+
+from support import REPO
+import overlay_mirror as mirror
+
+OVERLAY = '''
+pub static OVERLAY_TABLE: [OverlayEntry; 2] = [
+    OverlayEntry {
+        group_path: "/Game/A.A_C",
+        field_name: "Health",
+        field_type: FieldType::Float,
+    },
+    OverlayEntry {
+        group_path: "/Game/A.A_C",
+        field_name: "Pos",
+        field_type: FieldType::Vector { scale: 100 },
+    },
+];
+'''
+
+HANDLES = '''
+pub static OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 2] = [
+    OverlayHandleEntry {
+        group_path: "/Game/A.A_C",
+        handle: 7,
+        field_name: "Health",
+    },
+    OverlayHandleEntry { group_path: "/Game/B.B_C", handle: 7, field_name: "Armor" },
+];
+'''
+
+
+class UnescapeTests(unittest.TestCase):
+    def test_escaped_quote_backslash_and_continuation(self):
+        self.assertEqual(mirror.unescape(r'a\"b'), 'a"b')
+        self.assertEqual(mirror.unescape("a\\\\b"), "a\\b")
+        # A backslash-newline drops the newline and the next line's indentation.
+        self.assertEqual(mirror.unescape("/Game/X\\\n    /Y.Y_C"), "/Game/X/Y.Y_C")
+        self.assertEqual(mirror.unescape("/Game/X\\\r\n\t/Y.Y_C"), "/Game/X/Y.Y_C")
+
+    def test_plain_text_is_unchanged(self):
+        self.assertEqual(mirror.unescape("/Game/Plain.Plain_C"), "/Game/Plain.Plain_C")
+
+
+class ArrayBodyTests(unittest.TestCase):
+    HEADER = r"static T: \[X; (\d+)\] = \["
+
+    def test_declared_length_and_body_are_returned(self):
+        declared, body = mirror.array_body("static T: [X; 3] = [\n a,\n];", self.HEADER, "T")
+        self.assertEqual(declared, 3)
+        self.assertEqual(body.strip(), "a,")
+
+    def test_rustfmt_one_line_empty_array(self):
+        self.assertEqual(mirror.array_body("static T: [X; 0] = [];", self.HEADER, "T"), (0, ""))
+
+    def test_a_missing_header_or_end_is_refused_not_guessed(self):
+        with self.assertRaisesRegex(mirror.ParseError, "T: array header not found"):
+            mirror.array_body("nothing here", self.HEADER, "T")
+        with self.assertRaisesRegex(mirror.ParseError, "T: array end not found"):
+            mirror.array_body("static T: [X; 1] = [\n a,\n", self.HEADER, "T")
+
+
+class CountAndUniquenessTests(unittest.TestCase):
+    def test_check_count_requires_all_three_to_agree(self):
+        mirror.check_count("T", 2, 2, 2)
+        for counts in ((3, 2, 2), (2, 3, 2), (2, 2, 1)):
+            with self.subTest(counts=counts), self.assertRaisesRegex(mirror.ParseError, "would go unchecked"):
+                mirror.check_count("T", *counts)
+
+    def test_a_repeated_key_is_refused(self):
+        mirror._unique("T", [1, 2, 3])
+        with self.assertRaisesRegex(mirror.ParseError, r"T: 2 is declared twice"):
+            mirror._unique("T", [1, 2, 2])
+
+
+class TableParserTests(unittest.TestCase):
+    def test_overlay_entries_keep_group_name_and_type_text(self):
+        self.assertEqual(mirror.overlay_entries(OVERLAY), [
+            ("/Game/A.A_C", "Health", "FieldType::Float"),
+            ("/Game/A.A_C", "Pos", "FieldType::Vector { scale: 100 }")])
+
+    def test_overlay_entry_with_an_unparseable_type_is_refused(self):
+        broken = OVERLAY.replace("FieldType::Float", "float_type()")
+        with self.assertRaisesRegex(mirror.ParseError, "OVERLAY_TABLE: the source declares 2"):
+            mirror.overlay_entries(broken)
+
+    def test_overlay_length_disagreeing_with_the_literals_is_refused(self):
+        with self.assertRaisesRegex(mirror.ParseError, "declares 3 entries"):
+            mirror.overlay_entries(OVERLAY.replace("; 2]", "; 3]"))
+
+    def test_duplicate_overlay_key_is_refused(self):
+        dup = OVERLAY.replace('"Pos"', '"Health"')
+        with self.assertRaisesRegex(mirror.ParseError, "declared twice"):
+            mirror.overlay_entries(dup)
+
+    def test_handle_entries_accept_multiline_and_single_line_forms(self):
+        self.assertEqual(mirror.handle_entries(HANDLES), [
+            ("/Game/A.A_C", 7, "Health"), ("/Game/B.B_C", 7, "Armor")])
+
+    def test_the_same_handle_in_one_group_twice_is_refused(self):
+        dup = HANDLES.replace('"/Game/B.B_C"', '"/Game/A.A_C"')
+        with self.assertRaisesRegex(mirror.ParseError, "OVERLAY_HANDLE_TABLE"):
+            mirror.handle_entries(dup)
+
+    def test_scoped_entries(self):
+        src = '''
+static SCOPED_TYPES: [(&str, &str, u32, FieldType); 2] = [
+    ("Health", "/Game/A.A_C", 123, FieldType::Float),
+    ("Pos", "/Game/A.A_C", 456, FieldType::Vector { scale: 1 }),
+];
+'''
+        self.assertEqual(mirror.scoped_entries(src), [
+            ("Health", "/Game/A.A_C", 123, "FieldType::Float"),
+            ("Pos", "/Game/A.A_C", 456, "FieldType::Vector { scale: 1 }")])
+        with self.assertRaisesRegex(mirror.ParseError, "SCOPED_TYPES"):
+            mirror.scoped_entries(src.replace("123", "456").replace('"Health"', '"Pos"'))
+
+    def test_checksum_entries(self):
+        src = '''
+pub static CHECKSUM_TYPES: [(u32, FieldType); 2] = [
+    (1, FieldType::Float),
+    (2, FieldType::Bool),
+];
+'''
+        self.assertEqual(mirror.checksum_entries(src), [(1, "FieldType::Float"), (2, "FieldType::Bool")])
+        with self.assertRaisesRegex(mirror.ParseError, "CHECKSUM_TYPES"):
+            mirror.checksum_entries(src.replace("(2,", "(1,"))
+        with self.assertRaisesRegex(mirror.ParseError, "CHECKSUM_TYPES"):
+            mirror.checksum_entries(src.replace("; 2]", "; 3]"))
+
+
+ALIASES = '''
+const GROUP_ALIASES: &[(&str, &str)] = &[
+    (
+        "/Game/Dev/Eor\\
+/State.State_C",
+        "/Game/Bomb/State.State_C",
+    ),
+    ("/Game/Other.Other_C", "/Game/Bomb/State.State_C"),
+];
+'''
+
+
+class ResolutionConstantTests(unittest.TestCase):
+    def test_group_aliases_join_continued_paths(self):
+        self.assertEqual(mirror.group_aliases(ALIASES), [
+            ("/Game/Dev/Eor/State.State_C", "/Game/Bomb/State.State_C"),
+            ("/Game/Other.Other_C", "/Game/Bomb/State.State_C")])
+
+    def test_group_aliases_without_an_array_end_is_refused(self):
+        # find() == -1 used to slice off one character and parse to end of file.
+        with self.assertRaisesRegex(mirror.ParseError, "GROUP_ALIASES: array end not found"):
+            mirror.group_aliases(ALIASES.replace("\n];", ""))
+
+    def test_group_aliases_missing_empty_or_repeated_are_refused(self):
+        with self.assertRaisesRegex(mirror.ParseError, "GROUP_ALIASES: not found"):
+            mirror.group_aliases("fn main() {}")
+        with self.assertRaisesRegex(mirror.ParseError, "GROUP_ALIASES"):
+            mirror.group_aliases("const GROUP_ALIASES: &[(&str, &str)] = &[\n];")
+        with self.assertRaisesRegex(mirror.ParseError, "declared twice"):
+            mirror.group_aliases(ALIASES.replace("/Game/Other.Other_C", "/Game/Dev/Eor/State.State_C"))
+
+    def test_engine_object_refs(self):
+        src = 'const ENGINE_OBJECT_REFS: [&str; 2] = ["Owner", "Instigator"];'
+        self.assertEqual(mirror.engine_object_refs(src), ["Owner", "Instigator"])
+        with self.assertRaisesRegex(mirror.ParseError, "ENGINE_OBJECT_REFS"):
+            mirror.engine_object_refs(src.replace("; 2]", "; 3]"))
+        with self.assertRaisesRegex(mirror.ParseError, "ENGINE_OBJECT_REFS: not found"):
+            mirror.engine_object_refs("")
+
+    def test_fname_index_is_an_ascii_decimal_only(self):
+        for name, expected in (("12", True), ("0", True), ("", False), (None, False),
+                               ("1a", False), ("-1", False), ("1.0", False), ("\u0661\u0662", False)):
+            with self.subTest(name=name):
+                self.assertIs(mirror.is_fname_index(name), expected)
+
+
+class RepositorySourceTests(unittest.TestCase):
+    """The real tables parse whole: the tests above cannot see a rustfmt shape
+    the pattern does not match, this can."""
+
+    def read(self, name):
+        return (REPO / "crates" / "vrf-decode" / "src" / name).read_text(encoding="utf-8")
+
+    def test_every_table_parses_whole_and_is_not_empty(self):
+        table, overlay = self.read("table.rs"), self.read("overlay.rs")
+        self.assertGreater(len(mirror.overlay_entries(table)), 100)
+        self.assertGreater(len(mirror.handle_entries(table)), 10)
+        self.assertGreater(len(mirror.checksum_entries(self.read("checksum_table.rs"))), 10)
+        self.assertGreater(len(mirror.scoped_entries(self.read("scoped_types.rs"))), 10)
+        self.assertGreater(len(mirror.group_aliases(overlay)), 0)
+        self.assertIn("Owner", mirror.engine_object_refs(overlay))
+
+
+def resolver(**tables):
+    keys = dict(entries={}, handles={}, scoped={}, checksums={}, aliases={}, engine_refs=())
+    keys.update(tables)
+    return mirror.Resolver(**keys)
+
+
+class ResolverTests(unittest.TestCase):
+    G, ALIAS = "/Game/G.G_C", "/Game/Canon.Canon_C"
+
+    def test_name_then_b_prefix_then_handle(self):
+        r = resolver(entries={(self.G, "Health"): "H", (self.G, "bAlive"): "B", (self.G, "Armor"): "A"},
+                     handles={(self.G, 5): "Armor"})
+        self.assertEqual(r.resolve(self.G, "Health", None, None), ("H", "name"))
+        self.assertEqual(r.resolve(self.G, "Alive", None, None), ("B", "b-prefix"))
+        self.assertEqual(r.resolve(self.G, None, 5, None), ("A", "handle"))
+        self.assertEqual(r.resolve(self.G, "7", 5, None), ("A", "handle"))  # a bare index names nothing
+        self.assertEqual(r.resolve(self.G, "Unknown", None, None), (None, None))
+
+    def test_a_handle_the_wire_names_otherwise_is_refused(self):
+        r = resolver(entries={(self.G, "Armor"): "A"}, handles={(self.G, 5): "Armor"})
+        self.assertEqual(r.resolve(self.G, "Shield", 5, None), (None, None))
+
+    def test_a_handle_without_a_table_entry_does_not_resolve(self):
+        r = resolver(entries={}, handles={(self.G, 5): "Armor"})
+        self.assertEqual(r.resolve(self.G, None, 5, None), (None, None))
+        self.assertEqual(r.resolve(self.G, None, 9, None), (None, None))
+
+    def test_alias_group_is_tried_after_the_group_itself(self):
+        r = resolver(entries={(self.ALIAS, "Health"): "C"}, aliases={self.G: self.ALIAS})
+        self.assertEqual(r.resolve(self.G, "Health", None, None), ("C", "alias name"))
+        own = resolver(entries={(self.G, "Health"): "own", (self.ALIAS, "Health"): "C"},
+                       aliases={self.G: self.ALIAS})
+        self.assertEqual(own.resolve(self.G, "Health", None, None), ("own", "name"))
+
+    def test_scoped_then_engine_reference_then_checksum_table(self):
+        r = resolver(scoped={("Mystery", self.G, 11): "S"}, engine_refs=("Owner",),
+                     checksums={11: "C", 12: "C12"})
+        self.assertEqual(r.resolve(self.G, "Mystery", None, 11), ("S", "scoped"))
+        self.assertEqual(r.resolve(self.G, "Owner", None, 11), (mirror.Resolver.engine_value, "engine reference"))
+        self.assertEqual(r.resolve(self.G, "Other", None, 12), ("C12", "checksum table"))
+        self.assertEqual(r.resolve(self.G, "Other", None, 99), (None, None))
+        self.assertEqual(r.resolve(self.G, "Other", None, None), (None, None))
+
+    def test_a_declaration_without_a_name_resolves_only_through_a_handle(self):
+        r = resolver(checksums={11: "C"}, scoped={("X", self.G, 11): "S"})
+        self.assertEqual(r.resolve(self.G, None, None, 11), (None, None))
+
+    def test_value_none_is_never_a_resolution(self):
+        r = resolver(entries={(self.G, "Health"): None})
+        self.assertEqual(r.resolve(self.G, "Health", None, None), (None, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -44,6 +44,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+import wire_bits
 from atomic_io import atomic_write_text, refuse_input_path
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
@@ -54,66 +55,57 @@ def _signed(value: int, width: int) -> int:
     return (value ^ sign) - sign
 
 
-class Bits:
-    """LSB-first reader over exactly ``bit_count`` bits of one payload.
+class Bits(wire_bits.Bits):
+    """`wire_bits.Bits` over exactly ``bit_count`` bits of one payload, with this
+    tool's rejection reasons and the one extra rule below.
 
     Reading past ``bit_count`` raises, and so does nonzero padding above it:
     the exporter zero-fills it, so a set bit means the window is not the one
     the type describes.
     """
 
+    TRUNCATED = OVERRUN = "truncated payload: read past the end of the payload"
+    PACKED_OVERFLOW = "overflowing IntPacked"
+    PACKED_UNTERMINATED = "runaway IntPacked"
+
     def __init__(self, raw: bytes, bit_count: int):
         if len(raw) != (bit_count + 7) // 8:
             raise ValueError(f"raw_bits holds {len(raw)} bytes, bit_count {bit_count} needs {(bit_count + 7) // 8}")
-        self._value = int.from_bytes(raw, "little")
-        if self._value >> bit_count:
+        if int.from_bytes(raw, "little") >> bit_count:
             raise ValueError("nonzero padding above bit_count")
-        self._end = bit_count
-        self.pos = 0
+        super().__init__(bytes(raw), bit_count)
 
     def bits(self, count: int) -> int:
-        if self.pos + count > self._end:
-            raise ValueError("truncated payload: read past the end of the payload")
-        value = (self._value >> self.pos) & ((1 << count) - 1)
-        self.pos += count
-        return value
+        """`read` without its 64-bit cap: a member of any width is read whole."""
+        if count < 0 or count > self.remaining():
+            raise wire_bits.WireError(self.TRUNCATED)
+        return self._next(count)
+
+    def int_packed(self) -> int:
+        """``SerializeIntPacked``, at most 32 bits. Unlike `packed`, a fifth
+        byte that still continues is `runaway` even when it also overflows."""
+        value = 0
+        for index in range(5):
+            byte = self.read(8)
+            if index == 4 and byte & 1:
+                raise wire_bits.WireError(self.PACKED_UNTERMINATED)
+            if index == 4 and byte >> 1 > 15:
+                raise wire_bits.WireError(self.PACKED_OVERFLOW)
+            value |= (byte >> 1) << (index * 7)
+            if not byte & 1:
+                return value
+        raise AssertionError("unreachable IntPacked loop end")
 
     def bit(self) -> bool:
-        return bool(self.bits(1))
-
-    def remaining(self) -> int:
-        return self._end - self.pos
+        return bool(self.read(1))
 
     def ieee(self, size: int) -> float:
         """A little-endian float of 32 or 64 bits."""
         return struct.unpack("<f" if size == 32 else "<d", self.bits(size).to_bytes(size // 8, "little"))[0]
 
-    def int_packed(self) -> int:
-        """``SerializeIntPacked``: 7 payload bits per byte, low bit continues,
-        at most 32 bits."""
-        value = 0
-        for index in range(5):
-            byte = self.bits(8)
-            chunk = byte >> 1
-            if index == 4:
-                if byte & 1:
-                    raise ValueError("runaway IntPacked")
-                if chunk > 15:
-                    raise ValueError("overflowing IntPacked")
-            value |= chunk << (index * 7)
-            if not byte & 1:
-                return value
-        raise AssertionError("unreachable IntPacked loop end")
-
     def serialized_int(self, max_value: int) -> int:
-        """``FBitReader::SerializeInt``: floor(log2(max)) bits, then one more
-        only while the value could still be raised without reaching max."""
-        width = max_value.bit_length() - 1
-        value = self.bits(width)
-        mask = 1 << width
-        if value + mask < max_value and self.bit():
-            value |= mask
-        return value
+        """``FBitReader::SerializeInt``; a maximum under 2 has no bits to read."""
+        return self.serialize_int(max_value) if max_value >= 2 else 0
 
     def fstring(self) -> str:
         length = _signed(self.bits(32), 32)

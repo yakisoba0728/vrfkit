@@ -12,7 +12,6 @@ import argparse
 from contextlib import closing
 import gzip
 import hashlib
-import json
 import math
 import os
 import sqlite3
@@ -22,7 +21,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from atomic_io import atomic_write_text, refuse_input_path, sha256_file
+from atomic_io import atomic_write_json, refuse_input_path, sha256_file, strict_json_loads
 
 
 KEY = ("packet", "actor", "object", "channel", "update_index")
@@ -73,19 +72,6 @@ def f32(value, name):
     return rounded, struct.unpack("<I", packed)[0]
 
 
-def _object(pairs):
-    obj = {}
-    for name, value in pairs:
-        if name in obj:
-            raise ComparisonError("duplicate JSON member")
-        obj[name] = value
-    return obj
-
-
-def _constant(_value):
-    raise ComparisonError("non-standard JSON numeric constant")
-
-
 def records(path, receipt, max_line_bytes):
     """Yield bounded strict JSON objects; hash the decoded JSONL bytes."""
     before = path.stat()
@@ -99,7 +85,8 @@ def records(path, receipt, max_line_bytes):
             digest.update(line)
             lines += 1
             try:
-                obj = json.loads(line, object_pairs_hook=_object, parse_constant=_constant)
+                obj = strict_json_loads(line, ComparisonError, "duplicate JSON member",
+                                        "non-standard JSON numeric constant")
             except (ValueError, UnicodeError, RecursionError) as exc:
                 raise ComparisonError(f"invalid JSON object at line {lines}") from exc
             if not isinstance(obj, dict):
@@ -336,7 +323,7 @@ def _error_report(error_type, error):
 
 
 def _publish(path, report):
-    atomic_write_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    atomic_write_json(path, report, indent=2, ensure_ascii=True, allow_nan=False)
 
 
 def main(argv=None):

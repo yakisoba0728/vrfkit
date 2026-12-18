@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from wire_bits import read_parquet
+import pyarrow.parquet as pq
 
 #: Parked rows: x -50,879..-49,091 and z -49,920..-49,785 (21,301 rows, 4 exports).
 PARK_X, PARK_Z, PARK_RADIUS = -50000.0, -49900.0, 2000.0
@@ -51,6 +51,32 @@ def parked(pos_x, pos_z):
     return (abs(pos_x - PARK_X) <= PARK_RADIUS) & (abs(pos_z - PARK_Z) <= PARK_RADIUS)
 
 
+def scan(movement: Path, constants: dict, batch_rows: int = 1 << 16):
+    """(rows, live rows, live rows inside [0,1]^2, ((u min, u max), (v min, v max)))
+    of a movement table, one batch at a time: only three columns of one batch
+    are ever float arrays. A NaN (a null position) propagates into the range
+    exactly as it would across the whole column."""
+    total = live = inside = 0
+    u_bounds = v_bounds = None
+    with pq.ParquetFile(movement, pre_buffer=False) as source:
+        for batch in source.iter_batches(batch_size=batch_rows, columns=["pos_x", "pos_y", "pos_z"],
+                                         use_threads=False):
+            x, y, z = (batch.column(name).to_numpy(zero_copy_only=False).astype(np.float64)
+                       for name in ("pos_x", "pos_y", "pos_z"))
+            keep = ~parked(x, z)
+            u, v = project(x[keep], y[keep], constants)
+            total += len(x)
+            live += int(keep.sum())
+            inside += int(((u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)).sum())
+            if u.size:
+                batch_u, batch_v = (u.min(), u.max()), (v.min(), v.max())
+                u_bounds = batch_u if u_bounds is None else (np.minimum(u_bounds[0], batch_u[0]),
+                                                             np.maximum(u_bounds[1], batch_u[1]))
+                v_bounds = batch_v if v_bounds is None else (np.minimum(v_bounds[0], batch_v[0]),
+                                                             np.maximum(v_bounds[1], batch_v[1]))
+    return total, live, inside, (u_bounds, v_bounds)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--export", type=Path, required=True, help="directory written by `vrfkit export`")
@@ -60,21 +86,17 @@ def main(argv=None) -> int:
         manifest = json.loads((args.export / "manifest.json").read_text(encoding="utf-8"))
         map_url = manifest["level_names_and_times"][0]["name"]
         constants = load_constants(args.maps, map_url)
-        table = read_parquet(args.export / "movement.parquet", columns=["pos_x", "pos_y", "pos_z"])
+        total, live, inside, bounds = scan(args.export / "movement.parquet", constants)
     except (OSError, ValueError, KeyError, IndexError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    x, y, z = (table.column(name).to_numpy(zero_copy_only=False).astype(np.float64)
-               for name in ("pos_x", "pos_y", "pos_z"))
-    live = ~parked(x, z)
-    u, v = project(x[live], y[live], constants)
-    inside = (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
-    share = inside.mean() if inside.size else 0.0
+    share = inside / live if live else 0.0
     print(f"{map_url}: {json.dumps(constants, sort_keys=True)}")
-    print(f"  movement rows: {len(x)}, parked: {int((~live).sum())}, live: {int(live.sum())}")
-    print(f"  live rows inside [0,1]^2: {int(inside.sum())} ({share:.4%})")
-    if inside.size:
-        print(f"  u {u.min():.3f}..{u.max():.3f}, v {v.min():.3f}..{v.max():.3f}")
+    print(f"  movement rows: {total}, parked: {total - live}, live: {live}")
+    print(f"  live rows inside [0,1]^2: {inside} ({share:.4%})")
+    if live:
+        (u_lo, u_hi), (v_lo, v_hi) = bounds
+        print(f"  u {u_lo:.3f}..{u_hi:.3f}, v {v_lo:.3f}..{v_hi:.3f}")
     if share < MIN_INSIDE:
         print(f"FAILED: {share:.4%} of live rows inside, below {MIN_INSIDE:.0%}", file=sys.stderr)
         return 1

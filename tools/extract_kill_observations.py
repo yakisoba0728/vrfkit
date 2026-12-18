@@ -7,6 +7,7 @@ members remain null and all three serialized clocks remain independent.
 from __future__ import annotations
 import hashlib, json, math, struct
 from pathlib import Path
+import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli, sha256_file as sha
@@ -112,17 +113,23 @@ def declarations(export):
             raise InputError("duplicate checkpoint declaration group")
         owners[key] = g["checkpoint_index"]
         out.setdefault(g["checkpoint_index"], {})
-    for f in read_parquet(
+
+    def declared_here(batch):
+        # Arrow-side prefilter: only rows of the KillData declaration groups
+        # reach Python; the exact (checkpoint, ordinal) key is rechecked below.
+        mask = None
+        for column, wanted in (("checkpoint_index", {k[0] for k in owners}),
+                               ("group_ordinal", {k[1] for k in owners})):
+            kind = batch.schema.field(column).type
+            hit = pc.is_in(batch[column], value_set=pa.array(sorted(wanted), type=kind))
+            mask = hit if mask is None else pc.and_(mask, hit)
+        return mask
+
+    for _, f in iter_selected(
         export / "checkpoint_export_fields.parquet",
-        columns=[
-            "checkpoint_index",
-            "group_ordinal",
-            "handle",
-            "rendered_name",
-            "compatible_checksum",
-        ],
-        use_threads=False,
-    ).to_pylist():
+        ["checkpoint_index", "group_ordinal", "handle", "rendered_name", "compatible_checksum"],
+        declared_here,
+    ):
         key = (f["checkpoint_index"], f["group_ordinal"])
         if key not in owners:
             continue
@@ -416,7 +423,10 @@ def resolve(ref, known, kind):
     return f"resolved_{kind}" if ref in known else f"unresolved_{kind}"
 
 
-def extract(export):
+def extract(export, *, hashes=None):
+    """`hashes=(input_sha256, manifest_sha256)` is for a caller that already
+    hashed these inputs before the call and re-checks them after it: they are
+    recorded as provenance and not hashed a second and third time here."""
     inputs = (
         "fields",
         "checkpoint_fields",
@@ -427,8 +437,12 @@ def extract(export):
         "checkpoint_export_groups",
         "checkpoint_export_fields",
     )
-    input_before = {f"{t}.parquet": sha(export / f"{t}.parquet") for t in inputs}
-    manifest_before = sha(export / "manifest.json")
+    if hashes is None:
+        input_before = {f"{t}.parquet": sha(export / f"{t}.parquet") for t in inputs}
+        manifest_before = sha(export / "manifest.json")
+    else:
+        input_before = {f"{t}.parquet": hashes[0][f"{t}.parquet"] for t in inputs}
+        manifest_before = hashes[1]
     manifest, declared = declarations(export)
     tables = {}
     counts = {}
@@ -436,8 +450,11 @@ def extract(export):
         tables[table], counts[table] = extract_table(
             export, table, declared, scoped_refs(export, table)
         )
-    input_after = {f"{t}.parquet": sha(export / f"{t}.parquet") for t in inputs}
-    manifest_after = sha(export / "manifest.json")
+    if hashes is None:
+        input_after = {f"{t}.parquet": sha(export / f"{t}.parquet") for t in inputs}
+        manifest_after = sha(export / "manifest.json")
+    else:
+        input_after, manifest_after = input_before, manifest_before
     if input_after != input_before or manifest_after != manifest_before:
         raise InputError("source export changed while it was being read")
     return {

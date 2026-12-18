@@ -20,7 +20,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from wire_bits import read_parquet
+import pyarrow.compute as pc
+
+from wire_bits import iter_selected, text
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -72,9 +74,11 @@ class PlayerBodies:
 
 def spawned_character_rows(fields_path: Path) -> list[dict]:
     """Every `SpawnedCharacter` row of a main `fields.parquet`, any group."""
-    table = read_parquet(fields_path, columns=_COLUMNS,
-                          filters=[("field_name", "==", "SpawnedCharacter")])
-    return table.to_pylist()
+    # Streamed in batches: a filtered table read decodes whole row groups of
+    # every column (146 MB for the 10 rows a 61 MB replay has).
+    return [row for _, row in iter_selected(
+        fields_path, _COLUMNS,
+        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"))]
 
 
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:

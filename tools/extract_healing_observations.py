@@ -5,7 +5,8 @@ The MulticastNotifyHeal amount and sections come from the section parser
 heal-name gates, the heal source and recipient corroboration and the summaries."""
 
 from __future__ import annotations
-import collections, json, re
+import bisect, collections, json, re
+from contextlib import closing
 from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -13,7 +14,7 @@ import pyarrow.compute as pc
 import extract_section_observations as sections
 from atomic_io import run_json_cli, sha256_file as sha
 from player_identity import load_player_bodies
-from wire_bits import InputError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import InputError, iter_selected, load_net_guids, text
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
 ROUTE = "MulticastNotifyHeal"
@@ -121,31 +122,74 @@ def validate_row_schema(r):
         raise InputError("unknown heal parameter row")
 
 
+class _Lifecycle(list):
+    """One actor's open/close rows, validated and replayed once. The checks
+    over the whole list and the replay of the rows before an event used to be
+    redone for every observation; the answers are unchanged."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._built = None
+
+    def _index(self):
+        if self._built is None or self._built[0] != len(self):
+            clocks = [(x["time_ms"], x["packet_id"]) for x in self]
+            if any(b < a for a, b in zip(clocks, clocks[1:])):
+                error = "lifecycle_time_regression"
+            elif len(set(clocks)) != len(clocks):
+                error = "ambiguous_actor_lifecycle"
+            else:
+                error = None
+            states, replay_at, replay_error, active = [None], None, None, None
+            if error is None:
+                for i, boundary in enumerate(self):
+                    if boundary["event"] == "open":
+                        if active is not None:
+                            replay_at, replay_error = i, "actor_reopened_without_unique_active_instance"
+                            break
+                        active = boundary
+                    elif boundary["event"] == "close":
+                        if active is None:
+                            replay_at, replay_error = i, "actor_close_without_open"
+                            break
+                        active = None
+                    states.append(active)
+            self._built = (len(self), error, clocks, {c[0] for c in clocks},
+                           states, replay_at, replay_error)
+        return self._built
+
+    def upto(self, event):
+        """The rows at or before `event`, in order."""
+        _, error, clocks = self._index()[:3]
+        if error is not None and error != "ambiguous_actor_lifecycle":
+            return [x for x in self if (x["time_ms"], x["packet_id"]) <= event]
+        # Non-decreasing clocks: the rows at or before an event are a prefix.
+        return self[:bisect.bisect_right(clocks, event)]
+
+
 def active_instance(rows, guid, event):
     seq = rows.get(guid, [])
-    if any(
-        (b["time_ms"], b["packet_id"]) < (a["time_ms"], a["packet_id"])
-        for a, b in zip(seq, seq[1:])
-    ):
-        return None, "lifecycle_time_regression"
-    if len({(x["time_ms"], x["packet_id"]) for x in seq}) != len(seq):
-        return None, "ambiguous_actor_lifecycle"
-    if any(x["time_ms"] == event[0] for x in seq):
+    if not isinstance(seq, _Lifecycle):
+        seq = _Lifecycle(seq)
+    _, error, clocks, times, states, replay_at, replay_error = seq._index()
+    if error is not None:
+        return None, error
+    if event[0] in times:
         return None, "lifecycle_boundary_same_time"
-    prior = [x for x in seq if (x["time_ms"], x["packet_id"]) < event]
+    prior = bisect.bisect_left(clocks, event)
     if not prior:
         return None, "no_prior_actor_open"
-    active = None
-    for boundary in prior:
-        if boundary["event"] == "open":
-            if active is not None:
-                return None, "actor_reopened_without_unique_active_instance"
-            active = boundary
-        elif boundary["event"] == "close":
-            if active is None:
-                return None, "actor_close_without_open"
-            active = None
+    if replay_at is not None and replay_at < prior:
+        return None, replay_error
+    active = states[prior]
     return (active, "active") if active is not None else (None, "actor_closed")
+
+
+def _evidence(rows, guid, event):
+    seq = rows.get(guid, [])
+    if not isinstance(seq, _Lifecycle):
+        seq = _Lifecycle(seq)
+    return seq.upto(event)
 
 
 def edge(name, by):
@@ -235,8 +279,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                 "event": x["event"],
                 "class_path": x["class_path"],
             }
-            for x in actors.get(causer["value"], [])
-            if (x["time_ms"], x["packet_id"]) <= event
+            for x in _evidence(actors, causer["value"], event)
         ]
         if inst:
             source["actor"] = {
@@ -337,18 +380,18 @@ def extract(export):
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects
     paths = load_net_guids(export, "path")
-    actors = collections.defaultdict(list)
-    for o, r in enumerate(read_parquet(
+    actors = collections.defaultdict(_Lifecycle)
+    with closing(iter_selected(
         export / "actors.parquet",
-        columns=["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        use_threads=False,
-    ).to_pylist()):
-        if r["event"] in ("open", "close"):
+        ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
+        lambda b: pc.is_in(text(b, "event"), value_set=pa.array(["open", "close"])),
+    )) as lifecycle_rows:
+        for o, r in lifecycle_rows:
             r["_ordinal"] = o
             actors[r["actor_net_guid"]].append(r)
     refs = collections.defaultdict(list)
     groups = collections.defaultdict(list)
-    selected = []
+    selected = 0
     segments = collections.Counter()
     last_key = None
     last_selected_ordinal = None
@@ -364,7 +407,7 @@ def extract(export):
                 and OPTIONAL[n] not in declared
             ):
                 raise IntegrityError("observed optional heal row lacks its declaration")
-            selected.append((o, r))
+            selected += 1
             k = tuple(r[c] for c in sections.COORDINATE_COLUMNS)
             groups[k].append((o, r))
             if (
@@ -446,7 +489,7 @@ def extract(export):
         },
         "counts": {
             "main_coordinate_groups": len(observations),
-            "main_selected_rows": len(selected),
+            "main_selected_rows": selected,
             "checkpoint_selected_rows": len(cp),
             "amount_validated": sum(
                 x["amount"]["status"] == "validated" for x in observations

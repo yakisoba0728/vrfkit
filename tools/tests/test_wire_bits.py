@@ -4,6 +4,7 @@ Windows are built by wire_fixtures.py from the format, never by the module under
 test, so a reader that is wrong in the same way as its writer would still fail.
 """
 import unittest
+import unittest.mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -337,6 +338,15 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(wire.load_net_guids(root, "path", "outer"),
                          {1: ("/a", 0), 2: ("/b", 1), 3: ("/c", 1)})
 
+    def test_read_net_guids_keeps_every_physical_row_in_file_order(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"net_guid": pa.array([7, 7, 3], pa.uint32()),
+                                 "path": ["/a", "/b", "/c"], "outer": [0, 1, 2]}),
+                       root / "net_guids.parquet")
+        guids, (paths, outer) = wire.read_net_guids(root, "path", "outer")
+        self.assertEqual((guids, paths, outer), ([7, 7, 3], ["/a", "/b", "/c"], [0, 1, 2]))
+        self.assertEqual(wire.read_net_guids(root), ([7, 7, 3], []))
+
     def test_a_repeated_net_guid_raises_instead_of_keeping_one(self):
         root = self.tmp()
         pq.write_table(pa.table({"net_guid": pa.array([1, 1], pa.uint32()), "path": ["/a", "/b"]}),
@@ -366,6 +376,71 @@ class ParquetHelperTests(TempDirTestCase):
         none = list(wire.iter_selected(root / "t.parquet", ["v"],
                                        lambda batch: wire.pa.nulls(batch.num_rows, wire.pa.bool_())))
         self.assertEqual(none, [])
+
+    def window_file(self, root, *, statistics=True):
+        # Ten rows per row group, time ascending: groups cover [0,9], [10,19], ...
+        pq.write_table(pa.table({"t": pa.array(range(50), pa.int64()), "v": pa.array(range(50), pa.int64())}),
+                       root / "w.parquet", row_group_size=10, write_statistics=statistics)
+        return root / "w.parquet"
+
+    def test_iter_selected_window_skips_row_groups_but_keeps_ordinals(self):
+        path = self.window_file(self.tmp())
+        mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
+        expected = list(wire.iter_selected(path, ["t", "v"], mask))
+        self.assertEqual([o for o, _ in expected], list(range(22, 31)))
+        read = []
+        original = pq.ParquetFile.iter_batches
+
+        def spy(self_, *args, **kwargs):
+            read.append(tuple(kwargs.get("row_groups") or ()))
+            return original(self_, *args, **kwargs)
+
+        with unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
+            pruned = list(wire.iter_selected(path, ["t", "v"], mask, window=("t", 22, 31)))
+        self.assertEqual(pruned, expected)
+        # Only the groups that can hold [22, 31) were opened: [20,29] and [30,39].
+        self.assertEqual(read, [(2,), (3,)])
+
+    def test_iter_selected_window_bounds_are_half_open_and_optional(self):
+        path = self.window_file(self.tmp())
+        every = lambda b: wire.pc.greater_equal(b["t"], 0)
+        for window, groups in ((("t", 10, 20), [(1,)]), (("t", 20, None), [(2,), (3,), (4,)]),
+                               (("t", None, 10), [(0,)]), (("t", 50, None), []), (("t", None, 0), [])):
+            read = []
+            original = pq.ParquetFile.iter_batches
+
+            def spy(self_, *args, _read=read, **kwargs):
+                _read.append(tuple(kwargs.get("row_groups") or ()))
+                return original(self_, *args, **kwargs)
+
+            with self.subTest(window=window), unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
+                list(wire.iter_selected(path, ["t"], every, window=window))
+            self.assertEqual(read, groups)
+
+    def test_iter_selected_window_never_prunes_without_statistics(self):
+        path = self.window_file(self.tmp(), statistics=False)
+        mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
+        rows = list(wire.iter_selected(path, ["t"], mask, window=("t", 22, 31)))
+        self.assertEqual([o for o, _ in rows], list(range(22, 31)))
+
+    def test_read_selected_returns_columns_of_selected_rows_in_order(self):
+        path = self.window_file(self.tmp())
+        got = wire.read_selected(path, ["t", "v"], lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3))
+        self.assertEqual(got, {"t": [3, 19, 35], "v": [3, 19, 35]})
+
+    def test_read_parquet_does_not_use_threads_unless_asked(self):
+        path = self.window_file(self.tmp())
+        seen = []
+        original = pq.read_table
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("use_threads"))
+            return original(*args, **kwargs)
+
+        with unittest.mock.patch.object(pq, "read_table", spy):
+            wire.read_parquet(path)
+            wire.read_parquet(path, use_threads=True)
+        self.assertEqual(seen, [False, True])
 
     def test_text_casts_a_dictionary_column_to_strings(self):
         batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])

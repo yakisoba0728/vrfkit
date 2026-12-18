@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import unittest
 from unittest import mock
 
 
@@ -150,3 +152,138 @@ class AtomicOutputTests(TempDirTestCase):
                 ([], {"went_dormant": 0}), output
             ),
         )
+
+
+class SharedCliGuardTests(TempDirTestCase):
+    """The shared CLIs refuse to write over the helper that implements them,
+    and every Parquet view takes `parquet_cli` from one place."""
+
+    def test_the_parquet_cli_is_one_function_shared_by_every_view(self):
+        import extract_damage_events
+        import extract_round_rewards
+        import extract_rounds
+        for module in (extract_rounds, extract_damage_events, extract_round_rewards):
+            with self.subTest(module=module.__name__):
+                self.assertIs(module.parquet_cli, atomic_io.parquet_cli)
+
+    def test_the_json_cli_will_not_overwrite_atomic_io(self):
+        export = self.tmp()
+        written = []
+        with mock.patch.object(atomic_io, "atomic_write_json", lambda *a, **k: written.append(a)):
+            code, _, err = run_cli(lambda argv: atomic_io.run_json_cli("", lambda e: {}, lambda d, o: [], argv),
+                                   "--export", export, "--out", atomic_io.__file__)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED: output aliases an input or implementation file", err)
+        self.assertEqual(written, [], "the document must not be written")
+
+    def test_the_parquet_cli_will_not_overwrite_atomic_io_or_its_caller(self):
+        export = self.tmp()
+        built = []
+        # A guard that failed must not turn this test into the overwrite it checks for.
+        self.enterContext(mock.patch.object(atomic_io, "atomic_write_file", side_effect=AssertionError))
+        for target in (atomic_io.__file__, __file__):
+            with self.subTest(target=Path(target).name):
+                code, _, err = run_cli(
+                    lambda argv: atomic_io.parquet_cli("", lambda e: built.append(1) or ([], {}, []),
+                                                       pa_schema(), "rows", argv, source=Path(__file__)),
+                    "--export", export, "--out", target)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED: output aliases an input or implementation file", err)
+        self.assertEqual(built, [], "build() must not run for a refused output")
+
+    def test_a_parquet_view_that_reports_a_problem_writes_nothing(self):
+        export = self.tmp()
+        out = export / "view.parquet"
+        code, _, err = run_cli(
+            lambda argv: atomic_io.parquet_cli("", lambda e: ([], {"n": 0}, ["bad row"]), pa_schema(),
+                                               "rows", argv, source=Path(__file__)),
+            "--export", export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED: bad row", err)
+        self.assertFalse(out.exists())
+
+    def test_the_spike_carrier_will_not_overwrite_its_own_source(self):
+        export = self.tmp()
+        source = Path(extract_spike_carrier.__file__)
+        before = source.read_bytes()
+        self.enterContext(mock.patch.object(atomic_io, "atomic_write_file", side_effect=AssertionError))
+        with mock.patch.object(extract_spike_carrier, "build", side_effect=AssertionError("must not run")):
+            code, _, err = run_cli(extract_spike_carrier.main, "--export", export, "--out", source,
+                                   prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("output aliases an input or implementation file", err)
+        self.assertEqual(source.read_bytes(), before)
+
+
+def pa_schema():
+    import pyarrow as pa
+    return pa.schema([pa.field("n", pa.int64())])
+
+
+class JsonStreamingTests(TempDirTestCase):
+    """`atomic_write_json` writes the bytes `json.dumps` + newline would, from
+    pieces no larger than a bounded container."""
+
+    OPTIONS = (dict(indent=2), dict(indent=2, sort_keys=True), dict(indent=None),
+               dict(indent=None, separators=(",", ":")), dict(indent=1, ensure_ascii=False),
+               dict(indent=0), dict(indent="\t", sort_keys=True), dict(indent=2, allow_nan=False))
+
+    @staticmethod
+    def document():
+        records = [{"n": i, "name": f"p\u00e9{i}\n\"", "tags": [i, None, True, 2.5],
+                    "nested": {"b": [], "a": {}}} for i in range(23)]
+        return {"records": records, "empty": [], "scalar": 1.5, "unicode": "\uc6d0",
+                "rows": [[i, [i] * (i % 4)] for i in range(40)],
+                "mapping": {f"k{i}": {"x": [i] * (i % 5)} for i in range(30)}}
+
+    def test_pieces_join_to_exactly_what_json_dumps_returns(self):
+        doc = self.document()
+        for limit in (1, 2, 5, 7, 4096):
+            with mock.patch.object(atomic_io, "JSON_CHUNK_ELEMENTS", limit):
+                for options in self.OPTIONS:
+                    with self.subTest(limit=limit, **{k: repr(v) for k, v in options.items()}):
+                        self.assertEqual("".join(atomic_io.json_pieces(doc, **options)),
+                                         json.dumps(doc, **options))
+
+    def test_a_small_limit_really_splits_and_the_default_does_not(self):
+        doc = self.document()
+        with mock.patch.object(atomic_io, "JSON_CHUNK_ELEMENTS", 5):
+            self.assertGreater(len(list(atomic_io.json_pieces(doc, indent=2))), 20)
+        self.assertEqual(len(list(atomic_io.json_pieces(doc, indent=2))), 1)
+
+    def test_the_file_is_the_dumps_bytes_with_lf_and_a_final_newline(self):
+        path = self.tmp() / "doc.json"
+        doc = self.document()
+        with mock.patch.object(atomic_io, "JSON_CHUNK_ELEMENTS", 5):
+            atomic_io.atomic_write_json(path, doc, indent=2, sort_keys=True, ensure_ascii=True)
+        self.assertEqual(path.read_bytes(),
+                         (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        atomic_io.atomic_write_json(path, doc)
+        self.assertEqual(path.read_bytes(),
+                         (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    def test_a_late_failure_keeps_the_previous_file_and_leaves_no_temporary(self):
+        path = self.tmp() / "doc.json"
+        path.write_text("previous\n", encoding="utf-8")
+        doc = {"rows": [[i] for i in range(50)] + [float("nan")]}
+        with mock.patch.object(atomic_io, "JSON_CHUNK_ELEMENTS", 5):
+            with self.assertRaises(ValueError):
+                atomic_io.atomic_write_json(path, doc, allow_nan=False)
+        self.assertEqual(path.read_text(encoding="utf-8"), "previous\n")
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["doc.json"])
+
+
+class StrictJsonTests(unittest.TestCase):
+    def test_duplicate_member_and_nonfinite_constant_raise_the_given_error(self):
+        class Boom(ValueError):
+            pass
+
+        for text, message in (('{"a":1,"a":2}', "dup"), ('{"a":NaN}', "const"),
+                              ('[Infinity]', "const")):
+            with self.assertRaisesRegex(Boom, message):
+                atomic_io.strict_json_loads(text, Boom, "dup", "const")
+        self.assertEqual(atomic_io.strict_json_loads('{"a":[1,{"b":2}]}'), {"a": [1, {"b": 2}]})
+
+    def test_nested_duplicates_are_refused_too(self):
+        with self.assertRaises(ValueError):
+            atomic_io.strict_json_loads('{"a":{"b":1,"b":2}}')

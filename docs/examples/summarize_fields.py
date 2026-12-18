@@ -11,6 +11,8 @@ import json
 import sys
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 
@@ -38,19 +40,21 @@ def summarize_fields(source: Path, batch_size: int) -> dict[str, int]:
         for batch in parquet.iter_batches(
             columns=COLUMNS, batch_size=batch_size, use_threads=False
         ):
-            columns = [batch.column(name) for name in COLUMNS]
-            for index in range(batch.num_rows):
-                # Keep the declared bit count beside the raw window when
-                # extending this example to inspect bits. Do not infer that
-                # all bits in the final stored byte are meaningful.
-                _bit_count, raw, *overlay = [column[index].as_py() for column in columns]
-                counts["field_rows"] += 1
-                has_overlay = any(value is not None for value in overlay)
-                counts["rows_with_overlay"] += int(has_overlay)
-                counts["rows_without_overlay"] += int(not has_overlay)
-                if raw is not None:
-                    counts["rows_with_raw_window"] += 1
-                    counts["stored_raw_bytes"] += len(raw)
+            # Whole-column kernels, not a Python loop per row. Keep the declared
+            # bit count beside the raw window when extending this example to
+            # inspect bits. Do not infer that all bits in the final stored byte
+            # are meaningful.
+            raw = batch.column("raw_bits")
+            overlay = None
+            for name in COLUMNS[2:]:
+                present = pc.is_valid(batch.column(name))
+                overlay = present if overlay is None else pc.or_(overlay, present)
+            with_overlay = pc.sum(pc.cast(overlay, pa.int64())).as_py() or 0
+            counts["field_rows"] += batch.num_rows
+            counts["rows_with_overlay"] += with_overlay
+            counts["rows_without_overlay"] += batch.num_rows - with_overlay
+            counts["rows_with_raw_window"] += batch.num_rows - raw.null_count
+            counts["stored_raw_bytes"] += pc.sum(pc.binary_length(raw)).as_py() or 0
         if counts["field_rows"] != parquet.metadata.num_rows:
             raise ValueError("read row count differs from Parquet metadata")
     return counts

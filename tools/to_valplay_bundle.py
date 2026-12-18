@@ -46,7 +46,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import remove_tree, require_descendant  # noqa: E402
-from wire_bits import read_parquet  # noqa: E402
+from wire_bits import Bits, read_net_guids, read_parquet  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -500,57 +500,54 @@ def _resolve_equippable(net_guid, guid_outer, guid_path, guid_class):
 
 def _load_net_guids(export_dir):
     """Read net_guids.parquet into (guid -> outer, guid -> path, row count);
-    the count is the table's height, since both dicts drop rows."""
-    table = read_parquet(export_dir / "net_guids.parquet")
-    guids = table.column("net_guid").to_pylist()
-    paths = table.column("path").cast("string").to_pylist()
-    outers = table.column("outer_net_guid").to_pylist()
+    the count is the table's height, since both dicts drop rows, and a repeated
+    GUID keeps its last row instead of failing the conversion."""
+    guids, (paths, outers) = read_net_guids(export_dir, "path", "outer_net_guid")
     guid_outer = {g: o for g, o in zip(guids, outers) if o is not None}
     guid_path = {g: p for g, p in zip(guids, paths) if p}
-    return guid_outer, guid_path, len(table)
+    return guid_outer, guid_path, len(guids)
 
 
 # ---------------------------------------------------------------------------
 # Effect blob decoder (Python port of the Rust vrf-decode/src/effect.rs logic)
 # ---------------------------------------------------------------------------
-class _BitReader:
-    """Minimal bit-level reader for UE4 IntPacked, f32, f64."""
+class _BitReader(Bits):
+    """`wire_bits.Bits` over a window this port reads permissively: the buffer
+    need not be exactly the declared length (a payload shares its parent's bytes
+    and absolute bit offsets), and a read past the end ends the reader with
+    EOFError where `Bits.read` raises WireError."""
 
     def __init__(self, data: bytes, bit_len: int):
-        self._data = data
-        self._bit_len = bit_len
-        self._pos = 0
+        self.raw, self.pos, self.end = data, 0, bit_len
 
     def at_end(self) -> bool:
-        return self._pos >= self._bit_len
+        return self.pos >= self.end
 
     def bits_remaining(self) -> int:
-        return max(0, self._bit_len - self._pos)
+        return max(0, self.remaining())
 
     def tell(self) -> int:
-        return self._pos
+        return self.pos
 
     def read_bits(self, n: int) -> int:
         """`n` bits LSB first. A short read leaves the position at the end
         and raises EOFError; a declared length past the buffer raises
         IndexError (aborting the conversion) where a slice would pad zeros."""
-        start = self._pos
-        stop = min(start + n, self._bit_len)
-        if stop > start and stop > len(self._data) * 8:
+        start = self.pos
+        stop = min(start + n, self.end)
+        if stop > start and stop > len(self.raw) * 8:
             raise IndexError("index out of range")
-        if start + n > self._bit_len:
-            self._pos = self._bit_len
+        if start + n > self.end:
+            self.pos = self.end
             raise EOFError
-        self._pos = start + n
-        chunk = self._data[start >> 3:(start + n + 7) >> 3]
-        return (int.from_bytes(chunk, "little") >> (start & 7)) & ((1 << n) - 1)
+        return self._next(n)
 
     def read_int_packed(self) -> int:
         """Read a UE4 IntPacked value (7-bit variable-length, LSB first)."""
         value = 0
         shift = 0
         while True:
-            if self._pos + 8 > self._bit_len:
+            if self.pos + 8 > self.end:
                 raise EOFError
             byte_val = self.read_bits(8)
             has_more = byte_val & 1
@@ -563,14 +560,13 @@ class _BitReader:
         return value
 
     def read_f32(self) -> float:
-        bits = self.read_bits(32)
-        return _struct.unpack('<f', _struct.pack('<I', bits))[0]
+        return _struct.unpack('<f', _struct.pack('<I', self.read_bits(32)))[0]
 
     def read_f64(self) -> float:
         return _struct.unpack('<d', _struct.pack('<Q', self.read_bits(64)))[0]
 
     def skip_bits(self, n: int):
-        self._pos = min(self._pos + n, self._bit_len)
+        self.pos = min(self.pos + n, self.end)
 
 
 def _read_effect_vector(r: _BitReader):

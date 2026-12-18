@@ -24,7 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_json
 from export_scan import discover_exports, skipped_report
 
 
@@ -321,7 +321,7 @@ def summarize(exports: list[Path], jobs: int = 1, top: int = 25) -> tuple[dict, 
 
 
 def _write_json(path: Path, document: object) -> None:
-    atomic_write_text(path, json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    atomic_write_json(path, document, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
 
 
 def main(argv: list[str] | None = None) -> int:

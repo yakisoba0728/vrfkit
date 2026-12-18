@@ -111,24 +111,42 @@ def route_mask(groups: pa.Array, names: pa.Array) -> pa.Array:
     return mask
 
 
-def selected_rows(path: Path, checkpoint: bool):
+_ROUTE_NAMES = pa.array(sorted({name for _, name in ROUTES.values()}))
+
+
+def _unselected_count(groups: pa.Array, names: pa.Array) -> int:
+    """Rows named like a route's field under a group no route pairs it with."""
+    named = pc.fill_null(pc.is_in(names, value_set=_ROUTE_NAMES), False)
+    unselected = pc.and_(named, pc.invert(route_mask(groups, names)))
+    return pc.sum(pc.cast(unselected, pa.int64())).as_py() or 0
+
+
+def selected_rows(path: Path, checkpoint: bool, unselected: list | None = None):
+    """(physical row ordinal, row) of every route row, in one pass. When
+    `unselected` is a one-element list, the rows `unselected_route_name_rows`
+    counts are added to it by the same pass."""
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
-    return iter_selected(path, columns, lambda b: route_mask(text(b, "group_path"), text(b, "field_name")))
+    ordinal = 0
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
+            groups, names = text(batch, "group_path"), text(batch, "field_name")
+            if unselected is not None:
+                unselected[0] += _unselected_count(groups, names)
+            positions = pc.indices_nonzero(pc.fill_null(route_mask(groups, names), False))
+            for index, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
+                yield ordinal + index, row
+            ordinal += batch.num_rows
 
 
 def unselected_route_name_rows(path: Path) -> int:
     """Rows carrying a route's field name under a group no route pairs it
     with: counted, neither selected nor decoded (0 on every measured export)."""
-    route_names = pa.array(sorted({name for _, name in ROUTES.values()}))
     total = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         for batch in source.iter_batches(columns=["group_path", "field_name"],
                                          batch_size=65536, use_threads=False):
-            groups = pc.cast(batch.column("group_path"), pa.string())
-            names = pc.cast(batch.column("field_name"), pa.string())
-            named = pc.fill_null(pc.is_in(names, value_set=route_names), False)
-            unselected = pc.and_(named, pc.invert(route_mask(groups, names)))
-            total += pc.sum(pc.cast(unselected, pa.int64())).as_py() or 0
+            total += _unselected_count(pc.cast(batch.column("group_path"), pa.string()),
+                                       pc.cast(batch.column("field_name"), pa.string()))
     return total
 
 
@@ -184,8 +202,8 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
         with output.open("w", encoding="utf-8", newline="\n") as handle:
             for stream in STREAMS:
                 path = export_dir / f"{stream}.parquet"
-                counts[f"unselected_route_name.{stream}.rows"] += unselected_route_name_rows(path)
-                for ordinal, row in selected_rows(path, stream == "checkpoint_fields"):
+                unselected = [0]
+                for ordinal, row in selected_rows(path, stream == "checkpoint_fields", unselected):
                     record = observation(row, ordinal, stream, build)
                     counts[stream + "_rows"] += 1
                     tally(counts, "", record)
@@ -193,6 +211,7 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
                     if record["structure"] is None:
                         reasons[record["status"]] += 1
                     handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+                counts[f"unselected_route_name.{stream}.rows"] += unselected[0]
         return {"schema_version": SCHEMA_VERSION, "replay_build": build,
                 "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}
                            for route, (group, name) in ROUTES.items()},

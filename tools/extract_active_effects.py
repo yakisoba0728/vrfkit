@@ -140,8 +140,9 @@ def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
     if not actors_path.exists():
         raise SystemExit(f"no actors.parquet in {out_dir} -- run `vrfkit export` first")
 
+    wanted = ["time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z"]
     with pq.ParquetFile(actors_path, pre_buffer=False) as source:
-        table = source.read()
+        table = source.read(columns=wanted, use_threads=False)
     cols = {c: table.column(c).to_pylist() for c in table.column_names}
     guid = cols["actor_net_guid"]
     event = cols["event"]
@@ -219,6 +220,14 @@ TRACK_SCHEMA = pa.schema([
 ])
 
 
+def _number(value):
+    """A JSON number (or absent), else ValueError: a string or list in a
+    coordinate slot must not reach a float column as if it were a position."""
+    if value is None or (type(value) in (int, float)):
+        return value
+    raise ValueError(f"coordinate is not a number: {value!r}")
+
+
 def tracks(export: Path) -> tuple[list[dict], Counter]:
     """`(rows, untyped rows by class)` for actor_tracks.parquet, in wire order."""
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str"]
@@ -231,23 +240,32 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                    class_name=row["group_path"].rsplit(".", 1)[-1].removesuffix("_ClassNetCache"),
                    source=row["field_name"].split(".", 1)[0])
         value = row["value_str"]
-        if value is None:
+        try:
+            if value is None:
+                raise ValueError("no value")
+            if out["source"] == "ReplicatedMovement":
+                movement = json.loads(value)
+                location = movement.get("location") or {}
+                velocity = movement.get("linear_velocity") or {}
+                out.update(x=_number(location.get("x")), y=_number(location.get("y")),
+                           z=_number(location.get("z")), vx=_number(velocity.get("x")),
+                           vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
+                           yaw=_number((movement.get("rotation") or {}).get("yaw")))
+            else:
+                x, y, z = (float(part) for part in value.strip("()").split(","))
+                out.update(x=x, y=y, z=z)
+        except (ValueError, AttributeError):
+            # No value, or text that is not the vector it should be: a row
+            # with null coordinates and a count, never a plausible position.
             untyped[out["class_name"]] += 1
-        elif out["source"] == "ReplicatedMovement":
-            movement = json.loads(value)
-            location = movement.get("location") or {}
-            velocity = movement.get("linear_velocity") or {}
-            out.update(x=location.get("x"), y=location.get("y"), z=location.get("z"),
-                       vx=velocity.get("x"), vy=velocity.get("y"), vz=velocity.get("z"),
-                       yaw=(movement.get("rotation") or {}).get("yaw"))
-        else:
-            out["x"], out["y"], out["z"] = (float(part) for part in value.strip("()").split(","))
+            for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
+                out[axis] = None
         rows.append(out)
     return rows, untyped
 
 
 SCHEMA = pa.schema([
-    pa.field("actor_net_guid", pa.int32()),
+    pa.field("actor_net_guid", pa.int64()),
     pa.field("class_path", pa.string()),
     pa.field("effect_type", pa.string()),
     pa.field("actor_kind", pa.string()),

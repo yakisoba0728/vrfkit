@@ -303,3 +303,42 @@ class RunChildTests(TempDirTestCase):
         self.assertEqual(child.wait.call_count, 2)
         self.assertIn("Cancelling after the current chunk", stderr.getvalue())
 
+
+
+class TimelineBookmarkAndWindowTests(TempDirTestCase):
+    def export(self, groups):
+        root = self.tmp()
+        pq.write_table(pa.table({"time1": list(range(len(groups))), "word0": [1] * len(groups),
+                                 "word1": [None] * len(groups), "group": groups}), root / "events.parquet")
+        return root
+
+    def test_bookmarks_use_event_groups_the_export_emits(self):
+        groups = ["roundStarted", "characterDeath", "characterUltimateUsed", "switchTeams",
+                  "spikePlanted", "spikeDefused", "spikeExploded", "somethingElse"]
+        doc = timeline.build(self.export(groups))
+        self.assertEqual([e["kind"] for e in doc["timeline"]], groups[:-1])
+        self.assertNotIn("roundEnded", timeline.BOOKMARKS)
+
+    def test_bookmark_names_are_real_event_groups(self):
+        # Every bookmark must be a group the Rust container can emit; a name
+        # that exists nowhere matches no row and nothing reports it.
+        source = (Path(__file__).resolve().parents[2] / "crates" / "vrf-container" / "src" / "event.rs")
+        if not source.is_file():
+            self.skipTest("crates/ not present in this checkout")
+        text = source.read_text(encoding="utf-8")
+        for name in timeline.BOOKMARKS:
+            with self.subTest(name=name):
+                self.assertIn(f'"{name}"', text)
+
+    def test_movement_window_skips_row_groups_and_keeps_physical_indices(self):
+        root = self.export(["roundStarted"])
+        count = 40
+        values = {"time_ms": list(range(count)), "packet_id": list(range(count)),
+                  "character_net_guid": [1] * count}
+        pq.write_table(pa.table({k: values.get(k, [0] * count) for k in timeline.MOVEMENT}),
+                       root / "movement.parquet", row_group_size=10)
+        windowed = timeline.build(root, 22, 31, pawn=1)
+        self.assertEqual([m["source_index"] for m in windowed["movement"]], list(range(22, 31)))
+        self.assertEqual([m["time_ms"] for m in windowed["movement"]], list(range(22, 31)))
+        open_ended = timeline.build(root, 35, None, pawn=1)
+        self.assertEqual([m["source_index"] for m in open_ended["movement"]], list(range(35, 40)))

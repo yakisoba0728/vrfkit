@@ -470,7 +470,9 @@ class RegionTests(TempDirTestCase):
         self.assertEqual(guard.build_version(china), (13, 11))
         self.assertEqual(guard.build_region(china), "china")
         self.assertEqual(guard.build_region("++Ares-Core+release-13.11"), "global")
-        self.assertEqual(guard.short(china), "13.11")
+        self.assertEqual(guard.short(china), "china-13.11")
+        self.assertEqual(guard.short("++Ares-Core+release-13.11"), "13.11")
+        self.assertEqual(guard.release(china), guard.release("++Ares-Core+release-13.11"))
         for bad in ("++Ares-Core+release-cn-13.11", "release-china-13", "13.11"):
             with self.assertRaises(guard.InputError, msg=bad):
                 guard.build_version(bad)
@@ -510,6 +512,49 @@ class RegionTests(TempDirTestCase):
         self.assertIn("  ++Ares-Core+release-china-13.02: 2", out.getvalue())
         self.assertEqual([b["build"] for b in json.loads(report.read_text(encoding="utf-8"))["builds"]],
                          ["12.08", "13.01", "13.02"])
+
+    def test_a_regional_and_a_global_build_of_one_release_keep_distinct_labels(self):
+        labels = {guard.short(f"++Ares-Core+release-{prefix}13.02") for prefix in ("", "china-")}
+        self.assertEqual(labels, {"13.02", "china-13.02"})
+
+    def test_compare_arguments_keep_their_region_prefix(self):
+        self.assertEqual(guard.parse_compare(["13.01", "13.02"], "global"), ("global", ["13.01", "13.02"]))
+        self.assertEqual(guard.parse_compare(["china-13.01", "china-13.02"], "china"),
+                         ("china", ["13.01", "13.02"]))
+        for values, region, message in (
+                (["13.01", "china-13.02"], "global", "two build lineages"),
+                (["china-13.01", "china-13.02"], "global", "names china releases but --region is global"),
+                (["13.01", "13.02"], "china", "names global releases but --region is china"),
+                (["13.02", "13.01"], "global", "two increasing releases"),
+                (["13.01", "13.01"], "global", "two increasing releases"),
+                (["13.1", "13.2"], "global", "two increasing releases"),
+                (["cn-13.01", "cn-13.02"], "global", "two increasing releases")):
+            with self.subTest(values=values, region=region), self.assertRaisesRegex(guard.InputError, message):
+                guard.parse_compare(values, region)
+
+    def test_a_china_compare_selects_the_china_exports_not_the_global_ones(self):
+        root = self.write_mixed_root()
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
+                               "china-13.02", "--expected", str(root.parent / "none.json")])
+        text = out.getvalue()
+        self.assertEqual(code, 1, text + err.getvalue())  # the missing expected list is its own failure
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            empty = root.parent / "empty-expected.json"
+            empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+            code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
+                               "china-13.02", "--expected", str(empty)])
+        text = out.getvalue()
+        self.assertEqual(code, 0, text + err.getvalue())
+        self.assertIn("focused comparison china-13.01 -> china-13.02", text)
+        self.assertIn("entry survival: 3 export(s), 2 builds", text)
+        self.assertIn("china-13.02   china-13.01 (1)", text)  # the window names the lineage too
+        # An unprefixed compare under --region china is a usage error, not a silent empty run.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = guard.main(["--root", str(root), "--region", "china", "--compare", "13.01", "13.02",
+                               "--expected", str(empty)])
+        self.assertEqual(code, 2)
+        self.assertIn("names global releases but --region is china", err.getvalue())
 
     def test_the_china_region_judges_only_china_and_reports_the_rest(self):
         root = self.write_mixed_root()

@@ -90,3 +90,38 @@ class GeneratedSiblingTests(TempDirTestCase):
         note = export_scan.leftover_note([Path("p") / ".a.vrfkit-staging-1-0"] * 2)
         self.assertIn("skipped 1 vrfkit export staging/backup directory,", note)
         self.assertIn(".a.vrfkit-staging-1-0", note)
+
+
+class CheckpointDeclarationTests(TempDirTestCase):
+    def tables(self, path_index):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        groups = {"checkpoint_index": [0, 0], "ordinal": [1, 2], "path_name_index": [5, 6],
+                  "group_path": ["/A", "/B"], "extra": [9, 9]}
+        fields = {"checkpoint_index": [0], "group_ordinal": [2], "path_name_index": [6],
+                  "handle": [3], "compatible_checksum": [77], "rendered_name": ["x"], "extra": [1]}
+        gp, fp = self.tmp() / "g.parquet", self.tmp() / "f.parquet"
+        pq.write_table(pa.table(groups), gp)
+        pq.write_table(pa.table(fields), fp)
+        return gp, fp
+
+    def test_ordinal_is_renamed_and_only_declared_columns_are_read(self):
+        gp, fp = self.tables(False)
+        groups, fields = export_scan.read_checkpoint_declarations(gp, fp)
+        self.assertEqual(groups.column_names, ["checkpoint_index", "group_ordinal", "group_path"])
+        self.assertEqual(fields.column_names, [*export_scan.CHECKPOINT_KEYS, "handle",
+                                               "compatible_checksum", "rendered_name"])
+        self.assertEqual(groups["group_ordinal"].to_pylist(), [1, 2])
+
+    def test_path_index_adds_each_sides_column(self):
+        gp, fp = self.tables(True)
+        groups, fields = export_scan.read_checkpoint_declarations(gp, fp, path_index=True)
+        self.assertEqual(groups.column_names, ["checkpoint_index", "group_ordinal",
+                                               "group_path_index", "group_path"])
+        self.assertEqual(groups["group_path_index"].to_pylist(), [5, 6])
+        self.assertIn("path_name_index", fields.column_names)
+
+    def test_manifest_groups_is_empty_when_absent(self):
+        self.assertEqual(export_scan.manifest_groups({}), [])
+        self.assertEqual(export_scan.manifest_groups({"net_field_export_groups": None}), [])
+        self.assertEqual(export_scan.manifest_groups({"net_field_export_groups": [1]}), [1])

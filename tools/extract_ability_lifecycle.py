@@ -14,9 +14,12 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
 from atomic_io import run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
-from wire_bits import read_parquet
+from wire_bits import iter_selected, read_parquet, text
 
 
 ACTOR_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
@@ -85,10 +88,10 @@ def build(export_dir: Path) -> dict:
     conflicting_player_guids = bodies.conflicts
     actors = read_parquet(export_dir / "actors.parquet",
                            columns=list(ACTOR_COLUMNS)).to_pylist()
-    fields = read_parquet(export_dir / "fields.parquet",
-                           columns=list(FIELD_COLUMNS),
-                           filters=[("field_name", "in", ["Owner", "Instigator"])]
-                           ).to_pylist()
+    owner_names = pa.array(["Owner", "Instigator"])
+    fields = [row for _, row in iter_selected(
+        export_dir / "fields.parquet", list(FIELD_COLUMNS),
+        lambda batch: pc.is_in(text(batch, "field_name"), value_set=owner_names))]
     fields_by_actor = defaultdict(list)
     for row in fields:
         fields_by_actor[int(row["actor_net_guid"])].append(row)

@@ -4,6 +4,7 @@ continuity decision. Adjacency is observation order, not effective HP, game
 life or component life."""
 from __future__ import annotations
 
+import bisect
 import collections
 import math
 import struct
@@ -29,8 +30,85 @@ SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
     "extract_section_observations.py", "wire_bits.py", "atomic_io.py"))]
 
 
+class _History(list):
+    """One actor's or channel's open/close rows with their validation and
+    replay computed once. active_at / active_at_packet used to re-validate and
+    re-replay the whole list per coordinate (O(coordinates x history)); every
+    answer is the same, reached by bisect over the precomputed states."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._cache = {}
+
+    def _index(self, kind, build):
+        cached = self._cache.get(kind)
+        if cached is None or cached[0] != len(self):
+            cached = self._cache[kind] = (len(self), build(self))
+        return cached[1]
+
+
+def _opened(row, ordinal):
+    return {**row, "physical_row_ordinal": ordinal}
+
+
+def _replay(history, stop=None):
+    """(states, error_at, error): states[i] is the open record after i rows;
+    error is the first lifetime defect and error_at its row index (or None)."""
+    states, active = [None], None
+    for i, (ordinal, row) in enumerate(history):
+        if stop is not None:
+            reason = stop(i, row)
+            if reason:
+                return states, i, reason
+        if row["event"] == "open":
+            if active is not None:
+                return states, i, "reopen_without_close"
+            active = _opened(row, ordinal)
+        elif row["event"] == "close":
+            if active is None:
+                return states, i, "close_without_open"
+            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
+                return states, i, "close_identity_mismatch"
+            active = None
+        states.append(active)
+    return states, None, None
+
+
+def _clock_index(history):
+    clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
+    if any(t is None or p is None for t, p in clocks):
+        return "missing_lifecycle_clock", None, None, None
+    if any(b <= a for a, b in zip(clocks, clocks[1:])):
+        return "lifecycle_clock_duplicate_or_regression", None, None, None
+    times = [t for t, _ in clocks]
+    states, error_at, error = _replay(history)
+    return None, times, set(times), (states, error_at, error)
+
+
+def _packet_index(history):
+    last = [None]
+
+    def stop(i, row):
+        packet = row.get("packet_id")
+        if packet is None:
+            return "missing_packet_clock"
+        if last[0] is not None and packet <= last[0]:
+            return "packet_clock_duplicate_or_regression"
+        last[0] = packet
+        return None
+
+    _, _, error = _replay(history, stop)
+    if error:
+        return error, None, None, None
+    packets = [r["packet_id"] for _, r in history]
+    # The prefix read keeps a record only while the last row opened it; for a
+    # validated trace that is the same state, and any other event clears it.
+    states = [None, *(_opened(r, o) if r["event"] == "open" else None for o, r in history)]
+    return None, packets, set(packets), states
+
+
 def _traces(rows):
-    actors, channels = collections.defaultdict(list), collections.defaultdict(list)
+    actors, channels = collections.defaultdict(_History), collections.defaultdict(_History)
     for ordinal, row in rows:
         if row.get("event") in ("open", "close"):
             actors[row["actor_net_guid"]].append((ordinal, row))
@@ -38,73 +116,43 @@ def _traces(rows):
     return actors, channels
 
 
+def _checked(active, coordinate):
+    if active is None:
+        return None, "no_active_actor"
+    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
+        return None, "active_identity_mismatch"
+    return dict(active), "active"
+
+
 def active_at(history, coordinate):
     """The open record active at a coordinate's time. The whole trace must be
     ordered first: sorting would hide damaged lifetime evidence, and the order
     of two tables' rows within one ms is unknown."""
-    clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
-    if any(t is None or p is None for t, p in clocks):
-        return None, "missing_lifecycle_clock"
-    if any(b <= a for a, b in zip(clocks, clocks[1:])):
-        return None, "lifecycle_clock_duplicate_or_regression"
-    if any(t == coordinate["time_ms"] for t, _ in clocks):
+    if not isinstance(history, _History):
+        history = _History(history)
+    error, times, time_set, replay = history._index("clock", _clock_index)
+    if error:
+        return None, error
+    if coordinate["time_ms"] in time_set:
         return None, "lifecycle_boundary_same_time"
-    active = None
-    for ordinal, row in history:
-        if row["time_ms"] > coordinate["time_ms"]:
-            break
-        if row["event"] == "open":
-            if active is not None:
-                return None, "reopen_without_close"
-            active = {**row, "physical_row_ordinal": ordinal}
-        elif row["event"] == "close":
-            if active is None:
-                return None, "close_without_open"
-            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
-                return None, "close_identity_mismatch"
-            active = None
-    if active is None:
-        return None, "no_active_actor"
-    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
-        return None, "active_identity_mismatch"
-    return active, "active"
+    states, error_at, reason = replay
+    count = bisect.bisect_left(times, coordinate["time_ms"])
+    if error_at is not None and error_at < count:
+        return None, reason
+    return _checked(states[count], coordinate)
 
 
 def active_at_packet(history, coordinate):
     """As active_at, by main packet id; events in the coordinate's own packet
-    are unordered. The whole trace is validated, then only its prefix replayed."""
-    last = active = reason = None
-    for ordinal, row in history:
-        packet = row.get("packet_id")
-        if packet is None:
-            return None, "missing_packet_clock"
-        if last is not None and packet <= last:
-            return None, "packet_clock_duplicate_or_regression"
-        last = packet
-        if packet == coordinate["packet_id"]:
-            reason = "same_packet_boundary"
-        if row["event"] == "open":
-            if active is not None:
-                return None, "reopen_without_close"
-            active = {**row, "physical_row_ordinal": ordinal}
-        elif row["event"] == "close":
-            if active is None:
-                return None, "close_without_open"
-            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
-                return None, "close_identity_mismatch"
-            active = None
-    if reason:
-        return None, reason
-    active = None
-    for ordinal, row in history:
-        if row["packet_id"] >= coordinate["packet_id"]:
-            break
-        active = {**row, "physical_row_ordinal": ordinal} if row["event"] == "open" else None
-    if active is None:
-        return None, "no_active_actor"
-    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
-        return None, "active_identity_mismatch"
-    return active, "active"
+    are unordered. The whole trace is validated, then only its prefix read."""
+    if not isinstance(history, _History):
+        history = _History(history)
+    error, packets, packet_set, states = history._index("packet", _packet_index)
+    if error:
+        return None, error
+    if coordinate["packet_id"] in packet_set:
+        return None, "same_packet_boundary"
+    return _checked(states[bisect.bisect_left(packets, coordinate["packet_id"])], coordinate)
 
 
 def _lifetime(actors, channels, ident, active=active_at):
@@ -348,7 +396,7 @@ def actor_rows(path):
 def extract(export):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
-    raw = extract_section_observations.extract(export)
+    raw = extract_section_observations.extract(export, hash_inputs=False)
     timeline = build(raw, list(actor_rows(export / "actors.parquet")))
     after = {p.name: sha(p) for p in inputs}
     if before != after:
