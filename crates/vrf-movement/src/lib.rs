@@ -75,26 +75,14 @@
 //!
 //! [`vrf_bitio::BitReader::read_quantized_vector`] reads each QuantizedVector.
 //!
-//! # Envelope evidence and preservation
+//! # Error policy
 //!
-//! Six public replays spanning builds 12.05 through 13.00 contain 6,211,925
-//! component streams. Every outer window matches the native byte count and
-//! unused-bit byte, and every logical payload has an explicit movement zero
-//! marker followed by a header-only input component. An optional header-only
-//! discrepancy component appears in 5,764,165 streams.
-//!
-//! The observation pass reused the movement-value decoder: it establishes
-//! envelope structure and movement counts, not independent numeric accuracy.
-//! The method, source references and counter migration are recorded in
-//! `docs/NATIVE_MOVEMENT_COMPONENTS.md` in the repository.
-//!
-//! No direct or u16-sized alternative is admitted without wire evidence.
 //! An unknown header/body or invalid boundary increments `error_count` and
-//! `component_errors`. Successfully decoded moves remain emitted; the caller
-//! must preserve the complete RPC when errors are reported. Unused high bits
-//! are excluded by their declared count, without assuming their values are zero.
-//! The outer RPC length bounds reads; reference-parser policy limits on move
-//! count and payload bytes are not imposed here.
+//! `component_errors`; moves decoded before it stay emitted, so the caller must
+//! keep the complete RPC when errors are reported. Unused high bits are excluded
+//! by their declared count without assuming they are zero. The outer RPC length
+//! bounds reads; no move-count or payload-byte limit is imposed here. Envelope
+//! evidence and method: `docs/NATIVE_MOVEMENT_COMPONENTS.md`.
 //!
 //! No Cargo features: every layer is needed to locate the bits of the next.
 

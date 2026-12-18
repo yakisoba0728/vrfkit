@@ -20,10 +20,10 @@ use vrf_export::{ExportError, Table, TableWriter};
 use crate::error::CliError;
 
 /// Rows per message to a writer: one message per packet would cost more in
-/// channel traffic than the encoding it hides (02d4d478: 2.44 `fields` and
-/// 3.48 `movement` rows per packet). Halved from 16,384 with the queue depth
+/// channel traffic than the encoding it hides (2.44 `fields` and 3.48
+/// `movement` rows per packet). Measured against 16,384 with the queue depth
 /// below: peak RSS of `export` -3.0% and `export --checkpoints` -5.4%, wall
-/// +0.7% to +1.6% (paired medians, 15 runs, 02d4d478).
+/// +0.7% to +1.6%.
 const WRITER_BATCH_ROWS: usize = 8_192;
 
 /// Batches in flight per writer, bounding memory: two field batches are about
@@ -95,8 +95,8 @@ impl<T: Send + 'static> WriterThread<T> {
     {
         let (tx, rx) = sync_channel(WRITER_QUEUE_DEPTH);
         // One emptied batch waits for reuse, so shipping rarely allocates a
-        // fresh multi-MB Vec the OS must zero (02d4d478: 255k -> 147k page
-        // faults); a deeper pool only kept more idle pages resident.
+        // fresh multi-MB Vec the OS must zero; a deeper pool only keeps more
+        // idle pages resident.
         let (give_back, recycled) = sync_channel(1);
         let handle = thread::spawn(move || run(rx, give_back));
         Self {

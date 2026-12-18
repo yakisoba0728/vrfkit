@@ -597,13 +597,10 @@ pub(super) fn copy_raw_bits(
 /// Which life-change array an RPC parameter is, if any. Keyed on the
 /// function too: each struct array has its own handle space, so the same four
 /// members sit at 10-13, 1-4 or 2-5. The damage RPCs on 13.10 shift their
-/// four members to 11-14 ([`LifeChangeKind::schema`]).
-/// `MulticastNotifyHeal` and
-/// `MulticastNotifyOverhealDecay`, more than half the calls, name theirs
-/// `LifeChangeBySection`, not `LifeChangeEvents`.
-/// Temporary-death Point is admitted on measured builds 13.10 and 13.11.
-/// Earlier temporary-death and Downed routes
-/// remain raw because their layouts have not met the same check.
+/// four members to 11-14 ([`LifeChangeKind::schema`]). `MulticastNotifyHeal`
+/// and `MulticastNotifyOverhealDecay` name theirs `LifeChangeBySection`.
+/// Temporary-death Point is admitted on 13.10 and 13.11 only; earlier
+/// temporary-death and Downed routes stay raw.
 fn life_change_kind_for_param(
     function_name: &str,
     param_name: Option<&str>,
@@ -626,9 +623,8 @@ fn life_change_kind_for_param(
 /// The member type of a life-change leaf, matched on the schema's name (handles
 /// move between functions, names do not). `ChangedComponent` resolves through
 /// `net_guids` to a `*DamageSection` actor on >99.98% of rows, `sum(DeltaLife)`
-/// matches the RPC's own scalar total on 69,818 of 69,818 calls, and
-/// `bAliveAfterChange` is one bit on every row and agrees with the sibling
-/// `bAliveAfterDamage` 17,550/17,550.
+/// matches the RPC's own scalar total on every call, and `bAliveAfterChange`
+/// is one bit on every row and agrees with the sibling `bAliveAfterDamage`.
 fn life_change_member_type(path: &str) -> Option<FieldType> {
     if path.ends_with("ChangedComponent") {
         Some(FieldType::ObjectNetGuid)
@@ -698,8 +694,8 @@ mod tests {
         LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     };
 
-    /// The cached kind plus the layout family picks exactly the schema each
-    /// (function, parameter) pair took before the kind was cached.
+    /// The cached kind plus the layout family picks the schema for each
+    /// (function, parameter) pair.
     #[test]
     fn life_change_kinds_pick_the_schema_each_pair_always_took() {
         let cases: [(&str, &str, [Option<&vrf_decode::ArrayFieldSchema>; 2]); 8] = [

@@ -102,8 +102,7 @@ pub fn decompress_replay_data(
 
 /// As [`decompress_replay_data`], also returning the payload bytes no reader
 /// consumed: [`ReplayDataMeta::trailing_bytes`] plus the archive bytes the
-/// codec never read. Both 0 in all 20,180 ReplayData archives of 1,014
-/// replays, 11.06-13.06.
+/// codec never read. Both 0 in every measured ReplayData archive.
 pub fn decompress_replay_data_with_trailing(
     payload: &[u8],
     compressed: bool,

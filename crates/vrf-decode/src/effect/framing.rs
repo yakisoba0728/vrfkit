@@ -80,15 +80,13 @@ pub(super) fn settle_field(
 /// only, no payload or handle interpreted, so it needs no knowledge of the
 /// function. `None` when no element is populated (nothing to derive or decode).
 ///
-/// Assuming nothing about how Unreal numbers handles makes this an independent
-/// check of the rule that element handles start at the array's own handle
-/// plus one: on `02d4d478` the derived base is the RPC parameter's handle plus
-/// one for all 53,908 blobs.
+/// It assumes nothing about how Unreal numbers handles, so it also checks that
+/// element handles start at the array's own handle plus one.
 ///
 /// # Errors
 /// Rejects any array whose elements do not each carry exactly two fields at
-/// adjacent handles with one agreed lower handle -- the shape of all 128,000
-/// elements on `02d4d478`, and what makes the pair derivable at all.
+/// adjacent handles with one agreed lower handle, which is what makes the pair
+/// derivable at all.
 pub fn scan_element_handles(raw: &[u8], bit_count: u32) -> Result<Option<EffectHandles>> {
     let mut reader = new_blob_reader(raw, bit_count)?;
     let count = read_array_count(&mut reader, MAX_ARRAY_COUNT)?;

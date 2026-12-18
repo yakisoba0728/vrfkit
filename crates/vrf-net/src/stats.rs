@@ -12,7 +12,7 @@
 use crate::content::ContentBlockHeader;
 
 /// Upper bound on [`NetStats::diagnostics`]: a wrong transform can fail one
-/// block per bunch (530,401 on 02d4d478), ~100 MB of events; this is ~3 MB.
+/// block per bunch, ~100 MB of events; this is ~3 MB.
 pub const MAX_DIAGNOSTIC_EVENTS: usize = 16_384;
 
 /// Declares [`NetStats`] with `counters`, `counters_mut` and `absorb` over one
@@ -215,7 +215,7 @@ impl NetStats {
     /// is unreadable. Published as manifest `quality.content_blocks_lost`.
     /// RPC failures enter netted ([`Self::rpc_payloads_lost`]): an unresolved
     /// ClassNetCache block is exported whole as one reserved row, so it is no
-    /// loss (6,490 such blocks and 0 lost on 02d4d478). Preserved payloads in
+    /// loss. Preserved payloads in
     /// excess of RPC failures are broken bookkeeping, added as loss, never netted to 0.
     pub fn lost_content_blocks(&self) -> u64 {
         self.content_block_framing_failures
@@ -369,8 +369,7 @@ mod tests {
 
     /// Each failure depth alone reaches the loss total and the five add;
     /// preserved unresolved RPC payloads net out, and an excess is loss; loud
-    /// but normal counters are no loss (02d4d478 skips 18,217,181 bits and
-    /// exports whole).
+    /// but normal counters are no loss.
     #[test]
     fn lost_content_blocks_counts_each_depth_and_nets_preserved_rpcs() {
         type Case = (fn(&mut NetStats), u64);

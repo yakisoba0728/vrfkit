@@ -45,8 +45,8 @@ pub struct EventChunk<'a> {
     pub size_in_bytes: i32,
     /// The payload bytes, exactly `size_in_bytes` of them.
     pub payload: &'a [u8],
-    /// Bytes after the payload this layout does not account for; 0 in all
-    /// 208,242 Event chunks of 1,014 replays, 11.06-13.06.
+    /// Bytes after the payload this layout does not account for; 0 in every
+    /// measured Event chunk.
     pub trailing_bytes: usize,
 }
 
@@ -182,8 +182,8 @@ pub const fn known_event_payload_tag(group: &str) -> Option<u32> {
 }
 
 /// Bound for [`event_payload_seconds_matches_time`]: the largest
-/// `|seconds * 1000 - Time1|` over 208,242 Event chunks (1,014 replays,
-/// 11.06-13.06) is 0.999878 ms, the integer-ms quantisation; 1.001 adds float noise.
+/// `|seconds * 1000 - Time1|` over the corpus is 0.999878 ms, the integer-ms
+/// quantisation; 1.001 adds float noise.
 pub const EVENT_PAYLOAD_TIME_TOLERANCE_MS: f64 = 1.001;
 
 /// Whether the inner payload's seconds value agrees with the Event chunk's

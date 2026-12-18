@@ -115,7 +115,7 @@ _RAW_SOURCED_RPC_PARAMS = {
 
 
 # Replicated properties whose "(x,y,z)" value_str the reference emits as
-# {x, y, z} (the only one on 02d4d478). Listed by name, never sniffed: a value
+# {x, y, z}. Listed by name, never sniffed: a value
 # that merely looks like a vector is not evidence that it is one.
 VECTOR_PROPERTIES = frozenset({
     "ReplicatedGravityDirection",
@@ -312,8 +312,7 @@ def _json_scalar_column(arr, *, shorten=False):
     Returns ``(texts, inverse)``: a pa.string() array of each distinct value's
     text and a pa.int32() array mapping every row to it, so
     `texts.take(inverse)` is the column's text with no Python object per row.
-    The columns are quantized: 02d4d478's six shortened ones hold 1,499,222
-    distinct values in 11,023,320.
+    The columns are quantized: few distinct values per column.
 
     The contract is per value (`MovementTextRuleTests`): `_JSON.encode(
     _f32_shortest(v))` with `shorten=True`, else `_JSON.encode(v)`,
@@ -740,7 +739,7 @@ def _build_shot_event(
     scalar_params: dict, blobs: _EffectBlobs, tally=None,
 ) -> dict:
     """A valorant_shot_received event from one effect RPC's params, always: a
-    server-world effect (172 of 02d4d478's 2,647) has no firing state and
+    server-world effect has no firing state and
     comes out with a null equippable and fire_mode "unknown", as the
     reference emits it; valplay's affected sections guard on
     firing_player_state or attack_vectors."""
@@ -750,7 +749,7 @@ def _build_shot_event(
     vectors = _decode_effect_blob(blobs.vectors, _EFFECT_VECTORS, tag_table, tally)
 
     # Location and Rotation arrive under their bare handles "248"/"249"
-    # (typed on 2,647 of 2,647 shots on 02d4d478). A {BitCount, Data} blob
+    # (typed on every measured shot). A {BitCount, Data} blob
     # there is a row the overlay did not type: decode the wire. Keep it.
     location = scalar_params.get("248")
     if isinstance(location, dict) and "Data" in location:
@@ -1241,8 +1240,8 @@ def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
         if is_raw and isinstance(value, dict):
             value["TypeName"] = param
     elif param == "DamagedBone" and is_raw:
-        # Typed on all 632,906 _Point rows of the 1,018-export corpus. A raw
-        # one is null and counted, never rendered from the bytes: valplay's
+        # Typed on every measured _Point row. A raw one is null and counted,
+        # never rendered from the bytes: valplay's
         # `_bone_region` files None under "other" but raises on a dict.
         _bump(tally, "damaged_bone_undecoded")
         value = None
@@ -1334,7 +1333,7 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
 def _dict_column_to_pylist(column, intern=None):
     """A dictionary-encoded column as a list SHARING its string objects
     (`to_pylist` for any other column): one str per row costs a hundred-odd
-    MB of duplicates on 02d4d478 and is 2.3x slower. `intern` (a dict) makes
+    MB of duplicates and is 2.3x slower. `intern` (a dict) makes
     the sharing hold across the batches of one file."""
     arr = column.combine_chunks()
     if not pa.types.is_dictionary(arr.type):
@@ -1536,8 +1535,8 @@ def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
 class _RowGroups:
     """Row indices grouped by key, numbered in the order of each group's first
     row (the order the dict this replaces iterated in), each group's rows
-    ascending. Held as sorted index arrays, not a list per group: 270 MB on
-    02d4d478's 777,838 groups."""
+    ascending. Held as sorted index arrays, not a list per group (270 MB on
+    the reference replay)."""
 
     __slots__ = ("rows", "starts", "ends", "order")
 
@@ -1625,8 +1624,8 @@ def _group_rows(cols: _FieldColumns):
 class _EventPlan:
     """Every bundle event as its (packet_id, time_ms) sort key and the source
     that builds it, in phase order. Nothing is built until it is written, in
-    sorted order, and dropped as soon as it is: 790,081 events on 02d4d478 were
-    ~560 MB of dicts, ~230 MB as encoded lines. A source is
+    sorted order, and dropped as soon as it is: ~560 MB of dicts against
+    ~230 MB as encoded lines on the reference replay. A source is
     `build(slot) -> [encoded line, ...]`, registered by `add_source`."""
 
     __slots__ = ("packets", "times", "kinds", "slots", "sources")
@@ -1940,7 +1939,7 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
             bare_name = parts[0][0]
             # Struct members and static-array elements share a name only
             # `handle` tells apart, so a repeat is a different property
-            # (most of 02d4d478's 28,845 collisions); keyed by name anyway,
+            # (most collisions); keyed by name anyway,
             # as valplay consumes names.
             if bare_name in payload:
                 _count_overwrite(tally, payload[bare_name])
@@ -2008,7 +2007,7 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
         )
         if param is None:
             # The function row itself: a zero-parameter RPC, or the whole
-            # unbound parameter block as bits (608 rows on 02d4d478), kept
+            # unbound parameter block as bits, kept
             # under the function's name (vrfkit-only), so "payload: null"
             # means only "no parameters".
             if value is not None:
@@ -2056,8 +2055,8 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
     events = []
     is_shot = rpc_name == "ReplayPlayContinuousEffectAtLocation"
     if is_shot:
-        # No blob guard: an effect with only scalar params (7 of 02d4d478's
-        # 2,647) is still a shot, as in the reference.
+        # No blob guard: an effect with only scalar params is still a shot,
+        # as in the reference.
         events.append(_build_shot_event(
             shot_ctx, ms, pid, actor,
             obj,
@@ -2210,7 +2209,7 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
     if verbose:
         print("Converting movement.parquet...")
     # One column at a time (a whole table plus its numpy copies is ~380 MB over
-    # the floor on 02d4d478). Declared non-null, and load-bearing: `to_numpy`
+    # the floor on the reference replay). Declared non-null, and load-bearing: `to_numpy`
     # turns a uint32 column with a null into float64 NaN (`1000.0`-style
     # times, `nan`), and a null join input makes a NULL line that adds no
     # bytes yet counts as written.

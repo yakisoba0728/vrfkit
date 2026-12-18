@@ -123,9 +123,8 @@ def validate_row_schema(r):
 
 
 class _Lifecycle(list):
-    """One actor's open/close rows, validated and replayed once. The checks
-    over the whole list and the replay of the rows before an event used to be
-    redone for every observation; the answers are unchanged."""
+    """One actor's open/close rows, validated and replayed once, not per
+    observation."""
 
     def __init__(self, *args):
         super().__init__(*args)

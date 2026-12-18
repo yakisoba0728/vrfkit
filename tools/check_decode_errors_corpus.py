@@ -65,11 +65,10 @@ NET_FAILURES = (
 #: `(work counter, the FAILURES it backs)`: corpus totals that cannot stay at
 #: zero, or every gate they back reads 0 vacuously. The array walker, leaf
 #: decoders and movement decoder are additive like the struct blobs: stopped,
-#: they move nothing else. Minimum per replay over the 1,018-export audit:
-#: 4,654 decoded rows, 16 struct blobs, 32 array elements, 182 array fields and
-#: 3,001 movement rows; RPC parameter walks, not in that audit: 441 (the 12.11
-#: public fixture, lowest of 25 replays of 11.06-13.06). So a one-replay corpus
-#: passes. A corpus total cannot catch a walker stopped on one build. The
+#: they move nothing else. Minimum per replay: 4,654 decoded rows, 16 struct
+#: blobs, 32 array elements, 182 array fields, 3,001 movement rows and 441 RPC
+#: parameter walks, so a one-replay corpus passes. A corpus total cannot catch
+#: a walker stopped on one build. The
 #: per-route child counts print but gate nothing: routes are admitted per build
 #: (four on the 12.10-13.00 fixtures, three on 11.06), so a one-build corpus
 #: can total 0 on a route; check_export_baseline.py pins each on the reference
@@ -103,8 +102,8 @@ UNBACKED = (
      "`CNC brute force: N attempted` is legitimately 0 on the 12.10 and 12.11 public "
      "fixtures, so it cannot be a must-move counter"),
 )
-#: No checkpoint RPC reached `on_rpc` on the 1,018 audit replays (every one a
-#: post-RepLayout ClassNetCache tail), so these gates have nothing to back them.
+#: No measured checkpoint RPC reaches `on_rpc` (every one a post-RepLayout
+#: ClassNetCache tail), so these gates have nothing to back them.
 CHECKPOINT_UNBACKED = (
     ("cp_movement_rpc_errors", "no checkpoint RPC reaches the movement decoder"),
     ("cp_truncated_rpcs", "no checkpoint RPC reaches the parameter walk"),

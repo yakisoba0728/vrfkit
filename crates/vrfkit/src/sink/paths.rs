@@ -148,7 +148,7 @@ struct Resolution {
 }
 
 /// Entries one table of the memo holds before it starts over: distinct keys
-/// number in the thousands on the reference replay, and the bound stops a
+/// number in the thousands, and the bound stops a
 /// hostile stream of fresh GUIDs from growing the table without limit.
 const MAX_ENTRIES: usize = 16_384;
 

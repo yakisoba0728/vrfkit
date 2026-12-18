@@ -39,10 +39,9 @@ pub struct ReplayInfo {
     /// tolerated.
     pub custom_versions: Vec<([u32; 4], i32)>,
     /// Network version as the info section declares it: unvalidated, and not
-    /// the 19 the Header chunk pins. `02d4d478` carries 480767974 here.
+    /// the 19 the Header chunk pins.
     pub network_version: u32,
-    /// Disagrees with the header's changelist (`02d4d478`: 5090349 vs
-    /// 2152573997), which `manifest.json` reports.
+    /// Disagrees with the header's changelist, which `manifest.json` reports.
     pub changelist: u32,
     /// Human-readable name (trailing whitespace trimmed).
     pub friendly_name: String,

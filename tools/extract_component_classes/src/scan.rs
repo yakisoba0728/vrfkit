@@ -110,11 +110,10 @@ pub fn class_ref(pkg: &PackageHeader, package_id: u64, index: u64) -> ClassRef {
 }
 
 /// A class object: its own class is native and named `*Class`, and it has a
-/// super (the export map sets one only on structs). Neither suffices: in 13.06
-/// the name alone also admits 257 objects with no super (mostly
-/// `MVVMViewClass`), the super alone 21,059 functions and script structs; the
-/// 73,057 passing both are exactly the exports a class default object in their
-/// package instantiates.
+/// super (the export map sets one only on structs). Neither suffices: the
+/// name alone admits objects with no super (mostly `MVVMViewClass`), the super
+/// alone functions and script structs; passing both is exactly the exports a
+/// class default object in their package instantiates.
 fn is_class_object(script: &ScriptObjects, export: &ExportEntry) -> bool {
     if index_kind(export.class_index) != KIND_SCRIPT_IMPORT || is_null(export.super_index) {
         return false;
@@ -562,8 +561,8 @@ mod tests {
         assert_eq!(class_ref(&pkg, 1, u64::MAX), ClassRef::Null);
     }
 
-    /// The name alone: `/Engine/EngineSounds/Master` in 13.06 is a public
-    /// `SoundClass` asset with no super.
+    /// The name alone: `/Engine/EngineSounds/Master` is a public `SoundClass`
+    /// asset with no super.
     #[test]
     fn an_asset_whose_class_is_named_like_a_metaclass_is_not_a_class() {
         let sound_class = script_index("/Script/Engine.SoundClass");
@@ -594,8 +593,8 @@ mod tests {
         assert_eq!(got, [(0x1111, "/Game/UI/W_Score.W_Score_C".to_owned())]);
     }
 
-    /// Each metaclass the 13.06 containers' classes have, with the class
-    /// default object beside the class as in a cooked package.
+    /// Each metaclass the game's classes have, with the class default object
+    /// beside the class as in a cooked package.
     #[test]
     fn each_blueprint_metaclass_in_the_game_makes_a_class() {
         for (meta, parent) in [
@@ -625,8 +624,7 @@ mod tests {
         }
     }
 
-    /// 31,594 of 13.06's 73,057 class objects have their super in another
-    /// package; the rest have a native one.
+    /// A class object's super may be in another package, not only native.
     #[test]
     fn a_blueprint_whose_parent_is_another_packages_blueprint_is_a_class() {
         let got = classes_of(&cooldown_child());
@@ -639,8 +637,7 @@ mod tests {
         );
     }
 
-    /// 3,265 of 13.06's 26,109 package-import rows reach the native class
-    /// through two to five supers.
+    /// A package-import row can reach the native class through two to five supers.
     #[test]
     fn a_child_blueprint_class_resolves_up_two_supers_to_the_native_class() {
         let script = script();

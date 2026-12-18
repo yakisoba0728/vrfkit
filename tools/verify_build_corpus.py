@@ -108,8 +108,7 @@ def manifest_counts(manifest):
              "overlay_not_in_table", "overlay_no_field_name"))
     cp = quality["checkpoints"]
     counts["checkpoint_chunks"] = require_count(cp, "checkpoint_chunks")
-    # The checkpoint twin of replay_data_trailing_bytes: 0 in all 19,166
-    # checkpoint archives of 1,014 replays, 11.06-13.06.
+    # The checkpoint twin of replay_data_trailing_bytes; 0 in every measured archive.
     counts["checkpoint_trailing_bytes"] = require_count(cp, "checkpoint_trailing_bytes")
     if counts["checkpoint_trailing_bytes"]:
         failures.append(f"checkpoint_trailing_bytes={counts['checkpoint_trailing_bytes']}")
