@@ -323,3 +323,53 @@ class ExportJsonlTests(TempDirTestCase):
                 with self.assertRaises(ValueError):
                     export_jsonl.export_jsonl(export, output)
                 self.assertEqual(output.read_bytes(), b"old")
+
+
+class FastPathTests(TempDirTestCase):
+    """The per-batch finite check, dictionary lookup and block writes keep the
+    bytes the per-cell code wrote."""
+
+    def export(self, table, *, row_group_size=10_000):
+        root = self.tmp()
+        export = root / "export"
+        export.mkdir()
+        pq.write_table(table, export / "fields.parquet", row_group_size=row_group_size)
+        return export, root / "rows.jsonl"
+
+    def test_the_first_nonfinite_cell_in_row_major_order_is_named_inside_a_batch(self):
+        # Row 1 holds the first bad cell (column "b"); row 3 has one in "a".
+        table = pa.table({"a": [0.0, 1.0, 2.0, float("nan")],
+                          "b": [0.0, float("inf"), 2.0, 3.0]})
+        export, output = self.export(table)
+        with self.assertRaisesRegex(ValueError, "row 1, column b"):
+            export_jsonl.export_jsonl(export, output, batch_size=4)
+        self.assertFalse(output.exists())
+
+    def test_a_finite_batch_beside_an_all_null_float_column_is_written(self):
+        table = pa.table({"x": pa.array([None, None], type=pa.float64()),
+                          "y": pa.array([1.5, 2.5], type=pa.float32())})
+        export, output = self.export(table)
+        export_jsonl.export_jsonl(export, output)
+        rows = [json.loads(line)["values"] for line in output.read_text("utf-8").splitlines()[1:]]
+        self.assertEqual(rows, [{"x": None, "y": 1.5}, {"x": None, "y": 2.5}])
+
+    def test_rows_across_write_blocks_and_batches_keep_their_order_and_bytes(self):
+        count = export_jsonl.WRITE_BLOCK_ROWS * 2 + 7
+        table = pa.table({
+            "n": pa.array(range(count), type=pa.uint32()),
+            "s": pa.array([None if i % 5 == 0 else f"v{i % 3}\u00e9" for i in range(count)],
+                          type=pa.dictionary(pa.int32(), pa.string())),
+            "raw": pa.array([None if i % 7 == 0 else bytes([i % 256]) for i in range(count)],
+                            type=pa.binary()),
+        })
+        export, output = self.export(table, row_group_size=3000)
+        export_jsonl.export_jsonl(export, output, batch_size=count + 100)
+        body = output.read_bytes().decode("utf-8")
+        reference = "".join(
+            json.dumps({"type": "row", "values": {
+                "n": i,
+                "s": None if i % 5 == 0 else f"v{i % 3}\u00e9",
+                "raw": None if i % 7 == 0 else bytes([i % 256]).hex()}},
+                ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+            for i in range(count))
+        self.assertEqual(body.split("\n", 1)[1], reference)

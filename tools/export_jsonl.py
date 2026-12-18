@@ -13,11 +13,16 @@ import sys
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import atomic_io
 
 DEFAULT_BATCH_SIZE = 8_192
+#: Row lines joined into one write.
+WRITE_BLOCK_ROWS = 2_048
+#: Strict JSON, UTF-8: one encoder for the whole file, not one per `json.dumps`.
+_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 FORMAT = "vrfkit.parquet-jsonl"
 FORMAT_VERSION = 1
 # vrf-container/src/limits.rs: FILE_MAGIC, serialized little-endian.
@@ -129,8 +134,57 @@ def encoded_value(value, encoding: str, *, row: int, column: str):
 
 def write_line(handle, document: dict) -> None:
     """Always strict JSON, UTF-8, one logical record per line."""
-    handle.write((json.dumps(document, ensure_ascii=False, allow_nan=False,
-                             separators=(",", ":")) + "\n").encode("utf-8"))
+    handle.write((_ENCODER.encode(document) + "\n").encode("utf-8"))
+
+
+def all_finite(column: pa.Array) -> bool:
+    """True only when no value of a floating column is NaN or infinite. A type
+    Arrow cannot test answers False, which sends the batch to the per-cell check."""
+    try:
+        return bool(pc.all(pc.is_finite(column)).as_py() is not False)
+    except pa.ArrowNotImplementedError:
+        return False
+
+
+def column_values(column: pa.Array) -> list:
+    """`column.to_pylist()`, a dictionary column's strings looked up once per
+    distinct value instead of materialised once per row (1.2 us a row)."""
+    if not pa.types.is_dictionary(column.type):
+        return column.to_pylist()
+    values = column.dictionary.to_pylist()
+    values.append(None)
+    indices = column.indices
+    if indices.null_count:
+        indices = pc.fill_null(indices, len(values) - 1)
+    return list(map(values.__getitem__, indices.to_pylist()))
+
+
+def batch_columns(batch: pa.RecordBatch, names, encodings, *, first_row: int) -> list:
+    """One Python list per column, `encoded_value` applied. A batch whose
+    floating columns are all finite skips the per-cell test; any other batch is
+    checked cell by cell, so the first non-finite value in row-major order is
+    named exactly."""
+    columns = []
+    for index, (name, encoding) in enumerate(zip(names, encodings)):
+        column = batch.column(index)
+        if encoding == "json_number_finite" and not all_finite(column):
+            return slow_columns(batch, names, encodings, first_row)
+        values = column_values(column)
+        if encoding == "hex":
+            values = [None if value is None else value.hex() for value in values]
+        columns.append(values)
+    return columns
+
+
+def slow_columns(batch: pa.RecordBatch, names, encodings, first_row: int) -> list:
+    """`batch_columns` by `encoded_value` on every cell, row by row."""
+    raw = [column_values(batch.column(index)) for index in range(len(names))]
+    out = [[] for _ in names]
+    for offset in range(batch.num_rows):
+        for slot, (name, column, encoding) in enumerate(zip(names, raw, encodings)):
+            out[slot].append(encoded_value(column[offset], encoding,
+                                           row=first_row + offset, column=name))
+    return out
 
 
 def export_jsonl(export: Path, output: Path, *, table: str = "fields",
@@ -162,6 +216,7 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
             ],
         }
         rows = 0
+        encode = _ENCODER.encode
 
         def write(handle):
             nonlocal rows
@@ -174,15 +229,16 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                     raise ValueError("Parquet batch columns differ from the selected schema")
                 # One to_pylist() per column replaces a scalar object per cell;
                 # the batch is already bounded by batch_size rows.
-                columns_py = [batch.column(index).to_pylist() for index in range(len(names))]
-                for offset in range(batch.num_rows):
-                    values = {
-                        name: encoded_value(column[offset], encoding,
-                                            row=rows, column=name)
-                        for name, column, encoding in zip(names, columns_py, encodings)
-                    }
-                    write_line(handle, {"type": "row", "values": values})
+                columns_py = batch_columns(batch, names, encodings, first_row=rows)
+                buffered = []
+                for values in zip(*columns_py):
+                    buffered.append(encode({"type": "row", "values": dict(zip(names, values))}))
                     rows += 1
+                    if len(buffered) == WRITE_BLOCK_ROWS:
+                        handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
+                        buffered.clear()
+                if buffered:
+                    handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
                 del columns_py, batch
             if rows != expected_rows:
                 raise ValueError("decoded row count differs from Parquet metadata")
