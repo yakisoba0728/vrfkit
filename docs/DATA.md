@@ -758,7 +758,7 @@ eight (every route but `FocusProjectiles`) run on 13.01--13.06, 13.09 and
 | `KillData` | `WeaponTheme` | `value_str` | A true prefix, then a terminated FString (not an FName) |
 | `RequestedIgnoreActors` | its child | `value_i64` | Packed NetGUID |
 | `TrackedRewards` | `LocalizedRewardName` | `value_str` | The FText history tree as JSON, below |
-| `FocusProjectiles` (12.05 and 13.11 `Clay_PC_C` only) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](PHASE_C_FOCUS_PROJECTILES.md) |
+| `FocusProjectiles` (12.05 and 13.11 `Clay_PC_C` only) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
 
 A reference of 0 is a null reference; a null `value_i64` means nothing was
 decoded. Checkpoint rows also join on `checkpoint_index`. A malformed window

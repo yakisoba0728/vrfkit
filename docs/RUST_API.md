@@ -7,9 +7,9 @@ second decoder to keep in sync.
 
 This API is currently available from source. The workspace crates are not
 published to crates.io; API compatibility follows the source revision you pin.
-The [final consolidation migration](FINAL_CONSOLIDATION_MIGRATION.md) describes
+The [final consolidation migration](archive/FINAL_CONSOLIDATION_MIGRATION.md) describes
 new direct-network error cases and the checkpoint path budget. The earlier
-[API and counter migration](PHASE_C_MIGRATION.md) remains applicable.
+[API and counter migration](archive/PHASE_C_MIGRATION.md) remains applicable.
 For a neighboring checkout:
 
 ```toml
@@ -85,7 +85,7 @@ not an immutable snapshot. A detected length change or I/O failure aborts the
 read, but a same-length concurrent rewrite is not guaranteed to be detected.
 Use `read(&bytes, ...)` on an owned snapshot if that isolation is required.
 
-The [input-streaming measurements](READER_INPUT_STREAMING.md) record the
+The [input-streaming measurements](archive/READER_INPUT_STREAMING.md) record the
 memory comparison, rejected scheduling experiment and exact evidence scope.
 
 ## Nonseekable input with an explicit byte cap
@@ -331,7 +331,7 @@ Source API compatibility is not promised across revisions. Pin an exact
 revision ([adoption guide](ADOPTION.md#select-and-record-the-source)), commit
 the application's Cargo lockfile for reproducible dependencies, and review the
 [changelog](../CHANGELOG.md) and the
-[0.6.0 migration for errors, network callers and publication](FINAL_CONSOLIDATION_MIGRATION.md)
+[0.6.0 migration for errors, network callers and publication](archive/FINAL_CONSOLIDATION_MIGRATION.md)
 before updating the pin.
 
 ### Typed schema errors
@@ -444,5 +444,5 @@ Its displayed text is unchanged, and its source retains the typed
 `#[non_exhaustive]`, so matches need a wildcard; it also has
 `UnsupportedBranch` and a `Checkpoint` wrapper for container and frame
 failures inside a snapshot. See the
-[final migration](FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
+[final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
 Parquet columns and existing main counters are unchanged.

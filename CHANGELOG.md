@@ -168,8 +168,8 @@ is a minor version bump. It also turns the `vrfkit` crate into a library with
 a public Rust reader API. Read the two migration guides before updating a
 consumer or a strict output validator:
 
-- [Output counters and the Reader API](docs/PHASE_C_MIGRATION.md)
-- [Error, network and publication changes](docs/FINAL_CONSOLIDATION_MIGRATION.md)
+- [Output counters and the Reader API](docs/archive/PHASE_C_MIGRATION.md)
+- [Error, network and publication changes](docs/archive/FINAL_CONSOLIDATION_MIGRATION.md)
 
 The Windows CLI is still the only packaged distribution. Rust consumers pin a
 source revision such as the `v0.6.0` tag; the Python tools are source-only.
@@ -255,7 +255,7 @@ Rust API:
   [CLI input](docs/CLI_INPUT_STREAMING.md).
 - The 12.05 `Clay_PC_C.FocusProjectiles` array route: exact child rows before
   the unchanged raw parent, on that build only; see
-  [the route](docs/PHASE_C_FOCUS_PROJECTILES.md).
+  [the route](docs/archive/PHASE_C_FOCUS_PROJECTILES.md).
 - `tools/export_jsonl.py`: selected Parquet columns to schema-described JSONL;
   see [JSONL](docs/JSONL.md).
 - `tools/benchmark_resources.py`: paired export comparisons with CPU, RSS and

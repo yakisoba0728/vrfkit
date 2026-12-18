@@ -33,7 +33,7 @@ input/decode errors from the application's callback error. `ReplayError` is
 `#[non_exhaustive]`, so a match needs a fallback arm; the
 [Rust API section](FINAL_CONSOLIDATION_MIGRATION.md#rust-api) of the other
 guide lists its variants. Existing extensible public event and summary types
-are non-exhaustive as well; downstream matches need a fallback arm. The [Rust API contract](RUST_API.md) specifies ordering and
+are non-exhaustive as well; downstream matches need a fallback arm. The [Rust API contract](../RUST_API.md) specifies ordering and
 error precedence. CLI `export --checkpoints` retains its separate snapshot
 tables and main-pass error precedence.
 
@@ -69,7 +69,7 @@ the movement server tick or a native Event's timestamp.
 
 The existing `native_event` and `round_phase_event` helpers remain useful on
 their own. The new timeline does not join deaths to accounts, assign kill
-credit or reconstruct a full match. See [Gameplay API](GAMEPLAY_API.md) for
+credit or reconstruct a full match. See [Gameplay API](../GAMEPLAY_API.md) for
 the exact identities, lifecycle rules and result types.
 
 ```bash
@@ -99,7 +99,7 @@ and caller-retained output are extra; it is not a process-memory limit.
 Allocation is incremental and allocation refusal becomes an I/O error.
 No temporary file is created. Timeouts and cancellation belong in the input
 wrapper because callbacks cannot interrupt the initial buffering phase.
-See [the complete bounded-input contract](RUST_API.md#nonseekable-input-with-an-explicit-byte-cap).
+See [the complete bounded-input contract](../RUST_API.md#nonseekable-input-with-an-explicit-byte-cap).
 
 ```bash
 cargo +1.86.0 run -p vrfkit --no-default-features --locked \
@@ -108,7 +108,7 @@ cargo +1.86.0 run -p vrfkit --no-default-features --locked \
 
 ## Export and counter migration
 
-The earlier [native movement-component migration](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)
+The earlier [native movement-component migration](../NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)
 replaces the old tail/trailer interpretation with nine native counters. Keep
 all nine in CLI/manifest quality checks. 0.6.0 additionally requires these
 sink counters in main and checkpoint data, including their zero values:
@@ -143,7 +143,7 @@ schema/output-matched baseline and retain all equality gates.
   values into new ones.
 - [ ] Accept the FocusProjectiles child rows and the three FocusProjectiles
   counters, and the other new keys and summary items listed in the
-  [changelog](../CHANGELOG.md).
+  [changelog](../../CHANGELOG.md).
 - [ ] Review source API consumers for checkpoint events and errors, schema
   limits, timeline ordering and explicit bounded-input caps.
 - [ ] Re-export a baseline with the 0.6.0 executable before comparing against

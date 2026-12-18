@@ -26,7 +26,7 @@ and `docs/DATA.md`) is newer than the README's summary.
 | [`GAMEPLAY_API.md`](GAMEPLAY_API.md) | Optional `vrfkit::gameplay` projections: round starts, deaths, spike events, identity timeline |
 | [`JSONL.md`](JSONL.md) | `tools/export_jsonl.py`: schema header, exact integer tokens, binary and null encodings |
 | [`CLI_INPUT_STREAMING.md`](CLI_INPUT_STREAMING.md) | How `inspect`, `validate`, `export` and `diag` read a replay file |
-| [`READER_INPUT_STREAMING.md`](READER_INPUT_STREAMING.md) | How `read_path` reads container chunks from a file, with the design and measurements |
+| [`READER_INPUT_STREAMING.md`](archive/READER_INPUT_STREAMING.md) | How `read_path` reads container chunks from a file, with the design and measurements |
 | [`SCHEMA_LIMITS.md`](SCHEMA_LIMITS.md) | Group and field-slot budgets that reject excess schema declarations |
 | [`MOVEMENT_PROVENANCE.md`](MOVEMENT_PROVENANCE.md) | Per-sample wire and transport context returned with decoded movement |
 | [`KILL_OBSERVATIONS.md`](KILL_OBSERVATIONS.md) | `KillData` array rows and the kill ledger |
@@ -43,7 +43,7 @@ and `docs/DATA.md`) is newer than the README's summary.
 | [`GAS_AND_PATCHVOLUME_INVESTIGATION.md`](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `AbilitiesAndBuffs` FastArray windows and what remains unverified |
 | [`GROUND_VOLUMES.md`](GROUND_VOLUMES.md) | `GroundVolumeComponent` cells and the tool that decodes them |
 | [`LEGACY_BUILD_SUPPORT.md`](LEGACY_BUILD_SUPPORT.md) | Builds 11.06 through 13.00: transforms, vectors and measured array routes |
-| [`PHASE_C_FOCUS_PROJECTILES.md`](PHASE_C_FOCUS_PROJECTILES.md) | The `FocusProjectiles` array route: what it accepts, emits and counts |
+| [`PHASE_C_FOCUS_PROJECTILES.md`](archive/PHASE_C_FOCUS_PROJECTILES.md) | The `FocusProjectiles` array route: what it accepts, emits and counts |
 
 ## Verification and benchmarks
 
@@ -63,8 +63,8 @@ are in [`CHANGELOG.md`](../CHANGELOG.md).
 
 | Document | What it covers |
 |---|---|
-| [`PHASE_C_MIGRATION.md`](PHASE_C_MIGRATION.md) | 0.6.0: output counters and the Reader API |
-| [`FINAL_CONSOLIDATION_MIGRATION.md`](FINAL_CONSOLIDATION_MIGRATION.md) | 0.6.0: errors, network callers and publication |
+| [`PHASE_C_MIGRATION.md`](archive/PHASE_C_MIGRATION.md) | 0.6.0: output counters and the Reader API |
+| [`FINAL_CONSOLIDATION_MIGRATION.md`](archive/FINAL_CONSOLIDATION_MIGRATION.md) | 0.6.0: errors, network callers and publication |
 
 ## Upstream audits and review records
 
@@ -73,8 +73,8 @@ claim that the current tree still matches it.
 
 | Document | What it covers |
 |---|---|
-| [`UPSTREAM_AUDIT_2026_10.md`](UPSTREAM_AUDIT_2026_10.md) | ValorantReplayParser delta audit, 2026-10-30 |
-| [`UPSTREAM_AUDIT_2026_11.md`](UPSTREAM_AUDIT_2026_11.md) | Continuation of the October audit, 2026-11-09 |
-| [`UPSTREAM_AUDIT_2026_11_16.md`](UPSTREAM_AUDIT_2026_11_16.md) | Audit through upstream `fbf24b6`, 2026-11-16 |
-| [`UPSTREAM_AUDIT_2026_12.md`](UPSTREAM_AUDIT_2026_12.md) | Upstream changes through 2026-12-13 and their vrfkit coverage |
-| [`CODE_REVIEW.md`](CODE_REVIEW.md) | The 2026-10-16 pre-fix review (F01--F14) and its resolution ledger |
+| [`UPSTREAM_AUDIT_2026_10.md`](archive/UPSTREAM_AUDIT_2026_10.md) | ValorantReplayParser delta audit, 2026-10-30 |
+| [`UPSTREAM_AUDIT_2026_11.md`](archive/UPSTREAM_AUDIT_2026_11.md) | Continuation of the October audit, 2026-11-09 |
+| [`UPSTREAM_AUDIT_2026_11_16.md`](archive/UPSTREAM_AUDIT_2026_11_16.md) | Audit through upstream `fbf24b6`, 2026-11-16 |
+| [`UPSTREAM_AUDIT_2026_12.md`](archive/UPSTREAM_AUDIT_2026_12.md) | Upstream changes through 2026-12-13 and their vrfkit coverage |
+| [`CODE_REVIEW.md`](archive/CODE_REVIEW.md) | The 2026-10-16 pre-fix review (F01--F14) and its resolution ledger |

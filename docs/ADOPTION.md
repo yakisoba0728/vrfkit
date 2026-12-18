@@ -7,8 +7,8 @@ preservation policy; they expose different output and ownership contracts.
 
 This guide describes release 0.8.2. For changes since 0.7.0,
 read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
-the [output counter and Reader API migration](PHASE_C_MIGRATION.md) and the
-[error, network and publication changes](FINAL_CONSOLIDATION_MIGRATION.md).
+the [output counter and Reader API migration](archive/PHASE_C_MIGRATION.md) and the
+[error, network and publication changes](archive/FINAL_CONSOLIDATION_MIGRATION.md).
 The crates are not published to crates.io, so a dependency is always an exact
 source revision: [Select and record the source](#select-and-record-the-source)
 and [Rust without Parquet](#rust-without-parquet) below are the canonical
@@ -148,7 +148,7 @@ separate evidence. The [Rust contract](RUST_API.md#scope-and-quality) explains
 those distinctions and [schema budgets](RUST_API.md#resource-limits).
 
 Before adopting a new source revision, review the
-[0.6.0 migration guide](PHASE_C_MIGRATION.md). It covers
+[0.6.0 migration guide](archive/PHASE_C_MIGRATION.md). It covers
 checkpoint opt-in behavior, identity ordering, explicit input caps and the
 required counter/output changes.
 

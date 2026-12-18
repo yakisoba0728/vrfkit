@@ -31,7 +31,7 @@ In the table, "every route" means the eight routes other than
 `FocusProjectiles`. That ninth route, `Clay_PC_C.FocusProjectiles`, is
 admitted on 12.05 only and was added after these measurements, so no row
 count below includes it; its evidence is in
-[the FocusProjectiles route](PHASE_C_FOCUS_PROJECTILES.md).
+[the FocusProjectiles route](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 | Build | Replays | Admitted routes | Main rows added (typed) | Checkpoint rows added (typed) |
 |---|---:|---|---:|---:|

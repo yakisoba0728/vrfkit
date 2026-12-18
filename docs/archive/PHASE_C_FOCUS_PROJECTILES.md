@@ -1,6 +1,6 @@
 # 0.6.0: the 12.05 FocusProjectiles array route
 
-The route first shipped for 12.05. The [13.11 integration run](BUILD_VERIFICATION.md#1311-integration-run)
+The route first shipped for 12.05. The [13.11 integration run](../BUILD_VERIFICATION.md#1311-integration-run)
 extends it to 13.11. This page states what the route accepts, what it emits, which counters
 report it, and the evidence behind it.
 

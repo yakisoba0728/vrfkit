@@ -137,7 +137,7 @@ local replays (27 on 13.10, one on 13.09 and one on 13.08), and on the three
 pinned public 12.10/12.11/13.00 replays. The local run scores
 **13,579,265/13,579,265** main blocks, walks **396** checkpoint chunks, and
 has zero array errors, truncations or leaf decode errors. The executable is
-unchanged at completion. The [machine-readable record](../tools/fixtures/upstream_audit_2026_11_16.json)
+unchanged at completion. The [machine-readable record](../../tools/fixtures/upstream_audit_2026_11_16.json)
 pins the Rust source digest, executable SHA-256, replay hashes and counts.
 
 An independent Python parent-array walk matches **3,372,901** emitted leaf

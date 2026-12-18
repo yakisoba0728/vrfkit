@@ -5,10 +5,10 @@ reference export lacks.
 
 ## Recorded review findings
 
-[Pre-fix code review findings](CODE_REVIEW.md) preserves the fourteen findings
+[Pre-fix code review findings](archive/CODE_REVIEW.md) preserves the fourteen findings
 from the 2026-10-16 review, with synthetic reproductions, observed behavior,
 fix acceptance criteria and the separate GitHub Issue/PR snapshot.
-Its [resolution ledger](CODE_REVIEW.md#resolution-ledger) records the F01--F14
+Its [resolution ledger](archive/CODE_REVIEW.md#resolution-ledger) records the F01--F14
 working-tree fixes, the separate Windows CI reader-lifetime fix, failing-before
 regressions, integrated checks and the remaining Windows/private-corpus limits.
 
@@ -35,7 +35,7 @@ regressions, integrated checks and the remaining Windows/private-corpus limits.
   projectile needs its table `Skip` retyped with its 13.01 successor.
 - Extend `Clay_PC_C.FocusProjectiles` only when additional build-specific
   evidence supports it. 0.6.0 added the exact
-  [12.05 measured route](PHASE_C_FOCUS_PROJECTILES.md), preserving raw parents
+  [12.05 measured route](archive/PHASE_C_FOCUS_PROJECTILES.md), preserving raw parents
   and accepting the proved empty-array zero trailer. The earlier broad audit
   found 24,409 of 25,197 main payloads parsed exactly and all 12,837 elements
   resolved to Raze actors; the other 788 carried an empty-array zero trailer.

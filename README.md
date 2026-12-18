@@ -40,8 +40,8 @@ derives analytical views.
 
 **Upgrading:** release notes are in [`CHANGELOG.md`](CHANGELOG.md). Moving from
 0.5.x or earlier (0.6.0 changed manifest counters, summary lines and the Rust
-API) also needs the [output counter and Reader API migration](docs/PHASE_C_MIGRATION.md)
-and the [error, network and publication changes](docs/FINAL_CONSOLIDATION_MIGRATION.md).
+API) also needs the [output counter and Reader API migration](docs/archive/PHASE_C_MIGRATION.md)
+and the [error, network and publication changes](docs/archive/FINAL_CONSOLIDATION_MIGRATION.md).
 0.7.0 made two more Rust enums `#[non_exhaustive]`.
 
 ## Table of contents
@@ -141,7 +141,7 @@ round starts, deaths and spike events, plus observed round-phase fields. They
 run only when called. A separate `MainIdentityTimeline` resolves proven body
 relationships and movement transport windows while retaining missing and
 ambiguous evidence. Native Event actor GUIDs are not automatically joined to
-accounts or kill credit. See the [migration guide](docs/PHASE_C_MIGRATION.md)
+accounts or kill credit. See the [migration guide](docs/archive/PHASE_C_MIGRATION.md)
 for lifecycle rules and the explicit-cap stdin example.
 
 ## Why this exists
@@ -322,7 +322,7 @@ replays with 100% byte-identical Parquet output; see
 decoder/tool hardening, streaming `inspect`/`diag`, and Windows CPU/RSS
 benchmark telemetry.
 The [changelog](CHANGELOG.md) and
-[migration guide](docs/PHASE_C_MIGRATION.md) describe the API and output
+[migration guide](docs/archive/PHASE_C_MIGRATION.md) describe the API and output
 changes.
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
@@ -565,10 +565,10 @@ vrfkit is derived from [ValorantReplayParser](https://github.com/michel-giehl/Va
 
 | Upstream through | Audit |
 |---|---|
-| [`09a8e1e`](https://github.com/michel-giehl/ValorantReplayParser/commit/09a8e1e1d81c48840b8810f523f1595e539b7d55) (2026-10-27) | [`docs/UPSTREAM_AUDIT_2026_10.md`](docs/UPSTREAM_AUDIT_2026_10.md) |
-| [`400f729`](https://github.com/michel-giehl/ValorantReplayParser/commit/400f7295964a7f6486378eac6decda3cefe42acb) (2026-11-07) | [`docs/UPSTREAM_AUDIT_2026_11.md`](docs/UPSTREAM_AUDIT_2026_11.md) |
-| [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/commit/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8) (2026-11-11) | [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/UPSTREAM_AUDIT_2026_11_16.md) |
-| [`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186) (through 2026-12-13) | [`docs/UPSTREAM_AUDIT_2026_12.md`](docs/UPSTREAM_AUDIT_2026_12.md) |
+| [`09a8e1e`](https://github.com/michel-giehl/ValorantReplayParser/commit/09a8e1e1d81c48840b8810f523f1595e539b7d55) (2026-10-27) | [`docs/UPSTREAM_AUDIT_2026_10.md`](docs/archive/UPSTREAM_AUDIT_2026_10.md) |
+| [`400f729`](https://github.com/michel-giehl/ValorantReplayParser/commit/400f7295964a7f6486378eac6decda3cefe42acb) (2026-11-07) | [`docs/UPSTREAM_AUDIT_2026_11.md`](docs/archive/UPSTREAM_AUDIT_2026_11.md) |
+| [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/commit/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8) (2026-11-11) | [`docs/UPSTREAM_AUDIT_2026_11_16.md`](docs/archive/UPSTREAM_AUDIT_2026_11_16.md) |
+| [`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186) (through 2026-12-13) | [`docs/UPSTREAM_AUDIT_2026_12.md`](docs/archive/UPSTREAM_AUDIT_2026_12.md) |
 
 The [13.11 integration](docs/BUILD_VERIFICATION.md#1311-integration-run)
 covers the global transform and five published test cases through `3e46cfa`,

@@ -2,7 +2,7 @@
 
 `vrfkit validate`, `export`, `inspect` and `diag` read container chunks from
 read-only file handles. They share the file input source of
-`ReplayReader::read_path` ([Reader file input](READER_INPUT_STREAMING.md)),
+`ReplayReader::read_path` ([Reader file input](archive/READER_INPUT_STREAMING.md)),
 along with the existing decode pass. They do not retain an owned copy of the
 complete replay. `inspect` reads only the preamble and each chunk header and
 seeks over every body. `diag` reads the Event and Checkpoint bodies it walks on
@@ -30,7 +30,7 @@ snapshot. Main data, checkpoint identity and output ordering are unchanged.
 Moving the CLI to file input left native counters, Parquet schemas and
 manifest semantics unchanged. The 12.05 Clay FocusProjectiles route and its
 required counters, a separate 0.6.0 change, do change output; see
-[the output migration](PHASE_C_MIGRATION.md#export-and-counter-migration).
+[the output migration](archive/PHASE_C_MIGRATION.md#export-and-counter-migration).
 `source_size_bytes` is the input file's observed length, including skipped
 payloads. `validate` still counts checkpoints as skipped and its verdict
 covers the main ReplayData stream only. Reader checkpoint callbacks and
