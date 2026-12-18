@@ -1239,6 +1239,9 @@ This measures value presence, not semantic understanding or block preservation.
 | `minimap.py` | Minimap projection (`project`, crossed axes: u from `pos_y`, v from `pos_x`) and park-slot mask (`parked`, on both x and z), importable. As a command, `--export <dir> --maps <valorant-api /v1/maps JSON>` prints the share of live movement rows inside [0,1]짼 and the u/v range, and exits 1 for a map the file lacks or leaves at zero, or a share below 99%. The constants file is the user's; nothing in the repo carries it. See [DATA.md](DATA.md#minimap-projection). |
 | `extract_damage_events.py` | Derives a `damage_events.parquet` view -- one row per `MulticastNotifyDamage_{Point,Base}` invocation: time, victim actor, class and (for a `SpawnedCharacter` pawn) subject, damager subject from `DamagerPlayerState`, weapon class and name, origin/impact/direction, dealt/taken/falloff, bone, regional damage, killed, wallbang. The victim is the row's actor, not the `Character` parameter (0 on a kill against utility); the `NetTimestamp`/`RespawnNumber` sentinels and GUID 0 are null. Invocations sharing a bunch split on a repeated parameter (counted). Killing blows on a player body must pair one to one with `characterDeath`, or the run exits 1 and writes nothing. |
 | `extract_rounds.py` | Derives a `rounds.parquet` view -- one row per played round: reset, round start, buy phase end (`buy_end_ms`, the `CastTime` epoch), the unnamed post-round phase and the side switch from the `MulticastSetPhase` RPC, each checked against the named RPC of its frame (a difference exits 1 and writes nothing); `round_number` from `roundStarted`; winner, role, result and attacker team from `RoundResults` by `RoundNumber`; plant/defuse/explode times and the replicated plant site. A surrender pads `RoundResults` with awarded rounds, which are counted, never rows. A missing phase stays null. |
+| `extract_economy.py` | Derives `economy.json` -- one snapshot per player and round from the `RoundInfos` windows of `OwnerExclusivePlayerInfo` (read from the exporter's child rows and, independently, from the raw window; the two must agree or the run exits 1) joined to the player's money, plus the purchase log of every `PurchasedItemComponent` actor with buyer, item and transaction source. A member that is not on the wire is null; every count prints, including zeros. Streams `fields.parquet` in batches. |
+| `extract_ability_stats.py` | Derives `ability_stats.json` -- Riot's per-cast utility table (`AbilityCastsThisRound` of `Comp_AbilityStatisticsReplicator_C`): player, slot, round, cast time and location, effects with their statistic, value and affected targets, and the effect locations decoded from the raw window. Replays the array's delta writes per component and cuts nested arrays to the lengths the windows declare. A build without the component yields no casts and says so. |
+| `extract_player_profiles.py` | Derives `player_profiles.json` -- per player the manifest loadout (opaque asset ids), competitive tier, crosshair profile, ultimate points and activations, ping, spectated players and callout regions, plus every force-module apply/remove with module and source named through net_guids, and the server frame-time distribution (min/median/p99/max; typed value or the 32 raw bits as a float). Null where a build does not replicate a member. |
 | `extract_round_rewards.py` | Derives a `round_rewards.parquet` view -- one row per `TrackedRewards` element life per player: reward name, grant strategy, source, instances and the nine `Rewards` windows read as little-endian int32 from the parent array window (index 1 is `credits`). Each `EndOfRoundBeforeRewardsMoney` write is checked against the player's next `Money`; every round end lands in one printed category, zeros included. More than 1% unexplained, or a child `Rewards` row that differs from its parent leaf, exits 1 and writes nothing. |
 
 ```bash
@@ -1252,6 +1255,9 @@ python tools/extract_section_observations.py --export <export-directory> --out s
 python tools/section_timeline.py --export <export-directory> --out timeline.json
 python tools/extract_ability_lifecycle.py --export <export-directory> --out ability-lifecycle.json
 python tools/extract_rounds.py --export <export-directory> --out rounds.parquet
+python tools/extract_economy.py --export <export-directory> --out economy.json
+python tools/extract_ability_stats.py --export <export-directory> --out ability_stats.json
+python tools/extract_player_profiles.py --export <export-directory> --out player_profiles.json
 python tools/extract_damage_events.py --export <export-directory> --out damage_events.parquet
 python tools/extract_active_effects.py --export <export-directory> --out active_effects.parquet --tracks actor_tracks.parquet
 python tools/minimap.py --export <export-directory> --maps maps.json
@@ -1293,7 +1299,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-981 Rust tests (Windows), 980 Rust tests (non-Windows), and 1535 Python tests.
+981 Rust tests (Windows), 980 Rust tests (non-Windows), and 1622 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

@@ -166,6 +166,27 @@ class FastArrayTests(TempDirTestCase):
                                          else "unvalidated_checkpoint_route")
                         self.assertIsNone(record["structure"])
 
+    def test_13_08_to_china_13_11_decode_on_every_measured_route_and_stream(self):
+        """Each build had cnc_h1 and chained_cnc_h1 windows, chained ones in
+        the checkpoint stream too, all structurally exact (0 rejections)."""
+        raw, count = payload([1, 3], [(5, [(0, b"\x96\xab")])])
+        late = [f"++Ares-Core+release-{v}" for v in ("13.08", "13.09", "13.10", "13.11", "china-13.11")]
+        for route, stream in (("cnc_h1", "fields"), ("chained_cnc_h1", "fields"),
+                              ("chained_cnc_h1", "checkpoint_fields")):
+            identity = CNC_H1 if route == "cnc_h1" else CHAINED
+            for build in late:
+                with self.subTest(route=route, stream=stream, build=build):
+                    row = {"group_path": identity[0], "field_name": identity[1], "handle": 1,
+                           "raw_bits": raw, "bit_count": count}
+                    self.assertEqual(fast.observation(row, 3, stream, build)["status"],
+                                     "structural_exact")
+        row = {"group_path": CNC_H1[0], "field_name": CNC_H1[1], "handle": 1,
+               "raw_bits": raw, "bit_count": count}
+        self.assertEqual(fast.observation(row, 3, "checkpoint_fields", late[0])["status"],
+                         "unvalidated_checkpoint_route")
+        self.assertEqual(fast.observation(row, 3, "fields", "++Ares-Core+release-13.07")["status"],
+                         "unvalidated_build")
+
     def test_unmeasured_builds_are_rejected_with_raw_bits_kept(self):
         # A body that decodes exactly: only the build can reject it.
         raw, count = payload([1, 3], [(5, [(0, b"\x96\xab")])])

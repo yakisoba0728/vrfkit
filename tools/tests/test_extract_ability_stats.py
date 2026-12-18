@@ -1,0 +1,290 @@
+"""`extract_ability_stats.py`: casts replayed from AbilityCastsThisRound child rows and windows."""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import FIELD_SCHEMA, array, field_row
+import extract_ability_stats as ability
+
+HANDLES = {"Effects": 13, "AffectedTargetsArray": 18}
+LOCATIONS_ARRAY, LOCATIONS_ELEMENT = 9, 10
+GUID = "0123456789ABCDEF0123456789ABCDEF"
+PLAYER_1 = "11111111-1111-5111-8111-111111111111"
+PLAYER_2 = "22222222-2222-5222-8222-222222222222"
+#: component actor, then the player-state actors the targets point at
+COMP_1, COMP_2 = 300, 301
+PS = {10: "subject-a", 20: "subject-b"}
+
+
+def child(index, member, effect=None, target=None):
+    """The exported name of one changed member."""
+    path = f"AbilityCastsThisRound[{index}]."
+    if effect is not None:
+        path += f"Effects[{effect}]."
+    if target is not None:
+        path += f"AffectedTargetsArray[{target}]."
+    return f"{path}{member}_7_{GUID}"
+
+
+def row(t, packet, actor, name, **kw):
+    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, group_path=ability.GROUP,
+                     field_name=name, **kw)
+
+
+def window(t, packet, actor, elements=(), count=None):
+    """The raw AbilityCastsThisRound array: `elements` are (index, leaves)."""
+    bits, bit_count = array(list(elements) if count is None else
+                            [*elements, (count - 1, [])])
+    return row(t, packet, actor, ability.ARRAY, handle=2, bit_count=bit_count, raw_bits=bits)
+
+
+def effects_leaf(*effects):
+    """An outer Effects leaf holding `effects`: [(index, [target counts per AffectedTargetsArray])]."""
+    elements = []
+    for index, targets in effects:
+        leaves = []
+        if targets is not None:
+            bits, count = array([(i, []) for i in range(targets)])
+            leaves.append((HANDLES["AffectedTargetsArray"], count, bits))
+        elements.append((index, leaves))
+    bits, count = array(elements)
+    return HANDLES["Effects"], count, bits
+
+
+def cast_rows(t, packet, actor, index, player=PLAYER_1, slot=3, rnd=1, phase=4, cast_time=2.5,
+              location="(1.0,2.0,3.0)", destroyed=0):
+    return [row(t, packet, actor, child(index, "Player"), value_str=player),
+            row(t, packet, actor, child(index, "Slot"), value_i64=slot),
+            row(t, packet, actor, child(index, "Round"), value_i64=rnd),
+            row(t, packet, actor, child(index, "RoundPhase"), value_i64=phase),
+            row(t, packet, actor, child(index, "CastTime"), value_f64=cast_time),
+            row(t, packet, actor, child(index, "CastLocation"), value_str=location),
+            row(t, packet, actor, child(index, "DestroyedCount"), value_i64=destroyed)]
+
+
+def effect_rows(t, packet, actor, index, effect=0, stat=7, name="EnemiesBlocked", value=2.0, time=3.0):
+    return [row(t, packet, actor, child(index, "Statistic", effect), value_i64=stat),
+            row(t, packet, actor, child(index, "LocalizedStat", effect), value_str=name),
+            row(t, packet, actor, child(index, "Value", effect), value_f64=value),
+            row(t, packet, actor, child(index, "Time", effect), value_f64=time)]
+
+
+def target_rows(t, packet, actor, index, effect, target, player_state, value):
+    return [row(t, packet, actor, child(index, "AffectedPlayer", effect, target), value_i64=player_state),
+            row(t, packet, actor, child(index, "Value", effect, target), value_f64=value)]
+
+
+def locations_rows(t, packet, actor, index, *points, width=192):
+    """The raw EffectLocations window of one cast."""
+    leaves = [(i, [(LOCATIONS_ELEMENT, width, b"".join(struct.pack("<d", v) for v in p))])
+              for i, p in enumerate(points)]
+    bits, count = array(leaves)
+    return [row(t, packet, actor, child(index, "EffectLocations"), handle=LOCATIONS_ARRAY,
+                bit_count=count, raw_bits=bits)]
+
+
+class AbilityFixture(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self.root / "export"
+        self.export.mkdir()
+
+    def write(self, rows, *, declared=True, players=None):
+        ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
+        pq.write_table(pa.Table.from_pylist(ordered, schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        fields = ([{"handle": h, "name": n, "compatible_checksum": 1} for n, h in HANDLES.items()]
+                  + [{"handle": h, "name": "EffectLocations", "compatible_checksum": 1}
+                     for h in (LOCATIONS_ARRAY, LOCATIONS_ELEMENT)]) if declared else []
+        manifest = {"replay_build": "++Ares-Core+release-test",
+                    "net_field_export_groups": [{"path": ability.GROUP, "fields": fields}],
+                    "players": [{"actor_net_guid": guid, "subject": subject}
+                                for guid, subject in (PS if players is None else players).items()]}
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return self.export
+
+    def build(self, rows, **kw):
+        return ability.build(self.write(rows, **kw))
+
+
+class CastTests(AbilityFixture):
+    def full_cast(self, t=100, packet=1, actor=COMP_1, index=0, **kw):
+        return [*cast_rows(t, packet, actor, index, **kw),
+                *effect_rows(t, packet, actor, index),
+                *target_rows(t, packet, actor, index, 0, 0, 10, 1.0),
+                *target_rows(t, packet, actor, index, 0, 1, 20, 1.0),
+                *locations_rows(t, packet, actor, index, (10.0, 20.0, 30.0), (11.5, 21.5, 31.5)),
+                window(t, packet, actor, [(index, [effects_leaf((0, 2))])])]
+
+    def test_a_cast_carries_its_effects_targets_and_locations(self):
+        document = self.build(self.full_cast())
+        (cast,) = document["casts"]
+        self.assertEqual((cast["player_uuid"], cast["slot"], cast["round"], cast["round_phase"],
+                          cast["cast_time"], cast["destroyed_count"]), (PLAYER_1, 3, 1, 4, 2.5, 0))
+        self.assertEqual((cast["cast_x"], cast["cast_y"], cast["cast_z"]), (1.0, 2.0, 3.0))
+        self.assertEqual(cast["effect_locations"], [{"x": 10.0, "y": 20.0, "z": 30.0},
+                                                    {"x": 11.5, "y": 21.5, "z": 31.5}])
+        (effect,) = cast["effects"]
+        self.assertEqual((effect["statistic"], effect["localized_stat"], effect["value"], effect["time"]),
+                         (7, "EnemiesBlocked", 2.0, 3.0))
+        self.assertEqual([(t["player_state_net_guid"], t["subject"], t["value"])
+                          for t in effect["affected_targets"]], [(10, "subject-a", 1.0), (20, "subject-b", 1.0)])
+        self.assertEqual(document["summary"], {
+            "casts": 1, "effects": 1, "affected_targets": 2, "effect_locations": 2, "players": 1,
+            "effects_by_localized_stat": {"EnemiesBlocked": 1}})
+        self.assertEqual(document["counts"]["array windows that did not parse"], 0)
+        self.assertEqual(document["counts"]["EffectLocations windows"], 1)
+
+    def test_a_target_the_manifest_cannot_name_has_no_subject_and_is_counted(self):
+        document = self.build(self.full_cast(), players={10: "subject-a"})
+        subjects = [t["subject"] for t in document["casts"][0]["effects"][0]["affected_targets"]]
+        self.assertEqual(subjects, ["subject-a", None])
+        self.assertEqual(document["counts"]["affected players without a subject"], 1)
+        self.assertEqual(document["counts"]["player ids not in the manifest"], 1)
+
+    def test_a_later_state_of_the_same_cast_keeps_the_effects_added_after_it(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [])]),
+                *effect_rows(900, 2, COMP_1, 0, value=4.0),
+                window(900, 2, COMP_1, [(0, [effects_leaf((0, None))])])]
+        document = self.build(rows)
+        (cast,) = document["casts"]
+        self.assertEqual([e["value"] for e in cast["effects"]], [4.0])
+        self.assertEqual((cast["first_seen_ms"], cast["last_seen_ms"]), (100, 900))
+
+    def test_a_shrinking_array_drops_the_stale_nested_entries(self):
+        """Targets are cut to the count the Effects window declares, then effects to its capacity."""
+        rows = [*self.full_cast(100, 1),
+                *effect_rows(500, 2, COMP_1, 0, effect=1, name="Kills", value=1.0),
+                window(500, 2, COMP_1, [(0, [effects_leaf((0, 2), (1, None))])]),
+                window(900, 3, COMP_1, [(0, [effects_leaf((0, 1))])])]
+        document = self.build(rows)
+        (cast,) = document["casts"]
+        self.assertEqual(len(cast["effects"]), 1)
+        self.assertEqual(len(cast["effects"][0]["affected_targets"]), 1)
+
+    def test_the_final_state_of_a_cast_replaces_the_one_with_more_targets(self):
+        rows = [*self.full_cast(100, 1), window(900, 3, COMP_1, [(0, [effects_leaf((0, 1))])])]
+        (cast,) = self.build(rows)["casts"]
+        self.assertEqual(len(cast["effects"][0]["affected_targets"]), 1)
+        self.assertEqual(cast["last_seen_ms"], 900)
+
+    def test_a_cleared_array_does_not_erase_casts_already_seen(self):
+        rows = [*self.full_cast(100, 1), window(900, 2, COMP_1, [])]
+        document = self.build(rows)
+        self.assertEqual(len(document["casts"]), 1)
+
+    def test_an_element_shifted_down_is_read_through_the_members_that_changed(self):
+        """Index 0 is re-sent with a new slot and time only: the unchanged members stand."""
+        rows = [*cast_rows(100, 1, COMP_1, 0), *cast_rows(100, 1, COMP_1, 1, slot=5, cast_time=1.0),
+                window(100, 1, COMP_1, [(0, []), (1, [])]),
+                row(900, 2, COMP_1, child(0, "Slot"), value_i64=5),
+                row(900, 2, COMP_1, child(0, "CastTime"), value_f64=1.0),
+                window(900, 2, COMP_1, [(0, [])])]
+        document = self.build(rows)
+        keys = sorted((c["slot"], c["cast_time"]) for c in document["casts"])
+        self.assertEqual(keys, [(3, 2.5), (5, 1.0)])
+        self.assertTrue(all(c["player_uuid"] == PLAYER_1 for c in document["casts"]))
+
+    def test_two_components_with_the_same_indexes_stay_apart(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0, player=PLAYER_1), window(100, 1, COMP_1, [(0, [])]),
+                *cast_rows(100, 2, COMP_2, 0, player=PLAYER_2, slot=4), window(100, 2, COMP_2, [(0, [])])]
+        document = self.build(rows)
+        self.assertEqual(sorted((c["component_actor_net_guid"], c["player_uuid"]) for c in document["casts"]),
+                         [(COMP_1, PLAYER_1), (COMP_2, PLAYER_2)])
+
+    def test_identical_casts_in_one_array_stay_two_casts(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0), *cast_rows(100, 1, COMP_1, 1),
+                *effect_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [effects_leaf((0, None))]), (1, [])])]
+        document = self.build(rows)
+        self.assertEqual(sorted(len(c["effects"]) for c in document["casts"]), [0, 1])
+        self.assertEqual(document["counts"]["casts that share an identity with an older cast"], 1)
+
+    def test_an_element_missing_its_identity_is_counted_and_not_emitted(self):
+        rows = [row(100, 1, COMP_1, child(0, "Slot"), value_i64=3), window(100, 1, COMP_1, [(0, [])])]
+        document = self.build(rows)
+        self.assertEqual(document["casts"], [])
+        self.assertEqual(document["counts"]["elements without an identity"], 1)
+
+    def test_a_member_the_tool_does_not_know_is_counted_not_dropped_silently(self):
+        rows = [*self.full_cast(), row(100, 1, COMP_1, child(0, "Mystery"), value_i64=1)]
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["unrecognised member rows"], 1)
+        self.assertEqual(len(document["casts"]), 1)
+
+    def test_a_window_that_does_not_parse_is_counted(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0),
+                row(100, 1, COMP_1, ability.ARRAY, handle=2, bit_count=3, raw_bits=b"\x07")]
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["array windows that did not parse"], 1)
+
+    def test_an_effect_location_that_is_not_a_vector_is_counted_not_decoded(self):
+        rows = [*cast_rows(100, 1, COMP_1, 0),
+                *locations_rows(100, 1, COMP_1, 0, (1.0, 2.0, 3.0), width=64),
+                window(100, 1, COMP_1, [(0, [])])]
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["EffectLocations windows that did not decode"], 1)
+        self.assertEqual(document["casts"][0]["effect_locations"], [None])  # a visible absence
+
+    def test_a_build_without_the_component_gives_no_casts_and_says_so(self):
+        document = self.build([], declared=False)
+        self.assertEqual((document["casts"], document["summary"]["casts"]), ([], 0))
+        self.assertEqual(document["counts"]["exports whose build declares no ability statistics component"], 1)
+
+    def test_rows_without_a_declaration_fail_the_run(self):
+        with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
+            self.build(self.full_cast(), declared=False)
+
+    def test_a_partial_declaration_fails_the_run(self):
+        export = self.write(self.full_cast())
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"][0]["fields"] = [
+            f for f in manifest["net_field_export_groups"][0]["fields"] if f["name"] != "Effects"]
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "declares 0 Effects handles"):
+            ability.build(export)
+
+    def test_a_row_for_another_group_is_ignored(self):
+        other = field_row(time_ms=100, packet_id=1, actor_net_guid=COMP_1, group_path="/Game/Other",
+                          field_name=child(0, "Slot"), value_i64=9)
+        document = self.build([*self.full_cast(), other])
+        self.assertEqual([c["slot"] for c in document["casts"]], [3])
+
+
+class CliTests(AbilityFixture):
+    def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
+        self.write([*cast_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [])])])
+        out = self.root / "ability_stats.json"
+        code, stdout, _ = run_cli(ability.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema_version"], ability.SCHEMA_VERSION)
+        self.assertEqual(list(document["counts"]), list(ability.COUNT_KEYS))
+        for key in ability.COUNT_KEYS:
+            self.assertIn(f"  {key}: ", stdout)
+        self.assertIn("1 cast(s) by 1 player(s): 0 effect(s)", stdout)
+        first = out.read_bytes()
+        run_cli(ability.main, "--export", self.export, "--out", out)
+        self.assertEqual(out.read_bytes(), first)
+
+    def test_a_failing_build_exits_one_and_writes_nothing(self):
+        self.write([*cast_rows(100, 1, COMP_1, 0)], declared=False)
+        out = self.root / "ability_stats.json"
+        code, stdout, stderr = run_cli(ability.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("declares no Comp_AbilityStatisticsReplicator_C group", stderr)
+        self.assertFalse(out.exists())
+
+    def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
+        self.write([*cast_rows(100, 1, COMP_1, 0)])
+        for target in (Path(ability.__file__), self.export / "fields.parquet"):
+            with self.subTest(target=target.name):
+                before = target.read_bytes()
+                code, stdout, stderr = run_cli(ability.main, "--export", self.export, "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("output aliases an input or implementation file", stderr)
+                self.assertEqual(target.read_bytes(), before)

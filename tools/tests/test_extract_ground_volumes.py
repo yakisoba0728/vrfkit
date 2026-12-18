@@ -523,6 +523,55 @@ class RouteTests(unittest.TestCase):
                 self.assertIsNotNone(record["raw_bits_hex"])
 
 
+class LateBuildTests(unittest.TestCase):
+    """13.08-13.11 and china-13.11: accepted only where windows were measured."""
+
+    record = RouteTests.record
+
+    BARE = ("13.08", "13.10", "13.11", "china-13.11")
+    DECLARED = ("13.10", "china-13.11")
+    UNMEASURED = (("bare_patch_volume", "13.09"), ("declared_class", "13.08"),
+                  ("declared_class", "13.09"), ("declared_class", "13.11"))
+
+    def window(self, route, version):
+        extra = {"group_path": gv.CLASS_GROUP} if route == "declared_class" else {}
+        return self.record(build=f"++Ares-Core+release-{version}", **extra)
+
+    def test_a_measured_build_decodes_on_its_route(self):
+        cases = [("bare_patch_volume", v) for v in self.BARE] + [("declared_class", v) for v in self.DECLARED]
+        for route, version in cases:
+            with self.subTest(route=route, build=version):
+                record, items, _ = self.window(route, version)
+                self.assertEqual((record["status"], record["route"], len(items)),
+                                 ("decoded_exact", route, 1))
+
+    def test_a_build_with_no_measured_window_on_a_route_rejects_loudly(self):
+        for route, version in self.UNMEASURED:
+            with self.subTest(route=route, build=version):
+                record, items, _ = self.window(route, version)
+                self.assertEqual((record["status"], items), ("unvalidated_build", []))
+                self.assertIsNotNone(record["raw_bits_hex"])
+
+    def test_the_tables_agree_with_this_test(self):
+        """A build added to the tool without a measured window here fails."""
+        late = {f"++Ares-Core+release-{v}" for v in (*self.BARE, "13.09")}
+        self.assertEqual(gv.ACCEPTED_BUILDS[("bare_patch_volume", "fields")] & late,
+                         {f"++Ares-Core+release-{v}" for v in self.BARE})
+        self.assertEqual(gv.ACCEPTED_BUILDS[("declared_class", "fields")] & late,
+                         {f"++Ares-Core+release-{v}" for v in self.DECLARED})
+
+    def test_status_enumerators_are_still_named_for_13_06_only(self):
+        """A checksum does not encode enumerator values: 13.08+ declare the
+        same Status identity but nothing measured names its values there."""
+        for build in ("13.08", "13.10", "13.11", "china-13.11"):
+            with self.subTest(build=build):
+                self.assertEqual(
+                    gv.status_label(f"++Ares-Core+release-{build}", gv.STATUS_IDENTITY, 1),
+                    (None, "status_unnamed_declaration"))
+        self.assertEqual(gv.status_label(gv.STATUS_NAMES_BUILD, gv.STATUS_IDENTITY, 1),
+                         ("PartiallyOutside", "status_named"))
+
+
 class CliTests(TempDirTestCase):
     def test_items_windows_and_receipt(self):
         root = self.tmp()

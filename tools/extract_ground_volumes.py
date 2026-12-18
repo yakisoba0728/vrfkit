@@ -66,9 +66,11 @@ ACCEPTED_BUILDS = {
     ("bare_patch_volume", "fields"): _builds(
         "11.06", "11.07", "11.08", "11.09", "11.10", "11.11",
         "12.00", "12.01", "12.02", "12.03", "12.04", "12.05", "12.06", "12.07",
-        "12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06"),
+        "12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06", "13.08", "13.10", "13.11",
+        "china-13.11"),
     ("bare_patch_volume", "checkpoint_fields"): frozenset(),
-    ("declared_class", "fields"): _builds("12.09", "13.01", "13.02", "13.04", "13.05"),
+    ("declared_class", "fields"): _builds("12.09", "13.01", "13.02", "13.04", "13.05", "13.10",
+                                          "china-13.11"),
     ("declared_class", "checkpoint_fields"): frozenset(),
 }
 COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",

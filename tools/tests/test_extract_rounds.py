@@ -211,3 +211,197 @@ class ExtractRoundsTests(TempDirTestCase):
             self.assertIn(f"  {key}: ", stdout)
         self.assertIn("  non-null: round_ordinal 2, round_number 2, reset_ms 2", stdout)
         self.assertEqual(self.run_main(self.export / "fields.parquet")[0], 1)
+
+
+class BombColumnsTests(TempDirTestCase):
+    """The plant, defuse and ceremony columns, from a hand-made full export."""
+
+    SITE_A, SITE_B, CEREMONY_ACTOR = 1573, 1591, 54
+
+    def setUp(self):
+        self.export = self.tmp() / "export"
+        self.export.mkdir()
+
+    def write(self, fields, events=(), *, net_guids=None, actors=None):
+        """`fields` are (time, packet, actor, name, value_i64, value_str)."""
+        phases = [(t, 1, 1, name, value, text) for t, name, value, text in
+                  [*phase_rows(1000), *phase_rows(2000)]]
+        rows = sorted([*phases, *fields], key=lambda r: r[0])
+        pq.write_table(pa.table({
+            "time_ms": pa.array([r[0] for r in rows], pa.uint32()),
+            "packet_id": pa.array([r[1] for r in rows], pa.uint32()),
+            "actor_net_guid": pa.array([r[2] for r in rows], pa.uint32()),
+            "field_name": pa.array([r[3] for r in rows], pa.string()).dictionary_encode(),
+            "value_i64": pa.array([r[4] for r in rows], pa.int64()),
+            "value_str": pa.array([r[5] for r in rows], pa.string())}),
+            self.export / "fields.parquet")
+        pq.write_table(pa.table({
+            "group": pa.array([e[0] for e in events], pa.string()),
+            "time1": pa.array([e[1] for e in events], pa.uint32()),
+            "word0": pa.array([e[2] for e in events], pa.uint32())}), self.export / "events.parquet")
+        guids = {self.SITE_A: "BombDestination_A3", self.SITE_B: "BombDestination_B3"}
+        pq.write_table(pa.table({
+            "net_guid": pa.array(list(guids if net_guids is None else net_guids), pa.uint32()),
+            "path": pa.array(list((guids if net_guids is None else net_guids).values()), pa.string())
+            .dictionary_encode()}), self.export / "net_guids.parquet")
+        classes = {self.CEREMONY_ACTOR: "/Game/Ceremonies/DefaultCeremony.DefaultCeremony_C",
+                   306: "/Game/Ceremonies/ClutchCeremony.ClutchCeremony_C"}
+        classes = classes if actors is None else actors
+        pq.write_table(pa.table({
+            "actor_net_guid": pa.array(list(classes), pa.uint32()),
+            "class_path": pa.array(list(classes.values()), pa.string()).dictionary_encode()}),
+            self.export / "actors.parquet")
+
+    @staticmethod
+    def plant(t, site_actor, where, *, planter=1220, rpc_site=None, packet=100):
+        """The frame of a plant: the site actor's effects, then the RPC."""
+        text = "(%s,%s,%s)" % where
+        rows = [(t, packet, site_actor, "MulticastActivateBombSiteEffects.BombLocation", None, text),
+                (t, packet + 5, 46, "BombPlantedRPC.PlantLocation", None, text),
+                (t, packet + 5, 46, "BombPlantedRPC.BombPlanter", planter, None)]
+        if rpc_site is not None:
+            rows.append((t, packet + 5, 46, "BombPlantedRPC.PlantSite", rpc_site, None))
+        return rows
+
+    EVENTS = [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeDefused", 1700, None),
+              ("roundStarted", 2010, 1), ("spikePlanted", 2300, None)]
+
+    def test_site_a_is_named_by_its_actor_though_no_site_value_is_sent(self):
+        """Site A is enum 0, which delta compression never replicates."""
+        self.write([*self.plant(1300, self.SITE_A, (1.5, -2.5, 3.0)),
+                    *self.plant(2300, self.SITE_B, (4.0, 5.0, 6.0), rpc_site=1, packet=300),
+                    (2300, 310, 77, "PlantedAtSite", 1, None)], self.EVENTS)
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual([r["plant_site"] for r in rows], [0, 1])
+        self.assertEqual([(r["plant_x"], r["plant_y"], r["plant_z"]) for r in rows],
+                         [(1.5, -2.5, 3.0), (4.0, 5.0, 6.0)])
+        self.assertEqual([r["planter_guid"] for r in rows], [1220, 1220])
+        self.assertEqual(counts["plant_site from BombDestination"], 2)
+        self.assertEqual(counts["plants without a plant_site"], 0)
+
+    def test_the_site_falls_back_to_the_value_a_plant_replicates(self):
+        """An actor the export never named still leaves the replicated site."""
+        self.write([*self.plant(1300, 9999, (1.0, 2.0, 3.0), rpc_site=2),
+                    (1300, 110, 77, "PlantedAtSite", 2, None)], self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual((problems, rows[0]["plant_site"]), ([], 2))
+        self.assertEqual(counts["BombLocation rows on an unnamed actor"], 1)
+        self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
+        # With the actor unnamed and no value sent the plant has no site: counted.
+        self.write(self.plant(1300, 9999, (1.0, 2.0, 3.0)), self.EVENTS[:2])
+        rows, counts, _ = rounds.build(self.export)
+        self.assertIsNone(rows[0]["plant_site"])
+        self.assertEqual(counts["plants without a plant_site"], 1)
+
+    def test_sources_that_name_different_sites_fail_the_run(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=1)], self.EVENTS[:2])
+        code, _, stderr = run_cli(rounds.main, "--export", self.export, "--out",
+                                  self.export.parent / "rounds.parquet")
+        self.assertEqual(code, 1)
+        self.assertIn("plant site sources disagree in round 0", stderr)
+        self.assertFalse((self.export.parent / "rounds.parquet").exists())
+
+    def test_locations_that_differ_fail_the_run(self):
+        rows = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0))
+        rows[1] = (1300, 105, 46, "BombPlantedRPC.PlantLocation", None, "(1.0,2.0,3.5)")
+        self.write(rows, self.EVENTS[:2])
+        _, counts, problems = rounds.build(self.export)
+        self.assertEqual(counts["plant location sources disagree"], 1)
+        self.assertEqual(len(problems), 1)
+
+    def test_a_second_plant_in_a_round_leaves_its_site_null_and_counted(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    *self.plant(1400, self.SITE_B, (4.0, 5.0, 6.0), packet=200)], self.EVENTS[:2])
+        rows, counts, _ = rounds.build(self.export)
+        self.assertEqual((rows[0]["plant_site"], rows[0]["plant_x"]), (None, None))
+        self.assertEqual(counts["site_effects repeated in a round (left null)"], 1)
+
+    def test_attempts_taps_half_and_defuser_come_from_their_rpc_and_state(self):
+        fields = [
+            *self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+            (1100, 10, 46, "BombPlantStartRPC.Planter", None, None),  # a tap that never planted
+            (1110, 11, 46, "BombPlantCancelRPC", None, None),
+            (1200, 20, 46, "BombPlantStartRPC.Planter", None, None),
+            (1200, 20, 46, "BombPlantStartRPC.PlantSite", None, None),  # one RPC, two rows
+            (1400, 30, 88, "BombDefuseState", 1, None), (1400, 30, 88, "CurrentDefuser", 770, None),
+            (1450, 31, 88, "BombDefuseState", 0, None), (1450, 31, 88, "CurrentDefuser", 0, None),
+            (1500, 32, 88, "BombDefuseState", 1, None), (1500, 32, 88, "CurrentDefuser", 578, None),
+            (1600, 33, 88, "CurrentDefuseSection", 1, None),
+            (1700, 34, 88, "BombDefuseState", 2, None), (1700, 34, 88, "CurrentDefuseSection", 2, None),
+            *self.plant(2300, self.SITE_B, (4.0, 5.0, 6.0), packet=300)]
+        self.write(fields, self.EVENTS)
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        first, second = rows
+        self.assertEqual((first["plant_attempts"], second["plant_attempts"]), (2, 0))
+        self.assertEqual((first["defuse_taps"], second["defuse_taps"]), (2, 0))
+        self.assertEqual((first["defuse_reached_half"], second["defuse_reached_half"]), (True, False))
+        self.assertEqual((first["defuser_guid"], second["defuser_guid"]), (578, None))
+        self.assertEqual(counts["BombPlantStartRPC invocations"], 2)
+
+    def test_a_defuser_is_named_only_on_a_defused_round(self):
+        """A defuse that was abandoned names nobody."""
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1400, 30, 88, "BombDefuseState", 1, None), (1400, 30, 88, "CurrentDefuser", 770, None)],
+                   [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeExploded", 1900, None)])
+        rows, _, _ = rounds.build(self.export)
+        self.assertEqual((rows[0]["defuse_taps"], rows[0]["defuser_guid"]), (1, None))
+
+    def test_a_count_is_null_when_the_replay_never_replicates_its_field(self):
+        self.write(self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)), self.EVENTS[:2])
+        rows, _, _ = rounds.build(self.export)
+        self.assertEqual([(r["plant_attempts"], r["defuse_taps"], r["defuse_reached_half"],
+                           r["ultimates_used"]) for r in rows], [(None,) * 4] * 2)
+
+    def test_ultimates_and_the_ceremony_are_filed_by_round(self):
+        fields = [(1500, 50, 46, "ChosenCeremonyForRound", 306, None),
+                  (2000, 51, 46, "ChosenCeremonyForRound", 0, None),
+                  (2600, 52, 46, "ChosenCeremonyForRound", 54, None)]
+        self.write(fields, [*self.EVENTS[:1], ("characterUltimateUsed", 1200, None),
+                            ("characterUltimateUsed", 1300, None), ("roundStarted", 2010, 1),
+                            ("switchTeams", 1500, 0)])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["ceremony"], r["ultimates_used"]) for r in rows],
+                         [("ClutchCeremony_C", 2), ("DefaultCeremony_C", 0)])
+        self.assertEqual((counts["switchTeams events"], counts["switchTeams events on a side-switch round"]),
+                         (1, 0))
+
+    def test_a_ceremony_actor_the_export_does_not_know_is_counted(self):
+        self.write([(1500, 50, 46, "ChosenCeremonyForRound", 4242, None)], self.EVENTS[:1], actors={})
+        rows, counts, _ = rounds.build(self.export)
+        self.assertEqual((rows[0]["ceremony"], counts["ceremony GUIDs without a class"]), (None, 1))
+
+    def test_team_results_must_repeat_the_winner(self):
+        winner = result_rows(1500, 0, "Blue", "defender", "defuse")
+        teams = [(1500, "RoundResults[0].TeamResults[0].TeamName", None, "Blue"),
+                 (1500, "RoundResults[0].TeamResults[0].TeamRole", None, "defender"),
+                 (1500, "RoundResults[0].TeamResults[1].TeamName", None, "Red"),
+                 (1500, "RoundResults[0].TeamResults[1].TeamRole", None, "attacker"),
+                 (1500, "RoundResults[0].TeamResults[1].TeamOutcome", 2, None)]
+        pq.write_table(pa.table({
+            "time_ms": pa.array([r[0] for r in [*phase_rows(1000), *winner, *teams]], pa.uint32()),
+            "field_name": pa.array([r[1] for r in [*phase_rows(1000), *winner, *teams]],
+                                   pa.string()).dictionary_encode(),
+            "value_i64": pa.array([r[2] for r in [*phase_rows(1000), *winner, *teams]], pa.int64()),
+            "value_str": pa.array([r[3] for r in [*phase_rows(1000), *winner, *teams]], pa.string())}),
+            self.export / "fields.parquet")
+        pq.write_table(pa.table({"group": pa.array(["roundStarted"], pa.string()),
+                                 "time1": pa.array([1010], pa.uint32()),
+                                 "word0": pa.array([0], pa.uint32())}), self.export / "events.parquet")
+        _, counts, problems = rounds.build(self.export)
+        self.assertEqual((problems, counts["TeamResults entries"],
+                          counts["TeamResults disagreeing with the winner"]), ([], 2, 0))
+        # Swap the roles: Blue now claims to be the attacker it did not win as.
+        teams[1] = (1500, "RoundResults[0].TeamResults[0].TeamRole", None, "attacker")
+        teams[3] = (1500, "RoundResults[0].TeamResults[1].TeamRole", None, "defender")
+        fields = [*phase_rows(1000), *winner, *teams]
+        pq.write_table(pa.table({
+            "time_ms": pa.array([r[0] for r in fields], pa.uint32()),
+            "field_name": pa.array([r[1] for r in fields], pa.string()).dictionary_encode(),
+            "value_i64": pa.array([r[2] for r in fields], pa.int64()),
+            "value_str": pa.array([r[3] for r in fields], pa.string())}), self.export / "fields.parquet")
+        _, counts, problems = rounds.build(self.export)
+        self.assertEqual(counts["TeamResults disagreeing with the winner"], 2)
+        self.assertEqual(len(problems), 2)

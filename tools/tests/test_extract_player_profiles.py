@@ -1,0 +1,265 @@
+"""`extract_player_profiles.py`: loadouts, tiers, crosshairs, callouts, force modules, frame times."""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import FIELD_SCHEMA, field_row
+import extract_player_profiles as profiles
+
+PS = profiles.PLAYER_STATE
+CALLOUT = "/Script/ShooterGame.CalloutRegionTrackingComponent"
+FORCE = "/Script/ShooterGame.ForceModuleManagerComponent_ClassNetCache"
+GAME_STATE = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache"
+#: player state, pawn
+A = {"ps": 10, "pawn": 100, "subject": "subject-a"}
+B = {"ps": 20, "pawn": 200, "subject": "subject-b"}
+LOADOUT = {"subject": "subject-a", "characterId": "char-1", "loadout": {
+    "sprays": {"spraySelections": [{"assetId": "S1"}]},
+    "expressions": {"aESSelections": [{"assetId": "E1", "typeId": "T1"}]},
+    "items": {"I1": {"iD": "I1", "typeId": "IT", "sockets": {
+        "SK": {"iD": "SK", "item": {"iD": "SKI", "typeId": "SKT"}}}}},
+    "dynamicOptions": {}}}
+
+
+def row(t, packet, actor, group, name, **kw):
+    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, group_path=group,
+                     field_name=name, **kw)
+
+
+def float32(value):
+    return struct.pack("<f", value)
+
+
+class ProfileFixture(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self.root / "export"
+        self.export.mkdir()
+
+    def base_rows(self):
+        return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
+                for p in (A, B)]
+
+    def write(self, rows, *, game_specific=None, net_guids=None, actors=None):
+        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
+                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        names = {7001: "/Game/Force/ForceModule_Tag_Heavy_C", 7002: "/Game/Force/DeathForceModule_C"} \
+            if net_guids is None else net_guids
+        pq.write_table(pa.table({"net_guid": pa.array(list(names), pa.uint32()),
+                                 "path": list(names.values())}), self.export / "net_guids.parquet")
+        actors = {8001: "/Game/Weapons/Vandal.Vandal_C"} if actors is None else actors
+        pq.write_table(pa.table({"actor_net_guid": pa.array(list(actors), pa.uint32()),
+                                 "class_path": list(actors.values())}), self.export / "actors.parquet")
+        data = [json.dumps({"serializedVersion": 1}), json.dumps({"playerLoadouts": [LOADOUT]})] \
+            if game_specific is None else game_specific
+        manifest = {"replay_build": "++Ares-Core+release-test", "game_specific_data": data,
+                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
+                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
+                                for p in (A, B)]}
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return self.export
+
+    def build(self, rows, **kw):
+        return profiles.build(self.write([*self.base_rows(), *rows], **kw))
+
+    def player(self, document, subject):
+        return next(p for p in document["players"] if p["subject"] == subject)
+
+
+class PlayerStateTests(ProfileFixture):
+    def test_a_loadout_is_joined_by_subject_with_opaque_ids_only(self):
+        document = self.build([])
+        loadout = self.player(document, "subject-a")["loadout"]
+        self.assertEqual(loadout["character_id"], "char-1")
+        self.assertEqual(loadout["expressions"], [{"asset_id": "E1", "type_id": "T1"}])
+        self.assertEqual(loadout["items"], [{"id": "I1", "type_id": "IT", "sockets": [
+            {"socket_id": "SK", "item_id": "SKI", "item_type_id": "SKT"}]}])
+        self.assertIsNone(self.player(document, "subject-b")["loadout"])
+        counts = document["counts"]
+        self.assertEqual((counts["game_specific_data entries"], counts["loadouts"],
+                          counts["manifest players without a loadout"]), (2, 1, 1))
+
+    def test_a_game_specific_entry_that_is_not_json_is_counted_and_the_rest_still_read(self):
+        document = self.build([], game_specific=["{not json", json.dumps({"playerLoadouts": [LOADOUT]})])
+        self.assertEqual(document["counts"]["game_specific_data entries that did not parse"], 1)
+        self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
+    def test_a_loadout_for_a_player_the_manifest_lacks_is_counted(self):
+        stranger = {**LOADOUT, "subject": "subject-z"}
+        document = self.build([], game_specific=[json.dumps({"playerLoadouts": [LOADOUT, stranger]})])
+        self.assertEqual(document["counts"]["loadouts of players not in the manifest"], 1)
+
+    def test_tier_crosshair_ultimate_and_ping_come_from_the_player_state(self):
+        rows = [row(10, 2, A["ps"], PS, "CompetitiveTier", value_i64=8),
+                row(10, 2, A["ps"], PS, "Opacity", value_f64=0.75),
+                row(11, 3, A["ps"], PS, "Opacity", value_f64=0.5),
+                row(10, 2, A["ps"], PS, "bHasOutline", value_bool=True),
+                row(10, 2, A["ps"], PS, "NumUltimatePoints", value_i64=3),
+                row(20, 4, A["ps"], PS, "NumUltimatePoints", value_i64=0),
+                row(20, 4, A["ps"], PS, "TotalAcquiredUltimatePoints", value_i64=7),
+                row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
+                row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
+                row(31, 6, A["ps"], PS, "bUltimateActive", value_bool=False),
+                row(32, 7, A["ps"], PS, "bUltimateActive", value_bool=True),
+                *[row(40 + i, 10 + i, A["ps"], PS, "Ping", value_i64=v) for i, v in enumerate((30, 50, 40))]]
+        a = self.player(self.build(rows), "subject-a")
+        self.assertEqual(a["competitive_tier"], 8)
+        self.assertEqual((a["crosshair"]["Opacity"], a["crosshair"]["bHasOutline"]), (0.5, True))
+        self.assertEqual(a["ultimate"], {"points_peak": 3, "points_last": 0, "total_acquired_last": 7,
+                                         "activations": 2})
+        self.assertEqual(a["ping_ms"], {"count": 3, "min": 30, "median": 40, "p99": 50, "max": 50})
+
+    def test_a_member_never_replicated_is_null_not_zero(self):
+        b = self.player(self.build([]), "subject-b")
+        self.assertIsNone(b["competitive_tier"])
+        self.assertIsNone(b["ping_ms"])
+        self.assertTrue(all(v is None for v in b["crosshair"].values()))
+        self.assertIsNone(b["ultimate"]["points_peak"])
+        self.assertEqual(b["ultimate"]["activations"], 0)
+
+    def test_an_untyped_one_bit_member_is_read_from_the_bit_and_counted(self):
+        rows = [row(10, 2, A["ps"], PS, "bUseCustomColor", bit_count=1, raw_bits=b"\x01"),
+                row(10, 2, B["ps"], PS, "bUseCustomColor", bit_count=1, raw_bits=b"\x00")]
+        document = self.build(rows)
+        self.assertIs(self.player(document, "subject-a")["crosshair"]["bUseCustomColor"], True)
+        self.assertIs(self.player(document, "subject-b")["crosshair"]["bUseCustomColor"], False)
+        self.assertEqual(document["counts"]["untyped one-bit rows read from the bit"], 2)
+
+    def test_a_row_with_no_value_is_counted_and_leaves_the_member_null(self):
+        rows = [row(10, 2, A["ps"], PS, "Opacity", bit_count=32, raw_bits=float32(1.0))]
+        document = self.build(rows)
+        self.assertIsNone(self.player(document, "subject-a")["crosshair"]["Opacity"])
+        self.assertEqual(document["counts"]["rows with no usable value"], 1)
+
+    def test_spectating_counts_switches_and_names_the_targets(self):
+        rows = [row(10 + i, 2 + i, A["ps"], PS, "SpectatedPlayer", value_i64=v)
+                for i, v in enumerate((0, 20, 20, 10, 0, 20))]
+        a = self.player(self.build(rows), "subject-a")
+        self.assertEqual(a["spectating"], {"switches": 3, "subjects": {"subject-a": 1, "subject-b": 3}})
+
+    def test_the_swiftplay_player_state_group_is_read_like_the_bomb_one(self):
+        swiftplay = profiles.PLAYER_STATE_GROUPS[1]
+        rows = [row(10, 2, A["ps"], swiftplay, "CompetitiveTier", value_i64=11),
+                row(10, 2, A["ps"], swiftplay, "Ping", value_i64=20)]
+        a = self.player(self.build(rows), "subject-a")
+        self.assertEqual((a["competitive_tier"], a["ping_ms"]["count"]), (11, 1))
+
+    def test_a_player_state_the_manifest_lacks_is_counted_not_attributed(self):
+        rows = [row(10, 2, 999, PS, "Ping", value_i64=5)]
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["player state rows of players not in the manifest"], 1)
+        self.assertEqual([p["ping_ms"] for p in document["players"]], [None, None])
+
+
+class ServerAndWorldTests(ProfileFixture):
+    def frame(self, t, packet, **kw):
+        return row(t, packet, 5, GAME_STATE, profiles.FRAME_TIME, **kw)
+
+    def test_the_frame_time_is_read_typed_or_from_32_raw_bits(self):
+        rows = [self.frame(10, 2, value_f64=8.0),
+                self.frame(11, 3, bit_count=32, raw_bits=float32(10.0)),
+                self.frame(12, 4, bit_count=32, raw_bits=float32(100.0)),
+                self.frame(13, 5, bit_count=32, raw_bits=float32(9.0))]
+        document = self.build(rows)
+        self.assertEqual(document["summary"]["server_frame_time_ms"],
+                         {"count": 4, "min": 8.0, "median": 9.5, "p99": 100.0, "max": 100.0})
+        counts = document["counts"]
+        self.assertEqual((counts["frame times typed"], counts["frame times read from 32 raw bits"],
+                          counts["frame times unreadable"]), (1, 3, 0))
+
+    def test_a_frame_time_that_is_neither_typed_nor_32_bits_is_unreadable_not_guessed(self):
+        rows = [self.frame(10, 2, bit_count=16, raw_bits=b"\x00\x00"),
+                self.frame(11, 3, bit_count=32, raw_bits=float32(float("inf")))]
+        document = self.build(rows)
+        self.assertIsNone(document["summary"]["server_frame_time_ms"])
+        self.assertEqual((document["counts"]["frame times unreadable"],
+                          document["counts"]["frame times not finite"]), (1, 1))
+
+    def test_p99_is_the_nearest_rank_of_a_hundred_values(self):
+        rows = [self.frame(10 + i, 2 + i, value_f64=float(i + 1)) for i in range(100)]
+        stats = self.build(rows)["summary"]["server_frame_time_ms"]
+        self.assertEqual((stats["p99"], stats["median"], stats["max"]), (99.0, 50.5, 100.0))
+
+    def test_callouts_are_attributed_to_the_pawn_and_other_actors_are_counted(self):
+        rows = [row(10 + i, 2 + i, A["pawn"], CALLOUT, "CurrentRegion", value_i64=v)
+                for i, v in enumerate((5, 5, 6, 5))]
+        rows.append(row(20, 9, 8001, CALLOUT, "CurrentRegion", value_i64=5))
+        document = self.build(rows)
+        self.assertEqual(self.player(document, "subject-a")["callout_regions"],
+                         {"transitions": 3, "distinct": 2, "visits": {5: 3, 6: 1}})
+        self.assertEqual(document["counts"]["callout rows"], 5)
+        self.assertEqual(document["counts"]["callout rows of actors that are not a player body"], 1)
+
+    def apply(self, t, packet, character=A["pawn"], module=7001, source=None, **kw):
+        rows = [row(t, packet, 6, FORCE, profiles.APPLY + "Character", value_i64=character),
+                row(t, packet, 6, FORCE, profiles.APPLY + "Module", value_i64=module),
+                row(t, packet, 6, FORCE, profiles.APPLY + "ModuleType", value_i64=0),
+                row(t, packet, 6, FORCE, profiles.APPLY + "HandleNumber", value_i64=packet),
+                row(t, packet, 6, FORCE, profiles.APPLY + "SourceLocation", value_str="(1,2,3)")]
+        if source is not None:
+            rows.append(row(t, packet, 6, FORCE, profiles.APPLY + "Source", value_i64=source))
+        if kw.get("duration") is not None:
+            rows.append(row(t, packet, 6, FORCE, profiles.APPLY + "Duration", value_f64=kw["duration"]))
+        return rows
+
+    def test_a_force_module_apply_names_module_source_and_player(self):
+        rows = [*self.apply(10, 2, source=8001, duration=1.5), *self.apply(20, 3, module=7002)]
+        document = self.build(rows)
+        first, second = document["force_modules"]
+        self.assertEqual((first["module"], first["source"], first["subject"], first["duration"]),
+                         ("ForceModule_Tag_Heavy_C", "Vandal_C", "subject-a", 1.5))
+        self.assertEqual((first["source_x"], first["source_y"], first["source_z"]), (1.0, 2.0, 3.0))
+        self.assertEqual((second["module"], second["source"], second["duration"]),
+                         ("DeathForceModule_C", None, None))
+        self.assertEqual(document["summary"]["force_modules_by_module"],
+                         {"DeathForceModule_C": 1, "ForceModule_Tag_Heavy_C": 1})
+        self.assertEqual(document["counts"]["force module applies with an unnamed module"], 0)
+
+    def test_an_apply_whose_module_cannot_be_named_is_counted_not_dropped(self):
+        document = self.build(self.apply(10, 2, module=9999, source=9998))
+        (apply,) = document["force_modules"]
+        self.assertIsNone(apply["module"])
+        counts = document["counts"]
+        self.assertEqual((counts["force module applies"], counts["force module applies with an unnamed module"],
+                          counts["force module applies with an unnamed source"]), (1, 1, 1))
+
+    def test_removes_are_counted_by_module_type(self):
+        rows = [row(10 + i, 2 + i, 6, FORCE, profiles.REMOVE + "ModuleType", value_i64=t)
+                for i, t in enumerate((1, 1, 2))]
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["force module removes"], 3)
+        self.assertEqual(document["summary"]["force_module_removes_by_type"], {1: 2, 2: 1})
+
+
+class CliTests(ProfileFixture):
+    def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
+        self.write(self.base_rows())
+        out = self.root / "player_profiles.json"
+        code, stdout, _ = run_cli(profiles.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema_version"], profiles.SCHEMA_VERSION)
+        self.assertEqual(list(document["counts"]), list(profiles.COUNT_KEYS))
+        for key in profiles.COUNT_KEYS:
+            self.assertIn(f"  {key}: ", stdout)
+        self.assertIn("2 player(s): 1 loadout(s)", stdout)
+        first = out.read_bytes()
+        run_cli(profiles.main, "--export", self.export, "--out", out)
+        self.assertEqual(out.read_bytes(), first)
+
+    def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
+        self.write(self.base_rows())
+        for target in (Path(profiles.__file__), self.export / "fields.parquet",
+                       self.export / "manifest.json"):
+            with self.subTest(target=target.name):
+                before = target.read_bytes()
+                code, stdout, stderr = run_cli(profiles.main, "--export", self.export, "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("output aliases an input or implementation file", stderr)
+                self.assertEqual(target.read_bytes(), before)
