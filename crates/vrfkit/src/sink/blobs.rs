@@ -89,6 +89,12 @@ const LEAF_RULES: &[LeafRule] = {
         (SelectedV2, 6, Some("EquippableSkinChromaDataAsset"), Some(3_166_589_204), Field(ObjectNetGuid), NoneOrSame, &[]),
         (SelectedV2, 7, Some("EquippableCharmDataAsset"), Some(3_345_806_642), Field(ObjectNetGuid), NoneOrSame, &[]),
         (SelectedV2, 8, Some("EquippableCharmLevelDataAsset"), Some(1_087_985_310), Field(ObjectNetGuid), NoneOrSame, &[]),
+        // The four words of an `FGuid`. Declared `int32`: the four checksums imply
+        // one parent seed only under the int32 spelling (uint32 implies four).
+        (SelectedV2, 9, Some("A"), Some(3_055_317_389), Field(Int32), NoneOrSame, &[32]),
+        (SelectedV2, 10, Some("B"), Some(3_032_643_242), Field(Int32), NoneOrSame, &[32]),
+        (SelectedV2, 11, Some("C"), Some(3_044_510_647), Field(Int32), NoneOrSame, &[32]),
+        (SelectedV2, 12, Some("D"), Some(2_977_855_716), Field(Int32), NoneOrSame, &[32]),
         (SelectedV2, 13, Some("EquippableAttachments"), Some(3_137_596_882), Nested, NoEntry, &[]),
         (KillData, 3, Some("Victim"), Some(3_990_035_472), Field(ObjectNetGuid), NoneOrSame, &[]),
         (KillData, 4, Some("KillingEquippableClass"), Some(2_071_131_011), Field(ObjectNetGuid), NoneOrSame, &[]),
@@ -296,6 +302,96 @@ fn decode_nested(
             return None;
         }
         members.push((leaf, columns));
+    }
+    Some(members)
+}
+
+/// The declared identity of `AbilityCastsThisRound`'s `EffectLocations` array
+/// and its element, one Blueprint property GUID apart from every other name:
+/// the array at handle 9, its `FVector` element at handle 10.
+const EFFECT_LOCATIONS_ARRAY: (u32, u32) = (9, 4_177_120_669);
+/// The measured identity of `MeasuredArrayRoute::AbilityEffectLocations`: the
+/// replicating component group, the one declared array name and its checksum.
+/// `tools/check_entry_survival.py` reads this triple.
+const ABILITY_EFFECT_LOCATIONS_ROUTE: (&str, &str, u32) = (
+    "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C",
+    "EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2",
+    4_177_120_669,
+);
+const EFFECT_LOCATIONS_ELEMENT: (u32, u32) = (10, 157_437_919);
+
+/// Whether the replay declares `EffectLocations` as measured: both handles
+/// carry the one measured `EffectLocations_<n>_<GUID>` name at its checksums.
+fn effect_locations_declared(names: &[Option<&str>], checksums: &[Option<u32>]) -> bool {
+    let (array, element) = (EFFECT_LOCATIONS_ARRAY, EFFECT_LOCATIONS_ELEMENT);
+    let name = declared_at(names, array.0);
+    name == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.1)
+        && declared_at(names, element.0) == name
+        && declared_at(checksums, array.0) == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.2)
+        && array.1 == ABILITY_EFFECT_LOCATIONS_ROUTE.2
+        && declared_at(checksums, element.0) == Some(element.1)
+}
+
+/// The `FVector` elements of one cast's `EffectLocations` container, all or
+/// nothing: the strict preflight, a clean exact walk, and every element a
+/// finite 192-bit window at the element handle with a unique index. A window
+/// refused after a clean walk counts once in `failures`; each member's path is
+/// rewritten to `[index]`. An empty delta carrying one extra zero IntPacked
+/// after its index terminator is spared as in `active_blind_array_bits`,
+/// counted in `trailers`, and yields no members.
+fn decode_effect_locations(
+    container: &FlattenedField,
+    names: &[Option<&str>],
+    array: &mut ArrayDecodeStats,
+    failures: &mut u64,
+    trailers: &mut u64,
+) -> Option<Vec<(FlattenedField, DecodedColumns)>> {
+    let (raw, bit_count) = (&container.raw_bits, container.bit_count);
+    if active_blind_array_bits(raw, bit_count) != bit_count {
+        *trailers += 1;
+        return Some(Vec::new());
+    }
+    if !strict_nested_array_preflight(raw, bit_count, &[EFFECT_LOCATIONS_ELEMENT.0]) {
+        array.errors += 1;
+        return None;
+    }
+    let mut walk = ArrayDecodeStats::default();
+    let flattened = vrf_decode::decode_struct_array_exact(raw, bit_count, names, &mut walk);
+    array.merge_from(&walk);
+    if !walk.is_clean() {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut members = Vec::with_capacity(flattened.len());
+    for mut member in flattened {
+        let index = member
+            .path
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .and_then(|(index, _)| index.parse::<u32>().ok());
+        let finite = member.raw_bits.chunks_exact(8).all(|chunk| {
+            f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")).is_finite()
+        });
+        let (Some(index), true) = (index, finite) else {
+            *failures += 1;
+            return None;
+        };
+        if member.handle != EFFECT_LOCATIONS_ELEMENT.0
+            || member.bit_count != 192
+            || !seen.insert(index)
+        {
+            *failures += 1;
+            return None;
+        }
+        let columns = decode_leaf_with_stats(
+            FieldType::VectorDouble,
+            &member.raw_bits,
+            member.bit_count,
+            failures,
+        );
+        columns.3.as_ref()?;
+        member.path = format!("[{index}]");
+        members.push((member, columns));
     }
     Some(members)
 }
@@ -690,10 +786,14 @@ impl ExportSink<'_> {
         // the declared name: an ordinary field's resolution order minus the
         // checksum-keyed steps (scoped types, checksum fallback), which type
         // none of the untyped array leaves measured.
+        let effect_locations = kind == ArrayKind::AbilityCasts
+            && self.admits(MeasuredArrayRoute::AbilityEffectLocations)
+            && effect_locations_declared(&names, &checksums);
         let group_path = &*self.current_group_path;
-        let (array, leaf_errors) = (
+        let (array, leaf_errors, location_trailers) = (
             &mut self.stats.array,
             &mut self.stats.array_leaf_decode_errors,
+            &mut self.stats.ability_effect_locations_empty_trailers,
         );
         let leaves: Vec<_> = flattened
             .iter()
@@ -703,7 +803,18 @@ impl ExportSink<'_> {
                     vrf_decode::resolve_field_type(&TABLE, group_path, name, Some(f.handle));
                 let Some(route) = route else {
                     let typed = resolved.filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip));
-                    return (typed.map(Leaf::Field), None);
+                    let locations = (effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0)
+                        .then(|| {
+                            decode_effect_locations(
+                                f,
+                                &names,
+                                array,
+                                leaf_errors,
+                                location_trailers,
+                            )
+                        })
+                        .flatten();
+                    return (typed.map(Leaf::Field), locations);
                 };
                 let checksum = declared_at(&checksums, f.handle);
                 let leaf = leaf_rule(
@@ -754,6 +865,9 @@ impl ExportSink<'_> {
                 let (handle, bits) = (member.handle, member.bit_count);
                 let name: [&str; 3] = [parent, &f.path, &member.path];
                 self.push_child(handle, &name, bits, &member.raw_bits, columns);
+                if kind == ArrayKind::AbilityCasts {
+                    self.stats.route_children_ability_effect_locations += 1;
+                }
             }
         }
         if let Some(route) = route {
@@ -1408,8 +1522,8 @@ mod tests {
     }
 
     /// The route is chosen by the parent's group, name and checksum on the
-    /// observed build; the handle and member checks come after, so only those
-    /// five cases are refusals. The other five never reach the route.
+    /// admitted build; the handle and member checks come after, so only those
+    /// five cases are refusals. The others never reach the route.
     #[test]
     fn focus_projectiles_requires_both_exact_declarations_and_the_observed_build() {
         let raw = [2, 2, 94, 16, 14, 0, 0];
@@ -1445,7 +1559,28 @@ mod tests {
                 Some("++Ares-Core+release-12.04"),
                 0,
             ),
-            (45, FOCUS_PARENT, &right, Some(MEASURED_BUILD), 0),
+            // Builds whose samples carried no Clay group: the route stays off.
+            (
+                45,
+                FOCUS_PARENT,
+                &right,
+                Some("++Ares-Core+release-13.09"),
+                0,
+            ),
+            (
+                45,
+                FOCUS_PARENT,
+                &right,
+                Some("++Ares-Core+release-12.07"),
+                0,
+            ),
+            (
+                45,
+                FOCUS_PARENT,
+                &right,
+                Some("++Ares-Core+release-12.10"),
+                0,
+            ),
             (45, FOCUS_PARENT, &right, None, 0),
         ] {
             let case = format!("{parent_handle} {identity:?} {members:?} {branch:?}");
@@ -2608,6 +2743,12 @@ mod tests {
             // An RPC parameter, not a flattened property; its gate is
             // `projectile_path_rpc_expands_only_on_admitting_branches`.
             MeasuredArrayRoute::NetworkedProjectilePath => return None,
+            // The alarm is an RPC parameter (its gate is
+            // `spotted_characters_rpc_expands_only_on_admitting_branches`);
+            // the effect locations sit inside AbilityCastsThisRound, which no
+            // `export_array` case reaches (`effect_locations_*` tests).
+            MeasuredArrayRoute::SpottedCharactersOnDeath
+            | MeasuredArrayRoute::AbilityEffectLocations => return None,
         };
         Some(case)
     }
@@ -2662,6 +2803,8 @@ mod tests {
                     stats.route_children_visible_character_overrides,
                     stats.route_children_auth_using_characters,
                     stats.route_children_spawned_attributes,
+                    stats.route_children_spotted_characters,
+                    stats.route_children_ability_effect_locations,
                 ];
                 let want = MeasuredArrayRoute::ALL
                     .map(|r| u64::from(r == route && admitted.admits(route)));
@@ -2794,6 +2937,269 @@ mod tests {
         let mut bits = Vec::new();
         bits.int_packed(value);
         bits
+    }
+
+    const ABILITY_GROUP: &str = "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C";
+    const EFFECT_NAME: &str = "EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2";
+
+    fn vector_bits(vector: [f64; 3]) -> Vec<bool> {
+        unpack(
+            &vector
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+    }
+
+    /// One `AbilityCastsThisRound` element whose `EffectLocations` container
+    /// (handle 9) holds `container`, exported on `branch` with the container
+    /// and element declared under `name` and `checksums`.
+    fn effect_locations_export(
+        container: &[bool],
+        branch: &str,
+        name: &str,
+        checksums: (u32, u32),
+    ) -> (RecordBuffers, ExportStats) {
+        export_array(
+            (ABILITY_GROUP, "AbilityCastsThisRound", 0),
+            &[(9, name, checksums.0), (10, name, checksums.1)],
+            &one_leaf(9, container),
+            Some(branch),
+        )
+    }
+
+    #[test]
+    fn effect_locations_type_each_vector_only_on_admitting_branches() {
+        let container = elements(
+            2,
+            &[
+                (0, 10, vector_bits([1.5, -2.0, 3.25])),
+                (1, 10, vector_bits([0.0, 0.5, 1.0])),
+            ],
+        );
+        let checksums = (4_177_120_669, 157_437_919);
+        for (branch, children) in [
+            ("++Ares-Core+release-13.05", 2),
+            ("++Ares-Core+release-11.06", 2),
+            ("++Ares-Core+release-china-13.11", 2),
+            ("++Ares-Core+release-12.10", 0),
+            ("++Ares-Core+release-13.00", 0),
+        ] {
+            let (records, stats) =
+                effect_locations_export(&container, branch, EFFECT_NAME, checksums);
+            assert_eq!(
+                stats.route_children_ability_effect_locations, children as u64,
+                "{branch}"
+            );
+            assert_eq!(stats.array.errors, 0, "{branch}");
+            assert_eq!(stats.array_leaf_decode_errors, 0, "{branch}");
+            // The raw container row and the raw parent always remain.
+            assert_eq!(records.fields.len(), children + 2, "{branch}");
+            let container_row = &records.fields[0];
+            assert_eq!(
+                container_row.field_name.as_deref(),
+                Some(
+                    "AbilityCastsThisRound[0].EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2"
+                ),
+                "{branch}"
+            );
+            assert_eq!(container_row.bit_count, container.len() as u32, "{branch}");
+            if children > 0 {
+                for (index, row) in records.fields[1..3].iter().enumerate() {
+                    assert_eq!(
+                        row.field_name
+                            .as_deref()
+                            .map(|name| name.rsplit_once('.').unwrap().1),
+                        Some(format!("{EFFECT_NAME}[{index}]").as_str()),
+                        "{branch}"
+                    );
+                    assert_eq!(row.bit_count, 192, "{branch}");
+                    assert_eq!(row.raw_bits.as_deref().map(<[u8]>::len), Some(24));
+                    assert!(row.value_str().is_some(), "{branch}: typed VectorDouble");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effect_locations_refuse_changed_declarations_and_shapes() {
+        let branch = "++Ares-Core+release-13.05";
+        let good = elements(1, &[(0, 10, vector_bits([1.0, 2.0, 3.0]))]);
+        let checksums = (4_177_120_669, 157_437_919);
+        // Declaration: another name or either checksum changed.
+        for (name, checksums) in [
+            (
+                "EffectLocations_44_87E1E5154C2FB9C8A2D7FABF07AB5AF2",
+                checksums,
+            ),
+            (EFFECT_NAME, (checksums.0 + 1, checksums.1)),
+            (EFFECT_NAME, (checksums.0, checksums.1 + 1)),
+        ] {
+            let (records, stats) = effect_locations_export(&good, branch, name, checksums);
+            assert_eq!(records.fields.len(), 2, "{name} {checksums:?}");
+            assert_eq!(stats.route_children_ability_effect_locations, 0);
+        }
+        // Shape: a non-finite component, a short vector, an unknown member
+        // handle, a duplicate index and a leftover byte keep the raw
+        // container alone and move a diagnostic.
+        let mut leftover = good.clone();
+        leftover.extend([false; 8]);
+        let cases = [
+            (
+                "nan",
+                elements(1, &[(0, 10, vector_bits([f64::NAN, 2.0, 3.0]))]),
+            ),
+            ("short", elements(1, &[(0, 10, vec![false; 96])])),
+            (
+                "unknown_member",
+                elements(1, &[(0, 11, vector_bits([1.0, 2.0, 3.0]))]),
+            ),
+            (
+                "duplicate_index",
+                elements(
+                    2,
+                    &[
+                        (0, 10, vector_bits([1.0, 2.0, 3.0])),
+                        (0, 10, vector_bits([4.0, 5.0, 6.0])),
+                    ],
+                ),
+            ),
+            ("leftover", leftover),
+        ];
+        for (case, container) in cases {
+            let (records, stats) =
+                effect_locations_export(&container, branch, EFFECT_NAME, checksums);
+            assert_eq!(records.fields.len(), 2, "{case}");
+            assert_eq!(stats.route_children_ability_effect_locations, 0, "{case}");
+            assert!(
+                stats.array.errors
+                    + stats.array_leaf_decode_errors
+                    + stats.array.unconsumed_nested_bits
+                    + stats.array.unconsumed_root_bits
+                    + stats.array.implicit_terminations
+                    > 0,
+                "{case}: a refused window must move a diagnostic: {stats:?}"
+            );
+        }
+    }
+
+    /// An empty delta with exactly one extra zero IntPacked after its index
+    /// terminator is spared, counted, and emits no vector rows; any other
+    /// trailer or a non-empty array is not.
+    #[test]
+    fn effect_locations_spare_only_the_measured_empty_trailer() {
+        let branch = "++Ares-Core+release-13.05";
+        let checksums = (4_177_120_669, 157_437_919);
+        let empty_with_trailer = unpack(&[2, 0, 0]);
+        let (records, stats) =
+            effect_locations_export(&empty_with_trailer, branch, EFFECT_NAME, checksums);
+        assert_eq!(stats.ability_effect_locations_empty_trailers, 1);
+        assert_eq!(stats.array.errors, 0);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+        assert_eq!(stats.route_children_ability_effect_locations, 0);
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].bit_count, 24);
+
+        // Not admitted: the byte is left to the raw rows and nothing counts.
+        let (_, stats) = effect_locations_export(
+            &empty_with_trailer,
+            "++Ares-Core+release-12.10",
+            EFFECT_NAME,
+            checksums,
+        );
+        assert_eq!(stats.ability_effect_locations_empty_trailers, 0);
+
+        for (case, bytes) in [
+            ("two_zero_bytes", vec![2u8, 0, 0, 0]),
+            ("nonzero_trailer", vec![2, 0, 1]),
+            ("no_trailer", vec![2, 0]),
+        ] {
+            let (_, stats) =
+                effect_locations_export(&unpack(&bytes), branch, EFFECT_NAME, checksums);
+            assert_eq!(stats.ability_effect_locations_empty_trailers, 0, "{case}");
+        }
+        let mut nonempty = elements(1, &[(0, 10, vector_bits([1.0, 2.0, 3.0]))]);
+        nonempty.extend([false; 8]);
+        let (_, stats) = effect_locations_export(&nonempty, branch, EFFECT_NAME, checksums);
+        assert_eq!(stats.ability_effect_locations_empty_trailers, 0);
+    }
+
+    #[test]
+    fn selected_v2_words_a_to_d_are_int32_at_exactly_32_bits() {
+        let word = unpack(&(-5i32).to_le_bytes());
+        for (handle, name, checksum) in [
+            (9, "A", 3_055_317_389),
+            (10, "B", 3_032_643_242),
+            (11, "C", 3_044_510_647),
+            (12, "D", 2_977_855_716),
+        ] {
+            let (records, stats) = export_array(
+                (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+                &[(handle, name, checksum)],
+                &one_leaf(handle, &word),
+                Some(MEASURED_BUILD),
+            );
+            assert_eq!(records.fields[0].value_i64(), Some(-5), "{name}");
+            assert_eq!(stats.array_leaf_decode_errors, 0, "{name}");
+            // Another width, name or checksum stays raw.
+            for (wrong_name, wrong_checksum, payload) in [
+                (name, checksum, unpack(&[1, 0])),
+                ("Other", checksum, word.clone()),
+                (name, checksum + 1, word.clone()),
+            ] {
+                let (records, _) = export_array(
+                    (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+                    &[(handle, wrong_name, wrong_checksum)],
+                    &one_leaf(handle, &payload),
+                    Some(MEASURED_BUILD),
+                );
+                assert_eq!(
+                    records.fields[0].value_i64(),
+                    None,
+                    "{wrong_name}/{wrong_checksum}/{} bits",
+                    payload.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combat_report_hud_config_is_an_object_net_guid() {
+        let group = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
+        let mut hud = Vec::new();
+        hud.int_packed(700);
+        let reports = one_leaf(6, &hud);
+        let bits = one_leaf(4, &reports);
+        let (records, stats) = export_array(
+            (group, "Rounds", 0),
+            &[(4, "Reports", 0), (6, "HUDConfig", 0)],
+            &bits,
+            None,
+        );
+        let hud_row = records
+            .fields
+            .iter()
+            .find(|row| row.field_name.as_deref() == Some("Rounds[0].Reports[0].HUDConfig"))
+            .expect("the HUDConfig child");
+        assert_eq!(hud_row.value_i64(), Some(700));
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+        // Another group keeps the same name untyped.
+        let (records, _) = export_array(
+            (
+                "/Game/GameModes/Bomb/Other_CombatReportComponent.Other_CombatReportComponent_C",
+                "Rounds",
+                0,
+            ),
+            &[(4, "Reports", 0), (6, "HUDConfig", 0)],
+            &bits,
+            None,
+        );
+        let hud_row = records
+            .fields
+            .iter()
+            .find(|row| row.field_name.as_deref() == Some("Rounds[0].Reports[0].HUDConfig"))
+            .expect("the HUDConfig child");
+        assert_eq!(hud_row.value_i64(), None);
     }
 
     #[test]

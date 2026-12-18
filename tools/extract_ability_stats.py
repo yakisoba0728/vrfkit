@@ -11,8 +11,10 @@ windows raw, and an element's index is not an identity (the array
 shifts when casts are removed). This tool replays the writes into per-actor array state and
 reads the nested array lengths (so a shrinking array drops its stale
 elements) from each raw window with the member handles the export declares.
-`EffectLocations` is a raw array of FVector (3 little-endian doubles) that has
-no child rows; it is decoded from its window.
+`EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
+decoded from its window. Newer exports also type each element as a child row
+`...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
+so each is counted and checked against the window's element, never replayed.
 
 After each packet every element that has its Player, Slot, Round and CastTime
 becomes a cast keyed by those, its CastLocation and its position (counted from
@@ -25,6 +27,7 @@ identity member is counted, not emitted.
 from __future__ import annotations
 
 import json
+import math
 import re
 import struct
 from collections import Counter, defaultdict
@@ -42,7 +45,7 @@ GROUP = ("/Game/Characters/_Core/Comp_AbilityStatisticsReplicator."
 ARRAY = "AbilityCastsThisRound"
 _PATH = re.compile(
     rf"^{ARRAY}\[(\d+)\]\.(?:Effects\[(\d+)\]\.(?:AffectedTargetsArray\[(\d+)\]\.)?)?"
-    r"([A-Za-z]+)_\d+_[0-9A-F]{32}$")
+    r"([A-Za-z]+)_\d+_[0-9A-F]{32}(?:\[(\d+)\])?$")
 CAST_MEMBERS = {"Player": "player", "Slot": "slot", "Round": "round", "RoundPhase": "round_phase",
                 "CastTime": "cast_time", "CastLocation": "cast_location",
                 "DestroyedCount": "destroyed_count"}
@@ -56,7 +59,8 @@ _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "field_name", "bit_count",
 COUNT_KEYS = (
     "child rows", "array windows", "array windows that did not parse",
     "array windows with no child rows", "EffectLocations windows",
-    "EffectLocations windows that did not decode", "unrecognised member rows",
+    "EffectLocations windows that did not decode", "EffectLocations element rows",
+    "EffectLocations element rows that disagree with their window", "unrecognised member rows",
     "elements without an identity", "casts that share an identity with an older cast",
     "affected players without a subject", "player ids not in the manifest",
     "exports whose build declares no ability statistics component",
@@ -146,8 +150,22 @@ def _apply_locations(state: ActorState, index: int, raw: bytes, bit_count: int, 
         locations[element] = struct.unpack("<ddd", payload)
 
 
+def _element_agrees(state: ActorState, cast: int, element: int, row: dict) -> bool:
+    """Whether a typed `EffectLocations[element]` row is the window's element: the
+    same 192 bits, and a `value_str` that reads as those three doubles."""
+    locations = state.casts[cast]["locations"] if cast < len(state.casts) else []
+    try:
+        expected = struct.unpack("<ddd", row["raw_bits"]) if row["bit_count"] == VECTOR_WIDTH else None
+    except (struct.error, TypeError):
+        expected = None
+    shown = _vector(row["value_str"])
+    return (expected is not None and shown is not None and element < len(locations)
+            and locations[element] == expected
+            and all(math.isclose(a, b, rel_tol=1e-12) for a, b in zip(shown, expected)))
+
+
 def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
-    cast_i, effect_i, target_i, member = match.groups()
+    cast_i, effect_i, target_i, member, _element = match.groups()
     cast = state.cast(int(cast_i))
     if effect_i is None:
         key = CAST_MEMBERS.get(member)
@@ -244,6 +262,15 @@ def build(export: Path) -> dict:
         match = _PATH.match(name)
         if match is None:
             counts["unrecognised member rows"] += 1
+            continue
+        if match.group(5) is not None:
+            # A typed element of an EffectLocations window (never a scalar member).
+            if match.group(4) != "EffectLocations" or match.group(2) is not None:
+                counts["unrecognised member rows"] += 1
+                continue
+            counts["EffectLocations element rows"] += 1
+            counts["EffectLocations element rows that disagree with their window"] += not \
+                _element_agrees(state, int(match.group(1)), int(match.group(5)), row)
             continue
         counts["child rows"] += 1
         children += 1

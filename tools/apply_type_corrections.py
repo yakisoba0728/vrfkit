@@ -181,6 +181,11 @@ ADDITIONS = pins([
     # as packed NetGUIDs and resolve to icon paths; no other group is admitted.
     ("/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
      "ObjectNetGuid", "DamageIcon"),
+    # HUDConfig on the same group: all 2,354,093 rows consume exactly as one
+    # packed NetGUID and every one resolves to a HUD-config class path; the
+    # same name on other groups stays untyped.
+    ("/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
+     "ObjectNetGuid", "HUDConfig"),
     # Crosshair settings, each decoded with exact consumption on 13.01-13.05
     # payloads. B also names a 32-bit property (checksum 943211507), so it is
     # typed by exact identity in tools/fixtures/scoped_type_evidence.json.
@@ -477,6 +482,18 @@ ADDITIONS = pins([
     # RelativeScale3D: 31 bits, (1, 1, 1) on every row, the old cage's type.
     ("/Game/Characters/Gumshoe/S0/Ability_Q/Ability_Gumshoe_Q_CageTrap."
      "Ability_Gumshoe_Q_CageTrap_C", "VectorNetQuantize { scale: 100 }", "RelativeScale3D"),
+    # Cypher's cage projectile and its 13.01 successor, typed together so the
+    # move check_entry_survival.py follows stays covered. The rotator is
+    # measured, not assumed: ByteComponents alone consumes 981 of the old
+    # class's 1,822 rows and 15,927 of the successor's 33,224 exactly, where
+    # Short fails on those rows, and every row of both consumes under byte.
+    # Whole units: the first update lies within 0.5 of the actors.parquet spawn
+    # on 266 / 5,704 joined actors, speed ratio 1.00 / 1.01 over 1,553 /
+    # 27,025 pairs (tools/check_rep_movement_levels.py).
+    ("/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap."
+     "Projectile_Gumshoe_4_CageTrap_C", BYTE_WHOLE, "ReplicatedMovement"),
+    ("/Game/Characters/Gumshoe/S0/Ability_Q/Projectile_Gumshoe_Q_CageTrap."
+     "Projectile_Gumshoe_Q_CageTrap_C", BYTE_WHOLE, "ReplicatedMovement"),
 ])
 EXPECTED = CORRECTIONS + ADDITIONS
 

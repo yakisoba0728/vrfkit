@@ -10,7 +10,8 @@ import check_baseline_schemas as schemas
 class BaselineSchemaTests(TempDirTestCase):
     def test_focus_and_native_movement_counts_are_required_in_committed_baselines(self):
         names = ("route_children_focus_projectiles", "focus_projectiles_empty_trailers",
-                 "focus_projectiles_declaration_refusals", *schemas.sc.MOVEMENT_COUNTERS)
+                 "focus_projectiles_declaration_refusals", *schemas.sc.ABILITY_EFFECT_LOCATIONS_COUNTERS,
+                 *schemas.sc.MOVEMENT_COUNTERS)
         for baseline in ("export_02d4d478.json", "checkpoint_02d4d478.json"):
             path = schemas.BASELINES / baseline
             data = json.loads(path.read_text(encoding="utf-8"))

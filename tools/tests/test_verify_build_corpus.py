@@ -46,6 +46,7 @@ def manifest():
                 active_blinds_empty_trailers=1, visible_character_overrides_empty_trailers=2,
                 route_children_focus_projectiles=2, focus_projectiles_empty_trailers=3,
                 focus_projectiles_declaration_refusals=4,
+                ability_effect_locations_empty_trailers=5,
                 sink_rpcs_emitted=40, sink_actor_opens=7, sink_actor_closes=5,
                 sink_content_blocks=100)
     quality = dict.fromkeys(("content_blocks_lost", "event_trailing_bytes",
@@ -81,6 +82,8 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(counts["main_route_children_focus_projectiles"], 2)
         self.assertEqual(counts["checkpoint_focus_projectiles_empty_trailers"], 3)
         self.assertEqual(counts["main_focus_projectiles_declaration_refusals"], 4)
+        self.assertEqual(counts["main_ability_effect_locations_empty_trailers"], 5)
+        self.assertEqual(counts["checkpoint_ability_effect_locations_empty_trailers"], 5)
 
     def test_each_failure_counter_is_observed_in_each_pass(self):
         for scope in ("main", "checkpoint"):

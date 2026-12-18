@@ -22,7 +22,7 @@ Physical row ratios are not semantic completeness.
 
 | Topic | Sections |
 |---|---|
-| What changed in 0.9.0 | [What's new in 0.9.0](#whats-new-in-090) |
+| What changed in 0.9.0 and since | [What's new in 0.9.0](#whats-new-in-090), [What's new after 0.9.0](#whats-new-after-090) |
 | Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
 | Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
 | Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
@@ -106,6 +106,100 @@ does. An unobserved route is off, not verified.
   time); see [USAGE.md](USAGE.md#analysis-helpers).
 - `extract_ground_volumes.py` and `extract_fastarray_observations.py` accept the
   builds whose windows decoded exactly (volumes on 13.08 through china-13.11).
+
+---
+
+## What's new after 0.9.0
+
+Re-export to pick up the rows below; none changes a CLI argument or an existing
+column's meaning. Every item was checked on all 1,068 corpus replays (29 builds)
+with zero decode errors, zero array errors, truncations and residual bits, zero
+array-leaf errors, and an independent Python reader of the raw bits agreeing
+with every emitted value. A candidate that failed any of those on any build was
+narrowed or dropped; the dropped ones are listed under each heading.
+
+### Newly typed fields
+
+| Group | Field | Type | Evidence |
+|---|---|---|---|
+| `PersonalizationComponent.SelectedV2[i]` | `A`, `B`, `C`, `D` | `Int32` | 1,411,128 rows on all 29 builds, every one exactly 32 bits and non-negative, so `Int32` and `UInt32` read identically here; `Int32` is the spelling the four checksums agree on (one parent seed, where `UInt32` needs four) |
+| `Bomb_CombatReportComponent_C` | `HUDConfig` (also nested under `Rounds[].Reports[]` and `Interactions[]`) | `ObjectNetGuid` | 2,354,093 rows, every one a whole IntPacked NetGUID that resolves to a HUD-config class (`InRoundHUDConfig_C` 1,252,743, `BombPlantedHUDConfig_C` 469,393, `GameStateHUDConfig` 416,994, `PreMatchHUDConfig_C` 198,884, `RoundEndHUDConfig_C` 15,233, `BuyPhaseHUDConfig_C` 846). The 75,936 `HUDConfig` rows of other groups stay untyped |
+| `Projectile_Gumshoe_4_CageTrap_C`, `Projectile_Gumshoe_Q_CageTrap_C` | `ReplicatedMovement` | `RepMovement` (byte rotator, whole units) | 1,822 and 33,224 rows, all typed; 981 and 15,927 of them consume only as byte rotators; 266 and 5,704 spawn joins on 7 builds, ratio p1/p50/p99 0.9999 / 1.0000 / 1.0002 and 0.9999 / 1.0000 / 1.0001, speed check 1.00 (1,553 pairs) and 1.01 (27,025) |
+
+### Structured-array routes added
+
+| Array | Members | Column | Admitted |
+|---|---|---|---|
+| `BombGameState_C_ClassNetCache :: SoundTheAlarm.SpottedCharactersOnDeath[i]` | `SpottedCharacter`, `CharacterPosition` | `value_i64` (packed NetGUID), `value_str` (`VectorDouble`, 192 bits) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 (the function is not declared on 12.10, 12.11, 13.00) |
+| `Comp_AbilityStatisticsReplicator_C` `AbilityCastsThisRound[i].EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2[j]` | one vector per element | `value_str` (`VectorDouble`, 192 bits) | the same builds |
+
+`SoundTheAlarm` is an RPC parameter array: 116,717 parents expand into 131,797
+elements, 263,594 child rows. It requires the function's two parameter
+declarations to be the `SpottedCharacter_*` and `CharacterPosition_*` struct
+members. 2,624 more parents of the same function on 13.01 sit in
+`Swiftplay_EoRCredits_GameState_C_ClassNetCache`; that group is not admitted and
+those parents stay raw. `EffectLocations` is a nested array of the
+`AbilityCastsThisRound` route: 723,829 windows, 756,970 vectors. One 13.05 window
+is an empty delta followed by one zero byte; it is spared and counted
+(`ability_effect_locations_empty_trailers`, printed as `EffectLocations
+trailers:`; the raw parent keeps the byte). Child counters are
+`route_children_spotted_characters` and `route_children_ability_effect_locations`
+(`spotted characters` / `effect locations` in the `Route children:` line).
+`extract_ability_stats.py` reads the new child rows when they are present and
+agrees with the raw window when they are not.
+
+`Clay_PC_C.FocusProjectiles` is now admitted on 12.05, 12.06, 12.08, 12.09,
+13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11 and china-13.11: 24,036
+handle-45 parents, all consumed exactly, 12,244 children (each equal to the raw
+IntPacked window) and 739 spared empty-delta trailers. 11.06-12.02 declare the
+array at handles 47 and 48, so the strict declaration check refuses it there
+(they stay raw, counted in `focus_projectiles_declaration_refusals`); 12.03,
+12.04, 12.07, 12.10, 12.11, 13.00 and 13.09 carry no `Clay_PC_C` parent update,
+so the route stays off there.
+
+### Component remap
+
+| Instance | Target class | Evidence |
+|---|---|---|
+| `FizzleTimerStateMachine` | `/Script/ShooterGame.EquippableStateMachineComponent` | 44 replays (13.09, 13.10, 13.11, china-13.11): 2,634 `AuthStartWorldTime` rows (handle 4, 32 bits) and 1,971 `CurrentState` rows (handle 2; 8, 16 and 24 bits) now named; every width at each handle is one the target's own instances carry (handle 2: 8/16/24; handle 4: 32), and `check_component_remaps.py` reads the pair `ok` |
+
+**`MapTargetingState` is still not remapped.** The instance name is shared by
+the Blueprint class `StateComponent_RangeLimited_MultiMapTargeting_C` and the
+native `MapTargetingStateComponent`. Where a replay declares the native class
+its rows already resolve to it (424,808 `CursorWorldLocation` rows, finite
+`VectorDouble`, on 380 replays). On 627 replays 661,474 RepLayout rows stay in
+the bare group (529 replays never declare the native class, 98 declare it only
+after their first rows); every bare-group row of the instance on all 1,068
+replays is handle 2 and 192 bits (1,086,282 rows). A name remap to the native
+class changed no row on any replay: the typed and bare counts are identical
+with and without it, because the target group is not declared where the rows
+are bare. It would also make `check_component_remaps.py`, whose contract is
+exactly zero bare rows, read `broken` on those 627 replays.
+
+### `ReplicatedMovement` classes left raw
+
+Seven classes of the nine untyped ones were measured and stay raw, each for a
+reason the wire cannot settle (the other two are the Cypher cages, typed above):
+
+| Class | Rows | Reason |
+|---|---:|---|
+| `GameObject_Iris_E_Smoke_C` | 8,702 | whole units on all 8,702 joins (13 builds), but it never sends a rotation: the rotator width is a prior, not a measurement |
+| `GameObject_Cashew_E_AirStrikeMortar_C` | 1,911 | same (1,911 joins, 5 builds) |
+| `Zone_Gumshoe_4_Cage_C` | 146 | same (146 joins, 7 builds) |
+| `Projectile_NetToss_Underhand_C` | 32 | same (2 joins, 1 build) |
+| `Projectile_Paprika_E_RedirectPull_Underhand_C`, `Projectile_Paprika_Q_RedirectFlash_Underhand_C` | 372, 568 | byte rotator measured (222 and 321 byte-only rows), no spawn join, so the location level is unmeasured |
+| `Actor_Paprika_X_ForceModuleProxy_C` | 13,652 | 13,613 short-only rows, no spawn join: level unmeasured |
+
+### Shared Event validation and typed projections (Rust)
+
+`vrf_container::validate_known_event(&EventChunk, EventValidation)` is now the
+one validator: the export writer calls it in `Layout` mode (the layout checks
+alone, as before) and `vrfkit::gameplay::native_event` in `Strict` mode (the
+same checks plus exact payload size and no trailing bytes). Export output and
+counters are unchanged on every pair measured.
+`vrfkit::gameplay` gained opt-in typed projections over `FieldRecord` slices
+(`damage_events`, `round_result_events`, `team_economy_events`, `kill_events`,
+`round_info_events`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections).
 
 ---
 
@@ -639,16 +733,14 @@ What the evidence does **not** cover:
   The reader uses whole units for every velocity.
 - **Checkpoints.** No checkpoint table in the 1,018 exports holds a single
   `ReplicatedMovement` row, so every figure above is main-stream only.
-- **Six classes left raw**, all whole units. `GameObject_Iris_E_Smoke_C`,
-  `GameObject_Cashew_E_AirStrikeMortar_C`, `Zone_Gumshoe_4_Cage_C` and
-  `Projectile_NetToss_Underhand_C` never send a rotation, so the wire cannot
-  choose the rotator width. Cypher's cage projectile,
-  `Projectile_Gumshoe_4_CageTrap_C`, is `Skip` in the table, and its 13.01
-  successor `Projectile_Gumshoe_Q_CageTrap_C` (byte, like it) stays raw with
-  it: typing one side alone breaks the move `check_entry_survival.py` follows.
-- **Hush's underhand throws.** `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash}_Underhand_C`
-  consume exactly as byte rotators, but none of their 32 opens has a first
-  update at the same `time_ms`, so their level is unmeasured and they stay raw.
+- **Classes left raw** ([list and reasons](#whats-new-after-090)). Four never send
+  a rotation, so the wire cannot choose the rotator width; Hush's two underhand
+  throws and `Actor_Paprika_X_ForceModuleProxy_C` have no spawn join, so their
+  level is unmeasured. Cypher's two cage projectiles
+  (`Projectile_Gumshoe_4_CageTrap_C` and its 13.01 successor
+  `Projectile_Gumshoe_Q_CageTrap_C`) are typed byte / whole units: 266 and 5,704
+  joins on 7 builds, ratio p1-p99 0.9999-1.0002 and 0.9999-1.0001, speed 1.00
+  (1,553 pairs) and 1.01 (27,025).
 
 **New entries.** Every `RepMovement` entry in `table.rs` is whole units --
 Unreal's own `FRepMovement` default -- except SeekerNade, which
@@ -782,12 +874,13 @@ an interval owned through an earlier pawn.
 A measured array route expands one exact (group, parent, checksum) identity
 into additive child rows emitted before the retained raw parent. A route
 runs only on the builds `MeasuredArrayRoutes::for_branch`
-(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are twelve routes:
+(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are fourteen routes:
 nine structured ones, of which eight (every route but `FocusProjectiles`) run on
 13.01--13.06, 13.09 and 13.10, those eight but the projectile path on 13.08, a
 measured subset on 11.06--13.00, and all nine on 13.11 and china-13.11
-(`FocusProjectiles` also on 12.05); and the three property arrays of
-[0.9.0](#structured-array-routes)
+(`FocusProjectiles` also on [twelve builds](#whats-new-after-090)); the three
+property arrays of [0.9.0](#structured-array-routes); and the two
+[`SoundTheAlarm` / `EffectLocations`](#whats-new-after-090) routes
 ([route table](LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
 
 | Array | Members | Column | Meaning |
@@ -804,7 +897,7 @@ measured subset on 11.06--13.00, and all nine on 13.11 and china-13.11
 | `KillData` | `WeaponTheme` | `value_str` | A true prefix, then a terminated FString (not an FName) |
 | `RequestedIgnoreActors` | its child | `value_i64` | Packed NetGUID |
 | `TrackedRewards` | `LocalizedRewardName` | `value_str` | The FText history tree as JSON, below |
-| `FocusProjectiles` (12.05, 13.11 and china-13.11 `Clay_PC_C` only) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
+| `FocusProjectiles` (`Clay_PC_C` only; admitted builds [below](#whats-new-after-090)) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
 
 The three 0.9.0 property arrays are tabled under
 [Structured-array routes](#structured-array-routes).
@@ -817,7 +910,8 @@ all its checkpoint observations are 0.
 
 ### `FocusProjectiles` route in brief
 
-- Group `Clay_PC_C`, admitted on 12.05, 13.11 and china-13.11 only; the parent
+- Group `Clay_PC_C`, admitted on 12.05, 12.06, 12.08, 12.09, 13.01, 13.02,
+  13.04-13.06, 13.08, 13.10, 13.11 and china-13.11 only; the parent
   at handle 45 (checksum 957945936) and member at 46 (831657485) must both be
   declared, or the parent stays raw and `focus_projectiles_declaration_refusals`
   moves.
@@ -1110,12 +1204,12 @@ Not added, and why:
 | group | rows | why not |
 |---|---:|---|
 | `PatchVolume` | 113,654 | Class `/Script/DynamicVolume.GroundVolumeComponent`, declared in 955 replays -- but in 915 of them its RepLayout rows include handle 0 (the preserved tails, 2,166 to 36,538 bits), which the target never declares, and handles 20-22 change meaning between builds. Not a name remap. It is a lead for the [PatchVolume investigation](GAS_AND_PATCHVOLUME_INVESTIGATION.md): the declared handle set contains exactly the twelve FastArray item handles that investigation left unassigned (23, 24, 25, 26, 30, 33, 36, 39, 40, 41, 42, 43). |
+| `MapTargetingState` | 1,086,282 | Two classes share the instance name: the Blueprint `StateComponent_RangeLimited_MultiMapTargeting_C` and the native `MapTargetingStateComponent`. A remap changes no row on any of 1,068 replays (661,474 stay bare on 627) and would read `broken` in `check_component_remaps.py` (see [Component remap](#component-remap)). |
 | `DefenderAnnouncer`, `AttackerAnnouncer` | 52,239 / 41,964 | Blueprint `AnnouncerVOComponent_C`, declared in none of 1,018 replays; every row is ClassNetCache. |
 | `BeforePostRoundTransitionSyncTimer` | 36,376 | `SyncedTimerComponent`, declared in 2 of 1,018 replays; every main-stream row is ClassNetCache. |
 | `WaitForInitialKillOrAssistState` | 15,993 | Blueprint `StateComponent_WaitForKillOrAssist_Smonk_Child_C`, declared in none; ClassNetCache only. |
 | `Comp_Equippable_Subequippable` | 36,702 | No export by that name in 13.06; the group is absent from 13.05 and 13.06 replays too. |
 | `Switch_BlackMarket_5`, `RespawningPlummetShootable3_UAID_*` (two), `B_Site_Door_Switch_0`, `RespawningWallPlate2_2`, `RespawningWallPlate2_7`, `Drawbridge6` | 9,607-31,254 | Actors placed in a map, not components: no component export carries these names. |
-| `MapTargetingState` | 743,457 | Two classes: the Blueprint `StateComponent_RangeLimited_MultiMapTargeting_C` in 9 packages, native `MapTargetingStateComponent` in 7. No name remap can be right for both. |
 
 **This is the one thing here that a game patch can silently invalidate.** A
 renamed component stops matching and its handles go quiet again, and the replay

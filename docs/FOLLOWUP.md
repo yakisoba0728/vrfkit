@@ -29,22 +29,24 @@ private-corpus limits) and the
 - Associate healing, ability and GAS `OwnerActor`/`AvatarActor` references
   with their role conflicts, missing references and lifecycle uncertainty
   kept; an association is not player credit.
-- Type the six `ReplicatedMovement` classes still raw
-  ([DATA.md](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level)):
-  four need their rotator width from the native class, and Cypher's cage
-  projectile needs its table `Skip` retyped with its 13.01 successor.
-- Extend `Clay_PC_C.FocusProjectiles` beyond 12.05, 13.11 and china-13.11 only
-  when build-specific evidence supports it: exact live declarations, complete
-  payload consumption and independent malformed and row-preservation
-  comparisons. The [route](archive/PHASE_C_FOCUS_PROJECTILES.md) preserves raw
-  parents and accepts the proved empty-array zero trailer; the earlier broad
-  audit (24,409 of 25,197 main payloads parsed exactly, all 12,837 elements
-  resolved to Raze actors, 788 empty-array trailers) is historical, not a fresh
-  audit and not evidence for other builds.
-- The three 0.9.0 property-array routes are off where a build never carried
-  them (`AuthUsingCharacters` on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides`
-  on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00); admit one only after a
-  replay with the array and every counter at zero.
+- Type the seven `ReplicatedMovement` classes still raw
+  ([DATA.md](DATA.md#whats-new-after-090)): four need their rotator width
+  from the native class (they never send a rotation), three have no spawn join
+  to measure a location level against.
+- `Clay_PC_C.FocusProjectiles` is off where a build declares the array at
+  handles 47 and 48 (11.06-12.02) or carries no parent update (12.03, 12.04,
+  12.07, 12.10, 12.11, 13.00, 13.09). Admit one only with exact live
+  declarations, complete payload consumption and an independent re-derivation
+  of every child; the [route](archive/PHASE_C_FOCUS_PROJECTILES.md) preserves raw
+  parents and accepts the proved empty-array zero trailer.
+- The property-array routes are off where a build never carried them
+  (`AuthUsingCharacters` on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides`
+  on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00; `SoundTheAlarm` and
+  `EffectLocations` on 12.10, 12.11 and 13.00); admit one only after a replay
+  with the array and every counter at zero.
+- The 13.01 `Swiftplay_EoRCredits_GameState_C_ClassNetCache` carries the same
+  `SoundTheAlarm` parameter (2,624 parents in the corpus); its group is not
+  admitted, so those parents stay raw.
 
 ## Considered and not done
 

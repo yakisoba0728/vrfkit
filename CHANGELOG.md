@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+Additive typing, two array routes, one component remap and typed Rust
+projections; no CLI or column change. Measurements and method:
+[DATA.md](docs/DATA.md#whats-new-after-090).
+
+- Type `PersonalizationComponent.SelectedV2[].{A,B,C,D}` (`Int32`),
+  `Bomb_CombatReportComponent_C.HUDConfig` (`ObjectNetGuid`) and the Cypher cage
+  projectiles' `ReplicatedMovement` (`Projectile_Gumshoe_4_CageTrap_C`,
+  `Projectile_Gumshoe_Q_CageTrap_C`).
+- Add the `SoundTheAlarm.SpottedCharactersOnDeath` and nested
+  `AbilityCastsThisRound[].EffectLocations` array routes (`spotted characters` and
+  `effect locations` in the `Route children:` line, `EffectLocations trailers:`
+  and the `ability_effect_locations_empty_trailers` manifest key), and admit
+  `Clay_PC_C.FocusProjectiles` on twelve more builds.
+- Remap `FizzleTimerStateMachine` to `EquippableStateMachineComponent`.
+  `MapTargetingState` stays unmapped (the Blueprint and native classes share
+  its name).
+- `vrf_container::validate_known_event` is the one Event validator behind the
+  export writer (`Layout`) and `vrfkit::gameplay::native_event` (`Strict`).
+  `vrfkit::gameplay` gains `damage_events`, `round_result_events`,
+  `team_economy_events`, `kill_events` and `round_info_events`.
+- `extract_ability_stats.py` reads the typed `EffectLocations` child rows.
+
 ## [0.9.0] - 2026-12-18
 
 Minor release: the Rust API changed (`FieldRecord.value`, several wire types), the

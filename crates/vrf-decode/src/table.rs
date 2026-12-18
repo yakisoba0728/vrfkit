@@ -6,7 +6,7 @@ use crate::overlay::{OverlayEntry, OverlayHandleEntry};
 use crate::types::{RotatorQuantization, VectorQuantization};
 
 #[rustfmt::skip]
-pub static OVERLAY_TABLE: [OverlayEntry; 1133] = [
+pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C:MulticastTriggerExplodeIndicator", field_name: "IndicatorLocation", field_type: FieldType::VectorDouble },
     OverlayEntry { group_path: "/Game/BaseGameState.BaseGameState_C:OrbPickedUpRPC", field_name: "Collectable Orb", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/BaseGameState.BaseGameState_C:OrbPickedUpRPC", field_name: "Orb Gatherer", field_type: FieldType::ObjectNetGuid },
@@ -159,7 +159,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1133] = [
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire_SecondWire.GameObject_Gumshoe_4_TripWire_SecondWire_C", field_name: "Deployed", field_type: FieldType::Bool },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap.Projectile_Gumshoe_4_CageTrap_C", field_name: "HasStopped", field_type: FieldType::Bool },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap.Projectile_Gumshoe_4_CageTrap_C", field_name: "RemoteRole", field_type: FieldType::Skip },
-    OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap.Projectile_Gumshoe_4_CageTrap_C", field_name: "ReplicatedMovement", field_type: FieldType::Skip },
+    OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap.Projectile_Gumshoe_4_CageTrap_C", field_name: "ReplicatedMovement", field_type: FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber } },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap.Projectile_Gumshoe_4_CageTrap_C", field_name: "Role", field_type: FieldType::Skip },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_E/Ability_Gumshoe_E_TripWire.Ability_Gumshoe_E_TripWire_C", field_name: "CreatedByCharacter", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_E/GameObject_Gumshoe_E_TripWire.GameObject_Gumshoe_E_TripWire_C", field_name: "Deployed", field_type: FieldType::Bool },
@@ -171,6 +171,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1133] = [
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_E/Pawn_Gumshoe_E_PossessableCamera.Pawn_Gumshoe_E_PossessableCamera_C", field_name: "ReplayLastTransformUpdateTimeStamp", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_Q/Ability_Gumshoe_Q_CageTrap.Ability_Gumshoe_Q_CageTrap_C", field_name: "CreatedByCharacter", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_Q/Ability_Gumshoe_Q_CageTrap.Ability_Gumshoe_Q_CageTrap_C", field_name: "RelativeScale3D", field_type: FieldType::VectorNetQuantize { scale: 100 } },
+    OverlayEntry { group_path: "/Game/Characters/Gumshoe/S0/Ability_Q/Projectile_Gumshoe_Q_CageTrap.Projectile_Gumshoe_Q_CageTrap_C", field_name: "ReplicatedMovement", field_type: FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber } },
     OverlayEntry { group_path: "/Game/Characters/Hunter/Hunter_PC.Hunter_PC_C", field_name: "PlayerState", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/Characters/Hunter/Hunter_PC.Hunter_PC_C", field_name: "RemoteRole", field_type: FieldType::Skip },
     OverlayEntry { group_path: "/Game/Characters/Hunter/Hunter_PC.Hunter_PC_C", field_name: "ReplayLastTransformUpdateTimeStamp", field_type: FieldType::Float },
@@ -766,6 +767,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1133] = [
     OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "DestroyedArmor", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "GamePhase", field_type: FieldType::EnumByte },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "GameTime", field_type: FieldType::Float },
+    OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "HUDConfig", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "Hits", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "HitsDealt", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C", field_name: "HitsRecieved", field_type: FieldType::Int32 },

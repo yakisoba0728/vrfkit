@@ -28,7 +28,7 @@ Movement errors:   0
 Array decode:      25052 elements / 96076 fields / 0 errors / 0 truncations
 Array residual:    0 root bits / 0 nested bits / 0 implicit ends
 Array leaf errs:   0
-Route children:    41 player info / 12 rewards / 30 selected / 55 kills / 380 active effects / 21 ignore actors / 9 blinds / 144 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes
+Route children:    41 player info / 12 rewards / 30 selected / 55 kills / 380 active effects / 21 ignore actors / 9 blinds / 144 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations
 Truncated RPCs:    0
 RPC param walks:   338107
 CNC brute force:   454 attempted / 0 unwalked
@@ -38,6 +38,7 @@ Component headers: 3 input / 2 discrepancy
 ActiveBlinds trailers: 3 empty deltas
 VisibleOverrides trailers: 0 empty deltas
 FocusProjectiles trailers: 0 empty deltas
+EffectLocations trailers: 0 empty deltas
 FocusProjectiles refused: 0 parent updates with a mismatched declaration
 """
 
@@ -63,7 +64,7 @@ CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
   Checkpoint fails: 0 array / 0 truncated RPC / 0 movement
   Checkpoint array: 44652 elements / 364594 fields / 0 truncations / 0 root bits / 0 nested bits / 0 implicit ends
   Checkpoint leaf:  0 typed decode errors
-  Checkpoint route children: 40 player info / 10 rewards / 30 selected / 0 kills / 99 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes
+  Checkpoint route children: 40 player info / 10 rewards / 30 selected / 0 kills / 99 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations
   Checkpoint RPC walks: 0
   Checkpoint reward opaque: 7 empty variants
   Checkpoint movement: 0 failures
@@ -73,6 +74,7 @@ CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
   Checkpoint ActiveBlinds trailers: 1 empty deltas
   Checkpoint VisibleOverrides trailers: 0 empty deltas
   Checkpoint FocusProjectiles trailers: 0 empty deltas
+  Checkpoint EffectLocations trailers: 0 empty deltas
   Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration
   Checkpoint suffix:0 RPC bits
   Checkpoint CNC:   3 RPC rows
@@ -83,7 +85,7 @@ CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
 class ReadCountersTests(unittest.TestCase):
     def test_focus_counters_are_required_in_each_requested_pass(self):
         for prefix in ("", "Checkpoint "):
-            for name in ("FocusProjectiles trailers:", "FocusProjectiles refused:"):
+            for name in ("FocusProjectiles trailers:", "FocusProjectiles refused:", "EffectLocations trailers:"):
                 with self.subTest(prefix=prefix, name=name):
                     label = prefix + name
                     text = "\n".join(line for line in CLEAN_WITH_CHECKPOINTS.splitlines()
@@ -91,7 +93,7 @@ class ReadCountersTests(unittest.TestCase):
                     counters, error = guard.read_counters(text, 0, require_checkpoints=True)
                     self.assertIsNone(counters)
                     self.assertIn(label, error)
-        text = CLEAN_WITH_CHECKPOINTS.replace(" / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes", "", 1)
+        text = CLEAN_WITH_CHECKPOINTS.replace(" / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations", "", 1)
         counters, error = guard.read_counters(text, 0, require_checkpoints=True)
         self.assertIsNone(counters)
         self.assertIn("Route children:", error)
@@ -330,7 +332,7 @@ Movement errors:   0
 Array decode:      10 elements / 40 fields / 0 errors / 0 truncations
 Array residual:    0 root bits / 0 nested bits / 0 implicit ends
 Array leaf errs:   0
-Route children:    1 player info / 1 rewards / 1 selected / 1 kills / 1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes
+Route children:    1 player info / 1 rewards / 1 selected / 1 kills / 1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations
 Truncated RPCs:    0
 RPC param walks:   20
 CNC brute force:   4 attempted / 0 unwalked
@@ -340,6 +342,7 @@ Component headers: 5 input / 4 discrepancy
 ActiveBlinds trailers: 2 empty deltas
 VisibleOverrides trailers: 0 empty deltas
 FocusProjectiles trailers: 0 empty deltas
+EffectLocations trailers: 0 empty deltas
 FocusProjectiles refused: 0 parent updates with a mismatched declaration
 """
 
@@ -351,7 +354,7 @@ CHECKPOINTS = """
   Checkpoint fails: 0 array / 0 truncated RPC / 0 movement
   Checkpoint array: 30 elements / 90 fields / 0 truncations / 0 root bits / 0 nested bits / 0 implicit ends
   Checkpoint leaf:  0 typed decode errors
-  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes
+  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations
   Checkpoint RPC walks: 0
   Checkpoint reward opaque: 0 empty variants
   Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty
@@ -360,6 +363,7 @@ CHECKPOINTS = """
   Checkpoint ActiveBlinds trailers: 1 empty deltas
   Checkpoint VisibleOverrides trailers: 0 empty deltas
   Checkpoint FocusProjectiles trailers: 0 empty deltas
+  Checkpoint EffectLocations trailers: 0 empty deltas
   Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration
   Checkpoint suffix:0 RPC bits
   Checkpoint CNC brute force: 0 attempted / 0 unwalked
@@ -443,7 +447,7 @@ class MainWiringTests(TempDirTestCase):
             "Array residual: 0 root bits / 0 nested bits / 0 implicit ends",
             "Array leaf errs: 0", "Truncated RPCs: 0", "RPC param walks: 20",
             "Route children: 1 player info / 1 rewards / 1 selected / 1 kills / "
-            "1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes",
+            "1 active effects / 1 ignore actors / 1 blinds / 1 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations",
             "CNC brute force: 4 attempted / 0 unwalked",
             "Movement components: 5 attempted / 5 complete / 0 errors / 0 empty",
             "Component envelopes: 5 validated / 150 payload bytes / 7 unused bits",

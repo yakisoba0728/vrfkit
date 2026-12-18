@@ -79,6 +79,7 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("SelfResStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("Ability State Machine (EquippableStateMachine)", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("TimerStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
+    ("FizzleTimerStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("CloakStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("SpontaneousEquip_StateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("EquippableStateMachine_Dart", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
@@ -701,7 +702,7 @@ mod tests {
                 "{leaf} is RepLayout-only",
             );
         }
-        assert_eq!(rep_layout, 49);
+        assert_eq!(rep_layout, 50);
         let class_net_cache: Vec<&str> = KNOWN_SUBOBJECT_CLASS_PATHS
             .iter()
             .filter(|(_, _, kind)| *kind == GroupKind::ClassNetCache)

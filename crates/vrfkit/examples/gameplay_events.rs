@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use vrfkit::gameplay::{GameplayError, GameplayKind, RoundPhase, native_event, round_phase_event};
+use vrfkit::gameplay::{
+    GameplayError, GameplayKind, RoundPhase, damage_events, kill_events, native_event,
+    round_info_events, round_phase_event, round_result_events, team_economy_events,
+};
 use vrfkit::{ReplayEvent, ReplayReader};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,6 +23,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("native_unprojected", 0),
         ("derived_phase_observations", 0),
         ("derived_unknown_phase", 0),
+        ("record_damage_events", 0),
+        ("record_round_results", 0),
+        ("record_team_economy", 0),
+        ("record_kills", 0),
+        ("record_round_infos", 0),
+        ("record_refused", 0),
     ]);
     let summary = ReplayReader::new().read_path(input, |event| {
         match event {
@@ -35,6 +44,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 *counts.get_mut(key).expect("declared counter") += 1;
             }
             ReplayEvent::Records(batch) => {
+                // Each projection is one pass over this packet's rows; the
+                // refusals are printed with the rest, zeros included.
+                let (damage, results, economy, kills, infos) = (
+                    damage_events(batch.fields),
+                    round_result_events(batch.fields),
+                    team_economy_events(batch.fields),
+                    kill_events(batch.fields),
+                    round_info_events(batch.fields),
+                );
+                for (key, found, refused) in [
+                    ("record_damage_events", damage.items.len(), damage.refused),
+                    ("record_round_results", results.items.len(), results.refused),
+                    ("record_team_economy", economy.items.len(), economy.refused),
+                    ("record_kills", kills.items.len(), kills.refused),
+                    ("record_round_infos", infos.items.len(), infos.refused),
+                ] {
+                    *counts.get_mut(key).expect("declared counter") += found as u64;
+                    *counts.get_mut("record_refused").unwrap() += refused;
+                }
                 for field in batch.fields {
                     if let Some(projected) = round_phase_event(field)? {
                         *counts.get_mut("derived_phase_observations").unwrap() += 1;

@@ -21,8 +21,8 @@ use std::thread;
 use std::time::Instant;
 
 use vrf_container::{
-    event_payload_seconds_matches_time, known_event_word_count, parse_event_chunk,
-    parse_known_event_payload,
+    EventValidation, EventValidationError, known_event_word_count, parse_event_chunk,
+    validate_known_event,
 };
 use vrf_export::{
     ActorWriter, EventRecord, EventWriter, FieldWriter, MovementWriter, NetGuidWriter,
@@ -399,26 +399,27 @@ fn write_event<W: Write + Send>(
 ) -> Result<(), CliError> {
     let event = parse_event_chunk(payload)?;
     totals.event_trailing_bytes += event.trailing_bytes as u64;
-    let parsed_payload = match known_event_word_count(&event.group) {
-        Some(count) => {
-            let parsed = parse_known_event_payload(&event.group, event.payload)
-                .filter(|payload| event_payload_seconds_matches_time(event.time1, payload.seconds));
-            if parsed.is_some() {
-                totals.event_payloads_decoded += 1;
-            } else {
-                totals.event_layout_mismatches += 1;
-                totals.event_first_layout_mismatch.get_or_insert_with(|| {
-                    format!(
-                        "{} declared {count} word(s), public tag/name and millisecond time but its {}-byte payload does not fit that layout",
-                        event.group,
-                        event.payload.len()
-                    )
-                });
-            }
-            parsed
+    // The layout checks only: the row keeps every byte either way, and the
+    // framing checks `Strict` adds are the gameplay projection's.
+    let parsed_payload = match validate_known_event(&event, EventValidation::Layout) {
+        Ok(payload) => {
+            totals.event_payloads_decoded += 1;
+            Some(payload)
         }
-        None => {
+        Err(EventValidationError::UnknownGroup) => {
             totals.event_payload_unknown_groups += 1;
+            None
+        }
+        Err(_) => {
+            totals.event_layout_mismatches += 1;
+            totals.event_first_layout_mismatch.get_or_insert_with(|| {
+                format!(
+                    "{} declared {} word(s), public tag/name and millisecond time but its {}-byte payload does not fit that layout",
+                    event.group,
+                    known_event_word_count(&event.group).unwrap_or_default(),
+                    event.payload.len()
+                )
+            });
             None
         }
     };

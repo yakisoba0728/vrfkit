@@ -1949,6 +1949,178 @@ mod tests {
         }
     }
 
+    const ALARM_CNC: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
+    const ALARM_PARAMS: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm";
+    const ALARM_PARENT: &str = "SoundTheAlarm.SpottedCharactersOnDeath";
+
+    /// One spotted character per `(reference, position bytes)`: a packed
+    /// reference at handle 1 and an f64 vector at handle 2, optionally with the
+    /// position missing from the first element.
+    fn alarm_array(spotted: &[(u32, [f64; 3])], omit_first_position: bool) -> Vec<bool> {
+        let mut array = Vec::new();
+        array.int_packed(spotted.len() as u32);
+        for (index, (reference, position)) in spotted.iter().enumerate() {
+            array.int_packed(index as u32 + 1);
+            let mut guid = Vec::new();
+            guid.int_packed(*reference);
+            array.int_packed(2); // member handle 1
+            array.int_packed(guid.len() as u32);
+            array.extend(guid);
+            if !(omit_first_position && index == 0) {
+                array.int_packed(3); // member handle 2
+                array.int_packed(192);
+                let bytes: Vec<u8> = position.iter().flat_map(|v| v.to_le_bytes()).collect();
+                array.extend(unpack(&bytes));
+            }
+            array.int_packed(0); // element terminator
+        }
+        array.int_packed(0); // array terminator
+        array
+    }
+
+    /// Send `array` as `SoundTheAlarm`'s only parameter through `on_rpc` on
+    /// `block_group`, declaring the members under `member_names`.
+    fn alarm_rpc(
+        array: &[bool],
+        branch: &str,
+        block_group: &str,
+        member_names: [&str; 2],
+    ) -> (RecordBuffers, ExportStats) {
+        let mut rpc = vec![false];
+        rpc.int_packed(1);
+        rpc.int_packed(array.len() as u32);
+        rpc.extend_from_slice(array);
+        rpc.int_packed(0);
+        let rpc_raw = pack(&rpc);
+
+        let mut rig = Rig::default();
+        for (index, path, fields) in [(7, block_group, 1), (8, ALARM_PARAMS, 3)] {
+            rig.cache
+                .add_export_group(vrf_schema::NetFieldExportGroup::new(
+                    path.into(),
+                    index,
+                    fields,
+                ))
+                .unwrap();
+        }
+        for (index, handle, checksum, name) in [
+            (7, 0, 1_000_001, "SoundTheAlarm"),
+            (8, 0, 3_592_556_648, "SpottedCharactersOnDeath"),
+            (8, 1, 2_283_422_916, member_names[0]),
+            (8, 2, 18_986_202, member_names[1]),
+        ] {
+            assert!(rig.cache.set_field_on_group(
+                index,
+                vrf_schema::NetFieldExport {
+                    handle,
+                    compatible_checksum: checksum,
+                    name: name.into(),
+                }
+            ));
+        }
+        let mut sink = rig.sink();
+        sink.set_current_group_path(Arc::from(block_group));
+        sink.enable_measured_array_routes(branch);
+        sink.on_rpc(
+            0,
+            rpc.len() as u32,
+            BitReader::with_bit_len(&rpc_raw, rpc.len() as u64).unwrap(),
+        );
+        let stats = sink.stats.clone();
+        (rig.records, stats)
+    }
+
+    const ALARM_MEMBERS: [&str; 2] = [
+        "SpottedCharacter_9_0123456789ABCDEF0123456789ABCDEF",
+        "CharacterPosition_8_0123456789ABCDEF0123456789ABCDEF",
+    ];
+
+    #[test]
+    fn spotted_characters_rpc_expands_only_on_admitting_branches() {
+        let array = alarm_array(&[(700, [1.0, 2.0, 3.0]), (5, [-4.0, 5.5, 0.0])], false);
+        for (branch, want_children) in [
+            ("++Ares-Core+release-11.06", 4),
+            ("++Ares-Core+release-12.09", 4),
+            ("++Ares-Core+release-12.10", 0),
+            ("++Ares-Core+release-12.11", 0),
+            ("++Ares-Core+release-13.00", 0),
+            ("++Ares-Core+release-13.05", 4),
+            ("++Ares-Core+release-china-13.11", 4),
+            ("++Ares-Core+release-13.07", 0),
+        ] {
+            let (records, stats) = alarm_rpc(&array, branch, ALARM_CNC, ALARM_MEMBERS);
+            assert_eq!(
+                stats.route_children_spotted_characters, want_children as u64,
+                "{branch}"
+            );
+            assert_eq!(stats.array.errors, 0, "{branch}");
+            assert_eq!(stats.array_leaf_decode_errors, 0, "{branch}");
+            assert_eq!(records.fields.len(), want_children + 1, "{branch}");
+            let parent = records.fields.last().unwrap();
+            assert_eq!(parent.field_name.as_deref(), Some(ALARM_PARENT), "{branch}");
+            assert_eq!(parent.bit_count, array.len() as u32, "{branch}");
+            if want_children > 0 {
+                let names: Vec<_> = records.fields[..4]
+                    .iter()
+                    .map(|row| row.field_name.as_deref().unwrap())
+                    .collect();
+                assert_eq!(
+                    names,
+                    [
+                        "SoundTheAlarm.SpottedCharactersOnDeath[0].SpottedCharacter",
+                        "SoundTheAlarm.SpottedCharactersOnDeath[0].CharacterPosition",
+                        "SoundTheAlarm.SpottedCharactersOnDeath[1].SpottedCharacter",
+                        "SoundTheAlarm.SpottedCharactersOnDeath[1].CharacterPosition",
+                    ],
+                    "{branch}"
+                );
+                assert_eq!(records.fields[0].value_i64(), Some(700), "{branch}");
+                assert_eq!(records.fields[2].value_i64(), Some(5), "{branch}");
+                assert_eq!(
+                    records.fields[1].raw_bits.as_deref().map(<[u8]>::len),
+                    Some(24),
+                    "{branch}"
+                );
+            }
+        }
+    }
+
+    /// A parent that is not exactly the measured shape keeps only its raw
+    /// row: a missing member, a different member declaration or another block.
+    #[test]
+    fn spotted_characters_rpc_refuses_changed_shapes() {
+        let branch = "++Ares-Core+release-13.05";
+        let missing = alarm_array(&[(700, [1.0, 2.0, 3.0])], true);
+        let (records, stats) = alarm_rpc(&missing, branch, ALARM_CNC, ALARM_MEMBERS);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_spotted_characters, 0);
+        assert_eq!(stats.array_leaf_decode_errors, 1, "a refused clean walk");
+
+        let nan = alarm_array(&[(700, [f64::NAN, 2.0, 3.0])], false);
+        let (records, stats) = alarm_rpc(&nan, branch, ALARM_CNC, ALARM_MEMBERS);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_spotted_characters, 0);
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+
+        let valid = alarm_array(&[(700, [1.0, 2.0, 3.0])], false);
+        for (block, members) in [
+            (
+                "/Game/GameModes/Swiftplay/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache",
+                ALARM_MEMBERS,
+            ),
+            (ALARM_CNC, ["SpottedCharacter_9_X", "Other_8_X"]),
+            (ALARM_CNC, ["Other_9_X", ALARM_MEMBERS[1]]),
+        ] {
+            let (records, stats) = alarm_rpc(&valid, branch, block, members);
+            assert_eq!(stats.route_children_spotted_characters, 0, "{block}");
+            assert_eq!(records.fields.len(), 1, "{block} {members:?}");
+        }
+        // The control: the same bits on the measured identity expand.
+        let (records, stats) = alarm_rpc(&valid, branch, ALARM_CNC, ALARM_MEMBERS);
+        assert_eq!(stats.route_children_spotted_characters, 2);
+        assert_eq!(records.fields.len(), 3);
+    }
+
     /// A completed walk, with or without the one trailing alignment bit the
     /// grammar allows, is neither a truncation nor a dropped suffix: either
     /// counter firing on it would fire on every well-formed payload.
