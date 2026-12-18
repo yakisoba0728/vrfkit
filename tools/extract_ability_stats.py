@@ -30,7 +30,6 @@ import struct
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
@@ -210,7 +209,7 @@ def build(export: Path) -> dict:
                 if p.get("actor_net_guid") is not None}
     manifest_subjects = set(subjects.values())
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    counts["exports whose build declares no ability statistics component"] = handles is None
+    counts["exports whose build declares no ability statistics component"] = int(handles is None)
 
     def mask(batch):
         return pc.and_(pc.equal(text(batch, "group_path"), GROUP),

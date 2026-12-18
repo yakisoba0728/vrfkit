@@ -64,8 +64,8 @@ COUNT_KEYS = (
     "player state rows", "player state rows of players not in the manifest",
     "untyped one-bit rows read from the bit", "rows with no usable value",
     "callout rows", "callout rows of actors that are not a player body", "force module applies",
-    "force module applies with an unnamed module", "force module applies with an unnamed source",
-    "force module removes", "frame times typed", "frame times read from 32 raw bits",
+    "force module applies sharing a packet", "force module applies with an unnamed module",
+    "force module applies with an unnamed source", "force module removes", "frame times typed", "frame times read from 32 raw bits",
     "frame times unreadable", "frame times not finite",
 )
 
@@ -192,7 +192,7 @@ def build(export: Path) -> dict:
 
     state = defaultdict(lambda: defaultdict(list))  # player state -> field -> [value, ...]
     regions = defaultdict(list)
-    applies, removes, frames = {}, Counter(), []
+    applies, removes, frames = defaultdict(list), Counter(), []
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
         group, field = row["group_path"], row["field_name"]
         field = re.sub(r"_\d+_[0-9A-F]{32}$", "", field)
@@ -212,7 +212,13 @@ def build(export: Path) -> dict:
         elif group.endswith(FORCE_SUFFIX):
             key = (row["actor_net_guid"], row["packet_id"], row["time_ms"])
             if field.startswith(APPLY):
-                applies.setdefault(key, {})[field[len(APPLY):]] = row
+                member_name = field[len(APPLY):]
+                packet_applies = applies[key]
+                if not packet_applies or member_name in packet_applies[-1]:
+                    if packet_applies:
+                        counts["force module applies sharing a packet"] += 1
+                    packet_applies.append({})
+                packet_applies[-1][member_name] = row
             elif field == REMOVE + "ModuleType":
                 counts["force module removes"] += 1
                 removes[row["value_i64"]] += 1
@@ -222,25 +228,26 @@ def build(export: Path) -> dict:
                 frames.append(value)
 
     force_modules = []
-    for (_, _, time_ms), members in sorted(applies.items(), key=lambda kv: (kv[0][2], kv[0][1], kv[0][0])):
-        counts["force module applies"] += 1
-        character = members["Character"]["value_i64"] if "Character" in members else None
-        module = name_of(members["Module"]["value_i64"]) if "Module" in members else None
-        source_guid = members["Source"]["value_i64"] if "Source" in members else None
-        source = name_of(source_guid)
-        counts["force module applies with an unnamed module"] += module is None
-        counts["force module applies with an unnamed source"] += source_guid is not None and source is None
-        x, y, z = _vector(members["SourceLocation"]["value_str"]) if "SourceLocation" in members else (None,) * 3
+    for (_, _, time_ms), packet_applies in sorted(applies.items(), key=lambda kv: (kv[0][2], kv[0][1], kv[0][0])):
+        for members in packet_applies:
+            counts["force module applies"] += 1
+            character = members["Character"]["value_i64"] if "Character" in members else None
+            module = name_of(members["Module"]["value_i64"]) if "Module" in members else None
+            source_guid = members["Source"]["value_i64"] if "Source" in members else None
+            source = name_of(source_guid)
+            counts["force module applies with an unnamed module"] += int(module is None)
+            counts["force module applies with an unnamed source"] += int(source_guid is not None and source is None)
+            x, y, z = _vector(members["SourceLocation"]["value_str"]) if "SourceLocation" in members else (None,) * 3
 
-        def member(key, field="value_i64"):
-            return members[key][field] if key in members else None
+            def member(key, field="value_i64", _members=members):
+                return _members[key][field] if key in _members else None
 
-        force_modules.append({
-            "time_ms": time_ms, "character_net_guid": character, "subject": bodies.get(character),
-            "module": module, "module_type": member("ModuleType"), "source": source,
-            "source_net_guid": source_guid, "duration": member("Duration", "value_f64"),
-            "handle_number": member("HandleNumber"), "net_timestamp": member("NetTimestamp", "value_f64"),
-            "source_x": x, "source_y": y, "source_z": z})
+            force_modules.append({
+                "time_ms": time_ms, "character_net_guid": character, "subject": bodies.get(character),
+                "module": module, "module_type": member("ModuleType"), "source": source,
+                "source_net_guid": source_guid, "duration": member("Duration", "value_f64"),
+                "handle_number": member("HandleNumber"), "net_timestamp": member("NetTimestamp", "value_f64"),
+                "source_x": x, "source_y": y, "source_z": z})
 
     profiles = []
     for guid, subject in sorted(players.items(), key=lambda kv: kv[1]):
