@@ -1,0 +1,352 @@
+"""`extract_economy.py`: round snapshots from RoundInfos (child rows or raw
+bits), money from the component, and the purchase log."""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import FIELD_SCHEMA, array, field_row
+import extract_economy as economy
+
+PS_GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+GUN_GROUP = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C_ClassNetCache"
+HANDLES = {"RoundInfos": 39, "RoundNumber": 40, "StartOfRoundMoney": 41,
+           "StartOfRoundLoadoutValue": 42, "EndOfRoundMoney": 43, "EndOfRoundLoadoutValue": 44}
+#: player state, its pawn, controller and OwnerExclusivePlayerInfo actor
+A = {"ps": 10, "pawn": 100, "ctrl": 900, "info": 11, "subject": "subject-a"}
+B = {"ps": 20, "pawn": 200, "ctrl": 901, "info": 21, "subject": "subject-b"}
+ROUNDS = [(1000, 0), (2000, 1)]
+VANDAL = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C"
+
+
+def int32(value):
+    return struct.pack("<i", value)
+
+
+def round_info_window(index, **members):
+    """The raw bits of one changed RoundInfos element."""
+    leaves = [(HANDLES[name], 32, int32(value)) for name, value in members.items()]
+    return array([(index, leaves)])
+
+
+def row(t, packet, actor, group, name, **kw):
+    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, group_path=group,
+                     field_name=name, **kw)
+
+
+def info_rows(player, t, packet, index, children=True, raw=True, **members):
+    """The rows the exporter writes for one RoundInfos element update."""
+    out = []
+    if children:
+        out += [row(t, packet, player["info"], economy.OEPI_GROUP, f"RoundInfos[{index}].{name}",
+                    value_i64=value, handle=0, bit_count=0) for name, value in members.items()]
+    if raw:
+        bits, count = round_info_window(index, **members)
+        out.append(row(t, packet, player["info"], economy.OEPI_GROUP, "RoundInfos",
+                       handle=39, bit_count=count, raw_bits=bits))
+    return out
+
+
+class EconomyFixture(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self.root / "export"
+        self.export.mkdir()
+
+    def base_rows(self):
+        rows = []
+        for player in (A, B):
+            rows += [row(8, 1, player["ps"], PS_GROUP, "Owner", value_i64=player["ctrl"]),
+                     row(8, 1, player["ps"], PS_GROUP, "SpawnedCharacter", value_i64=player["pawn"]),
+                     row(8, 2, player["info"], economy.OEPI_GROUP, "Owner", value_i64=player["ctrl"])]
+        return rows
+
+    def write(self, rows, *, declared=True, events=ROUNDS, actors=None, net_guids=None, extra_manifest=None):
+        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
+                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        pq.write_table(pa.table({"group": ["roundStarted"] * len(events),
+                                 "time1": pa.array([t for t, _ in events], pa.uint32()),
+                                 "word0": pa.array([n for _, n in events], pa.uint32())}),
+                       self.export / "events.parquet")
+        actors = {500: VANDAL, 501: VANDAL, 502: VANDAL} if actors is None else actors
+        pq.write_table(pa.table({"actor_net_guid": pa.array(list(actors), pa.uint32()),
+                                 "class_path": list(actors.values())}), self.export / "actors.parquet")
+        names = {7001: "Default__AK47WeaponPurchase_C"} if net_guids is None else net_guids
+        pq.write_table(pa.table({"net_guid": pa.array(list(names), pa.uint32()),
+                                 "path": list(names.values())}), self.export / "net_guids.parquet")
+        groups = [{"path": "/Script/ShooterGame.OwnerExclusivePlayerInfo",
+                   "fields": [{"handle": h, "name": n, "compatible_checksum": 1}
+                              for n, h in HANDLES.items()] if declared else []}]
+        manifest = {"replay_build": "++Ares-Core+release-test", "net_field_export_groups": groups,
+                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
+                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
+                                for p in (A, B)], **(extra_manifest or {})}
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return self.export
+
+    def money(self, player, t, name, value, packet=50):
+        return row(t, packet, player["ps"], economy.MONEY_GROUP, name, value_i64=value)
+
+
+class RoundSnapshotTests(EconomyFixture):
+    def rows(self, **kw):
+        return [*self.base_rows(),
+                *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0, StartOfRoundLoadoutValue=0,
+                           EndOfRoundMoney=2250, EndOfRoundLoadoutValue=300, **kw),
+                *info_rows(B, 1900, 11, 0, RoundNumber=0, StartOfRoundMoney=0, StartOfRoundLoadoutValue=0,
+                           EndOfRoundMoney=150, EndOfRoundLoadoutValue=0, **kw),
+                self.money(A, 1010, "StartOfRoundMoney", 800), self.money(A, 1500, "Money", 350),
+                self.money(A, 1890, "Money", 2250), self.money(A, 1890, "TotalMoneyGranted", 3000),
+                self.money(B, 1010, "StartOfRoundMoney", 800), self.money(B, 1500, "Money", 100)]
+
+    def snapshots(self, rows, **kw):
+        document = economy.build(self.write(rows, **kw))
+        return document, {r["subject"]: r for r in document["round_snapshots"]}
+
+    def test_a_snapshot_joins_round_infos_money_and_player(self):
+        document, snaps = self.snapshots(self.rows())
+        a = snaps["subject-a"]
+        self.assertEqual((a["round_number"], a["end_money"], a["end_loadout_value"], a["start_money"],
+                          a["total_money_granted"], a["money_low"]), (0, 2250, 300, 800, 3000, 350))
+        self.assertEqual((a["player_state_net_guid"], a["owner_info_net_guid"]), (10, 11))
+        self.assertEqual(snaps["subject-b"]["end_money"], 150)
+        self.assertEqual(document["counts"]["end money equals the last Money write"], 1)
+        self.assertEqual(document["counts"]["end money differs from the last Money write"], 1)
+        self.assertEqual(document["counts"]["RoundInfos windows with both (agreeing)"], 2)
+
+    def test_a_money_write_at_the_exact_round_start_belongs_to_the_new_round(self):
+        rows = [*self.rows(), *info_rows(A, 2900, 12, 1, RoundNumber=1, StartOfRoundMoney=0,
+                                         StartOfRoundLoadoutValue=0, EndOfRoundMoney=40,
+                                         EndOfRoundLoadoutValue=0),
+                self.money(A, 2000, "Money", 40, packet=70)]
+        document = economy.build(self.write([*self.base_rows(), *rows]))
+        by_round = {(r["subject"], r["round_number"]): r for r in document["round_snapshots"]}
+        self.assertEqual(by_round[("subject-a", 1)]["money_low"], 40)
+        self.assertEqual(by_round[("subject-a", 0)]["money_low"], 350)
+
+    def test_the_always_zero_start_members_are_not_reported(self):
+        """Start members were 0 on every measured row: a 0 start loadout is not a measurement."""
+        document, snaps = self.snapshots(self.rows())
+        a = snaps["subject-a"]
+        self.assertEqual((a["start_loadout_value"], a["round_infos_start_money"],
+                          a["round_infos_start_loadout_value"]), (None, None, None))
+        self.assertEqual(document["counts"]["RoundInfos start members non-zero"], 0)
+        self.assertFalse(document["summary"]["start_members_reported"])
+
+    def test_a_start_member_that_turns_non_zero_is_reported_not_dropped(self):
+        rows = [r for r in self.rows() if "RoundInfos" not in (r["field_name"] or "")]
+        rows += info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=800,
+                          StartOfRoundLoadoutValue=400, EndOfRoundMoney=1, EndOfRoundLoadoutValue=2)
+        document, snaps = self.snapshots(rows)
+        a = snaps["subject-a"]
+        self.assertEqual((a["round_infos_start_money"], a["round_infos_start_loadout_value"]), (800, 400))
+        self.assertEqual(document["counts"]["RoundInfos start members non-zero"], 2)
+        self.assertTrue(document["summary"]["start_members_reported"])
+
+    def test_windows_without_child_rows_are_decoded_from_their_bits(self):
+        document, snaps = self.snapshots(self.rows(children=False))
+        self.assertEqual(snaps["subject-a"]["end_money"], 2250)
+        counts = document["counts"]
+        self.assertEqual((counts["RoundInfos windows decoded from bits"],
+                          counts["RoundInfos windows from child rows"],
+                          counts["RoundInfos child rows"]), (2, 0, 0))
+
+    def test_child_rows_without_a_raw_window_are_enough(self):
+        document, snaps = self.snapshots(self.rows(raw=False))
+        self.assertEqual(snaps["subject-a"]["end_money"], 2250)
+        self.assertEqual(document["counts"]["RoundInfos windows from child rows"], 2)
+        self.assertEqual(document["counts"]["RoundInfos windows with both (agreeing)"], 0)
+
+    def test_child_rows_that_disagree_with_their_bits_fail_the_run(self):
+        rows = self.rows()
+        for r in rows:
+            if r["field_name"] == "RoundInfos[0].EndOfRoundMoney" and r["actor_net_guid"] == A["info"]:
+                r["value_i64"] = 9999
+        self.write(rows)
+        out = self.root / "economy.json"
+        code, _, stderr = run_cli(economy.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("disagree with their raw windows in 1 window", stderr)
+        self.assertFalse(out.exists())
+
+    def test_a_window_that_does_not_decode_is_counted_and_never_guessed(self):
+        rows = [r for r in self.rows(children=False) if r["actor_net_guid"] != B["info"]
+                or r["field_name"] == "Owner"]
+        for r in rows:
+            if r["field_name"] == "RoundInfos" and r["actor_net_guid"] == A["info"]:
+                r["raw_bits"], r["bit_count"] = r["raw_bits"][:-1], r["bit_count"] - 8
+        document, snaps = self.snapshots(rows)
+        self.assertEqual(document["counts"]["RoundInfos windows that did not decode"], 1)
+        self.assertEqual(document["round_snapshots"], [])
+
+    def test_a_handle_the_export_does_not_declare_is_not_decoded(self):
+        document, _ = self.snapshots(self.rows(children=False), declared=False)
+        self.assertEqual(document["counts"]["RoundInfos windows that did not decode"], 2)
+        self.assertEqual(document["round_snapshots"], [])
+
+    def test_an_info_actor_without_a_controller_match_has_no_subject_and_is_counted(self):
+        rows = [r for r in self.rows() if not (r["actor_net_guid"] == B["info"] and r["field_name"] == "Owner")]
+        document, snaps = self.snapshots(rows)
+        self.assertIn(None, snaps)
+        self.assertEqual(document["counts"]["RoundInfos actors without a player"], 1)
+        self.assertIsNone(snaps[None]["player_state_net_guid"])
+        self.assertIsNone(snaps[None]["start_money"])
+
+    def test_a_component_value_that_was_not_resent_is_carried_and_counted(self):
+        rows = self.rows() + info_rows(A, 2900, 20, 1, RoundNumber=1, StartOfRoundMoney=0,
+                                       StartOfRoundLoadoutValue=0, EndOfRoundMoney=50,
+                                       EndOfRoundLoadoutValue=0)
+        document, _ = self.snapshots(rows)
+        second = [r for r in document["round_snapshots"] if r["subject"] == "subject-a"][1]
+        self.assertEqual((second["round_number"], second["start_money"]), (1, 800))
+        self.assertEqual(document["counts"]["start money carried from an earlier round"], 1)
+
+    def test_before_rewards_money_is_placed_in_its_round(self):
+        rows = self.rows() + [row(1880, 3, A["info"], economy.OEPI_GROUP, "EndOfRoundBeforeRewardsMoney",
+                                  value_i64=350)]
+        _, snaps = self.snapshots(rows)
+        self.assertEqual(snaps["subject-a"]["end_money_before_rewards"], 350)
+        self.assertIsNone(snaps["subject-b"]["end_money_before_rewards"])
+
+    def test_declared_members_agree_across_the_manifest_and_the_checkpoint_tables(self):
+        export = self.write(self.rows())
+        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
+                                 "ordinal": pa.array([4], pa.uint32()),
+                                 "group_path": ["/Script/ShooterGame.OwnerExclusivePlayerInfo"]}),
+                       export / "checkpoint_export_groups.parquet")
+        fields = {"checkpoint_index": [0, 0], "group_ordinal": [4, 4], "handle": [40, 41],
+                  "rendered_name": ["RoundNumber", "StartOfRoundMoney"]}
+        pq.write_table(pa.table(fields), export / "checkpoint_export_fields.parquet")
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        found = economy.declared_members(export, manifest, "OwnerExclusivePlayerInfo",
+                                         names=set(economy.ROUND_INFO_MEMBERS))
+        self.assertEqual(found[40], "RoundNumber")
+        self.assertEqual(len(found), 5)
+        fields["rendered_name"][1] = "EndOfRoundMoney"  # handle 41 now declared two ways
+        pq.write_table(pa.table(fields), export / "checkpoint_export_fields.parquet")
+        with self.assertRaisesRegex(ValueError, "handle 41 is declared as"):
+            economy.declared_members(export, manifest, "OwnerExclusivePlayerInfo",
+                                     names=set(economy.ROUND_INFO_MEMBERS))
+
+    def test_declarations_come_from_the_checkpoint_tables_alone_when_the_manifest_has_none(self):
+        export = self.write(self.rows(children=False), declared=False)
+        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
+                                 "ordinal": pa.array([4], pa.uint32()),
+                                 "group_path": ["/Script/ShooterGame.OwnerExclusivePlayerInfo"]}),
+                       export / "checkpoint_export_groups.parquet")
+        pq.write_table(pa.table({"checkpoint_index": pa.array([0] * 5, pa.uint32()),
+                                 "group_ordinal": pa.array([4] * 5, pa.uint32()),
+                                 "handle": pa.array(list(HANDLES.values())[1:], pa.uint32()),
+                                 "rendered_name": list(HANDLES)[1:]}),
+                       export / "checkpoint_export_fields.parquet")
+        document = economy.build(export)
+        self.assertEqual(document["counts"]["RoundInfos windows decoded from bits"], 2)
+        self.assertEqual(len(document["round_snapshots"]), 2)
+
+
+class PurchaseTests(EconomyFixture):
+    def purchase(self, t, actor, *, buyer=A, owner=A, source=None, item=7001, session=True):
+        rows = [row(t, 60 + actor, actor, economy.PURCHASED_GROUP, "Purchaseable", value_i64=item),
+                row(t, 60 + actor, actor, GUN_GROUP, "Owner", value_i64=owner["pawn"])]
+        if buyer is not None:
+            rows.append(row(t, 60 + actor, actor, economy.PURCHASED_GROUP, "PurchasingPlayerState",
+                            value_i64=buyer["ps"]))
+        if source is not None:
+            rows.append(row(t, 60 + actor, actor, economy.PURCHASED_GROUP, "PurchasableTransactionSource",
+                            value_i64=source))
+        if session is not None:
+            rows.append(row(t, 60 + actor, actor, economy.PURCHASED_GROUP, "bIsCurrentSessionPurchase",
+                            value_bool=session))
+        return rows
+
+    def purchases(self, rows, **kw):
+        return economy.build(self.write([*self.base_rows(), *rows], **kw))
+
+    def test_a_purchase_names_its_item_buyer_round_and_class(self):
+        document = self.purchases(self.purchase(1100, 500))
+        (p,) = document["purchases"]
+        self.assertEqual((p["time_ms"], p["round_number"], p["buyer_subject"], p["owner_subject"],
+                          p["purchased_for_other"], p["transaction_source"]),
+                         (1100, 0, "subject-a", "subject-a", False, None))
+        self.assertEqual((p["purchaseable"], p["equippable_class_path"], p["equippable_name"],
+                          p["is_current_session_purchase"]),
+                         ("Default__AK47WeaponPurchase_C", VANDAL, "Vandal", True))
+
+    def test_a_purchase_at_the_exact_round_start_belongs_to_the_new_round(self):
+        document = self.purchases([*self.purchase(1999, 500), *self.purchase(2000, 501)])
+        by_actor = {p["equippable_net_guid"]: p["round_number"] for p in document["purchases"]}
+        self.assertEqual(by_actor, {500: 0, 501: 1})
+
+    def test_a_purchase_for_a_teammate_is_flagged_and_checked_against_its_source(self):
+        rows = self.purchase(2100, 500, buyer=A, owner=B, source=2) + self.purchase(2200, 501, source=12)
+        document = self.purchases(rows)
+        by_actor = {p["equippable_net_guid"]: p for p in document["purchases"]}
+        self.assertEqual((by_actor[500]["round_number"], by_actor[500]["purchased_for_other"],
+                          by_actor[500]["owner_subject"]), (1, True, "subject-b"))
+        self.assertEqual(by_actor[501]["purchased_for_other"], False)
+        counts = document["counts"]
+        self.assertEqual((counts["purchases for another player"], counts["purchase source 2 with buyer == owner"]),
+                         (1, 0))
+        self.assertEqual(document["summary"]["purchases_by_transaction_source"],
+                         {"12": 1, "2": 1})
+        bad = self.purchases(self.purchase(2100, 500, buyer=A, owner=A, source=2))
+        self.assertEqual(bad["counts"]["purchase source 2 with buyer == owner"], 1)
+
+    def test_a_purchase_without_a_buyer_or_item_keeps_the_absence_visible(self):
+        document = self.purchases(self.purchase(1100, 502, buyer=None, item=9999, session=None))
+        (p,) = document["purchases"]
+        self.assertEqual((p["buyer_subject"], p["purchased_for_other"], p["purchaseable"],
+                          p["is_current_session_purchase"]), (None, None, None, None))
+        self.assertEqual(document["counts"]["purchases without a buyer"], 1)
+        self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
+
+    def test_a_buyer_the_manifest_does_not_list_is_counted(self):
+        stranger = {"ps": 77, "pawn": 300}
+        document = self.purchases(self.purchase(1100, 500, buyer=stranger))
+        self.assertEqual(document["counts"]["purchases with an unknown buyer"], 1)
+        self.assertIsNone(document["purchases"][0]["buyer_subject"])
+
+    def test_a_purchase_before_the_first_round_has_no_round(self):
+        document = self.purchases(self.purchase(500, 500))
+        self.assertIsNone(document["purchases"][0]["round_number"])
+        self.assertEqual(document["counts"]["purchases before the first round"], 1)
+
+    def test_actors_with_only_an_owner_are_not_purchases(self):
+        document = self.purchases([row(1100, 80, 500, GUN_GROUP, "Owner", value_i64=A["pawn"])])
+        self.assertEqual((document["purchases"], document["counts"]["purchase actors"]), ([], 0))
+
+
+class CliTests(EconomyFixture):
+    def test_the_cli_writes_sorted_json_and_prints_every_count(self):
+        rows = [*self.base_rows(), *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0,
+                                              StartOfRoundLoadoutValue=0, EndOfRoundMoney=5,
+                                              EndOfRoundLoadoutValue=1)]
+        self.write(rows)
+        out = self.root / "economy.json"
+        code, stdout, _ = run_cli(economy.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema_version"], economy.SCHEMA_VERSION)
+        self.assertEqual(list(document["counts"]), list(economy.COUNT_KEYS))
+        for key in economy.COUNT_KEYS:
+            self.assertIn(f"  {key}: ", stdout)
+        self.assertIn("1 round snapshot(s) for 1 player(s), 0 purchase(s)", stdout)
+        first = out.read_bytes()
+        run_cli(economy.main, "--export", self.export, "--out", out)
+        self.assertEqual(out.read_bytes(), first)
+
+    def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
+        self.write(self.base_rows())
+        for target in (Path(economy.__file__), self.export / "fields.parquet",
+                       self.export / "manifest.json"):
+            with self.subTest(target=target.name):
+                before = target.read_bytes()
+                code, stdout, stderr = run_cli(economy.main, "--export", self.export, "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("output aliases an input or implementation file", stderr)
+                self.assertEqual(target.read_bytes(), before)
