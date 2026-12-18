@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
 use vrf_container::{
@@ -132,15 +132,11 @@ impl FileInput {
         let ahead = main.reopen(&path)?;
         thread::scope(|scope| {
             let (tx, rx) = sync_channel(0);
-            let (spare_tx, spare_rx) = channel();
-            scope.spawn(move || prefetch(ahead, compressed, encrypted, &tx, &spare_rx));
+            scope.spawn(move || prefetch(ahead, compressed, encrypted, &tx));
             walk_chunks(
                 main,
                 checkpoints,
-                Prefetched::Helper {
-                    chunks: &rx,
-                    spare: &spare_tx,
-                },
+                Prefetched::Helper { chunks: &rx },
                 progress,
                 on_chunk,
             )
@@ -152,12 +148,11 @@ impl FileInput {
 enum Prefetched<'a> {
     /// Read and decompressed in the walk itself.
     Inline { compressed: bool, encrypted: bool },
-    /// Decompressed by the helper thread; each buffer goes back on `spare`
-    /// after its chunk is handled, so two buffers serve the whole walk.
-    Helper {
-        chunks: &'a Receiver<Decompressed>,
-        spare: &'a Sender<Vec<u8>>,
-    },
+    /// Decompressed by the helper thread into a buffer of its own for each
+    /// chunk. Recycling two buffers instead kept both fully resident, which
+    /// raised `validate`'s peak on a 48 MB replay from 31 to 35 MiB: a fresh
+    /// zeroed allocation is resident only as far as the codec has filled it.
+    Helper { chunks: &'a Receiver<Decompressed> },
 }
 
 /// The helper thread's loop: every ReplayData chunk, decompressed in file
@@ -168,7 +163,6 @@ fn prefetch(
     compressed: bool,
     encrypted: bool,
     tx: &SyncSender<Decompressed>,
-    spare: &Receiver<Vec<u8>>,
 ) {
     let mut encoded = Vec::new();
     loop {
@@ -176,7 +170,7 @@ fn prefetch(
             while let Some((kind, size)) = ahead.next_header()? {
                 if kind == ChunkType::ReplayData {
                     ahead.read_payload(size, &mut encoded)?;
-                    let mut plain = spare.try_recv().unwrap_or_default();
+                    let mut plain = Vec::new();
                     let unread =
                         decompress_replay_data_into(&encoded, compressed, encrypted, &mut plain)?;
                     return Ok(Some((plain, unread)));
@@ -239,15 +233,13 @@ fn walk_chunks(
         main.skip_payload()?;
         match kind {
             ChunkType::ReplayData => {
-                let Prefetched::Helper { chunks, spare } = &replay_data else {
+                let Prefetched::Helper { chunks } = &replay_data else {
                     unreachable!("an inline walk decompresses ReplayData above");
                 };
                 let (plain, unread) = chunks.recv().map_err(|_| {
                     CliError::Usage("the decompression thread stopped".to_owned())
                 })??;
                 on_chunk(Chunk::ReplayData(&plain, unread))?;
-                // The helper may already be gone; the buffer is then just freed.
-                let _ = spare.send(plain);
             }
             // Main-only callers count snapshots without buffering.
             ChunkType::Checkpoint => on_chunk(Chunk::Checkpoint(&[]))?,

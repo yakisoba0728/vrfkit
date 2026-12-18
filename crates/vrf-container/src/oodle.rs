@@ -268,12 +268,7 @@ fn inflate_into(
 ) -> Result<usize, ContainerError> {
     check_block_framing(input, decompressed_size)?;
     shrink_retained(out);
-    out.try_reserve_exact(decompressed_size).map_err(|_| {
-        ContainerError::OodleDecompression(format!(
-            "cannot reserve {decompressed_size} bytes for the decompressed chunk"
-        ))
-    })?;
-    out.resize(decompressed_size, 0);
+    zero_into(out, decompressed_size)?;
     let result = catch_codec_panic(std::panic::AssertUnwindSafe(|| {
         inflate_unguarded(input, out)
     }));
@@ -281,6 +276,33 @@ fn inflate_into(
         out.clear();
     }
     result
+}
+
+/// Make `out` exactly `size` zero bytes, or fail if the allocator cannot
+/// provide them.
+///
+/// A buffer that already holds the capacity is zeroed in place: its pages are
+/// resident anyway. Otherwise a fresh zeroed allocation replaces it, which the
+/// OS serves as untouched pages that become resident only as the codec fills
+/// them; `resize` would instead touch all of them up front, and with a
+/// decompression thread running one chunk ahead that raised the peak resident
+/// size of `validate` on a 48 MB replay from 31 to 39 MiB. The reservation is
+/// probed first because `vec!` aborts where `try_reserve_exact` reports.
+#[cfg(feature = "oodle")]
+fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
+    if out.capacity() >= size {
+        out.resize(size, 0);
+        return Ok(());
+    }
+    let mut probe = Vec::<u8>::new();
+    probe.try_reserve_exact(size).map_err(|_| {
+        ContainerError::OodleDecompression(format!(
+            "cannot reserve {size} bytes for the decompressed chunk"
+        ))
+    })?;
+    drop(probe);
+    *out = vec![0u8; size];
+    Ok(())
 }
 
 /// Smallest input that can hold `decompressed_size` output bytes, and a first
