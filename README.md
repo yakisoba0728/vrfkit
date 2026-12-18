@@ -285,7 +285,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
 - **Workspace unsafe-code policy** — `#![forbid(unsafe_code)]` in every crate.
   Dependencies have separate policies; default Parquet compression includes
   native Zstd. The core-only Reader excludes Arrow, Parquet and Zstd.
-- **984 Rust tests (Windows)** / **983 Rust tests (non-Windows)** plus
+- **1003 Rust tests (Windows)** / **1002 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode
   errors / semantics).
 
@@ -326,8 +326,8 @@ The [changelog](CHANGELOG.md) and
 changes.
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**983 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **984 Rust tests (Windows)**. The full Python suite has
+**1002 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **1003 Rust tests (Windows)**. The full Python suite has
 **1622 Python tests**. The documentation guard
 measures the executing platform's suites. The historical [common build audit](docs/BUILD_VERIFICATION.md)
 records replay validation, checkpoint export and independent value checks for
@@ -435,14 +435,14 @@ and the scoped types miss -- a claim about Unreal, not about one Blueprint.
 committed export baseline `tools/baselines/export_02d4d478.json`:
 
 ```
-Decoded OK:   825,132      Decode errors:      0
-Raw/Skip:      24,747      Not in table: 137,867
-No field name:  1,249      Typed:          83.4%
+Decoded OK:   831,661      Decode errors:      0
+Raw/Skip:      24,107      Not in table: 131,978
+No field name:  1,249      Typed:          84.1%
 Effect blobs:  61,617
 ```
 
 The five buckets (with `Decode errors: 0`) partition `Rows offered` exactly
-(825,132 + 0 + 24,747 + 137,867 + 1,249 = 988,995), and `Typed` is
+(831,661 + 0 + 24,107 + 131,978 + 1,249 = 988,995), and `Typed` is
 `Decoded OK / Rows offered`. `check_docs.py`
 compares these counters and USAGE's Parquet row/byte table with that baseline.
 
@@ -455,7 +455,7 @@ prints identically.
 
 Physical value coverage -- `fields.parquet` rows with a non-null `value_*` --
 is a different population from the overlay's input rows: the reference
-baseline has 942,421 typed rows out of 1,296,660 (72.68%), measured from its
+baseline has 949,378 typed rows out of 1,297,088 (73.19%), measured from its
 columns, and it is not a fraction of all game information understood.
 `Typed`, the overlay counter, the `compatible_checksum` buckets that separate
 "nobody described this" from "we missed this", and

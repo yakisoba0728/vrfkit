@@ -128,6 +128,11 @@ const LEAF_RULES: &[LeafRule] = {
         (ActiveBlinds, 10, Some("BlindConfig"), Some(4_121_438_116), Field(ObjectNetGuid), NoneOrSame, &[16]),
         // A null actor is the one-byte IntPacked zero (59 windows in the 81-file audit).
         (ActiveBlinds, 11, Some("CausingActor"), Some(2_370_661_694), Field(ObjectNetGuid), NoneOrSame, &[8, 16, 24]),
+        // The property arrays hold one object reference per element, at the
+        // widths measured on every build that declares them (no table entry).
+        (VisibleCharacterOverrides, 3, Some("VisibleCharacterOverrides"), Some(3_002_942_450), Field(ObjectNetGuid), NoEntry, &[16, 24]),
+        (AuthUsingCharacters, 6, Some("User"), Some(467_255_569), Field(ObjectNetGuid), NoEntry, &[16, 24]),
+        (SpawnedAttributes, 55, Some("SpawnedAttributes"), Some(3_229_084_341), Field(ObjectNetGuid), NoEntry, &[8, 16, 24]),
     ]
 };
 
@@ -439,6 +444,19 @@ fn measured_array_route(
         ("/Game/Characters/Clay/Clay_PC.Clay_PC_C", "FocusProjectiles", Some(957_945_936)) => {
             MeasuredArrayRoute::FocusProjectiles
         }
+        (
+            "/Script/ShooterGame.ShooterCharacterVisionComponent",
+            "VisibleCharacterOverrides",
+            Some(2_906_939_783),
+        ) => MeasuredArrayRoute::VisibleCharacterOverrides,
+        ("/Script/ShooterGame.UsableComponent", "AuthUsingCharacters", Some(2_354_322_982)) => {
+            MeasuredArrayRoute::AuthUsingCharacters
+        }
+        (
+            "/Script/ShooterGame.AresAbilitySystemComponent",
+            "SpawnedAttributes",
+            Some(3_532_347_751),
+        ) => MeasuredArrayRoute::SpawnedAttributes,
         _ => return None,
     };
     Some(route)
@@ -619,15 +637,28 @@ impl ExportSink<'_> {
             }
             Some(route) => {
                 let blinds = route == MeasuredArrayRoute::ActiveBlinds;
-                let array_bits = if blinds {
+                let visible = route == MeasuredArrayRoute::VisibleCharacterOverrides;
+                // All-or-nothing routes: every handle declared, explicit terminators.
+                let strict = blinds
+                    || visible
+                    || matches!(
+                        route,
+                        MeasuredArrayRoute::AuthUsingCharacters
+                            | MeasuredArrayRoute::SpawnedAttributes
+                    );
+                let array_bits = if blinds || visible {
                     active_blind_array_bits(raw, bit_count)
                 } else {
                     bit_count
                 };
                 if array_bits != bit_count {
-                    self.stats.active_blinds_empty_trailers += 1;
+                    if visible {
+                        self.stats.visible_character_overrides_empty_trailers += 1;
+                    } else {
+                        self.stats.active_blinds_empty_trailers += 1;
+                    }
                 }
-                if blinds
+                if strict
                     && !strict_nested_array_preflight(
                         raw,
                         array_bits,
@@ -694,7 +725,7 @@ impl ExportSink<'_> {
                 (leaf, nested)
             })
             .collect();
-        if route == Some(MeasuredArrayRoute::ActiveBlinds)
+        if route.is_some_and(|route| route.is_all_or_nothing())
             && leaves.iter().any(|(leaf, _)| leaf.is_none())
         {
             self.stats.array_leaf_decode_errors += 1;
@@ -1107,6 +1138,30 @@ mod tests {
     const FOCUS_GROUP: &str = "/Game/Characters/Clay/Clay_PC.Clay_PC_C";
     const FOCUS_PARENT: (&str, &str, u32) = (FOCUS_GROUP, "FocusProjectiles", 957_945_936);
     const FOCUS_MEMBER: (u32, &str, u32) = (46, "FocusProjectiles", 831_657_485);
+    const VISIBLE: ((&str, &str, u32), (u32, &str, u32)) = (
+        (
+            "/Script/ShooterGame.ShooterCharacterVisionComponent",
+            "VisibleCharacterOverrides",
+            2_906_939_783,
+        ),
+        (3, "VisibleCharacterOverrides", 3_002_942_450),
+    );
+    const AUTH_USING: ((&str, &str, u32), (u32, &str, u32)) = (
+        (
+            "/Script/ShooterGame.UsableComponent",
+            "AuthUsingCharacters",
+            2_354_322_982,
+        ),
+        (6, "User", 467_255_569),
+    );
+    const SPAWNED: ((&str, &str, u32), (u32, &str, u32)) = (
+        (
+            "/Script/ShooterGame.AresAbilitySystemComponent",
+            "SpawnedAttributes",
+            3_532_347_751,
+        ),
+        (55, "SpawnedAttributes", 3_229_084_341),
+    );
     const EFFECTS_GROUP: &str = "/Script/ShooterGame.EffectManagerComponent";
     const IGNORE_GROUP: &str = "/Script/ShooterGame.FiniteSpeedMovementComponent";
     const BLINDS: (&str, &str, u32) = (
@@ -2502,6 +2557,9 @@ mod tests {
     fn case_for(route: MeasuredArrayRoute) -> Option<Case> {
         let mut reference = Vec::new();
         reference.int_packed(5);
+        // The 16-bit packed reference the two player-list properties carry.
+        let mut wide = Vec::new();
+        wide.int_packed(700);
         let case = match route {
             MeasuredArrayRoute::KillData => (
                 (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM),
@@ -2540,6 +2598,15 @@ mod tests {
             ),
             MeasuredArrayRoute::FocusProjectiles => {
                 (FOCUS_PARENT, FOCUS_MEMBER, one_leaf(46, &reference))
+            }
+            MeasuredArrayRoute::VisibleCharacterOverrides => {
+                (VISIBLE.0, VISIBLE.1, one_leaf(VISIBLE.1.0, &wide))
+            }
+            MeasuredArrayRoute::AuthUsingCharacters => {
+                (AUTH_USING.0, AUTH_USING.1, one_leaf(AUTH_USING.1.0, &wide))
+            }
+            MeasuredArrayRoute::SpawnedAttributes => {
+                (SPAWNED.0, SPAWNED.1, one_leaf(SPAWNED.1.0, &reference))
             }
             // An RPC parameter, not a flattened property; its gate is
             // `projectile_path_rpc_expands_only_on_admitting_branches`.
@@ -2595,6 +2662,9 @@ mod tests {
                     stats.route_children_active_blinds,
                     stats.route_children_projectile_path,
                     stats.route_children_focus_projectiles,
+                    stats.route_children_visible_character_overrides,
+                    stats.route_children_auth_using_characters,
+                    stats.route_children_spawned_attributes,
                 ];
                 let want = MeasuredArrayRoute::ALL
                     .map(|r| u64::from(r == route && admitted.admits(route)));
@@ -2621,9 +2691,9 @@ mod tests {
                 }
             }
         }
-        // Not vacuous: each of the eight flattened routes expanded on some
+        // Not vacuous: each of the eleven flattened routes expanded on some
         // branch, and the run with no branch kept every one of them raw.
-        assert_eq!(expanded.len(), 8, "{expanded:?}");
+        assert_eq!(expanded.len(), 11, "{expanded:?}");
     }
 
     /// Every flattened route keeps only its raw parent when the group, parent
@@ -2661,6 +2731,7 @@ mod tests {
                 );
                 assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0, "{at}");
                 assert_eq!(stats.active_blinds_empty_trailers, 0, "{at}");
+                assert_eq!(stats.visible_character_overrides_empty_trailers, 0, "{at}");
                 if inexact {
                     assert!(
                         stats.array.unconsumed_root_bits > 0
@@ -2683,10 +2754,7 @@ mod tests {
             let Some((identity, _, _)) = case_for(route) else {
                 continue;
             };
-            if matches!(
-                route,
-                MeasuredArrayRoute::ActiveBlinds | MeasuredArrayRoute::FocusProjectiles
-            ) {
+            if route.is_all_or_nothing() || route == MeasuredArrayRoute::FocusProjectiles {
                 continue;
             }
             let bits = one_leaf(19, &[true, false, true]);
@@ -2706,6 +2774,158 @@ mod tests {
             );
             assert_eq!(stats.array.fields_emitted, 1, "{route:?}");
             assert_eq!(stats.tracked_rewards_opaque_empty_variants, 0);
+        }
+    }
+
+    /// An array of `(index, handle, payload)` elements under `capacity`, with
+    /// the explicit element and root terminators.
+    fn elements(capacity: u32, items: &[(u32, u32, Vec<bool>)]) -> Vec<bool> {
+        let mut bits = Vec::new();
+        bits.int_packed(capacity);
+        for (index, handle, payload) in items {
+            for value in [index + 1, handle + 1, payload.len() as u32] {
+                bits.int_packed(value);
+            }
+            bits.extend_from_slice(payload);
+            bits.int_packed(0);
+        }
+        bits.int_packed(0);
+        bits
+    }
+
+    fn packed(value: u32) -> Vec<bool> {
+        let mut bits = Vec::new();
+        bits.int_packed(value);
+        bits
+    }
+
+    #[test]
+    fn property_routes_type_every_element_at_the_measured_widths() {
+        // 5 is one byte, 700 two, 70,000 three.
+        for (route, (identity, member), widths) in [
+            (
+                MeasuredArrayRoute::VisibleCharacterOverrides,
+                VISIBLE,
+                vec![700, 70_000],
+            ),
+            (
+                MeasuredArrayRoute::AuthUsingCharacters,
+                AUTH_USING,
+                vec![700, 70_000],
+            ),
+            (
+                MeasuredArrayRoute::SpawnedAttributes,
+                SPAWNED,
+                vec![5, 700, 70_000],
+            ),
+        ] {
+            let items: Vec<_> = widths
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (i as u32 * 3, member.0, packed(*value)))
+                .collect();
+            let bits = elements(10, &items);
+            let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
+            let at = format!("{route:?}");
+            assert_eq!(records.fields.len(), widths.len() + 1, "{at}");
+            for (i, value) in widths.iter().enumerate() {
+                let child = &records.fields[i];
+                let want = format!("{}[{}].{}", identity.1, i * 3, member.1);
+                assert_eq!(child.field_name.as_deref(), Some(want.as_str()), "{at}");
+                assert_eq!(
+                    values(child),
+                    (Some(i64::from(*value)), None, None, None),
+                    "{at}"
+                );
+            }
+            assert_eq!(
+                records.fields.last().unwrap().raw_bits.as_deref(),
+                Some(pack(&bits).as_slice()),
+                "{at}"
+            );
+            assert_eq!(stats.array_leaf_decode_errors, 0, "{at}");
+            assert!(stats.array.is_clean(), "{at}");
+            let counted = [
+                stats.route_children_visible_character_overrides,
+                stats.route_children_auth_using_characters,
+                stats.route_children_spawned_attributes,
+            ];
+            let want = [
+                u64::from(route == MeasuredArrayRoute::VisibleCharacterOverrides),
+                u64::from(route == MeasuredArrayRoute::AuthUsingCharacters),
+                u64::from(route == MeasuredArrayRoute::SpawnedAttributes),
+            ];
+            assert_eq!(counted, want.map(|n| n * widths.len() as u64), "{at}");
+        }
+    }
+
+    #[test]
+    fn property_routes_refuse_the_whole_array_for_one_unmeasured_leaf() {
+        // 2,097,152 is a four-byte (32-bit) reference: no route measured one.
+        let four_bytes = packed(2_097_152);
+        assert_eq!(four_bytes.len(), 32);
+        for (identity, member) in [VISIBLE, AUTH_USING, SPAWNED] {
+            let good = (0, member.0, packed(700));
+            let at = identity.1;
+            // A width no rule lists, after one that decodes.
+            let bits = elements(4, &[good.clone(), (1, member.0, four_bytes.clone())]);
+            let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
+            assert_eq!(records.fields.len(), 1, "{at}");
+            assert_eq!(stats.array_leaf_decode_errors, 1, "{at}");
+            // A handle the rules do not list.
+            let bits = elements(4, &[good.clone(), (1, 19, packed(700))]);
+            let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
+            assert_eq!(records.fields.len(), 1, "{at}");
+            assert!(stats.array.errors > 0, "{at}");
+            // The declaration at the leaf handle differs in name or checksum.
+            let bits = elements(4, &[good.clone()]);
+            for declared in [
+                (member.0, "Other", member.2),
+                (member.0, member.1, member.2 + 1),
+            ] {
+                let (records, stats) =
+                    export_array(identity, &[declared], &bits, Some(MEASURED_BUILD));
+                assert_eq!(records.fields.len(), 1, "{at} {declared:?}");
+                assert_eq!(stats.array_leaf_decode_errors, 1, "{at} {declared:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_visible_overrides_spares_the_empty_delta_trailer() {
+        // Capacity two, the index terminator, one extra zero byte.
+        let mut shape = packed(2);
+        shape.extend(packed(0));
+        shape.extend(packed(0));
+        assert_eq!(shape.len(), 24);
+        let (identity, member) = VISIBLE;
+        let (records, stats) = export_array(identity, &[member], &shape, Some(MEASURED_BUILD));
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(
+            records.fields[0].raw_bits.as_deref(),
+            Some(pack(&shape).as_slice()),
+            "the parent keeps the spared byte"
+        );
+        assert_eq!(stats.visible_character_overrides_empty_trailers, 1);
+        assert_eq!(stats.active_blinds_empty_trailers, 0);
+        assert_eq!(stats.route_children_visible_character_overrides, 0);
+        assert!(stats.array.is_clean());
+        // A nonzero byte is refused and spared nowhere.
+        let mut nonzero = packed(2);
+        nonzero.extend(packed(0));
+        nonzero.extend(packed(1));
+        let (_, stats) = export_array(identity, &[member], &nonzero, Some(MEASURED_BUILD));
+        assert_eq!(stats.visible_character_overrides_empty_trailers, 0);
+        assert!(stats.array.errors > 0 || stats.array.unconsumed_root_bits > 0);
+        // The other two property routes carry no such tolerance.
+        for (identity, member) in [AUTH_USING, SPAWNED] {
+            let (_, stats) = export_array(identity, &[member], &shape, Some(MEASURED_BUILD));
+            assert_eq!(
+                stats.visible_character_overrides_empty_trailers, 0,
+                "{identity:?}"
+            );
+            assert_eq!(stats.active_blinds_empty_trailers, 0, "{identity:?}");
+            assert!(stats.array.errors > 0, "{identity:?}");
         }
     }
 

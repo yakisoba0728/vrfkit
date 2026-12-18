@@ -106,8 +106,8 @@ mod rpc;
 mod types;
 
 pub use error::MovementError;
-pub use rpc::{decode_movement_rpc, decode_movement_rpc_with_context};
-pub use types::{MovementContext, MovementMove, RpcDecodeResult};
+pub use rpc::{decode_movement_rpc, decode_movement_rpc_raw, decode_movement_rpc_with_context};
+pub use types::{MovementContext, MovementMove, MovementMoveRaw, MovementWire, RpcDecodeResult};
 
 #[cfg(test)]
 mod tests;

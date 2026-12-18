@@ -7,7 +7,7 @@
 //! | 0 | u32 | NetworkMagic (`0x2CF5A13D`) |
 //! | 4 | u32 | NetworkVersion (19) |
 //! | 8 | i32 | CustomVersionCount |
-//! | 12 | [20 x N] | CustomVersionEntries (skipped) |
+//! | 12 | [20 x N] | CustomVersionEntries (GUID 16B + i32 version), kept |
 //! | ... | u32 | NetworkChecksum |
 //! | ... | u32 | EngineNetworkProtocolVersion (32) |
 //! | ... | u32 | GameNetworkProtocolVersion |
@@ -62,10 +62,26 @@ pub struct ReplayVersion {
 pub struct ReplayHeader {
     /// Pinned at 19.
     pub network_version: u32,
+    /// The header's custom-version table: `(GUID words, version)` in wire
+    /// order. Not validated (the info section's own table carries the one
+    /// pinned entry); kept so a consumer can see what the engine declared.
+    pub custom_versions: Vec<([u32; 4], i32)>,
     pub network_checksum: u32,
     /// Pinned at 32.
     pub engine_network_protocol_version: u32,
     pub game_network_protocol_version: u32,
+    /// The bytes of the length-prefixed extension 12.06 and later insert
+    /// after the branch, verbatim and uninterpreted; `None` for the legacy
+    /// 11.06-12.05 layout, which has none (`Some` of an empty vector is an
+    /// extension that declared zero bytes).
+    pub valorant_header_extension_raw: Option<Vec<u8>>,
+    /// The extension as text: the u32 ahead of it is an Unreal FString's
+    /// length, so the bytes are one NUL-terminated UTF-8 string (`"19"`,
+    /// `"8"`, ... in measured 12.06-13.11 and china-13.11 headers). `None`
+    /// for the legacy layout, and for bytes that are not exactly one such
+    /// string (an interior NUL, no terminator, invalid UTF-8): those stay in
+    /// `valorant_header_extension_raw`, never guessed at.
+    pub valorant_header_extension: Option<String>,
     /// Session GUID stored as four u32 values (Unreal serialisation order).
     pub guid: [u32; 4],
     pub replay_version: ReplayVersion,
@@ -86,6 +102,16 @@ pub struct ReplayHeader {
     /// Payload bytes past `BuildTargetType`, reported uninterpreted: non-zero
     /// means the header grew. The manifest's `header_trailing_bytes`.
     pub trailing_bytes: usize,
+}
+
+/// `raw` as text when it is exactly one NUL-terminated UTF-8 string with no
+/// other NUL, else `None`.
+fn extension_text(raw: &[u8]) -> Option<&str> {
+    let (&nul, text) = raw.split_last()?;
+    if nul != 0 || text.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(text).ok()
 }
 
 pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, ContainerError> {
@@ -111,11 +137,20 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
             max: MAX_CUSTOM_VERSION_COUNT,
         });
     }
+    // The count was range-checked above and each entry is a fixed
+    // `CUSTOM_VERSION_ENTRY_BYTES`, so a short payload is refused before any
+    // entry is read, as skipping the table was.
     let skip_bits =
         u64::from(custom_version_count as u32) * u64::from(CUSTOM_VERSION_ENTRY_BYTES) * 8;
-    reader
-        .skip_bits(skip_bits)
+    let mut table = reader
+        .sub_reader(skip_bits)
         .map_err(|e| ContainerError::BitIo(e.to_string()))?;
+    let mut custom_versions = Vec::with_capacity(custom_version_count as usize);
+    for _ in 0..custom_version_count {
+        let guid = read_guid(&mut table)?;
+        let version = read_i32(&mut table, "custom version")?;
+        custom_versions.push((guid, version));
+    }
 
     let network_checksum = read_u32(&mut reader, "network checksum")?;
 
@@ -163,11 +198,23 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
             | "++Ares-Core+release-12.04"
             | "++Ares-Core+release-12.05"
     );
+    let mut valorant_header_extension_raw = None;
+    let mut valorant_header_extension = None;
     if !legacy_header {
         let valorant_skip_count = read_u32(&mut reader, "valorant skip byte count")?;
-        reader
-            .skip_bits(u64::from(valorant_skip_count) * 8)
+        let mut extension = reader
+            .sub_reader(u64::from(valorant_skip_count) * 8)
             .map_err(|e| ContainerError::BitIo(e.to_string()))?;
+        let mut bytes = Vec::with_capacity(valorant_skip_count.min(4096) as usize);
+        while !extension.at_end() {
+            bytes.push(
+                extension
+                    .read_u8()
+                    .map_err(|e| ContainerError::BitIo(e.to_string()))?,
+            );
+        }
+        valorant_header_extension = extension_text(&bytes).map(str::to_owned);
+        valorant_header_extension_raw = Some(bytes);
     }
 
     let ue4_version = read_u32(&mut reader, "UE4 version")?;
@@ -226,9 +273,12 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
 
     Ok(ReplayHeader {
         network_version,
+        custom_versions,
         network_checksum,
         engine_network_protocol_version,
         game_network_protocol_version,
+        valorant_header_extension_raw,
+        valorant_header_extension,
         guid,
         replay_version,
         ue4_version,

@@ -341,6 +341,12 @@ ADDITIONS = pins([
     # CorrectionIndex at the same point. The handle moved at 12.04; the name did not.
     ("/Script/ShooterGame.AresInventory", "Int32",
      ("CorrectionIndex", "LastSeenClientCorrectionIndex")),
+    # The 16 (17 from 13.09) slots of a static array: each slot is its own
+    # declaration, handles 2..17 (2..18) with one checksum each, identical on
+    # every build. All 143,766 rows (41 exports, 29 builds, main and checkpoint)
+    # consume exactly as one IntPacked NetGUID, none null, all even (dynamic);
+    # 113,635 name an object the same export carries fields for.
+    ("/Script/ShooterGame.AresInventory", "ObjectNetGuid", "ItemSlots"),
     # An FTransform parameter arrives as three double vectors, none declared:
     # as 3 x f64 Scale3D is exactly (1, 1, 1) on every row, and `248` is a map
     # location. `249` is the Rotation FQuat's X/Y/Z (747197698 reproduces

@@ -33,6 +33,11 @@ use crate::limits::{
 pub struct ReplayInfo {
     /// Match duration in milliseconds.
     pub length_in_ms: i32,
+    /// The info section's custom-version table: `(GUID words, version)` in
+    /// wire order, every entry (the one pinned `LocalReplay` entry among
+    /// them). Kept so an engine bump that adds a GUID is visible, not merely
+    /// tolerated.
+    pub custom_versions: Vec<([u32; 4], i32)>,
     /// Network version as the info section declares it: unvalidated, and not
     /// the 19 the Header chunk pins. `02d4d478` carries 480767974 here.
     pub network_version: u32,
@@ -77,6 +82,7 @@ pub(crate) fn parse_replay_info(data: &[u8]) -> Result<(ReplayInfo, usize), Cont
 
     let mut found_local_replay = false;
     let mut seen_guids: Vec<[u32; 4]> = Vec::new();
+    let mut custom_versions = Vec::new();
 
     for _ in 0..custom_version_count {
         let guid = read_guid(&mut reader)?;
@@ -86,6 +92,7 @@ pub(crate) fn parse_replay_info(data: &[u8]) -> Result<(ReplayInfo, usize), Cont
             return Err(ContainerError::DuplicateCustomVersion);
         }
         seen_guids.push(guid);
+        custom_versions.push((guid, version));
 
         if guid == LOCAL_REPLAY_GUID {
             // The only pin. Other GUIDs are ignored, as Unreal readers do, so an
@@ -136,6 +143,7 @@ pub(crate) fn parse_replay_info(data: &[u8]) -> Result<(ReplayInfo, usize), Cont
     Ok((
         ReplayInfo {
             length_in_ms,
+            custom_versions,
             network_version,
             changelist,
             friendly_name,

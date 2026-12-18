@@ -863,7 +863,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1133] = [
     OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "Character", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "CorrectionIndex", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "CurrentEquippable", field_type: FieldType::ObjectNetGuid },
-    OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "ItemSlots", field_type: FieldType::Raw },
+    OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "ItemSlots", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "LastSeenClientCorrectionIndex", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "NetTimestamp", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.AresInventory", field_name: "NewCurrentEquippable", field_type: FieldType::ObjectNetGuid },

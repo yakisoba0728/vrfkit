@@ -7,7 +7,7 @@
 //! number formatting, key order or duplicate keys; a consumer recovers the
 //! object with one nested parse.
 
-use std::fmt::{Display, Write};
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
@@ -20,7 +20,7 @@ use vrf_schema::NetGuidCache;
 use crate::driver::RunTotals;
 use crate::driver::checkpoints::CheckpointStats;
 use crate::error::CliError;
-use crate::json::push_json_string;
+use crate::json::{Object, push_json_string};
 use crate::sink::{ExportStats, PlayerIdentity};
 
 /// Every run-level value needed to judge whether the published tables are
@@ -70,10 +70,27 @@ pub fn write_manifest(
         // The info section's unvalidated copy (480767974 on 02d4d478); the
         // header's validated network_version (19 there) is not emitted.
         .add("info_network_version", info.network_version)
+        // The header's own, validated copies (19 and 32): the unvalidated
+        // `info_network_version` above is the one that differs between builds.
+        .add("header_network_version", header.network_version)
+        .add(
+            "engine_network_protocol_version",
+            header.engine_network_protocol_version,
+        )
         .add("network_checksum", header.network_checksum)
         .add(
             "game_network_protocol_version",
             header.game_network_protocol_version,
+        )
+        // Entries in the two custom-version tables; the entries themselves
+        // are `vrfkit inspect --json`'s.
+        .add("custom_version_count", header.custom_versions.len())
+        .add("info_custom_version_count", info.custom_versions.len())
+        // The 12.06+ extension text; null for the legacy layout, and for an
+        // extension that is not exactly one NUL-terminated string.
+        .add(
+            "valorant_header_extension",
+            json_option(header.valorant_header_extension.as_deref()),
         )
         // Four u32 words in serialisation order; a canonical GUID string
         // would impose a byte order nothing here can confirm.
@@ -338,106 +355,6 @@ fn write_sink(out: &mut Object<'_>, sink: &ExportStats) {
         "movement_first_error",
         json_option(sink.movement_first_error.as_deref()),
     );
-}
-
-/// A JSON object written straight into the caller's buffer, one member per
-/// line at `level + 1` (two spaces a level); `"key": value`, the separator the
-/// integration tests search for. Nothing is rendered into a temporary string
-/// and re-copied: a nested object or array writes in place.
-struct Object<'a> {
-    out: &'a mut String,
-    level: usize,
-    members: usize,
-}
-
-impl<'a> Object<'a> {
-    /// Open an object at `level`; [`Self::finish`] closes it.
-    fn begin(out: &'a mut String, level: usize) -> Self {
-        out.push('{');
-        Self {
-            out,
-            level,
-            members: 0,
-        }
-    }
-
-    /// The separator, indentation and `"key": ` of the next member.
-    fn key(&mut self, key: impl Display) {
-        self.out
-            .push_str(if self.members == 0 { "\n" } else { ",\n" });
-        push_indent(self.out, self.level + 1);
-        let _ = write!(self.out, "\"{key}\": ");
-        self.members += 1;
-    }
-
-    /// `value` must already be JSON: numbers and bools print as themselves.
-    fn add(&mut self, key: impl Display, value: impl Display) -> &mut Self {
-        self.key(key);
-        let _ = write!(self.out, "{value}");
-        self
-    }
-
-    /// A nested object member, filled by `fill`.
-    fn object(&mut self, key: impl Display, fill: impl FnOnce(&mut Object<'_>)) -> &mut Self {
-        self.key(key);
-        let mut inner = Object::begin(self.out, self.level + 1);
-        fill(&mut inner);
-        inner.finish();
-        self
-    }
-
-    /// An array member: `write` renders each item, given the indentation
-    /// level its own members would use as an object.
-    fn array<T>(
-        &mut self,
-        key: impl Display,
-        items: impl IntoIterator<Item = T>,
-        write: impl FnMut(&mut String, usize, T),
-    ) -> &mut Self {
-        self.key(key);
-        write_array(self.out, self.level + 1, items, write);
-        self
-    }
-
-    fn finish(self) {
-        // An empty object keeps the blank line the buffered writer left.
-        if self.members == 0 {
-            self.out.push('\n');
-        }
-        self.out.push('\n');
-        push_indent(self.out, self.level);
-        self.out.push('}');
-    }
-}
-
-fn push_indent(out: &mut String, level: usize) {
-    for _ in 0..level {
-        out.push_str("  ");
-    }
-}
-
-/// A JSON array of items rendered by `write`, one per line; `[]` when empty.
-/// The array sits at `level`, its items one level in.
-fn write_array<T>(
-    out: &mut String,
-    level: usize,
-    items: impl IntoIterator<Item = T>,
-    mut write: impl FnMut(&mut String, usize, T),
-) {
-    let mut any = false;
-    for item in items {
-        out.push_str(if any { ",\n" } else { "[\n" });
-        any = true;
-        push_indent(out, level + 1);
-        write(out, level + 1, item);
-    }
-    if any {
-        out.push('\n');
-        push_indent(out, level);
-        out.push(']');
-    } else {
-        out.push_str("[]");
-    }
 }
 
 fn json_option(value: Option<&str>) -> String {

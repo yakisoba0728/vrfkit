@@ -485,13 +485,15 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                    "  Component headers: 0 input / 0 discrepancy\n"
                    "  Checkpoint component headers: 0 input / 0 discrepancy\n"
                    "  ActiveBlinds trailers: 0 empty deltas\n"
+                   "  VisibleOverrides trailers: 0 empty deltas\n"
                    "  FocusProjectiles trailers: 0 empty deltas\n"
                    "  FocusProjectiles refused: 0 parent updates with a mismatched declaration\n"
-                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles\n"
+                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes\n"
                    "  Checkpoint ActiveBlinds trailers: 0 empty deltas\n"
+                   "  Checkpoint VisibleOverrides trailers: 0 empty deltas\n"
                    "  Checkpoint FocusProjectiles trailers: 0 empty deltas\n"
                    "  Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles\n"
+                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes\n"
                    "  Trailing bytes:   {trailing}\n"
                    f"GUID entries: {len(DECLARATIONS)}\n"
                    f"GUID paths: {literals} literals / {indices} indices / {indices} resolved\n")
@@ -545,6 +547,7 @@ class ContentIdentityTests(unittest.TestCase):
 #: values in each pass, and the summary counters that agree with it.
 MAIN_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0), "tracked_rewards_opaque_empty_variants": 4470,
              "targeting_world_locations_decoded": 12, "active_blinds_empty_trailers": 13,
+             "visible_character_overrides_empty_trailers": 7,
              "route_children_focus_projectiles": 31, "focus_projectiles_empty_trailers": 2,
              "focus_projectiles_declaration_refusals": 5,
              "movement_component_streams": 11, "movement_component_complete": 11,
@@ -554,7 +557,7 @@ MAIN_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0), "tracked_rewards_opaque_empty_
              "movement_component_discrepancy_headers": 9}
 CP_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0),
            "tracked_rewards_opaque_empty_variants": 7, "targeting_world_locations_decoded": 0,
-           "active_blinds_empty_trailers": 23,
+           "active_blinds_empty_trailers": 23, "visible_character_overrides_empty_trailers": 8,
            "route_children_focus_projectiles": 41, "focus_projectiles_empty_trailers": 3,
            "focus_projectiles_declaration_refusals": 6,
            "movement_component_streams": 21, "movement_component_complete": 21,
@@ -779,9 +782,10 @@ Movement components: 0 attempted / 0 complete / 0 errors / 0 empty
 Component envelopes: 0 validated / 0 payload bytes / 0 unused bits
 Component headers: 0 input / 0 discrepancy
 ActiveBlinds trailers: 0 empty deltas
+VisibleOverrides trailers: 0 empty deltas
 FocusProjectiles trailers: 0 empty deltas
 FocusProjectiles refused: 0 parent updates with a mismatched declaration
-Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles
+Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes
 """
 
     def run_fake_export(self, *, fail: bool):

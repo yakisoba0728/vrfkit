@@ -8,7 +8,7 @@
 //! at non-ASCII bytes, so it emits UTF-16 `\u` escapes, surrogate pairs
 //! included.
 
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 
 /// Append `s` as a quoted JSON string with every character outside printable
 /// ASCII written as UTF-16 JSON escapes.
@@ -47,6 +47,110 @@ fn push_escaped(out: &mut String, s: &str, ascii_only: bool) {
         }
     }
     out.push('"');
+}
+
+/// A JSON object written straight into the caller's buffer, one member per
+/// line at `level + 1` (two spaces a level); `"key": value`, the separator the
+/// integration tests search for. Nothing is rendered into a temporary string
+/// and re-copied: a nested object or array writes in place.
+pub(crate) struct Object<'a> {
+    out: &'a mut String,
+    level: usize,
+    members: usize,
+}
+
+impl<'a> Object<'a> {
+    /// Open an object at `level`; [`Self::finish`] closes it.
+    pub(crate) fn begin(out: &'a mut String, level: usize) -> Self {
+        out.push('{');
+        Self {
+            out,
+            level,
+            members: 0,
+        }
+    }
+
+    /// The separator, indentation and `"key": ` of the next member.
+    pub(crate) fn key(&mut self, key: impl Display) {
+        self.out
+            .push_str(if self.members == 0 { "\n" } else { ",\n" });
+        push_indent(self.out, self.level + 1);
+        let _ = write!(self.out, "\"{key}\": ");
+        self.members += 1;
+    }
+
+    /// `value` must already be JSON: numbers and bools print as themselves.
+    pub(crate) fn add(&mut self, key: impl Display, value: impl Display) -> &mut Self {
+        self.key(key);
+        let _ = write!(self.out, "{value}");
+        self
+    }
+
+    /// A nested object member, filled by `fill`.
+    pub(crate) fn object(
+        &mut self,
+        key: impl Display,
+        fill: impl FnOnce(&mut Object<'_>),
+    ) -> &mut Self {
+        self.key(key);
+        let mut inner = Object::begin(self.out, self.level + 1);
+        fill(&mut inner);
+        inner.finish();
+        self
+    }
+
+    /// An array member: `write` renders each item, given the indentation
+    /// level its own members would use as an object.
+    pub(crate) fn array<T>(
+        &mut self,
+        key: impl Display,
+        items: impl IntoIterator<Item = T>,
+        write: impl FnMut(&mut String, usize, T),
+    ) -> &mut Self {
+        self.key(key);
+        write_array(self.out, self.level + 1, items, write);
+        self
+    }
+
+    pub(crate) fn finish(self) {
+        // An empty object keeps the blank line the buffered writer left.
+        if self.members == 0 {
+            self.out.push('\n');
+        }
+        self.out.push('\n');
+        push_indent(self.out, self.level);
+        self.out.push('}');
+    }
+}
+
+pub(crate) fn push_indent(out: &mut String, level: usize) {
+    for _ in 0..level {
+        out.push_str("  ");
+    }
+}
+
+/// A JSON array of items rendered by `write`, one per line; `[]` when empty.
+/// The array sits at `level`, its items one level in.
+pub(crate) fn write_array<T>(
+    out: &mut String,
+    level: usize,
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(&mut String, usize, T),
+) {
+    let mut any = false;
+    for item in items {
+        out.push_str(if any { ",\n" } else { "[\n" });
+        any = true;
+        push_indent(out, level + 1);
+        write(out, level + 1, item);
+    }
+    if any {
+        out.push('\n');
+        push_indent(out, level);
+        out.push(']');
+    } else {
+        out.push_str("[]");
+    }
 }
 
 #[cfg(test)]

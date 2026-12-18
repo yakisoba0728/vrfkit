@@ -2087,6 +2087,126 @@
       "type": "Bool",
       "observed_builds": ["++Ares-Core+release-13.11"],
       "evidence": "13.11 ceremony path move, same class, field and checksum as the earlier /Game/ path. Independent exact Bool read on 49 exports: 20 main and 99 checkpoint windows."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Point",
+      "field": "DamageIconOverride",
+      "checksum": 3769672885,
+      "type": "Byte",
+      "observed_builds": ["++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 7,604 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 3 build directories; 3 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. Every row is exactly 8 bits and every value is 0x00 (7,604 of 7,604); the evidence therefore fixes the width, not the meaning: 0 reads the same as a null IntPacked object reference, so this entry types a width and a value that is always 0, and a build that sends a non-zero override is not covered by it. On 13.10, 13.11 and China 13.11 the field sits at the handle that earlier builds give to DamageType, which is what the handle-conflict guard refused (one count per row); exact group/name/checksum typing leaves the older builds' handle entry untouched. Candidate re-export of the same 3 build directories: 7,604 of 7,604 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base",
+      "field": "DamageIconOverride",
+      "checksum": 434003909,
+      "type": "Byte",
+      "observed_builds": ["++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 4,515 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 3 build directories; 3 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. Every row is exactly 8 bits and every value is 0x00 (4,515 of 4,515); the evidence therefore fixes the width, not the meaning: 0 reads the same as a null IntPacked object reference, so this entry types a width and a value that is always 0, and a build that sends a non-zero override is not covered by it. On 13.10, 13.11 and China 13.11 the field sits at the handle that earlier builds give to DamageType, which is what the handle-conflict guard refused (one count per row); exact group/name/checksum typing leaves the older builds' handle entry untouched. Candidate re-export of the same 3 build directories: 4,515 of 4,515 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange",
+      "field": "bAliveOnServer",
+      "checksum": 4168057455,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 42,078 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 1 bit; values {true: 42,078}. The compatible checksum reproduces as StrCrc32(lower('bAliveOnServer'), 0) then StrCrc32(lower('bool')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 29 build directories: 42,078 of 42,078 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange",
+      "field": "Character",
+      "checksum": 3546095736,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 42,078 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows are exact IntPacked (padding bits zero); the value equals the row's own actor_net_guid on 42,078 of 42,078 rows. Candidate re-export of the same 29 build directories: 42,078 of 42,078 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange",
+      "field": "NetTimestamp",
+      "checksum": 80663166,
+      "type": "Float",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 42,078 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, all finite (0 non-finite), range 0..133.609. Candidate re-export of the same 29 build directories: 42,078 of 42,078 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange",
+      "field": "RespawnNumber",
+      "checksum": 3939115845,
+      "type": "Int32",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 42,078 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, range 0..27. Candidate re-export of the same 29 build directories: 42,078 of 42,078 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange",
+      "field": "LifeChangeEventIndex",
+      "checksum": 4106646596,
+      "type": "Int32",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 42,078 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, range 1..7557. Candidate re-export of the same 29 build directories: 42,078 of 42,078 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.ShooterGameState:MulticastUpdateServerPerformanceInfo",
+      "field": "ServerFrameTimeMs",
+      "checksum": 1136026074,
+      "type": "Float",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 27,387 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 28 build directories; 28 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, all finite (0 non-finite), range 7.87402..152.703. The compatible checksum reproduces as StrCrc32(lower('ServerFrameTimeMs'), 0) then StrCrc32(lower('float')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 28 build directories: 27,387 of 27,387 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.FiniteSpeedMovementComponent",
+      "field": "NumCollisions",
+      "checksum": 4158096383,
+      "type": "UInt32",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 15,381 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 26 build directories; 26 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, range 1..154. The compatible checksum reproduces as StrCrc32(lower('NumCollisions'), 0) then StrCrc32(lower('uint32')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 26 build directories: 15,381 of 15,381 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.NetworkedRandomNumberGeneratorComponent",
+      "field": "AuthInitialRandomSeed",
+      "checksum": 1366626417,
+      "type": "Int32",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 113,545 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, range 66911..2147479119. The compatible checksum reproduces as StrCrc32(lower('AuthInitialRandomSeed'), 0) then StrCrc32(lower('int32')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 29 build directories: 113,545 of 113,545 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.EffectManagerComponent:ReplayRecordOneShotEffect",
+      "field": "TimeStamp",
+      "checksum": 799335084,
+      "type": "Float",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 15,249 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 26 build directories; 26 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 32 bits, all finite (0 non-finite), range 62.924..2455.88. The compatible checksum reproduces as StrCrc32(lower('TimeStamp'), 0) then StrCrc32(lower('float')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 26 build directories: 15,249 of 15,249 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.EffectManagerComponent:ReplayRecordOneShotEffect",
+      "field": "bLocalOnly",
+      "checksum": 1684335163,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 15,120 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 26 build directories; 26 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 1 bit; values {true: 15,120}. The compatible checksum reproduces as StrCrc32(lower('bLocalOnly'), 0) then StrCrc32(lower('bool')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 26 build directories: 15,120 of 15,120 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.CorpseExploitationComponent",
+      "field": "bCanBeExploited",
+      "checksum": 2677864857,
+      "type": "Bool",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 15,849 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 26 build directories; 26 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows 1 bit; values {false: 6,285, true: 9,564}. The compatible checksum reproduces as StrCrc32(lower('bCanBeExploited'), 0) then StrCrc32(lower('bool')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 26 build directories: 15,849 of 15,849 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.AresAbilitySystemComponent",
+      "field": "OwnerActor",
+      "checksum": 3069409379,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 15,322 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows are exact IntPacked (padding bits zero); the value equals the row's own actor_net_guid on 15,322 of 15,322 rows. The compatible checksum reproduces as StrCrc32(lower('OwnerActor'), 0) then StrCrc32(lower('AActor*')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 29 build directories: 15,322 of 15,322 rows typed, 0 differing from the independent decode."
+    },
+    {
+      "group": "/Script/ShooterGame.AresAbilitySystemComponent",
+      "field": "AvatarActor",
+      "checksum": 1829222345,
+      "type": "ObjectNetGuid",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.03", "++Ares-Core+release-12.04", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-12.10", "++Ares-Core+release-12.11", "++Ares-Core+release-13.00", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.08", "++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Audit of 15,322 rows (main and checkpoint field tables of one working-set replay per build, 41 exports over 29 build directories; 29 branches), selected by exact group, name and checksum: every row decodes under an independent LSB-first reader with 0 failures. All rows are exact IntPacked (padding bits zero); the value equals the row's own actor_net_guid on 15,322 of 15,322 rows. The compatible checksum reproduces as StrCrc32(lower('AvatarActor'), 0) then StrCrc32(lower('AActor*')) then MemCrc32(0) (tools/check_checksum_types.py compatible_checksum), an independent confirmation of the type. Candidate re-export of the same 29 build directories: 15,322 of 15,322 rows typed, 0 differing from the independent decode."
     }
   ]
 }

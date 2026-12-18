@@ -6,9 +6,10 @@ use vrf_testkit::{BitWrite, BitWriter, pack};
 use crate::moves::MOVEMENT_MAGIC;
 use crate::rpc::{
     COMPONENT_DATA_STREAM_HANDLE, REMOTE_CHARACTER_UPDATES_HANDLE,
-    SHOOTER_CHARACTER_NET_GUID_HANDLE, decode_movement_rpc,
+    SHOOTER_CHARACTER_NET_GUID_HANDLE, decode_movement_rpc, decode_movement_rpc_raw,
+    decode_movement_rpc_with_context,
 };
-use crate::types::{MovementContext, MovementMove, RpcDecodeResult};
+use crate::types::{MovementContext, MovementMove, MovementWire, RpcDecodeResult};
 
 #[test]
 fn native_unused_bit_count_above_seven_is_not_a_clean_movement_rpc() {
@@ -216,17 +217,63 @@ fn movement_values(movement: MovementMove) -> (u32, [u64; 8], u32, [u8; 2]) {
 /// One move record: movementState 3, position `(x, y, z)` as 3 x f32, and for
 /// variant 1 the velocity (4, 5, 6) at scale 10.
 fn build_move(variant1: bool, timestamp: u32, x: f32, y: f32, z: f32) -> BitWriter {
+    build_move_with(variant1, timestamp, x, y, z, &WireExtras::default())
+}
+
+/// The wire fields a [`MovementMove`] drops, as `build_move_with` writes them.
+#[derive(Clone)]
+struct WireExtras {
+    rotation_words: [u16; 3],
+    yaw_multiplier: u8,
+    unused_byte: u8,
+    optional_byte: Option<u8>,
+    flag48: bool,
+    variant1_flag: bool,
+}
+
+impl Default for WireExtras {
+    fn default() -> Self {
+        Self {
+            rotation_words: [0x8000; 3],
+            yaw_multiplier: 2,
+            unused_byte: 0,
+            optional_byte: None,
+            flag48: false,
+            variant1_flag: true,
+        }
+    }
+}
+
+fn build_move_with(
+    variant1: bool,
+    timestamp: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    extras: &WireExtras,
+) -> BitWriter {
     let mut w = BitWriter::new();
     // Header (moveType, rotationYawMultiplier, movementState, unusedByte),
     // rotationInput, timestamp, then position info 0: 3 x f32.
-    w.bit(variant1).u8(2).u8(3).u8(0);
-    w.u16(0x8000).u16(0x8000).u16(0x8000).int_packed(timestamp);
+    w.bit(variant1)
+        .u8(extras.yaw_multiplier)
+        .u8(3)
+        .u8(extras.unused_byte);
+    for word in extras.rotation_words {
+        w.u16(word);
+    }
+    w.int_packed(timestamp);
     w.serialized_int(0, 128).f32(x).f32(y).f32(z);
-    // hasOptionalByte, flag48, packedAngles.
-    w.bit(false).bit(false).u32(0);
+    // hasOptionalByte (and the byte), flag48, packedAngles.
+    match extras.optional_byte {
+        Some(byte) => w.bit(true).u8(byte),
+        None => w.bit(false),
+    };
+    w.bit(extras.flag48).u32(0);
     if variant1 {
         // variant1Flag, then info componentBits 10 | extraInfo 1 and 40, 50, 60.
-        w.bit(true).serialized_int(10 | (1 << 6), 128);
+        w.bit(extras.variant1_flag)
+            .serialized_int(10 | (1 << 6), 128);
         w.bits(40, 10).bits(50, 10).bits(60, 10);
     } else {
         // hasExternalCharacterRef 0, then 32 bits of angles.
@@ -774,4 +821,102 @@ fn movement_context_retains_a_decoded_prefix_before_a_component_error() {
     assert_eq!(moves[0].1.component_ordinal, 0);
     assert_eq!(moves[1].1.component_ordinal, 1);
     assert!(moves.iter().all(|(_, context)| context.move_index == 0));
+}
+
+/// The raw decode reads, not skips, the six dropped wire fields, and leaves
+/// everything else as the plain decode has it: the same moves in the same
+/// order with the same context, and every counter equal.
+#[test]
+fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
+    let extras = WireExtras {
+        rotation_words: [0x0123, 0xBEEF, 0xFFFF],
+        yaw_multiplier: 0x5A,
+        unused_byte: 0xC3,
+        optional_byte: Some(0xAB),
+        flag48: true,
+        variant1_flag: false,
+    };
+    let plain_extras = WireExtras {
+        rotation_words: [1, 2, 3],
+        yaw_multiplier: 0,
+        unused_byte: 0xFF,
+        ..WireExtras::default()
+    };
+    let moves = [
+        build_move_with(true, 7, 1.0, 2.0, 3.0, &extras),
+        build_move_with(false, 8, 4.0, 5.0, 6.0, &extras),
+        build_move_with(true, 9, 7.0, 8.0, 9.0, &plain_extras),
+        build_move(true, 10, 1.5, 2.5, 3.5),
+    ];
+    let rpc = build_rpc_payload(77, &real_stream(&moves));
+    let bytes = pack(&rpc);
+
+    let mut plain = Vec::new();
+    let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
+    let plain_result =
+        decode_movement_rpc_with_context(&mut reader, |m, c| plain.push((m, c))).unwrap();
+    let mut raw = Vec::new();
+    let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
+    let raw_result = decode_movement_rpc_raw(&mut reader, |m, c| raw.push((m, c))).unwrap();
+
+    assert_eq!(plain.len(), 4);
+    assert_eq!(format!("{plain_result:?}"), format!("{raw_result:?}"));
+    for ((plain_move, plain_context), (raw_move, raw_context)) in plain.iter().zip(&raw) {
+        assert_eq!(
+            format!("{plain_move:?}"),
+            format!("{:?}", raw_move.movement)
+        );
+        assert_eq!(plain_context, raw_context);
+    }
+
+    let wire: Vec<MovementWire> = raw.iter().map(|(m, _)| m.wire).collect();
+    let rotation = |words: [u16; 3]| {
+        u64::from(words[0]) | (u64::from(words[1]) << 16) | (u64::from(words[2]) << 32)
+    };
+    assert_eq!(
+        wire[0],
+        MovementWire {
+            rotation_input: rotation([0x0123, 0xBEEF, 0xFFFF]),
+            rotation_yaw_multiplier: 0x5A,
+            unused_byte: 0xC3,
+            optional_byte: Some(0xAB),
+            flag48: true,
+            variant1_flag: Some(false),
+        }
+    );
+    // A variant-0 move has no variant-1 flag at all: absent, not false.
+    assert_eq!(wire[1].variant1_flag, None);
+    assert_eq!(wire[1].optional_byte, Some(0xAB));
+    assert_eq!(
+        wire[2],
+        MovementWire {
+            rotation_input: rotation([1, 2, 3]),
+            rotation_yaw_multiplier: 0,
+            unused_byte: 0xFF,
+            optional_byte: None,
+            flag48: false,
+            variant1_flag: Some(true),
+        }
+    );
+    assert_eq!(
+        wire[0].rotation_input_bytes(),
+        [0x23, 0x01, 0xEF, 0xBE, 0xFF, 0xFF]
+    );
+    assert_eq!(wire[3].rotation_input, rotation([0x8000; 3]));
+}
+
+/// The plain decode never reports the dropped fields: it skips them, so a
+/// MovementMove cannot be mistaken for carrying them.
+#[test]
+fn the_plain_decode_agrees_with_the_raw_decode_on_what_it_emits() {
+    let rpc = build_rpc_payload(5, &real_stream(&[build_move(false, 3, 1.0, 2.0, 3.0)]));
+    let (result, moves) = decode(&rpc);
+    let bytes = pack(&rpc);
+    let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
+    let mut raw = Vec::new();
+    let raw_result = decode_movement_rpc_raw(&mut reader, |m, _| raw.push(m)).unwrap();
+    assert_eq!(format!("{result:?}"), format!("{raw_result:?}"));
+    assert_eq!(moves.len(), raw.len());
+    assert_eq!(raw[0].movement.timestamp, moves[0].timestamp);
+    assert_eq!(raw[0].movement.shooter_character_net_guid, 5);
 }

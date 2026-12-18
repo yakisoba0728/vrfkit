@@ -222,6 +222,8 @@ impl RawPacketReader {
 
         if header.b_close {
             let raw = reader.read_serialized_int(ChannelCloseReason::MAX)?;
+            // SerializedInt(15) reads below 15, so it fits a byte.
+            header.raw_close_reason = raw as u8;
             header.close_reason = ChannelCloseReason::from_raw(raw);
             header.b_dormant = header.close_reason == ChannelCloseReason::Dormancy;
         }
@@ -495,6 +497,43 @@ mod tests {
         assert!(h.b_close);
         assert!(h.b_dormant);
         assert_eq!(h.close_reason, ChannelCloseReason::Dormancy);
+    }
+
+    /// `close_reason` folds every value but 1 into Destroyed; the raw value
+    /// is kept, and is 0 on a bunch that carries no close field.
+    #[test]
+    fn the_raw_close_reason_is_kept_beside_the_folded_one() {
+        for raw in [0u32, 1, 2, 7, 14] {
+            let close = BunchSpec {
+                b_close: true,
+                raw_close_reason: Some(raw),
+                ..unreliable(3)
+            };
+            let packet = build_bunch_packet(&close, &[]);
+            let mut captured = None;
+            RawPacketReader::new().read_packet(&packet, 1, |h, _| captured = Some(h.clone()));
+            let h = captured.unwrap();
+            assert!(h.b_close, "{raw}");
+            assert_eq!(u32::from(h.raw_close_reason), raw);
+            assert_eq!(h.b_dormant, raw == 1, "{raw}");
+            let folded = if raw == 1 {
+                ChannelCloseReason::Dormancy
+            } else {
+                ChannelCloseReason::Destroyed
+            };
+            assert_eq!(h.close_reason, folded, "{raw}");
+        }
+
+        let open = BunchSpec {
+            b_open: true,
+            ..unreliable(3)
+        };
+        let packet = build_bunch_packet(&open, &[]);
+        let mut captured = None;
+        RawPacketReader::new().read_packet(&packet, 1, |h, _| captured = Some(h.clone()));
+        let h = captured.unwrap();
+        assert!(!h.b_close);
+        assert_eq!(h.raw_close_reason, 0);
     }
 
     #[test]

@@ -61,6 +61,8 @@ mod test_bits {
         pub b_close: bool,
         /// Close reason Dormancy rather than Destroyed; used only with `b_close`.
         pub dormant: bool,
+        /// The close reason's wire value, overriding `dormant`.
+        pub raw_close_reason: Option<u32>,
         pub unreliable: bool,
         pub b_has_package_map_exports: bool,
         pub b_has_must_be_mapped_guids: bool,
@@ -82,7 +84,8 @@ mod test_bits {
             bits.bit(spec.b_open).bit(spec.b_close);
         }
         if spec.b_close {
-            bits.serialized_int(u32::from(spec.dormant), ChannelCloseReason::MAX);
+            let raw = spec.raw_close_reason.unwrap_or(u32::from(spec.dormant));
+            bits.serialized_int(raw, ChannelCloseReason::MAX);
         }
         // bIsReplicationPaused, bReliable, ChIndex, the two GUID-list flags,
         // bPartial, the VALORANT bit.

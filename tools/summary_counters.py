@@ -22,11 +22,13 @@ from typing import NamedTuple
 from atomic_io import atomic_write_text
 
 ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {} kills / "
-                  "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles")
+                  "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
+                  "{} visible overrides / {} using characters / {} spawned attributes")
 ROUTES = tuple(f"route_children_{name}" for name in (
     "player_information", "tracked_rewards", "selected_v2", "kill_data",
     "server_active_effects", "requested_ignore_actors", "active_blinds", "projectile_path",
-    "focus_projectiles"))
+    "focus_projectiles", "visible_character_overrides", "auth_using_characters",
+    "spawned_attributes"))
 
 # Added with the exact 12.05 FocusProjectiles route. A summary or manifest
 # without them is from an older executable; their absence is never a zero.
@@ -136,6 +138,8 @@ LINES = (
     ("Reward opaque: {} empty variants", "tracked_rewards_opaque_empty_variants", "PG"),
     # Empty deltas whose trailing zero byte was spared: a measured tolerance.
     ("ActiveBlinds trailers: {} empty deltas", "active_blinds_empty_trailers", "PG"),
+    ("VisibleOverrides trailers: {} empty deltas", "visible_character_overrides_empty_trailers",
+     "PG"),
     ("FocusProjectiles trailers: {} empty deltas", "focus_projectiles_empty_trailers", "PG"),
     # One per routed parent update whose handle or member declaration differ:
     # refused, raw kept. Not a count of distinct declarations.
@@ -200,6 +204,8 @@ LINES = (
      "cp_tracked_rewards_opaque_empty_variants", "PG"),
     ("Checkpoint ActiveBlinds trailers: {} empty deltas", "cp_active_blinds_empty_trailers",
      "PG"),
+    ("Checkpoint VisibleOverrides trailers: {} empty deltas",
+     "cp_visible_character_overrides_empty_trailers", "PG"),
     ("Checkpoint FocusProjectiles trailers: {} empty deltas", "cp_focus_projectiles_empty_trailers",
      "PG"),
     ("Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
