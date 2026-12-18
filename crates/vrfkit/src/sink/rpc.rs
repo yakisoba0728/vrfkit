@@ -31,6 +31,10 @@ const PROJECTILE_PATH_GROUP: &str =
     "/Script/ShooterGame.PrecalculatedProjectileMovementComponent:MulticastSetPath";
 const PROJECTILE_PATH_BLOCK_GROUP: &str =
     "/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache";
+/// The spike-alarm RPC whose `SpottedCharactersOnDeath` struct array is expanded.
+const ALARM_FUNCTION: &str = "SoundTheAlarm";
+const ALARM_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm";
+const ALARM_BLOCK_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
 
 /// Which life-change struct array an RPC parameter is, before the branch picks
 /// its member layout.
@@ -75,6 +79,9 @@ pub(super) struct ParamRoute {
     /// The projectile path's declared identity, before the block's group and
     /// the branch are checked.
     projectile_path: bool,
+    /// The alarm RPC's spotted-character array's declared identity, before the
+    /// group's two member declarations and the branch are checked.
+    spotted_characters: bool,
 }
 
 impl ParamRoute {
@@ -104,6 +111,11 @@ impl ParamRoute {
                 && param_handle == 0
                 && param_name == Some("NetworkedProjectilePath")
                 && param_checksum == Some(2_930_105_559),
+            spotted_characters: param_group_path == Some(ALARM_GROUP)
+                && function == ALARM_FUNCTION
+                && param_handle == 0
+                && param_name == Some("SpottedCharactersOnDeath")
+                && param_checksum == Some(3_592_556_648),
         }
     }
 }
@@ -314,6 +326,24 @@ impl ExportSink<'_> {
                 && self.admits(MeasuredArrayRoute::NetworkedProjectilePath)
                 && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
 
+            // The alarm array's two members must be declared as measured: the
+            // character reference (handle 1) and its position (handle 2).
+            let spotted_characters_array = route.spotted_characters
+                && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
+                && self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
+                && param_group_path_ref
+                    .and_then(|path| self.cache.get_group_by_path(path))
+                    .is_some_and(|group| {
+                        let declared = |handle, prefix: &str, checksum| {
+                            group.get_field(handle).is_some_and(|field| {
+                                field.name.starts_with(prefix)
+                                    && field.compatible_checksum == checksum
+                            })
+                        };
+                        declared(1, "SpottedCharacter_", 2_283_422_916)
+                            && declared(2, "CharacterPosition_", 18_986_202)
+                    });
+
             // Additive pass: the life-change arrays, outside the value gate on
             // purpose. That gate ranks decodes of the same bits; this pass only
             // adds rows, so typing the parent one day must not stop the children.
@@ -340,7 +370,7 @@ impl ExportSink<'_> {
                     rpc_handle,
                     (raw, payload_bits),
                     &[None, Some("WorldLocation")],
-                    &[(1, 192, ".WorldLocation", FieldType::VectorDouble)],
+                    &[(1, &[192], ".WorldLocation", FieldType::VectorDouble)],
                 );
             }
 
@@ -360,9 +390,34 @@ impl ExportSink<'_> {
                             Some("Velocity"),
                         ],
                         &[
-                            (1, 32, ".ElapsedSeconds", FieldType::Float),
-                            (2, 192, ".Location", FieldType::VectorDouble),
-                            (3, 192, ".Velocity", FieldType::VectorDouble),
+                            (1, &[32], ".ElapsedSeconds", FieldType::Float),
+                            (2, &[192], ".Location", FieldType::VectorDouble),
+                            (3, &[192], ".Velocity", FieldType::VectorDouble),
+                        ],
+                    );
+                } else {
+                    self.stats.array.errors += 1;
+                }
+            }
+
+            // One struct per spotted character: an object reference (8, 16 or
+            // 24 bits as IntPacked) and its position (3 x f64). All or nothing,
+            // like the projectile path.
+            if let (true, Some(raw)) = (spotted_characters_array, raw_bits.as_deref()) {
+                if super::blobs::strict_nested_array_preflight(raw, payload_bits, &[1, 2]) {
+                    self.stats.route_children_spotted_characters += self.emit_exact_array_leaves(
+                        &full_field_name,
+                        rpc_handle,
+                        (raw, payload_bits),
+                        &[None, Some("SpottedCharacter"), Some("CharacterPosition")],
+                        &[
+                            (
+                                1,
+                                &[8, 16, 24],
+                                ".SpottedCharacter",
+                                FieldType::ObjectNetGuid,
+                            ),
+                            (2, &[192], ".CharacterPosition", FieldType::VectorDouble),
                         ],
                     );
                 } else {
@@ -439,7 +494,7 @@ impl ExportSink<'_> {
     }
 
     /// Emit an RPC struct array's leaves when every element holds exactly
-    /// `members` (handle, width, path suffix, type), else none: a walker
+    /// `members` (handle, widths, path suffix, type), else none: a walker
     /// diagnostic, a short element (the walker calls a missing member clean), an
     /// unexpected leaf, a duplicate path or a non-finite number keeps only the
     /// raw parent. A refused clean walk counts once in
@@ -450,7 +505,7 @@ impl ExportSink<'_> {
         rpc_handle: u32,
         (raw, bit_count): (&[u8], u32),
         declared: &[Option<&str>],
-        members: &[(u32, u32, &str, FieldType)],
+        members: &[(u32, &[u32], &str, FieldType)],
     ) -> u64 {
         let mut isolated = vrf_decode::ArrayDecodeStats::default();
         let flattened = decode_struct_array_exact(raw, bit_count, declared, &mut isolated);
@@ -471,11 +526,12 @@ impl ExportSink<'_> {
                 flattened
                     .into_iter()
                     .map(|field| {
-                        let &(.., kind) = members.iter().find(|&&(handle, width, suffix, _)| {
-                            field.handle == handle
-                                && field.bit_count == width
-                                && field.path.ends_with(suffix)
-                        })?;
+                        let &(.., kind) =
+                            members.iter().find(|&&(handle, widths, suffix, _)| {
+                                field.handle == handle
+                                    && widths.contains(&field.bit_count)
+                                    && field.path.ends_with(suffix)
+                            })?;
                         let finite = kind != FieldType::VectorDouble
                             || field.raw_bits.chunks_exact(8).all(|chunk| {
                                 f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"))
@@ -492,6 +548,7 @@ impl ExportSink<'_> {
                         );
                         let typed = match kind {
                             FieldType::Float => columns.1.is_some_and(f64::is_finite),
+                            FieldType::ObjectNetGuid => columns.0.is_some(),
                             _ => columns.3.is_some(),
                         };
                         typed.then_some((field, columns))

@@ -13,17 +13,21 @@
 //! ends successfully; file order need not be timestamp order.
 
 mod identity;
+mod records;
 
 pub use identity::{
     BodyIdentity, IdentityError, IdentityResolution, IdentityUnresolved, MainIdentityTimeline,
     MovementIdentity, SpawnedCharacterObservation, spawned_character_observation,
 };
 
-use thiserror::Error;
-use vrf_container::{
-    EventChunk, event_payload_seconds_matches_time, known_event_word_count,
-    parse_known_event_payload,
+pub use records::{
+    DamageEvent, DamageKind, KillEvent, LifeChange, Projection, RecordProvenance, RoundInfoEvent,
+    RoundResultEvent, TeamEconomyEvent, TeamResult, damage_events, kill_events, round_info_events,
+    round_result_events, team_economy_events,
 };
+
+use thiserror::Error;
+use vrf_container::{EventChunk, EventValidation, EventValidationError, validate_known_event};
 use vrf_export::FieldRecord;
 
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
@@ -223,21 +227,16 @@ pub fn native_event<'a>(
         "roundStarted" | "characterDeath" | "spikePlanted" | "spikeDefused" | "spikeExploded" => {}
         _ => return Ok(None),
     }
-    if usize::try_from(event.size_in_bytes).ok() != Some(event.payload.len()) {
-        return Err(GameplayError::PayloadSize);
-    }
-    if event.trailing_bytes != 0 {
-        return Err(GameplayError::TrailingBytes);
-    }
-    let word_count = known_event_word_count(&event.group).ok_or(GameplayError::PayloadLayout)?;
-    if !terminated_name(event.payload, word_count) {
-        return Err(GameplayError::PayloadLayout);
-    }
-    let payload = parse_known_event_payload(&event.group, event.payload)
-        .ok_or(GameplayError::PayloadLayout)?;
-    if !event_payload_seconds_matches_time(event.time1, payload.seconds) {
-        return Err(GameplayError::PayloadTime);
-    }
+    let payload = validate_known_event(event, EventValidation::Strict).map_err(|error| {
+        match error {
+            EventValidationError::PayloadSize => GameplayError::PayloadSize,
+            EventValidationError::TrailingBytes => GameplayError::TrailingBytes,
+            EventValidationError::Time => GameplayError::PayloadTime,
+            // An unknown group cannot reach here (the five above are known);
+            // refusing it as a layout keeps the match total.
+            _ => GameplayError::PayloadLayout,
+        }
+    })?;
     let kind = match event.group.as_str() {
         "roundStarted" => GameplayKind::RoundStarted {
             round_number: payload.words[0],
@@ -267,29 +266,6 @@ pub fn native_event<'a>(
             raw_payload: event.payload,
         }),
     }))
-}
-
-fn terminated_name(payload: &[u8], word_count: usize) -> bool {
-    let offset = 4 + 4 * word_count;
-    let Some(length_bytes) = payload.get(offset..offset + 4) else {
-        return false;
-    };
-    let length = i32::from_le_bytes(length_bytes.try_into().expect("four-byte slice"));
-    let Some(width) = (length.unsigned_abs() as usize).checked_mul(if length < 0 { 2 } else { 1 })
-    else {
-        return false;
-    };
-    let Some(end) = (offset + 4).checked_add(width) else {
-        return false;
-    };
-    let Some(name) = payload.get(offset + 4..end) else {
-        return false;
-    };
-    if length < 0 {
-        name.ends_with(&[0, 0])
-    } else {
-        name.last() == Some(&0)
-    }
 }
 
 /// Project one main-stream phase field using the measured schema identity.

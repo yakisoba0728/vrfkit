@@ -23,17 +23,22 @@ from atomic_io import atomic_write_text
 
 ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {} kills / "
                   "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
-                  "{} visible overrides / {} using characters / {} spawned attributes")
+                  "{} visible overrides / {} using characters / {} spawned attributes / "
+                  "{} spotted characters / {} effect locations")
 ROUTES = tuple(f"route_children_{name}" for name in (
     "player_information", "tracked_rewards", "selected_v2", "kill_data",
     "server_active_effects", "requested_ignore_actors", "active_blinds", "projectile_path",
     "focus_projectiles", "visible_character_overrides", "auth_using_characters",
-    "spawned_attributes"))
+    "spawned_attributes", "spotted_characters", "ability_effect_locations"))
 
 # Added with the exact 12.05 FocusProjectiles route. A summary or manifest
 # without them is from an older executable; their absence is never a zero.
 FOCUS_PROJECTILES_COUNTERS = ("route_children_focus_projectiles", "focus_projectiles_empty_trailers",
                               "focus_projectiles_declaration_refusals")
+
+# Added with the AbilityCastsThisRound EffectLocations route: empty deltas whose one
+# extra zero byte was spared. Absent in an older executable's output, never a zero.
+ABILITY_EFFECT_LOCATIONS_COUNTERS = ("ability_effect_locations_empty_trailers",)
 
 # Current native ComponentDataStream counters. A baseline, summary or manifest
 # carrying any legacy tail/trailer name is refused; its numbers are never
@@ -141,6 +146,8 @@ LINES = (
     ("VisibleOverrides trailers: {} empty deltas", "visible_character_overrides_empty_trailers",
      "PG"),
     ("FocusProjectiles trailers: {} empty deltas", "focus_projectiles_empty_trailers", "PG"),
+    ("EffectLocations trailers: {} empty deltas", "ability_effect_locations_empty_trailers",
+     "PG"),
     # One per routed parent update whose handle or member declaration differ:
     # refused, raw kept. Not a count of distinct declarations.
     ("FocusProjectiles refused: {} parent updates with a mismatched declaration",
@@ -208,6 +215,8 @@ LINES = (
      "cp_visible_character_overrides_empty_trailers", "PG"),
     ("Checkpoint FocusProjectiles trailers: {} empty deltas", "cp_focus_projectiles_empty_trailers",
      "PG"),
+    ("Checkpoint EffectLocations trailers: {} empty deltas",
+     "cp_ability_effect_locations_empty_trailers", "PG"),
     ("Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
      "cp_focus_projectiles_declaration_refusals", "PG"),
     ("Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",

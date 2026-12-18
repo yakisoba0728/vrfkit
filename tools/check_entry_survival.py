@@ -182,9 +182,10 @@ parse_group_aliases = mirror.group_aliases
 def parse_routes(blobs: str, rpc: str, routes: str) -> list[Entry]:
     """The (group, parent, checksum) of every measured array route.
 
-    `MeasuredArrayRoute::ALL` is the list both halves must add up to: seven
-    arms of `measured_array_route` in blobs.rs, and the RPC-parameter route
-    that rpc.rs gates on its own. A route added anywhere else fails here.
+    `MeasuredArrayRoute::ALL` is the list both halves must add up to: the
+    arms of `measured_array_route` in blobs.rs, the RPC-parameter routes that
+    rpc.rs gates on its own, and the nested `ABILITY_EFFECT_LOCATIONS_ROUTE`
+    triple in blobs.rs. A route added anywhere else fails here.
     """
     m = re.search(r"const ALL: \[Self; (\d+)\] = \[([^\]]*)\];", routes)
     if m is None:
@@ -247,6 +248,15 @@ def parse_routes(blobs: str, rpc: str, routes: str) -> list[Entry]:
             raise EntryParseError(f"route {gate.group(1)} is gated twice")
         found[gate.group(1)] = Entry("route", group[0], name[0],
                                      int(checksum[0].replace("_", "")))
+    # A nested route inside a flattened array has no arm of its own: its
+    # identity is the triple blobs.rs declares for it.
+    nested = re.search(
+        r"const\s+ABILITY_EFFECT_LOCATIONS_ROUTE\s*:\s*\(&str,\s*&str,\s*u32\)\s*=\s*\(\s*"
+        + STR + r",\s*" + STR + r",\s*([\d_]+),?\s*\)\s*;", blobs, re.S)
+    if nested is not None:
+        found["AbilityEffectLocations"] = Entry(
+            "route", unescape(nested.group(1)), unescape(nested.group(2)),
+            int(nested.group(3).replace("_", "")))
     if sorted(found) != sorted(variants):
         raise EntryParseError(
             f"routes parsed {sorted(found)} but MeasuredArrayRoute::ALL lists "

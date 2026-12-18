@@ -235,6 +235,94 @@ pub fn parse_known_event_payload(group: &str, payload: &[u8]) -> Option<EventPay
     (parsed.name == known.payload_name && parsed.tag == known.payload_tag).then_some(parsed)
 }
 
+/// How much of an Event chunk [`validate_known_event`] checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventValidation {
+    /// The payload layout and its seconds only: the checks the export's
+    /// `events` table counts as `event_layout_mismatches` and
+    /// `event_payload_unknown_groups`.
+    Layout,
+    /// Also the chunk's own framing: the declared size equals the payload,
+    /// no bytes follow it, and the enum-name FString is NUL-terminated.
+    Strict,
+}
+
+/// Why [`validate_known_event`] refused a chunk, in the order it is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventValidationError {
+    /// [`EventValidation::Strict`]: `size_in_bytes` is not the payload length.
+    PayloadSize,
+    /// [`EventValidation::Strict`]: bytes follow the declared payload.
+    TrailingBytes,
+    /// The group has no corpus-established layout ([`KNOWN_EVENT_GROUPS`]).
+    UnknownGroup,
+    /// The payload does not consume exactly under the group's word count, tag
+    /// and enum name (or, in strict mode, its name is not NUL-terminated).
+    Layout,
+    /// The payload's seconds do not match the chunk's `time1`.
+    Time,
+}
+
+/// The one validation of a known Event group's payload, shared by the export
+/// (`Layout`, which counts a refusal and keeps the chunk) and the gameplay
+/// projection (`Strict`, which refuses it). `Strict` is `Layout` plus the
+/// framing checks, which run first: a chunk failing both reports its framing,
+/// and a chunk `Strict` accepts is accepted by `Layout` with the same payload.
+///
+/// # Errors
+///
+/// [`EventValidationError`] naming the first check the chunk fails.
+pub fn validate_known_event(
+    event: &EventChunk<'_>,
+    mode: EventValidation,
+) -> Result<EventPayload, EventValidationError> {
+    if mode == EventValidation::Strict {
+        if usize::try_from(event.size_in_bytes).ok() != Some(event.payload.len()) {
+            return Err(EventValidationError::PayloadSize);
+        }
+        if event.trailing_bytes != 0 {
+            return Err(EventValidationError::TrailingBytes);
+        }
+    }
+    let word_count =
+        known_event_word_count(&event.group).ok_or(EventValidationError::UnknownGroup)?;
+    if mode == EventValidation::Strict && !terminated_name(event.payload, word_count) {
+        return Err(EventValidationError::Layout);
+    }
+    let payload = parse_known_event_payload(&event.group, event.payload)
+        .ok_or(EventValidationError::Layout)?;
+    if !event_payload_seconds_matches_time(event.time1, payload.seconds) {
+        return Err(EventValidationError::Time);
+    }
+    Ok(payload)
+}
+
+/// Whether the enum-name FString after `word_count` words ends in its NUL
+/// terminator (one byte, or two for a negative UTF-16 length).
+fn terminated_name(payload: &[u8], word_count: usize) -> bool {
+    let offset = 4 + 4 * word_count;
+    let Some(length_bytes) = payload.get(offset..offset + 4) else {
+        return false;
+    };
+    let length = i32::from_le_bytes(length_bytes.try_into().expect("four-byte slice"));
+    let Some(width) = (length.unsigned_abs() as usize).checked_mul(if length < 0 { 2 } else { 1 })
+    else {
+        return false;
+    };
+    let Some(end) = (offset + 4).checked_add(width) else {
+        return false;
+    };
+    let Some(name) = payload.get(offset + 4..end) else {
+        return false;
+    };
+    if length < 0 {
+        name.ends_with(&[0, 0])
+    } else {
+        name.last() == Some(&0)
+    }
+}
+
 /// Parse an Event chunk: the region `data[chunk.data_offset .. + chunk.size_in_bytes]`
 /// of a [`RawChunk`](crate::RawChunk) of type [`ChunkType::Event`](crate::ChunkType::Event).
 ///

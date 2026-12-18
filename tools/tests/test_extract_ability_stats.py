@@ -89,6 +89,14 @@ def locations_rows(t, packet, actor, index, *points, width=192):
                 bit_count=count, raw_bits=bits)]
 
 
+def element_rows(t, packet, actor, index, *points, shown=None):
+    """The typed `EffectLocations[j]` child rows Rust emits after the window."""
+    return [row(t, packet, actor, f"{child(index, 'EffectLocations')}[{j}]", handle=LOCATIONS_ELEMENT,
+                bit_count=192, raw_bits=b"".join(struct.pack("<d", v) for v in p),
+                value_str=shown if shown is not None else "(" + ",".join(repr(v) for v in p) + ")")
+            for j, p in enumerate(points)]
+
+
 class AbilityFixture(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
@@ -229,6 +237,44 @@ class CastTests(AbilityFixture):
         document = self.build(rows)
         self.assertEqual(document["counts"]["EffectLocations windows that did not decode"], 1)
         self.assertEqual(document["casts"][0]["effect_locations"], [None])  # a visible absence
+
+    def test_typed_effect_location_rows_are_checked_against_the_window_not_replayed(self):
+        points = ((1.0, 2.0, 3.0), (4.5, -5.5, 6.5))
+        rows = [*cast_rows(100, 1, COMP_1, 0), *locations_rows(100, 1, COMP_1, 0, *points),
+                *element_rows(100, 1, COMP_1, 0, *points), window(100, 1, COMP_1, [(0, [])])]
+        document = self.build(rows)
+        counts = document["counts"]
+        self.assertEqual(counts["EffectLocations element rows"], 2)
+        self.assertEqual(counts["EffectLocations element rows that disagree with their window"], 0)
+        self.assertEqual(counts["unrecognised member rows"], 0)
+        self.assertEqual(counts["EffectLocations windows"], 1)
+        self.assertEqual(document["casts"][0]["effect_locations"],
+                         [{"x": 1.0, "y": 2.0, "z": 3.0}, {"x": 4.5, "y": -5.5, "z": 6.5}])
+        # The same export without the typed rows reads identically.
+        bare = self.build([*cast_rows(100, 1, COMP_1, 0), *locations_rows(100, 1, COMP_1, 0, *points),
+                           window(100, 1, COMP_1, [(0, [])])])
+        self.assertEqual(bare["casts"], document["casts"])
+
+    def test_a_typed_effect_location_that_differs_from_its_window_is_counted(self):
+        window_points = ((1.0, 2.0, 3.0), (4.0, 5.0, 6.0))
+        for typed in (((1.0, 2.0, 3.5), (4.0, 5.0, 6.0)),  # another value
+                      ((1.0, 2.0, 3.0), (4.0, 5.0, 6.0), (7.0, 8.0, 9.0))):  # an element the window lacks
+            rows = [*cast_rows(100, 1, COMP_1, 0), *locations_rows(100, 1, COMP_1, 0, *window_points),
+                    *element_rows(100, 1, COMP_1, 0, *typed), window(100, 1, COMP_1, [(0, [])])]
+            counts = self.build(rows)["counts"]
+            self.assertEqual(counts["EffectLocations element rows"], len(typed))
+            self.assertEqual(counts["EffectLocations element rows that disagree with their window"], 1, typed)
+        shown = element_rows(100, 1, COMP_1, 0, (1.0, 2.0, 3.0), shown="(1.0,2.0,3.5)")
+        counts = self.build([*cast_rows(100, 1, COMP_1, 0), *locations_rows(100, 1, COMP_1, 0, (1.0, 2.0, 3.0)),
+                             *shown, window(100, 1, COMP_1, [(0, [])])])["counts"]
+        self.assertEqual(counts["EffectLocations element rows that disagree with their window"], 1)
+
+    def test_an_indexed_row_that_is_not_an_effect_location_stays_unrecognised(self):
+        rows = [*self.full_cast(), row(100, 1, COMP_1, f"{child(0, 'Slot')}[0]", value_i64=1),
+                row(100, 1, COMP_1, f"{child(0, 'EffectLocations', effect=0)}[0]", value_i64=1)]
+        counts = self.build(rows)["counts"]
+        self.assertEqual(counts["unrecognised member rows"], 2)
+        self.assertEqual(counts["EffectLocations element rows"], 0)
 
     def test_a_build_without_the_component_gives_no_casts_and_says_so(self):
         document = self.build([], declared=False)

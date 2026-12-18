@@ -920,6 +920,170 @@ mod event_chunks {
         assert!(parse_known_event_payload("roundStarted", &retagged).is_none());
     }
 
+    /// The reference chunk, parsed back, then altered by `change`.
+    fn reference_event(
+        change: impl FnOnce(&mut EventChunk<'_>),
+    ) -> (Vec<u8>, EventValidationInputs) {
+        let bytes = build_event_chunk(
+            "id",
+            "roundStarted",
+            "0",
+            62,
+            62,
+            &REFERENCE_ROUND_START_PAYLOAD,
+        );
+        let mut inputs = EventValidationInputs::default();
+        {
+            let mut event = parse_event_chunk(&bytes).unwrap();
+            change(&mut event);
+            inputs.group = event.group.clone();
+            inputs.time1 = event.time1;
+            inputs.size = event.size_in_bytes;
+            inputs.trailing = event.trailing_bytes;
+            inputs.payload = event.payload.to_vec();
+        }
+        (bytes, inputs)
+    }
+
+    #[derive(Default)]
+    struct EventValidationInputs {
+        group: String,
+        time1: u32,
+        size: i32,
+        trailing: usize,
+        payload: Vec<u8>,
+    }
+
+    fn validate(
+        inputs: &EventValidationInputs,
+        mode: EventValidation,
+    ) -> Result<u32, EventValidationError> {
+        let bytes = build_event_chunk(
+            "id",
+            &inputs.group,
+            "0",
+            inputs.time1,
+            inputs.time1,
+            &inputs.payload,
+        );
+        let mut event = parse_event_chunk(&bytes).unwrap();
+        event.size_in_bytes = inputs.size;
+        event.trailing_bytes = inputs.trailing;
+        validate_known_event(&event, mode).map(|payload| payload.tag)
+    }
+
+    /// `Layout` is exactly what the export did before the helper existed
+    /// (`parse_known_event_payload` then the seconds check); `Strict` adds the
+    /// framing and the first failing check is the one reported.
+    #[test]
+    fn validate_known_event_layout_mode_is_the_exports_composition_and_strict_adds_framing() {
+        let reference = |inputs: &EventValidationInputs| {
+            let layout = known_event_word_count(&inputs.group)
+                .and_then(|_| parse_known_event_payload(&inputs.group, &inputs.payload));
+            match layout {
+                None if known_event_word_count(&inputs.group).is_none() => {
+                    Err(EventValidationError::UnknownGroup)
+                }
+                None => Err(EventValidationError::Layout),
+                Some(payload)
+                    if !event_payload_seconds_matches_time(inputs.time1, payload.seconds) =>
+                {
+                    Err(EventValidationError::Time)
+                }
+                Some(payload) => Ok(payload.tag),
+            }
+        };
+        let mut retagged = REFERENCE_ROUND_START_PAYLOAD.to_vec();
+        retagged[..4].copy_from_slice(&99u32.to_le_bytes());
+        let mut extra_byte = REFERENCE_ROUND_START_PAYLOAD.to_vec();
+        extra_byte.push(0);
+        type Verdict = Result<u32, EventValidationError>;
+        let cases: Vec<(&str, EventValidationInputs, Verdict, Verdict)> = vec![
+            ("reference", reference_event(|_| {}).1, Ok(2), Ok(2)),
+            (
+                "wrong size",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.size += 1;
+                    i
+                },
+                Ok(2),
+                Err(EventValidationError::PayloadSize),
+            ),
+            (
+                "trailing bytes",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.trailing = 1;
+                    i
+                },
+                Ok(2),
+                Err(EventValidationError::TrailingBytes),
+            ),
+            (
+                "unknown group",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.group = "futureGroup".into();
+                    i
+                },
+                Err(EventValidationError::UnknownGroup),
+                Err(EventValidationError::UnknownGroup),
+            ),
+            (
+                "time off",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.time1 = 70;
+                    i
+                },
+                Err(EventValidationError::Time),
+                Err(EventValidationError::Time),
+            ),
+            (
+                "retagged",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.payload = retagged;
+                    i
+                },
+                Err(EventValidationError::Layout),
+                Err(EventValidationError::Layout),
+            ),
+            (
+                "extra payload byte",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.payload = extra_byte;
+                    i.size = 47;
+                    i
+                },
+                Err(EventValidationError::Layout),
+                Err(EventValidationError::Layout),
+            ),
+            (
+                "size and layout",
+                {
+                    let mut i = reference_event(|_| {}).1;
+                    i.size = 0;
+                    i.payload.truncate(10);
+                    i
+                },
+                Err(EventValidationError::Layout),
+                Err(EventValidationError::PayloadSize),
+            ),
+        ];
+        for (case, inputs, layout, strict) in cases {
+            assert_eq!(validate(&inputs, EventValidation::Layout), layout, "{case}");
+            assert_eq!(validate(&inputs, EventValidation::Strict), strict, "{case}");
+            assert_eq!(
+                validate(&inputs, EventValidation::Layout),
+                reference(&inputs),
+                "{case}: layout is the old composition"
+            );
+        }
+    }
+
     /// Every entry must come back out of all three accessors, and a group listed
     /// twice would leave the second unreachable. The values themselves are
     /// pinned against the adapter's allowlists in vrfkit's adapter_contract.

@@ -18,7 +18,7 @@
   "actor_closes": 1799,
   "partial_rows": 0,
   "partial_bits": 0,
-  "fields_emitted": 1297088,
+  "fields_emitted": 1298047,
   "rpcs_emitted": 342990,
   "sink_actor_opens": 2028,
   "sink_actor_closes": 1799,
@@ -61,10 +61,13 @@
   "route_children_visible_character_overrides": 215,
   "route_children_auth_using_characters": 46,
   "route_children_spawned_attributes": 167,
+  "route_children_spotted_characters": 232,
+  "route_children_ability_effect_locations": 727,
   "tracked_rewards_opaque_empty_variants": 7,
   "active_blinds_empty_trailers": 0,
   "visible_character_overrides_empty_trailers": 5,
   "focus_projectiles_empty_trailers": 0,
+  "ability_effect_locations_empty_trailers": 0,
   "focus_projectiles_declaration_refusals": 0,
   "rpc_param_walks": 113215,
   "rpc_suffix_bits_dropped": 23581,
@@ -86,9 +89,9 @@
  },
  "parquet": {
   "fields": {
-   "rows": 1297088,
-   "bytes": 12687283,
-   "sha256": "e4c064d7f351c5d5efb9d3b3f69bfb4e329511fac5357b40cab7181f6b8588e4"
+   "rows": 1298047,
+   "bytes": 12718280,
+   "sha256": "1393cc772f39b6e157fb4534f848ad53874d1466601c76b41e85507331de9fc6"
   },
   "movement": {
    "rows": 1844147,

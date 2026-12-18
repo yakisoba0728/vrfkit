@@ -153,6 +153,10 @@ pub struct ExportStats {
     /// Empty FocusProjectiles deltas carrying exactly one final zero byte.
     /// The measured route keeps that byte in its raw parent.
     pub focus_projectiles_empty_trailers: u64,
+    /// Empty `EffectLocations` deltas inside `AbilityCastsThisRound` carrying
+    /// exactly one extra zero IntPacked, spared like the ActiveBlinds trailer;
+    /// the raw container row keeps the byte and no child rows are emitted.
+    pub ability_effect_locations_empty_trailers: u64,
     /// FocusProjectiles parents routed on the observed build whose parent
     /// handle or handle-46 member declaration differ from the measured ones:
     /// raw parent kept, no child rows.
@@ -269,6 +273,8 @@ pub struct ExportStats {
     pub route_children_visible_character_overrides: u64,
     pub route_children_auth_using_characters: u64,
     pub route_children_spawned_attributes: u64,
+    pub route_children_spotted_characters: u64,
+    pub route_children_ability_effect_locations: u64,
 }
 
 /// `counters` and `counters_mut` over one list per struct. Each destructure
@@ -307,6 +313,7 @@ export_counters! {
         fields_emitted, rpcs_emitted, actor_opens, actor_closes, content_blocks,
         tracked_rewards_opaque_empty_variants, active_blinds_empty_trailers,
         visible_character_overrides_empty_trailers, focus_projectiles_empty_trailers, focus_projectiles_declaration_refusals,
+        ability_effect_locations_empty_trailers,
         effect_blobs_decoded,
         struct_blobs_decoded, multi_contents_items_emitted, cnc_rpcs_emitted,
         cnc_bruteforce_payloads_attempted, cnc_bruteforce_payloads_unwalked,
@@ -322,7 +329,8 @@ export_counters! {
         route_children_requested_ignore_actors, route_children_active_blinds,
         route_children_projectile_path, route_children_focus_projectiles,
         route_children_visible_character_overrides, route_children_auth_using_characters,
-        route_children_spawned_attributes
+        route_children_spawned_attributes, route_children_spotted_characters,
+        route_children_ability_effect_locations
     } except { overlay, array, struct_blob_first_error, movement_first_error }
     "overlay_" OverlayStats.overlay {
         decoded_ok, decoded_err, raw_or_skip, not_in_table, no_field_name, handle_conflicts_refused
@@ -360,6 +368,12 @@ impl ExportStats {
                 &mut self.route_children_auth_using_characters
             }
             MeasuredArrayRoute::SpawnedAttributes => &mut self.route_children_spawned_attributes,
+            MeasuredArrayRoute::SpottedCharactersOnDeath => {
+                &mut self.route_children_spotted_characters
+            }
+            MeasuredArrayRoute::AbilityEffectLocations => {
+                &mut self.route_children_ability_effect_locations
+            }
         }
     }
 

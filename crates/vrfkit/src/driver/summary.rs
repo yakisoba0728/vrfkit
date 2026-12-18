@@ -257,6 +257,10 @@ pub(super) fn print(
         totals.sink.focus_projectiles_empty_trailers
     );
     eprintln!(
+        "  EffectLocations trailers: {} empty deltas",
+        totals.sink.ability_effect_locations_empty_trailers
+    );
+    eprintln!(
         "  FocusProjectiles refused: {} parent updates with a mismatched declaration",
         totals.sink.focus_projectiles_declaration_refusals
     );
@@ -482,6 +486,10 @@ fn print_checkpoints(cp: &CheckpointStats) {
     eprintln!(
         "  Checkpoint FocusProjectiles trailers: {} empty deltas",
         cp.sink.focus_projectiles_empty_trailers
+    );
+    eprintln!(
+        "  Checkpoint EffectLocations trailers: {} empty deltas",
+        cp.sink.ability_effect_locations_empty_trailers
     );
     eprintln!(
         "  Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",

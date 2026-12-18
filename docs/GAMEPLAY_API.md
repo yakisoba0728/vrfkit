@@ -2,8 +2,9 @@
 
 The Rust `vrfkit::gameplay` module adds a small, explicit interpretation layer
 on top of `ReplayReader`. It supports native round starts, character deaths,
-spike plants, defuses and explosions, plus observed round-phase bytes from the
-main replication stream. Calling the helpers opts in; ordinary Reader and CLI
+spike plants, defuses and explosions, observed round-phase bytes from the
+main replication stream, and typed [record projections](#typed-record-projections)
+(damage, round results, team economy, kills, round infos). Calling the helpers opts in; ordinary Reader and CLI
 paths do not call them or perform additional gameplay work.
 
 This is an observation API. It does not assemble a complete match, resolve
@@ -60,11 +61,13 @@ instead record the projection error and retain the raw observation.
 | Time | Milliseconds come from the source. Zero remains a valid wire time. Native inner seconds must be finite and agree with `time1` within the shared measured 1.001 ms quantization bound. `time2` stays explicit and is not assumed equal to `time1`. |
 | Publication | All callback observations are provisional until Reader completion. A later read error cannot roll back data saved by a consumer. Stage external output when all-or-nothing publication is required. |
 
-The native projection reuses `vrf_container::parse_known_event_payload` and its
-time validator. It also requires the declared payload length to agree, no
-unexplained trailing chunk bytes, and a NUL-terminated UTF-8 or UTF-16 enum
-name. These stricter interpretation rules do not change the raw parser's
-tolerance or preservation behavior. Ultimate-use and side-switch Event payloads
+The native projection runs `vrf_container::validate_known_event` in `Strict`
+mode: the payload parse and its time validator, plus agreement of the declared
+payload length, no unexplained trailing chunk bytes and a NUL-terminated UTF-8
+or UTF-16 enum name. The export writer runs the same function in `Layout` mode
+(the parse, the group lookup and the time relation only), so the two paths
+cannot drift apart; the stricter rules do not change the raw parser's tolerance
+or preservation behavior. Ultimate-use and side-switch Event payloads
 remain unprojected: their words are not assigned additional semantics here.
 
 ## Phase observations and existing Python tools
@@ -215,6 +218,56 @@ without player identifiers:
 cargo +1.86.0 run --release -p vrfkit --no-default-features \
   --example gameplay_identity -- match.vrf
 ```
+
+## Typed record projections
+
+Five pure functions read the typed field rows a `ReplayEvent::Records` batch
+already carries and return a `Projection<T>` (`items` and a `refused` tally).
+Nothing runs unless it is called: the reader, the writers and the CLI never
+call them, and no row is changed.
+
+| Function | Item | Source rows |
+| --- | --- | --- |
+| `damage_events(&[FieldRecord])` | `DamageEvent` (kind `Point` or `Base`, damage taken and dealt, the instigator, damager, kill-credit, causer and equippable references, `killed_target`, `alive_after_damage`, bone, wall penetration, and each `LifeChange`) | `DamageableComponent_ClassNetCache` `MulticastNotifyDamage_{Point,Base}` and `MulticastSectionLifeChange` |
+| `round_result_events(&[FieldRecord])` | `RoundResultEvent` (round number, result, winning team, role and mode, and each `TeamResult`) | `BombGameState_C` `RoundResults` |
+| `team_economy_events(&[FieldRecord])` | `TeamEconomyEvent` (index, replication id, loadout value, average loadout value) | the legacy `BombGameState_C.TeamEconomy[]`, which 13.02 and later no longer replicate |
+| `kill_events(&[FieldRecord])` | `KillEvent` (victim, killing equippable, damage type, region, damage taken, timestamps, round, weapon theme, finisher flag, assisting players) | `PlayerMatchStatsComponent` `KillData[]` |
+| `round_info_events(&[FieldRecord])` | `RoundInfoEvent` (round number, start and end money, start and end loadout value) | `OwnerExclusivePlayerInfo` `RoundInfos[]` |
+
+A frame is the run of rows of one group and name prefix that share packet,
+channel, actor and subobject and arrive one after another; it ends where any of
+those changes or where a member repeats (the second invocation in a packet).
+A member the wire did not send is `None`, never zero. A frame or element that
+carries a member this module reads with the wrong value type is refused whole
+and counted in `refused`: a partly read record would pass as a complete one. A
+reference stays a bare `ActorReference`; none is resolved to a player, no event
+is joined to another and no credit is assigned. `RecordProvenance` names the
+first row each record came from (`time_ms`, packet, channel, actor and the
+subobject GUID).
+
+```rust
+use vrfkit::{ReplayEvent, ReplayReader};
+use vrfkit::gameplay::{damage_events, kill_events};
+
+let (mut damage, mut kills, mut refused) = (0_u64, 0_u64, 0_u64);
+ReplayReader::new().read_path("match.vrf", |event| {
+    if let ReplayEvent::Records(batch) = event {
+        let d = damage_events(batch.fields);
+        let k = kill_events(batch.fields);
+        damage += d.items.len() as u64;
+        kills += k.items.len() as u64;
+        refused += d.refused + k.refused;
+    }
+    Ok::<(), std::convert::Infallible>(())
+})?;
+println!("{damage} damage, {kills} kills, {refused} refused");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The `gameplay_events` example prints the five counts and the refusal total,
+zeros included. The Python extractors remain the richer readers
+(`extract_damage_events.py`, `extract_rounds.py`, `extract_economy.py`); these
+projections are a typed Rust view of the same rows, not a replacement.
 
 ## Reference comparison
 

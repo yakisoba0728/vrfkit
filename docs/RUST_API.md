@@ -464,3 +464,12 @@ revision and fix these at compile time:
 manifest keys listed in [DATA.md](DATA.md#manifest-keys-added-in-090); `FieldValue`
 is re-exported from the crate root. The 0.6.0 notes above still apply to older
 consumers. For output differences, read the [changelog](../CHANGELOG.md).
+
+## Additions after 0.9.0
+
+Additive only; nothing above moves.
+
+| Crate | Addition |
+|---|---|
+| `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
+| `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

@@ -521,7 +521,7 @@ class MeasuredCountTests(unittest.TestCase):
 
     def test_live_correction_count_is_pinned(self):
         # Pinned on purpose: a verified typing change must change it visibly.
-        self.assertEqual(guard.measured_counts()["corrections"], 235)
+        self.assertEqual(guard.measured_counts()["corrections"], 238)
 
 
 class GeneratedInventoryTests(unittest.TestCase):

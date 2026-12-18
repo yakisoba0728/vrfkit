@@ -196,13 +196,14 @@ main and checkpoint array leaf errors ([details](docs/BUILD_VERIFICATION.md#1310
 A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
 exported 49 more replays; two failed the strict checkpoint GUID comparison.
 
-Structured-array child rows are admitted per build and per route. Twelve routes
+Structured-array child rows are admitted per build and per route. Fourteen routes
 are measured: nine structured ones, of which eight (all but `FocusProjectiles`)
 run on 13.01--13.06, 13.09 and 13.10, those eight but the projectile path on
 13.08, a measured subset on 11.06--13.00, and all nine on 13.11 and china-13.11
-(`FocusProjectiles` also on 12.05); 0.9.0 adds three property-array routes
-(`SpawnedAttributes`, `AuthUsingCharacters`, `VisibleCharacterOverrides`), each
-admitted only on builds where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
+(`FocusProjectiles` also on [twelve more builds](docs/LEGACY_BUILD_SUPPORT.md#routes-added-after-090)); 0.9.0 adds three property-array routes
+(`SpawnedAttributes`, `AuthUsingCharacters`, `VisibleCharacterOverrides`) and
+the unreleased tree two more (`SoundTheAlarm.SpottedCharactersOnDeath`, the
+nested `EffectLocations`), each admitted only on builds where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
 [0.9.0 routes](docs/DATA.md#structured-array-routes)). Check
 `totals.blind_coverage_counts` in the player effects output for verified,
 empty, incomplete and unknown deltas; re-export if `missing_or_partial` or
@@ -245,7 +246,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   ([schema limits](docs/SCHEMA_LIMITS.md)).
 - **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
   the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1003 Rust tests (Windows)** / **1002 Rust tests (non-Windows)** plus
+- **1017 Rust tests (Windows)** / **1016 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode errors / semantics).
 
 ## Output
@@ -282,9 +283,9 @@ API changes: the [migration notes](docs/RUST_API.md#migrating-from-082-to-090);
 everything else: the [changelog](CHANGELOG.md).
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**1002 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **1003 Rust tests (Windows)**. The full Python suite has
-**1771 Python tests**. The documentation guard measures the executing platform's
+**1016 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **1017 Rust tests (Windows)**. The full Python suite has
+**1774 Python tests**. The documentation guard measures the executing platform's
 suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)
@@ -364,7 +365,7 @@ identified: it emits one preservation row (`handle` = `u32::MAX`, full payload
 in `raw_bits`) and an explicit unresolved/raw diagnostic rather than pretending
 the properties were decoded.
 
-The overlay table (`crates/vrf-decode/src/table.rs`) -- 225 groups, 1,133
+The overlay table (`crates/vrf-decode/src/table.rs`) -- 226 groups, 1,135
 entries, 96 handles -- is maintained in the repository, and
 `tools/apply_type_corrections.py --check` keeps every measured type in it.
 Four names resolve without a table entry: `Owner`, `Instigator`,
@@ -396,7 +397,7 @@ prints identically.
 
 Physical value coverage -- `fields.parquet` rows with a non-null `value_*` --
 is a different population from the overlay's input rows: the reference
-baseline has 949,378 typed rows out of 1,297,088 (73.19%), measured from its
+baseline has 953,719 typed rows out of 1,298,047 (73.47%), measured from its
 columns, and it is not a fraction of all game information understood.
 `Typed`, the overlay counter, the `compatible_checksum` buckets that separate
 "nobody described this" from "we missed this", and

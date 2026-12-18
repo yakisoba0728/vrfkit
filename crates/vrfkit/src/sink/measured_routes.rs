@@ -35,12 +35,16 @@ pub(super) enum MeasuredArrayRoute {
     AuthUsingCharacters,
     /// `AresAbilitySystemComponent.SpawnedAttributes`.
     SpawnedAttributes,
+    /// `SoundTheAlarm.SpottedCharactersOnDeath` (an RPC parameter array).
+    SpottedCharactersOnDeath,
+    /// The `EffectLocations` vectors of `AbilityCastsThisRound`.
+    AbilityEffectLocations,
 }
 
 impl MeasuredArrayRoute {
     /// Every route, in declaration order.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::AllPlayersObfuscatedPlayerInformation,
         Self::TrackedRewards,
         Self::SelectedV2,
@@ -53,6 +57,8 @@ impl MeasuredArrayRoute {
         Self::VisibleCharacterOverrides,
         Self::AuthUsingCharacters,
         Self::SpawnedAttributes,
+        Self::SpottedCharactersOnDeath,
+        Self::AbilityEffectLocations,
     ];
 
     /// Whether a leaf this route's rules refuse drops the whole array
@@ -203,7 +209,50 @@ impl MeasuredArrayRoutes {
     /// `AuthUsingCharacters`, `SpawnedAttributes`) are admitted separately, by
     /// [`Self::property_routes`].
     pub(super) fn for_branch(branch: &str) -> Self {
-        Self(Self::structured_routes(branch).0 | Self::property_routes(branch).0)
+        Self(
+            Self::structured_routes(branch).0
+                | Self::property_routes(branch).0
+                | Self::nested_routes(branch).0,
+        )
+    }
+
+    /// The two routes added after the property arrays: the RPC parameter array
+    /// `SoundTheAlarm.SpottedCharactersOnDeath` and the `EffectLocations`
+    /// vectors inside `AbilityCastsThisRound`. A build is listed only where a
+    /// replay carried the array and every counter stayed at zero.
+    fn nested_routes(branch: &str) -> Self {
+        use MeasuredArrayRoute::{AbilityEffectLocations, SpottedCharactersOnDeath};
+        match branch {
+            "++Ares-Core+release-11.06"
+            | "++Ares-Core+release-11.07"
+            | "++Ares-Core+release-11.08"
+            | "++Ares-Core+release-11.09"
+            | "++Ares-Core+release-11.10"
+            | "++Ares-Core+release-11.11"
+            | "++Ares-Core+release-12.00"
+            | "++Ares-Core+release-12.01"
+            | "++Ares-Core+release-12.02"
+            | "++Ares-Core+release-12.03"
+            | "++Ares-Core+release-12.04"
+            | "++Ares-Core+release-12.05"
+            | "++Ares-Core+release-12.06"
+            | "++Ares-Core+release-12.07"
+            | "++Ares-Core+release-12.08"
+            | "++Ares-Core+release-12.09"
+            | "++Ares-Core+release-13.01"
+            | "++Ares-Core+release-13.02"
+            | "++Ares-Core+release-13.04"
+            | "++Ares-Core+release-13.05"
+            | "++Ares-Core+release-13.06"
+            | "++Ares-Core+release-13.08"
+            | "++Ares-Core+release-13.09"
+            | "++Ares-Core+release-13.10"
+            | "++Ares-Core+release-13.11"
+            | "++Ares-Core+release-china-13.11" => {
+                Self::of(&[SpottedCharactersOnDeath, AbilityEffectLocations])
+            }
+            _ => Self::NONE,
+        }
     }
 
     /// The three object-reference property arrays, on the builds a replay
@@ -297,7 +346,19 @@ impl MeasuredArrayRoutes {
                 RequestedIgnoreActors,
                 ProjectilePath,
             ]),
-            "++Ares-Core+release-12.04"
+            "++Ares-Core+release-12.04" => Self::of(&[
+                PlayerInfo,
+                TrackedRewards,
+                SelectedV2,
+                KillData,
+                ServerActiveEffects,
+                RequestedIgnoreActors,
+                ProjectilePath,
+            ]),
+            // FocusProjectiles: the declaration matched and every parent
+            // parsed on the builds below; 12.04, 12.07, 12.10, 12.11, 13.00
+            // and 13.09 carried no Clay group and stay off.
+            "++Ares-Core+release-12.05"
             | "++Ares-Core+release-12.08"
             | "++Ares-Core+release-12.09" => Self::of(&[
                 PlayerInfo,
@@ -307,18 +368,18 @@ impl MeasuredArrayRoutes {
                 ServerActiveEffects,
                 RequestedIgnoreActors,
                 ProjectilePath,
+                FocusProjectiles,
             ]),
-            "++Ares-Core+release-12.05" => Self::of(&[
+            "++Ares-Core+release-12.06" => Self::of(&[
                 PlayerInfo,
                 TrackedRewards,
                 SelectedV2,
                 KillData,
                 ServerActiveEffects,
                 RequestedIgnoreActors,
-                ProjectilePath,
                 FocusProjectiles,
             ]),
-            "++Ares-Core+release-12.06" | "++Ares-Core+release-12.07" => Self::of(&[
+            "++Ares-Core+release-12.07" => Self::of(&[
                 PlayerInfo,
                 TrackedRewards,
                 SelectedV2,
@@ -337,8 +398,18 @@ impl MeasuredArrayRoutes {
             | "++Ares-Core+release-13.04"
             | "++Ares-Core+release-13.05"
             | "++Ares-Core+release-13.06"
-            | "++Ares-Core+release-13.09"
             | "++Ares-Core+release-13.10" => Self::of(&[
+                PlayerInfo,
+                TrackedRewards,
+                SelectedV2,
+                KillData,
+                ServerActiveEffects,
+                RequestedIgnoreActors,
+                ActiveBlinds,
+                ProjectilePath,
+                FocusProjectiles,
+            ]),
+            "++Ares-Core+release-13.09" => Self::of(&[
                 PlayerInfo,
                 TrackedRewards,
                 SelectedV2,
@@ -357,6 +428,7 @@ impl MeasuredArrayRoutes {
                 ServerActiveEffects,
                 RequestedIgnoreActors,
                 ActiveBlinds,
+                FocusProjectiles,
             ]),
             _ => Self::NONE,
         }
@@ -379,6 +451,7 @@ mod tests {
         ServerActiveEffects, TrackedRewards,
     };
 
+    /// 13.09: every route but FocusProjectiles, which its samples never carry.
     const ALL: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -406,7 +479,7 @@ mod tests {
         RequestedIgnoreActors,
         ProjectilePath,
     ];
-    /// 12.04-12.09: everything but ActiveBlinds.
+    /// 12.04: everything but ActiveBlinds and FocusProjectiles.
     const B1204: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -416,7 +489,7 @@ mod tests {
         RequestedIgnoreActors,
         ProjectilePath,
     ];
-    /// The public 12.05 fixture qualifies FocusProjectiles but not ActiveBlinds.
+    /// 12.05, 12.08 and 12.09 qualify FocusProjectiles but not ActiveBlinds.
     const B1205: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -427,6 +500,7 @@ mod tests {
         ProjectilePath,
         FocusProjectiles,
     ];
+    /// 13.01-13.06, 13.10, 13.11 and china 13.11: every structured route.
     const B1311: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -438,8 +512,8 @@ mod tests {
         ProjectilePath,
         FocusProjectiles,
     ];
-    /// 12.06-12.07: no projectile path in any sample.
-    const B1206: &[Route] = &[
+    /// 12.07: no projectile path and no Clay group in any sample.
+    const B1207: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
         SelectedV2,
@@ -447,9 +521,20 @@ mod tests {
         ServerActiveEffects,
         RequestedIgnoreActors,
     ];
+    /// 12.06: as 12.07, plus FocusProjectiles.
+    const B1206: &[Route] = &[
+        PlayerInfo,
+        TrackedRewards,
+        SelectedV2,
+        KillData,
+        ServerActiveEffects,
+        RequestedIgnoreActors,
+        FocusProjectiles,
+    ];
     /// 12.10, 12.11 and 13.00: the only four routes their one fixture holds.
     const FIXTURE: &[Route] = &[PlayerInfo, TrackedRewards, SelectedV2, ServerActiveEffects];
-    /// 13.08: every route but the path, which its one sample never declares.
+    /// 13.08: every route but the path, which its one sample never declares,
+    /// plus FocusProjectiles.
     const B1308: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -458,6 +543,7 @@ mod tests {
         ServerActiveEffects,
         RequestedIgnoreActors,
         ActiveBlinds,
+        FocusProjectiles,
     ];
 
     /// Every supported branch and the routes it admits, in the order of
@@ -477,20 +563,20 @@ mod tests {
         ("++Ares-Core+release-12.04", B1204),
         ("++Ares-Core+release-12.05", B1205),
         ("++Ares-Core+release-12.06", B1206),
-        ("++Ares-Core+release-12.07", B1206),
-        ("++Ares-Core+release-12.08", B1204),
-        ("++Ares-Core+release-12.09", B1204),
+        ("++Ares-Core+release-12.07", B1207),
+        ("++Ares-Core+release-12.08", B1205),
+        ("++Ares-Core+release-12.09", B1205),
         ("++Ares-Core+release-12.10", FIXTURE),
         ("++Ares-Core+release-12.11", FIXTURE),
         ("++Ares-Core+release-13.00", FIXTURE),
-        ("++Ares-Core+release-13.01", ALL),
-        ("++Ares-Core+release-13.02", ALL),
-        ("++Ares-Core+release-13.04", ALL),
-        ("++Ares-Core+release-13.05", ALL),
-        ("++Ares-Core+release-13.06", ALL),
+        ("++Ares-Core+release-13.01", B1311),
+        ("++Ares-Core+release-13.02", B1311),
+        ("++Ares-Core+release-13.04", B1311),
+        ("++Ares-Core+release-13.05", B1311),
+        ("++Ares-Core+release-13.06", B1311),
         ("++Ares-Core+release-13.08", B1308),
         ("++Ares-Core+release-13.09", ALL),
-        ("++Ares-Core+release-13.10", ALL),
+        ("++Ares-Core+release-13.10", B1311),
         ("++Ares-Core+release-13.11", B1311),
         ("++Ares-Core+release-china-13.11", B1311),
     ];
@@ -509,7 +595,7 @@ mod tests {
         for (branch, routes) in PINNED {
             let admitted = MeasuredArrayRoutes::for_branch(branch);
             for route in Route::ALL {
-                if PROPERTY_ROUTES.contains(&route) {
+                if PROPERTY_ROUTES.contains(&route) || NESTED_ROUTES.contains(&route) {
                     continue;
                 }
                 assert_eq!(
@@ -527,6 +613,38 @@ mod tests {
         Route::AuthUsingCharacters,
         Route::SpawnedAttributes,
     ];
+
+    /// The two nested/parameter-array routes, pinned apart from the rest.
+    const NESTED_ROUTES: [Route; 2] = [
+        Route::SpottedCharactersOnDeath,
+        Route::AbilityEffectLocations,
+    ];
+
+    /// Every build whose replays declared and parsed both nested routes clean;
+    /// 12.10, 12.11 and 13.00 never declared them.
+    #[test]
+    fn nested_routes_are_pinned_for_every_supported_branch() {
+        let off = [
+            "++Ares-Core+release-12.10",
+            "++Ares-Core+release-12.11",
+            "++Ares-Core+release-13.00",
+        ];
+        let mut on = 0;
+        for version in vrf_transform::ALL_VERSIONS {
+            let branch = version.branch();
+            let admitted = MeasuredArrayRoutes::for_branch(branch);
+            for route in NESTED_ROUTES {
+                assert_eq!(
+                    admitted.admits(route),
+                    !off.contains(&branch),
+                    "{branch}: {route:?}"
+                );
+            }
+            on += usize::from(!off.contains(&branch));
+        }
+        assert_eq!(on, vrf_transform::ALL_VERSIONS.len() - off.len());
+        assert!(on > 0);
+    }
 
     /// `(build, VisibleCharacterOverrides, AuthUsingCharacters, SpawnedAttributes)`
     /// for every supported branch: each `false` is a build whose replays never

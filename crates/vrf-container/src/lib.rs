@@ -58,9 +58,10 @@ pub use checkpoint::{
 };
 #[cfg(feature = "event")]
 pub use event::{
-    EVENT_PAYLOAD_TIME_TOLERANCE_MS, EventChunk, EventPayload, KNOWN_EVENT_GROUPS, KnownEventGroup,
-    event_payload_seconds_matches_time, known_event_payload_name, known_event_payload_tag,
-    known_event_word_count, parse_event_chunk, parse_event_payload, parse_known_event_payload,
+    EVENT_PAYLOAD_TIME_TOLERANCE_MS, EventChunk, EventPayload, EventValidation,
+    EventValidationError, KNOWN_EVENT_GROUPS, KnownEventGroup, event_payload_seconds_matches_time,
+    known_event_payload_name, known_event_payload_tag, known_event_word_count, parse_event_chunk,
+    parse_event_payload, parse_known_event_payload, validate_known_event,
 };
 
 #[cfg(test)]

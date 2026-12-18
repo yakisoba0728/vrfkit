@@ -29,8 +29,9 @@ route is admitted on a build only when, on every available replay of it:
 
 In the table, "every route" means the eight structured routes other than
 `FocusProjectiles`. That ninth route, `Clay_PC_C.FocusProjectiles`, is admitted
-on 12.05, 13.11 and china-13.11 only and was added after these measurements,
-so no row count below includes it; its evidence is in
+on 12.05, 12.06, 12.08, 12.09, 13.01, 13.02, 13.04-13.06, 13.08, 13.10, 13.11 and
+china-13.11 (see [Routes added after 0.9.0](#routes-added-after-090)) and was
+added after these measurements, so no row count below includes it; its evidence is in
 [the FocusProjectiles route](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 Three property-array routes (`VisibleCharacterOverrides`, `AuthUsingCharacters`,
@@ -104,6 +105,25 @@ An unobserved route is off, not verified. Each has its own
 characters`, `spawned attributes`), the manifest and the tools.
 `VisibleCharacterOverrides` also spares the one trailing zero byte of an empty
 delta, counted as `VisibleOverrides trailers`; the parent row keeps it.
+
+### Routes added after 0.9.0
+
+Two routes join the property arrays on the same all-or-nothing rule (exact
+walker, zero array counters, every child independently re-derived on every
+replay of every admitting build), and `FocusProjectiles` widens:
+
+| Route | Admitted on | Off where |
+|---|---|---|
+| `SoundTheAlarm.SpottedCharactersOnDeath` (RPC parameter array, `BombGameState_C_ClassNetCache` only) | 11.06-12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.09, 13.10, 13.11, china-13.11 | 12.10, 12.11, 13.00: the function is not declared |
+| `AbilityCastsThisRound[i].EffectLocations_43_...[j]` (nested in the `AbilityCastsThisRound` route) | the same builds | 12.10, 12.11, 13.00: the component is not declared |
+| `Clay_PC_C.FocusProjectiles` | 12.05, 12.06, 12.08, 12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11, china-13.11 | 11.06-12.02 declare it at handles 47 and 48 (refused, counted); 12.03, 12.04, 12.07, 12.10, 12.11, 13.00, 13.09 carry no parent update (unobserved, off) |
+
+Per-build admission is the table in `measured_routes.rs` (`nested_routes` and
+`structured_routes`), pinned for every supported branch by its tests. The
+counters are `spotted characters` and `effect locations` in the `Route
+children:` line and `EffectLocations trailers:` (one 13.05 empty delta; the raw
+parent keeps its zero byte). Measurements are in
+[DATA.md](DATA.md#whats-new-after-090).
 
 ### 13.08 and 13.09
 

@@ -6,8 +6,9 @@ use common::*;
 use smallvec::smallvec;
 use vrf_container::parse_event_chunk;
 use vrfkit::gameplay::{
-    ActorReference, ActorReferenceStatus, GameplayError, GameplayEvidence, GameplayKind,
-    GameplaySource, RoundPhase, native_event, round_phase_event,
+    ActorReference, ActorReferenceStatus, DamageKind, GameplayError, GameplayEvidence,
+    GameplayKind, GameplaySource, RoundPhase, damage_events, kill_events, native_event,
+    round_info_events, round_phase_event, round_result_events, team_economy_events,
 };
 use vrfkit::{EventChunk, FieldRecord, FieldValue, ReadError, ReplayEvent, ReplayReader};
 
@@ -453,4 +454,457 @@ fn supported_malformed_event_can_stop_consumer_without_changing_raw_reader() {
         ReadError::Consumer(GameplayError::PayloadLayout)
     ));
     assert_eq!(seen, 1);
+}
+
+// ---- Typed projections of decoded records ----------------------------------
+//
+// The rows below copy the shape of a real 13.11 export (names, widths and
+// value columns as `fields.parquet` holds them); the numbers are those rows'.
+
+const DAMAGE: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
+const BOMB_STATE: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+const KILLS: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
+const OWNER_INFO: &str = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
+
+#[derive(Clone, Copy)]
+struct Where {
+    packet: u32,
+    channel: u32,
+    actor: u32,
+    object: Option<u32>,
+}
+
+const DAMAGE_AT: Where = Where {
+    packet: 18_883,
+    channel: 99,
+    actor: 1_148,
+    object: Some(1_204),
+};
+
+fn row(at: Where, group: &str, name: &str, bits: u32, value: FieldValue) -> FieldRecord {
+    FieldRecord {
+        time_ms: 4_000 + at.packet,
+        packet_id: at.packet,
+        channel_index: at.channel,
+        actor_net_guid: at.actor,
+        object_net_guid: at.object,
+        group_path: group.into(),
+        handle: 0,
+        field_name: Some(name.into()),
+        compatible_checksum: None,
+        bit_count: bits,
+        raw_bits: None,
+        value,
+    }
+}
+
+fn int_row(at: Where, group: &str, name: &str, value: i64) -> FieldRecord {
+    row(at, group, name, 8, FieldValue::I64(value))
+}
+
+fn text_row(at: Where, group: &str, name: &str, value: &str) -> FieldRecord {
+    row(at, group, name, 0, FieldValue::Str(value.into()))
+}
+
+/// The leading members of a `MulticastNotifyDamage_Point` invocation.
+fn damage_point(at: Where) -> Vec<FieldRecord> {
+    let n = |member: &str| format!("MulticastNotifyDamage_Point.{member}");
+    vec![
+        row(at, DAMAGE, &n("DamageTaken"), 32, FieldValue::F64(30.0)),
+        row(at, DAMAGE, &n("DamageDealt"), 32, FieldValue::F64(25.0)),
+        row(
+            at,
+            DAMAGE,
+            &n("bDamageKilledTarget"),
+            1,
+            FieldValue::Bool(false),
+        ),
+        row(
+            at,
+            DAMAGE,
+            &n("bAliveAfterDamage"),
+            1,
+            FieldValue::Bool(true),
+        ),
+        int_row(at, DAMAGE, &n("EventInstigator"), 72),
+        row(at, DAMAGE, &n("DamageCauser"), 16, FieldValue::I64(4_186)),
+        row(at, DAMAGE, &n("EquippableUsed"), 16, FieldValue::I64(3_298)),
+        row(at, DAMAGE, &n("LifeChangeEvents"), 338, FieldValue::None),
+        row(
+            at,
+            DAMAGE,
+            &n("LifeChangeEvents[0].ChangedComponent"),
+            16,
+            FieldValue::I64(1_224),
+        ),
+        row(
+            at,
+            DAMAGE,
+            &n("LifeChangeEvents[0].LifeResult"),
+            32,
+            FieldValue::F64(0.0),
+        ),
+        row(
+            at,
+            DAMAGE,
+            &n("LifeChangeEvents[0].bAliveAfterChange"),
+            1,
+            FieldValue::Bool(true),
+        ),
+        row(
+            at,
+            DAMAGE,
+            &n("LifeChangeEvents[1].LifeResult"),
+            32,
+            FieldValue::F64(55.5),
+        ),
+        int_row(at, DAMAGE, &n("DamagerPlayerState"), 96),
+        int_row(at, DAMAGE, &n("KillCreditPlayerState"), 0),
+        int_row(at, DAMAGE, &n("Character"), 1_148),
+        text_row(at, DAMAGE, &n("DamagedBone"), "L_Shoulder"),
+        row(
+            at,
+            DAMAGE,
+            &n("bIsWallPenetration"),
+            1,
+            FieldValue::Bool(false),
+        ),
+    ]
+}
+
+#[test]
+fn damage_events_read_each_invocation_whole_and_keep_absence_visible() {
+    let second = Where {
+        packet: 22_715,
+        ..DAMAGE_AT
+    };
+    let mut rows = damage_point(DAMAGE_AT);
+    // An unrelated row between them, another group and an unread member.
+    rows.push(int_row(DAMAGE_AT, BOMB_STATE, "Unrelated", 1));
+    rows.push(row(
+        second,
+        DAMAGE,
+        "MulticastNotifyDamage_Base.DamageTaken",
+        32,
+        FieldValue::F64(12.5),
+    ));
+    let found = damage_events(&rows);
+    assert_eq!(found.refused, 0);
+    assert_eq!(found.items.len(), 2);
+
+    let point = &found.items[0];
+    assert_eq!(point.kind, DamageKind::Point);
+    assert_eq!(point.source.packet_id, 18_883);
+    assert_eq!(point.source.object_net_guid, Some(1_204));
+    assert_eq!(point.damage_taken, Some(30.0));
+    assert_eq!(point.damage_dealt, Some(25.0));
+    assert_eq!(point.killed_target, Some(false));
+    assert_eq!(point.alive_after_damage, Some(true));
+    assert_eq!(point.wall_penetration, Some(false));
+    assert_eq!(point.damaged_bone.as_deref(), Some("L_Shoulder"));
+    assert_eq!(
+        point.event_instigator,
+        Some(ActorReference { net_guid: 72 })
+    );
+    assert_eq!(
+        point.kill_credit_player_state.map(|r| r.status()),
+        Some(ActorReferenceStatus::Null)
+    );
+    assert_eq!(
+        point.damager_player_state.map(|r| r.status()),
+        Some(ActorReferenceStatus::Unresolved)
+    );
+    // One entry per index; members the wire omitted are None, not zero.
+    assert_eq!(point.life_changes.len(), 2);
+    assert_eq!(point.life_changes[0].life_result, Some(0.0));
+    assert_eq!(point.life_changes[0].delta_life, None);
+    assert_eq!(point.life_changes[1].index, 1);
+    assert_eq!(point.life_changes[1].changed_component, None);
+    assert_eq!(point.life_changes[1].life_result, Some(55.5));
+    // Members never sent stay absent.
+    assert_eq!(point.event_instigator_pawn, None);
+
+    let base = &found.items[1];
+    assert_eq!(base.kind, DamageKind::Base);
+    assert_eq!(base.damage_taken, Some(12.5));
+    assert_eq!(base.damage_dealt, None);
+    assert_eq!(base.damaged_bone, None);
+    assert!(base.life_changes.is_empty());
+}
+
+#[test]
+fn a_repeated_member_or_a_changed_key_starts_a_new_damage_event() {
+    // Two invocations in one packet: DamageTaken repeats.
+    let mut rows = damage_point(DAMAGE_AT);
+    rows.extend(damage_point(DAMAGE_AT));
+    assert_eq!(damage_events(&rows).items.len(), 2);
+    // The same members on another channel are another event even without a
+    // repeat.
+    let other_channel = Where {
+        channel: 100,
+        ..DAMAGE_AT
+    };
+    let rows: Vec<_> = damage_point(DAMAGE_AT)
+        .into_iter()
+        .take(3)
+        .chain(damage_point(other_channel).into_iter().skip(3).take(3))
+        .collect();
+    let found = damage_events(&rows);
+    assert_eq!(found.items.len(), 2);
+    assert_eq!(found.items[1].source.channel_index, 100);
+    assert_eq!(damage_events(&[]).items.len(), 0);
+}
+
+#[test]
+fn damage_events_refuse_whole_frames_and_other_identities() {
+    // A member of the wrong type refuses the frame and counts it.
+    let mut rows = damage_point(DAMAGE_AT);
+    rows[0].value = FieldValue::I64(30);
+    let found = damage_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (0, 1));
+    // A negative reference is not a GUID.
+    let mut rows = damage_point(DAMAGE_AT);
+    rows[4].value = FieldValue::I64(-1);
+    assert_eq!(damage_events(&rows).refused, 1);
+    // The same names under another group are not this RPC's.
+    let rows: Vec<_> = damage_point(DAMAGE_AT)
+        .into_iter()
+        .map(|mut row| {
+            row.group_path = "/Script/ShooterGame.SomethingElse".into();
+            row
+        })
+        .collect();
+    let found = damage_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (0, 0));
+    // A name that merely starts like a prefix is not matched.
+    let mut rows = damage_point(DAMAGE_AT);
+    for row in &mut rows {
+        row.field_name = row.field_name.as_deref().map(|name| {
+            name.replace(
+                "MulticastNotifyDamage_Point",
+                "MulticastNotifyDamage_Pointer",
+            )
+            .into()
+        });
+    }
+    assert_eq!(damage_events(&rows).items.len(), 0);
+}
+
+fn round_result_rows(at: Where) -> Vec<FieldRecord> {
+    let mut rows = vec![row(at, BOMB_STATE, "RoundResults", 0, FieldValue::None)];
+    for (round, winner, role, reason) in [
+        (0, "Red", "attacker", "elimination"),
+        (1, "Blue", "defender", "defuse"),
+    ] {
+        let p = |member: &str| format!("RoundResults[{round}].{member}");
+        rows.extend([
+            int_row(at, BOMB_STATE, &p("RoundNumber"), round),
+            text_row(at, BOMB_STATE, &p("WinningTeam"), winner),
+            text_row(at, BOMB_STATE, &p("WinningTeamRole"), role),
+            text_row(at, BOMB_STATE, &p("RoundResult"), reason),
+            int_row(at, BOMB_STATE, &p("WinningTeamMode"), 1),
+            text_row(at, BOMB_STATE, &p("TeamResults[0].TeamName"), winner),
+            int_row(at, BOMB_STATE, &p("TeamResults[0].TeamNumber"), 2),
+            text_row(at, BOMB_STATE, &p("TeamResults[0].TeamRole"), role),
+            int_row(at, BOMB_STATE, &p("TeamResults[0].TeamOutcome"), 1),
+            text_row(at, BOMB_STATE, &p("TeamResults[1].TeamName"), "Other"),
+        ]);
+    }
+    rows
+}
+
+#[test]
+fn round_results_keep_each_element_and_its_team_entries() {
+    let at = Where {
+        packet: 26_601,
+        channel: 43,
+        actor: 268,
+        object: None,
+    };
+    let rows = round_result_rows(at);
+    let found = round_result_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (2, 0));
+    let first = &found.items[0];
+    assert_eq!(first.index, 0);
+    assert_eq!(first.round_number, Some(0));
+    assert_eq!(first.winning_team.as_deref(), Some("Red"));
+    assert_eq!(first.winning_team_role.as_deref(), Some("attacker"));
+    assert_eq!(first.result.as_deref(), Some("elimination"));
+    assert_eq!(first.winning_team_mode, Some(1));
+    assert_eq!(first.teams.len(), 2);
+    assert_eq!(first.teams[0].team_number, Some(2));
+    assert_eq!(first.teams[0].team_outcome, Some(1));
+    // A team entry the wire sent partly: the rest is None.
+    assert_eq!(first.teams[1].team_name.as_deref(), Some("Other"));
+    assert_eq!(first.teams[1].team_number, None);
+    assert_eq!(found.items[1].round_number, Some(1));
+    assert_eq!(found.items[1].result.as_deref(), Some("defuse"));
+    assert_eq!(first.source.object_net_guid, None);
+
+    // A wrong-typed member refuses that element only.
+    let mut rows = round_result_rows(at);
+    rows[1].value = FieldValue::Str("zero".into());
+    let found = round_result_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (1, 1));
+    assert_eq!(found.items[0].index, 1);
+    // Another group's `RoundResults` is not read.
+    let rows: Vec<_> = round_result_rows(at)
+        .into_iter()
+        .map(|mut row| {
+            row.group_path = KILLS.into();
+            row
+        })
+        .collect();
+    assert_eq!(round_result_events(&rows), Default::default());
+}
+
+#[test]
+fn team_economy_round_infos_and_kills_read_their_own_members() {
+    let team = Where {
+        packet: 10,
+        channel: 5,
+        actor: 6,
+        object: None,
+    };
+    let rows: Vec<_> = [
+        ("TeamEconomy[0].Index", 0),
+        ("TeamEconomy[0].LoadoutValue", 4_000),
+        ("TeamEconomy[0].AverageLoadoutValue", 800),
+        ("TeamEconomy[1].ReplicationId", 7),
+        ("TeamEconomy[1].LoadoutValue", 0),
+    ]
+    .into_iter()
+    .map(|(name, value)| int_row(team, BOMB_STATE, name, value))
+    .collect();
+    let found = team_economy_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (2, 0));
+    assert_eq!(found.items[0].loadout_value, Some(4_000));
+    assert_eq!(found.items[0].average_loadout_value, Some(800));
+    assert_eq!(found.items[0].replication_id, None);
+    // Zero on the wire is a value; an unsent member is not.
+    assert_eq!(found.items[1].loadout_value, Some(0));
+    assert_eq!(found.items[1].index, None);
+    assert_eq!(found.items[1].element, 1);
+
+    let owner = Where {
+        packet: 28_377,
+        channel: 21,
+        actor: 150,
+        object: None,
+    };
+    let rows: Vec<_> = [
+        ("RoundInfos", None),
+        ("RoundInfos[0].RoundNumber", Some(0)),
+        ("RoundInfos[0].StartOfRoundMoney", Some(800)),
+        ("RoundInfos[0].StartOfRoundLoadoutValue", Some(0)),
+        ("RoundInfos[0].EndOfRoundMoney", Some(1_900)),
+        ("RoundInfos[0].EndOfRoundLoadoutValue", Some(150)),
+        ("RoundInfos[2].RoundNumber", Some(2)),
+    ]
+    .into_iter()
+    .map(|(name, value)| match value {
+        Some(value) => int_row(owner, OWNER_INFO, name, value),
+        None => row(owner, OWNER_INFO, name, 0, FieldValue::None),
+    })
+    .collect();
+    let found = round_info_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (2, 0));
+    let info = &found.items[0];
+    assert_eq!(info.start_of_round_money, Some(800));
+    assert_eq!(info.start_of_round_loadout_value, Some(0));
+    assert_eq!(info.end_of_round_money, Some(1_900));
+    assert_eq!(info.end_of_round_loadout_value, Some(150));
+    assert_eq!(found.items[1].element, 2);
+    assert_eq!(found.items[1].end_of_round_money, None);
+
+    let stats = Where {
+        packet: 19_523,
+        channel: 47,
+        actor: 260,
+        object: Some(406),
+    };
+    let float = |name: &str, value| row(stats, KILLS, name, 32, FieldValue::F64(value));
+    let rows = vec![
+        row(stats, KILLS, "KillData", 0, FieldValue::None),
+        int_row(stats, KILLS, "KillData[0].Victim", 96),
+        row(
+            stats,
+            KILLS,
+            "KillData[0].KillingEquippableClass",
+            16,
+            FieldValue::I64(3_941),
+        ),
+        text_row(
+            stats,
+            KILLS,
+            "KillData[0].WeaponTheme",
+            "/Game/Themes/Theme_Galaxis_PrimaryAsset.Theme_Galaxis_PrimaryAsset_C",
+        ),
+        float("KillData[0].DamageTaken", 22.0),
+        int_row(stats, KILLS, "KillData[0].DamageRegion", 1),
+        float("KillData[0].GameTimeElapsed", 82.5),
+        float("KillData[0].RoundTimestamp", 73.0),
+        int_row(stats, KILLS, "KillData[0].RoundNumber", 0),
+        row(
+            stats,
+            KILLS,
+            "KillData[0].bDidKillTriggerFinisher",
+            1,
+            FieldValue::Bool(false),
+        ),
+        row(
+            stats,
+            KILLS,
+            "KillData[0].AssistingPlayers",
+            56,
+            FieldValue::None,
+        ),
+        int_row(
+            stats,
+            KILLS,
+            "KillData[0].AssistingPlayers[1].AssistingPlayers",
+            98,
+        ),
+        int_row(
+            stats,
+            KILLS,
+            "KillData[0].AssistingPlayers[0].AssistingPlayers",
+            97,
+        ),
+        int_row(stats, KILLS, "KillData[1].Victim", 0),
+    ];
+    let found = kill_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (2, 0));
+    let kill = &found.items[0];
+    assert_eq!(kill.victim, Some(ActorReference { net_guid: 96 }));
+    assert_eq!(kill.damage_taken, Some(22.0));
+    assert_eq!(kill.game_time_elapsed, Some(82.5));
+    assert_eq!(kill.round_timestamp, Some(73.0));
+    assert_eq!(kill.round_number, Some(0));
+    assert_eq!(kill.damage_region, Some(1));
+    assert_eq!(kill.triggered_finisher, Some(false));
+    assert!(
+        kill.weapon_theme
+            .as_deref()
+            .unwrap()
+            .ends_with("Galaxis_PrimaryAsset_C")
+    );
+    // Assist order follows the wire index, not the row order.
+    assert_eq!(
+        kill.assisting_players,
+        [
+            ActorReference { net_guid: 97 },
+            ActorReference { net_guid: 98 }
+        ]
+    );
+    assert_eq!(
+        found.items[1].victim.map(|r| r.status()),
+        Some(ActorReferenceStatus::Null)
+    );
+    assert_eq!(found.items[1].damage_taken, None);
+    // A mistyped assist reference refuses its element.
+    let mut bad = rows.clone();
+    bad[11].value = FieldValue::F64(1.0);
+    let found = kill_events(&bad);
+    assert_eq!((found.items.len(), found.refused), (1, 1));
 }
