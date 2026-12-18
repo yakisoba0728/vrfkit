@@ -1,0 +1,527 @@
+"""`extract_spike_interactions.py`: plant and defuse attempts with outcome and duration."""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import FIELD_SCHEMA, field_row, packed
+import extract_spike_interactions as spike
+
+PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+EVENTS = "/Game/GameModes/Bomb/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache"
+DEST = "/Game/GameModes/Bomb/BombDestination.BombDestination_C_ClassNetCache"
+BOMB_GROUP = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
+TIMED_CLASS = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
+A = {"ps": 10, "pawn": 100, "subject": "subject-a"}
+B = {"ps": 20, "pawn": 200, "subject": "subject-b"}
+CONTROLLER, COMPONENT = 46, 3074
+SITE_A, SITE_B = 500, 501
+BOMB_1, BOMB_2 = 600, 601
+LOCATION = (1273.5, 4114.25, 98.125)
+NAMES = {SITE_A: "BombDestination_A3", SITE_B: "BombDestination_B3"}
+ROUNDS = [(1000, 0), (50000, 1)]
+
+
+def row(t, packet, actor, group, name, **kw):
+    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, group_path=group,
+                     field_name=name, **kw)
+
+
+def rpc(t, packet, name, **kw):
+    return row(t, packet, CONTROLLER, EVENTS, name, object_net_guid=COMPONENT, **kw)
+
+
+def ref(t, packet, name, guid):
+    """An object reference the exporter leaves untyped: the packed bits only."""
+    bits = packed(guid)
+    return rpc(t, packet, name, bit_count=8 * len(bits), raw_bits=bits)
+
+
+def vector(location):
+    return {"bit_count": 192, "raw_bits": struct.pack("<3d", *location),
+            "value_str": "(" + ",".join(repr(v) for v in location) + ")"}
+
+
+def start(t, packet, planter, **kw):
+    return ref(t, packet, "BombPlantStartRPC.Planter", planter) if not kw else \
+        [ref(t, packet, "BombPlantStartRPC.Planter", planter),
+         rpc(t, packet, "BombPlantStartRPC.PlantSite", bit_count=2, raw_bits=bytes([kw["site"]]))]
+
+
+def cancel(t, packet):
+    return rpc(t, packet, "BombPlantCancelRPC", bit_count=9, raw_bits=b"\x00\x00")
+
+
+def planted(t, packet, planter, location=LOCATION, site=None):
+    rows = [rpc(t, packet, "BombPlantedRPC.PlantLocation", **vector(location)),
+            rpc(t, packet, "BombPlantedRPC.BombPlanter", value_i64=planter, bit_count=16)]
+    if site is not None:
+        rows.append(rpc(t, packet, "BombPlantedRPC.PlantSite", value_i64=site, bit_count=2))
+    return rows
+
+
+def effect(t, packet, destination=SITE_A, location=LOCATION):
+    return row(t, packet, destination, DEST, spike.SITE_EFFECT, **vector(location))
+
+
+def bomb(t, packet, actor, name, **kw):
+    return row(t, packet, actor, BOMB_GROUP, name, **kw)
+
+
+def defuse_state(t, packet, state, actor=BOMB_1, defuser=None):
+    rows = [bomb(t, packet, actor, "BombDefuseState", value_i64=state, bit_count=2)]
+    if defuser is not None:
+        rows.append(bomb(t, packet, actor, "CurrentDefuser", value_i64=defuser, bit_count=16))
+    return rows
+
+
+def flat(*parts):
+    out = []
+    for part in parts:
+        out.extend(flat(*part) if isinstance(part, list) else [part])
+    return out
+
+
+class SpikeFixture(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self.root / "export"
+        self.export.mkdir()
+
+    def base_rows(self):
+        return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
+                for p in (A, B)]
+
+    def write(self, rows, *, net_guids=None, spawns=None, rounds=ROUNDS):
+        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
+                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        names = NAMES if net_guids is None else net_guids
+        pq.write_table(pa.table({"net_guid": pa.array(list(names), pa.uint32()),
+                                 "path": list(names.values())}), self.export / "net_guids.parquet")
+        spawns = {BOMB_1: 6000, BOMB_2: 56000} if spawns is None else spawns
+        pq.write_table(pa.table({
+            "actor_net_guid": pa.array(list(spawns), pa.uint32()), "event": ["open"] * len(spawns),
+            "time_ms": pa.array(list(spawns.values()), pa.uint32()),
+            "class_path": [TIMED_CLASS] * len(spawns)}), self.export / "actors.parquet")
+        pq.write_table(pa.table({
+            "group": ["roundStarted"] * len(rounds), "time1": pa.array([t for t, _ in rounds], pa.uint32()),
+            "word0": pa.array([n for _, n in rounds], pa.uint32())}), self.export / "events.parquet")
+        manifest = {"replay_build": "++Ares-Core+release-test",
+                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
+                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
+                                for p in (A, B)]}
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return self.export
+
+    def build(self, *parts, **kw):
+        return spike.build(self.write([*self.base_rows(), *flat(*parts)], **kw))
+
+
+class PlantTests(SpikeFixture):
+    def test_a_start_closed_by_a_cancel_is_a_cancelled_attempt_with_its_duration(self):
+        document = self.build(start(2000, 10, A["pawn"]), cancel(2450, 20))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["outcome"], plant["duration_ms"], plant["planter_net_guid"]),
+                         ("cancelled", 450, A["pawn"]))
+        self.assertEqual((plant["subject"], plant["round_number"]), ("subject-a", 0))
+        self.assertIsNone(plant["plant_x"])
+        self.assertEqual(document["counts"]["bomb RPC object references read from raw bits"], 1)
+
+    def test_a_plant_names_its_site_from_the_destination_that_played_the_effect(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["outcome"], plant["duration_ms"]), ("planted", 4000))
+        self.assertEqual((plant["site"], plant["site_index"], plant["destination_net_guid"],
+                          plant["destination_path"]), ("A", 0, SITE_A, "BombDestination_A3"))
+        self.assertEqual((plant["plant_x"], plant["plant_y"], plant["plant_z"]), LOCATION)
+        self.assertEqual((plant["bomb_net_guid"], plant["bomb_planter_net_guid"]), (BOMB_1, A["pawn"]))
+        self.assertIsNone(plant["plant_site_param"], "an unsent default enum is null, not 0")
+        self.assertEqual(document["summary"]["plants_by_site"], {"A": 1})
+
+    def test_the_site_comes_from_the_destination_not_from_the_plant_site_parameter(self):
+        # Site B, the parameter agrees: no disagreement. The parameter alone never names a site.
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, SITE_B),
+                              planted(6000, 31, A["pawn"], site=1))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["site"], plant["site_index"], plant["plant_site_param"]), ("B", 1, 1))
+        self.assertEqual(document["counts"]["plant site sources disagree"], 0)
+        document = self.build(start(2000, 10, A["pawn"]), planted(6000, 31, A["pawn"], site=1))
+        self.assertIsNone(document["plant_attempts"][0]["site"])
+        self.assertEqual(document["counts"]["plants without a site effect"], 1)
+
+    def test_a_site_parameter_that_contradicts_the_destination_is_counted(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, SITE_B),
+                              planted(6000, 31, A["pawn"], site=0))
+        self.assertEqual(document["counts"]["plant site sources disagree"], 1)
+        self.assertEqual(document["plant_attempts"][0]["site"], "B")
+
+    def test_an_effect_at_the_same_time_but_another_location_is_not_matched(self):
+        document = self.build(start(2000, 10, A["pawn"]),
+                              effect(6000, 30, location=(1.0, 2.0, 3.0)), planted(6000, 31, A["pawn"]))
+        self.assertIsNone(document["plant_attempts"][0]["site"])
+        c = document["counts"]
+        self.assertEqual((c["plants without a site effect"], c["site effects not matched to a plant"]), (1, 1))
+
+    def test_a_destination_the_net_guids_do_not_name_keeps_a_null_site_and_is_counted(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, 999),
+                              planted(6000, 31, A["pawn"]), )
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["site"], plant["destination_net_guid"], plant["destination_path"]),
+                         (None, 999, None))
+        self.assertEqual(document["counts"]["destination effects of an actor without a site name"], 1)
+
+    def test_a_path_with_no_letter_is_a_destination_without_a_site_name(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
+                              net_guids={SITE_A: "BombDestination_"})
+        self.assertIsNone(document["plant_attempts"][0]["site"])
+        self.assertEqual(document["counts"]["destination effects of an actor without a site name"], 1)
+
+    def test_two_destinations_sharing_a_letter_are_counted_not_merged(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
+                              net_guids={SITE_A: "BombDestination_A_0", SITE_B: "BombDestination_A_0"})
+        self.assertEqual(document["counts"]["site letters named by more than one destination"], 1)
+        self.assertEqual(document["plant_attempts"][0]["destination_net_guid"], SITE_A)
+
+    def test_a_start_followed_by_a_start_supersedes_the_first(self):
+        document = self.build(start(2000, 10, A["pawn"]), start(2300, 12, B["pawn"]), cancel(2500, 14))
+        first, second = document["plant_attempts"]
+        self.assertEqual((first["outcome"], first["duration_ms"]), ("superseded", 300))
+        self.assertEqual((second["outcome"], second["subject"]), ("cancelled", "subject-b"))
+        self.assertEqual(document["counts"]["plant starts superseded by another start"], 1)
+
+    def test_a_cancel_with_no_open_start_makes_no_attempt_and_is_counted(self):
+        document = self.build(cancel(2000, 10))
+        self.assertEqual(document["plant_attempts"], [])
+        self.assertEqual(document["counts"]["plant cancels without an open start"], 1)
+
+    def test_a_plant_with_no_open_start_keeps_its_own_fields_and_a_null_start(self):
+        document = self.build(effect(6000, 30), planted(6000, 31, A["pawn"]))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["outcome"], plant["start_time_ms"], plant["duration_ms"]),
+                         ("planted", None, None))
+        self.assertEqual((plant["site"], plant["subject"]), ("A", "subject-a"))
+        self.assertEqual(document["counts"]["plants without an open start"], 1)
+
+    def test_a_plant_by_another_player_than_the_open_start_is_counted(self):
+        document = self.build(start(2000, 10, A["pawn"]), planted(6000, 31, B["pawn"]))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["planter_net_guid"], plant["bomb_planter_net_guid"], plant["subject"]),
+                         (A["pawn"], B["pawn"], "subject-b"))
+        self.assertEqual(document["counts"]["plants by another player than the open start"], 1)
+
+    def test_a_start_that_is_never_closed_is_open_at_the_end(self):
+        document = self.build(start(2000, 10, A["pawn"]))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["outcome"], plant["end_time_ms"], plant["duration_ms"]),
+                         ("open_at_end", None, None))
+        self.assertEqual(document["counts"]["plant attempts still open at the end"], 1)
+
+    def test_a_repeated_planter_in_one_packet_is_two_starts_not_an_overwrite(self):
+        document = self.build(ref(2000, 10, "BombPlantStartRPC.Planter", A["pawn"]),
+                              ref(2000, 10, "BombPlantStartRPC.Planter", B["pawn"]))
+        self.assertEqual([p["planter_net_guid"] for p in document["plant_attempts"]],
+                         [A["pawn"], B["pawn"]])
+        self.assertEqual(document["counts"]["bomb RPC calls sharing a packet"], 1)
+
+    def test_the_site_parameter_of_a_start_and_a_cancel_is_kept_as_sent(self):
+        document = self.build(start(2000, 10, A["pawn"], site=1),
+                              rpc(2400, 12, "BombPlantCancelRPC.PlantSite", bit_count=2, raw_bits=b"\x01"))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["start_site_param"], plant["end_site_param"]), (1, 1))
+
+    def test_a_vector_with_no_typed_string_is_read_from_its_bits_and_counted(self):
+        raw = rpc(6000, 31, "BombPlantedRPC.PlantLocation", bit_count=192,
+                  raw_bits=struct.pack("<3d", *LOCATION))
+        document = self.build(start(2000, 10, A["pawn"]), raw,
+                              rpc(6000, 31, "BombPlantedRPC.BombPlanter", value_i64=A["pawn"], bit_count=16))
+        self.assertEqual(document["plant_attempts"][0]["plant_x"], LOCATION[0])
+        self.assertEqual(document["counts"]["vector rows read from raw bits"], 1)
+
+    def test_a_vector_whose_typed_and_raw_values_differ_is_counted(self):
+        bad = rpc(6000, 31, "BombPlantedRPC.PlantLocation", bit_count=192,
+                  raw_bits=struct.pack("<3d", 9.0, 9.0, 9.0), value_str="(1.0,2.0,3.0)")
+        document = self.build(start(2000, 10, A["pawn"]), bad)
+        self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 1)
+
+    def test_a_reference_that_is_no_body_has_a_null_subject_and_is_counted(self):
+        document = self.build(start(2000, 10, 777), cancel(2450, 20))
+        self.assertIsNone(document["plant_attempts"][0]["subject"])
+        self.assertEqual(document["counts"]["plant attempts without a player body"], 1)
+
+    def test_an_unknown_bomb_rpc_and_an_unknown_member_are_counted_not_dropped(self):
+        document = self.build(rpc(2000, 10, "BombDefuserKilledRPC.ShooterCharacter", bit_count=16),
+                              rpc(2000, 11, "BombPlantStartRPC.Mystery", bit_count=8))
+        c = document["counts"]
+        self.assertEqual((c["bomb RPC unrecognised calls"], c["bomb RPC unrecognised members"]), (1, 1))
+
+    def test_a_bomb_actor_is_linked_only_when_exactly_one_spawned_at_the_plant_time(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
+                              spawns={BOMB_1: 6000, BOMB_2: 6000})
+        self.assertIsNone(document["plant_attempts"][0]["bomb_net_guid"])
+        self.assertEqual(document["counts"]["plants without a bomb actor"], 1)
+
+    def test_the_planted_at_site_property_is_kept_and_cross_checked(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
+                              bomb(6000, 32, BOMB_1, "PlantedAtSite", value_i64=1, bit_count=2))
+        plant = document["plant_attempts"][0]
+        self.assertEqual(plant["planted_at_site_property"], 1)
+        self.assertEqual(document["counts"]["plant site sources disagree"], 1)
+
+
+class DefuseTests(SpikeFixture):
+    def test_a_cancelled_attempt_keeps_its_duration_progress_and_time_remaining(self):
+        document = self.build(
+            bomb(5900, 49, BOMB_1, "TimeRemainingToExplode", value_f64=40.0, bit_count=64),
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6100, 51, BOMB_1, "DefuseProgress", value_f64=0.25, bit_count=64),
+            bomb(6200, 52, BOMB_1, "DefuseProgress", value_f64=0.75, bit_count=64),
+            bomb(6300, 53, BOMB_1, "TimeRemainingToExplode", value_f64=39.0, bit_count=64),
+            defuse_state(6400, 54, 0, defuser=0))
+        attempt = document["defuse_attempts"][0]
+        self.assertEqual((attempt["outcome"], attempt["duration_ms"], attempt["defuser_net_guid"]),
+                         ("cancelled", 400, A["pawn"]))
+        self.assertEqual((attempt["progress_first"], attempt["progress_last"], attempt["progress_max"],
+                          attempt["progress_writes"]), (0.25, 0.75, 0.75, 2))
+        self.assertEqual((attempt["time_remaining_at_start"], attempt["time_remaining_at_end"]),
+                         (40.0, 39.0))
+        self.assertEqual((attempt["subject"], attempt["round_number"]), ("subject-a", 0))
+        self.assertEqual(attempt["sections_written"], [])
+        self.assertIsNone(attempt["section_at_start"])
+
+    def test_a_completion_records_the_sections_and_the_defused_flag(self):
+        document = self.build(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6500, 51, BOMB_1, "CurrentDefuseSection", value_i64=1, bit_count=32),
+            bomb(7000, 52, BOMB_1, "BombHasBeenDefused", value_bool=True, bit_count=1),
+            defuse_state(7000, 52, 2),
+            bomb(7000, 52, BOMB_1, "CurrentDefuseSection", value_i64=2, bit_count=32))
+        attempt = document["defuse_attempts"][0]
+        self.assertEqual((attempt["outcome"], attempt["duration_ms"]), ("completed", 1000))
+        self.assertEqual((attempt["sections_written"], attempt["section_at_end"]), ([1], 1))
+        self.assertTrue(attempt["bomb_has_been_defused"])
+
+    def test_a_new_attempt_remembers_the_section_a_cancelled_one_reached(self):
+        document = self.build(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6500, 51, BOMB_1, "CurrentDefuseSection", value_i64=1, bit_count=32),
+            defuse_state(6800, 52, 0, defuser=0),
+            defuse_state(7000, 54, 1, defuser=A["pawn"]), defuse_state(7500, 56, 2))
+        first, second = document["defuse_attempts"]
+        self.assertEqual((first["outcome"], first["sections_written"], first["section_at_end"]),
+                         ("cancelled", [1], 1))
+        self.assertEqual((second["section_at_start"], second["sections_written"]), (1, []))
+        player = next(p for p in document["players"] if p["subject"] == "subject-a")
+        self.assertEqual((player["defuses_cancelled"], player["cancelled_defuses_with_section_1"],
+                          player["cancelled_defuse_durations_ms"], player["defuses_completed"]),
+                         (1, 1, [800], 1))
+
+    def test_a_start_while_open_supersedes_the_open_attempt(self):
+        document = self.build(defuse_state(6000, 50, 1, defuser=A["pawn"]),
+                              defuse_state(6300, 52, 1, defuser=B["pawn"]), defuse_state(6600, 54, 0))
+        first, second = document["defuse_attempts"]
+        self.assertEqual((first["outcome"], first["duration_ms"]), ("superseded", 300))
+        self.assertEqual((second["outcome"], second["subject"]), ("cancelled", "subject-b"))
+        self.assertEqual(document["counts"]["defuse starts that superseded an open attempt"], 1)
+
+    def test_a_stop_with_no_open_attempt_is_counted_and_a_completion_with_none_is_kept(self):
+        document = self.build(defuse_state(6000, 50, 0), defuse_state(6500, 52, 2, defuser=A["pawn"]))
+        c = document["counts"]
+        self.assertEqual((c["defuse state 0 without an open attempt"],
+                          c["defuse state 2 without an open attempt"]), (1, 1))
+        attempt, = document["defuse_attempts"]
+        self.assertEqual((attempt["outcome"], attempt["start_time_ms"], attempt["duration_ms"]),
+                         ("completed", None, None))
+
+    def test_a_state_of_another_value_is_counted_not_guessed(self):
+        document = self.build(defuse_state(6000, 50, 3))
+        self.assertEqual(document["defuse_attempts"], [])
+        self.assertEqual(document["counts"]["defuse states of another value"], 1)
+
+    def test_an_attempt_still_open_at_the_end_has_no_end(self):
+        document = self.build(defuse_state(6000, 50, 1, defuser=A["pawn"]))
+        attempt = document["defuse_attempts"][0]
+        self.assertEqual((attempt["outcome"], attempt["end_time_ms"], attempt["duration_ms"]),
+                         ("open_at_end", None, None))
+        self.assertEqual(document["counts"]["defuse attempts still open at the end"], 1)
+
+    def test_a_defuser_written_before_the_state_in_the_same_packet_is_used(self):
+        document = self.build(bomb(6000, 50, BOMB_1, "CurrentDefuser", value_i64=A["pawn"], bit_count=16),
+                              defuse_state(6000, 50, 1), defuse_state(6500, 52, 0))
+        self.assertEqual(document["defuse_attempts"][0]["defuser_net_guid"], A["pawn"])
+
+    def test_a_change_of_defuser_inside_an_attempt_is_counted_and_the_first_kept(self):
+        document = self.build(defuse_state(6000, 50, 1, defuser=A["pawn"]),
+                              bomb(6200, 51, BOMB_1, "CurrentDefuser", value_i64=B["pawn"], bit_count=16),
+                              defuse_state(6500, 52, 0))
+        self.assertEqual(document["defuse_attempts"][0]["defuser_net_guid"], A["pawn"])
+        self.assertEqual(document["counts"]["defusers that changed within an attempt"], 1)
+
+    def test_an_attempt_with_no_defuser_is_counted_and_has_no_subject(self):
+        document = self.build(defuse_state(6000, 50, 1), defuse_state(6500, 52, 0))
+        self.assertIsNone(document["defuse_attempts"][0]["subject"])
+        c = document["counts"]
+        self.assertEqual((c["defuse attempts without a defuser"], c["defuse attempts without a player body"]),
+                         (1, 1))
+
+    def test_two_bombs_keep_separate_attempts(self):
+        document = self.build(defuse_state(6000, 50, 1, actor=BOMB_1, defuser=A["pawn"]),
+                              defuse_state(6100, 51, 1, actor=BOMB_2, defuser=B["pawn"]),
+                              defuse_state(6500, 52, 0, actor=BOMB_1), defuse_state(7100, 60, 2, actor=BOMB_2))
+        self.assertEqual([(a["bomb_net_guid"], a["outcome"]) for a in document["defuse_attempts"]],
+                         [(BOMB_1, "cancelled"), (BOMB_2, "completed")])
+
+    def test_a_defused_flag_outside_an_attempt_is_counted(self):
+        document = self.build(bomb(6000, 50, BOMB_1, "BombHasBeenDefused", value_bool=True, bit_count=1))
+        self.assertEqual(document["counts"]["BombHasBeenDefused outside an attempt"], 1)
+
+    def test_an_untyped_state_is_read_from_its_bits(self):
+        document = self.build(bomb(6000, 50, BOMB_1, "BombDefuseState", bit_count=2, raw_bits=b"\x01"),
+                              bomb(6500, 52, BOMB_1, "BombDefuseState", bit_count=2, raw_bits=b"\x00"))
+        self.assertEqual(document["defuse_attempts"][0]["outcome"], "cancelled")
+
+    def test_a_state_of_the_wrong_width_is_counted_and_opens_nothing(self):
+        document = self.build(bomb(6000, 50, BOMB_1, "BombDefuseState", bit_count=16, raw_bits=b"\x01\x00"))
+        self.assertEqual(document["defuse_attempts"], [])
+        self.assertEqual(document["counts"]["TimedBomb rows without a usable value"], 1)
+
+
+class DefuseRpcTests(SpikeFixture):
+    def rpcs(self, defuser=A["pawn"], start_t=6000, stop_t=7000, done=True):
+        out = [ref(start_t, 49, "BombDefuseStartRPC.Defuser", defuser),
+               rpc(stop_t, 53, "BombDefuseStopRPC", bit_count=0)]
+        if done:
+            out.append(rpc(stop_t, 52, "BombDefusedRPC.DefusingCharacter", value_i64=defuser, bit_count=16))
+        return out
+
+    def completed(self):
+        return [defuse_state(6000, 50, 1, defuser=A["pawn"]), defuse_state(7000, 54, 2)]
+
+    def test_the_rpcs_that_agree_with_the_property_writes_are_counted_as_agreeing(self):
+        document = self.build(self.completed(), self.rpcs())
+        c = document["counts"]
+        self.assertEqual((c["defuse starts also sent as an RPC"], c["defuse completions also sent as an RPC"],
+                          c["defuse attempt ends also sent as a stop RPC"]), (1, 1, 1))
+        for key in ("defuse starts without an RPC", "defuse start RPCs without an attempt",
+                    "defuse completions without an RPC", "defused RPCs without a completion",
+                    "defuse attempt ends without a stop RPC", "defuse stop RPCs without an attempt end"):
+            self.assertEqual(c[key], 0, key)
+
+    def test_a_missing_or_extra_rpc_is_counted_on_the_side_that_lacks_it(self):
+        document = self.build(self.completed())
+        c = document["counts"]
+        self.assertEqual((c["defuse starts without an RPC"], c["defuse completions without an RPC"],
+                          c["defuse attempt ends without a stop RPC"]), (1, 1, 1))
+        document = self.build(self.rpcs(defuser=B["pawn"]))
+        c = document["counts"]
+        self.assertEqual((c["defuse start RPCs without an attempt"], c["defused RPCs without a completion"],
+                          c["defuse stop RPCs without an attempt end"]), (1, 1, 1))
+
+    def test_an_rpc_for_another_defuser_does_not_match(self):
+        document = self.build(self.completed(), self.rpcs(defuser=B["pawn"]))
+        c = document["counts"]
+        self.assertEqual((c["defuse starts also sent as an RPC"], c["defuse starts without an RPC"],
+                          c["defuse start RPCs without an attempt"]), (0, 1, 1))
+
+    def checkpoint(self, t, defuser=A["pawn"], number=1):
+        return [ref(t, 60, "BombDefuseCheckpointReachedRPC.Defuser", defuser),
+                rpc(t, 60, "BombDefuseCheckpointReachedRPC.CheckpointNumber", bit_count=32,
+                    raw_bits=struct.pack("<i", number)),
+                rpc(t, 60, "BombDefuseCheckpointReachedRPC.Progress", bit_count=64,
+                    raw_bits=struct.pack("<d", 3.5))]
+
+    def test_a_checkpoint_is_attached_to_the_one_attempt_whose_span_holds_it(self):
+        document = self.build(self.completed(), self.checkpoint(6500))
+        self.assertEqual(document["defuse_attempts"][0]["checkpoint_numbers"], [1])
+        self.assertEqual(document["counts"]["defuse checkpoint RPCs matched to one attempt"], 1)
+
+    def test_a_checkpoint_outside_every_attempt_is_counted_not_attached(self):
+        document = self.build(self.completed(), self.checkpoint(9000))
+        self.assertEqual(document["defuse_attempts"][0]["checkpoint_numbers"], [])
+        self.assertEqual(document["counts"]["defuse checkpoint RPCs not matched to one attempt"], 1)
+
+    def test_a_checkpoint_two_attempts_could_own_is_not_attached_to_either(self):
+        document = self.build(
+            defuse_state(6000, 50, 1, actor=BOMB_1, defuser=A["pawn"]),
+            defuse_state(6100, 51, 1, actor=BOMB_2, defuser=A["pawn"]),
+            defuse_state(8000, 60, 0, actor=BOMB_1), defuse_state(8000, 61, 0, actor=BOMB_2),
+            self.checkpoint(7000))
+        self.assertEqual([a["checkpoint_numbers"] for a in document["defuse_attempts"]], [[], []])
+        self.assertEqual(document["counts"]["defuse checkpoint RPCs not matched to one attempt"], 1)
+
+
+class SummaryTests(SpikeFixture):
+    def test_the_rounds_and_players_summarise_the_attempts(self):
+        document = self.build(
+            start(2000, 10, A["pawn"]), cancel(2300, 12),
+            start(2500, 14, A["pawn"]), effect(6500, 30), planted(6500, 31, A["pawn"]),
+            start(52000, 100, B["pawn"]), effect(56000, 120, SITE_B), planted(56000, 121, B["pawn"]),
+            defuse_state(7000, 40, 1, defuser=B["pawn"]), defuse_state(7200, 42, 0),
+            defuse_state(8000, 44, 1, defuser=B["pawn"]), defuse_state(9500, 46, 2))
+        self.assertEqual(document["rounds"], [
+            {"round_number": 0, "plant_attempts": 2, "plants_planted": 1, "defuse_attempts": 2,
+             "defuses_completed": 1},
+            {"round_number": 1, "plant_attempts": 1, "plants_planted": 1, "defuse_attempts": 0,
+             "defuses_completed": 0}])
+        a = next(p for p in document["players"] if p["subject"] == "subject-a")
+        self.assertEqual((a["plant_attempts"], a["plants_planted"], a["plants_cancelled"],
+                          a["cancelled_plant_durations_ms"]), (2, 1, 1, [300]))
+        b = next(p for p in document["players"] if p["subject"] == "subject-b")
+        self.assertEqual((b["plant_attempts"], b["defuse_attempts"], b["defuses_completed"],
+                          b["cancelled_defuse_durations_ms"]), (1, 2, 1, [200]))
+        self.assertEqual(document["summary"]["plants_by_site"], {"A": 1, "B": 1})
+
+    def test_attempts_are_ordered_by_time_and_numbered(self):
+        document = self.build(start(9000, 90, B["pawn"]), cancel(9300, 92), start(2000, 10, A["pawn"]),
+                              cancel(2300, 12))
+        self.assertEqual([(p["plant_index"], p["start_time_ms"]) for p in document["plant_attempts"]],
+                         [(0, 2000), (1, 9000)])
+
+    def test_an_attempt_before_the_first_round_has_no_round_number(self):
+        document = self.build(start(200, 10, A["pawn"]), cancel(300, 12))
+        self.assertIsNone(document["plant_attempts"][0]["round_number"])
+        self.assertEqual(document["counts"]["attempts before the first round"], 1)
+
+    def test_an_export_with_no_bomb_rows_reports_zeros_not_an_absence(self):
+        document = self.build()
+        self.assertEqual((document["plant_attempts"], document["defuse_attempts"]), ([], []))
+        self.assertEqual(list(document["counts"]), list(spike.COUNT_KEYS))
+        self.assertEqual(set(document["counts"].values()), {0})
+
+    def test_a_packet_that_goes_backwards_is_counted(self):
+        self.write(self.base_rows())
+        rows = [*self.base_rows(), *flat(start(2000, 20, A["pawn"]), cancel(2300, 12))]
+        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        self.assertEqual(spike.build(self.export)["counts"]["rows out of packet order"], 1)
+
+
+class CliTests(SpikeFixture):
+    def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
+        self.write([*self.base_rows(), *flat(start(2000, 10, A["pawn"]), cancel(2450, 20))])
+        out = self.root / "spike_interactions.json"
+        code, stdout, _ = run_cli(spike.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema_version"], spike.SCHEMA_VERSION)
+        self.assertEqual(list(document["counts"]), list(spike.COUNT_KEYS))
+        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
+        for key in spike.COUNT_KEYS:
+            self.assertIn(f"  {key}: ", stdout)
+        self.assertIn("1 plant attempt(s), 0 defuse attempt(s)", stdout)
+        first = out.read_bytes()
+        run_cli(spike.main, "--export", self.export, "--out", out)
+        self.assertEqual(out.read_bytes(), first)
+
+    def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
+        self.write(self.base_rows())
+        for target in (Path(spike.__file__), self.export / "fields.parquet", self.export / "manifest.json"):
+            with self.subTest(target=target.name):
+                before = target.read_bytes()
+                code, stdout, stderr = run_cli(spike.main, "--export", self.export, "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("output aliases an input or implementation file", stderr)
+                self.assertEqual(target.read_bytes(), before)
