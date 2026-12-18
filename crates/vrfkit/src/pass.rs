@@ -60,9 +60,10 @@ impl<'a> Replay<'a> {
 
 /// One chunk as [`for_each_chunk`] hands it over.
 pub(crate) enum Chunk<'d> {
-    /// Decompressed frames, and the payload bytes no reader consumed
+    /// Decompressed frames, borrowed from a buffer the walk reuses for the next
+    /// chunk, and the payload bytes no reader consumed
     /// (`decompress_replay_data_with_trailing`).
-    ReplayData(Vec<u8>, usize),
+    ReplayData(&'d [u8], usize),
     Checkpoint(&'d [u8]),
     #[cfg_attr(not(feature = "export"), allow(dead_code))]
     Event(&'d [u8]),
@@ -96,14 +97,16 @@ pub(crate) fn for_each_chunk(
         let mut unknown = 0;
         for chunk in replay.chunks(data) {
             let (kind, payload) = chunk?;
+            let plain;
             on_chunk(match kind {
                 ChunkType::ReplayData => {
                     // Closed early only by a panic, which the scope re-raises.
                     let decompressed = rx.recv().map_err(|_| {
                         CliError::Usage("the decompression thread stopped".to_owned())
                     })?;
-                    let (plain, unread) = decompressed?;
-                    Chunk::ReplayData(plain, unread)
+                    let unread;
+                    (plain, unread) = decompressed?;
+                    Chunk::ReplayData(&plain, unread)
                 }
                 ChunkType::Checkpoint => Chunk::Checkpoint(payload),
                 ChunkType::Event => Chunk::Event(payload),

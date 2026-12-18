@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 
 use common::*;
-use vrfkit::{ReadError, ReplayEvent, ReplayReader};
+use vrfkit::{ReadError, ReadOptions, ReplayEvent, ReplayReader};
 
 fn preamble() -> Vec<u8> {
     let mut data = replay_info(&Info::default());
@@ -175,6 +175,45 @@ fn large_sparse_skipped_chunks_are_counted_without_decoding() {
     assert_eq!(summary.skipped_checkpoint_chunks, 1);
     assert_eq!(summary.unknown_chunks, 1);
     assert_eq!(summary.event_chunks, 1);
+    fs::remove_file(path).unwrap();
+}
+
+/// A buffered body is bounded by `MAX_ENCODED_CHUNK_SIZE` before any byte is
+/// reserved or read: a header declaring one byte more, on a file long enough
+/// to hold it, is a typed error from the main thread (Event, Checkpoint) and
+/// from the prefetch thread (ReplayData) alike, and the largest allowed size
+/// on the same file is not refused by the bound.
+#[test]
+fn a_buffered_chunk_over_the_encoded_cap_is_refused_before_it_is_allocated() {
+    const CAP: i32 = 256 * 1024 * 1024;
+    let dir = scratch("reader-input", "encoded-cap");
+    let path = dir.join("replay.vrf");
+    let mut options = ReadOptions::default();
+    options.checkpoints = true;
+    for kind in [1_u32, 2, 3] {
+        for (size, over) in [(CAP + 1, true), (CAP, false)] {
+            let mut file = fs::File::create(&path).unwrap();
+            file.write_all(&preamble()).unwrap();
+            file.write_all(&kind.to_le_bytes()).unwrap();
+            file.write_all(&size.to_le_bytes()).unwrap();
+            // Sparse: the declared body exists, so truncation cannot answer first.
+            let end = file.stream_position().unwrap() + size as u64;
+            file.set_len(end).unwrap();
+            drop(file);
+            let result = ReplayReader.read_path_with_options(&path, options, |_| {
+                Ok::<(), Infallible>(())
+            });
+            let message = match &result {
+                Ok(_) => String::new(),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(
+                message.contains(&format!("invalid chunk size: {size}")),
+                over,
+                "kind {kind} size {size}: {message}"
+            );
+        }
+    }
     fs::remove_file(path).unwrap();
 }
 

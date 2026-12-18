@@ -463,6 +463,122 @@ fn a_corrupt_archive_is_reported_as_a_decompression_error() {
     }
 }
 
+/// An archive claiming `decompressed` output bytes around `body`.
+#[cfg(feature = "oodle")]
+fn archive_claiming(decompressed: i32, body: &[u8]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    add_i32(&mut archive, decompressed);
+    add_i32(&mut archive, body.len() as i32);
+    archive.extend_from_slice(body);
+    archive
+}
+
+/// A tiny chunk declaring the largest allowed output is refused on its framing
+/// before any buffer is sized: its 4 input bytes cannot hold the 2048 block
+/// headers 256 MiB needs. The message names the framing check, which a codec
+/// failure after a 256 MiB zero-fill could not.
+#[cfg(feature = "oodle")]
+#[test]
+fn a_tiny_archive_declaring_the_maximum_output_is_refused_before_allocation() {
+    let archive = archive_claiming(256 * 1024 * 1024, &[0x4C, 0x06, 0, 0]);
+    let payload = replay_data(archive.len() as i32, 256 * 1024 * 1024, &archive);
+    let mut out = Vec::new();
+    let error = decompress_replay_data_into(&payload, true, false, &mut out).unwrap_err();
+    assert!(
+        matches!(&error, ContainerError::OodleDecompression(m) if m.contains("cannot hold")),
+        "{error:?}"
+    );
+    assert_eq!(out.capacity(), 0, "nothing was reserved");
+    #[cfg(feature = "checkpoint")]
+    {
+        let error = decompress_checkpoint_into(&archive, true, false, &mut out).unwrap_err();
+        assert!(
+            matches!(&error, ContainerError::OodleDecompression(m) if m.contains("cannot hold")),
+            "{error:?}"
+        );
+        assert_eq!(out.capacity(), 0);
+    }
+}
+
+/// Enough input but a first block header no decoder accepts is refused by the
+/// same check, for each way the header can be wrong, and a valid header is
+/// not (the codec then decodes it).
+#[cfg(feature = "oodle")]
+#[test]
+fn an_archive_opening_with_an_invalid_block_header_is_refused_before_allocation() {
+    let mut out = Vec::new();
+    for (b1, b2) in [(0x00, 0x06), (0x4D, 0x06), (0x5C, 0x06), (0x4C, 0x00), (0x4C, 0x07)] {
+        let mut body = vec![0; 2048];
+        body[..2].copy_from_slice(&[b1, b2]);
+        let archive = archive_claiming(256 * 1024 * 1024, &body);
+        let payload = replay_data(archive.len() as i32, 256 * 1024 * 1024, &archive);
+        let error = decompress_replay_data_into(&payload, true, false, &mut out).unwrap_err();
+        assert!(
+            matches!(&error, ContainerError::OodleDecompression(m) if m.starts_with("invalid block header")),
+            "{b1:#x} {b2:#x}: {error:?}"
+        );
+        assert_eq!(out.capacity(), 0);
+    }
+    // Every decoder type the codec knows passes the check; it is the codec
+    // that then rejects this body, not the framing.
+    for decoder in [0x05, 0x06, 0x0A, 0x0B, 0x0C, 0x86] {
+        let archive = archive_claiming(64, &[0x4C, decoder, 0, 0]);
+        let payload = replay_data(archive.len() as i32, 64, &archive);
+        let result = std::panic::catch_unwind(|| decompress_replay_data(&payload, true, false));
+        let message = format!("{result:?}");
+        assert!(
+            !message.contains("invalid block header") && !message.contains("cannot hold"),
+            "{decoder:#x}: {message}"
+        );
+    }
+}
+
+/// The `_into` forms reuse the caller's buffer: the plaintext equals the
+/// allocating form's, a failure leaves the buffer empty, and capacity beyond
+/// 16 MiB retained from an earlier call is dropped.
+#[cfg(feature = "oodle")]
+#[test]
+fn decompress_into_reuses_and_bounds_the_callers_buffer() {
+    let archive = archive_with_unread_input(&[1, 2, 3, 4, 5], 0);
+    let payload = replay_data(archive.len() as i32, 5, &archive);
+    let mut out = Vec::with_capacity(1024);
+    let capacity = out.capacity();
+    for _ in 0..3 {
+        assert_eq!(
+            decompress_replay_data_into(&payload, true, false, &mut out).unwrap(),
+            0
+        );
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+        assert_eq!(out.capacity(), capacity, "the buffer is reused, not replaced");
+    }
+
+    let bad = replay_data(archive.len() as i32, 6, &archive);
+    assert!(decompress_replay_data_into(&bad, true, false, &mut out).is_err());
+    assert!(out.is_empty(), "an error leaves nothing behind");
+
+    let mut huge = Vec::with_capacity(64 * 1024 * 1024);
+    huge.push(9);
+    decompress_replay_data_into(&payload, true, false, &mut huge).unwrap();
+    assert_eq!(huge, [1, 2, 3, 4, 5]);
+    assert!(huge.capacity() <= 16 * 1024 * 1024, "{}", huge.capacity());
+
+    // The uncompressed form shares the same contract.
+    let plain = replay_data(3, 3, &[7, 8, 9]);
+    decompress_replay_data_into(&plain, false, false, &mut out).unwrap();
+    assert_eq!(out, [7, 8, 9]);
+
+    #[cfg(feature = "checkpoint")]
+    {
+        let unread = decompress_checkpoint_into(&archive, true, false, &mut out).unwrap();
+        assert_eq!((unread, out.as_slice()), (0, &[1, 2, 3, 4, 5][..]));
+        assert_eq!(
+            decompress_checkpoint_into(&[1, 2], false, false, &mut out).unwrap(),
+            0
+        );
+        assert_eq!(out, [1, 2]);
+    }
+}
+
 /// The boundary `inflate` runs the codec behind, driven by closures that are
 /// known to panic, so it stays tested whatever the codec does with a given
 /// stream: a `&str` or `String` panic becomes `OodleDecompression` carrying its

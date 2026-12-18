@@ -103,12 +103,30 @@ pub fn decompress_checkpoint_with_trailing(
     compressed: bool,
     encrypted: bool,
 ) -> Result<(Vec<u8>, usize), ContainerError> {
+    let mut plain = Vec::new();
+    let unread = decompress_checkpoint_into(archive, compressed, encrypted, &mut plain)?;
+    Ok((plain, unread))
+}
+
+/// As [`decompress_checkpoint_with_trailing`], writing the plaintext into
+/// `out` so a caller can reuse one buffer across checkpoints. `out` is cleared
+/// first and holds exactly the plaintext on success and nothing on error; one
+/// that retained more than 16 MiB is shrunk to that before it is sized.
+pub fn decompress_checkpoint_into(
+    archive: &[u8],
+    compressed: bool,
+    encrypted: bool,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
+    out.clear();
     if encrypted {
         return Err(ContainerError::EncryptedNotSupported);
     }
     if !compressed {
         // Every corpus replay is compressed: no framing guess could be checked.
-        return Ok((archive.to_vec(), 0));
+        crate::oodle::shrink_retained(out);
+        out.extend_from_slice(archive);
+        return Ok(0);
     }
     // A >2 GiB slice is rejected, not truncated by `as i32`.
     let declared_size = i32::try_from(archive.len()).map_err(|_| ContainerError::Truncated {
@@ -116,7 +134,13 @@ pub fn decompress_checkpoint_with_trailing(
         needed: archive.len(),
         available: i32::MAX as usize,
     })?;
-    crate::oodle::decompress_oodle_archive(archive, declared_size, None, "checkpoint archive")
+    crate::oodle::decompress_oodle_archive_into(
+        archive,
+        declared_size,
+        None,
+        "checkpoint archive",
+        out,
+    )
 }
 
 #[cfg(test)]

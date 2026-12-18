@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use vrf_container::{decompress_checkpoint_with_trailing, parse_checkpoint_chunk};
+use vrf_container::{decompress_checkpoint_into, parse_checkpoint_chunk};
 use vrf_decode::OverlayErrorRow;
 use vrf_export::{
     CheckpointBlockRecord, CheckpointExportFieldRecord, CheckpointExportGroupRecord,
@@ -256,25 +256,41 @@ impl<F: FnMut(CheckpointOutput<'_>) -> Result<(), CliError>> CheckpointTableSink
     }
 }
 
+/// How [`decode_checkpoint`] builds the snapshot's pass, beyond the chunk.
+pub(crate) struct CheckpointDecode<'s> {
+    pub schema_limits: SchemaLimits,
+    pub capture_movement_provenance: bool,
+    /// `Some(include_payloads)` turns on the pass's failure aggregate before
+    /// the walk (`diag`).
+    pub failure_aggregate: Option<bool>,
+    pub field_row_offset: u64,
+    /// The decompressed snapshot's buffer, reused from one checkpoint to the
+    /// next; its contents on entry are irrelevant.
+    pub scratch: &'s mut Vec<u8>,
+}
+
 /// Shared framing, table ingestion, fresh stream state and packet traversal.
 /// Adapters only route the borrowed/owned records; they cannot choose a
 /// different checkpoint parser or reuse a previous snapshot's cache.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_checkpoint<'a>(
     payload: &[u8],
     replay: &Replay<'a>,
     index: u32,
-    schema_limits: SchemaLimits,
-    capture_movement_provenance: bool,
-    field_row_offset: u64,
+    options: CheckpointDecode<'_>,
     stats: &mut ExportStats,
     mut output: impl FnMut(CheckpointOutput<'_>) -> Result<(), CliError>,
 ) -> Result<DecodedCheckpoint<'a>, CliError> {
+    let CheckpointDecode {
+        schema_limits,
+        capture_movement_provenance,
+        failure_aggregate,
+        field_row_offset,
+        scratch: plain,
+    } = options;
     let cp = parse_checkpoint_chunk(payload)
         .map_err(|error| CliError::from(error).in_checkpoint(index, None))?;
-    let (plain, unread) =
-        decompress_checkpoint_with_trailing(cp.archive, replay.compressed, replay.encrypted)
-            .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp.id)))?;
+    let unread = decompress_checkpoint_into(cp.archive, replay.compressed, replay.encrypted, plain)
+        .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp.id)))?;
     let metadata = CheckpointMetadata {
         identity: CheckpointIdentity::new(index, cp.id),
         group: cp.group,
@@ -286,6 +302,9 @@ pub(crate) fn decode_checkpoint<'a>(
     };
     let mut pass = Pass::with_schema_limits(replay, schema_limits)?;
     pass.buffers.capture_movement_provenance = capture_movement_provenance;
+    if let Some(include_payloads) = failure_aggregate {
+        pass.channels.enable_failure_aggregate(include_payloads);
+    }
     output(CheckpointOutput::Metadata(&metadata))?;
     let mut declarations = Declarations {
         identity: metadata.identity.clone(),
@@ -294,7 +313,7 @@ pub(crate) fn decode_checkpoint<'a>(
         group_rows: 0,
         field_rows: 0,
     };
-    let tables = read_checkpoint_tables_with_sink(&plain, &mut pass.cache, &mut declarations)
+    let tables = read_checkpoint_tables_with_sink(plain, &mut pass.cache, &mut declarations)
         .map_err(|error| match error {
             CheckpointReadError::Schema(error) => CliError::CheckpointSchema {
                 checkpoint: metadata.identity.checkpoint_id.to_string(),

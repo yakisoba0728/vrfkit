@@ -156,7 +156,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let file_size = usize::try_from(input.len())
         .map_err(|_| std::io::Error::other("replay size exceeds address space"))?;
     let checkpoint_input = with_checkpoints
-        .then(|| input.checkpoints(Path::new(vrf_path)))
+        .then(|| input.checkpoints())
         .transpose()?;
     let replay = Replay::new(&preamble);
     eprintln!(
@@ -247,7 +247,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
                         }
                         Chunk::ReplayData(frames, unread) => {
                             totals.replay_data_trailing_bytes += unread as u64;
-                            pass.walk(&frames, &mut totals.sink, |buffers| {
+                            pass.walk(frames, &mut totals.sink, |buffers| {
                                 fields.append(&mut buffers.fields)?;
                                 totals.movement_rows += buffers.movement.len() as u64;
                                 movement.append(&mut buffers.movement)?;

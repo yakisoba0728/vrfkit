@@ -3,7 +3,7 @@
 //! A ReplayData chunk states its output length twice, as `MemorySizeInBytes` in
 //! its 16-byte prologue and in the archive header, and the two must agree. A
 //! Checkpoint archive has only the header's, which is why
-//! `decompress_oodle_archive` takes the expected length as an `Option`.
+//! `decompress_oodle_archive_into` takes the expected length as an `Option`.
 
 use crate::error::ContainerError;
 use crate::io::le_u32;
@@ -109,6 +109,24 @@ pub fn decompress_replay_data_with_trailing(
     compressed: bool,
     encrypted: bool,
 ) -> Result<(Vec<u8>, usize), ContainerError> {
+    let mut plain = Vec::new();
+    let unread = decompress_replay_data_into(payload, compressed, encrypted, &mut plain)?;
+    Ok((plain, unread))
+}
+
+/// As [`decompress_replay_data_with_trailing`], writing the plaintext into
+/// `out` instead of a new `Vec` so a caller can reuse one buffer across
+/// chunks. `out` is cleared first and holds exactly the plaintext on success
+/// and nothing on error. A buffer retaining more than 16 MiB from an earlier
+/// call is shrunk to that before this call sizes it, so a single large chunk
+/// is not kept alive by the buffer's owner.
+pub fn decompress_replay_data_into(
+    payload: &[u8],
+    compressed: bool,
+    encrypted: bool,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
+    out.clear();
     if encrypted {
         return Err(ContainerError::EncryptedNotSupported);
     }
@@ -131,28 +149,45 @@ pub fn decompress_replay_data_with_trailing(
                 available: data_bytes.len(),
             });
         }
-        return Ok((data_bytes[..size].to_vec(), meta.trailing_bytes));
+        shrink_retained(out);
+        out.extend_from_slice(&data_bytes[..size]);
+        return Ok(meta.trailing_bytes);
     }
 
-    let (plain, unread) = decompress_oodle_archive(
+    let unread = decompress_oodle_archive_into(
         data_bytes,
         meta.size_in_bytes,
         Some(meta.memory_size_in_bytes),
         "oodle compressed data",
+        out,
     )?;
-    Ok((plain, meta.trailing_bytes + unread))
+    Ok(meta.trailing_bytes + unread)
 }
 
-/// Decompress one Oodle archive (layout on [`decompress_replay_data`]) into the
-/// plaintext and the count of archive bytes the codec never read.
+/// Most capacity a reused output buffer keeps from one call to the next.
+const MAX_RETAINED_CAPACITY: usize = 16 * 1024 * 1024;
+
+/// Empty `out`, dropping capacity past [`MAX_RETAINED_CAPACITY`].
+pub(crate) fn shrink_retained(out: &mut Vec<u8>) {
+    out.clear();
+    if out.capacity() > MAX_RETAINED_CAPACITY {
+        out.shrink_to(MAX_RETAINED_CAPACITY);
+    }
+}
+
+/// Decompress one Oodle archive (layout on [`decompress_replay_data`]) into
+/// `out`, which is empty on error and holds exactly the plaintext on success,
+/// and return the count of archive bytes the codec never read.
 /// `declared_size` includes the 8-byte header; `expected_decompressed` is
 /// `MemorySizeInBytes` for ReplayData and `None` for a checkpoint.
-pub(crate) fn decompress_oodle_archive(
+pub(crate) fn decompress_oodle_archive_into(
     archive: &[u8],
     declared_size: i32,
     expected_decompressed: Option<i32>,
     context: &'static str,
-) -> Result<(Vec<u8>, usize), ContainerError> {
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
+    out.clear();
     if declared_size < OODLE_HEADER_BYTES as i32 {
         return Err(ContainerError::OodleHeaderTooSmall {
             size: declared_size,
@@ -203,11 +238,18 @@ pub(crate) fn decompress_oodle_archive(
     }
 
     let input = &compressed_data[..compressed_size as usize];
-    inflate(input, decompressed_size as usize)
+    inflate_into(input, decompressed_size as usize, out)
 }
 
-/// Run the Oodle codec over `input`, producing exactly `decompressed_size`
-/// bytes, and count the input bytes it never read.
+/// Run the Oodle codec over `input`, filling `out` with exactly
+/// `decompressed_size` bytes, and count the input bytes it never read.
+///
+/// The framing is checked before `out` is sized: every 256 KiB of output
+/// starts with a 2-byte block header the codec must read, so an input shorter
+/// than that, or opening with a header no decoder accepts, cannot produce
+/// `decompressed_size` bytes and is refused without allocating it. The
+/// reservation is fallible, so a size the allocator cannot provide is an
+/// error rather than an abort.
 ///
 /// The codec panics on some malformed streams (asserts, `unwrap`, slice
 /// indexing; a single flipped byte in a real archive is enough), so the call
@@ -216,16 +258,60 @@ pub(crate) fn decompress_oodle_archive(
 /// process-global hook belongs to the application, so the default one still
 /// prints the codec's panic message to stderr before the error is returned.
 /// Under `panic = "abort"` there is nothing to catch and the process exits.
+/// `out` is the caller's, so it is asserted unwind-safe and emptied on every
+/// error: a half-written buffer is never observable.
 #[cfg(feature = "oodle")]
-fn inflate(input: &[u8], decompressed_size: usize) -> Result<(Vec<u8>, usize), ContainerError> {
-    // No `AssertUnwindSafe`: the closure captures only `input` (a shared
-    // `&[u8]`) and a `usize`, which the compiler checks are unwind-safe. The
-    // output buffer and the extractor are created inside and dropped with the
-    // unwind, so a half-written buffer can never be returned.
-    catch_codec_panic(|| inflate_unguarded(input, decompressed_size))
+fn inflate_into(
+    input: &[u8],
+    decompressed_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
+    check_block_framing(input, decompressed_size)?;
+    shrink_retained(out);
+    out.try_reserve_exact(decompressed_size).map_err(|_| {
+        ContainerError::OodleDecompression(format!(
+            "cannot reserve {decompressed_size} bytes for the decompressed chunk"
+        ))
+    })?;
+    out.resize(decompressed_size, 0);
+    let result = catch_codec_panic(std::panic::AssertUnwindSafe(|| {
+        inflate_unguarded(input, out)
+    }));
+    if result.is_err() {
+        out.clear();
+    }
+    result
 }
 
-/// The panic boundary of [`inflate`], separate so a test can drive a closure
+/// Smallest input that can hold `decompressed_size` output bytes, and a first
+/// block header `oozextract` accepts (`b1 & 0xF == 0xC`, bits 4-5 clear;
+/// `b2 & 0x7F` one of the five decoder types).
+#[cfg(feature = "oodle")]
+fn check_block_framing(input: &[u8], decompressed_size: usize) -> Result<(), ContainerError> {
+    /// Output bytes per block header.
+    const BLOCK_BYTES: usize = 0x40000;
+    if decompressed_size == 0 {
+        return Ok(());
+    }
+    let needed = decompressed_size.div_ceil(BLOCK_BYTES).saturating_mul(2);
+    if input.len() < needed {
+        return Err(ContainerError::OodleDecompression(format!(
+            "{} compressed bytes cannot hold {decompressed_size} decompressed bytes",
+            input.len()
+        )));
+    }
+    let (b1, b2) = (input[0], input[1]);
+    let decoder_known = matches!(b2 & 0x7F, 0x5 | 0x6 | 0xA | 0xB | 0xC);
+    if b1 & 0xF != 0xC || (b1 >> 4) & 3 != 0 || !decoder_known {
+        return Err(ContainerError::OodleDecompression(format!(
+            "invalid block header {:04X}",
+            u16::from_le_bytes([b1, b2])
+        )));
+    }
+    Ok(())
+}
+
+/// The panic boundary of [`inflate_into`], separate so a test can drive a closure
 /// that is known to panic: whether a given corrupt stream makes the codec
 /// panic or return `Err` is the codec's choice and may change between versions.
 #[cfg(feature = "oodle")]
@@ -248,12 +334,7 @@ pub(crate) fn catch_codec_panic<T>(
 }
 
 #[cfg(feature = "oodle")]
-fn inflate_unguarded(
-    input: &[u8],
-    decompressed_size: usize,
-) -> Result<(Vec<u8>, usize), ContainerError> {
-    let mut output = vec![0u8; decompressed_size];
-
+fn inflate_unguarded(input: &[u8], output: &mut [u8]) -> Result<usize, ContainerError> {
     // A fresh Extractor per archive: it keeps bitknit/lzna state across calls
     // unless a block sets `restart_decoder`, so a reused one would turn a loud
     // "Bitknit uninitialized" into a silent decode against the previous archive.
@@ -263,23 +344,27 @@ fn inflate_unguarded(
     // (meaningful on success only).
     let mut unread = input;
     let n = extractor
-        .read(&mut unread, &mut output)
+        .read(&mut unread, output)
         .map_err(|e| ContainerError::OodleDecompression(format!("{e:?}")))?;
 
-    if n != decompressed_size {
+    if n != output.len() {
         return Err(ContainerError::OodleOutputSizeMismatch {
-            expected: decompressed_size,
+            expected: output.len(),
             actual: n,
         });
     }
 
-    Ok((output, unread.len()))
+    Ok(unread.len())
 }
 
 /// Stand-in when the `oodle` feature is off; see [`ContainerError::OodleUnsupported`].
 #[cfg(not(feature = "oodle"))]
-fn inflate(input: &[u8], decompressed_size: usize) -> Result<(Vec<u8>, usize), ContainerError> {
-    let _ = input;
+fn inflate_into(
+    input: &[u8],
+    decompressed_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
+    let _ = (input, out);
     Err(ContainerError::OodleUnsupported {
         needed: decompressed_size,
     })
