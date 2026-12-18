@@ -43,7 +43,7 @@ def manifest():
                 movement_component_envelopes=3, movement_component_payload_bytes=90,
                 movement_component_unused_bits=5, movement_component_input_headers=3,
                 movement_component_discrepancy_headers=2,
-                active_blinds_empty_trailers=1,
+                active_blinds_empty_trailers=1, visible_character_overrides_empty_trailers=2,
                 route_children_focus_projectiles=2, focus_projectiles_empty_trailers=3,
                 focus_projectiles_declaration_refusals=4,
                 sink_rpcs_emitted=40, sink_actor_opens=7, sink_actor_closes=5,

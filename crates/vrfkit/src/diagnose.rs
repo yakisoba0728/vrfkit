@@ -16,12 +16,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use vrf_container::{decompress_checkpoint_with_trailing, parse_checkpoint_chunk};
 use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
-use vrf_schema::read_checkpoint_tables;
+use vrf_schema::SchemaLimits;
 
+use crate::checkpoints::{CheckpointDecode, decode_checkpoint};
 use crate::error::{CliError, io_at};
+use crate::json::push_json_string_ascii;
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
@@ -97,11 +98,11 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
     let main_failures = main.channels.take_failure_aggregate();
     let mut json = String::with_capacity(1 << 16);
     json.push_str("{\n  \"schema_version\": 4,\n  \"tool\": \"vrfkit diag\",\n  \"file\": ");
-    push_json_string(&mut json, path);
+    push_json_string_ascii(&mut json, path);
     json.push_str(&format!(",\n  \"file_size\": {file_size},\n  \"branch\": "));
-    push_json_string(&mut json, branch);
+    push_json_string_ascii(&mut json, branch);
     json.push_str(",\n  \"build\": ");
-    push_json_string(&mut json, build_label(branch));
+    push_json_string_ascii(&mut json, build_label(branch));
     json.push_str(&format!(
         ",\n  \"options\": {{\"write_tables\": false, \"walks_checkpoints\": true, \
          \"include_payloads\": {include_payloads}}},\n"
@@ -302,41 +303,40 @@ fn process_checkpoint_chunk(
     // the ones before this one.
     let index = u32::try_from(cp.chunks)
         .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
-    let cp_chunk = parse_checkpoint_chunk(payload)
-        .map_err(|error| CliError::from(error).in_checkpoint(index, None))?;
-    let (plain, unread) =
-        decompress_checkpoint_with_trailing(cp_chunk.archive, replay.compressed, replay.encrypted)
-            .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp_chunk.id)))?;
-    cp.trailing_bytes += (cp_chunk.trailing_bytes + unread) as u64;
-
-    let mut pass = Pass::new(replay)?;
-    pass.channels.enable_failure_aggregate(include_payloads);
-    let tables = read_checkpoint_tables(&plain, &mut pass.cache).map_err(|error| {
-        CliError::CheckpointSchema {
-            checkpoint: cp_chunk.id.clone(),
-            error,
-        }
-    })?;
-    pass.walk(&plain[tables.frame_offset..], &mut cp.sink, |buffers| {
-        cp.field_rows_dropped += buffers.fields.len() as u64;
-        cp.actor_rows_dropped += buffers.actors.len() as u64;
-        cp.movement_rows_dropped += buffers.movement.len() as u64;
-        Ok(())
-    })
-    .map_err(|error| error.in_checkpoint(index, Some(&cp_chunk.id)))?;
-    pass.finish();
-    cp.net.absorb(&mut pass.reader.stats().clone());
+    // The one checkpoint decoder `export --checkpoints` and the reader run:
+    // framing, decompression, table ingestion, a fresh pass and the error
+    // labels are not restated here. Its rows are counted and dropped.
+    let mut scratch = Vec::new();
+    let mut decoded = decode_checkpoint(
+        payload,
+        replay,
+        index,
+        CheckpointDecode {
+            schema_limits: SchemaLimits::default(),
+            capture_movement_provenance: false,
+            failure_aggregate: Some(include_payloads),
+            field_row_offset: 0,
+            scratch: &mut scratch,
+        },
+        &mut cp.sink,
+        |_| Ok(()),
+    )?;
+    cp.trailing_bytes += decoded.metadata.trailing_bytes;
+    cp.net.absorb(&mut decoded.pass.reader.stats().clone());
     cp.failures
-        .absorb(&mut pass.channels.take_failure_aggregate());
+        .absorb(&mut decoded.pass.channels.take_failure_aggregate());
 
     cp.chunks += 1;
-    cp.frames += u64::from(pass.frames);
-    cp.frame_skips.absorb(pass.frame_skips);
-    cp.non_finite_frame_times += pass.non_finite_frame_times;
-    cp.packets += u64::from(pass.packets);
-    cp.guid_entries += u64::from(tables.guid_count);
-    cp.group_records += u64::from(tables.group_count);
-    cp.exported_fields += u64::from(tables.exported_fields);
+    cp.frames += u64::from(decoded.pass.frames);
+    cp.frame_skips.absorb(decoded.pass.frame_skips);
+    cp.non_finite_frame_times += decoded.pass.non_finite_frame_times;
+    cp.packets += u64::from(decoded.pass.packets);
+    cp.guid_entries += u64::from(decoded.tables.guid_count);
+    cp.group_records += u64::from(decoded.tables.group_count);
+    cp.exported_fields += u64::from(decoded.tables.exported_fields);
+    cp.field_rows_dropped += decoded.rows.fields;
+    cp.actor_rows_dropped += decoded.rows.actors;
+    cp.movement_rows_dropped += decoded.rows.movement;
     Ok(())
 }
 
@@ -348,30 +348,6 @@ fn build_label(branch: &str) -> &str {
         .next()
         .filter(|rest| !rest.is_empty() && *rest != branch)
         .unwrap_or("unknown")
-}
-
-/// Append `s` as a quoted, escaped JSON string. Characters outside printable
-/// ASCII are emitted as UTF-16 JSON escapes, including surrogate pairs, so the
-/// Windows console never receives raw non-ASCII text.
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for byte in s.chars() {
-        match byte {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) > 0x7E => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 /// `{`, one `"key": value` member per line, then `  }` -- the shape every flat
@@ -426,11 +402,11 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
             out.push_str(", ");
         }
         out.push_str("{\"kind\": ");
-        push_json_string(out, &format!("{:?}", key.kind));
+        push_json_string_ascii(out, &format!("{:?}", key.kind));
         out.push_str(", \"cause\": ");
-        push_json_string(out, &format!("{:?}", key.cause));
+        push_json_string_ascii(out, &format!("{:?}", key.cause));
         out.push_str(", \"group_path\": ");
-        push_json_string(out, &key.group_path);
+        push_json_string_ascii(out, &key.group_path);
         out.push_str(&format!(
             ", \"function_count\": {}, \"record_handle\": {}, \"consumed_bits\": {}, \
              \"payload_preserved\": {}, \"count\": {}, \"bit_count_total\": {}, \
@@ -457,7 +433,7 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
                 json_number_or_null(sample.record_offset),
             ));
             match &sample.payload_hex {
-                Some(hex) => push_json_string(out, hex),
+                Some(hex) => push_json_string_ascii(out, hex),
                 None => out.push_str("null"),
             }
             out.push_str(&format!(
@@ -478,7 +454,7 @@ fn json_number_or_null<T: std::fmt::Display>(value: Option<T>) -> String {
 mod tests {
     use super::{
         NetStats, build_label, json_number_or_null, net_members, publish_json_file,
-        push_json_string, reject_input_output_alias, write_json_file,
+        reject_input_output_alias, write_json_file,
     };
 
     /// Each counter under its own name with its own value, then the three
@@ -510,21 +486,6 @@ mod tests {
         assert_eq!(build_label("++Ares-Core+release-13.01"), "13.01");
         assert_eq!(build_label("++Ares-Core+release-13.05"), "13.05");
         assert_eq!(build_label("++Ares-Core+dev"), "unknown");
-    }
-
-    /// A replay-declared path is the only free-form text this emitter writes.
-    #[test]
-    fn json_strings_escape_terminators_and_control_bytes() {
-        let mut out = String::new();
-        push_json_string(&mut out, "a\"b\\c\nd\u{1}e<f&>");
-        assert_eq!(out, "\"a\\\"b\\\\c\\nd\\u0001e<f&>\"");
-    }
-
-    #[test]
-    fn json_strings_encode_non_bmp_as_surrogate_pairs() {
-        let mut out = String::new();
-        push_json_string(&mut out, "x\u{1f600}y");
-        assert_eq!(out, "\"x\\ud83d\\ude00y\"");
     }
 
     /// No replay has produced a failure cell with a record handle, so the

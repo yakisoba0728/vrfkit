@@ -26,6 +26,48 @@ pub struct MovementMove {
     pub move_type: u8,
 }
 
+/// The wire fields of one move that [`MovementMove`] does not carry, read
+/// only by [`decode_movement_rpc_raw`](crate::decode_movement_rpc_raw). Their
+/// meaning is not established (they vary on real data); they are exposed so a
+/// consumer can look, not so anything can be inferred from them here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MovementWire {
+    /// `rotationInput`: three little-endian `u16` words (a FixedVector) read
+    /// as one 48-bit value, word 0 in the low 16 bits. The high 16 bits are 0.
+    pub rotation_input: u64,
+    /// Header bits [1..9].
+    pub rotation_yaw_multiplier: u8,
+    /// Header bits [17..25], named for the reference parser's discard.
+    pub unused_byte: u8,
+    /// The byte after `hasOptionalByte`; `None` when the flag is clear.
+    pub optional_byte: Option<u8>,
+    /// Bit 0 of the 33-bit angle word.
+    pub flag48: bool,
+    /// The flag that precedes a variant-1 move's velocity; `None` for a
+    /// variant-0 move, which carries none (not `Some(false)`).
+    pub variant1_flag: Option<bool>,
+}
+
+impl MovementWire {
+    /// [`Self::rotation_input`] as its six wire bytes, in stream order.
+    #[must_use]
+    pub fn rotation_input_bytes(&self) -> [u8; 6] {
+        let bytes = self.rotation_input.to_le_bytes();
+        [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]]
+    }
+}
+
+/// A decoded move together with every wire field the exported record drops.
+/// `movement` is exactly what [`decode_movement_rpc`](crate::decode_movement_rpc)
+/// emits for the same bits.
+#[derive(Debug, Clone, Copy)]
+pub struct MovementMoveRaw {
+    /// The decoded move.
+    pub movement: MovementMove,
+    /// The fields `movement` leaves out.
+    pub wire: MovementWire,
+}
+
 /// The wire location of one emitted move inside its RPC payload.
 ///
 /// All ordinals are zero-based and count encountered occurrences, including

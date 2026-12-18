@@ -16,10 +16,12 @@
 //! shipping the old spelling or the old route. What the memo saves is the
 //! hashing and the string matching, not the lookup of the current value.
 //!
-//! The overlay's resolution is remembered the same way: it is a pure function
-//! of the group path (the entry), the handle (the slot), the field name and the
-//! checksum (both compared before a remembered resolution is used), against
-//! the static table.
+//! The overlay's resolution lives inside the plan: it is a pure function of the
+//! group path (the entry), the handle (the slot), the field name and the
+//! checksum, against the static table, and a plan is reused only for the exact
+//! name and checksum it was built from. One lookup and one validation therefore
+//! serve the route and the resolution of a field. Only an RPC parameter the
+//! group does not declare has no plan; its resolution is computed directly.
 
 use std::sync::Arc;
 
@@ -67,8 +69,6 @@ pub(super) struct GroupNames {
     plans: Vec<Option<FieldPlan>>,
     /// The `"Function.Param"` pooled name and route of each RPC parameter.
     params: Vec<Option<ParamPlan>>,
-    /// The overlay resolution at each handle, with the inputs it was made for.
-    overlay: Vec<Option<RememberedResolution>>,
     /// The parameter group each RPC handle's function names, for a block of
     /// this path.
     param_groups: Vec<Option<ParamGroupSlot>>,
@@ -85,6 +85,8 @@ pub(super) struct FieldPlan {
     declared: bool,
     checksum: Option<u32>,
     route: FieldRoute,
+    /// The overlay's resolution for exactly this name, checksum and handle.
+    overlay: OverlayResolution,
 }
 
 /// What a field row needs from its handle's [`FieldPlan`].
@@ -93,6 +95,7 @@ pub(super) struct FieldInfo {
     pub(super) name: Option<Arc<str>>,
     pub(super) checksum: Option<u32>,
     pub(super) route: FieldRoute,
+    pub(super) overlay: OverlayResolution,
 }
 
 #[derive(Debug, Clone)]
@@ -100,19 +103,23 @@ struct ParamPlan {
     qualified: Arc<str>,
     checksum: Option<u32>,
     route: ParamRoute,
+    /// The overlay's resolution for this declared parameter name, checksum and
+    /// handle in the parameter group.
+    overlay: OverlayResolution,
+}
+
+/// What an RPC parameter row needs from its handle's [`ParamPlan`].
+#[derive(Debug, Clone)]
+pub(super) struct ParamInfo {
+    pub(super) qualified: Arc<str>,
+    pub(super) route: ParamRoute,
+    pub(super) overlay: OverlayResolution,
 }
 
 #[derive(Debug, Clone)]
 struct ParamGroupSlot {
     function: Box<str>,
     group: Option<Arc<str>>,
-}
-
-#[derive(Debug, Clone)]
-struct RememberedResolution {
-    field_name: Option<Arc<str>>,
-    checksum: Option<u32>,
-    resolution: OverlayResolution,
 }
 
 impl FieldNameMemo {
@@ -138,7 +145,6 @@ impl FieldNameMemo {
                         hash: group_hash_state(path),
                         plans: Vec::new(),
                         params: Vec::new(),
-                        overlay: Vec::new(),
                         param_groups: Vec::new(),
                     });
                     groups.len() - 1
@@ -149,43 +155,13 @@ impl FieldNameMemo {
         };
         &mut self.groups[position]
     }
-
-    /// `resolve_overlay` against the static table for a field of the group
-    /// `path` names; `group_state` must be `path`'s hash state.
-    pub(super) fn resolve_overlay(
-        &mut self,
-        cache: &NetGuidCache,
-        path: &Arc<str>,
-        group_state: GroupHashState,
-        field_name: Option<&str>,
-        handle: u32,
-        checksum: Option<u32>,
-    ) -> OverlayResolution {
-        let resolve = || resolve_overlay(&TABLE, path, group_state, field_name, handle, checksum);
-        let entry = self.group(cache, path);
-        let Some(slot) = slot(&mut entry.overlay, handle) else {
-            return resolve();
-        };
-        if let Some(hit) = slot
-            .as_ref()
-            .filter(|hit| hit.checksum == checksum && hit.field_name.as_deref() == field_name)
-        {
-            return hit.resolution;
-        }
-        let resolution = resolve();
-        *slot = Some(RememberedResolution {
-            field_name: field_name.map(Arc::from),
-            checksum,
-            resolution,
-        });
-        resolution
-    }
 }
 
 impl FieldPlan {
     /// The plan for `handle`, built from what the cache declares there.
     fn build(
         path: &str,
+        hash: GroupHashState,
         names: &mut NameInterner,
         handle: u32,
         declared: Option<(&str, u32)>,
@@ -201,11 +177,13 @@ impl FieldPlan {
             ),
         };
         let route = classify_field_route(path, name.as_deref(), checksum);
+        let overlay = resolve_overlay(&TABLE, path, hash, name.as_deref(), handle, checksum);
         Self {
             name,
             declared: declared.is_some(),
             checksum,
             route,
+            overlay,
         }
     }
 
@@ -227,6 +205,7 @@ impl FieldPlan {
             name: self.name.clone(),
             checksum: self.checksum,
             route: self.route,
+            overlay: self.overlay,
         }
     }
 }
@@ -253,19 +232,20 @@ impl GroupNames {
         declared: Option<(&str, u32)>,
     ) -> FieldInfo {
         let Some(slot) = slot(&mut self.plans, handle) else {
-            return FieldPlan::build(&self.path, names, handle, declared).info();
+            return FieldPlan::build(&self.path, self.hash, names, handle, declared).info();
         };
         if let Some(hit) = slot.as_ref().filter(|plan| plan.built_from(declared)) {
             return hit.info();
         }
-        let plan = FieldPlan::build(&self.path, names, handle, declared);
+        let plan = FieldPlan::build(&self.path, self.hash, names, handle, declared);
         let info = plan.info();
         *slot = Some(plan);
         info
     }
 
-    /// `"{function}.{param}"` pooled and the parameter's route, for the
-    /// parameter at `handle` whose declared checksum is `checksum`.
+    /// `"{function}.{param}"` pooled, the parameter's route and its overlay
+    /// resolution, for the parameter at `handle` whose declared checksum is
+    /// `checksum`.
     pub(super) fn param(
         &mut self,
         names: &mut NameInterner,
@@ -273,8 +253,9 @@ impl GroupNames {
         function: &str,
         param: &str,
         checksum: Option<u32>,
-    ) -> (Arc<str>, ParamRoute) {
+    ) -> ParamInfo {
         let path = &self.path;
+        let hash = self.hash;
         let build = |names: &mut NameInterner| ParamPlan {
             qualified: names.intern_fmt(|out| put(out, format_args!("{function}.{param}"))),
             checksum,
@@ -285,19 +266,24 @@ impl GroupNames {
                 checksum,
                 Some(path.as_ref()),
             ),
+            overlay: resolve_overlay(&TABLE, path, hash, Some(param), handle, checksum),
+        };
+        let info = |plan: &ParamPlan| ParamInfo {
+            qualified: Arc::clone(&plan.qualified),
+            route: plan.route,
+            overlay: plan.overlay,
         };
         let Some(slot) = slot(&mut self.params, handle) else {
-            let plan = build(names);
-            return (plan.qualified, plan.route);
+            return info(&build(names));
         };
         if let Some(hit) = slot
             .as_ref()
             .filter(|hit| hit.checksum == checksum && is_qualified(&hit.qualified, function, param))
         {
-            return (Arc::clone(&hit.qualified), hit.route);
+            return info(hit);
         }
         let plan = build(names);
-        let out = (Arc::clone(&plan.qualified), plan.route);
+        let out = info(&plan);
         *slot = Some(plan);
         out
     }
@@ -379,7 +365,7 @@ mod tests {
         assert_eq!(&*name(entry, &mut interner, ("Health", 0)), "Health");
         assert_eq!(&*name(entry, &mut interner, ("Shield", 0)), "Shield");
         let qualified = |entry: &mut GroupNames, interner: &mut NameInterner, f, p| {
-            entry.param(interner, 2, f, p, None).0
+            entry.param(interner, 2, f, p, None).qualified
         };
         assert_eq!(
             &*qualified(entry, &mut interner, "Fire", "Damage"),
@@ -602,12 +588,21 @@ mod tests {
                         name: Some(Arc::from(name.as_str())),
                         checksum: Some(checksum),
                         route: classify_field_route(&path, Some(&name), Some(checksum)),
+                        overlay: resolve_overlay(
+                            &TABLE,
+                            &path,
+                            group_hash_state(&path),
+                            Some(&name),
+                            handle,
+                            Some(checksum),
+                        ),
                     };
                     let entry = memo.group(cache, &path);
                     for _ in 0..3 {
                         let got = entry.field(interner, handle, Some((&name, checksum)));
                         assert_eq!(got.name, fresh.name, "{path} {handle}");
                         assert_eq!((got.checksum, got.route), (fresh.checksum, fresh.route));
+                        assert_eq!(got.overlay, fresh.overlay, "{path} {handle}");
                     }
                 }
             };
@@ -686,15 +681,29 @@ mod tests {
             let fresh =
                 ParamRoute::classify(function, Some("WorldLocation"), 0, checksum, Some(&path));
             for _ in 0..2 {
-                let (qualified, route) =
-                    entry.param(&mut interner, 0, function, "WorldLocation", checksum);
-                assert_eq!(route, fresh, "{checksum:?}");
-                assert_eq!(&*qualified, "MulticastRespondToValidMapClick.WorldLocation");
+                let plan = entry.param(&mut interner, 0, function, "WorldLocation", checksum);
+                assert_eq!(plan.route, fresh, "{checksum:?}");
+                assert_eq!(
+                    &*plan.qualified,
+                    "MulticastRespondToValidMapClick.WorldLocation"
+                );
+                assert_eq!(
+                    plan.overlay,
+                    resolve_overlay(
+                        &TABLE,
+                        &path,
+                        group_hash_state(&path),
+                        Some("WorldLocation"),
+                        0,
+                        checksum
+                    ),
+                    "{checksum:?}"
+                );
             }
             assert_eq!(fresh.targeting_for_test(), checksum == Some(2_052_180_909));
         }
         // Another handle of the same entry is classified for its own handle.
-        let (_, other) = entry.param(
+        let other = entry.param(
             &mut interner,
             1,
             function,
@@ -702,7 +711,7 @@ mod tests {
             Some(2_052_180_909),
         );
         assert!(
-            !other.targeting_for_test(),
+            !other.route.targeting_for_test(),
             "targeting is the handle-0 parameter"
         );
     }
@@ -734,35 +743,39 @@ mod tests {
         assert_eq!(other, None);
     }
 
-    /// A remembered resolution is served only for the name and checksum it was
-    /// made for: `Owner` resolves by name (an engine object reference), an
-    /// unknown name does not, and the same handle must not carry one to the
-    /// other.
+    /// A plan's overlay resolution is served only for the name and checksum it
+    /// was built from: `Owner` resolves by name (an engine object reference),
+    /// an unknown name does not, and the same handle must not carry one to
+    /// the other.
     #[test]
-    fn a_remembered_resolution_is_only_reused_for_its_own_inputs() {
+    fn a_plan_overlay_is_only_reused_for_its_own_inputs() {
         let path: Arc<str> = Arc::from("/Script/Game.Thing");
-        let state = vrf_decode::group_hash_state(&path);
+        let state = group_hash_state(&path);
         let cache = NetGuidCache::new();
         let mut memo = FieldNameMemo::default();
+        let mut interner = NameInterner::default();
         let inputs = [
-            (Some("Owner"), None),
-            (Some("NotAFieldAnywhere"), None),
-            (Some("Owner"), None),
-            (None, None),
-            (Some("NotAFieldAnywhere"), Some(1_435_614_478)),
-            (Some("NotAFieldAnywhere"), None),
+            ("Owner", 0),
+            ("NotAFieldAnywhere", 0),
+            ("Owner", 0),
+            ("NotAFieldAnywhere", 1_435_614_478),
+            ("NotAFieldAnywhere", 0),
         ];
-        let direct: Vec<_> = (inputs.iter())
-            .map(|&(name, checksum)| resolve_overlay(&TABLE, &path, state, name, 3, checksum))
-            .collect();
-        assert_ne!(direct[0], direct[1], "the inputs must resolve differently");
+        let direct =
+            |name, checksum| resolve_overlay(&TABLE, &path, state, Some(name), 3, Some(checksum));
+        assert_ne!(direct("Owner", 0), direct("NotAFieldAnywhere", 0));
         assert_ne!(
-            direct[4], direct[5],
+            direct("NotAFieldAnywhere", 1_435_614_478),
+            direct("NotAFieldAnywhere", 0),
             "the checksum must change the resolution"
         );
-        for (&(name, checksum), want) in inputs.iter().zip(&direct) {
-            let got = memo.resolve_overlay(&cache, &path, state, name, 3, checksum);
-            assert_eq!(got, *want, "{name:?} / {checksum:?}");
+        let entry = memo.group(&cache, &path);
+        for (name, checksum) in inputs {
+            let got = entry.field(&mut interner, 3, Some((name, checksum)));
+            assert_eq!(got.overlay, direct(name, checksum), "{name} / {checksum}");
+            // The parameter plan resolves under the same rules.
+            let param = entry.param(&mut interner, 3, "F", name, Some(checksum));
+            assert_eq!(param.overlay, direct(name, checksum), "{name} / {checksum}");
         }
     }
 

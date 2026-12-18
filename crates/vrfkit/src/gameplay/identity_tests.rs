@@ -1,7 +1,7 @@
 //! Synthetic packet/lifecycle evidence, independent of the timeline storage.
 
 use super::*;
-use crate::MovementSource;
+use crate::{FieldValue, MovementSource};
 
 const STATE: u32 = 12;
 const BODY: u32 = 51;
@@ -32,10 +32,7 @@ fn declaration(packet: u32, state: u32, body: u32) -> FieldRecord {
         compatible_checksum: Some(1_413_303_948),
         bit_count: raw.len() as u32 * 8,
         raw_bits: Some(raw.into()),
-        value_i64: Some(i64::from(body)),
-        value_f64: None,
-        value_bool: None,
-        value_str: None,
+        value: FieldValue::I64(i64::from(body)),
     }
 }
 
@@ -179,26 +176,26 @@ fn identity_and_overlay_mutations_are_rejected_without_changing_raw() {
     }
     for value in [None, Some(-1), Some(i64::from(u32::MAX) + 1)] {
         let mut row = original.clone();
-        row.value_i64 = value;
+        row.value = value.map_or(FieldValue::None, FieldValue::I64);
         assert_eq!(
             spawned_character_observation(&row).unwrap_err(),
             IdentityError::FieldValue
         );
     }
     let mut row = original.clone();
-    row.value_bool = Some(false);
+    row.value = FieldValue::Bool(false);
     assert_eq!(
         spawned_character_observation(&row).unwrap_err(),
         IdentityError::FieldValue
     );
-    row.value_bool = None;
-    row.value_f64 = Some(51.0);
+    row.value = FieldValue::None;
+    row.value = FieldValue::F64(51.0);
     assert_eq!(
         spawned_character_observation(&row).unwrap_err(),
         IdentityError::FieldValue
     );
-    row.value_f64 = None;
-    row.value_str = Some("51".into());
+    row.value = FieldValue::None;
+    row.value = FieldValue::Str("51".into());
     assert_eq!(
         spawned_character_observation(&row).unwrap_err(),
         IdentityError::FieldValue
@@ -279,7 +276,7 @@ fn timeline_owns_reused_callback_buffers_and_requires_observed_lifetimes() {
         .unwrap();
     assert_eq!(status(&timeline, BODY, 2), "lifecycle");
     field.raw_bits.as_mut().unwrap()[0] = 0;
-    field.value_i64 = Some(0);
+    field.value = FieldValue::I64(0);
     timeline
         .observe_packet(
             2,

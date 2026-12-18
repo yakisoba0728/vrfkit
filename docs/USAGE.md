@@ -379,11 +379,11 @@ member and handle by name.
 #### Reading the `Typed` ratio
 
 ```
-  Typed:            83.4% (properties + RPC parameters)
+  Typed:            84.1% (properties + RPC parameters)
 ```
 
 (That figure is `02d4d478`'s, from `tools/baselines/export_02d4d478.json`:
-`overlay_decoded_ok / overlay_rows_offered` = 825,132 / 988,995. It moves as
+`overlay_decoded_ok / overlay_rows_offered` = 831,661 / 988,995. It moves as
 overlay entries are added -- re-measure before quoting it.)
 
 The denominator is **every row offered** to the overlay, and thanks to RPC
@@ -402,16 +402,16 @@ Measured on `02d4d478` (48,215,213 bytes):
 
 | File | Rows | Bytes | Notes |
 |---|---|---|---|
-| `fields.parquet` | 1,296,660 | 12,696,596 | |
+| `fields.parquet` | 1,297,088 | 12,687,283 | |
 | `movement.parquet` | 1,844,147 | 19,984,802 | |
 | `actors.parquet` | 3,827 | 76,830 | |
 | `net_guids.parquet` | 16,167 | 114,423 | |
 | `events.parquet` | 195 | 12,455 | |
 | `partials.parquet` | 0 | 2,505 | main-only; with checkpoints: 0 rows, 2,505 bytes |
-| `checkpoint_fields.parquet` | 352,089 | 1,194,095 | requires `--checkpoints` |
+| `checkpoint_fields.parquet` | 352,403 | 1,218,743 | requires `--checkpoints` |
 | `checkpoint_actors.parquet` | 3,014 | 25,848 | requires `--checkpoints` |
 | `checkpoint_net_guids.parquet` | 74,270 | 175,916 | requires `--checkpoints` |
-| `checkpoint_blocks.parquet` | 22,247 | 112,649 | requires `--checkpoints` |
+| `checkpoint_blocks.parquet` | 22,247 | 112,827 | requires `--checkpoints` |
 | `checkpoint_guid_entries.parquet` | 74,270 | 219,662 | requires `--checkpoints` |
 | `checkpoint_export_groups.parquet` | 8,307 | 16,481 | requires `--checkpoints` |
 | `checkpoint_export_fields.parquet` | 49,314 | 106,370 | requires `--checkpoints` |
@@ -865,15 +865,15 @@ applying would change `table.rs` at all -- a type, a missing entry, the order or
 the declared length -- and prints the difference.
 
 ```bash
-python tools/apply_type_corrections.py           # apply (234 corrections)
+python tools/apply_type_corrections.py           # apply (235 corrections)
 python tools/apply_type_corrections.py --check   # fail unless applying changes nothing
 ```
 
 CI runs the `--check` line.
 
-Those 234 corrections are the live expectation set the script re-verifies.
+Those 235 corrections are the live expectation set the script re-verifies.
 `ADDITIONS` pins types nothing else declares:
-currently 157 of them, each on complete wire evidence (one width on every row
+currently 158 of them, each on complete wire evidence (one width on every row
 and a value distribution a wrong type cannot produce) or a checksum or
 sibling that fixes the type, recorded at its entry under the bar stated above
 the list. `check_docs.py` checks both figures.
@@ -1299,7 +1299,7 @@ schema drift, not meaning.
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-981 Rust tests (Windows), 980 Rust tests (non-Windows), and 1622 Python tests.
+1003 Rust tests (Windows), 1002 Rust tests (non-Windows), and 1622 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
@@ -1484,7 +1484,7 @@ The [adoption limits](ADOPTION.md#support-and-preservation-limits) distinguish
 historical corpus audits, current public checks, raw-window availability and
 the optional gameplay layer's deliberately unresolved identities.
 
-- **Untyped residual** -- the [`export`](#export) `Typed` is ~83.4% (denominator
+- **Untyped residual** -- the [`export`](#export) `Typed` is ~84.1% (denominator
   including RPC parameters). **Untyped != lost** (`raw_bits` preserved). Each
   remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
   corrections are conservative").

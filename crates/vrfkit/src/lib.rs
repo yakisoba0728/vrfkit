@@ -36,6 +36,7 @@ mod driver;
 mod error;
 pub mod gameplay;
 mod inspect;
+mod json;
 #[cfg(feature = "export")]
 mod manifest;
 mod oracle;
@@ -53,8 +54,9 @@ pub use vrf_container::{EventChunk, Preamble};
 pub use vrf_decode::OverlayErrorRow;
 pub use vrf_export::{
     ActorRecord, CheckpointBlockRecord, CheckpointExportFieldRecord, CheckpointExportGroupRecord,
-    CheckpointGuidEntryRecord, CheckpointIdentity, FieldRecord, MovementProvenance, MovementRecord,
-    MovementSource, NetGuidRecord, PartialRecord, UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+    CheckpointGuidEntryRecord, CheckpointIdentity, FieldRecord, FieldValue, MovementProvenance,
+    MovementRecord, MovementSource, NetGuidRecord, PartialRecord,
+    UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
 pub use vrf_frame::FrameSkips;
 pub use vrf_net::stats::NetStats;

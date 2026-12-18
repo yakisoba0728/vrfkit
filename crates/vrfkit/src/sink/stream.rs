@@ -10,8 +10,8 @@ use vrf_bitio::BitReader;
 use vrf_decode::apply_overlay_resolved;
 use vrf_decode::cnc::{CncRpc, decode_cnc_payload};
 use vrf_export::{
-    ActorRecord, CheckpointBlockRecord, MovementProvenance, MovementRecord, MovementSource,
-    PartialRecord, UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+    ActorRecord, CheckpointBlockRecord, FieldValue, MovementProvenance, MovementRecord,
+    MovementSource, PartialRecord, UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
 use vrf_net::content::ContentBlockHeader;
 use vrf_net::field::FieldSink;
@@ -49,14 +49,21 @@ impl ExportSink<'_> {
         else {
             return;
         };
+        let cache = &*self.cache;
+        // The cache's own `Arc`s: a reference count a row, no `String` clone.
         let (actor_archetype_outer_path, actor_archetype_path) = if header.is_actor {
-            let archetype = channel_archetype(self.channel_state, channel_index, actor_net_guid);
-            self.archetype_paths(archetype)
+            channel_archetype(self.channel_state, channel_index, actor_net_guid)
+                .filter(|guid| guid.is_valid())
+                .map_or((None, None), |guid| {
+                    (
+                        cache.get_outer_path_arc(guid.0),
+                        cache.get_path_arc_by_guid(guid.0),
+                    )
+                })
         } else {
             (None, None)
         };
-        let cache = &*self.cache;
-        let guid_path = |guid: u32| cache.get_path_by_guid(guid).map(str::to_owned);
+        let guid_path = |guid: u32| cache.get_path_arc_by_guid(guid);
         let object_guid = (!header.is_actor).then_some(header.object_net_guid.0);
         let block_index = block_offset + self.records.checkpoint_blocks.len() as u32;
         let field_row_start = field_offset + self.records.fields.len() as u64;
@@ -101,9 +108,7 @@ impl ExportSink<'_> {
                 .then(|| guid_path(header.class_net_guid.0))
                 .flatten(),
             object_guid_path: object_guid.and_then(guid_path),
-            object_outer_path: object_guid
-                .and_then(|guid| cache.get_outer_path(guid))
-                .map(str::to_owned),
+            object_outer_path: object_guid.and_then(|guid| cache.get_outer_path_arc(guid)),
             field_row_start,
             field_row_count: 0,
         });
@@ -138,6 +143,7 @@ impl FieldSink for ExportSink<'_> {
             name: field_name,
             checksum: field_checksum,
             route,
+            overlay,
         } = self.resolve_field_info(handle);
         let raw_bits = copy_raw_bits(reader, bit_count);
 
@@ -150,16 +156,8 @@ impl FieldSink for ExportSink<'_> {
             self.emit_multi_contents(route.multi_contents, raw, bit_count);
         }
 
-        let resolution = self.channel_state.field_names.resolve_overlay(
-            self.cache,
-            &self.current_group_path,
-            self.current_group_hash,
-            field_name.as_deref(),
-            handle,
-            field_checksum,
-        );
         let (value_i64, value_f64, value_bool, value_str) = apply_overlay_resolved(
-            resolution,
+            overlay,
             &self.current_group_path,
             field_name.as_deref(),
             raw_bits.as_deref(),
@@ -177,10 +175,7 @@ impl FieldSink for ExportSink<'_> {
             compatible_checksum: field_checksum,
             bit_count,
             raw_bits,
-            value_i64,
-            value_f64,
-            value_bool,
-            value_str,
+            value: FieldValue::from_columns((value_i64, value_f64, value_bool, value_str)),
         });
     }
 
@@ -891,7 +886,7 @@ mod tests {
             sink.records.fields[1].field_name.as_deref(),
             Some("DamageTaken")
         );
-        assert!(sink.records.fields[1].value_f64.is_none());
+        assert!(sink.records.fields[1].value_f64().is_none());
         assert_eq!(sink.stats.overlay.decoded_err, 1);
     }
 
@@ -931,8 +926,8 @@ mod tests {
 
     fn assert_untyped(row: &vrf_export::FieldRecord) {
         assert!(row.compatible_checksum.is_none());
-        assert!(row.value_i64.is_none() && row.value_f64.is_none());
-        assert!(row.value_bool.is_none() && row.value_str.is_none());
+        assert!(row.value_i64().is_none() && row.value_f64().is_none());
+        assert!(row.value_bool().is_none() && row.value_str().is_none());
     }
 
     /// A sink inside an `AbilitiesAndBuffsComponent` block (object 144,
@@ -1218,10 +1213,7 @@ mod tests {
         );
         assert_eq!(records.fields[0].bit_count, 192);
         assert_eq!(records.fields[0].handle, 3);
-        assert_eq!(
-            records.fields[0].value_str.as_deref(),
-            Some("(12.5,-9.25,3)")
-        );
+        assert_eq!(records.fields[0].value_str(), Some("(12.5,-9.25,3)"));
         let expected_raw: Vec<u8> = [12.5f64, -9.25, 3.0]
             .into_iter()
             .flat_map(f64::to_le_bytes)
@@ -1952,7 +1944,7 @@ mod tests {
             );
             assert_eq!(parent.bit_count, array.len() as u32, "{branch}");
             if want_children > 0 {
-                assert_eq!(records.fields[0].value_f64, Some(2.5), "{branch}");
+                assert_eq!(records.fields[0].value_f64(), Some(2.5), "{branch}");
             }
         }
     }
@@ -2399,7 +2391,7 @@ mod tests {
         });
         sink.push_field(FieldValues {
             field_name: Some(Arc::from("typed-child")),
-            value_i64: Some(5),
+            value: FieldValue::I64(5),
             ..Default::default()
         });
         sink.on_content_block(4, NetworkGuid(9), &header);
@@ -2445,6 +2437,6 @@ mod tests {
             sink.records.fields[0].raw_bits.as_deref(),
             Some(&[0xaa][..])
         );
-        assert_eq!(sink.records.fields[1].value_i64, Some(5));
+        assert_eq!(sink.records.fields[1].value_i64(), Some(5));
     }
 }

@@ -48,10 +48,10 @@ pub fn spawned_character_observation(
         return Err(IdentityError::FieldIdentity);
     }
     let value = field
-        .value_i64
+        .value_i64()
         .and_then(|value| u32::try_from(value).ok())
         .ok_or(IdentityError::FieldValue)?;
-    if field.value_f64.is_some() || field.value_bool.is_some() || field.value_str.is_some() {
+    if field.value_f64().is_some() || field.value_bool().is_some() || field.value_str().is_some() {
         return Err(IdentityError::FieldValue);
     }
     let raw = field
@@ -390,7 +390,7 @@ impl MainIdentityTimeline {
             let Some(row) = index.checked_sub(1).and_then(|index| history.get(index)) else {
                 continue;
             };
-            if row.value_i64 == Some(i64::from(character.net_guid)) {
+            if row.value_i64() == Some(i64::from(character.net_guid)) {
                 let state_life = self.lifetime_before(row.actor_net_guid, packet);
                 let ended = state_life.is_some_and(|life| {
                     life.ended
@@ -507,7 +507,7 @@ impl MainIdentityTimeline {
                     .any(|row| {
                         in_range(row.packet_id)
                             && (row.actor_net_guid == body.player_state_net_guid
-                                || row.value_i64 == Some(i64::from(body.character_net_guid)))
+                                || row.value_i64() == Some(i64::from(body.character_net_guid)))
                     })
             });
             let lifecycle_change = [body.character_net_guid, body.player_state_net_guid]

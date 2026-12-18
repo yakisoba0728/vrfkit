@@ -33,6 +33,11 @@ pub struct RawBunchHeader {
     /// partial the packet id.
     pub ch_sequence: i32,
     pub close_reason: ChannelCloseReason,
+    /// The close reason's wire value (`SerializedInt(15)`, so 0..=14), of
+    /// which `close_reason` keeps only whether it was Dormancy. Meaningful
+    /// only when `b_close`: 0 on every other bunch, where the field is not on
+    /// the wire.
+    pub raw_close_reason: u8,
     pub payload_bit_count: i32,
     /// Bit offset where the payload begins within the packet.
     pub payload_bit_offset: i64,

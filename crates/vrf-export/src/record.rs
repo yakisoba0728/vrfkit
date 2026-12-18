@@ -16,6 +16,99 @@ use std::sync::Arc;
 pub const UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME: &str =
     "__vrfkit_unresolved_class_net_cache_payload__";
 
+/// The typed value of one field row: at most one of the four value columns is
+/// non-null, so one tagged slot holds what the four `Option`s did and the
+/// record is 32 bytes smaller. `None` is the all-null row: the field has no
+/// overlay type, or its decode failed and the raw bits stand alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum FieldValue {
+    /// No typed value: the `value_*` columns are all null.
+    #[default]
+    None,
+    /// The `value_i64` column.
+    I64(i64),
+    /// The `value_f64` column.
+    F64(f64),
+    /// The `value_bool` column.
+    Bool(bool),
+    /// The `value_str` column.
+    Str(String),
+}
+
+impl FieldValue {
+    /// The one populated column of a `(value_i64, value_f64, value_bool,
+    /// value_str)` tuple, or [`FieldValue::None`] when all four are null.
+    /// Every decoder produces at most one; a tuple with two set is a bug in
+    /// the producer and is refused in debug builds rather than narrowed.
+    #[must_use]
+    pub fn from_columns(
+        (value_i64, value_f64, value_bool, value_str): (
+            Option<i64>,
+            Option<f64>,
+            Option<bool>,
+            Option<String>,
+        ),
+    ) -> Self {
+        debug_assert!(
+            usize::from(value_i64.is_some())
+                + usize::from(value_f64.is_some())
+                + usize::from(value_bool.is_some())
+                + usize::from(value_str.is_some())
+                <= 1,
+            "more than one typed value column set"
+        );
+        match (value_i64, value_f64, value_bool, value_str) {
+            (Some(v), ..) => Self::I64(v),
+            (None, Some(v), ..) => Self::F64(v),
+            (None, None, Some(v), _) => Self::Bool(v),
+            (None, None, None, Some(v)) => Self::Str(v),
+            (None, None, None, None) => Self::None,
+        }
+    }
+
+    /// Whether no typed value is present.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// The `value_i64` column.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The `value_f64` column.
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::F64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The `value_bool` column.
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The `value_str` column.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
 /// A single fields-table record ready for export: one decoded field, or the
 /// reserved whole-block record of an unresolved ClassNetCache payload, which
 /// carries no typed value. The address fields are never optional; the value
@@ -54,17 +147,36 @@ pub struct FieldRecord {
     /// interned or arena-held:
     /// docs/PERFORMANCE_NOTES.md#raw_bits-smallvec-and-the-rejected-arena.
     pub raw_bits: Option<SmallVec<[u8; 16]>>,
-    /// Typed integer value; `None` when the field has no integer overlay or it failed to
-    /// decode.
-    pub value_i64: Option<i64>,
-    /// Typed floating-point value; `None` when the field has no float overlay or it failed to
-    /// decode.
-    pub value_f64: Option<f64>,
-    /// Typed boolean value; `None` when the field has no boolean overlay or it failed to
-    /// decode.
-    pub value_bool: Option<bool>,
-    /// Typed string value; `None` when the field has no string overlay or it failed to decode.
-    pub value_str: Option<String>,
+    /// The typed value, at most one of the four `value_*` columns; `None` when
+    /// the field has no overlay type or it failed to decode (the raw bits
+    /// remain). Read it through [`FieldRecord::value_i64`] and its siblings.
+    pub value: FieldValue,
+}
+
+impl FieldRecord {
+    /// The `value_i64` column; `None` when the typed value is not an integer.
+    #[must_use]
+    pub fn value_i64(&self) -> Option<i64> {
+        self.value.as_i64()
+    }
+
+    /// The `value_f64` column; `None` when the typed value is not a float.
+    #[must_use]
+    pub fn value_f64(&self) -> Option<f64> {
+        self.value.as_f64()
+    }
+
+    /// The `value_bool` column; `None` when the typed value is not a boolean.
+    #[must_use]
+    pub fn value_bool(&self) -> Option<bool> {
+        self.value.as_bool()
+    }
+
+    /// The `value_str` column; `None` when the typed value is not a string.
+    #[must_use]
+    pub fn value_str(&self) -> Option<&str> {
+        self.value.as_str()
+    }
 }
 
 /// A single movement sample ready for export: one decoded move, nothing
@@ -379,18 +491,21 @@ pub struct CheckpointBlockRecord {
     pub function_count: u32,
     /// Where `function_count` came from.
     pub function_count_source: &'static str,
+    /// The six path columns below share the GUID cache's allocations: a
+    /// reference count per row, not a copy of the text.
+    ///
     /// Archetype path of the actor, when known.
-    pub actor_archetype_path: Option<String>,
+    pub actor_archetype_path: Option<Arc<str>>,
     /// Outer path of the actor's archetype, when known.
-    pub actor_archetype_outer_path: Option<String>,
+    pub actor_archetype_outer_path: Option<Arc<str>>,
     /// Path registered for `actor_net_guid`, when known.
-    pub actor_guid_path: Option<String>,
+    pub actor_guid_path: Option<Arc<str>>,
     /// Path registered for `class_net_guid`, when known.
-    pub class_guid_path: Option<String>,
+    pub class_guid_path: Option<Arc<str>>,
     /// Path registered for `object_net_guid`, when known.
-    pub object_guid_path: Option<String>,
+    pub object_guid_path: Option<Arc<str>>,
     /// Path of the subobject's outer, when known.
-    pub object_outer_path: Option<String>,
+    pub object_outer_path: Option<Arc<str>>,
     /// Zero-based physical row offset of the block's first row in the whole `checkpoint_fields`
     /// table.
     pub field_row_start: u64,
@@ -484,4 +599,61 @@ pub struct PartialRecord {
     pub bit_count: u64,
     /// The preserved bits; bits past `bit_count` in the last byte are zero.
     pub raw_bits: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The record is the unit of memory for the whole main stream (every field
+    /// row is held until a row group fills), so its width is pinned: the typed
+    /// value is one 32-byte slot, not four options (64 bytes).
+    #[test]
+    fn field_record_stays_compact() {
+        assert!(
+            std::mem::size_of::<FieldValue>() <= 32,
+            "FieldValue is {} bytes",
+            std::mem::size_of::<FieldValue>()
+        );
+        assert!(
+            std::mem::size_of::<FieldRecord>() <= 128,
+            "FieldRecord is {} bytes",
+            std::mem::size_of::<FieldRecord>()
+        );
+    }
+
+    /// Each column tuple maps to its variant, and the getters answer only for
+    /// their own variant: a float is never read back as an integer.
+    #[test]
+    fn columns_map_to_one_variant_and_the_getters_do_not_cross() {
+        let cases = [
+            ((None, None, None, None), FieldValue::None),
+            ((Some(-5), None, None, None), FieldValue::I64(-5)),
+            ((None, Some(1.5), None, None), FieldValue::F64(1.5)),
+            ((None, None, Some(false), None), FieldValue::Bool(false)),
+            (
+                (None, None, None, Some("x".into())),
+                FieldValue::Str("x".into()),
+            ),
+        ];
+        for (columns, want) in cases {
+            let value = FieldValue::from_columns(columns);
+            assert_eq!(value, want);
+            let getters = (
+                value.as_i64(),
+                value.as_f64(),
+                value.as_bool(),
+                value.as_str(),
+            );
+            let expect = match &want {
+                FieldValue::None => (None, None, None, None),
+                FieldValue::I64(v) => (Some(*v), None, None, None),
+                FieldValue::F64(v) => (None, Some(*v), None, None),
+                FieldValue::Bool(v) => (None, None, Some(*v), None),
+                FieldValue::Str(v) => (None, None, None, Some(v.as_str())),
+            };
+            assert_eq!(getters, expect);
+            assert_eq!(value.is_none(), want == FieldValue::None);
+        }
+    }
 }

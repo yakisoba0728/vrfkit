@@ -52,8 +52,9 @@ FRAME_SKIP_KEYS = ("external_data_blobs", "external_data_bytes", "game_specific_
                    "non_finite_times")
 #: Native component and opaque-delta tallies, reconciled with the manifest's
 #: `sink` blocks (checkpoint summary keys use `cp_`).
-SINK_TALLY_KEYS = tuple(dict.fromkeys((*sc.MOVEMENT_COUNTERS, "active_blinds_empty_trailers",
-                                      *sc.ROUTES, *sc.FOCUS_PROJECTILES_COUNTERS)))
+SINK_TALLY_KEYS = tuple(dict.fromkeys((
+    *sc.MOVEMENT_COUNTERS, "active_blinds_empty_trailers",
+    "visible_character_overrides_empty_trailers", *sc.ROUTES, *sc.FOCUS_PROJECTILES_COUNTERS)))
 
 
 def cross_check_identities(counters: dict, parquet: dict) -> list:

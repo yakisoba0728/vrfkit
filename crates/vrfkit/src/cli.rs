@@ -8,7 +8,7 @@ const USAGE: &str = "\
 vrfkit -- VALORANT replay (.vrf) toolkit
 
 USAGE:
-    vrfkit inspect  <file.vrf> [--redact-identifiers]
+    vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
     vrfkit validate <file.vrf> [--diagnostics]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
     vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
@@ -19,6 +19,8 @@ USAGE:
 SUBCOMMANDS:
     inspect   Print replay info, header, branch, and chunk summary
               --redact-identifiers  Suppress the replay's friendly name
+              --json  Print every header and info field as one JSON document
+                      instead of the text summary
     validate  Run the RepLayout grammar oracle on every ReplayData content
               block. Exits 0 on a pass, 1 on any counted failure, and 2
               when the file carried no content blocks to check.
@@ -58,7 +60,7 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
 
     let subcommand = args[1].as_str();
     if SUBCOMMANDS.contains(&subcommand) {
-        match info_request(&args[2..]) {
+        match info_request(subcommand, &args[2..]) {
             Some(InfoRequest::Help) => {
                 println!("{USAGE}");
                 return Ok(0);
@@ -73,8 +75,9 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
 
     match subcommand {
         "inspect" => {
-            let (file, [redact_identifiers], []) = parse(args, ["--redact-identifiers"], [])?;
-            inspect::run(file, redact_identifiers).map(|()| 0)
+            let (file, [redact_identifiers, json], []) =
+                parse(args, ["--redact-identifiers", "--json"], [])?;
+            inspect::run(file, redact_identifiers, json).map(|()| 0)
         }
         "validate" => {
             let (file, [diagnostics], []) = parse(args, ["--diagnostics"], [])?;
@@ -105,8 +108,15 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
 
 const SUBCOMMANDS: [&str; 4] = ["inspect", "validate", "diag", "export"];
 
-/// Every option that takes the next argument as its value, whatever it looks like.
-const VALUED: [&str; 3] = ["--json", "--out", "--cancel-file"];
+/// Every option that takes the next argument as its value, whatever it looks
+/// like. `--json` is one for `diag` (a path) and a plain flag for `inspect`.
+fn valued_options(subcommand: &str) -> &'static [&'static str] {
+    if subcommand == "inspect" {
+        &["--out", "--cancel-file"]
+    } else {
+        &["--json", "--out", "--cancel-file"]
+    }
+}
 
 fn print_version() {
     println!("vrfkit {}", env!("CARGO_PKG_VERSION"));
@@ -123,12 +133,13 @@ enum InfoRequest {
 /// flag may stand. A valued option's value is skipped, so `--json -h` and
 /// `--out -V` still name a path, and nothing after `--` counts; a replay
 /// literally named `-h` or `-V` is reached as `./-h` or `./-V`, or after `--`.
-fn info_request(rest: &[String]) -> Option<InfoRequest> {
+fn info_request(subcommand: &str, rest: &[String]) -> Option<InfoRequest> {
+    let valued_options = valued_options(subcommand);
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--" => return None,
-            valued if VALUED.contains(&valued) => {
+            valued if valued_options.contains(&valued) => {
                 rest.next();
             }
             "--help" | "-h" => return Some(InfoRequest::Help),
@@ -405,12 +416,12 @@ mod tests {
     #[test]
     fn the_end_of_options_hides_info_flags() {
         let rest = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        assert_eq!(info_request(&rest(&["--", "-V"])), None);
+        assert_eq!(info_request("export", &rest(&["--", "-V"])), None);
         assert_eq!(
-            info_request(&rest(&["-V", "--"])),
+            info_request("export", &rest(&["-V", "--"])),
             Some(InfoRequest::Version)
         );
-        assert_eq!(info_request(&rest(&["--out=-V", "m.vrf"])), None);
+        assert_eq!(info_request("export", &rest(&["--out=-V", "m.vrf"])), None);
     }
 
     /// Help and version flags are found wherever the file or a flag may
@@ -432,7 +443,7 @@ mod tests {
         ];
         for (rest, expected) in cases {
             let rest: Vec<String> = rest.iter().map(|a| a.to_string()).collect();
-            assert_eq!(info_request(&rest), expected, "{rest:?}");
+            assert_eq!(info_request("diag", &rest), expected, "{rest:?}");
         }
     }
 }

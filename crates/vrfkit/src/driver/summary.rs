@@ -249,6 +249,10 @@ pub(super) fn print(
         totals.sink.active_blinds_empty_trailers
     );
     eprintln!(
+        "  VisibleOverrides trailers: {} empty deltas",
+        totals.sink.visible_character_overrides_empty_trailers
+    );
+    eprintln!(
         "  FocusProjectiles trailers: {} empty deltas",
         totals.sink.focus_projectiles_empty_trailers
     );
@@ -470,6 +474,10 @@ fn print_checkpoints(cp: &CheckpointStats) {
     eprintln!(
         "  Checkpoint ActiveBlinds trailers: {} empty deltas",
         cp.sink.active_blinds_empty_trailers
+    );
+    eprintln!(
+        "  Checkpoint VisibleOverrides trailers: {} empty deltas",
+        cp.sink.visible_character_overrides_empty_trailers
     );
     eprintln!(
         "  Checkpoint FocusProjectiles trailers: {} empty deltas",

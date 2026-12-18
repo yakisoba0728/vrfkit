@@ -9,7 +9,7 @@ use vrfkit::gameplay::{
     ActorReference, ActorReferenceStatus, GameplayError, GameplayEvidence, GameplayKind,
     GameplaySource, RoundPhase, native_event, round_phase_event,
 };
-use vrfkit::{EventChunk, FieldRecord, ReadError, ReplayEvent, ReplayReader};
+use vrfkit::{EventChunk, FieldRecord, FieldValue, ReadError, ReplayEvent, ReplayReader};
 
 fn payload(tag: u32, words: &[u32], name: &str, seconds: f32, wide: bool) -> Vec<u8> {
     let mut bytes = tag.to_le_bytes().to_vec();
@@ -64,10 +64,7 @@ fn phase_field() -> FieldRecord {
         compatible_checksum: Some(3_954_716_686),
         bit_count: 8,
         raw_bits: Some(smallvec![3]),
-        value_i64: Some(3),
-        value_f64: None,
-        value_bool: None,
-        value_str: None,
+        value: FieldValue::I64(3),
     }
 }
 
@@ -264,7 +261,7 @@ fn all_phase_bytes_round_trip_without_inventing_transitions() {
         (6, RoundPhase::SideSwitch),
     ] {
         let mut field = phase_field();
-        field.value_i64 = Some(i64::from(byte));
+        field.value = FieldValue::I64(i64::from(byte));
         field.raw_bits = Some(smallvec![byte]);
         assert_eq!(
             round_phase_event(&field).unwrap().unwrap().kind,
@@ -273,7 +270,7 @@ fn all_phase_bytes_round_trip_without_inventing_transitions() {
     }
     for byte in 0..=255_u8 {
         let mut field = phase_field();
-        field.value_i64 = Some(i64::from(byte));
+        field.value = FieldValue::I64(i64::from(byte));
         field.raw_bits = Some(smallvec![byte]);
         let projected = round_phase_event(&field).unwrap().unwrap();
         assert_eq!(
@@ -332,7 +329,7 @@ fn phase_schema_identity_is_not_inferred_from_field_name() {
 fn phase_overlay_must_be_present_unique_and_in_byte_range() {
     for value in [None, Some(-1), Some(256), Some(i64::MAX)] {
         let mut field = phase_field();
-        field.value_i64 = value;
+        field.value = value.map_or(FieldValue::None, FieldValue::I64);
         assert_eq!(
             round_phase_event(&field).unwrap_err(),
             GameplayError::PhaseValue
@@ -341,9 +338,9 @@ fn phase_overlay_must_be_present_unique_and_in_byte_range() {
     for column in 0..3 {
         let mut field = phase_field();
         match column {
-            0 => field.value_f64 = Some(3.0),
-            1 => field.value_bool = Some(true),
-            _ => field.value_str = Some("3".into()),
+            0 => field.value = FieldValue::F64(3.0),
+            1 => field.value = FieldValue::Bool(true),
+            _ => field.value = FieldValue::Str("3".into()),
         }
         assert_eq!(
             round_phase_event(&field).unwrap_err(),

@@ -30,8 +30,8 @@ use vrf_decode::{
     OverlayTable, group_hash_state,
 };
 use vrf_export::{
-    ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, MovementProvenance,
-    MovementRecord, PartialRecord,
+    ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, FieldValue,
+    MovementProvenance, MovementRecord, PartialRecord,
 };
 use vrf_net::net_guid::GuidPathSink;
 use vrf_net::pipeline::ContentBlockContext;
@@ -147,6 +147,9 @@ pub struct ExportStats {
     /// (`active_blind_array_bits`); the parent row keeps the byte, and no other
     /// number moves if a build makes such trailers common.
     pub active_blinds_empty_trailers: u64,
+    /// Empty VisibleCharacterOverrides deltas whose one trailing zero byte was
+    /// spared, as for ActiveBlinds; the parent row keeps the byte.
+    pub visible_character_overrides_empty_trailers: u64,
     /// Empty FocusProjectiles deltas carrying exactly one final zero byte.
     /// The measured route keeps that byte in its raw parent.
     pub focus_projectiles_empty_trailers: u64,
@@ -263,6 +266,9 @@ pub struct ExportStats {
     pub route_children_active_blinds: u64,
     pub route_children_projectile_path: u64,
     pub route_children_focus_projectiles: u64,
+    pub route_children_visible_character_overrides: u64,
+    pub route_children_auth_using_characters: u64,
+    pub route_children_spawned_attributes: u64,
 }
 
 /// `counters` and `counters_mut` over one list per struct. Each destructure
@@ -300,7 +306,7 @@ export_counters! {
     "" ExportStats {
         fields_emitted, rpcs_emitted, actor_opens, actor_closes, content_blocks,
         tracked_rewards_opaque_empty_variants, active_blinds_empty_trailers,
-        focus_projectiles_empty_trailers, focus_projectiles_declaration_refusals,
+        visible_character_overrides_empty_trailers, focus_projectiles_empty_trailers, focus_projectiles_declaration_refusals,
         effect_blobs_decoded,
         struct_blobs_decoded, multi_contents_items_emitted, cnc_rpcs_emitted,
         cnc_bruteforce_payloads_attempted, cnc_bruteforce_payloads_unwalked,
@@ -314,7 +320,9 @@ export_counters! {
         route_children_player_information, route_children_tracked_rewards,
         route_children_selected_v2, route_children_kill_data, route_children_server_active_effects,
         route_children_requested_ignore_actors, route_children_active_blinds,
-        route_children_projectile_path, route_children_focus_projectiles
+        route_children_projectile_path, route_children_focus_projectiles,
+        route_children_visible_character_overrides, route_children_auth_using_characters,
+        route_children_spawned_attributes
     } except { overlay, array, struct_blob_first_error, movement_first_error }
     "overlay_" OverlayStats.overlay {
         decoded_ok, decoded_err, raw_or_skip, not_in_table, no_field_name, handle_conflicts_refused
@@ -345,6 +353,13 @@ impl ExportStats {
             MeasuredArrayRoute::ActiveBlinds => &mut self.route_children_active_blinds,
             MeasuredArrayRoute::NetworkedProjectilePath => &mut self.route_children_projectile_path,
             MeasuredArrayRoute::FocusProjectiles => &mut self.route_children_focus_projectiles,
+            MeasuredArrayRoute::VisibleCharacterOverrides => {
+                &mut self.route_children_visible_character_overrides
+            }
+            MeasuredArrayRoute::AuthUsingCharacters => {
+                &mut self.route_children_auth_using_characters
+            }
+            MeasuredArrayRoute::SpawnedAttributes => &mut self.route_children_spawned_attributes,
         }
     }
 
@@ -710,10 +725,7 @@ impl<'a> ExportSink<'a> {
             compatible_checksum: row.compatible_checksum,
             bit_count: row.bit_count,
             raw_bits: row.raw_bits,
-            value_i64: row.value_i64,
-            value_f64: row.value_f64,
-            value_bool: row.value_bool,
-            value_str: row.value_str,
+            value: row.value,
         });
         if self.checkpoint_block_scope.is_some() {
             if let Some(block) = self.records.checkpoint_blocks.last_mut() {
@@ -733,10 +745,7 @@ struct FieldValues {
     compatible_checksum: Option<u32>,
     bit_count: u32,
     raw_bits: Option<SmallVec<[u8; 16]>>,
-    value_i64: Option<i64>,
-    value_f64: Option<f64>,
-    value_bool: Option<bool>,
-    value_str: Option<String>,
+    value: FieldValue,
 }
 
 /// The group path a sink starts with: one process-wide empty `Arc`, not an

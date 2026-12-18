@@ -18,7 +18,7 @@
   "actor_closes": 1799,
   "partial_rows": 0,
   "partial_bits": 0,
-  "fields_emitted": 1296660,
+  "fields_emitted": 1297088,
   "rpcs_emitted": 342990,
   "sink_actor_opens": 2028,
   "sink_actor_closes": 1799,
@@ -58,8 +58,12 @@
   "route_children_active_blinds": 0,
   "route_children_projectile_path": 0,
   "route_children_focus_projectiles": 0,
+  "route_children_visible_character_overrides": 215,
+  "route_children_auth_using_characters": 46,
+  "route_children_spawned_attributes": 167,
   "tracked_rewards_opaque_empty_variants": 7,
   "active_blinds_empty_trailers": 0,
+  "visible_character_overrides_empty_trailers": 5,
   "focus_projectiles_empty_trailers": 0,
   "focus_projectiles_declaration_refusals": 0,
   "rpc_param_walks": 113215,
@@ -72,10 +76,10 @@
   "cnc_bruteforce_payloads_unwalked": 0,
   "rep_layout_cnc_tails_decoded": 218,
   "rep_layout_cnc_tails_preserved": 114,
-  "overlay_decoded_ok": 825132,
+  "overlay_decoded_ok": 831661,
   "overlay_decode_errors": 0,
-  "overlay_raw_skip": 24747,
-  "overlay_not_in_table": 137867,
+  "overlay_raw_skip": 24107,
+  "overlay_not_in_table": 131978,
   "overlay_no_field_name": 1249,
   "overlay_rows_offered": 988995,
   "effect_blobs_decoded": 61617,
@@ -95,7 +99,7 @@
   "cp_frame_external_data_bytes": 0,
   "cp_frame_game_specific_bytes": 0,
   "cp_frame_non_finite_times": 0,
-  "cp_field_rows": 352089,
+  "cp_field_rows": 352403,
   "cp_actor_rows_written": 3014,
   "cp_net_guid_rows_written": 74270,
   "cp_block_rows_written": 22247,
@@ -104,7 +108,7 @@
   "cp_export_field_rows_written": 49314,
   "cp_struct_blobs_decoded": 205,
   "cp_struct_blobs_failed": 0,
-  "cp_fields_emitted": 352089,
+  "cp_fields_emitted": 352403,
   "cp_rpcs_emitted": 170,
   "cp_sink_actor_opens": 3014,
   "cp_sink_actor_closes": 0,
@@ -119,9 +123,13 @@
   "cp_route_children_active_blinds": 0,
   "cp_route_children_projectile_path": 0,
   "cp_route_children_focus_projectiles": 0,
+  "cp_route_children_visible_character_overrides": 0,
+  "cp_route_children_auth_using_characters": 0,
+  "cp_route_children_spawned_attributes": 314,
   "cp_rpc_param_walks": 0,
   "cp_tracked_rewards_opaque_empty_variants": 0,
   "cp_active_blinds_empty_trailers": 0,
+  "cp_visible_character_overrides_empty_trailers": 0,
   "cp_focus_projectiles_empty_trailers": 0,
   "cp_focus_projectiles_declaration_refusals": 0,
   "cp_movement_component_streams": 0,
@@ -142,9 +150,9 @@
  },
  "parquet": {
   "fields": {
-   "rows": 1296660,
-   "bytes": 12696596,
-   "sha256": "4fb14a4da1465786e0f693f0449f09bf2b66e43f6e6a047cc50200ce67920c7e"
+   "rows": 1297088,
+   "bytes": 12687283,
+   "sha256": "e4c064d7f351c5d5efb9d3b3f69bfb4e329511fac5357b40cab7181f6b8588e4"
   },
   "movement": {
    "rows": 1844147,
@@ -172,9 +180,9 @@
    "sha256": "8945eaca3d7e4f22c6fec2835b867f06e9023e14651d22874e1512fd11181d6d"
   },
   "checkpoint_fields": {
-   "rows": 352089,
-   "bytes": 1194095,
-   "sha256": "23edad263a4227fc2e3b6c0921b645be921531af14bccb6f60b7ffda7118f58c"
+   "rows": 352403,
+   "bytes": 1218743,
+   "sha256": "980ef71d6c9f3ea160b1cffce84dadd3bff92778ab8e47c4c33e2bee1e6ee174"
   },
   "checkpoint_actors": {
    "rows": 3014,
@@ -188,8 +196,8 @@
   },
   "checkpoint_blocks": {
    "rows": 22247,
-   "bytes": 112649,
-   "sha256": "006c95ecb8dce921fe8b4961acd9b8de180c7dbec92e114417d60f8e94aa6e48"
+   "bytes": 112827,
+   "sha256": "d0f97b055cd2edc875ab7f23a0a88f3681f094d380687f397edd5e04368e5fbf"
   },
   "checkpoint_guid_entries": {
    "rows": 74270,

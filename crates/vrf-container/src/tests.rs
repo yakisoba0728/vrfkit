@@ -216,6 +216,62 @@ fn header_skip_field_starts_at_12_06() {
 }
 
 #[test]
+fn header_keeps_the_valorant_extension_as_bytes_and_as_text_when_it_is_one_string() {
+    let branch = "++Ares-Core+release-12.10";
+    // (wire bytes after the u32 count, raw kept, text)
+    let cases: [(&[u8], &[u8], Option<&str>); 6] = [
+        // The measured shape: "19" and its terminating NUL.
+        (&[3, 0, 0, 0, b'1', b'9', 0], b"19\0", Some("19")),
+        (&[1, 0, 0, 0, 0], &[0], Some("")),
+        // Declared empty: kept as zero bytes, not a string.
+        (&[0, 0, 0, 0], &[], None),
+        // No terminator, an interior NUL, and invalid UTF-8 stay bytes.
+        (&[2, 0, 0, 0, b'1', b'9'], b"19", None),
+        (&[3, 0, 0, 0, b'1', 0, 0], &[b'1', 0, 0], None),
+        (&[2, 0, 0, 0, 0xFF, 0], &[0xFF, 0], None),
+    ];
+    for (skip, raw, text) in cases {
+        let payload = header_payload_for_branch(branch, 3, skip);
+        let header = header::parse_replay_header(&payload).unwrap();
+        assert_eq!(
+            header.valorant_header_extension_raw.as_deref(),
+            Some(raw),
+            "{skip:?}"
+        );
+        assert_eq!(
+            header.valorant_header_extension.as_deref(),
+            text,
+            "{skip:?}"
+        );
+    }
+}
+
+#[test]
+fn header_legacy_layout_has_no_extension_to_keep() {
+    let payload = header_payload_for_branch("++Ares-Core+release-12.05", 3, &[]);
+    let header = header::parse_replay_header(&payload).unwrap();
+    assert_eq!(header.valorant_header_extension_raw, None);
+    assert_eq!(header.valorant_header_extension, None);
+}
+
+#[test]
+fn header_keeps_every_custom_version_entry_in_wire_order() {
+    let mut payload = header_payload_for_branch("++Ares-Core+release-12.10", 2, &[0, 0, 0, 0]);
+    // Entries start after magic(4), version(4) and count(4).
+    payload[12..16].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+    payload[16..20].copy_from_slice(&2u32.to_le_bytes());
+    payload[20..24].copy_from_slice(&3u32.to_le_bytes());
+    payload[24..28].copy_from_slice(&4u32.to_le_bytes());
+    payload[28..32].copy_from_slice(&(-7i32).to_le_bytes());
+    payload[32 + 16..32 + 20].copy_from_slice(&32i32.to_le_bytes());
+    let header = header::parse_replay_header(&payload).unwrap();
+    assert_eq!(
+        header.custom_versions,
+        vec![([0xAABB_CCDD, 2, 3, 4], -7), ([0; 4], 32)]
+    );
+}
+
+#[test]
 fn header_bad_network_magic_rejected() {
     let mut payload = header_payload();
     payload[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());

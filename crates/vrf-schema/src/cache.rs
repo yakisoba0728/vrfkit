@@ -3,6 +3,8 @@
 //! replay. The bare-name resolvers over the leaf index live in `resolve`; this
 //! module is the storage and the direct lookups.
 
+use std::sync::Arc;
+
 use crate::error::{Result, SchemaError};
 use crate::export::{NetFieldExport, NetFieldExportGroup};
 use crate::guid::{NetGuidEntry, NetworkGuid};
@@ -57,7 +59,9 @@ impl SchemaLimits {
 
 /// A registered NetGUID: its path and its outer GUID, if any.
 struct GuidEntry {
-    path: Box<str>,
+    /// Shared, so a consumer that keeps the path (a checkpoint block row) takes
+    /// a reference count rather than a copy.
+    path: Arc<str>,
     outer: Option<NetworkGuid>,
 }
 
@@ -432,7 +436,7 @@ impl NetGuidCache {
             }
         }
         let entry = GuidEntry {
-            path: path.into().into_boxed_str(),
+            path: Arc::from(path.into()),
             outer,
         };
         let replaced = self.guids.insert(net_guid, entry).is_some();
@@ -448,6 +452,15 @@ impl NetGuidCache {
     #[must_use]
     pub fn get_path_by_guid(&self, net_guid: u32) -> Option<&str> {
         self.guids.get(&net_guid).map(|entry| &*entry.path)
+    }
+
+    /// [`Self::get_path_by_guid`] as the cache's own shared allocation: a
+    /// reference-count bump, no copy of the text.
+    #[must_use]
+    pub fn get_path_arc_by_guid(&self, net_guid: u32) -> Option<Arc<str>> {
+        self.guids
+            .get(&net_guid)
+            .map(|entry| Arc::clone(&entry.path))
     }
 
     /// Get the outer (containing) NetGUID for a given NetGUID.
@@ -475,6 +488,13 @@ impl NetGuidCache {
     pub fn get_outer_path(&self, net_guid: u32) -> Option<&str> {
         let outer = self.get_outer_guid(net_guid)?;
         self.get_path_by_guid(outer.0)
+    }
+
+    /// [`Self::get_outer_path`] as the cache's own shared allocation.
+    #[must_use]
+    pub fn get_outer_path_arc(&self, net_guid: u32) -> Option<Arc<str>> {
+        let outer = self.get_outer_guid(net_guid)?;
+        self.get_path_arc_by_guid(outer.0)
     }
 
     /// A gameplay-tag name by network index: the `NetworkGameplayTagNodeIndex`

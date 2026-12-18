@@ -10,24 +10,34 @@ use crate::error::FrameError;
 /// Cap on a level name's FString.
 const MAX_FSTRING_BYTES: i64 = 1024 * 1024;
 
-/// StreamingLevelFixes: level names, compact or verbose.
+/// StreamingLevelFixes: level names, compact or verbose. When `names` is
+/// given, each entry's level name (the compact form's only string, the verbose
+/// form's `packageName`) is pushed to it; the walk that does not want them
+/// passes `None` and pays nothing for them.
 pub(crate) fn read_streaming_level_fixes(
     reader: &mut BitReader<'_>,
     has_streaming_fixes: bool,
+    mut names: Option<&mut Vec<String>>,
 ) -> Result<(), FrameError> {
     let num_levels = reader.read_int_packed()?;
 
     if has_streaming_fixes {
         // Compact form: FString names, then a u64 externalOffset.
         for _ in 0..num_levels {
-            let _ = reader.read_fstring(MAX_FSTRING_BYTES)?;
+            let name = reader.read_fstring(MAX_FSTRING_BYTES)?;
+            if let Some(names) = names.as_deref_mut() {
+                names.push(name);
+            }
         }
         let _ = reader.read_u64()?;
     } else {
         // Verbose form, which no measured replay takes: packageName,
         // packageNameToLoad and a 40-byte FTransform (10 f32) per entry.
         for _ in 0..num_levels {
-            let _ = reader.read_fstring(MAX_FSTRING_BYTES)?;
+            let name = reader.read_fstring(MAX_FSTRING_BYTES)?;
+            if let Some(names) = names.as_deref_mut() {
+                names.push(name);
+            }
             let _ = reader.read_fstring(MAX_FSTRING_BYTES)?;
             reader.skip_bits(40 * 8)?;
         }

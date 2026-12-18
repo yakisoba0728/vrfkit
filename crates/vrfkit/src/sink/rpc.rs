@@ -13,12 +13,14 @@ use vrf_decode::{
     LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
     LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     apply_overlay_resolved, decode_effect_blob_json, decode_struct_array,
-    decode_struct_array_exact,
+    decode_struct_array_exact, resolve_overlay,
 };
 use vrf_schema::NetGuidCache;
 
+use vrf_export::FieldValue;
+
 use super::intern::put;
-use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute};
+use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 
 /// The map-click and projectile-path RPCs whose array parameters are expanded.
 const MAP_CLICK_FUNCTION: &str = "MulticastRespondToValidMapClick";
@@ -212,23 +214,44 @@ impl ExportSink<'_> {
 
             // "Function.Param", or "Function._h{N}" unnamed: a dot, because group
             // paths already use ':' and downstream splits on the first '.'.
-            let (full_field_name, route) = match (param_name, param_names.as_mut()) {
+            // `param_name`, not the qualified text, keys the overlay: the
+            // synthesized `{func}._h{N}` is no wire-declared name, and passed as
+            // one it would trip `resolve_in_group`'s conflict guard against its
+            // own placeholder, refusing the handle fallback that guard exists
+            // to allow.
+            let (full_field_name, route, resolution) = match (param_name, param_names.as_mut()) {
                 (Some(pn), Some(entry)) => {
-                    entry.param(names, param_handle, func_name, pn, param_checksum)
+                    let plan = entry.param(names, param_handle, func_name, pn, param_checksum);
+                    (plan.qualified, plan.route, plan.overlay)
                 }
-                _ => (
-                    names.intern_fmt(|out| match param_name {
-                        Some(pn) => put(out, format_args!("{func_name}.{pn}")),
-                        None => put(out, format_args!("{func_name}._h{param_handle}")),
-                    }),
-                    ParamRoute::classify(
-                        func_name,
-                        param_name,
-                        param_handle,
-                        param_checksum,
-                        param_group_path_ref,
-                    ),
-                ),
+                _ => {
+                    let overlay_path = param_group_path_ref.unwrap_or(&self.current_group_path);
+                    let group_state = match param_names.as_ref() {
+                        Some(entry) => entry.hash(),
+                        None => self.current_group_hash,
+                    };
+                    (
+                        names.intern_fmt(|out| match param_name {
+                            Some(pn) => put(out, format_args!("{func_name}.{pn}")),
+                            None => put(out, format_args!("{func_name}._h{param_handle}")),
+                        }),
+                        ParamRoute::classify(
+                            func_name,
+                            param_name,
+                            param_handle,
+                            param_checksum,
+                            param_group_path_ref,
+                        ),
+                        resolve_overlay(
+                            &TABLE,
+                            overlay_path,
+                            group_state,
+                            param_name,
+                            param_handle,
+                            param_checksum,
+                        ),
+                    )
+                }
             };
 
             let raw_bits = copy_raw_bits(sub, payload_bits);
@@ -236,24 +259,6 @@ impl ExportSink<'_> {
             // The overlay keys on the parameter group; only the
             // `current_group_path` fallback has a cached hash.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
-            let group_state = match param_names.as_ref() {
-                Some(entry) => entry.hash(),
-                None => self.current_group_hash,
-            };
-            // `param_name`, not `full_field_name`: the synthesized `{func}._h{N}`
-            // is no wire-declared name, and passed as one it would trip
-            // `resolve_in_group`'s conflict guard against its own placeholder,
-            // refusing the handle fallback that guard exists to allow.
-            let resolution = self.channel_state.field_names.resolve_overlay(
-                self.cache,
-                param_group_path
-                    .as_ref()
-                    .unwrap_or(&self.current_group_path),
-                group_state,
-                param_name,
-                param_handle,
-                param_checksum,
-            );
             let (value_i64, value_f64, value_bool, mut value_str) = apply_overlay_resolved(
                 resolution,
                 overlay_group,
@@ -371,10 +376,7 @@ impl ExportSink<'_> {
                 compatible_checksum: param_checksum,
                 bit_count: payload_bits,
                 raw_bits,
-                value_i64,
-                value_f64,
-                value_bool,
-                value_str,
+                value: FieldValue::from_columns((value_i64, value_f64, value_bool, value_str)),
             });
 
             emitted_any = true;
@@ -872,10 +874,10 @@ mod tests {
                     .unwrap()
                     .ends_with(".LifeChangeEvents")
             );
-            assert_eq!(children[0].value_i64, Some(4628));
-            assert_eq!(children[1].value_f64, Some(75.0));
-            assert_eq!(children[2].value_f64, Some(-25.0));
-            assert_eq!(children[3].value_bool, Some(true));
+            assert_eq!(children[0].value_i64(), Some(4628));
+            assert_eq!(children[1].value_f64(), Some(75.0));
+            assert_eq!(children[2].value_f64(), Some(-25.0));
+            assert_eq!(children[3].value_bool(), Some(true));
             for (child, member) in children.iter().zip([
                 "ChangedComponent",
                 "LifeResult",

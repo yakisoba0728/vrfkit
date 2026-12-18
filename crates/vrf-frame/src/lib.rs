@@ -10,7 +10,7 @@
 //! length, the bytes and a null):
 //!
 //! ```text
-//! currentLevelIndex   : i32 (ignored)
+//! currentLevelIndex   : i32 (ignored by `walk_demo_frames`; `FrameMeta` keeps it)
 //! timeSeconds         : f32 (the frame time)
 //! ExportData          : numLayoutCmdExports : IntPacked -> ReadNetFieldExports
 //!                       numExportGuids      : IntPacked -> ReadExportGuids
@@ -21,7 +21,8 @@
 //!                       netGuid : IntPacked, ceil(numBits / 8) bytes
 //! GameSpecificFrameData (flag set): skipExternalOffset : u64, that many bytes
 //! packets             : until packetSize is 0:
-//!                       seenLevelIndex : IntPacked (HasStreamingFixes; ignored)
+//!                       seenLevelIndex : IntPacked (HasStreamingFixes; ignored
+//!                       by `walk_demo_frames`, kept by `walk_frames_detailed`)
 //!                       packetSize : i32 (negative -> error), packetSize bytes
 //! ```
 //!
@@ -114,6 +115,42 @@ pub struct FrameWalk {
     pub non_finite_times: u32,
 }
 
+/// What a DemoFrame carries besides its packets, exactly as the wire has it:
+/// the fields [`walk_demo_frames`] reads and drops. Handed to
+/// [`walk_frames_detailed`]'s callback by reference, one per frame, reused
+/// across frames (clone what outlives the call). `#[non_exhaustive]`, like
+/// [`FrameWalk`].
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct FrameMeta {
+    /// 0-based position of the frame in the chunk.
+    pub frame_index: u32,
+    /// `currentLevelIndex`, verbatim.
+    pub current_level_index: i32,
+    /// `timeSeconds`, verbatim: NaN and infinities survive here, where
+    /// `time_ms` has to say 0.
+    pub time_seconds: f32,
+    /// The packets' `time_ms`: `time_seconds` rounded to milliseconds (0 when
+    /// not finite; see [`FrameWalk::non_finite_times`]).
+    pub time_ms: u32,
+    /// The StreamingLevelFixes section's level names, in wire order (a
+    /// verbose-form entry contributes its `packageName`). Empty when the frame
+    /// names none, which is nearly every frame.
+    pub streaming_levels: Vec<String>,
+}
+
+/// A packet with the frame-level fields [`walk_frames_detailed`] keeps.
+#[derive(Debug, Clone)]
+pub struct DetailedPacket<'a> {
+    /// The packet as [`walk_demo_frames`] yields it.
+    pub packet: DemoPacket<'a>,
+    /// The packet's `seenLevelIndex`; `None` when the header flags do not set
+    /// `HasStreamingFixes` (the wire has no such field then; absent, not 0).
+    pub seen_level_index: Option<u32>,
+    /// The enclosing frame.
+    pub frame: &'a FrameMeta,
+}
+
 /// [`walk_demo_frames`] returning only `(packets, frames)`, for callers of the
 /// published function.
 pub fn iter_demo_frames(
@@ -133,11 +170,56 @@ pub fn iter_demo_frames(
 /// `on_packet` gets the frame's time, the packet's bytes (a slice of `data`)
 /// and the cache as of that packet's wire position; a mutation it makes is
 /// visible to the next packet before a later frame's ExportData.
+///
+/// [`walk_frames_detailed`] is the same walk that also keeps what this one
+/// reads and drops.
 pub fn walk_demo_frames(
     data: &[u8],
     flags: u32,
     cache: &mut NetGuidCache,
     mut on_packet: impl FnMut(DemoPacket<'_>, &mut NetGuidCache),
+) -> Result<FrameWalk, FrameError> {
+    walk::<false>(data, flags, cache, |packet, _, _, cache| {
+        on_packet(packet, cache);
+    })
+}
+
+/// [`walk_demo_frames`] that also hands the callback each frame's
+/// [`FrameMeta`] (exact `timeSeconds`, `currentLevelIndex`, the streaming
+/// level names) and each packet's `seenLevelIndex`. The walk, its errors, its
+/// returned tallies and the order of cache mutations are the same; only the
+/// extra reads are kept.
+pub fn walk_frames_detailed(
+    data: &[u8],
+    flags: u32,
+    cache: &mut NetGuidCache,
+    mut on_packet: impl FnMut(DetailedPacket<'_>, &mut NetGuidCache),
+) -> Result<FrameWalk, FrameError> {
+    walk::<true>(
+        data,
+        flags,
+        cache,
+        |packet, frame, seen_level_index, cache| {
+            on_packet(
+                DetailedPacket {
+                    packet,
+                    seen_level_index,
+                    frame,
+                },
+                cache,
+            );
+        },
+    )
+}
+
+/// The one walk. `DETAIL` only decides whether level names are collected
+/// (they cost a `String` each); the scalars are always filled, as they are
+/// copies of what was just read.
+fn walk<const DETAIL: bool>(
+    data: &[u8],
+    flags: u32,
+    cache: &mut NetGuidCache,
+    mut on_packet: impl FnMut(DemoPacket<'_>, &FrameMeta, Option<u32>, &mut NetGuidCache),
 ) -> Result<FrameWalk, FrameError> {
     let has_streaming_fixes = (flags & FLAG_HAS_STREAMING_FIXES) != 0;
     let has_game_specific = (flags & FLAG_GAME_SPECIFIC_FRAME_DATA) != 0;
@@ -147,11 +229,14 @@ pub fn walk_demo_frames(
     let mut frame_count: u32 = 0;
     let mut skipped = FrameSkips::default();
     let mut non_finite_times: u32 = 0;
+    let mut meta = FrameMeta::default();
 
     while !reader.at_end() {
+        meta.frame_index = frame_count;
         frame_count += 1;
-        let _current_level_index = reader.read_i32()?;
+        meta.current_level_index = reader.read_i32()?;
         let time_seconds = reader.read_f32()?;
+        meta.time_seconds = time_seconds;
         // The consumer bundle's rule: `seconds * 1000` in f64, rounded half away
         // from zero. Outside u32 ms after rounding is refused, not saturated
         // (-1.0 s would read as the first frame); non-finite is 0 ms, counted.
@@ -167,11 +252,17 @@ pub fn walk_demo_frames(
             non_finite_times += 1;
             0
         };
+        meta.time_ms = time_ms;
 
         // ExportData into `cache`; its per-frame counts reach no counter.
         let _ = vrf_schema::read_net_field_exports(&mut reader, cache)?;
         let _ = vrf_schema::read_export_guids(&mut reader, cache)?;
-        read_streaming_level_fixes(&mut reader, has_streaming_fixes)?;
+        meta.streaming_levels.clear();
+        read_streaming_level_fixes(
+            &mut reader,
+            has_streaming_fixes,
+            DETAIL.then_some(&mut meta.streaming_levels),
+        )?;
 
         let (blobs, bytes) = read_external_data(&mut reader)?;
         skipped.external_data_blobs += blobs;
@@ -181,9 +272,11 @@ pub fn walk_demo_frames(
             read_game_specific_frame_data(&mut reader, has_game_specific)?;
 
         loop {
-            if has_streaming_fixes {
-                let _seen_level_index = reader.read_int_packed()?;
-            }
+            let seen_level_index = if has_streaming_fixes {
+                Some(reader.read_int_packed()?)
+            } else {
+                None
+            };
 
             let packet_size = reader.read_i32()?;
             if packet_size == 0 {
@@ -221,6 +314,8 @@ pub fn walk_demo_frames(
                     packet_index,
                     data: packet_data,
                 },
+                &meta,
+                seen_level_index,
                 cache,
             );
             packet_index += 1;
@@ -488,6 +583,164 @@ mod tests {
         .unwrap();
         assert_eq!(count, 0);
         assert_eq!(frame_count, 0);
+    }
+
+    /// One frame with nothing but what `walk_frames_detailed` keeps: the
+    /// level index, `levels` (compact form when `streaming`), and packets
+    /// `(seenLevelIndex, bytes)`; the index is written only when `streaming`.
+    fn detailed_frame(
+        streaming: bool,
+        level_index: i32,
+        time_secs: f32,
+        levels: &[&str],
+        packets: &[(u32, &[u8])],
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&level_index.to_le_bytes());
+        data.extend_from_slice(&time_secs.to_le_bytes());
+        data.extend_from_slice(&[0, 0]); // no layout exports, no export GUIDs
+        add_int_packed(&mut data, levels.len() as u32);
+        if streaming {
+            for level in levels {
+                data.extend_from_slice(&((level.len() + 1) as i32).to_le_bytes());
+                data.extend_from_slice(level.as_bytes());
+                data.push(0);
+            }
+            data.extend_from_slice(&0u64.to_le_bytes()); // externalOffset
+        } else {
+            assert!(levels.is_empty(), "the verbose form is not built here");
+        }
+        data.push(0); // ExternalData terminator
+        for &(seen, bytes) in packets.iter().chain([&(0, &[][..])]) {
+            if streaming {
+                add_int_packed(&mut data, seen);
+            }
+            data.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            data.extend_from_slice(bytes);
+        }
+        data
+    }
+
+    #[test]
+    fn the_detailed_walk_keeps_what_the_plain_walk_drops() {
+        let flags = FLAG_HAS_STREAMING_FIXES;
+        let mut data = detailed_frame(true, 3, 1.5, &["/Game/Maps/A"], &[(2, &[1]), (5, &[2, 2])]);
+        data.extend(detailed_frame(true, -1, f32::NAN, &[], &[(0, &[3])]));
+        data.extend(detailed_frame(true, 7, 2.0, &["L1", "L2"], &[(9, &[4])]));
+
+        let mut seen = Vec::new();
+        let walk = walk_frames_detailed(&data, flags, &mut NetGuidCache::new(), |p, _| {
+            seen.push((
+                p.frame.frame_index,
+                p.frame.current_level_index,
+                p.frame.time_seconds.to_bits(),
+                p.frame.time_ms,
+                p.frame.streaming_levels.clone(),
+                p.seen_level_index,
+                p.packet.packet_index,
+                p.packet.data.to_vec(),
+            ));
+        })
+        .unwrap();
+
+        let level = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                (
+                    0,
+                    3,
+                    1.5f32.to_bits(),
+                    1500,
+                    level(&["/Game/Maps/A"]),
+                    Some(2),
+                    0,
+                    vec![1]
+                ),
+                (
+                    0,
+                    3,
+                    1.5f32.to_bits(),
+                    1500,
+                    level(&["/Game/Maps/A"]),
+                    Some(5),
+                    1,
+                    vec![2, 2]
+                ),
+                // NaN survives in `time_seconds`; `time_ms` says 0 and the
+                // walk counts it. The level list is this frame's, not stale.
+                (
+                    1,
+                    -1,
+                    f32::NAN.to_bits(),
+                    0,
+                    level(&[]),
+                    Some(0),
+                    2,
+                    vec![3]
+                ),
+                (
+                    2,
+                    7,
+                    2.0f32.to_bits(),
+                    2000,
+                    level(&["L1", "L2"]),
+                    Some(9),
+                    3,
+                    vec![4]
+                ),
+            ]
+        );
+        assert_eq!(
+            (walk.packets, walk.frames, walk.non_finite_times),
+            (4, 3, 1)
+        );
+    }
+
+    /// Both walks are one walk: same packets, same tallies, same errors.
+    #[test]
+    fn the_plain_and_detailed_walks_agree() {
+        let flags = FLAG_HAS_STREAMING_FIXES;
+        let mut data = detailed_frame(true, 3, 1.5, &["X"], &[(2, &[1]), (5, &[2, 2])]);
+        data.extend(detailed_frame(true, 0, 4.25, &[], &[(1, &[9])]));
+        let mut plain = Vec::new();
+        let plain_walk = walk_demo_frames(&data, flags, &mut NetGuidCache::new(), |p, _| {
+            plain.push((p.time_ms, p.packet_index, p.data.to_vec()));
+        })
+        .unwrap();
+        let mut detailed = Vec::new();
+        let detailed_walk = walk_frames_detailed(&data, flags, &mut NetGuidCache::new(), |p, _| {
+            detailed.push((
+                p.packet.time_ms,
+                p.packet.packet_index,
+                p.packet.data.to_vec(),
+            ));
+        })
+        .unwrap();
+        assert_eq!(plain, detailed);
+        assert_eq!(plain_walk, detailed_walk);
+
+        // A truncated chunk fails the same way in both.
+        let cut = &data[..data.len() - 3];
+        let plain_err = walk_demo_frames(cut, flags, &mut NetGuidCache::new(), |_, _| {});
+        let detailed_err = walk_frames_detailed(cut, flags, &mut NetGuidCache::new(), |_, _| {});
+        assert_eq!(
+            plain_err.unwrap_err().to_string(),
+            detailed_err.unwrap_err().to_string()
+        );
+    }
+
+    /// Without HasStreamingFixes the wire has no `seenLevelIndex`: absent,
+    /// never 0.
+    #[test]
+    fn seen_level_index_is_absent_without_streaming_fixes() {
+        let data = detailed_frame(false, 4, 1.0, &[], &[(0, &[1]), (0, &[2])]);
+        let mut seen = Vec::new();
+        walk_frames_detailed(&data, 0, &mut NetGuidCache::new(), |p, _| {
+            seen.push((p.seen_level_index, p.frame.current_level_index));
+        })
+        .unwrap();
+        assert_eq!(seen, [(None, 4), (None, 4)]);
     }
 
     #[test]

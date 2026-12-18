@@ -1,10 +1,14 @@
-//! `inspect` subcommand -- print replay info, header, and chunk summary.
+//! `inspect` subcommand -- print replay info, header, and chunk summary: as
+//! text (the default, whose lines scripts read) or, with `--json`, as one JSON
+//! document carrying every header and info field the container parses.
 
+use std::fmt::Write;
 use std::path::Path;
 
-use vrf_container::ChunkType;
+use vrf_container::{ChunkType, Preamble};
 
 use crate::error::CliError;
+use crate::json::{Object, push_json_string_ascii};
 use crate::reader_input::FileInput;
 
 fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
@@ -15,9 +19,45 @@ fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
     }
 }
 
-pub fn run(path: &str, redact_identifiers: bool) -> Result<(), CliError> {
+/// Chunk counts from the chunk headers alone: no payload is read.
+#[derive(Default)]
+struct ChunkCounts {
+    replay_data: u32,
+    replay_data_bytes: u64,
+    checkpoint: u32,
+    event: u32,
+    unknown: u32,
+    header: u32,
+}
+
+fn count_chunks(input: FileInput) -> Result<ChunkCounts, CliError> {
+    let mut counts = ChunkCounts::default();
+    input.for_each_header(&mut |kind, size| match kind {
+        ChunkType::ReplayData => {
+            counts.replay_data += 1;
+            counts.replay_data_bytes += size as u64;
+        }
+        ChunkType::Checkpoint => counts.checkpoint += 1,
+        ChunkType::Event => counts.event += 1,
+        ChunkType::Unknown(_) => counts.unknown += 1,
+        // After the one preamble read: no reader reads these.
+        ChunkType::Header => counts.header += 1,
+    })?;
+    Ok(counts)
+}
+
+pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliError> {
     // The preamble and each chunk header are read from the file; no payload is.
     let (preamble, input) = FileInput::open(Path::new(path))?;
+    let file_size = input.len();
+    if json {
+        let counts = count_chunks(input)?;
+        print!(
+            "{}",
+            inspect_json(&preamble, file_size, &counts, redact_identifiers)
+        );
+        return Ok(());
+    }
 
     let info = &preamble.info;
     let header = &preamble.header;
@@ -63,24 +103,11 @@ pub fn run(path: &str, redact_identifiers: bool) -> Result<(), CliError> {
 
     println!();
     println!("=== Chunks ===");
-    let mut replay_data_count = 0u32;
-    let mut checkpoint_count = 0u32;
-    let mut event_count = 0u32;
-    let mut unknown_count = 0u32;
-    let mut header_count = 0u32;
-    let mut total_replay_data_bytes: u64 = 0;
-
-    input.for_each_header(&mut |kind, size| match kind {
-        ChunkType::ReplayData => {
-            replay_data_count += 1;
-            total_replay_data_bytes += size as u64;
-        }
-        ChunkType::Checkpoint => checkpoint_count += 1,
-        ChunkType::Event => event_count += 1,
-        ChunkType::Unknown(_) => unknown_count += 1,
-        // After the one preamble read: no reader reads these.
-        ChunkType::Header => header_count += 1,
-    })?;
+    let counts = count_chunks(input)?;
+    let (replay_data_count, total_replay_data_bytes) =
+        (counts.replay_data, counts.replay_data_bytes);
+    let (checkpoint_count, event_count) = (counts.checkpoint, counts.event);
+    let (unknown_count, header_count) = (counts.unknown, counts.header);
 
     println!("  ReplayData:   {replay_data_count:>6} chunks ({total_replay_data_bytes} bytes)");
     println!("  Checkpoint:   {checkpoint_count:>6} chunks");
@@ -90,6 +117,161 @@ pub fn run(path: &str, redact_identifiers: bool) -> Result<(), CliError> {
     println!("  Header (extra):{header_count:>5} chunks");
 
     Ok(())
+}
+
+/// `bytes` as lowercase hex, two digits each.
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn push_option_string(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(text) => push_json_string_ascii(out, text),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_custom_versions(object: &mut Object<'_>, versions: &[([u32; 4], i32)]) {
+    object.array("custom_versions", versions, |out, _, (guid, version)| {
+        let _ = write!(
+            out,
+            "{{ \"guid\": [{}, {}, {}, {}], \"version\": {version} }}",
+            guid[0], guid[1], guid[2], guid[3]
+        );
+    });
+}
+
+/// Every header and info field as one JSON document. `friendly_name` is the
+/// only identifier the text output redacts; it is redacted the same way here
+/// (`null`, never a placeholder that reads as a name). The game-specific data
+/// entries are match rosters: only their byte lengths are listed.
+fn inspect_json(
+    preamble: &Preamble,
+    file_size: u64,
+    counts: &ChunkCounts,
+    redact_identifiers: bool,
+) -> String {
+    let (info, header) = (&preamble.info, &preamble.header);
+    let ver = &header.replay_version;
+    let mut text = String::with_capacity(4096);
+    let mut doc = Object::begin(&mut text, 0);
+    doc.add("file_size_bytes", file_size);
+    doc.object("replay_info", |info_object| {
+        let mut friendly = String::new();
+        push_option_string(
+            &mut friendly,
+            (!redact_identifiers).then_some(info.friendly_name.as_str()),
+        );
+        info_object
+            .add("length_in_ms", info.length_in_ms)
+            .add("network_version", info.network_version)
+            .add("changelist", info.changelist)
+            .add("friendly_name", friendly)
+            .add("is_live", info.is_live)
+            .add("timestamp_ticks", info.timestamp)
+            .add("compressed", info.compressed)
+            .add("encrypted", info.encrypted)
+            .add("encryption_key_bytes", info.encryption_key.len());
+        push_custom_versions(info_object, &info.custom_versions);
+    });
+    doc.object("header", |h| {
+        let mut branch = String::new();
+        push_json_string_ascii(&mut branch, &ver.branch);
+        let mut platform = String::new();
+        push_json_string_ascii(&mut platform, &header.platform);
+        h.add("network_version", header.network_version)
+            .add("network_checksum", header.network_checksum)
+            .add(
+                "engine_network_protocol_version",
+                header.engine_network_protocol_version,
+            )
+            .add(
+                "game_network_protocol_version",
+                header.game_network_protocol_version,
+            )
+            .add(
+                "guid",
+                format_args!(
+                    "[{}, {}, {}, {}]",
+                    header.guid[0], header.guid[1], header.guid[2], header.guid[3]
+                ),
+            )
+            .add(
+                "replay_version",
+                format_args!(
+                    "{{ \"major\": {}, \"minor\": {}, \"patch\": {}, \"changelist\": {}, \
+                     \"branch\": {branch} }}",
+                    ver.major, ver.minor, ver.patch, ver.changelist
+                ),
+            )
+            .add("ue4_version", header.ue4_version)
+            .add("ue5_version", header.ue5_version)
+            .add("package_version_license", header.package_version_license)
+            .add("flags", header.flags)
+            .add("platform", platform)
+            .add("build_config", header.build_config)
+            .add("build_target_type", header.build_target_type)
+            .add("trailing_bytes", header.trailing_bytes);
+        for (key, value) in [
+            ("min_record_hz", header.min_record_hz),
+            ("max_record_hz", header.max_record_hz),
+            ("frame_limit_in_ms", header.frame_limit_in_ms),
+            ("checkpoint_limit_in_ms", header.checkpoint_limit_in_ms),
+        ] {
+            // Not finite is not JSON: absent, as the manifest renders it.
+            if value.is_finite() {
+                h.add(key, value);
+            } else {
+                h.add(key, "null");
+            }
+        }
+        push_custom_versions(h, &header.custom_versions);
+        // Both forms of the 12.06+ extension: the text when it is exactly one
+        // NUL-terminated string, and the bytes always (null for the legacy layout, which
+        // has no extension).
+        let raw = header.valorant_header_extension_raw.as_deref();
+        let mut extension = String::new();
+        push_option_string(&mut extension, header.valorant_header_extension.as_deref());
+        let raw_hex = raw.map_or_else(|| "null".to_owned(), |bytes| format!("\"{}\"", hex(bytes)));
+        h.add("valorant_header_extension", extension)
+            .add("valorant_header_extension_hex", raw_hex);
+        h.array(
+            "level_names_and_times",
+            &header.level_names_and_times,
+            |out, _, (name, time)| {
+                out.push_str("{ \"name\": ");
+                push_json_string_ascii(out, name);
+                let _ = write!(out, ", \"time_ms\": {time} }}");
+            },
+        );
+        h.array(
+            "game_specific_data_lengths",
+            &header.game_specific_data,
+            |out, _, entry| {
+                let _ = write!(out, "{}", entry.len());
+            },
+        );
+    });
+    doc.object("chunks", |c| {
+        c.add(
+            "replay_data",
+            format_args!(
+                "{{ \"count\": {}, \"bytes\": {} }}",
+                counts.replay_data, counts.replay_data_bytes
+            ),
+        )
+        .add("checkpoint", counts.checkpoint)
+        .add("event", counts.event)
+        .add("unknown", counts.unknown)
+        .add("header_extra", counts.header);
+    });
+    doc.finish();
+    text.push('\n');
+    text
 }
 
 #[cfg(test)]

@@ -56,8 +56,8 @@ pub use error::ExportError;
 pub use record::{
     ActorRecord, CheckpointActorRecord, CheckpointBlockRecord, CheckpointExportFieldRecord,
     CheckpointExportGroupRecord, CheckpointFieldRecord, CheckpointGuidEntryRecord,
-    CheckpointIdentity, CheckpointNetGuidRecord, EventRecord, FieldRecord, MovementProvenance,
-    MovementRecord, MovementSource, NetGuidRecord, PartialRecord,
+    CheckpointIdentity, CheckpointNetGuidRecord, EventRecord, FieldRecord, FieldValue,
+    MovementProvenance, MovementRecord, MovementSource, NetGuidRecord, PartialRecord,
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
 #[cfg(feature = "checkpoint-context")]

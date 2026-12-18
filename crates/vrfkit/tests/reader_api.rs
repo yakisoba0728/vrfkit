@@ -127,10 +127,10 @@ fn records_and_native_events_preserve_raw_data_and_file_order() {
     assert_eq!(saved[0].packet_id, 0);
     assert_eq!(saved[0].bit_count, 7);
     assert_eq!(saved[0].raw_bits.as_deref(), Some(&[0x61][..]));
-    assert!(saved[0].value_i64.is_none());
-    assert!(saved[0].value_f64.is_none());
-    assert!(saved[0].value_bool.is_none());
-    assert!(saved[0].value_str.is_none());
+    assert!(saved[0].value_i64().is_none());
+    assert!(saved[0].value_f64().is_none());
+    assert!(saved[0].value_bool().is_none());
+    assert!(saved[0].value_str().is_none());
     assert_eq!(summary.field_rows, 1);
     assert_eq!(summary.actor_rows, 1);
     assert_eq!((summary.packets, summary.frames), (1, 1));
