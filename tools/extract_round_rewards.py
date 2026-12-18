@@ -32,7 +32,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from extract_rounds import parquet_cli
+from atomic_io import parquet_cli
 from player_identity import PLAYER_STATE_GROUPS
 from validate_type_evidence import Bits, fname
 from wire_bits import InputError, iter_selected, parse_array, text
@@ -207,6 +207,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 (row["raw_bits"], row["bit_count"])
 
     for key, value in child_status:
+        if value is None:
+            # A child row without its typed value is not a status of 0 or 1.
+            raise ValueError(f"child {key[4]} row at {key[2]} ms has no typed value")
         if key not in parent_status or parent_status[key] != int(value):
             problems.append(f"child {key[4]} row at {key[2]} ms differs from its parent leaf")
         else:

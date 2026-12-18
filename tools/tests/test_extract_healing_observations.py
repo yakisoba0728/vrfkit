@@ -1,4 +1,4 @@
-import contextlib, copy, io, json, struct
+import collections, contextlib, copy, io, json, struct, unittest
 import pyarrow as pa, pyarrow.parquet as pq
 
 from support import TempDirTestCase
@@ -450,3 +450,55 @@ class EarlierPawnTests(TempDirTestCase):
         self.assertEqual(recipient["subject"], "recipient")
         self.assertEqual(d["player_identity"]["non_final_spawned_character_pawns"], 1)
         self.assertEqual(d["counts"]["amount_validated"], 1)
+
+
+def linear_active_instance(rows, guid, event):
+    """The original per-observation whole-list scan, kept as the oracle."""
+    seq = rows.get(guid, [])
+    if any((b["time_ms"], b["packet_id"]) < (a["time_ms"], a["packet_id"]) for a, b in zip(seq, seq[1:])):
+        return None, "lifecycle_time_regression"
+    if len({(x["time_ms"], x["packet_id"]) for x in seq}) != len(seq):
+        return None, "ambiguous_actor_lifecycle"
+    if any(x["time_ms"] == event[0] for x in seq):
+        return None, "lifecycle_boundary_same_time"
+    prior = [x for x in seq if (x["time_ms"], x["packet_id"]) < event]
+    if not prior:
+        return None, "no_prior_actor_open"
+    active = None
+    for boundary in prior:
+        if boundary["event"] == "open":
+            if active is not None:
+                return None, "actor_reopened_without_unique_active_instance"
+            active = boundary
+        elif boundary["event"] == "close":
+            if active is None:
+                return None, "actor_close_without_open"
+            active = None
+    return (active, "active") if active is not None else (None, "actor_closed")
+
+
+class IndexedLifecycleTests(unittest.TestCase):
+    def test_indexed_lookup_equals_linear_scan(self):
+        import random
+        rng = random.Random(7)
+        seen = set()
+        for _ in range(500):
+            seq, time, packet = [], 0, 0
+            for ordinal in range(rng.randint(0, 6)):
+                time += rng.choice((1, 1, 2, 0, -1))
+                packet += rng.choice((1, 1, 0, -1, 2))
+                seq.append({"time_ms": time, "packet_id": packet, "_ordinal": ordinal,
+                            "event": rng.choice(("open", "close", "open", "close"))})
+            plain, indexed = {7: seq}, collections.defaultdict(tool._Lifecycle, {7: tool._Lifecycle(seq)})
+            for t in range(-1, 9):
+                for p in range(-1, 9):
+                    expected = linear_active_instance(plain, 7, (t, p))
+                    with self.subTest(seq=seq, event=(t, p)):
+                        self.assertEqual(tool.active_instance(indexed, 7, (t, p)), expected)
+                        self.assertEqual(tool.active_instance(plain, 7, (t, p)), expected)
+                        evidence = [x for x in seq if (x["time_ms"], x["packet_id"]) <= (t, p)]
+                        self.assertEqual(tool._evidence(indexed, 7, (t, p)), evidence)
+                        self.assertEqual(tool._evidence(plain, 7, (t, p)), evidence)
+                    seen.add(expected[1])
+        self.assertEqual(seen, set(tool.LIFECYCLE_STATUSES) - {"actor_closed"} | {"actor_closed"})
+        self.assertEqual(tool.active_instance({}, 1, (0, 0)), (None, "no_prior_actor_open"))

@@ -10,7 +10,12 @@ MAX_FIELDS = 128
 
 
 def read_parquet(path, **options):
-    """Materialize one Parquet file and close its input before returning."""
+    """Materialize one Parquet file and close its input before returning.
+
+    Reads on the calling thread unless `use_threads` says otherwise: the
+    default pool decodes row groups in parallel, and holding several at once
+    was 255-635 MB over a serial read on a 61 MB replay's export."""
+    options.setdefault("use_threads", False)
     with pa.OSFile(str(path), "rb") as source:
         return pq.read_table(source, pre_buffer=False, **options)
 
@@ -187,12 +192,18 @@ def weapon_theme(raw, width):
     return payload[:-1].decode("utf-8")
 
 
+def read_net_guids(export, *columns):
+    """`(net_guids, [each column's values])` of net_guids.parquet, one entry per
+    physical row and nothing deduplicated: the callers differ on what a repeated
+    GUID means."""
+    table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns])
+    return table.column("net_guid").to_pylist(), [table.column(c).to_pylist() for c in columns]
+
+
 def load_net_guids(export, *columns):
     """{net_guid: its `columns`' values, one value for one column} from
     net_guids.parquet. The writer emits each GUID once, so a repeat raises."""
-    table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns], use_threads=False)
-    guids = table.column("net_guid").to_pylist()
-    values = [table.column(column).to_pylist() for column in columns]
+    guids, values = read_net_guids(export, *columns)
     out = dict(zip(guids, values[0] if len(columns) == 1 else zip(*values)))
     if len(out) != len(guids):
         raise InputError("net_guids.parquet repeats a NetGUID")
@@ -204,13 +215,54 @@ def text(batch, name):
     return pc.cast(batch.column(name), pa.string())
 
 
-def iter_selected(path, columns, mask):
-    """(physical row ordinal, row) for each row of a Parquet file where
-    `mask(batch)` holds; the filter runs in Arrow, before any row dict."""
-    ordinal = 0
+def read_selected(path, columns, mask):
+    """{column: values} of the rows of a Parquet file where `mask(batch)`
+    holds, in physical order; the filter runs in Arrow, batch by batch, so only
+    selected rows are ever Python objects."""
+    out = {name: [] for name in columns}
     with pq.ParquetFile(path, pre_buffer=False) as source:
         for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
-            positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
-            for index, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
-                yield ordinal + index, row
-            ordinal += batch.num_rows
+            hits = batch.filter(pc.fill_null(mask(batch), False))
+            for name in columns:
+                out[name] += hits.column(name).to_pylist()
+    return out
+
+
+def _row_group_outside(group, index, low, high):
+    """True when a row group's min/max statistics prove that no value of column
+    `index` lies in [low, high). No statistics never prunes."""
+    stats = group.column(index).statistics
+    if stats is None or not stats.has_min_max:
+        return False
+    return (high is not None and stats.min >= high) or (low is not None and stats.max < low)
+
+
+def iter_selected(path, columns, mask, window=None):
+    """(physical row ordinal, row) for each row of a Parquet file where
+    `mask(batch)` holds; the filter runs in Arrow, before any row dict.
+
+    `window=(column, low, high)` skips every row group whose statistics prove
+    the column has no value in [low, high) (either bound may be None). The
+    caller's `mask` must already reject rows outside the window: the skip only
+    saves reading them, and ordinals still count the skipped rows."""
+    ordinal = 0
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        if window is None:
+            plan = [None]  # one stream over every row group
+        else:
+            index = source.schema_arrow.names.index(window[0])
+            plan = range(source.num_row_groups)
+        for group in plan:
+            options = {}
+            if group is not None:
+                meta = source.metadata.row_group(group)
+                if _row_group_outside(meta, index, window[1], window[2]):
+                    ordinal += meta.num_rows
+                    continue
+                options["row_groups"] = [group]
+            for batch in source.iter_batches(batch_size=65536, columns=columns,
+                                             use_threads=False, **options):
+                positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
+                for at, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
+                    yield ordinal + at, row
+                ordinal += batch.num_rows

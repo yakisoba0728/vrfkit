@@ -181,6 +181,27 @@ class TracksTests(TempDirTestCase):
             ("MulticastAddSmokeScreenPoint", "Wall_Manager_C", 1.5, -2.0, 3.0, *[None] * 4)])
         self.assertEqual(untyped, {"Projectile_Wushu_4_Smoke_C": 1})
 
+    def test_malformed_or_foreign_vectors_are_counted_with_null_coordinates(self):
+        bad = ["not json", "[1, 2]", '"text"', "{}", '{"location": 3}', "7", "null",
+               '{"location":{"x":"a"},"linear_velocity":[]}']
+        wall_bad = ["(1,2)", "(a,b,c)", "()", "(1,2,3,4)", ""]
+        rows = [(SMOKE, "ReplicatedMovement", value) for value in bad] + [
+            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", value) for value in wall_bad]
+        pq.write_table(pa.table({
+            "time_ms": list(range(len(rows))), "packet_id": list(range(len(rows))),
+            "actor_net_guid": [5] * len(rows),
+            "group_path": [r[0] for r in rows], "field_name": [r[1] for r in rows],
+            "value_str": pa.array([r[2] for r in rows], pa.string())}), self.export / "fields.parquet")
+        got, untyped = effects.tracks(self.export)
+        self.assertEqual(len(got), len(rows), "a malformed row stays, never dropped")
+        axes = ("x", "y", "z", "vx", "vy", "vz", "yaw")
+        for row, (_, _, value) in zip(got, rows):
+            with self.subTest(value=value):
+                self.assertTrue(all(row[axis] is None for axis in axes), row)
+        # "{}" is well formed JSON with no position: null, but not untyped.
+        self.assertEqual(dict(untyped), {"Projectile_Wushu_4_Smoke_C": len(bad) - 1,
+                                         "Wall_Manager_C": len(wall_bad)})
+
     def test_the_cli_writes_the_tracks_and_prints_the_untyped_count(self):
         out = self.root
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -265,3 +286,35 @@ class TracksTests(TempDirTestCase):
             if prior:
                 self.assertEqual(out.read_bytes(), b"old effects")
             self.assertEqual(set(self.root.iterdir()), {tracks, self.export} | ({out} if prior else set()))
+
+
+class ActorGuidWidthTests(TempDirTestCase):
+    """The export stores actor_net_guid as uint32; a GUID with the top bit set
+    must survive into the output instead of wrapping negative or overflowing."""
+
+    GUID = 0x8000_0001
+
+    def test_the_schema_holds_every_uint32_guid(self):
+        self.assertEqual(effects.SCHEMA.field("actor_net_guid").type, pa.int64())
+        self.assertEqual(effects.TRACK_SCHEMA.field("actor_net_guid").type, pa.int64())
+
+    def test_a_guid_above_int32_max_is_written_and_read_back_unchanged(self):
+        root = self.tmp()
+        export = root / "export"
+        export.mkdir()
+        n = 2
+        pq.write_table(pa.table({
+            "actor_net_guid": pa.array([self.GUID, 0xFFFF_FFFF], pa.uint32()),
+            "event": pa.array(["open", "open"], pa.string()),
+            "time_ms": pa.array([100, 200], pa.uint32()),
+            "class_path": pa.array([CLASS] * n, pa.string()),
+            "spawn_x": pa.array([1.0] * n, pa.float32()),
+            "spawn_y": pa.array([2.0] * n, pa.float32()),
+            "spawn_z": pa.array([3.0] * n, pa.float32())}), export / "actors.parquet")
+        out = root / "effects.parquet"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(effects.main(["--export", str(export), "--out", str(out)]), 0)
+        with pq.ParquetFile(out, pre_buffer=False) as source:
+            table = source.read()
+        self.assertEqual(table.schema.field("actor_net_guid").type, pa.int64())
+        self.assertEqual(sorted(table.column("actor_net_guid").to_pylist()), [self.GUID, 0xFFFF_FFFF])

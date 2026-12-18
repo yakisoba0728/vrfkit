@@ -75,7 +75,7 @@ Skipped bits: 0
 ORACLE PASS RATE: 100.000000%
 """
 
-    def run_measure(self, script: str, relative_files: list[str]):
+    def run_measure(self, script: str, relative_files: list[str], jobs: int = 1):
         root = self.tmp()
         corpus = root / "corpus"
         corpus.mkdir()
@@ -85,7 +85,7 @@ ORACLE PASS RATE: 100.000000%
             path.write_bytes(b"replay")
         (root / "validate").write_text(script, encoding="utf-8")
         with contextlib.chdir(root):
-            return guard.measure(Path(sys.executable), corpus)
+            return guard.measure(Path(sys.executable), corpus, jobs)
 
     def test_duplicate_basenames_are_keyed_by_relative_path(self):
         script = (
@@ -104,6 +104,38 @@ ORACLE PASS RATE: 100.000000%
         self.assertNotIn("error", result["per_file"]["good/same.vrf"])
         self.assertIn("error", result["per_file"]["bad/same.vrf"])
         self.assertTrue(any("bad/same.vrf" in r for r in guard.unpinnable(result)))
+
+    def test_jobs_do_not_change_the_measurement_or_its_order(self):
+        # Each replay prints counters derived from its own name, so a result
+        # attributed to the wrong replay (or summed twice) changes the output.
+        script = (
+            "from pathlib import Path\nimport sys\n"
+            "name = Path(sys.argv[1]).stem\n"
+            "n = int(name[1:])\n"
+            "if n % 5 == 0:\n"
+            "    print('deliberate failure', file=sys.stderr)\n"
+            "    raise SystemExit(7)\n"
+            "print(f'Branch: ++Ares-Core+release-13.0{n % 3}')\n"
+            "print(f'Total content blocks: {n}')\n"
+            "print(f'Fields emitted: {n * 2}')\n"
+            "print(f'RPCs emitted: {n * 3}')\n"
+            "print('Malformed framing: 0')\n"
+            "print('Skipped bits: 0')\n"
+            "print('ORACLE PASS RATE: 100.000000%')\n"
+        )
+        files = [f"d{n % 2}/r{n}.vrf" for n in range(1, 13)]
+        serial = self.run_measure(script, files, jobs=1)
+        for jobs in (2, 5, 12):
+            with self.subTest(jobs=jobs):
+                parallel = self.run_measure(script, files, jobs=jobs)
+                self.assertEqual(parallel, serial)
+                self.assertEqual(list(parallel["per_file"]), list(serial["per_file"]))
+        self.assertEqual(serial["totals"]["blocks"], sum(n for n in range(1, 13) if n % 5))
+        self.assertEqual(sum(1 for v in serial["per_file"].values() if "error" in v), 2)
+
+    def test_jobs_must_be_positive(self):
+        with self.assertRaises(ValueError):
+            guard.measure(Path(sys.executable), self.tmp(), 0)
 
     def test_missing_branch_is_a_controlled_unpinnable_failure(self):
         script = f"print({self.SUMMARY.replace('Branch: ++Ares-Core+release-13.02', '')!r})\n"

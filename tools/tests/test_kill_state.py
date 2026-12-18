@@ -90,6 +90,32 @@ def document(*items):
     }
 
 
+class CloneTests(unittest.TestCase):
+    def test_clone_is_independent_and_equal(self):
+        value = {"a": [1, {"b": [2.5, None, True, "s", b"x"]}], "c": {"d": []}}
+        copied = kill_state._clone(value)
+        self.assertEqual(copied, value)
+        self.assertIsNot(copied["a"], value["a"])
+        self.assertIsNot(copied["a"][1]["b"], value["a"][1]["b"])
+        copied["a"][1]["b"].append(9)
+        self.assertEqual(value["a"][1]["b"], [2.5, None, True, "s", b"x"])
+
+    def test_clone_matches_deepcopy_for_other_types(self):
+        value = {"t": (1, [2]), "s": {3}}
+        copied = kill_state._clone(value)
+        self.assertEqual(copied, value)
+        self.assertIsNot(copied["t"][1], value["t"][1])
+
+    def test_projection_does_not_alias_its_input(self):
+        item = observation(ordinal=10)
+        result = kill_state.project_kill_state(document(item))
+        result["entities"][0]["base"]["members"]["victim_ref"] = "changed"
+        result["entities"][0]["latest"]["members"]["victim_ref"] = "also"
+        self.assertNotEqual(item["members"]["victim_ref"], "changed")
+        self.assertNotEqual(result["entities"][0]["base"]["members"]["victim_ref"],
+                            result["entities"][0]["latest"]["members"]["victim_ref"])
+
+
 class KillStateTests(unittest.TestCase):
     def test_main_checkpoint_repeat_and_unmatched_checkpoint(self):
         base = observation(ordinal=10)

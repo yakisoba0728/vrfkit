@@ -423,6 +423,66 @@ class MainWiringTests(TempDirTestCase):
         self.assertIn("PIPELINE FAILED", output)
         self.assertIn("'kills'", output)
 
+    def run_custom(self, *args):
+        code, out, _ = run_cli(guard.main, "--exe", sys.executable, "--jobs", "1", *args,
+                               prog="check_metrics_baseline.py", merged=True)
+        return code, out
+
+    def test_a_custom_baseline_supplies_its_own_replays(self):
+        self.stage_metrics(RAW_METRICS)
+        baseline = self.root / "custom.json"
+        baseline.write_text(json.dumps({"replays": {"custom": str(self.replay)},
+                                        "metrics": {"custom": guard.extract(RAW_METRICS)}}),
+                            encoding="utf-8")
+        # The module default names only "test": before the fix `--only custom` was unknown.
+        code, output = self.run_custom("--baseline", str(baseline), "--only", "custom")
+        self.assertEqual(code, 0, output)
+        self.assertIn("custom", output)
+        code, output = self.run_custom("--baseline", str(baseline), "--only", "test")
+        self.assertEqual(code, 2, output)
+        self.assertIn("unknown build(s): test; known: ['custom']", output)
+
+    def test_update_pins_the_replays_of_the_baseline_it_was_given(self):
+        self.stage_metrics(RAW_METRICS)
+        baseline = self.root / "custom.json"
+        baseline.write_text(json.dumps({"replays": {"custom": str(self.replay)}, "metrics": {}}),
+                            encoding="utf-8")
+        code, output = self.run_custom("--baseline", str(baseline), "--update")
+        self.assertEqual(code, 0, output)
+        written = json.loads(baseline.read_text(encoding="utf-8"))
+        self.assertEqual(written["replays"], {"custom": str(self.replay)})
+        self.assertEqual(set(written["metrics"]), {"custom"})
+
+    def test_a_baseline_without_replays_falls_back_to_the_default_map(self):
+        self.stage_metrics(RAW_METRICS)
+        baseline = self.root / "fresh.json"   # not yet written: --update creates it
+        code, output = self.run_custom("--baseline", str(baseline), "--only", "test", "--update")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["replays"],
+                         {"test": str(self.replay)})
+
+    def test_a_malformed_replays_map_is_refused_not_ignored(self):
+        for bad in ([], {}, {"a": 3}, "x"):
+            baseline = self.root / "bad.json"
+            baseline.write_text(json.dumps({"replays": bad, "metrics": {}}), encoding="utf-8")
+            with self.subTest(replays=bad):
+                code, output = self.run_custom("--baseline", str(baseline))
+                self.assertEqual(code, 2, output)
+                self.assertIn("`replays` must map build to a replay path", output)
+        baseline.write_text("[1]", encoding="utf-8")
+        code, output = self.run_custom("--baseline", str(baseline))
+        self.assertEqual(code, 2, output)
+        self.assertIn("is not a JSON object", output)
+
+    def test_a_build_without_a_replay_path_fails_instead_of_crashing(self):
+        baseline = self.root / "custom.json"
+        baseline.write_text(json.dumps({"replays": {"custom": ""}, "metrics": {}}), encoding="utf-8")
+        code, output = self.run_custom("--baseline", str(baseline))
+        self.assertEqual(code, 1, output)
+        self.assertIn("no replay path is configured", output)
+        self.assertNotIn("Traceback", output)
+        self.assertEqual(guard.run_one("b", None, Path("exe"))[1:], (None, "no replay path is configured for this build"))
+
     def test_a_missing_baseline_is_a_controlled_failure(self):
         self.stage_metrics(RAW_METRICS)
         baseline = self.root / "does-not-exist.json"

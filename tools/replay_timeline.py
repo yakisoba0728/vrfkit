@@ -9,17 +9,18 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
-import json
 from pathlib import Path
 import sys
 
 import pyarrow.compute as pc
 
-from atomic_io import atomic_write_text, export_inputs, refuse_input_path
+from atomic_io import atomic_write_json, export_inputs, refuse_input_path
 from wire_bits import iter_selected, read_parquet
 
-BOOKMARKS = {"roundStarted", "roundEnded", "characterDeath", "spikePlanted",
-             "spikeDefused", "spikeExploded"}
+#: Event groups the export emits (crates/vrf-container/src/event.rs); a name
+#: not in that list would silently match no row, so none is listed unmeasured.
+BOOKMARKS = {"roundStarted", "switchTeams", "characterDeath", "characterUltimateUsed",
+             "spikePlanted", "spikeDefused", "spikeExploded"}
 MOVEMENT = ["time_ms", "packet_id", "character_net_guid", "pos_x", "pos_y", "pos_z",
             "yaw", "pitch", "movement_state"]
 
@@ -81,7 +82,9 @@ def build(export, start=0, end=None, pawn=None, abilities=False, effects=False):
             keep = pc.and_(pc.equal(batch["character_net_guid"], pawn), pc.greater_equal(times, start))
             return keep if end is None else pc.and_(keep, pc.less(times, end))
 
-        for ordinal, row in iter_selected(export / "movement.parquet", MOVEMENT, selected):
+        # Row groups whose time_ms range misses the window are never read.
+        for ordinal, row in iter_selected(export / "movement.parquet", MOVEMENT, selected,
+                                          window=("time_ms", start, end)):
             movement.append(dict(row, source_index=ordinal, round_number=number(row["time_ms"])))
         movement.sort(key=lambda r: (r["time_ms"], r["packet_id"], r["source_index"]))
     return dict(schema_version=1, from_ms=start, to_ms=end, pawn=pawn,
@@ -102,7 +105,7 @@ def main(argv=None):
     try:
         refuse_input_path(args.out, [Path(__file__), *export_inputs(args.export)])
         result = build(args.export, args.from_ms, args.to_ms, args.pawn, args.abilities, args.effects)
-        atomic_write_text(args.out, json.dumps(result, allow_nan=False) + "\n")
+        atomic_write_json(args.out, result, indent=None, ensure_ascii=True, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1

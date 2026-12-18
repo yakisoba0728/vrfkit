@@ -72,6 +72,23 @@ class SummarizeFieldsTests(TempDirTestCase):
             with self.subTest(batch_size=batch_size):
                 self.assertEqual(example.summarize_fields(path, batch_size), EXPECTED)
 
+    def test_vectorized_counts_equal_a_row_by_row_count(self):
+        import random
+        rng = random.Random(11)
+        rows = [(rng.choice((None, b"", b"\x01", b"abc" * rng.randint(1, 9))),
+                 rng.choice((None, 7)), rng.choice((None, 0.0)),
+                 rng.choice((None, False)), rng.choice((None, "")))
+                for _ in range(3001)]
+        expected = {"field_rows": len(rows),
+                    "rows_with_overlay": sum(any(v is not None for v in r[1:]) for r in rows),
+                    "rows_with_raw_window": sum(r[0] is not None for r in rows),
+                    "stored_raw_bytes": sum(len(r[0]) for r in rows if r[0] is not None)}
+        expected["rows_without_overlay"] = len(rows) - expected["rows_with_overlay"]
+        path = self.table(rows)
+        for batch_size in (7, 1000, 4096):
+            with self.subTest(batch_size=batch_size):
+                self.assertEqual(example.summarize_fields(path, batch_size), expected)
+
     def test_the_two_overlay_counts_partition_the_rows(self):
         counts = example.summarize_fields(self.table(), 3)
         self.assertEqual(counts["rows_with_overlay"] + counts["rows_without_overlay"],

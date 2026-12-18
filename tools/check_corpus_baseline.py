@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -26,18 +27,31 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
 
 
-def measure(exe: Path, root: Path) -> dict:
-    """Run the oracle over every .vrf under root and collect the numbers."""
+def _oracle(exe: Path, replay: Path):
+    """One replay's (error, parsed counters); the part that runs in a thread."""
+    error, out = _run_one(exe, replay)
+    if error is not None:
+        return error, None
+    got, error = parse_oracle_output(out)
+    return error, got
+
+
+def measure(exe: Path, root: Path, jobs: int = 1) -> dict:
+    """Run the oracle over every .vrf under root and collect the numbers.
+
+    `jobs` oracle processes run at once; results are folded in file order, so
+    the output is the same for any `jobs`."""
+    if jobs < 1:
+        raise ValueError("jobs must be at least 1")
     files = find_replays(root, recursive=True)
     per_file = {}
     totals = {"blocks": 0, "fields": 0, "rpcs": 0, "malformed": 0, "skipped": 0}
     branches = {}
 
-    for f in files:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(lambda f: _oracle(exe, f), files))
+    for f, (error, got) in zip(files, results):
         name = f.relative_to(root).as_posix()
-        error, out = _run_one(exe, f)
-        if error is None:
-            got, error = parse_oracle_output(out)
         if error is not None:
             per_file[name] = {"error": error}
             continue
@@ -102,12 +116,16 @@ def main() -> int:
     ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
     ap.add_argument("--corpus", type=Path, default=None,
                     help="overrides the corpus path stored in the baseline")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="oracle processes to run at once (default 1); the result does not depend on it")
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from the current numbers")
     ap.add_argument("--require-input", action="store_true",
                     help="fail instead of skipping when the corpus is absent/empty")
     args = ap.parse_args()
 
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
     if sc.no_exe(args.exe):
         return 2
     stored = sc.load_baseline(args.baseline)
@@ -121,7 +139,7 @@ def main() -> int:
         return sc.missing_input("no corpus named (pass --corpus or store one in the baseline)"
                                 if corpus is None else f"corpus not present ({corpus})",
                                 args.require_input)
-    current = measure(args.exe, corpus)
+    current = measure(args.exe, corpus, args.jobs)
     if not current["per_file"]:
         return sc.missing_input(f"no .vrf under {corpus}", args.require_input)
 

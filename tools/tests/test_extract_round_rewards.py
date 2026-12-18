@@ -232,6 +232,18 @@ class ExtractRoundRewardsTests(TempDirTestCase):
             self.assertEqual(counts["round ends: player not connected or AFK"], named)
             self.assertEqual(counts["round ends: unexplained"], 1 - named)
 
+    def test_a_child_status_row_without_its_value_is_refused_not_read_as_a_number(self):
+        for member, kwargs in (("ConnectionStatus", {"i64": None}), ("bIsAfk", {"boolean": None})):
+            child = row(1000, OEPI, f"{rr.PLAYERS}[0].{member}", handle=H[member], **kwargs)
+            with self.subTest(member=member), self.assertRaisesRegex(ValueError, f"child {member} row at 1000 ms"):
+                self.build([players_window(10, 4, 0), child])
+
+    def test_a_child_status_row_with_a_value_still_compares_to_its_leaf(self):
+        child = row(10, OEPI, f"{rr.PLAYERS}[0].ConnectionStatus", handle=H["ConnectionStatus"], i64=4)
+        _, counts, problems = self.build([players_window(10, 4, 0), child])
+        self.assertEqual(counts["child status rows equal to their leaf"], 1)
+        self.assertEqual([p for p in problems if "differs from its parent leaf" in p], [])
+
     def test_reassigned_or_removed_viewer_slot_expires_only_at_the_change(self):
         for length, delta in ((0, {}), (1, {0: {"SubjectUniqueId": "other"}})):
             history = rr._connection_history([

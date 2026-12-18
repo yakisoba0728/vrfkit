@@ -11,7 +11,6 @@ import math
 from pathlib import Path
 import struct
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
@@ -229,7 +228,7 @@ def extract(export):
     inputs = {name+'.parquet':file_sha(export/(name+'.parquet')) for name in parquet_names}
     manifest_hash = file_sha(export/'manifest.json')
     manifest = json.loads((export/'manifest.json').read_text(encoding='utf-8'))
-    observations = observation_extractor.extract(export)
+    observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
     actor_rows = read_parquet(export/'actors.parquet',use_threads=False).to_pylist()
     identity = ActorIdentityIndex(actor_rows,player_state_rows(export/'fields.parquet'))
@@ -327,8 +326,6 @@ def extract(export):
 
 
 def main(argv=None):
-    pa.set_cpu_count(1)
-    pa.set_io_thread_count(1)
     return run_json_cli(__doc__, extract, lambda d, out: [
         f"wrote {out}: {d['counts']['character_death_events']} character-death events, "
         f"{d['counts']['matched_pairs']} matched observations"],

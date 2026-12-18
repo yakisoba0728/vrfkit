@@ -87,7 +87,7 @@ from pathlib import Path
 import overlay_mirror as mirror
 from atomic_io import atomic_write_text, export_inputs, refuse_input_path
 from check_component_remaps import remap_entries, table_source, unparsed_entries
-from export_scan import child_exports
+from export_scan import CHECKPOINT_KEYS, child_exports, read_checkpoint_declarations
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -476,18 +476,13 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
     if group_file.is_file():
         import pyarrow as pa
         import pyarrow.compute as pc
-        from wire_bits import read_parquet
 
         stats.exports_with_checkpoints += 1
-        keys = ["checkpoint_index", "group_ordinal"]
-        gt = read_parquet(group_file, columns=[
-            "checkpoint_index", "ordinal", "path_name_index", "group_path"]).rename_columns(
-            keys + ["group_path_index", "group_path"])
+        keys = CHECKPOINT_KEYS
+        gt, ft = read_checkpoint_declarations(group_file, field_file, path_index=True)
         groups.update(map(_intern, pc.unique(gt["group_path"]).to_pylist()))
         stats.checkpoint_groups += gt.num_rows
         stats.repeated_checkpoint_groups += gt.num_rows - gt.group_by(keys).aggregate([]).num_rows
-        ft = read_parquet(field_file, columns=keys + [
-            "path_name_index", "handle", "compatible_checksum", "rendered_name"])
         joined = ft.join(gt.append_column("declared", pa.repeat(True, gt.num_rows)), keys)
         declared = pc.is_valid(joined["declared"])
         mine, theirs = joined["path_name_index"], joined["group_path_index"]
@@ -523,9 +518,43 @@ def build_region(build: str) -> str:
     return _build_match(build).group(1) or "global"
 
 
-def short(build: str) -> str:
+def release(build: str) -> str:
+    """`MM.mm`, the version alone: a global and a regional build of one release
+    share it, which is why `short` must not be used to tell them apart."""
     major, minor = build_version(build)
     return f"{major}.{minor:02d}"
+
+
+def short(build: str) -> str:
+    """`MM.mm` for a global build, `china-MM.mm` for a regional one: the label
+    keeps the lineage, so `13.11` and `china-13.11` stay two builds in every
+    report line, expected-finding match and `--compare` argument."""
+    region = build_region(build)
+    return release(build) if region == "global" else f"{region}-{release(build)}"
+
+
+COMPARE_RELEASE = re.compile(r"(?:(china)-)?([0-9]+\.[0-9]{2})\Z")
+
+
+def parse_compare(values: list[str], region: str) -> tuple[str, list[str]]:
+    """`(region, [release, release])` of `--compare FROM TO`, each `MM.mm` or
+    `<region>-MM.mm`. InputError unless both name the same lineage, that
+    lineage is the `--region` being judged, and the releases increase."""
+    matches = [COMPARE_RELEASE.match(v) for v in values]
+    if not all(matches):
+        raise InputError("--compare requires two increasing releases, e.g. 13.10 13.11 "
+                         "or china-13.10 china-13.11")
+    regions = {m.group(1) or "global" for m in matches}
+    if len(regions) != 1:
+        raise InputError("--compare names releases of two build lineages; "
+                         "give both the same region prefix")
+    [named] = regions
+    if named != region:
+        raise InputError(f"--compare names {named} releases but --region is {region}")
+    releases = [m.group(2) for m in matches]
+    if build_version("release-" + releases[0]) >= build_version("release-" + releases[1]):
+        raise InputError("--compare requires two increasing releases, e.g. 13.10 13.11")
+    return named, releases
 
 
 @dataclass
@@ -1242,16 +1271,16 @@ def main(argv: list[str] | None = None) -> int:
                 p for d in dirs for p in export_inputs(d))])
         if args.compare:
             previous, target = args.compare
-            if not all(re.fullmatch(r"[0-9]+\.[0-9]{2}", v) for v in args.compare) or (
-                    build_version("release-" + previous) >= build_version("release-" + target)):
-                raise InputError("--compare requires two increasing releases, e.g. 13.10 13.11")
+            _, wanted = parse_compare(args.compare, args.region)
             replays = []
             for d in dirs:
                 manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
                 build = manifest.get("replay_build")
                 if not isinstance(build, str):
                     raise InputError(f"{d}: manifest has no replay_build")
-                if short(build) in args.compare:
+                # Matched on the version alone so an export of another region
+                # reaches load_export, which skips and counts it.
+                if release(build) in wanted:
                     replay = load_export(d, stats, manifest, region=args.region)
                     if replay is not None:
                         replays.append(replay)

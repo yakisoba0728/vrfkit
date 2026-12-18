@@ -15,6 +15,7 @@ from wire_fixtures import pack_bits
 from validate_type_evidence import (
     check_specifications, decode_exact, exported_matches, exported_value,
     load_specifications, main, spec_rows, validate, values_match)
+import validate_type_evidence
 
 
 def fstring_fields(text: str):
@@ -115,6 +116,13 @@ def rep_movement_matches(text, decoded, type_name="RepMovementByte"):
 
 
 class BitLevelTypeTests(TempDirTestCase):
+    def test_bits_reads_a_member_wider_than_64_bits_whole(self):
+        raw = bytes(range(1, 11))
+        reader = validate_type_evidence.Bits(raw, 80)
+        self.assertEqual(reader.bits(80), int.from_bytes(raw, "little"))
+        with self.assertRaisesRegex(ValueError, "truncated payload"):
+            reader.bits(1)
+
     def test_enum_byte_takes_its_width_from_the_payload(self):
         self.assertEqual(decode_exact(b"\x05", 3, "EnumByte"), 5)
         self.assertEqual(decode_exact(b"\xff", 8, "EnumByte"), 255)

@@ -16,7 +16,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import shutil
 import statistics
@@ -26,7 +25,7 @@ import time
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_json
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "bench.json"
@@ -137,7 +136,7 @@ def main() -> int:
         # The other slot is kept only beside the replay it timed; nothing else is.
         data = {k: v for k, v in stored.items() if k in TIMINGS} if same_replay else {}
         data.update({key: seconds, "replay": args.replay.name})
-        atomic_write_text(args.baseline, json.dumps(dict(sorted(data.items())), indent=2) + "\n")
+        atomic_write_json(args.baseline, dict(sorted(data.items())), indent=2, ensure_ascii=True)
         print(f"wrote {args.baseline}")
         return 0
     if not same_replay or key not in stored:

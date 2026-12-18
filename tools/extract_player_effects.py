@@ -17,12 +17,14 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 import validate_ability_array_evidence as arrays
-from wire_bits import load_net_guids, read_parquet
+from wire_bits import iter_selected, load_net_guids, text
 
 
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
@@ -72,8 +74,10 @@ def build(export_dir: Path) -> dict:
     with pq.ParquetFile(path, pre_buffer=False) as source:
         available = source.schema_arrow.names
     columns = COLUMNS + EVIDENCE_COLUMNS if set(EVIDENCE_COLUMNS) <= set(available) else COLUMNS
-    fields = read_parquet(path, columns=columns,
-                           filters=[("group_path", "in", [BLIND_GROUP, EFFECT_GROUP])])
+    # Streamed: only the two groups' rows are ever turned into dicts.
+    groups = pa.array([BLIND_GROUP, EFFECT_GROUP])
+    fields = (row for _, row in iter_selected(
+        path, columns, lambda batch: pc.is_in(text(batch, "group_path"), value_set=groups)))
     records = []
     pending = None
     tally = Counter()
@@ -106,52 +110,51 @@ def build(export_dir: Path) -> dict:
 
     # Keep wire order. Repeated parameter names delimit consecutive invocations
     # in one packet; a parent ActiveBlinds row ends its already-emitted leaves.
-    for batch in fields.to_batches(max_chunksize=65536):
-        for row in batch.to_pylist():
-            name = row["field_name"] or ""
-            context = {key: row[key] for key in COLUMNS[:6]}
-            blind_child = name.startswith("ActiveBlinds[") and "]." in name
-            # Orphan rows remain observations for their original target. Never
-            # borrow them to satisfy a parent in another packet or on another actor.
-            if children and (any(children[0][k] != v for k, v in context.items())
-                             or (name != BLIND_PARENT and not blind_child)):
-                tally["blind_orphan_child_rows"] += len(children)
-                children.clear()
-            if row["group_path"] == BLIND_GROUP:
-                if not blind_child:
-                    finish()
-                    if name == BLIND_PARENT:
-                        tally["blind_parent_rows"] += 1
-                        coverage[blind_coverage(row, children)] += 1
-                        children.clear()
-                    continue
-                children.append(row)
-                prefix, member = name.split("].", 1)
-                kind, source = "blind_update", prefix + "]"
-            else:
-                source, separator, member = name.partition(".")
-                kind = RPC_KINDS.get(source)
-                if kind is None or not separator:
-                    finish()
-                    tally["other_effect_rows"] += 1
-                    continue
-            key = (context, kind, source)
-            if pending is not None:
-                old_key = ({k: pending[k] for k in context}, pending["kind"], pending["source"])
-                if old_key != key or member in pending["values"]:
-                    if old_key == key:
-                        tally["same_packet_parameter_restarts"] += 1
-                    finish()
-            if pending is None:
-                pending = {**context, "kind": kind, "source": source,
-                           "values": {}, "untyped_members": []}
-            typed = [row[k] for k in COLUMNS[7:] if row[k] is not None]
-            if len(typed) > 1:
-                raise ValueError(f"multiple typed values for {name}")
-            pending["values"][member] = typed[0] if typed else None
-            if not typed:
-                pending["untyped_members"].append(member)
-                tally["untyped_members"] += 1
+    for row in fields:
+        name = row["field_name"] or ""
+        context = {key: row[key] for key in COLUMNS[:6]}
+        blind_child = name.startswith("ActiveBlinds[") and "]." in name
+        # Orphan rows remain observations for their original target. Never
+        # borrow them to satisfy a parent in another packet or on another actor.
+        if children and (any(children[0][k] != v for k, v in context.items())
+                         or (name != BLIND_PARENT and not blind_child)):
+            tally["blind_orphan_child_rows"] += len(children)
+            children.clear()
+        if row["group_path"] == BLIND_GROUP:
+            if not blind_child:
+                finish()
+                if name == BLIND_PARENT:
+                    tally["blind_parent_rows"] += 1
+                    coverage[blind_coverage(row, children)] += 1
+                    children.clear()
+                continue
+            children.append(row)
+            prefix, member = name.split("].", 1)
+            kind, source = "blind_update", prefix + "]"
+        else:
+            source, separator, member = name.partition(".")
+            kind = RPC_KINDS.get(source)
+            if kind is None or not separator:
+                finish()
+                tally["other_effect_rows"] += 1
+                continue
+        key = (context, kind, source)
+        if pending is not None:
+            old_key = ({k: pending[k] for k in context}, pending["kind"], pending["source"])
+            if old_key != key or member in pending["values"]:
+                if old_key == key:
+                    tally["same_packet_parameter_restarts"] += 1
+                finish()
+        if pending is None:
+            pending = {**context, "kind": kind, "source": source,
+                       "values": {}, "untyped_members": []}
+        typed = [row[k] for k in COLUMNS[7:] if row[k] is not None]
+        if len(typed) > 1:
+            raise ValueError(f"multiple typed values for {name}")
+        pending["values"][member] = typed[0] if typed else None
+        if not typed:
+            pending["untyped_members"].append(member)
+            tally["untyped_members"] += 1
     finish()
     tally["blind_orphan_child_rows"] += len(children)
     counters = ["blind_update", "continuous_start", "continuous_stop",

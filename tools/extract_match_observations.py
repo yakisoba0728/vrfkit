@@ -11,6 +11,7 @@ published as `money_decreases_in_team_switch_window`, never as purchases.
 from __future__ import annotations
 
 import bisect
+import itertools
 import json
 import re
 from collections import defaultdict
@@ -153,14 +154,19 @@ def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
 
 
 def _stable_rows(rows: list[dict]) -> list[dict]:
-    """Sort output independently of Parquet's physical row order."""
-    return sorted(
-        rows,
-        key=lambda row: (
-            row.get("time_ms", row.get("from_ms")),
-            json.dumps(row, sort_keys=True, separators=(",", ":")),
-        ),
-    )
+    """Sort output independently of Parquet's physical row order: by time, then
+    by the row's canonical JSON text. Only rows that share a time pay for the
+    text; the order is the same as sorting every row on (time, text)."""
+    def clock(row):
+        return row.get("time_ms", row.get("from_ms"))
+
+    ordered, result = sorted(rows, key=clock), []
+    for _, tied in itertools.groupby(ordered, key=clock):
+        tied = list(tied)
+        if len(tied) > 1:
+            tied.sort(key=lambda row: json.dumps(row, sort_keys=True, separators=(",", ":")))
+        result.extend(tied)
+    return result
 
 
 def build(export_dir: Path) -> dict:

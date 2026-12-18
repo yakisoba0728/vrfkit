@@ -1,10 +1,11 @@
 import copy, json, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 import pyarrow as pa, pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 import extract_kill_observations as tool
-from wire_fixtures import FIELD_SCHEMA as SCHEMA, array, field_row, write_empty_tables
+from wire_fixtures import EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row, write_empty_tables
 
 
 def row(**kw):
@@ -106,6 +107,53 @@ class BuildScopeTests(unittest.TestCase):
                 export = build_export(Path(t) / "export", build)
                 with self.assertRaisesRegex(tool.InputError, "outside the measured"):
                     tool.extract(export)
+
+
+class HashingAndDeclarationTests(unittest.TestCase):
+    BUILD = "++Ares-Core+release-13.11"
+
+    def test_supplied_hashes_replace_the_internal_bracket(self):
+        with tempfile.TemporaryDirectory() as t:
+            export = build_export(Path(t) / "export", self.BUILD)
+            alone = tool.extract(export)
+            names = alone["provenance"]["input_sha256"]
+            manifest = alone["provenance"]["manifest_sha256"]
+            with mock.patch.object(tool, "sha", wraps=tool.sha) as sha:
+                given = tool.extract(export, hashes=(dict(names), manifest))
+            hashed = {c.args[0].name for c in sha.call_args_list}
+            self.assertEqual(given, alone)
+            # Only the two source files recorded as provenance are hashed.
+            self.assertEqual(hashed, {Path(tool.__file__).name, "wire_bits.py"})
+            self.assertEqual(len(sha.call_args_list), 2)
+
+    def test_declaration_prefilter_matches_the_unfiltered_scan(self):
+        with tempfile.TemporaryDirectory() as t:
+            export = build_export(Path(t) / "export", self.BUILD)
+            groups = [{"checkpoint_index": 0, "ordinal": 3, "group_path": tool.GROUP},
+                      {"checkpoint_index": 0, "ordinal": 4, "group_path": "Other"},
+                      {"checkpoint_index": 1, "ordinal": 3, "group_path": "Other"}]
+            pq.write_table(pa.Table.from_pylist(groups, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"]),
+                           export / "checkpoint_export_groups.parquet")
+
+            def field(checkpoint, ordinal, handle, name):
+                return {"checkpoint_index": checkpoint, "group_ordinal": ordinal, "handle": handle,
+                        "rendered_name": name, "compatible_checksum": 7}
+
+            fields = [field(0, 3, 1, "a"),
+                      field(0, 4, 1, "foreign group, same handle"),
+                      field(1, 3, 1, "other checkpoint, same ordinal"),
+                      field(0, 3, 2, "b")]
+            pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
+                           export / "checkpoint_export_fields.parquet")
+            _, declared = tool.declarations(export)
+            self.assertEqual(declared[0], {1: ("a", 7), 2: ("b", 7)})
+            self.assertEqual(set(declared), {0, None})
+            # A duplicate handle inside the declaration group is still refused.
+            fields.append(field(0, 3, 1, "again"))
+            pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
+                           export / "checkpoint_export_fields.parquet")
+            with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
+                tool.declarations(export)
 
 
 class ExtractionTests(TempDirTestCase):

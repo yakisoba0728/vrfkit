@@ -226,6 +226,19 @@ class FastArrayTests(TempDirTestCase):
         self.assertEqual(counts["unselected_route_name.checkpoint_fields.rows"], 1)
         self.assertEqual(records(root / "result"), [])
 
+    def test_single_pass_counts_what_the_standalone_scan_counts(self):
+        raw, count = payload([1, 3])
+        rows = [field_row(CNC_H1, raw, count), field_row((CNC_H1[0], CHAINED[1]), raw, count),
+                field_row((CHAINED[0], CNC_H1[1]), raw, count)]
+        source = write_export(self.tmp(), "++Ares-Core+release-13.05", fields=rows)
+        path = source / "fields.parquet"
+        unselected = [0]
+        selected = [ordinal for ordinal, _ in fast.selected_rows(path, False, unselected)]
+        self.assertEqual(selected, [0])
+        self.assertEqual(unselected[0], 2)
+        self.assertEqual(unselected[0], fast.unselected_route_name_rows(path))
+        self.assertEqual([o for o, _ in fast.selected_rows(path, False)], [0])
+
     def test_route_rows_with_another_handle_are_rejected_not_dropped(self):
         raw, count = payload([1, 3])
         wrong = field_row(CHAINED, raw, count, handle=2)
@@ -336,8 +349,8 @@ class FastArrayTests(TempDirTestCase):
         root = self.tmp(); out = root / "result"
         source = write_export(root, "++Ares-Core+release-13.05", fields=[field_row(CNC_H1, raw, count)])
         original = fast.selected_rows
-        def alter(path, checkpoint):
-            yield from original(path, checkpoint)
+        def alter(path, checkpoint, *rest):
+            yield from original(path, checkpoint, *rest)
             if checkpoint:
                 with (source / "manifest.json").open("a", encoding="utf-8") as handle:
                     handle.write(" ")

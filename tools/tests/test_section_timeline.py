@@ -1,3 +1,7 @@
+import random
+import unittest
+from collections import Counter
+from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
@@ -270,3 +274,153 @@ class TimelineTests(TempDirTestCase):
             rows.close()
             # Then: the underlying input is closed before cleanup or GC.
             self.assertTrue(all(reader.closed for reader in readers))
+
+
+def _linear_active_at(history, coordinate):
+    """The original per-coordinate whole-history scan, kept as the oracle."""
+    clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
+    if any(t is None or p is None for t, p in clocks):
+        return None, "missing_lifecycle_clock"
+    if any(b <= a for a, b in zip(clocks, clocks[1:])):
+        return None, "lifecycle_clock_duplicate_or_regression"
+    if any(t == coordinate["time_ms"] for t, _ in clocks):
+        return None, "lifecycle_boundary_same_time"
+    active = None
+    for ordinal, row in history:
+        if row["time_ms"] > coordinate["time_ms"]:
+            break
+        if row["event"] == "open":
+            if active is not None:
+                return None, "reopen_without_close"
+            active = {**row, "physical_row_ordinal": ordinal}
+        elif row["event"] == "close":
+            if active is None:
+                return None, "close_without_open"
+            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
+                return None, "close_identity_mismatch"
+            active = None
+    if active is None:
+        return None, "no_active_actor"
+    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
+        return None, "active_identity_mismatch"
+    return active, "active"
+
+
+def _linear_active_at_packet(history, coordinate):
+    last = active = reason = None
+    for ordinal, row in history:
+        packet = row.get("packet_id")
+        if packet is None:
+            return None, "missing_packet_clock"
+        if last is not None and packet <= last:
+            return None, "packet_clock_duplicate_or_regression"
+        last = packet
+        if packet == coordinate["packet_id"]:
+            reason = "same_packet_boundary"
+        if row["event"] == "open":
+            if active is not None:
+                return None, "reopen_without_close"
+            active = {**row, "physical_row_ordinal": ordinal}
+        elif row["event"] == "close":
+            if active is None:
+                return None, "close_without_open"
+            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
+                return None, "close_identity_mismatch"
+            active = None
+    if reason:
+        return None, reason
+    active = None
+    for ordinal, row in history:
+        if row["packet_id"] >= coordinate["packet_id"]:
+            break
+        active = {**row, "physical_row_ordinal": ordinal} if row["event"] == "open" else None
+    if active is None:
+        return None, "no_active_actor"
+    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
+        return None, "active_identity_mismatch"
+    return active, "active"
+
+
+class IndexedLifetimeTests(unittest.TestCase):
+    """The bisect lookups answer exactly what the linear scans did."""
+
+    def histories(self):
+        rng = random.Random(20260101)
+        for _ in range(400):
+            rows, time, packet = [], 0, 0
+            for ordinal in range(rng.randint(0, 7)):
+                time += rng.choice((1, 1, 2, 3, 0, -1))
+                packet += rng.choice((1, 1, 2, 0, -1))
+                kind = rng.choice(("open", "close", "open", "close", "dormant"))
+                actor, channel = rng.choice((1, 1, 1, 4)), rng.choice((1, 1, 1, 5))
+                row = event(ordinal, time, kind, actor, channel, packet)
+                if rng.random() < 0.05:
+                    row[1][rng.choice(("time_ms", "packet_id"))] = None
+                rows.append(row)
+            yield rows
+
+    def test_indexed_lookups_equal_linear_scans(self):
+        checked = Counter()
+        for rows in self.histories():
+            history = tool._History(rows)
+            for time in range(-1, 12):
+                for actor, channel in ((1, 1), (4, 1), (1, 5)):
+                    coordinate = {"time_ms": time, "packet_id": time, "actor_net_guid": actor,
+                                  "channel_index": channel}
+                    for fast, slow in ((tool.active_at, _linear_active_at),
+                                       (tool.active_at_packet, _linear_active_at_packet)):
+                        try:
+                            expected = slow(rows, coordinate)
+                        except TypeError:
+                            continue  # a None clock past the replay point: the scan raised
+                        with self.subTest(rows=rows, coordinate=coordinate, fast=fast.__name__):
+                            self.assertEqual(fast(history, coordinate), expected)
+                            self.assertEqual(fast(rows, coordinate), expected)
+                        checked[expected[1]] += 1
+        # The sweep must reach every outcome, or equality proves nothing.
+        for status in ("active", "no_active_actor", "active_identity_mismatch", "reopen_without_close",
+                       "close_without_open", "close_identity_mismatch", "same_packet_boundary",
+                       "lifecycle_boundary_same_time", "packet_clock_duplicate_or_regression",
+                       "lifecycle_clock_duplicate_or_regression", "missing_lifecycle_clock",
+                       "missing_packet_clock"):
+            self.assertGreater(checked[status], 0, status)
+
+    def test_returned_record_is_a_copy(self):
+        history = tool._History([event(0, 0)])
+        coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
+        first = tool.active_at(history, coordinate)[0]
+        first["actor_net_guid"] = 99
+        self.assertEqual(tool.active_at(history, coordinate)[0]["actor_net_guid"], 1)
+
+    def test_index_follows_appended_rows(self):
+        history = tool._History([event(0, 0)])
+        coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
+        self.assertEqual(tool.active_at(history, coordinate)[1], "active")
+        history.append(event(1, 3, "close"))
+        self.assertEqual(tool.active_at(history, coordinate)[1], "no_active_actor")
+
+
+class HashingTests(unittest.TestCase):
+    def test_each_input_is_hashed_once_before_and_once_after(self):
+        calls = []
+        with mock.patch.object(tool.extract_section_observations, "extract",
+                               side_effect=lambda export, **kw: calls.append(kw) or
+                               {"counts": {}, "provenance": {"replay_build": "x"}}), \
+             mock.patch.object(tool, "actor_rows", return_value=iter(())), \
+             mock.patch.object(tool, "build", return_value={}), \
+             mock.patch.object(tool, "sha", side_effect=lambda p: "h") as sha:
+            tool.extract(Path("e"))
+        self.assertEqual(calls, [{"hash_inputs": False}])
+        hashed = [c.args[0].name for c in sha.call_args_list]
+        self.assertEqual(sorted(hashed), sorted(
+            [*tool.INPUT_NAMES, *tool.INPUT_NAMES, *(p.name for p in tool.SOURCES)]))
+
+    def test_changed_input_still_rejected(self):
+        digests = iter("abcdefghijklmnopqrstuvwxyz")
+        with mock.patch.object(tool.extract_section_observations, "extract",
+                               return_value={"counts": {}, "provenance": {"replay_build": "x"}}), \
+             mock.patch.object(tool, "actor_rows", return_value=iter(())), \
+             mock.patch.object(tool, "build", return_value={}), \
+             mock.patch.object(tool, "sha", side_effect=lambda p: next(digests)):
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                tool.extract(Path("e"))

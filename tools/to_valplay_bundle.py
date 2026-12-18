@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 import gc
 import hashlib
@@ -37,6 +38,7 @@ from typing import NamedTuple
 try:
     import pyarrow as pa
     import pyarrow.compute as pc
+    import pyarrow.parquet as pq
     import numpy
 except ImportError:
     sys.exit("pyarrow and numpy are required: pip install pyarrow numpy")
@@ -44,7 +46,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import remove_tree, require_descendant  # noqa: E402
-from wire_bits import read_parquet  # noqa: E402
+from wire_bits import Bits, read_net_guids, read_parquet  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -498,57 +500,54 @@ def _resolve_equippable(net_guid, guid_outer, guid_path, guid_class):
 
 def _load_net_guids(export_dir):
     """Read net_guids.parquet into (guid -> outer, guid -> path, row count);
-    the count is the table's height, since both dicts drop rows."""
-    table = read_parquet(export_dir / "net_guids.parquet")
-    guids = table.column("net_guid").to_pylist()
-    paths = table.column("path").cast("string").to_pylist()
-    outers = table.column("outer_net_guid").to_pylist()
+    the count is the table's height, since both dicts drop rows, and a repeated
+    GUID keeps its last row instead of failing the conversion."""
+    guids, (paths, outers) = read_net_guids(export_dir, "path", "outer_net_guid")
     guid_outer = {g: o for g, o in zip(guids, outers) if o is not None}
     guid_path = {g: p for g, p in zip(guids, paths) if p}
-    return guid_outer, guid_path, len(table)
+    return guid_outer, guid_path, len(guids)
 
 
 # ---------------------------------------------------------------------------
 # Effect blob decoder (Python port of the Rust vrf-decode/src/effect.rs logic)
 # ---------------------------------------------------------------------------
-class _BitReader:
-    """Minimal bit-level reader for UE4 IntPacked, f32, f64."""
+class _BitReader(Bits):
+    """`wire_bits.Bits` over a window this port reads permissively: the buffer
+    need not be exactly the declared length (a payload shares its parent's bytes
+    and absolute bit offsets), and a read past the end ends the reader with
+    EOFError where `Bits.read` raises WireError."""
 
     def __init__(self, data: bytes, bit_len: int):
-        self._data = data
-        self._bit_len = bit_len
-        self._pos = 0
+        self.raw, self.pos, self.end = data, 0, bit_len
 
     def at_end(self) -> bool:
-        return self._pos >= self._bit_len
+        return self.pos >= self.end
 
     def bits_remaining(self) -> int:
-        return max(0, self._bit_len - self._pos)
+        return max(0, self.remaining())
 
     def tell(self) -> int:
-        return self._pos
+        return self.pos
 
     def read_bits(self, n: int) -> int:
         """`n` bits LSB first. A short read leaves the position at the end
         and raises EOFError; a declared length past the buffer raises
         IndexError (aborting the conversion) where a slice would pad zeros."""
-        start = self._pos
-        stop = min(start + n, self._bit_len)
-        if stop > start and stop > len(self._data) * 8:
+        start = self.pos
+        stop = min(start + n, self.end)
+        if stop > start and stop > len(self.raw) * 8:
             raise IndexError("index out of range")
-        if start + n > self._bit_len:
-            self._pos = self._bit_len
+        if start + n > self.end:
+            self.pos = self.end
             raise EOFError
-        self._pos = start + n
-        chunk = self._data[start >> 3:(start + n + 7) >> 3]
-        return (int.from_bytes(chunk, "little") >> (start & 7)) & ((1 << n) - 1)
+        return self._next(n)
 
     def read_int_packed(self) -> int:
         """Read a UE4 IntPacked value (7-bit variable-length, LSB first)."""
         value = 0
         shift = 0
         while True:
-            if self._pos + 8 > self._bit_len:
+            if self.pos + 8 > self.end:
                 raise EOFError
             byte_val = self.read_bits(8)
             has_more = byte_val & 1
@@ -561,14 +560,13 @@ class _BitReader:
         return value
 
     def read_f32(self) -> float:
-        bits = self.read_bits(32)
-        return _struct.unpack('<f', _struct.pack('<I', bits))[0]
+        return _struct.unpack('<f', _struct.pack('<I', self.read_bits(32)))[0]
 
     def read_f64(self) -> float:
         return _struct.unpack('<d', _struct.pack('<Q', self.read_bits(64)))[0]
 
     def skip_bits(self, n: int):
-        self._pos = min(self._pos + n, self._bit_len)
+        self.pos = min(self.pos + n, self.end)
 
 
 def _read_effect_vector(r: _BitReader):
@@ -995,7 +993,7 @@ def _normalize_prop_field_name(field_name: str, is_bool: bool) -> str:
     return field_name
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=4096)
 def _parse_field_path_cached(path: str):
     """Parse one path: `(parts, unparsable_segment_count)`, memoised (a
     replay's ~520k parses cover a few thousand distinct paths). The caller
@@ -1017,7 +1015,7 @@ def _parse_field_path_cached(path: str):
     return tuple(parts), unparsable
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=4096)
 def _container_names(path: str) -> tuple:
     """Every prefix of `path` ending at a '[': the containers its row implies."""
     return tuple(path[:i] for i, c in enumerate(path) if c == '[')
@@ -1194,7 +1192,15 @@ _DAMAGE_PARAM_RENAMES = {
 
 def _normalize_rpc_param(rpc_name: str, param: str, value, is_raw: bool,
                          tally=None) -> dict | None:
-    """Rename/reshape one RPC parameter to the reference format; None drops it.
+    """`_rpc_param_pair` as the one-member dict it describes."""
+    pair = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
+    return None if pair is None else {pair[0]: pair[1]}
+
+
+def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
+                    tally=None) -> tuple | None:
+    """Rename/reshape one RPC parameter to the reference format as
+    ``(name, value)``; None drops it.
 
     Only the damage RPCs are reshaped. Members of `LifeChangeEvents[]` and
     `LifeChangeBySection[]` are dropped: the parent blob carries them, and a
@@ -1206,7 +1212,7 @@ def _normalize_rpc_param(rpc_name: str, param: str, value, is_raw: bool,
     ):
         return None
     if rpc_name not in DAMAGE_RPC_NAMES:
-        return {param: value}
+        return param, value
 
     out_name = _DAMAGE_PARAM_RENAMES.get(param, param)
     if param == "RegionalDamage" and not is_raw:
@@ -1240,7 +1246,7 @@ def _normalize_rpc_param(rpc_name: str, param: str, value, is_raw: bool,
         # `_bone_region` files None under "other" but raises on a dict.
         _bump(tally, "damaged_bone_undecoded")
         value = None
-    return {out_name: value}
+    return out_name, value
 
 
 # ---------------------------------------------------------------------------
@@ -1325,14 +1331,17 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
     )
 
 
-def _dict_column_to_pylist(column):
+def _dict_column_to_pylist(column, intern=None):
     """A dictionary-encoded column as a list SHARING its string objects
     (`to_pylist` for any other column): one str per row costs a hundred-odd
-    MB of duplicates on 02d4d478 and is 2.3x slower."""
+    MB of duplicates on 02d4d478 and is 2.3x slower. `intern` (a dict) makes
+    the sharing hold across the batches of one file."""
     arr = column.combine_chunks()
     if not pa.types.is_dictionary(arr.type):
         return column.to_pylist()
     values = arr.dictionary.to_pylist()
+    if intern is not None:
+        values = [intern.setdefault(value, value) for value in values]
     return [values[i] if i is not None else None
             for i in arr.indices.to_pylist()]
 
@@ -1365,16 +1374,25 @@ def _nullable_numeric_to_pylist(column):
 
 
 class _FieldColumns(NamedTuple):
-    """fields.parquet as one Python list per column (row iteration is slow)."""
+    """fields.parquet as one sequence per column (row iteration is slow).
+
+    The non-null integer columns are `array.array('q')`: indexing yields a
+    Python int like a list does, at 8 bytes a row instead of ~36; `obj` is
+    that with -1 for a null object_net_guid, and `group_path` is `group_id`
+    (an index into `group_names`).
+    `raw_bits` holds bytes only on the rows whose blob a consumer can build
+    (`_raw_wanted`), None elsewhere; `class_net_cache` is 1 on a row whose
+    group_path contains `_ClassNetCache`."""
 
     n_rows: int
-    time_ms: list
-    packet_id: list
-    actor: list
-    obj: list
-    channel: list
-    group_path: list
-    handle: list
+    time_ms: object
+    packet_id: object
+    actor: object
+    obj: object
+    channel: object
+    group_id: object
+    group_names: list
+    handle: object
     field_name: list
     bit_count: list
     raw_bits: list
@@ -1382,66 +1400,266 @@ class _FieldColumns(NamedTuple):
     value_f64: list
     value_bool: list
     value_str: list
+    class_net_cache: bytearray
+
+
+#: The columns `_load_field_columns` reads: not `compatible_checksum`, which
+#: nothing here consumes, and not whatever a future export adds.
+_FIELD_COLUMNS = (
+    "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+    "group_path", "handle", "field_name", "bit_count", "raw_bits",
+    "value_i64", "value_f64", "value_bool", "value_str")
+
+#: Rows per Parquet batch read: the unit the per-batch tables are built over.
+_FIELD_BATCH_ROWS = 65536
+
+
+def _raw_wanted_names() -> frozenset:
+    """The RPC function names whose `Rpc.Param` rows may read raw_bits."""
+    return frozenset(_RAW_SOURCED_RPC_PARAMS)
+
+
+def _string_flags(column, predicate) -> numpy.ndarray:
+    """`predicate(s)` for every string of a batch column, nulls False, as a
+    bool array; a dictionary column evaluates it once per dictionary entry."""
+    arr = column.combine_chunks()
+    if pa.types.is_dictionary(arr.type):
+        table = numpy.array([bool(predicate(v)) if v is not None else False
+                             for v in arr.dictionary.to_pylist()] + [False], dtype=bool)
+        indices = pc.fill_null(arr.indices, len(table) - 1).to_numpy(zero_copy_only=False)
+        return table[indices]
+    return numpy.array([bool(predicate(v)) if v is not None else False
+                        for v in arr.to_pylist()], dtype=bool)
+
+
+def _group_path_ids(column, group_index, flags) -> bytes:
+    """A batch's group_path as int64 ids into `group_index` (path -> id, grown
+    in place) and, appended to `flags`, a byte per row: 1 when the path holds
+    `_ClassNetCache`. Both are decided once per distinct path of the batch."""
+    arr = column.combine_chunks()
+    if not pa.types.is_dictionary(arr.type):
+        arr = pc.dictionary_encode(arr)
+    if arr.null_count or arr.indices.null_count:
+        raise ValueError("fields.parquet column 'group_path' carries nulls; "
+                         "the export declares it non-null")
+    paths = arr.dictionary.to_pylist()
+    ids = numpy.array([group_index.setdefault(path, len(group_index)) for path in paths],
+                      dtype=numpy.int64)
+    rpc = numpy.array([CLASS_NET_CACHE_SUFFIX in path for path in paths], dtype=numpy.uint8)
+    indices = arr.indices.to_numpy(zero_copy_only=False)
+    flags += rpc[indices].tobytes()
+    return ids[indices].astype("<i8", copy=False).tobytes()
+
+
+def _raw_wanted(table, rpc_names) -> numpy.ndarray:
+    """Rows whose raw_bits can reach the bundle: no typed value (the blob
+    stands in for it), a RAW_BLOB_PREFERRED name, or a function in
+    `_RAW_SOURCED_RPC_PARAMS`. A superset only costs memory; a row missing from
+    it would publish a plausible wrong value, so the test is deliberately wide."""
+    typed_null = numpy.logical_and.reduce([
+        table.column(name).is_null().to_numpy(zero_copy_only=False)
+        for name in ("value_i64", "value_f64", "value_bool", "value_str")])
+    named = _string_flags(
+        table.column("field_name"),
+        lambda name: name in RAW_BLOB_PREFERRED or name.partition(".")[0] in rpc_names)
+    return typed_null | named
+
+
+def _int64_chunk(column, name) -> bytes:
+    """A non-null integer column as int64 bytes; a null is a failed read, not
+    the NaN `to_numpy` would widen it to."""
+    if column.null_count:
+        raise ValueError(f"fields.parquet column {name!r} carries "
+                         f"{column.null_count:,} nulls; the export declares it non-null")
+    return (pc.cast(column, pa.int64()).combine_chunks()
+            .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
 
 
 def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
-    """Read fields.parquet and extract every column we consume."""
+    """Read fields.parquet in batches and extract every column we consume."""
     t0 = time.time()
     if verbose:
         print("Loading fields.parquet...")
-    table = read_parquet(fields_path)
-    n_rows = len(table)
+    ints = {name: array.array("q") for name in
+            ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle")}
+    obj = array.array("q")
+    group_ids = array.array("q")
+    lists = {name: [] for name in (
+        "bit_count", "field_name", "raw_bits",
+        "value_i64", "value_f64", "value_bool", "value_str")}
+    flags = bytearray()
+    group_index = {}
+    intern = {}
+    rpc_names = _raw_wanted_names()
+    n_rows = 0
+    with pq.ParquetFile(fields_path, pre_buffer=False) as source:
+        present = set(source.schema_arrow.names)
+        columns = [name for name in _FIELD_COLUMNS if name in present]
+        for batch in source.iter_batches(batch_size=_FIELD_BATCH_ROWS, columns=columns,
+                                         use_threads=False):
+            table = pa.Table.from_batches([batch])
+            n_rows += table.num_rows
+            for name, values in ints.items():
+                values.frombytes(_int64_chunk(table.column(name), name))
+            for name in ("bit_count", "value_i64", "value_f64", "value_bool"):
+                lists[name] += _nullable_numeric_to_pylist(table.column(name))
+            for name in ("field_name", "value_str"):
+                lists[name] += _dict_column_to_pylist(table.column(name), intern)
+            guids = table.column("object_net_guid").combine_chunks()
+            obj.frombytes(pc.fill_null(pc.cast(guids, pa.int64()), -1)
+                          .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
+            group_ids.frombytes(_group_path_ids(table.column("group_path"), group_index,
+                                                flags))
+            raw = table.column("raw_bits").combine_chunks()
+            wanted = _raw_wanted(table, rpc_names)
+            lists["raw_bits"] += pc.if_else(
+                pa.array(wanted), raw, pa.scalar(None, type=raw.type)).to_pylist()
     if verbose:
         print(f"  {n_rows:,} rows loaded in {time.time()-t0:.1f}s")
 
-    t0 = time.time()
-    if verbose:
-        print("Extracting columns...")
-
-    cols = _FieldColumns(
+    return _FieldColumns(
         n_rows=n_rows,
-        time_ms=_numeric_column_to_pylist(table.column('time_ms')),
-        packet_id=_numeric_column_to_pylist(table.column('packet_id')),
-        actor=_numeric_column_to_pylist(table.column('actor_net_guid')),
+        time_ms=ints["time_ms"], packet_id=ints["packet_id"],
+        actor=ints["actor_net_guid"],
         # Null for actor blocks, where the reference repeats the actor guid.
-        obj=_nullable_numeric_to_pylist(table.column('object_net_guid')),
-        channel=_numeric_column_to_pylist(table.column('channel_index')),
-        group_path=_dict_column_to_pylist(table.column('group_path')),
-        handle=_numeric_column_to_pylist(table.column('handle')),
-        field_name=_dict_column_to_pylist(table.column('field_name')),
-        bit_count=_numeric_column_to_pylist(table.column('bit_count')),
-        raw_bits=table.column('raw_bits').to_pylist(),
-        value_i64=_nullable_numeric_to_pylist(table.column('value_i64')),
-        value_f64=_nullable_numeric_to_pylist(table.column('value_f64')),
-        value_bool=_nullable_numeric_to_pylist(table.column('value_bool')),
-        value_str=_dict_column_to_pylist(table.column('value_str')),
+        obj=obj,
+        channel=ints["channel_index"],
+        group_id=group_ids, group_names=list(group_index), handle=ints["handle"],
+        field_name=lists["field_name"], bit_count=lists["bit_count"],
+        raw_bits=lists["raw_bits"],
+        value_i64=lists["value_i64"], value_f64=lists["value_f64"],
+        value_bool=lists["value_bool"], value_str=lists["value_str"],
+        class_net_cache=flags,
     )
 
-    if verbose:
-        print(f"  Columns extracted in {time.time()-t0:.1f}s")
-    return cols
+
+class _RowGroups:
+    """Row indices grouped by key, numbered in the order of each group's first
+    row (the order the dict this replaces iterated in), each group's rows
+    ascending. Held as sorted index arrays, not a list per group: 270 MB on
+    02d4d478's 777,838 groups."""
+
+    __slots__ = ("rows", "starts", "ends", "order")
+
+    def __init__(self, rows, keys):
+        # lexsort is stable, so a group's rows stay ascending and its first
+        # element is its first row; the last key is the primary one.
+        sorted_at = numpy.lexsort(keys[::-1]) if len(rows) else numpy.empty(0, dtype=numpy.intp)
+        self.rows = rows[sorted_at]
+        change = numpy.zeros(len(rows), dtype=bool)
+        if len(rows):
+            change[0] = True
+            for key in keys:
+                key = key[sorted_at]
+                change[1:] |= key[1:] != key[:-1]
+        self.starts = numpy.flatnonzero(change)
+        self.ends = numpy.append(self.starts[1:], len(rows)).astype(numpy.int64)
+        self.order = numpy.argsort(self.rows[self.starts], kind="stable")
+
+    def __len__(self) -> int:
+        return len(self.order)
+
+    def rows_of(self, slot: int) -> list:
+        """The ascending row indices of the `slot`'th group in iteration order."""
+        group = self.order[slot]
+        return self.rows[self.starts[group]:self.ends[group]].tolist()
+
+    def first_rows(self) -> numpy.ndarray:
+        """Each group's first row, in iteration order (so ascending)."""
+        return self.rows[self.starts[self.order]]
+
+    def sizes(self) -> numpy.ndarray:
+        return (self.ends - self.starts)[self.order]
+
+    def any_row(self, mask) -> numpy.ndarray:
+        """Per group in iteration order: does `mask` (per row) hold on any row."""
+        if not len(self.starts):
+            return numpy.zeros(0, dtype=bool)
+        return numpy.logical_or.reduceat(mask[self.rows], self.starts)[self.order]
+
+
+_PACK_LIMIT = 1 << 32
+
+
+def _packed_key(high, low, what) -> numpy.ndarray:
+    """`high << 32 | low` over two non-negative arrays below 2**32: one sortable
+    key for two columns. An out-of-range value would collide, so it raises."""
+    for name, values in what:
+        if len(values) and (values.min() < 0 or values.max() >= _PACK_LIMIT):
+            raise ValueError(f"fields.parquet column {name!r} leaves 0..2**32-1")
+    return (high.astype(numpy.uint64) << numpy.uint64(32)) | low.astype(numpy.uint64)
 
 
 def _group_rows(cols: _FieldColumns):
     """Group field rows into property and RPC (group_path contains
-    '_ClassNetCache') groups of row indices, in one pass: the dicts' insertion
+    '_ClassNetCache') groups of row indices, in one pass: the groups' first-row
     order decides how events tying on (packet_id, time_ms) are written."""
-    prop_groups = defaultdict(list)
-    rpc_groups = defaultdict(list)
+    n = cols.n_rows
     # Counted, to compare with quality.net.unresolved_rpc_payloads_preserved.
-    unresolved_cnc_rows = 0
-    for i, (pid, actor, obj, gp, handle, fn) in enumerate(zip(
-            cols.packet_id, cols.actor, cols.obj, cols.group_path, cols.handle,
-            cols.field_name)):
-        if fn == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME:
-            unresolved_cnc_rows += 1
-        elif CLASS_NET_CACHE_SUFFIX in gp:
-            rpc_groups[(pid, actor, obj, gp, handle)].append(i)
-        else:
-            # Keyed by subobject too: a character's ItemSlot subobjects
-            # would otherwise merge into one slot.
-            prop_groups[(pid, actor, obj, gp)].append(i)
-    return prop_groups, rpc_groups, unresolved_cnc_rows
+    unresolved = numpy.fromiter(
+        (name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME for name in cols.field_name),
+        dtype=bool, count=n)
+    rpc = numpy.frombuffer(cols.class_net_cache, dtype=numpy.uint8).astype(bool)
+    packet = numpy.frombuffer(cols.packet_id, dtype=numpy.int64)
+    actor = numpy.frombuffer(cols.actor, dtype=numpy.int64)
+    obj = numpy.frombuffer(cols.obj, dtype=numpy.int64)
+    group = numpy.frombuffer(cols.group_id, dtype=numpy.int64)
+    handle = numpy.frombuffer(cols.handle, dtype=numpy.int64)
+    if len(group) and group.max() >= 1 << 24:
+        raise ValueError("fields.parquet holds 2**24 distinct group paths")
+    # Keyed by subobject too: a character's ItemSlot subobjects would
+    # otherwise merge into one slot. A null object is -1, so +1 keeps it apart.
+    groups = []
+    for rows, with_handle in ((numpy.flatnonzero(~unresolved & ~rpc), False),
+                              (numpy.flatnonzero(~unresolved & rpc), True)):
+        keys = [_packed_key(packet[rows], actor[rows],
+                            (("packet_id", packet[rows]), ("actor_net_guid", actor[rows]))),
+                ((obj[rows] + 1).astype(numpy.uint64) << numpy.uint64(24))
+                | group[rows].astype(numpy.uint64)]
+        if with_handle:
+            keys.append(handle[rows].astype(numpy.uint64))
+        groups.append(_RowGroups(rows, keys))
+    return groups[0], groups[1], int(unresolved.sum())
+
+
+class _EventPlan:
+    """Every bundle event as its (packet_id, time_ms) sort key and the source
+    that builds it, in phase order. Nothing is built until it is written, in
+    sorted order, and dropped as soon as it is: 790,081 events on 02d4d478 were
+    ~560 MB of dicts, ~230 MB as encoded lines. A source is
+    `build(slot) -> [encoded line, ...]`, registered by `add_source`."""
+
+    __slots__ = ("packets", "times", "kinds", "slots", "sources")
+
+    def __init__(self):
+        self.packets = array.array("q")
+        self.times = array.array("q")
+        self.kinds = array.array("q")
+        self.slots = array.array("q")
+        self.sources = []
+
+    def add_source(self, build, packets, times) -> None:
+        """Register `build` and one event slot per (packet, time) pair, slot
+        numbers 0.. in the given order."""
+        kind = len(self.sources)
+        self.sources.append(build)
+        packets = numpy.asarray(packets, dtype="<i8")
+        self.packets.frombytes(packets.tobytes())
+        self.times.frombytes(numpy.asarray(times, dtype="<i8").tobytes())
+        self.kinds.frombytes(numpy.full(len(packets), kind, dtype="<i8").tobytes())
+        self.slots.frombytes(numpy.arange(len(packets), dtype="<i8").tobytes())
+
+    def add_encoded(self, entries) -> None:
+        """Register events built now: `(packet_id, time_ms, event)` triples,
+        encoded here and written from the list."""
+        entries = list(entries)
+        lines = [_JSON.encode(event) for _, _, event in entries]
+        self.add_source(lambda slot: [lines[slot]],
+                        [packet for packet, _, _ in entries],
+                        [time_ms for _, time_ms, _ in entries])
+
+    def __len__(self) -> int:
+        return len(self.packets)
 
 
 #: `actors.event` -> the bundle event type (`open` is actor_spawned). `dormant`
@@ -1493,25 +1711,39 @@ def _packets_at_or_before(cols: "_FieldColumns", times: list) -> list:
     """Order packet-less Event chunks among packet-ordered rows: each time
     maps to the largest packet id of a field row at or before it (0 before
     the first), a prefix maximum that stays monotone when a bad frame gives a
-    later packet an earlier time. Ordering only, never published."""
+    later packet an earlier time. Ordering only, never published.
+
+    Sorts the few times, not the rows: each row files its packet under the
+    first sorted time not before it, and a running maximum over the sorted
+    times is the answer."""
+    queries = numpy.asarray(times, dtype=numpy.int64)
     row_times = numpy.asarray(cols.time_ms, dtype=numpy.int64)
-    order = numpy.argsort(row_times, kind="stable")
-    packets = numpy.asarray(cols.packet_id, dtype=numpy.int64)[order]
-    prefix = numpy.concatenate(([0], numpy.maximum.accumulate(packets)))
-    return prefix[numpy.searchsorted(row_times[order], times, side="right")].tolist()
+    packets = numpy.asarray(cols.packet_id, dtype=numpy.int64)
+    order = numpy.argsort(queries, kind="stable")
+    ordered = queries[order]
+    slot = numpy.searchsorted(ordered, row_times, side="left")
+    none = numpy.iinfo(numpy.int64).min
+    best = numpy.full(len(ordered) + 1, none, dtype=numpy.int64)
+    numpy.maximum.at(best, slot, packets)
+    running = numpy.maximum.accumulate(best[:len(ordered)])
+    result = numpy.empty(len(ordered), dtype=numpy.int64)
+    result[order] = numpy.where(running == none, 0, running)
+    return result.tolist()
 
 
 def _build_server_timeline_events(export_dir: Path, cols: "_FieldColumns",
-                                  verbose: bool) -> tuple[list, int]:
+                                  verbose: bool, plan: _EventPlan) -> tuple[int, int]:
     """Publish the Event-chunk timeline through a privacy-safe allowlist.
 
     events.parquet also holds a replay-scoped id, free-form metadata and raw
     payload bytes, any of which may identify an account or match, so none
     crosses. The payload FString crosses only when it equals the group's
     public enum constant and the tag/time tuple matches the measured layout.
-    Returns ``(events, rows_read)``.
+    Adds the events to `plan`; returns ``(events_added, rows_read)``.
     """
-    table = read_parquet(export_dir / "events.parquet")
+    table = read_parquet(export_dir / "events.parquet", columns=[
+        "group", "time1", "time2", "word0", "word1", "payload_tag", "payload_name",
+        "payload_seconds"])
     groups = _dict_column_to_pylist(table.column("group"))
     time1 = _numeric_column_to_pylist(table.column("time1"))
     time2 = _numeric_column_to_pylist(table.column("time2"))
@@ -1521,7 +1753,7 @@ def _build_server_timeline_events(export_dir: Path, cols: "_FieldColumns",
     payload_name = table.column("payload_name").to_pylist()
     payload_seconds = _nullable_numeric_to_pylist(table.column("payload_seconds"))
     packet_keys = _packets_at_or_before(cols, time1)
-    events = []
+    entries = []
 
     for (group, first_time, second_time, first_word, second_word, tag,
          payload_enum_name, seconds, packet_key) in zip(
@@ -1556,11 +1788,12 @@ def _build_server_timeline_events(export_dir: Path, cols: "_FieldColumns",
             event["payload_tag"] = tag
             event["payload_name"] = payload_enum_name
             event["payload_seconds"] = _f32_shortest(seconds)
-        events.append((packet_key, first_time, event))
+        entries.append((packet_key, first_time, event))
+    plan.add_encoded(entries)
 
     if verbose:
-        print(f"  {len(events):,} server timeline events from events.parquet")
-    return events, len(table)
+        print(f"  {len(table):,} server timeline events from events.parquet")
+    return len(table), len(table)
 
 
 def _spawn_axes(row: dict, axes: tuple):
@@ -1573,11 +1806,13 @@ def _spawn_axes(row: dict, axes: tuple):
             for axis, value in zip(axes, values)}
 
 
-def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
-    """actor_spawned / actor_closed / actor_dormant events, and `guid_class`
-    (actor GUID -> spawn class path) for the shots' weapon identity."""
-    events = []
+def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally",
+                        plan: _EventPlan):
+    """actor_spawned / actor_closed / actor_dormant events, added to `plan`,
+    and `guid_class` (actor GUID -> spawn class path) for the shots' weapon
+    identity."""
     guid_class = {}
+    entries = []
     counts = Counter(dict.fromkeys(_ACTOR_EVENT_TYPES.values(), 0))
     rows = read_parquet(export_dir / "actors.parquet").to_pylist()
     for row in rows:
@@ -1606,18 +1841,28 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
             event["archetype_path"] = row["archetype_path"]
             event["location"] = _spawn_axes(row, ("x", "y", "z"))
             event["rotation"] = _spawn_axes(row, ("pitch", "yaw", "roll"))
-        events.append((row["packet_id"], row["time_ms"], event))
+        entries.append((row["packet_id"], row["time_ms"], event))
+    plan.add_encoded(entries)
 
     if verbose:
         print(f"  {len(rows):,} actor lifecycle events from actors.parquet")
         for name, count in sorted(counts.items()):
             print(f"    {name}: {count:,}")
-    return events, guid_class
+    return guid_class
 
 
-def _build_property_events(cols: _FieldColumns, prop_groups: dict, tally: _Tally,
-                           combat_report_names=None):
-    """export_group_received events from the replicated-property groups. An
+def _group_key(cols: _FieldColumns, row: int, *, with_handle: bool) -> tuple:
+    """(packet_id, actor, object or None, group_path[, handle]) of one row:
+    what its group is keyed on."""
+    obj = cols.obj[row]
+    key = (cols.packet_id[row], cols.actor[row], None if obj < 0 else obj,
+           cols.group_names[cols.group_id[row]])
+    return key + (cols.handle[row],) if with_handle else key
+
+
+def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
+                    combat_report_names=None) -> dict:
+    """The export_group_received event of one replicated-property group. An
     unnamed row is dropped and counted; its group still emits an event."""
     col_time = cols.time_ms
     col_fn = cols.field_name
@@ -1629,105 +1874,103 @@ def _build_property_events(cols: _FieldColumns, prop_groups: dict, tally: _Tally
     col_bool = cols.value_bool
     col_str = cols.value_str
 
-    events = []
-    for (pid, actor, obj, gp), row_indices in prop_groups.items():
-        ms = col_time[row_indices[0]]
+    first = row_indices[0]
+    ms = col_time[first]
+    pid, actor, obj, gp = _group_key(cols, first, with_handle=False)
 
-        # A container row ("Rounds", "Sel[1].Att") arrives beside its decoded
-        # elements, before or after them; every prefix ending at a '[' names
-        # one, and the second pass skips it at any depth.
-        indexed_names = set()
-        for ri in row_indices:
-            fn = col_fn[ri]
-            if fn and '[' in fn:
-                indexed_names.update(_container_names(fn))
+    # A container row ("Rounds", "Sel[1].Att") arrives beside its decoded
+    # elements, before or after them; every prefix ending at a '[' names
+    # one, and the second pass skips it at any depth.
+    indexed_names = set()
+    for ri in row_indices:
+        fn = col_fn[ri]
+        if fn and '[' in fn:
+            indexed_names.update(_container_names(fn))
 
-        payload = {}
-        blob_state = {}  # {RAW_BLOB_PREFERRED name: blob built?}
-        for ri in row_indices:
-            fn = col_fn[ri]
-            if fn is None:
-                tally.bump("unnamed_property_rows")
-                continue
-            value, is_raw = _get_value(
-                col_i64[ri], col_f64[ri], col_bool[ri], col_str[ri],
-                col_raw[ri], col_bits[ri], tally
-            )
-            type_name = RAW_BLOB_PREFERRED.get(fn)
-            if type_name is not None:
-                # A second row of this name replaces the first one's blob or
-                # stand-in below, or is dropped behind its blob.
-                if fn in payload:
-                    tally.bump("property_key_collisions")
-                raw = col_raw[ri]
-                if raw is not None:
-                    blob = _raw_blob(raw, col_bits[ri])
-                    blob["TypeName"] = type_name
-                    payload[fn] = blob
-                    blob_state[fn] = True
-                else:
-                    # Counted when the event is complete; a typed value goes
-                    # in the blob's place (skipped visibly) unless one was built.
-                    blob_state.setdefault(fn, False)
-                    if value is not None and not blob_state[fn]:
-                        payload[fn] = value
-                continue
-            # A container is skipped raw or typed: its elements carry the data.
-            if fn in indexed_names or (value is None and not is_raw):
-                continue
-
-            # See "Combat report leaf labels".
-            fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
-
-            is_bool = col_bool[ri] is not None
-            fn = _normalize_prop_field_name(fn, is_bool)
-
-            if fn in VECTOR_PROPERTIES and isinstance(value, str):
-                parsed_vec = _parse_vector_or_none(value)
-                if parsed_vec is not None:
-                    value = parsed_vec
-            elif fn in JSON_OBJECT_PROPERTIES and isinstance(value, str):
-                # A value that will not parse is a parser bug: it stops the run.
-                value = json.loads(value)
-
-            parts = _parse_field_path(fn, tally)
-            if len(parts) == 1 and parts[0][1] is None:
-                bare_name = parts[0][0]
-                # Struct members and static-array elements share a name only
-                # `handle` tells apart, so a repeat is a different property
-                # (most of 02d4d478's 28,845 collisions); keyed by name anyway,
-                # as valplay consumes names.
-                if bare_name in payload:
-                    _count_overwrite(tally, payload[bare_name])
-                payload[bare_name] = value
-            elif parts[0][0] in RAW_BLOB_PREFERRED:
-                # A decoded member of a raw-blob field is not published (the
-                # blob carries it), so one whose event built no blob is a loss.
-                blob_state.setdefault(parts[0][0], False)
+    payload = {}
+    blob_state = {}  # {RAW_BLOB_PREFERRED name: blob built?}
+    for ri in row_indices:
+        fn = col_fn[ri]
+        if fn is None:
+            tally.bump("unnamed_property_rows")
+            continue
+        value, is_raw = _get_value(
+            col_i64[ri], col_f64[ri], col_bool[ri], col_str[ri],
+            col_raw[ri], col_bits[ri], tally
+        )
+        type_name = RAW_BLOB_PREFERRED.get(fn)
+        if type_name is not None:
+            # A second row of this name replaces the first one's blob or
+            # stand-in below, or is dropped behind its blob.
+            if fn in payload:
+                tally.bump("property_key_collisions")
+            raw = col_raw[ri]
+            if raw is not None:
+                blob = _raw_blob(raw, col_bits[ri])
+                blob["TypeName"] = type_name
+                payload[fn] = blob
+                blob_state[fn] = True
             else:
-                _set_nested(payload, parts, value, tally)
+                # Counted when the event is complete; a typed value goes
+                # in the blob's place (skipped visibly) unless one was built.
+                blob_state.setdefault(fn, False)
+                if value is not None and not blob_state[fn]:
+                    payload[fn] = value
+            continue
+        # A container is skipped raw or typed: its elements carry the data.
+        if fn in indexed_names or (value is None and not is_raw):
+            continue
 
-        _count_unbuilt_blobs(blob_state, tally)
-        _drop_padding_elements(payload)
+        # See "Combat report leaf labels".
+        fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
 
-        # Emitted even when empty: some events are existence signals.
-        event = {
-            "type": "export_group_received",
-            "time_ms": ms,
-            "export_group_path": gp,
-            "actor_net_guid": actor,
-            "object_net_guid": obj if obj is not None else actor,
-            "payload": payload,
-        }
-        events.append((pid, ms, event))
+        is_bool = col_bool[ri] is not None
+        fn = _normalize_prop_field_name(fn, is_bool)
 
-    return events
+        if fn in VECTOR_PROPERTIES and isinstance(value, str):
+            parsed_vec = _parse_vector_or_none(value)
+            if parsed_vec is not None:
+                value = parsed_vec
+        elif fn in JSON_OBJECT_PROPERTIES and isinstance(value, str):
+            # A value that will not parse is a parser bug: it stops the run.
+            value = json.loads(value)
+
+        parts = _parse_field_path(fn, tally)
+        if len(parts) == 1 and parts[0][1] is None:
+            bare_name = parts[0][0]
+            # Struct members and static-array elements share a name only
+            # `handle` tells apart, so a repeat is a different property
+            # (most of 02d4d478's 28,845 collisions); keyed by name anyway,
+            # as valplay consumes names.
+            if bare_name in payload:
+                _count_overwrite(tally, payload[bare_name])
+            payload[bare_name] = value
+        elif parts[0][0] in RAW_BLOB_PREFERRED:
+            # A decoded member of a raw-blob field is not published (the
+            # blob carries it), so one whose event built no blob is a loss.
+            blob_state.setdefault(parts[0][0], False)
+        else:
+            _set_nested(payload, parts, value, tally)
+
+    _count_unbuilt_blobs(blob_state, tally)
+    _drop_padding_elements(payload)
+
+    # Emitted even when empty: some events are existence signals.
+    return {
+        "type": "export_group_received",
+        "time_ms": ms,
+        "export_group_path": gp,
+        "actor_net_guid": actor,
+        "object_net_guid": obj if obj is not None else actor,
+        "payload": payload,
+    }
 
 
-def _build_rpc_events(cols: _FieldColumns, rpc_groups: dict,
-                      shot_ctx: _ShotContext, tally: _Tally):
-    """rpc_received events, the shot first for a shot RPC:
-    ``(events, shot_count, resolved_weapon_count)``.
+def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
+                tally: _Tally) -> tuple:
+    """The events of one RPC invocation group: ``(events, is_shot)``, the shot
+    event first when the RPC is a shot, ``([], False)`` for a group no row
+    names.
 
     Counted, not fixed: a function invoked TWICE on one object in one packet
     is one group whose second call overwrites the first's parameters (nothing
@@ -1743,109 +1986,163 @@ def _build_rpc_events(cols: _FieldColumns, rpc_groups: dict,
     col_bool = cols.value_bool
     col_str = cols.value_str
 
-    events = []
-    shot_count = 0
-    resolved_weapon_count = 0
+    first = row_indices[0]
+    ms = col_time[first]
+    pid, actor, obj, gp = _group_key(cols, first, with_handle=False)
 
-    for (pid, actor, obj, gp, handle), row_indices in rpc_groups.items():
-        ms = col_time[row_indices[0]]
-
-        rpc_name = None
-        payload = {}
-        effect_blobs = {}  # shot array parameter -> _EffectBlob
-        blob_state = {}  # {raw-sourced parameter: blob built?}
-        for ri in row_indices:
-            fn = col_fn[ri]
-            if fn is None:
-                tally.bump("unnamed_rpc_rows")
-                continue
-            name, param = _split_rpc_field(fn)
-            if rpc_name is None:
-                rpc_name = name
-            value, is_raw = _get_value(
-                col_i64[ri], col_f64[ri], col_bool[ri], col_str[ri],
-                col_raw[ri], col_bits[ri], tally
-            )
-            if param is None:
-                # The function row itself: a zero-parameter RPC, or the whole
-                # unbound parameter block as bits (608 rows on 02d4d478), kept
-                # under the function's name (vrfkit-only), so "payload: null"
-                # means only "no parameters".
-                if value is not None:
-                    if name in payload:
-                        tally.bump("rpc_param_collisions")
-                    payload[name] = value
-                continue
-            # The RAW_BLOB_PREFERRED rule for `_RAW_SOURCED_RPC_PARAMS`;
-            # `_get_value` ran above, so multi_typed_rows still sees the row.
-            sourced = _RAW_SOURCED_RPC_PARAMS.get(name)
-            if sourced is not None:
-                if param in sourced:
-                    raw = col_raw[ri]
-                    if raw is not None:
-                        bits = col_bits[ri]
-                        if name == "ReplayPlayContinuousEffectAtLocation":
-                            effect_blobs[param] = _EffectBlob(bytes(raw), bits)
-                        value = _raw_blob(raw, bits)
-                        is_raw = True
-                        blob_state[param] = True
-                    else:
-                        # Counted when the invocation is complete.
-                        blob_state.setdefault(param, False)
-                elif "[" in param:
-                    member_of = param.split("[", 1)[0]
-                    if member_of in sourced:
-                        # A decoded member, dropped by `_normalize_rpc_param`
-                        # because the blob carries it: the blob is expected.
-                        blob_state.setdefault(member_of, False)
-            if value is None and not is_raw:
-                continue
-            param_out = _normalize_rpc_param(rpc_name, param, value, is_raw, tally)
-            if param_out is not None:
-                for k, v in param_out.items():
-                    if k in payload:
-                        tally.bump("rpc_param_collisions")
-                    payload[k] = v
-
-        _count_unbuilt_blobs(blob_state, tally)
-
-        if rpc_name is None:
-            tally.bump("unnamed_rpc_invocations")
+    rpc_name = None
+    payload = {}
+    effect_blobs = {}  # shot array parameter -> _EffectBlob
+    blob_state = {}  # {raw-sourced parameter: blob built?}
+    for ri in row_indices:
+        fn = col_fn[ri]
+        if fn is None:
+            tally.bump("unnamed_rpc_rows")
             continue
+        name, param = _split_rpc_field(fn)
+        if rpc_name is None:
+            rpc_name = name
+        value, is_raw = _get_value(
+            col_i64[ri], col_f64[ri], col_bool[ri], col_str[ri],
+            col_raw[ri], col_bits[ri], tally
+        )
+        if param is None:
+            # The function row itself: a zero-parameter RPC, or the whole
+            # unbound parameter block as bits (608 rows on 02d4d478), kept
+            # under the function's name (vrfkit-only), so "payload: null"
+            # means only "no parameters".
+            if value is not None:
+                if name in payload:
+                    tally.bump("rpc_param_collisions")
+                payload[name] = value
+            continue
+        # The RAW_BLOB_PREFERRED rule for `_RAW_SOURCED_RPC_PARAMS`;
+        # `_get_value` ran above, so multi_typed_rows still sees the row.
+        sourced = _RAW_SOURCED_RPC_PARAMS.get(name)
+        if sourced is not None:
+            if param in sourced:
+                raw = col_raw[ri]
+                if raw is not None:
+                    bits = col_bits[ri]
+                    if name == "ReplayPlayContinuousEffectAtLocation":
+                        effect_blobs[param] = _EffectBlob(bytes(raw), bits)
+                    value = _raw_blob(raw, bits)
+                    is_raw = True
+                    blob_state[param] = True
+                else:
+                    # Counted when the invocation is complete.
+                    blob_state.setdefault(param, False)
+            elif "[" in param:
+                member_of = param.split("[", 1)[0]
+                if member_of in sourced:
+                    # A decoded member, dropped by `_normalize_rpc_param`
+                    # because the blob carries it: the blob is expected.
+                    blob_state.setdefault(member_of, False)
+        if value is None and not is_raw:
+            continue
+        param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
+        if param_out is not None:
+            k, v = param_out
+            if k in payload:
+                tally.bump("rpc_param_collisions")
+            payload[k] = v
 
-        if rpc_name == "ReplayPlayContinuousEffectAtLocation":
-            # No blob guard: an effect with only scalar params (7 of 02d4d478's
-            # 2,647) is still a shot, as in the reference.
-            first = row_indices[0]
-            shot_event = _build_shot_event(
-                shot_ctx, ms, pid, actor,
-                obj,
-                cols.channel[first], payload,
-                _EffectBlobs(*map(effect_blobs.get, (
-                    "FloatValues", "ObjectValues", "VectorValues"))),
-                tally=tally,
-            )
-            events.append((pid, ms, shot_event))
-            shot_count += 1
-            if shot_event["shot"]["equippable"] is not None:
-                resolved_weapon_count += 1
+    _count_unbuilt_blobs(blob_state, tally)
 
-        event = {
-            "type": "rpc_received",
-            "time_ms": ms,
-            "function_name": rpc_name,
-            "actor_net_guid": actor,
-            "object_net_guid": obj,
-            "payload": payload if payload else None,
-        }
-        events.append((pid, ms, event))
+    if rpc_name is None:
+        tally.bump("unnamed_rpc_invocations")
+        return [], False
 
-    return events, shot_count, resolved_weapon_count
+    events = []
+    is_shot = rpc_name == "ReplayPlayContinuousEffectAtLocation"
+    if is_shot:
+        # No blob guard: an effect with only scalar params (7 of 02d4d478's
+        # 2,647) is still a shot, as in the reference.
+        events.append(_build_shot_event(
+            shot_ctx, ms, pid, actor,
+            obj,
+            cols.channel[first], payload,
+            _EffectBlobs(*map(effect_blobs.get, (
+                "FloatValues", "ObjectValues", "VectorValues"))),
+            tally=tally,
+        ))
+
+    events.append({
+        "type": "rpc_received",
+        "time_ms": ms,
+        "function_name": rpc_name,
+        "actor_net_guid": actor,
+        "object_net_guid": obj,
+        "payload": payload if payload else None,
+    })
+    return events, is_shot
 
 
-def _write_events(events: list, output_dir: Path, verbose: bool) -> tuple[int, int]:
-    """Stable-sort on (packet_id, time_ms) and write events.ndjson:
-    ``(events_written, time_ms_regressions)``.
+class _RpcCounts:
+    """The shots the RPC events turned up, for the manifest and the summary."""
+
+    __slots__ = ("shots", "resolved_weapons")
+
+    def __init__(self):
+        self.shots = 0
+        self.resolved_weapons = 0
+
+
+def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
+                          tally: _Tally, plan: _EventPlan, combat_report_names=None):
+    """Register one export_group_received event per replicated-property group:
+    its key is the packet and time of its first row, and it is built, counted
+    and encoded when `plan` is written."""
+    first = prop_groups.first_rows()
+    encode = _JSON.encode
+    plan.add_source(
+        lambda slot: [encode(_property_event(
+            cols, prop_groups.rows_of(slot), tally, combat_report_names))],
+        numpy.frombuffer(cols.packet_id, dtype=numpy.int64)[first],
+        numpy.frombuffer(cols.time_ms, dtype=numpy.int64)[first])
+
+
+def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
+                     shot_ctx: _ShotContext, tally: _Tally, plan: _EventPlan) -> _RpcCounts:
+    """Register the rpc_received events (and a shot's valorant_shot_received)
+    of the RPC invocation groups, as `_plan_property_events` does. A group no
+    row names is dropped here, counted as its rows and its invocation; the
+    returned counts are complete once `plan` is written."""
+    counts = _RpcCounts()
+    first = rpc_groups.first_rows()
+    sizes = rpc_groups.sizes()
+    named = numpy.fromiter((name is not None for name in cols.field_name),
+                           dtype=bool, count=cols.n_rows)
+    # Whether any row of a group is named, per group in iteration order.
+    group_named = rpc_groups.any_row(named)
+    dropped = ~group_named
+    tally.bump("unnamed_rpc_rows", int(sizes[dropped].sum()))
+    tally.bump("unnamed_rpc_invocations", int(dropped.sum()))
+    keep = numpy.flatnonzero(group_named)
+    encode = _JSON.encode
+
+    def build(slot):
+        events, is_shot = _rpc_events(cols, rpc_groups.rows_of(int(keep[slot])), shot_ctx, tally)
+        if is_shot:
+            counts.shots += 1
+            if events[0]["shot"]["equippable"] is not None:
+                counts.resolved_weapons += 1
+        return [encode(event) for event in events]
+
+    plan.add_source(
+        build,
+        numpy.frombuffer(cols.packet_id, dtype=numpy.int64)[first[keep]],
+        numpy.frombuffer(cols.time_ms, dtype=numpy.int64)[first[keep]])
+    return counts
+
+
+#: Events built and written per block of events.ndjson.
+_EVENT_WRITE_BLOCK = 4096
+
+
+def _write_events(plan: _EventPlan, output_dir: Path, verbose: bool) -> tuple[int, int]:
+    """Stable-sort on (packet_id, time_ms) and write events.ndjson, building
+    each event as it is reached: ``(events_written, time_ms_regressions)``.
 
     packet_id is the wire's only total order; ties keep the phase order
     ("Conversion phases"). time_ms is not monotonic (a non-finite frame gives
@@ -1854,21 +2151,27 @@ def _write_events(events: list, output_dir: Path, verbose: bool) -> tuple[int, i
     t0 = time.time()
     if verbose:
         print("Sorting and writing events.ndjson...")
-    events.sort(key=lambda x: (x[0], x[1]))
-
+    packets = numpy.frombuffer(plan.packets, dtype=numpy.int64)
+    times = numpy.frombuffer(plan.times, dtype=numpy.int64)
+    kinds = numpy.frombuffer(plan.kinds, dtype=numpy.int64)
+    slots = numpy.frombuffer(plan.slots, dtype=numpy.int64)
+    # lexsort is stable and its last key is the primary one. A shot's two
+    # events share their group's key and come out of one slot, shot first, as
+    # they were appended; the line count differs from the slot count by them.
+    order = numpy.lexsort((times, packets))
+    regressions = int(numpy.count_nonzero(times[order][1:] < times[order][:-1]))
     events_written = 0
-    regressions = 0
-    previous_ms = None
-    encode = _JSON.encode
+    sources = plan.sources
     with open(output_dir / "events.ndjson", 'w', encoding='utf-8') as f:
-        write = f.write
-        for _, time_ms, evt in events:
-            if previous_ms is not None and time_ms < previous_ms:
-                regressions += 1
-            previous_ms = time_ms
-            write(encode(evt))
-            write('\n')
-            events_written += 1
+        for start in range(0, len(order), _EVENT_WRITE_BLOCK):
+            chosen = order[start:start + _EVENT_WRITE_BLOCK]
+            lines = []
+            for kind, slot in zip(kinds[chosen].tolist(), slots[chosen].tolist()):
+                lines += sources[kind](slot)
+            if lines:
+                f.write("\n".join(lines))
+                f.write("\n")
+            events_written += len(lines)
 
     if verbose:
         print(f"  {events_written:,} events written in {time.time()-t0:.1f}s")
@@ -1906,51 +2209,51 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
     t0 = time.time()
     if verbose:
         print("Converting movement.parquet...")
-    mv_table = read_parquet(movement_path, columns=list(_MOVEMENT_COLUMNS))
-    n_mv = len(mv_table)
+    # One column at a time (a whole table plus its numpy copies is ~380 MB over
+    # the floor on 02d4d478). Declared non-null, and load-bearing: `to_numpy`
+    # turns a uint32 column with a null into float64 NaN (`1000.0`-style
+    # times, `nan`), and a null join input makes a NULL line that adds no
+    # bytes yet counts as written.
+    with pq.ParquetFile(movement_path, pre_buffer=False) as source:
+        n_mv = source.metadata.num_rows
 
-    # Declared non-null, and load-bearing: `to_numpy` turns a uint32 column
-    # with a null into float64 NaN (`1000.0`-style times, `nan`), and a null
-    # join input makes a NULL line that adds no bytes yet counts as written.
-    for name in _MOVEMENT_COLUMNS:
-        nulls = mv_table.column(name).null_count
-        if nulls:
-            raise ValueError(f"movement.parquet column {name!r} carries "
-                             f"{nulls:,} nulls; the export declares it non-null")
-    mv = {name: mv_table.column(name).to_numpy(zero_copy_only=False)
-          for name in _MOVEMENT_COLUMNS}
+        def load(name):
+            column = source.read(columns=[name], use_threads=False).column(name)
+            if column.null_count:
+                raise ValueError(f"movement.parquet column {name!r} carries "
+                                 f"{column.null_count:,} nulls; the export declares it non-null")
+            return column.to_numpy(zero_copy_only=False)
 
-    # The last sub-move per (packet, character), as the reference keeps: a
-    # packet's move chain shares one time_ms, and valplay's posture.py counts
-    # a dt=0 leg short (distance_m 3.1-5.2 m low). Keyed on the PACKET, never
-    # the millisecond, which also merges two packets landing in one ms. The
-    # first index of each (packet << 32 | char) key in the reversed array is
-    # its last in the original; both are uint32, so the pack cannot collide.
-    key64 = ((mv["packet_id"].astype(numpy.uint64) << numpy.uint64(32))
-             | mv["character_net_guid"].astype(numpy.uint64))
-    first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]
-    keep = numpy.sort((n_mv - 1) - first_in_rev)
-    del key64, first_in_rev
-    movement_collapsed = n_mv - len(keep)
+        # The last sub-move per (packet, character), as the reference keeps: a
+        # packet's move chain shares one time_ms, and valplay's posture.py counts
+        # a dt=0 leg short (distance_m 3.1-5.2 m low). Keyed on the PACKET, never
+        # the millisecond, which also merges two packets landing in one ms. The
+        # first index of each (packet << 32 | char) key in the reversed array is
+        # its last in the original; both are uint32, so the pack cannot collide.
+        character = load("character_net_guid")
+        key64 = ((load("packet_id").astype(numpy.uint64) << numpy.uint64(32))
+                 | character.astype(numpy.uint64))
+        first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]
+        keep = numpy.sort((n_mv - 1) - first_in_rev)
+        del key64, first_in_rev
+        movement_collapsed = n_mv - len(keep)
 
-    # Positions and velocities are float32 written shortest (349.99, not
-    # 349.989990234375); yaw and pitch widened, as the reference writes them.
-    # One column at a time: all eight at once cost 35-83 MB more peak.
-    non_finite = numpy.zeros(len(keep), dtype=bool)
-    float_texts = []
-    for name in _MOVEMENT_COLUMNS[3:]:
-        kept = mv.pop(name)[keep]
-        non_finite |= ~numpy.isfinite(kept)
-        float_texts.append(_json_scalar_column(kept, shorten=name[:4] in ("pos_", "vel_")))
-        del kept
+        # Positions and velocities are float32 written shortest (349.99, not
+        # 349.989990234375); yaw and pitch widened, as the reference writes them.
+        # Nearly all distinct, so the integers are not deduplicated; Arrow's cast
+        # writes the digits the JSON encoder would.
+        int_slots = (pa.array(load("time_ms")[keep]), pa.array(character[keep]))
+        del character
+        non_finite = numpy.zeros(len(keep), dtype=bool)
+        float_texts = []
+        for name in _MOVEMENT_COLUMNS[3:]:
+            kept = load(name)[keep]
+            non_finite |= ~numpy.isfinite(kept)
+            float_texts.append(_json_scalar_column(kept, shorten=name[:4] in ("pos_", "vel_")))
+            del kept
     non_finite_rows = int(numpy.count_nonzero(non_finite))
     movement_written = len(keep)
-    # Nearly all distinct, so not deduplicated; Arrow's cast writes the digits
-    # the JSON encoder would.
-    int_slots = (pa.array(mv["time_ms"][keep]), pa.array(mv["character_net_guid"][keep]))
-    # Dropped now, to stay out of the write loop's peak.
-    mv.clear()
-    del mv_table, keep, non_finite
+    del keep, non_finite
 
     # Assembled in Arrow one block at a time, byte for byte the per-row join
     # (MovementLineAssemblyTests), in binary mode with os.linesep endings.
@@ -2001,45 +2304,43 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
 
     t0 = time.time()
     if verbose:
-        print("Building event records...")
+        print("Planning event records...")
 
     # The phases run in "Conversion phases" order: actors, properties, RPCs,
     # timeline.
     guid_outer, guid_path, net_guid_rows_read = _load_net_guids(export_dir)
 
-    events, guid_class = _build_actor_events(export_dir, verbose, tally)
+    plan = _EventPlan()
+    guid_class = _build_actor_events(export_dir, verbose, tally, plan)
 
-    events += _build_property_events(
-        cols, prop_groups, tally, _combat_report_declared_names(manifest))
-    del prop_groups
+    _plan_property_events(
+        cols, prop_groups, tally, plan, _combat_report_declared_names(manifest))
 
     shot_ctx = _ShotContext(_build_tag_table(manifest), guid_outer, guid_path, guid_class)
-    rpc_events, shot_count, resolved_weapon_count = _build_rpc_events(
-        cols, rpc_groups, shot_ctx, tally
-    )
-    events += rpc_events
-    del rpc_events, rpc_groups
+    rpc_counts = _plan_rpc_events(cols, rpc_groups, shot_ctx, tally, plan)
 
-    timeline_events, server_timeline_rows_read = _build_server_timeline_events(
-        export_dir, cols, verbose
+    timeline_count, server_timeline_rows_read = _build_server_timeline_events(
+        export_dir, cols, verbose, plan
     )
-    events += timeline_events
-    timeline_count, field_count = len(timeline_events), cols.n_rows
-    del timeline_events, cols
+    field_count = cols.n_rows
+    if verbose:
+        print(f"  {len(plan):,} event slots planned in {time.time()-t0:.1f}s")
 
+    # The events are built here, one at a time, in written order; the counts
+    # and tallies they feed are complete only after this returns.
+    events_written, time_ms_regressions = _write_events(plan, output_dir, verbose)
+    shot_count, resolved_weapon_count = rpc_counts.shots, rpc_counts.resolved_weapons
     # An empty tag table costs only a replay with shots.
     if shot_count and not shot_ctx.tag_table:
         tally.bump("empty_gameplay_tag_table")
-    del shot_ctx, guid_outer, guid_path, guid_class
+    # Movement encoding no longer needs the field rows or the event plan.
+    del plan, cols, prop_groups, rpc_groups, shot_ctx, guid_outer, guid_path, guid_class
 
     if verbose:
-        print(f"  {len(events):,} total events built in {time.time()-t0:.1f}s")
         print(f"  {shot_count:,} valorant_shot_received events")
         pct = 100 * resolved_weapon_count / shot_count if shot_count else 0
         print(f"  {resolved_weapon_count:,} with a resolved weapon ({pct:.2f}%)")
 
-    events_written, time_ms_regressions = _write_events(events, output_dir, verbose)
-    del events  # Movement encoding no longer needs the event graph.
     if time_ms_regressions:
         # Not a loss (every event is written), but it breaks the consumer's
         # (time_ms, line index) tie-break, so it is surfaced with the losses.

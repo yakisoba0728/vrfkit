@@ -49,15 +49,56 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(), **dump
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        refuse_input_path(args.out, [*sources, *args.export.glob("*.parquet"),
+        refuse_input_path(args.out, [*sources, Path(__file__), *args.export.glob("*.parquet"),
                                      args.export / "manifest.json"])
         document = extract(args.export)
-        atomic_write_text(args.out, json.dumps(document, **dumps) + "\n")
+        # `json.dumps`' own defaults, not `atomic_write_json`'s: a document keeps
+        # the bytes it was written with.
+        atomic_write_json(args.out, document, **{"indent": None, "ensure_ascii": True, **dumps})
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):
         print(line)
+    return 0
+
+
+def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
+    """The --export/--out command of a Parquet view: print `build`'s counts and
+    each column's non-null count, then write its rows atomically -- unless it
+    reports a problem, a row does not fit `schema`, or --out names an export
+    table or `source` (the calling script): FAILED, exit 1, no file."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ap = argparse.ArgumentParser(description=description)
+    ap.add_argument("--export", type=Path, required=True, help="directory written by `vrfkit export`")
+    ap.add_argument("--out", type=Path, required=True, help="output .parquet path")
+    args = ap.parse_args(argv)
+    try:
+        refuse_input_path(args.out, [*args.export.glob("*.parquet"), args.export / "manifest.json",
+                                     source, Path(__file__)])
+        rows, counts, problems = build(args.export)
+    except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
+    print(f"{len(rows)} {noun}")
+    for key, value in counts.items():
+        print(f"  {key}: {value}")
+    print("  non-null: " + ", ".join(
+        f"{name} {sum(r[name] is not None for r in rows)}" for name in schema.names))
+    for problem in problems:
+        print(f"FAILED: {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    try:
+        table = pa.Table.from_pylist(rows, schema=schema)
+        atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
+    except (pa.ArrowTypeError, pa.ArrowInvalid) as exc:
+        # A row value of the wrong type for its column: a failed run, not a traceback.
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
+    print(f"wrote {args.out}")
     return 0
 
 
@@ -86,6 +127,122 @@ def remove_tree(path: Path, root: Path) -> None:
 def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
     """Replace a text file atomically, leaving the old file on failure."""
     atomic_write_file(path, lambda handle: handle.write(content.encode(encoding)))
+
+
+#: A container with more elements than this, or holding one, is written child
+#: by child instead of as one `json.dumps` string.
+JSON_CHUNK_ELEMENTS = 2048
+#: Text size a batch of list items is steered toward: grown below the floor,
+#: halved above the ceiling.
+JSON_BATCH_FLOOR, JSON_BATCH_CEILING = 1 << 16, 1 << 19
+
+
+_CONTAINERS = frozenset((dict, list))
+
+
+def _heavy(value) -> bool:
+    """Whether `value` is split rather than encoded whole: a list or str-keyed
+    dict past JSON_CHUNK_ELEMENTS, or a dict holding one (so a small record
+    around one big list is not written as a single string)."""
+    kind = type(value)
+    if kind is list:
+        return len(value) > JSON_CHUNK_ELEMENTS
+    if kind is not dict:
+        return False
+    if len(value) <= JSON_CHUNK_ELEMENTS:
+        # The common record has no container child: settled without a Python loop.
+        if _CONTAINERS.isdisjoint(map(type, value.values())):
+            return False
+        if not any(type(child) in _CONTAINERS and len(child) > JSON_CHUNK_ELEMENTS
+                   for child in value.values()):
+            return False
+    return all(type(key) is str for key in value)
+
+
+def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii: bool = True,
+                allow_nan: bool = True, separators=None, **dumps):
+    """Strings whose concatenation is `json.dumps(document, ...)`, none larger
+    than a few batches of items (or one item).
+
+    Everything inside a small container is the C encoder's own output; only
+    the brackets and separators around a container too large to hold as one
+    string are written here, so a list of a million records is as fast as
+    `json.dumps` (`json.dump` takes the pure-Python path) and never one string.
+    A dict is split only when every key is a str; any other value is one call.
+    """
+    item_sep, key_sep = separators or ((",", ": ") if indent is not None else (", ", ": "))
+    options = dict(dumps, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii,
+                   allow_nan=allow_nan, separators=(item_sep, key_sep))
+    unit = "" if indent is None else (" " * indent if isinstance(indent, int) else indent)
+    newline = "" if indent is None else "\n"
+
+    def reindent(text, depth):
+        return text.replace("\n", "\n" + unit * depth) if newline and depth else text
+
+    def pieces(value, depth):
+        inner = newline + unit * (depth + 1)
+        close = newline + unit * depth
+        if isinstance(value, dict) and _heavy(value):
+            yield "{" + inner
+            first = True
+            for key, child in sorted(value.items()) if sort_keys else value.items():
+                yield ("" if first else item_sep + inner) + json.dumps(
+                    key, ensure_ascii=ensure_ascii) + key_sep
+                first = False
+                yield from pieces(child, depth + 1)
+            yield close + "}"
+        elif isinstance(value, list) and _heavy(value):
+            yield "[" + inner
+            first, batch, step = True, [], 64
+
+            def flush():
+                nonlocal first, batch, step
+                text = json.dumps(batch, **options)
+                batch = []
+                if len(text) > JSON_BATCH_CEILING:
+                    step = max(1, step // 2)
+                elif len(text) < JSON_BATCH_FLOOR:
+                    step = min(4096, step * 2)
+                # Strip "[" + newline + unit and newline + "]", then indent to `depth`.
+                body = reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1],
+                                depth)
+                lead = "" if first else item_sep + inner
+                first = False
+                return lead + body
+
+            for child in value:
+                if _heavy(child):
+                    if batch:
+                        yield flush()
+                    yield "" if first else item_sep + inner
+                    first = False
+                    yield from pieces(child, depth + 1)
+                    continue
+                batch.append(child)
+                if len(batch) >= step:
+                    yield flush()
+            if batch:
+                yield flush()
+            yield close + "]"
+        else:
+            yield reindent(json.dumps(value, **options), depth)
+
+    yield from pieces(document, 0)
+
+
+def atomic_write_json(path: Path, document, *, indent=2, sort_keys: bool = False,
+                      ensure_ascii: bool = False, **dumps) -> None:
+    """Replace `path` atomically with `document` as JSON and a final newline:
+    the bytes of `json.dumps(document, ...) + "\n"` (LF on every platform),
+    written piece by piece (`json_pieces`) instead of as the 68 MB string and
+    68 MB of bytes a 68 MB document costs. A failure leaves the old file."""
+    def write(handle):
+        for piece in json_pieces(document, indent=indent, sort_keys=sort_keys,
+                                 ensure_ascii=ensure_ascii, **dumps):
+            handle.write(piece.encode("utf-8"))
+        handle.write(b"\n")
+
+    atomic_write_file(path, write)
 
 
 def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str) -> dict:
@@ -135,3 +292,21 @@ def atomic_write_file(path: Path, write) -> None:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
+                      constant="nonfinite JSON value"):
+    """`json.loads` that raises `error(message)` for a repeated object member or a
+    NaN/Infinity constant instead of keeping the last value / a non-JSON float."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise error(duplicate)
+            result[key] = value
+        return result
+
+    def refuse(_):
+        raise error(constant)
+
+    return json.loads(data, object_pairs_hook=unique, parse_constant=refuse)
