@@ -944,56 +944,44 @@ classify the RPC as a shot.
 #### What the bundle manifest carries
 
 `manifest.json` forwards the export's `quality` object and `net_field_export_groups`
-**verbatim** (an export with no `quality` is forwarded as `null`, never zeroes:
-"nothing was lost" must differ from "nobody counted") and adds an `adapter`
-object of its own measurements: `events_written`, `events_time_ms_regressions`,
-`field_rows_read`, the movement/net_guid/Event row counts read back against the
-export's declared ones, `server_timeline_rows_read` and
-`server_timeline_events_written` (the Event path recounts independently), and
-the conversion `losses` tally. `bundle_schema_version` names the shape, and
-valplay's resume marker rebuilds when it moves. `players` is deliberately **not**
+**verbatim** (an export with no `quality` is forwarded as `null`, never zeroes)
+and adds an `adapter` object of its own measurements: `events_written`,
+`events_time_ms_regressions`, `field_rows_read`, the movement/net_guid/Event row
+counts read back against the export's declared ones,
+`server_timeline_rows_read` / `server_timeline_events_written`, and the
+conversion `losses` tally. `bundle_schema_version` names the shape (valplay's
+resume marker rebuilds when it moves). `players` is deliberately **not**
 forwarded: valplay derives it from the same `BombPlayerState` rows and keeps a
 *set* of character GUIDs, which attributes a resurrected player's kills.
 
-`losses` carries every counter, zeros included (the console summary prints them
-too): `property_key_collisions` counts values a same-named row of the same event
-overwrote, typed and raw alike (rows the export tells apart only by `handle`, so
-the lost value is a different property; 28,845 on 02d4d478);
-`payload_shape_conflicts` counts rows disagreeing about a key's shape (0 on
-02d4d478); `non_finite_movement_rows` counts movement lines with a non-finite
-position, velocity, yaw or pitch, written `Infinity` / `-Infinity` / `NaN` (Python's
-`json` reads them, a strict parser such as orjson rejects the line; none occurs
-on the 1,018-export corpus); `raw_blobs_unavailable` counts blobs
-(`RoundInfos`, a damage RPC's `LifeChangeEvents`, the shot effect arrays) that
-could not be built from `raw_bits` because the row had none or only decoded
-members arrived (blobs are built from `raw_bits` whether or not the overlay
-typed the row, so typing a row cannot change or drop them); and
-`damaged_bone_undecoded` counts `DamagedBone` values published as `null`, never
-rendered from raw bytes. All three counters are 0 on 11 exports of 11.06-13.06.
+`losses` carries every counter, zeros included: `property_key_collisions`
+(values a same-named row of the same event overwrote, typed and raw alike; rows
+the export tells apart only by `handle`; 28,845 on 02d4d478),
+`payload_shape_conflicts` (rows disagreeing about a key's shape; 0 on 02d4d478),
+`non_finite_movement_rows` (written `Infinity` / `-Infinity` / `NaN`, which
+Python's `json` reads and a strict parser rejects; none on the 1,018-export
+corpus), `raw_blobs_unavailable` (blobs such as `RoundInfos` or a damage RPC's
+`LifeChangeEvents` that `raw_bits` could not build) and `damaged_bone_undecoded`
+(`DamagedBone` published as `null`, never rendered from raw bytes). The last
+three are 0 on 11 exports of 11.06-13.06.
 
-RPC grouping keeps packet, actor, nullable subobject, group and function
-handle; `rpc_received` and shot events keep `object_net_guid` null for actor
-rows, so a consumer needing an effective target makes its actor fallback
-explicit (repeated invocations on one object in a packet remain a counted
-collision limitation). Each effect-array tag and value is read inside its
-declared field window, and unreadable halves enter `effect_half_read_pairs`.
+RPC grouping keeps packet, actor, nullable subobject, group and function handle;
+`rpc_received` and shot events keep `object_net_guid` null for actor rows, so a
+consumer needing an effective target makes its actor fallback explicit.
 `events.parquet` crosses as additive `server_timeline_event` rows through a
-narrow allowlist: `event_group`, `time_ms`, `time2_ms`, `word0`/`word1` only
-for groups whose fixed arity Rust validated, and the `payload_tag` /
-`payload_name` / `payload_seconds` tuple only after the adapter independently
-rechecks the public tag/name allowlist, finiteness and the 1.001 ms tolerance.
-Event id, free-form metadata, payload size and raw payload never enter the
-bundle, and absent actor rotation stays null instead of a fabricated zero.
+narrow allowlist (`event_group`, `time_ms`, `time2_ms`, `word0`/`word1` for
+groups whose arity Rust validated, and the `payload_*` tuple only after the
+adapter rechecks the public tag/name allowlist, finiteness and the 1.001 ms
+tolerance); event id, free-form metadata, payload size and raw payload never
+enter the bundle, and absent actor rotation stays null instead of a zero.
 
-Events are written in `(packet_id, time_ms)` order with a stable sort (ties
-keep wire order: actors, properties, RPCs, server timeline); Event chunks carry
-no packet id, so the ordering-only key is the greatest packet at or before
-their timestamp and is never published. `time_ms` is not guaranteed monotonic
-(an unvalidated `read_f32` per demo frame, 0 when non-finite), so regressions
-are counted in `adapter.events_time_ms_regressions`, not repaired.
-`crates/vrfkit/tests/adapter_contract.rs` pins the two constants the adapter
-shares with Rust and `tools/tests/test_to_valplay_bundle.py` the manifest shape
-and ordering.
+Events are written in `(packet_id, time_ms)` order with a stable sort (ties keep
+wire order); Event chunks carry no packet id, so their ordering-only key is the
+greatest packet at or before their timestamp and is never published. `time_ms`
+is not guaranteed monotonic, so regressions are counted, not repaired.
+`crates/vrfkit/tests/adapter_contract.rs` pins the constants the adapter shares
+with Rust and `tools/tests/test_to_valplay_bundle.py` the manifest shape and
+ordering.
 
 ```bash
 python tools/to_valplay_bundle.py <export_dir> -o <bundle_dir>
@@ -1094,41 +1082,35 @@ not, completed reloads, shots or a purchase ledger.
 
 **Type and array evidence.** `validate_type_evidence.py <export-or-parent>
 <specifications.json>` independently reads raw payloads against explicit type
-proposals (the primitives and scoped geometry/enum shapes above) decoded from
-Unreal's wire layout rather than by the Rust readers: each specification names
-an exact group and field and the decoder requires full payload consumption. It
-checks structure and observed numeric ranges, not gameplay meaning; use it
-before adding overlay types and with `--compare-typed` on fresh exports. Besides
-the byte-aligned primitives (`UInt32` unsigned; `VectorDouble` as exactly 192
-bits of three finite little-endian doubles, compared by parsing the exported
-`(x,y,z)`) it reads eight bit-level types (`EnumByte`, 1..8 bits;
-`EnumRemainingBits`; `FName`; `FTextTree`, compared by parsing the JSON;
-`RotationShort`; `VectorNetQuantize100`; `RepMovementByte`; `RepMovementShort`)
-with its own LSB-first reader rather than `vrf-bitio`'s, requiring zero padding
-above `bit_count`. A `ReplicatedMovement` value is compared by parsing the JSON
-(so `1` and `1.0` agree), its `location` at either scale the packed integers
-allow (the report's `location_scales`; whole-unit classes `/1`, two-decimal
-pawns `/100`), the per-class level itself being pinned by the Rust test, not
-here. Its recursive search skips an interrupted export's leftovers and refuses
-a table without `manifest.json`; unusable input is one `error:` line and exit 2.
+proposals decoded from Unreal's wire layout rather than by the Rust readers:
+each specification names an exact group and field, the decoder requires full
+payload consumption, and it checks structure and observed ranges, not gameplay
+meaning. Use it before adding overlay types and with `--compare-typed` on fresh
+exports. It reads the byte-aligned primitives (`UInt32`, `VectorDouble` as 192
+bits of three finite doubles) and eight bit-level types (`EnumByte`,
+`EnumRemainingBits`, `FName`, `FTextTree`, `RotationShort`,
+`VectorNetQuantize100`, `RepMovementByte`, `RepMovementShort`) with its own
+LSB-first reader rather than `vrf-bitio`'s, requiring zero padding above
+`bit_count`; a `ReplicatedMovement` `location` is accepted at either scale the
+packed integers allow (the per-class level is pinned by the Rust test, not here).
+Its recursive search skips an interrupted export's leftovers and refuses a table
+without `manifest.json`; unusable input is one `error:` line and exit 2.
 
 `tools/fixtures/type_evidence.json` covers the `ADDITIONS` and the
 checksum-scoped wire entries, one entry per exported group that carries each,
 checked on every row of the 1,018-replay audit exports and with
-`--compare-typed` on fresh exports of all 24 builds; its last seven entries
-(the bomb-objective and ult-orb RPC parameters on the Bomb and Swiftplay game
-states) were checked on a 76-replay sample of 21 builds instead.
-`type_evidence_aliases.json` covers the Swiftplay alias propagation. On a
-sample the `missing` list names every absent entry and the exit is 1 for that
-alone; `--allow-missing` lists them without failing, yet still exits 1 when no
-entry is observed. The evidence file may be `scoped_type_evidence.json` (run it
-with `--allow-missing`; an RPC parameter's `Class:Function` group matches the
-exported `Class_ClassNetCache` group). The report carries `status` (`pass` or
-`fail`, matching the exit); with `--output <report.json>` an `incomplete`
-placeholder is written atomically first, so an unfinished run never leaves an
-earlier pass, and an existing `--output` that is not this tool's report, the
-specification, the tool itself, a `.parquet` or a `manifest.json` is refused
-(exit 2). A passing primitive check does not make a specimen gameplay semantics.
+`--compare-typed` on fresh exports of all 24 builds; its last seven entries (the
+bomb-objective and ult-orb RPC parameters on the Bomb and Swiftplay game states)
+were checked on a 76-replay sample of 21 builds instead.
+`type_evidence_aliases.json` covers the Swiftplay alias propagation. On a sample
+the `missing` list names every absent entry and the exit is 1 for that alone;
+`--allow-missing` lists them without failing, yet still exits 1 when no entry is
+observed (use it with `scoped_type_evidence.json`; an RPC parameter's
+`Class:Function` group matches the exported `Class_ClassNetCache` group). With
+`--output <report.json>` an `incomplete` placeholder is written atomically
+first, so an unfinished run never leaves an earlier pass; an existing `--output`
+that is not this tool's report, the specification, the tool itself, a `.parquet`
+or a `manifest.json` is refused (exit 2).
 
 `validate_ability_array_evidence.py <export-directory> [...] --compare-typed
 --require-routes` checks the measured `ActiveBlinds` and
