@@ -79,9 +79,9 @@ file whatever it looks like. The space form takes the next argument as its
 value unless that names another option of the command or is `--`, so a path
 that matches an option needs `./`: `--out ./--progress` names a directory,
 while `--out --progress` reports a missing output path. `--help`/`-h` and
-`--version`/`-V` count where an option may stand; a replay literally named
-`-h` is `./-h` or follows `--`. Note `--json` is a path for `diag` and a plain
-flag for `inspect`.
+`--version`/`-V` count where an option may stand, and any replay path starting
+with `-` needs `./` or `--` (for example `./-x.vrf` or `-- -x.vrf`). Note
+`--json` is a path for `diag` and a plain flag for `inspect`.
 
 `--help` and `--version` print to stdout and exit 0. An input or output that
 cannot be opened is reported with its path (`error: I/O error: <path>: ...`),

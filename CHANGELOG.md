@@ -20,7 +20,9 @@ Measurements and method: [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#090-pe
 - Normalize a trailing-dot export destination (`out/.`) that failed after a full
   decode on Unix.
 - The CLI accepts the replay path and options in any order, `--name=value` and
-  `--` to end options, keeping every existing refusal.
+  `--` to end options. A replay path starting with `-` is now parsed as an
+  option unless preceded by `--` or `./` (for example `vrfkit inspect -- -x.vrf`
+  or `vrfkit inspect ./-x.vrf`).
 
 ### Performance & memory
 
