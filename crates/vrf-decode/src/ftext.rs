@@ -371,18 +371,23 @@ fn read_string(r: &mut BitReader<'_>) -> Result<String, FTextTreeError> {
         }
         .into());
     }
-    let width = if wide { 16 } else { 8 };
-    let mut v = Vec::with_capacity(units as usize);
-    for _ in 0..units {
-        v.push(r.read_bits(width)? as u16);
-    }
-    if v.pop() != Some(0) {
-        return Err(FTextTreeError::MissingStringTerminator);
-    };
     let text = if wide {
+        let mut v = Vec::with_capacity(units as usize);
+        for _ in 0..units {
+            v.push(r.read_bits(16)? as u16);
+        }
+        if v.pop() != Some(0) {
+            return Err(FTextTreeError::MissingStringTerminator);
+        };
         String::from_utf16(&v).ok()
     } else {
-        String::from_utf8(v.into_iter().map(|unit| unit as u8).collect()).ok()
+        // `bytes <= bits_remaining / 8` above, so the copy cannot run short.
+        let mut v = vec![0u8; units as usize];
+        r.copy_bits_to(&mut v, units * 8)?;
+        if v.pop() != Some(0) {
+            return Err(FTextTreeError::MissingStringTerminator);
+        };
+        String::from_utf8(v).ok()
     };
     text.ok_or_else(|| BitError::InvalidString { position: start }.into())
 }

@@ -58,9 +58,4 @@ pub enum MovementError {
         component: &'static str,
         remaining_bits: u64,
     },
-
-    /// Never emitted: an index past the declared count is counted in
-    /// `RpcDecodeResult::error_count` instead. Kept for API compatibility.
-    #[error("update index {index} out of range (count={count})")]
-    UpdateIndexOutOfRange { index: u32, count: u32 },
 }

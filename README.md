@@ -285,7 +285,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
 - **Workspace unsafe-code policy** — `#![forbid(unsafe_code)]` in every crate.
   Dependencies have separate policies; default Parquet compression includes
   native Zstd. The core-only Reader excludes Arrow, Parquet and Zstd.
-- **961 Rust tests (Windows)** / **960 Rust tests (non-Windows)** plus
+- **981 Rust tests (Windows)** / **980 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode
   errors / semantics).
 
@@ -326,8 +326,8 @@ The [changelog](CHANGELOG.md) and
 changes.
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**960 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **961 Rust tests (Windows)**. The full Python suite has
+**980 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **981 Rust tests (Windows)**. The full Python suite has
 **1535 Python tests**. The documentation guard
 measures the executing platform's suites. The historical [common build audit](docs/BUILD_VERIFICATION.md)
 records replay validation, checkpoint export and independent value checks for

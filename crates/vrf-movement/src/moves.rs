@@ -119,7 +119,6 @@ fn parse_single_move(
         vel_z,
         timestamp,
         movement_state,
-        mode_flags: movement_state, // same field in wire format
         move_type: u8::from(move_type_flag),
     })
 }

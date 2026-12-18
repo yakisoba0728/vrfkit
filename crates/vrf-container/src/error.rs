@@ -26,9 +26,6 @@ pub enum ContainerError {
     MissingLocalReplayVersion,
     #[error("unsupported LocalFileReplay version: expected 7, got {actual}")]
     UnsupportedLocalReplayVersion { actual: i32 },
-    /// Never constructed: the info parser ignores custom-version GUIDs it does not pin.
-    #[error("unregistered custom version GUID: {guid:08X?}")]
-    UnregisteredCustomVersion { guid: [u32; 4] },
     #[error("duplicate custom version GUID")]
     DuplicateCustomVersion,
 

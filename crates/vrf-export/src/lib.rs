@@ -35,6 +35,14 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(
+    feature = "fields",
+    feature = "actors",
+    feature = "net-guids",
+    feature = "events",
+    feature = "checkpoint-context"
+))]
+mod dictionary;
 mod error;
 pub mod record;
 #[cfg(feature = "parquet")]

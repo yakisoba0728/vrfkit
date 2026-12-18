@@ -121,12 +121,13 @@ enum InfoRequest {
 
 /// The first `--help`/`-h` or `--version`/`-V` standing where the file or a
 /// flag may stand. A valued option's value is skipped, so `--json -h` and
-/// `--out -V` still name a path; a replay literally named `-h` or `-V` is
-/// reached as `./-h` or `./-V`.
+/// `--out -V` still name a path, and nothing after `--` counts; a replay
+/// literally named `-h` or `-V` is reached as `./-h` or `./-V`, or after `--`.
 fn info_request(rest: &[String]) -> Option<InfoRequest> {
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
+            "--" => return None,
             valued if VALUED.contains(&valued) => {
                 rest.next();
             }
@@ -141,46 +142,70 @@ fn info_request(rest: &[String]) -> Option<InfoRequest> {
 /// The input path, whether each flag was given, and each valued option's value.
 type Parsed<'a, const F: usize, const V: usize> = (&'a str, [bool; F], [Option<&'a str>; V]);
 
-/// Split `<subcommand> <file.vrf> [options]`. Each of `flags` may appear
-/// once. Each of `valued` may appear once and takes the next argument as its
-/// value, unless it names another option of this command. The pair's second element is the message
-/// when there is none. Anything else is refused.
+/// Split `<subcommand> [options] <file.vrf> [options]`: the file and the
+/// options may come in any order. Each of `flags` may appear once. Each of
+/// `valued` may appear once, as `--option value` or `--option=value`; the
+/// space form takes the next argument as its value unless it names another
+/// option of this command or is `--`, and the pair's second element is the
+/// message when there is none. `--` ends the options: the one argument after
+/// it is the file, whatever it looks like. Anything else is refused.
 fn parse<'a, const F: usize, const V: usize>(
     args: &'a [String],
     flags: [&str; F],
     valued: [(&str, &str); V],
 ) -> Result<Parsed<'a, F, V>, CliError> {
-    let file = args
-        .get(2)
-        .ok_or_else(|| CliError::Usage(format!("{} requires <file.vrf>", args[1])))?;
     let (mut set, mut values) = ([false; F], [None; V]);
-    let mut rest = args[3..].iter();
+    let mut file: Option<&'a str> = None;
+    let mut options_ended = false;
+    let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
-        let duplicate = || CliError::Usage(format!("duplicate option: {arg}"));
-        if let Some(i) = flags.iter().position(|flag| arg == flag) {
+        let surplus = || {
+            CliError::Usage(format!(
+                "unknown {} option or surplus argument: {arg}",
+                args[1]
+            ))
+        };
+        let duplicate = |name: &str| CliError::Usage(format!("duplicate option: {name}"));
+        if !options_ended && arg == "--" {
+            options_ended = true;
+        } else if options_ended || !arg.starts_with('-') || arg == "-" {
+            if file.replace(arg.as_str()).is_some() {
+                return Err(surplus());
+            }
+        } else if let Some(i) = flags.iter().position(|flag| arg == flag) {
             if set[i] {
-                return Err(duplicate());
+                return Err(duplicate(arg));
             }
             set[i] = true;
         } else if let Some(i) = valued.iter().position(|(option, _)| arg == option) {
             if values[i].is_some() {
-                return Err(duplicate());
+                return Err(duplicate(arg));
             }
             let value = rest
                 .next()
                 .filter(|v| {
-                    !flags.contains(&v.as_str())
+                    v.as_str() != "--"
+                        && !flags.contains(&v.as_str())
                         && !valued.iter().any(|(key, _)| *key == v.as_str())
                 })
                 .ok_or_else(|| CliError::Usage(valued[i].1.to_string()))?;
             values[i] = Some(value.as_str());
+        } else if let Some((i, value)) = arg.split_once('=').and_then(|(name, value)| {
+            let i = valued.iter().position(|(option, _)| *option == name)?;
+            Some((i, value))
+        }) {
+            if values[i].is_some() {
+                return Err(duplicate(valued[i].0));
+            }
+            if value.is_empty() {
+                return Err(CliError::Usage(valued[i].1.to_string()));
+            }
+            values[i] = Some(value);
         } else {
-            return Err(CliError::Usage(format!(
-                "unknown {} option or surplus argument: {arg}",
-                args[1]
-            )));
+            return Err(surplus());
         }
     }
+    let file = file.ok_or_else(|| CliError::Usage(format!("{} requires <file.vrf>", args[1])))?;
     Ok((file, set, values))
 }
 
@@ -262,6 +287,130 @@ mod tests {
                 other => panic!("{args:?}: {other:?}"),
             }
         }
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        ["vrfkit"]
+            .iter()
+            .chain(args)
+            .map(|a| a.to_string())
+            .collect()
+    }
+
+    /// The file and the options may come in any order, a valued option takes
+    /// `--name value` or `--name=value`, and `--` makes the next argument the
+    /// file whatever it looks like.
+    #[test]
+    fn the_file_and_options_parse_in_any_order() {
+        const FLAGS: [&str; 1] = ["--checkpoints"];
+        let valued = [("--out", "--out requires a directory path")];
+        let cases: [(&[&str], &str, bool, Option<&str>); 8] = [
+            (
+                &["export", "m.vrf", "--out", "o"],
+                "m.vrf",
+                false,
+                Some("o"),
+            ),
+            (
+                &["export", "--out", "o", "m.vrf"],
+                "m.vrf",
+                false,
+                Some("o"),
+            ),
+            (&["export", "--out=o", "m.vrf"], "m.vrf", false, Some("o")),
+            (&["export", "m.vrf", "--out=o"], "m.vrf", false, Some("o")),
+            (
+                &["export", "--checkpoints", "m.vrf", "--out", "o"],
+                "m.vrf",
+                true,
+                Some("o"),
+            ),
+            (&["export", "--", "-weird.vrf"], "-weird.vrf", false, None),
+            (
+                &["export", "--out", "o", "--", "--out"],
+                "--out",
+                false,
+                Some("o"),
+            ),
+            (&["export", "--out=-x", "m.vrf"], "m.vrf", false, Some("-x")),
+        ];
+        for (args, file, checkpoints, out) in cases {
+            let args = argv(args);
+            let (got, [cp], [got_out]) = parse(&args, FLAGS, valued).unwrap_or_else(|error| {
+                panic!("{args:?}: {error:?}");
+            });
+            assert_eq!((got, cp, got_out), (file, checkpoints, out), "{args:?}");
+        }
+    }
+
+    fn usage_message(args: &[&str]) -> String {
+        let args = argv(args);
+        match parse(
+            &args,
+            ["--checkpoints"],
+            [("--out", "--out requires a directory path")],
+        ) {
+            Err(CliError::Usage(message)) => message,
+            Err(other) => panic!("{args:?}: {other:?}"),
+            Ok(parsed) => panic!("{args:?} was accepted: {parsed:?}"),
+        }
+    }
+
+    #[test]
+    fn reordering_keeps_every_refusal() {
+        assert_eq!(usage_message(&["export"]), "export requires <file.vrf>");
+        assert_eq!(
+            usage_message(&["export", "--checkpoints"]),
+            "export requires <file.vrf>"
+        );
+        assert_eq!(
+            usage_message(&["export", "--"]),
+            "export requires <file.vrf>"
+        );
+        assert_eq!(
+            usage_message(&["export", "a.vrf", "b.vrf"]),
+            "unknown export option or surplus argument: b.vrf"
+        );
+        assert_eq!(
+            usage_message(&["export", "a.vrf", "--", "b.vrf"]),
+            "unknown export option or surplus argument: b.vrf"
+        );
+        assert_eq!(
+            usage_message(&["export", "a.vrf", "--bogus"]),
+            "unknown export option or surplus argument: --bogus"
+        );
+        assert_eq!(
+            usage_message(&["export", "a.vrf", "--checkpoints=1"]),
+            "unknown export option or surplus argument: --checkpoints=1"
+        );
+        assert_eq!(
+            usage_message(&["export", "a.vrf", "--checkpoints", "--checkpoints"]),
+            "duplicate option: --checkpoints"
+        );
+        assert_eq!(
+            usage_message(&["export", "a.vrf", "--out", "a", "--out=b"]),
+            "duplicate option: --out"
+        );
+        for missing in [
+            &["export", "a.vrf", "--out"][..],
+            &["export", "a.vrf", "--out", "--checkpoints"],
+            &["export", "a.vrf", "--out", "--"],
+            &["export", "a.vrf", "--out="],
+        ] {
+            assert_eq!(usage_message(missing), "--out requires a directory path");
+        }
+    }
+
+    /// Nothing after `--` is an info request, and a value never is one.
+    #[test]
+    fn the_end_of_options_hides_info_flags() {
+        let rest = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(info_request(&rest(&["--", "-V"])), None);
+        assert_eq!(
+            info_request(&rest(&["-V", "--"])),
+            Some(InfoRequest::Version)
+        );
+        assert_eq!(info_request(&rest(&["--out=-V", "m.vrf"])), None);
     }
 
     /// Help and version flags are found wherever the file or a flag may

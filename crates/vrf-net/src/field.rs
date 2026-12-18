@@ -89,9 +89,9 @@ fn walk<R>(body: impl FnOnce(&mut u32) -> Result<R>) -> Walk<R> {
 ///
 /// Returns the fields emitted and the bits abandoned mid-block (a declared
 /// payload that overran the rest), which the caller adds to `skipped_bits`.
-pub fn parse_rep_layout(
+pub fn parse_rep_layout<S: FieldSink + ?Sized>(
     reader: &mut BitReader<'_>,
-    sink: &mut dyn FieldSink,
+    sink: &mut S,
 ) -> Result<(u32, u64)> {
     let (count, outcome) = parse_rep_layout_impl(reader, sink, None, false);
     Ok((count, outcome?.bit_count()))
@@ -99,17 +99,17 @@ pub fn parse_rep_layout(
 
 /// Parse the RepLayout prefix of a content block without consuming a valid
 /// post-terminator ClassNetCache tail.
-pub(crate) fn parse_rep_layout_content_block(
+pub(crate) fn parse_rep_layout_content_block<S: FieldSink + ?Sized>(
     reader: &mut BitReader<'_>,
-    sink: &mut dyn FieldSink,
+    sink: &mut S,
     ctx: Option<&mut WalkContext>,
 ) -> Walk<RepLayoutRemainder> {
     parse_rep_layout_impl(reader, sink, ctx, true)
 }
 
-fn parse_rep_layout_impl(
+fn parse_rep_layout_impl<S: FieldSink + ?Sized>(
     reader: &mut BitReader<'_>,
-    sink: &mut dyn FieldSink,
+    sink: &mut S,
     mut ctx: Option<&mut WalkContext>,
     retain_class_net_cache_tail: bool,
 ) -> Walk<RepLayoutRemainder> {
@@ -173,19 +173,19 @@ fn parse_rep_layout_impl(
 /// `ReadInt(Max(NetFieldExports.Num(), 2))`: without the minimum of two a
 /// capacity-1 group reads a 0-bit handle where the server wrote one bit, and
 /// the stream desyncs. A count of 0 is an unresolved group: it fails, unclamped.
-pub fn parse_class_net_cache(
+pub fn parse_class_net_cache<S: FieldSink + ?Sized>(
     reader: &mut BitReader<'_>,
     function_count: u32,
-    sink: &mut dyn FieldSink,
+    sink: &mut S,
 ) -> Result<(u32, u64)> {
     let (count, outcome) = parse_class_net_cache_content_block(reader, function_count, sink, None);
     Ok((count, outcome?))
 }
 
-pub(crate) fn parse_class_net_cache_content_block(
+pub(crate) fn parse_class_net_cache_content_block<S: FieldSink + ?Sized>(
     reader: &mut BitReader<'_>,
     function_count: u32,
-    sink: &mut dyn FieldSink,
+    sink: &mut S,
     mut ctx: Option<&mut WalkContext>,
 ) -> Walk<u64> {
     walk(|rpc_count| {

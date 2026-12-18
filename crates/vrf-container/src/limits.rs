@@ -18,6 +18,10 @@ pub(crate) const MAX_LEVEL_NAMES_AND_TIMES: i32 = 1024;
 pub(crate) const MAX_GAME_SPECIFIC_DATA: i32 = 128;
 /// Declared decompressed size: bounds the output allocation against a corrupt field.
 pub(crate) const MAX_CHUNK_SIZE: i32 = 256 * 1024 * 1024;
+/// Largest chunk body a file-backed reader buffers. A compressed body is
+/// smaller than the plaintext it declares, so this is `MAX_CHUNK_SIZE` and a
+/// crafted header cannot make the reader reserve up to 2 GiB.
+pub const MAX_ENCODED_CHUNK_SIZE: i32 = MAX_CHUNK_SIZE;
 
 /// Largest Header chunk `read_preamble` buffers before parsing. A real Header
 /// is a few hundred bytes plus game-specific data (`MAX_GAME_SPECIFIC_DATA`

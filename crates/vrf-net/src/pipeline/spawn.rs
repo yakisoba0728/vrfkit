@@ -29,10 +29,10 @@ const UNIT_SCALE: FVector = FVector {
 const SPAWN_SCALE_FACTOR: u32 = 10;
 
 /// Read the spawn block for a dynamic actor into `state`.
-pub(super) fn read_dynamic_spawn_data(
+pub(super) fn read_dynamic_spawn_data<S: GuidPathSink + ?Sized>(
     payload: &mut BitReader<'_>,
     state: &mut ActorChannelState,
-    sink: &mut dyn GuidPathSink,
+    sink: &mut S,
 ) -> Result<()> {
     // Archetype. Its path is what identifies the replay controller later, so
     // this read must happen before the net-player-index check in `channel.rs`.

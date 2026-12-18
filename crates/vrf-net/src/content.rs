@@ -56,10 +56,10 @@ pub struct ContentBlockHeader {
 
 /// Read a content block header from the stream. `actor_net_guid` is the
 /// channel's actor GUID, the default outer.
-pub fn read_content_block_header(
+pub fn read_content_block_header<S: GuidPathSink + ?Sized>(
     reader: &mut BitReader<'_>,
     actor_net_guid: NetworkGuid,
-    sink: &mut dyn GuidPathSink,
+    sink: &mut S,
 ) -> Result<ContentBlockHeader> {
     // Every shape below starts from this.
     let base = ContentBlockHeader {

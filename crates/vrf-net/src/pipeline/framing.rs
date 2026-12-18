@@ -52,10 +52,10 @@ enum Failure<'h> {
 }
 
 /// Walk a bunch payload as a sequence of content blocks.
-pub(super) fn frame_content_blocks(
+pub(super) fn frame_content_blocks<S: ReplicationSink + ?Sized>(
     payload: &mut BitReader<'_>,
     stage: &mut Stage<'_>,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
     ctx: &BunchContext<'_>,
 ) {
     let (ch_index, actor_net_guid) = (ctx.header.ch_index, ctx.actor_net_guid);
@@ -140,10 +140,10 @@ type At<'c, 'h> = (&'c BunchContext<'h>, u32, u64);
 /// `bits_remaining()`: a read that expires at the end has consumed its bits
 /// and leaves 0 remaining, so it would charge nothing while a failure counter
 /// moved. Blocks that framed earlier keep their bits.
-fn abort(
+fn abort<S: ReplicationSink + ?Sized>(
     payload: &mut BitReader<'_>,
     stats: &mut NetStats,
-    sink: &dyn ReplicationSink,
+    sink: &S,
     (ctx, block_index, block_start): At<'_, '_>,
     consumed: u64,
     failure: Failure<'_>,
@@ -163,9 +163,9 @@ fn abort(
 
 /// Record one diagnostic event (built only if the capped log keeps it), with
 /// the actor's and archetype's paths as the sink's GUID cache holds them now.
-fn record(
+fn record<S: ReplicationSink + ?Sized>(
     stats: &mut NetStats,
-    sink: &dyn ReplicationSink,
+    sink: &S,
     (ctx, block_index, consumed_bits): At<'_, '_>,
     remaining_bits: u64,
     bits_skipped: u64,
@@ -258,13 +258,13 @@ fn decode_into_scratch(
 /// [`abort`]), as [`NetStats::lost_content_blocks`] counts it: records
 /// emitted before it are counted *and* charged, erring loud. An `Ok` walk
 /// charges only the tail it abandoned.
-pub(super) fn decode_and_walk(
+pub(super) fn decode_and_walk<S: ReplicationSink + ?Sized>(
     payload: &mut BitReader<'_>,
     bit_count: usize,
     actor_net_guid: NetworkGuid,
     function_count: Option<u32>,
     stage: &mut Stage<'_>,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
 ) -> bool {
     let Some(byte_count) = decode_into_scratch(payload, bit_count, actor_net_guid, stage) else {
         return false;
@@ -345,13 +345,13 @@ pub(super) fn decode_and_walk(
 
 /// Hand the ClassNetCache tail after a RepLayout terminator to the sink, and
 /// report it as an RPC stream failure unless the sink decoded it.
-fn rep_layout_tail(
+fn rep_layout_tail<S: ReplicationSink + ?Sized>(
     reader: BitReader<'_>,
     tail_bits: u64,
     actor_net_guid: NetworkGuid,
     detailed: bool,
     stats: &mut NetStats,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
 ) {
     let (cause, payload_preserved) =
         match sink.on_rep_layout_tail(actor_net_guid, tail_bits as u32, reader.clone()) {
@@ -382,9 +382,9 @@ fn rep_layout_tail(
 
 /// Tell the sink about a stream failure and move its counters; `charge` is
 /// what `skipped_bits` takes. Any payload callback comes after this.
-fn report(
+fn report<S: ReplicationSink + ?Sized>(
     stats: &mut NetStats,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
     failure: StreamFailure,
     charge: u64,
 ) {

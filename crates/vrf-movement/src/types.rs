@@ -22,8 +22,6 @@ pub struct MovementMove {
     pub timestamp: u32,
     /// Movement state byte.
     pub movement_state: u8,
-    /// Mode flags byte (same as movement_state in the wire format).
-    pub mode_flags: u8,
     /// 0 = variant0, 1 = variant1.
     pub move_type: u8,
 }
@@ -46,18 +44,6 @@ pub struct MovementContext {
     pub component_ordinal: u32,
     /// Decoded move ordinal within this component, independent of marker wrap.
     pub move_index: u32,
-}
-
-/// A character update descriptor. The decoder never builds one (moves go out
-/// through its callback); kept for callers that construct it.
-#[derive(Debug, Clone)]
-pub struct MovementUpdate {
-    /// Index within the batch.
-    pub index: u32,
-    /// The character GUID this update belongs to.
-    pub shooter_character_net_guid: Option<u32>,
-    /// Number of moves decoded for this update.
-    pub move_count: u32,
 }
 
 /// Result of decoding the full RPC payload.

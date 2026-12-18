@@ -55,6 +55,12 @@ impl SchemaLimits {
     }
 }
 
+/// A registered NetGUID: its path and its outer GUID, if any.
+struct GuidEntry {
+    path: Box<str>,
+    outer: Option<NetworkGuid>,
+}
+
 struct GroupAdmission {
     existing_by_path: Option<usize>,
     existing_by_index: Option<usize>,
@@ -79,10 +85,9 @@ pub struct NetGuidCache {
     /// invalidated it. The wire readers never resize through that accessor.
     field_slots: usize,
     field_slots_dirty: bool,
-    /// NetGUID value -> object path string.
-    guid_to_path: FxHashMap<u32, String>,
-    /// NetGUID value -> outer NetGUID value (containment hierarchy).
-    guid_to_outer: FxHashMap<u32, NetworkGuid>,
+    /// NetGUID value -> object path and outer NetGUID (containment hierarchy),
+    /// in one table so a GUID costs one slot and one hash.
+    guids: FxHashMap<u32, GuidEntry>,
     /// Bumped whenever the set of group paths changes. See
     /// [`Self::schema_generation`].
     schema_generation: u64,
@@ -345,6 +350,12 @@ impl NetGuidCache {
             .map(|&i| &self.groups[i])
     }
 
+    /// The position of the group at `path_name_index`, for
+    /// [`Self::set_field_on_group_at`].
+    pub(crate) fn group_position_by_index(&self, path_name_index: u32) -> Option<usize> {
+        self.by_index.get(&path_name_index).copied()
+    }
+
     /// A group by its `path_name_index`, mutably, for its field slots only:
     /// changing its `path` or `path_name_index` would leave the lookups stale.
     #[must_use]
@@ -415,20 +426,16 @@ impl NetGuidCache {
         outer: Option<NetworkGuid>,
     ) {
         let outer = outer.filter(|g| g.is_valid());
-        if self.guid_to_path.get(&net_guid).map(String::as_str) == Some(path.as_ref())
-            && self.guid_to_outer.get(&net_guid).copied() == outer
-        {
-            return;
-        }
-        let replaced = self.guid_to_path.insert(net_guid, path.into()).is_some();
-        match outer {
-            Some(g) => {
-                self.guid_to_outer.insert(net_guid, g);
-            }
-            None => {
-                self.guid_to_outer.remove(&net_guid);
+        if let Some(entry) = self.guids.get(&net_guid) {
+            if &*entry.path == path.as_ref() && entry.outer == outer {
+                return;
             }
         }
+        let entry = GuidEntry {
+            path: path.into().into_boxed_str(),
+            outer,
+        };
+        let replaced = self.guids.insert(net_guid, entry).is_some();
         let generation = if replaced {
             &mut self.guid_mutate_generation
         } else {
@@ -440,25 +447,25 @@ impl NetGuidCache {
     /// Resolve a NetGUID to its object path.
     #[must_use]
     pub fn get_path_by_guid(&self, net_guid: u32) -> Option<&str> {
-        self.guid_to_path.get(&net_guid).map(String::as_str)
+        self.guids.get(&net_guid).map(|entry| &*entry.path)
     }
 
     /// Get the outer (containing) NetGUID for a given NetGUID.
     #[must_use]
     pub fn get_outer_guid(&self, net_guid: u32) -> Option<NetworkGuid> {
-        self.guid_to_outer.get(&net_guid).copied()
+        self.guids.get(&net_guid).and_then(|entry| entry.outer)
     }
 
     /// Every registered NetGUID with its path and outer GUID, in unspecified
     /// (hash) order; sort if determinism matters.
     #[must_use]
     pub fn net_guid_entries(&self) -> Vec<NetGuidEntry<'_>> {
-        self.guid_to_path
+        self.guids
             .iter()
-            .map(|(&net_guid, path)| NetGuidEntry {
+            .map(|(&net_guid, entry)| NetGuidEntry {
                 net_guid,
-                path: path.as_str(),
-                outer_net_guid: self.guid_to_outer.get(&net_guid).map(|o| o.0),
+                path: &entry.path,
+                outer_net_guid: entry.outer.map(|o| o.0),
             })
             .collect()
     }
@@ -481,7 +488,20 @@ impl NetGuidCache {
     /// Set a field on the group at `path_name_index`. `false`, counted in
     /// [`Self::dropped_field_exports`], when the group or the handle is absent.
     pub fn set_field_on_group(&mut self, path_name_index: u32, field: NetFieldExport) -> bool {
-        let group = (self.by_index.get(&path_name_index)).map(|&i| &mut self.groups[i]);
+        let group = self.group_position_by_index(path_name_index);
+        self.set_field_on_group_at(group, field)
+    }
+
+    /// [`Self::set_field_on_group`] for a group already resolved to its
+    /// position in [`Self::groups`] (the index [`Self::declare_export_group`]
+    /// returns), skipping the per-field `path_name_index` lookup. `None` is an
+    /// absent group, counted the same way.
+    pub(crate) fn set_field_on_group_at(
+        &mut self,
+        group: Option<usize>,
+        field: NetFieldExport,
+    ) -> bool {
+        let group = group.map(|i| &mut self.groups[i]);
         let old = group.as_ref().and_then(|g| g.get_field(field.handle));
         self.renamed_field_exports += u64::from(old.is_some_and(|old| old.name != field.name));
         let placed = group.is_some_and(|g| g.set_field(field));
@@ -521,8 +541,7 @@ impl NetGuidCache {
         self.groups.clear();
         self.field_slots = 0;
         self.field_slots_dirty = false;
-        self.guid_to_path.clear();
-        self.guid_to_outer.clear();
+        self.guids.clear();
     }
 
     /// Number of registered groups.

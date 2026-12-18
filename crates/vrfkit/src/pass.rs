@@ -11,7 +11,7 @@ use vrf_container::{
 use vrf_export::{CheckpointIdentity, NetGuidRecord};
 use vrf_frame::{FrameSkips, walk_demo_frames};
 use vrf_net::pipeline::ReplicationReader;
-use vrf_schema::{NetGuidCache, SchemaLimits};
+use vrf_schema::{NetGuidCache, NetGuidEntry, SchemaLimits};
 
 use crate::error::{CliError, replication_reader};
 use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
@@ -60,9 +60,10 @@ impl<'a> Replay<'a> {
 
 /// One chunk as [`for_each_chunk`] hands it over.
 pub(crate) enum Chunk<'d> {
-    /// Decompressed frames, and the payload bytes no reader consumed
+    /// Decompressed frames, borrowed from a buffer the walk reuses for the next
+    /// chunk, and the payload bytes no reader consumed
     /// (`decompress_replay_data_with_trailing`).
-    ReplayData(Vec<u8>, usize),
+    ReplayData(&'d [u8], usize),
     Checkpoint(&'d [u8]),
     #[cfg_attr(not(feature = "export"), allow(dead_code))]
     Event(&'d [u8]),
@@ -96,14 +97,16 @@ pub(crate) fn for_each_chunk(
         let mut unknown = 0;
         for chunk in replay.chunks(data) {
             let (kind, payload) = chunk?;
+            let plain;
             on_chunk(match kind {
                 ChunkType::ReplayData => {
                     // Closed early only by a panic, which the scope re-raises.
                     let decompressed = rx.recv().map_err(|_| {
                         CliError::Usage("the decompression thread stopped".to_owned())
                     })?;
-                    let (plain, unread) = decompressed?;
-                    Chunk::ReplayData(plain, unread)
+                    let unread;
+                    (plain, unread) = decompressed?;
+                    Chunk::ReplayData(&plain, unread)
                 }
                 ChunkType::Checkpoint => Chunk::Checkpoint(payload),
                 ChunkType::Event => Chunk::Event(payload),
@@ -232,21 +235,70 @@ impl<'a> Pass<'a> {
     }
 }
 
-/// Stable final GUID rows for both main and independent checkpoint streams.
-pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
+/// What the export keeps of the main pass once its tables are written: the
+/// schema and the totals its manifest and summary report. The decode state
+/// (reader, channels, record buffers) is gone, so a serial export's snapshot
+/// pass does not run beside it.
+#[cfg(feature = "export")]
+pub(crate) struct PassSummary {
+    pub cache: NetGuidCache,
+    pub net: vrf_net::stats::NetStats,
+    /// Players whose account is known, by their actor's GUID.
+    pub players: Vec<(u32, crate::sink::PlayerIdentity)>,
+    pub packets: u32,
+    pub frames: u32,
+    pub frame_skips: FrameSkips,
+    pub non_finite_frame_times: u64,
+}
+
+#[cfg(feature = "export")]
+impl Pass<'_> {
+    /// Drop the decode state and keep the [`PassSummary`]. Call after
+    /// [`Self::finish`] and after the last buffered row was written.
+    pub fn into_summary(self) -> PassSummary {
+        let mut players: Vec<_> = (self.channels.players().iter())
+            .filter(|(_, id)| id.subject.is_some())
+            .map(|(&guid, id)| (guid, id.clone()))
+            .collect();
+        players.sort_unstable_by_key(|(guid, _)| *guid);
+        PassSummary {
+            cache: self.cache,
+            net: self.reader.into_stats(),
+            players,
+            packets: self.packets,
+            frames: self.frames,
+            frame_skips: self.frame_skips,
+            non_finite_frame_times: self.non_finite_frame_times,
+        }
+    }
+}
+
+/// Stable final GUID rows for both main and independent checkpoint streams:
+/// the cache's entries by GUID, borrowing their paths. A caller turns each
+/// into a [`NetGuidRecord`] with [`net_guid_record`] as it writes, so the owned
+/// copies never all exist at once.
+pub(crate) fn sorted_net_guid_entries(cache: &NetGuidCache) -> Vec<NetGuidEntry<'_>> {
     let mut entries = cache.net_guid_entries();
     entries.sort_unstable_by_key(|entry| entry.net_guid);
     entries
-        .into_iter()
-        .map(|entry| NetGuidRecord {
-            net_guid: entry.net_guid,
-            path: entry.path.to_owned(),
-            outer_net_guid: entry.outer_net_guid,
-        })
+}
+
+pub(crate) fn net_guid_record(entry: &NetGuidEntry<'_>) -> NetGuidRecord {
+    NetGuidRecord {
+        net_guid: entry.net_guid,
+        path: entry.path.to_owned(),
+        outer_net_guid: entry.outer_net_guid,
+    }
+}
+
+/// [`sorted_net_guid_entries`] as owned rows.
+pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
+    sorted_net_guid_entries(cache)
+        .iter()
+        .map(net_guid_record)
         .collect()
 }
 
-/// The binary tests' replay builders, for the unit tests here and in the driver.
 #[cfg(test)]
 #[path = "../tests/common/replay.rs"]
 pub(crate) mod replay_fixtures;

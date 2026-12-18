@@ -86,7 +86,7 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
                 replay_data_trailing_bytes += unread as u64;
                 replay_data_chunks += 1;
                 // Never drained: nothing is written, and each packet's sink clears them.
-                main.walk(&frames, &mut sink_main, |_| Ok(()))?;
+                main.walk(frames, &mut sink_main, |_| Ok(()))?;
             }
         }
         Ok(())

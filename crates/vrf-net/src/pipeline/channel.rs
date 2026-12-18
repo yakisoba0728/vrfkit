@@ -42,10 +42,10 @@ pub(super) fn is_player_controller_path(path: &str) -> bool {
 /// names the replay controller: Unreal writes a 1-byte player index between
 /// the spawn data and the first content block only for a dynamic
 /// PlayerController.
-pub(super) fn is_player_controller_channel(
+pub(super) fn is_player_controller_channel<S: ReplicationSink + ?Sized>(
     actor_net_guid: NetworkGuid,
     archetype_net_guid: NetworkGuid,
-    sink: &dyn ReplicationSink,
+    sink: &S,
 ) -> bool {
     [archetype_net_guid.0, actor_net_guid.0]
         .iter()
@@ -58,10 +58,10 @@ pub(super) fn is_player_controller_channel(
 /// A RepLayout export is an unimplemented variant: skipped whole, counted on
 /// its own line, `Ok`. An impossible GUID count loses every declaration
 /// after it: `Err`, so the caller counts it and tallies the bits.
-pub(super) fn read_package_map_exports(
+pub(super) fn read_package_map_exports<S: ReplicationSink + ?Sized>(
     payload: &mut BitReader<'_>,
     stats: &mut NetStats,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
 ) -> Result<()> {
     let has_rep_layout_export = payload.read_bit()?;
     if has_rep_layout_export {
@@ -100,12 +100,12 @@ pub(super) fn read_must_be_mapped_guids(
 }
 
 /// Read the actor GUID (and spawn block, when dynamic) that opens a channel.
-pub(super) fn handle_channel_open(
+pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
     header: &RawBunchHeader,
     payload: &mut BitReader<'_>,
     channels: &mut ChannelTable,
     stats: &mut NetStats,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
 ) -> Result<()> {
     let ch_index = header.ch_index;
 
@@ -132,7 +132,7 @@ pub(super) fn handle_channel_open(
     sink.on_actor_open(&state);
     // The row already exists (its bunch counter was bumped): `entry`, since an
     // `insert` would reset it.
-    let slot = channels.entry(ch_index).or_default();
+    let slot = channels.get_or_insert_default(ch_index);
     // A reopen over a live actor stands and is counted, with no close
     // fabricated (see `NetStats::channel_reopens_while_open`).
     if slot.state.as_ref().is_some_and(|s| s.is_open) {
@@ -144,14 +144,14 @@ pub(super) fn handle_channel_open(
 
 /// Mark a channel closed and notify the sink. A channel that is already closed
 /// is left alone so a repeated close does not double-count.
-pub(super) fn handle_channel_close(
+pub(super) fn handle_channel_close<S: ReplicationSink + ?Sized>(
     header: &RawBunchHeader,
     channels: &mut ChannelTable,
     stats: &mut NetStats,
-    sink: &mut dyn ReplicationSink,
+    sink: &mut S,
 ) {
     let Some(ch) = channels
-        .get_mut(&header.ch_index)
+        .get_mut(header.ch_index)
         .and_then(|s| s.state.as_mut())
     else {
         return;

@@ -25,11 +25,11 @@ pub trait GuidPathSink {
 /// Read a net GUID reference, path cap 4096 bytes, and register its paths.
 /// `is_exporting` is true inside a package-map export bunch; in content-block
 /// headers only the default GUID (1) carries inline path data.
-pub fn internal_load_object(
+pub fn internal_load_object<S: GuidPathSink + ?Sized>(
     reader: &mut BitReader<'_>,
     is_exporting: bool,
     depth: u32,
-    sink: &mut dyn GuidPathSink,
+    sink: &mut S,
 ) -> Result<NetworkGuid> {
     let mut register = |guid, path: String, outer| sink.register_path(guid, &path, outer);
     vrf_schema::load_object(reader, is_exporting, 4096, depth, &mut register)

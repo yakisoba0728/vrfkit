@@ -14,7 +14,9 @@ use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
-use crate::checkpoints::{CheckpointEvent, CheckpointOutput, CheckpointTotals, decode_checkpoint};
+use crate::checkpoints::{
+    CheckpointDecode, CheckpointEvent, CheckpointOutput, CheckpointTotals, decode_checkpoint,
+};
 use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
 use crate::pass::{Chunk, Pass, Replay, for_each_chunk, net_guid_rows};
@@ -460,10 +462,12 @@ fn read_main_stream(
     let mut replay_data_trailing_bytes = 0;
     let mut event_chunks = 0;
     let mut event_trailing_bytes = 0;
+    // One decompressed snapshot at a time, in a buffer every snapshot reuses.
+    let mut snapshot = Vec::new();
     let unknown_chunks = chunks(&replay, &mut |chunk| {
         match chunk {
             Chunk::ReplayData(frames, unread) => {
-                pass.walk(&frames, &mut stats, |buffers| {
+                pass.walk(frames, &mut stats, |buffers| {
                     counts.emit(buffers, &mut consumer)
                 })?;
                 replay_data_chunks += 1;
@@ -478,9 +482,13 @@ fn read_main_stream(
                     payload,
                     &replay,
                     index,
-                    options.schema_limits,
-                    true,
-                    checkpoints.field_rows,
+                    CheckpointDecode {
+                        schema_limits: options.schema_limits,
+                        capture_movement_provenance: true,
+                        failure_aggregate: None,
+                        field_row_offset: checkpoints.field_rows,
+                        scratch: &mut snapshot,
+                    },
                     &mut checkpoint_stats,
                     |output| {
                         let event = match output {

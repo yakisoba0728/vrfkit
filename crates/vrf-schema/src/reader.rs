@@ -61,6 +61,7 @@ pub(crate) struct FName {
 
 /// A u8 kind, then an IntPacked index (nonzero kind) or an FString and i32
 /// number (kind 0).
+#[cfg_attr(not(feature = "checkpoint"), allow(dead_code))]
 pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
     let kind = reader.read_u8()?;
     if kind != 0 {
@@ -84,6 +85,16 @@ pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
     })
 }
 
+/// [`read_fname`], keeping only the rendered name: no copy of the base string.
+pub(crate) fn read_fname_rendered(reader: &mut BitReader<'_>) -> Result<String> {
+    if reader.read_u8()? != 0 {
+        return Ok(reader.read_int_packed()?.to_string());
+    }
+    let base = reader.read_fstring(MAX_FSTRING_BYTES)?;
+    let number = reader.read_i32()?;
+    Ok(render_fname(base, number))
+}
+
 /// Read one frame's net-field export commands (new groups, and fields added to
 /// known ones) into `cache`. Returns the number of commands read.
 #[must_use = "the export count is a tally; bind it or discard it explicitly"]
@@ -103,7 +114,7 @@ pub fn read_net_field_exports(reader: &mut BitReader<'_>, cache: &mut NetGuidCac
             }
         };
 
-        if is_exported {
+        let group = if is_exported {
             let path_name = reader.read_fstring(MAX_FSTRING_BYTES)?;
             let num_fields = reader.read_int_packed()?;
 
@@ -114,12 +125,15 @@ pub fn read_net_field_exports(reader: &mut BitReader<'_>, cache: &mut NetGuidCac
                 });
             }
 
-            cache.declare_export_group(path_name, path_name_index, num_fields)?;
-        } else if cache.get_group_by_index(path_name_index).is_none() {
-            return Err(SchemaError::UnknownPathIndex {
-                index: path_name_index,
-            });
-        }
+            Some(cache.declare_export_group(path_name, path_name_index, num_fields)?)
+        } else {
+            let Some(group) = cache.group_position_by_index(path_name_index) else {
+                return Err(SchemaError::UnknownPathIndex {
+                    index: path_name_index,
+                });
+            };
+            Some(group)
+        };
 
         if reader.read_u8()? == 0 {
             continue; // isFieldExported
@@ -128,10 +142,10 @@ pub fn read_net_field_exports(reader: &mut BitReader<'_>, cache: &mut NetGuidCac
         let field = NetFieldExport {
             handle: reader.read_int_packed()?,
             compatible_checksum: reader.read_u32()?,
-            name: read_fname(reader)?.rendered,
+            name: read_fname_rendered(reader)?,
         };
         // An out-of-range handle is dropped and counted (`dropped_field_exports`).
-        cache.set_field_on_group(path_name_index, field);
+        cache.set_field_on_group_at(group, field);
     }
 
     Ok(num_exports)

@@ -194,7 +194,7 @@ fn decode_with_context(rpc: &[bool]) -> (RpcDecodeResult, Vec<(MovementMove, Mov
     (result, moves)
 }
 
-fn movement_values(movement: MovementMove) -> (u32, [u64; 8], u32, [u8; 3]) {
+fn movement_values(movement: MovementMove) -> (u32, [u64; 8], u32, [u8; 2]) {
     (
         movement.shooter_character_net_guid,
         [
@@ -209,11 +209,7 @@ fn movement_values(movement: MovementMove) -> (u32, [u64; 8], u32, [u8; 3]) {
         ]
         .map(f64::to_bits),
         movement.timestamp,
-        [
-            movement.movement_state,
-            movement.mode_flags,
-            movement.move_type,
-        ],
+        [movement.movement_state, movement.move_type],
     )
 }
 

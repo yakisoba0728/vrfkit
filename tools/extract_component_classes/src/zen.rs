@@ -105,7 +105,12 @@ pub fn parse_package_header(bytes: &[u8]) -> Result<PackageHeader> {
             "package summary: negative bulk data map size {bulk_size}"
         ));
     }
-    c.skip(bulk_size as usize)?;
+    let Ok(bulk_size) = usize::try_from(bulk_size) else {
+        return fail(format!(
+            "package summary: bulk data map size {bulk_size} exceeds the address space"
+        ));
+    };
+    c.skip(bulk_size)?;
     if c.pos() != public_hashes_at {
         return fail(format!(
             "package summary: name map and bulk data map end at {}, but the next region starts at {public_hashes_at}",

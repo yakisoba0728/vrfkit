@@ -20,9 +20,9 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use super::writers::TableSink;
-use crate::checkpoints::{CheckpointOutput, decode_checkpoint};
+use crate::checkpoints::{CheckpointDecode, CheckpointOutput, decode_checkpoint};
 use crate::error::CliError;
-use crate::pass::{Replay, net_guid_rows};
+use crate::pass::{Replay, net_guid_record, sorted_net_guid_entries};
 use crate::sink::ExportStats;
 
 /// Counters for the optional checkpoint pass, kept together so the summary
@@ -142,9 +142,19 @@ pub(super) fn run<W: Write + Send + 'static>(
     chunks: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), CliError>) -> Result<(), CliError>,
 ) -> Result<CheckpointPass, CliError> {
     let mut out = CheckpointPass::default();
-    chunks(&mut |payload| process_chunk(payload, replay, &mut writers, &mut out))?;
+    // One decompressed snapshot and one field-row batch at a time, in buffers
+    // every snapshot reuses.
+    let mut scratch = Scratch::default();
+    chunks(&mut |payload| process_chunk(payload, replay, &mut writers, &mut out, &mut scratch))?;
     writers.finish()?;
     Ok(out)
+}
+
+/// Buffers [`process_chunk`] reuses from one snapshot to the next.
+#[derive(Default)]
+struct Scratch {
+    plain: Vec<u8>,
+    field_records: Vec<CheckpointFieldRecord>,
 }
 
 /// Decode one Checkpoint chunk and write its rows.
@@ -153,18 +163,26 @@ fn process_chunk<W: Write + Send>(
     replay: &Replay<'_>,
     writers: &mut CheckpointWriters<W>,
     out: &mut CheckpointPass,
+    scratch: &mut Scratch,
 ) -> Result<(), CliError> {
     let CheckpointPass { stats, partials } = out;
     let checkpoint_index = u32::try_from(stats.chunks)
         .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
-    let mut field_records = Vec::new();
+    let Scratch {
+        plain,
+        field_records,
+    } = scratch;
     let decoded = decode_checkpoint(
         payload,
         replay,
         checkpoint_index,
-        SchemaLimits::default(),
-        false,
-        stats.field_rows,
+        CheckpointDecode {
+            schema_limits: SchemaLimits::default(),
+            capture_movement_provenance: false,
+            failure_aggregate: None,
+            field_row_offset: stats.field_rows,
+            scratch: plain,
+        },
         &mut stats.sink,
         |output| {
             match output {
@@ -182,7 +200,7 @@ fn process_chunk<W: Write + Send>(
                             field,
                         }
                     }));
-                    writers.fields.append(&mut field_records)?;
+                    writers.fields.append(field_records)?;
                     writers
                         .actors
                         .push_batch(buffers.actors.drain(..).map(|actor| {
@@ -210,18 +228,14 @@ fn process_chunk<W: Write + Send>(
     stats.movement_rows_dropped += decoded.rows.movement;
     stats.absorb_chunk_net(&mut pass.reader.stats().clone(), decoded.rows.actors);
 
-    let net_guids = net_guid_rows(&pass.cache);
+    let net_guids = sorted_net_guid_entries(&pass.cache);
     stats.net_guid_rows_written += net_guids.len() as u64;
     writers
         .net_guids
-        .push_batch(
-            net_guids
-                .into_iter()
-                .map(|net_guid| CheckpointNetGuidRecord {
-                    checkpoint: checkpoint.clone(),
-                    net_guid,
-                }),
-        )?;
+        .push_batch(net_guids.iter().map(|entry| CheckpointNetGuidRecord {
+            checkpoint: checkpoint.clone(),
+            net_guid: net_guid_record(entry),
+        }))?;
 
     stats.chunks += 1;
     stats.guid_entries += u64::from(tables.guid_count);

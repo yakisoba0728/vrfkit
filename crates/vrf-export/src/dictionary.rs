@@ -1,0 +1,326 @@
+//! `Dictionary<Int32, Utf8>` column builders.
+//!
+//! All three produce what arrow's `StringDictionaryBuilder` produces for the
+//! same values: one dictionary entry per distinct string in first-occurrence
+//! order, one key per row, a null key where the row is null. They differ only
+//! in how a row finds its key, so the bytes written to Parquet are unchanged.
+//!
+//! - [`dict_strs`] hashes the string with a multiplicative hash, cheaper than
+//!   arrow's for the short strings these columns hold.
+//! - [`dict_interned`] and [`dict_interned_opt`] first look the `Arc<str>`'s
+//!   address up: producers intern their names, so a whole column is a few
+//!   hundred distinct allocations and a row costs one hash of a `usize`, not
+//!   of the text. An address never seen falls back to the text, so the same
+//!   string behind two allocations is still one dictionary entry.
+//!
+//! The dictionary's value buffer is sized for the distinct values a column
+//! can hold, `min(distinct, rows)`, not for one value per row.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
+
+use arrow_array::DictionaryArray;
+use arrow_array::builder::{PrimitiveBuilder, StringBuilder};
+use arrow_array::types::Int32Type;
+
+/// `rustc_hash`'s multiplier (2^64 / pi, rounded), the mixing rustc exercises.
+const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+/// A fast, non-cryptographic hasher: the keys are this process's own
+/// addresses and strings, so nothing needs to resist an adversary.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+            self.add(u64::from_le_bytes(*chunk));
+            rest = tail;
+        }
+        if let Some((chunk, tail)) = rest.split_first_chunk::<4>() {
+            self.add(u64::from(u32::from_le_bytes(*chunk)));
+            rest = tail;
+        }
+        if let Some((chunk, tail)) = rest.split_first_chunk::<2>() {
+            self.add(u64::from(u16::from_le_bytes(*chunk)));
+            rest = tail;
+        }
+        if let Some(&byte) = rest.first() {
+            self.add(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K> = HashMap<K, i32, BuildHasherDefault<FxHasher>>;
+
+/// The dictionary under construction: its values, and each one's key by text.
+struct Dictionary<'a> {
+    keys: PrimitiveBuilder<Int32Type>,
+    values: StringBuilder,
+    by_text: FxMap<&'a str>,
+}
+
+impl<'a> Dictionary<'a> {
+    fn new(rows: usize, distinct: usize, bytes_per_value: usize) -> Self {
+        let expected = distinct.min(rows);
+        Self {
+            keys: PrimitiveBuilder::with_capacity(rows),
+            values: StringBuilder::with_capacity(
+                expected,
+                expected.saturating_mul(bytes_per_value),
+            ),
+            by_text: FxMap::with_capacity_and_hasher(expected, BuildHasherDefault::default()),
+        }
+    }
+
+    /// The key of `text`, adding it to the dictionary if it is new.
+    #[inline]
+    fn key_of(&mut self, text: &'a str) -> i32 {
+        if let Some(&key) = self.by_text.get(text) {
+            return key;
+        }
+        let key = i32::try_from(self.by_text.len())
+            .expect("a dictionary column cannot hold 2^31 distinct strings");
+        self.values.append_value(text);
+        self.by_text.insert(text, key);
+        key
+    }
+
+    fn finish(mut self) -> DictionaryArray<Int32Type> {
+        DictionaryArray::try_new(self.keys.finish(), Arc::new(self.values.finish()))
+            .expect("every key was issued by the dictionary it indexes")
+    }
+}
+
+/// A column of optional strings.
+pub(crate) fn dict_strs<'a>(
+    values: impl ExactSizeIterator<Item = Option<&'a str>>,
+    distinct: usize,
+    bytes_per_value: usize,
+) -> DictionaryArray<Int32Type> {
+    let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
+    for value in values {
+        match value {
+            Some(text) => {
+                let key = dictionary.key_of(text);
+                dictionary.keys.append_value(key);
+            }
+            None => dictionary.keys.append_null(),
+        }
+    }
+    dictionary.finish()
+}
+
+#[cfg(any(feature = "fields", feature = "checkpoint-context"))]
+/// A column of interned strings that is never null.
+pub(crate) fn dict_interned<'a>(
+    values: impl ExactSizeIterator<Item = &'a Arc<str>>,
+    distinct: usize,
+    bytes_per_value: usize,
+) -> DictionaryArray<Int32Type> {
+    dict_interned_opt(values.map(Some), distinct, bytes_per_value)
+}
+
+#[cfg(any(feature = "fields", feature = "checkpoint-context"))]
+/// A column of interned strings, null where `None`.
+pub(crate) fn dict_interned_opt<'a>(
+    values: impl ExactSizeIterator<Item = Option<&'a Arc<str>>>,
+    distinct: usize,
+    bytes_per_value: usize,
+) -> DictionaryArray<Int32Type> {
+    let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
+    // Every allocation seen so far and its key. The column holds each `Arc`
+    // for the whole build, so an address names one allocation throughout.
+    let mut by_address: FxMap<usize> = FxMap::default();
+    // Rows repeat the previous row's group often enough to skip even that.
+    let mut previous: Option<(usize, i32)> = None;
+    for value in values {
+        let Some(name) = value else {
+            dictionary.keys.append_null();
+            continue;
+        };
+        let address = Arc::as_ptr(name).cast::<u8>() as usize;
+        let key = match previous {
+            Some((last, key)) if last == address => key,
+            _ => match by_address.get(&address) {
+                Some(&key) => key,
+                None => {
+                    let key = dictionary.key_of(name);
+                    by_address.insert(address, key);
+                    key
+                }
+            },
+        };
+        previous = Some((address, key));
+        dictionary.keys.append_value(key);
+    }
+    dictionary.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Array;
+    use arrow_array::builder::StringDictionaryBuilder;
+
+    /// What arrow's own builder makes of `values`, the reference every case
+    /// below must equal in keys, dictionary and nulls.
+    fn reference(
+        values: &[Option<&str>],
+        distinct: usize,
+        bytes: usize,
+    ) -> DictionaryArray<Int32Type> {
+        let mut builder = StringDictionaryBuilder::<Int32Type>::with_capacity(
+            values.len(),
+            distinct,
+            values.len() * bytes,
+        );
+        builder.extend(values.iter().copied());
+        builder.finish()
+    }
+
+    fn assert_same(actual: &DictionaryArray<Int32Type>, expected: &DictionaryArray<Int32Type>) {
+        assert_eq!(actual.keys(), expected.keys());
+        assert_eq!(actual.values().to_data(), expected.values().to_data());
+        assert_eq!(actual.nulls(), expected.nulls());
+        assert_eq!(actual.data_type(), expected.data_type());
+    }
+
+    #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
+    fn interned_cases() -> Vec<Vec<Arc<str>>> {
+        let shared: Arc<str> = Arc::from("shared");
+        vec![
+            vec![],
+            vec![Arc::from("")],
+            vec![shared.clone(); 16_401],
+            vec![
+                shared.clone(),
+                shared,
+                Arc::from("distinct allocation"),
+                Arc::from("distinct allocation"),
+                Arc::from(""),
+                Arc::from(""),
+                Arc::from("shared"),
+                Arc::from("a\0b"),
+                Arc::from("\u{03bb}"),
+                Arc::from("\u{03bb}"),
+                Arc::from("distinct allocation"),
+            ],
+            (0..513).map(|i| Arc::from(format!("unique-{i}"))).collect(),
+        ]
+    }
+
+    /// Keys, dictionary and first-occurrence order match arrow's builder, for
+    /// an empty column, runs, one string behind several allocations (one entry,
+    /// not several), embedded NULs, non-ASCII and more distinct values than the
+    /// capacity hint.
+    #[test]
+    #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
+    fn interned_columns_equal_arrow_builder() {
+        for values in interned_cases() {
+            let texts: Vec<Option<&str>> = values.iter().map(|v| Some(v.as_ref())).collect();
+            let expected = reference(&texts, 256, 20);
+            assert_same(&dict_interned(values.iter(), 256, 20), &expected);
+            assert_same(
+                &dict_interned_opt(values.iter().map(Some), 256, 20),
+                &expected,
+            );
+            assert_same(&dict_strs(texts.iter().copied(), 256, 20), &expected);
+        }
+    }
+
+    /// Nulls anywhere, including first, last, adjacent and the whole column,
+    /// leave the null slots' keys and the validity bitmap as arrow's builder
+    /// does, and never enter the dictionary.
+    #[test]
+    #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
+    fn nulls_keep_arrow_builders_keys_and_validity() {
+        let a: Arc<str> = Arc::from("a");
+        let b: Arc<str> = Arc::from("b");
+        let a_again: Arc<str> = Arc::from("a");
+        let rows: Vec<Vec<Option<&Arc<str>>>> = vec![
+            vec![None],
+            vec![None, None, None],
+            vec![
+                None,
+                Some(&a),
+                None,
+                Some(&b),
+                Some(&b),
+                None,
+                Some(&a_again),
+                None,
+            ],
+            vec![Some(&b), Some(&a), None],
+        ];
+        for values in rows {
+            let texts: Vec<Option<&str>> = values.iter().map(|v| v.map(|s| s.as_ref())).collect();
+            let expected = reference(&texts, 128, 30);
+            assert_same(
+                &dict_interned_opt(values.iter().copied(), 128, 30),
+                &expected,
+            );
+            assert_same(&dict_strs(texts.iter().copied(), 128, 30), &expected);
+        }
+    }
+
+    /// The text-keyed builder alone, with the cases every feature compiles.
+    #[test]
+    fn strs_columns_equal_arrow_builder() {
+        let columns: [&[Option<&str>]; 5] = [
+            &[],
+            &[Some("")],
+            &[None, Some("b"), None, Some("a"), Some("b"), Some("")],
+            &[None],
+            &[
+                Some("a\0b"),
+                Some("\u{03bb}"),
+                Some("\u{03bb}"),
+                Some("a\0b"),
+            ],
+        ];
+        for column in columns {
+            let expected = reference(column, 8, 4);
+            assert_same(&dict_strs(column.iter().copied(), 8, 4), &expected);
+        }
+        let all_null = dict_strs([None, None].into_iter(), 4, 4);
+        assert_eq!((all_null.values().len(), all_null.null_count()), (0, 2));
+    }
+
+    /// Rows past the capacity hint, and distinct values past `distinct`, grow
+    /// the dictionary rather than fail.
+    #[test]
+    fn a_dictionary_larger_than_its_hint_still_matches() {
+        let texts: Vec<String> = (0..3000).map(|i| format!("value-{}", i % 2500)).collect();
+        let refs: Vec<Option<&str>> = texts.iter().map(|t| Some(t.as_str())).collect();
+        assert_same(
+            &dict_strs(refs.iter().copied(), 16, 1),
+            &reference(&refs, 16, 1),
+        );
+    }
+}

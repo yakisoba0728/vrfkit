@@ -21,12 +21,14 @@ use crate::error::CliError;
 
 /// Rows per message to a writer: one message per packet would cost more in
 /// channel traffic than the encoding it hides (02d4d478: 2.44 `fields` and
-/// 3.48 `movement` rows per packet, about 80 and 113 batches).
-const WRITER_BATCH_ROWS: usize = 16_384;
+/// 3.48 `movement` rows per packet). Halved from 16,384 with the queue depth
+/// below: peak RSS of `export` -3.0% and `export --checkpoints` -5.4%, wall
+/// +0.7% to +1.6% (paired medians, 15 runs, 02d4d478).
+const WRITER_BATCH_ROWS: usize = 8_192;
 
-/// Batches in flight per writer, bounding memory: four field batches are about
-/// 10 MB.
-const WRITER_QUEUE_DEPTH: usize = 4;
+/// Batches in flight per writer, bounding memory: two field batches are about
+/// 2.5 MB.
+const WRITER_QUEUE_DEPTH: usize = 2;
 
 /// Use the same table encoder in both modes. Inline writing needs neither
 /// the worker nor a queue of pending record batches.

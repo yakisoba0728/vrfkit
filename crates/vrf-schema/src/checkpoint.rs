@@ -379,7 +379,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
         sink.on_export_group(group_ordinal, path_name_index, &path, declared)
             .map_err(CheckpointReadError::Sink)?;
 
-        cache.declare_export_group(path.clone(), path_name_index, declared)?;
+        let group = cache.declare_export_group(path.clone(), path_name_index, declared)?;
 
         for slot in 0..declared {
             let exported_flag = reader.read_u8()?;
@@ -411,8 +411,8 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
                 name.number,
             )
             .map_err(CheckpointReadError::Sink)?;
-            cache.set_field_on_group(
-                path_name_index,
+            cache.set_field_on_group_at(
+                Some(group),
                 NetFieldExport {
                     handle,
                     compatible_checksum,
@@ -425,7 +425,11 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
 
     // The one end-to-end check.
     let map_end = (reader.position() / 8) as usize;
-    let expected = frame_offset_word as usize + 8;
+    // `usize::MAX` on overflow (32-bit targets) is never a reachable map end,
+    // so an out-of-range word reports the mismatch instead of wrapping.
+    let expected = (frame_offset_word as usize)
+        .checked_add(8)
+        .unwrap_or(usize::MAX);
     if map_end != expected {
         return Err(SchemaError::CheckpointFrameOffsetMismatch { map_end, expected }.into());
     }

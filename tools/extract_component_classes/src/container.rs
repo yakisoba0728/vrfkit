@@ -123,24 +123,12 @@ impl Container {
             }
             Some("Oodle") => {
                 let size = block.uncompressed_size as usize;
-                let mut decoded = vec![0u8; size];
-                // A fresh extractor per block (it keeps decoder state across
-                // calls), and `read` over a slice so unread input shows.
-                let mut unread: &[u8] = &raw;
-                let n = oozextract::Extractor::new()
-                    .read(&mut unread, &mut decoded)
-                    .map_err(|e| Error(format!("{}: block {index}: Oodle: {e:?}", self.name)))?;
-                if n != size {
+                let (decoded, unread) = inflate_oodle(&raw, size)
+                    .map_err(|e| Error(format!("{}: block {index}: Oodle: {e}", self.name)))?;
+                if unread != 0 {
                     return fail(format!(
-                        "{}: block {index} decompressed to {n} bytes, declares {size}",
-                        self.name
-                    ));
-                }
-                if !unread.is_empty() {
-                    return fail(format!(
-                        "{}: block {index}: Oodle left {} of {} compressed bytes unread",
+                        "{}: block {index}: Oodle left {unread} of {} compressed bytes unread",
                         self.name,
-                        unread.len(),
                         raw.len()
                     ));
                 }
@@ -150,6 +138,52 @@ impl Container {
                 "{}: block {index} uses compression method {other:?}, which this tool does not read",
                 self.name
             )),
+        }
+    }
+}
+
+/// Decode one Oodle block to exactly `size` bytes and count the input bytes the
+/// codec never read. The codec panics on some corrupt streams (asserts, slice
+/// indexing), and a panic here would abort the scan's whole worker scope, so
+/// the call is a `catch_unwind` boundary: the output buffer and extractor
+/// live inside it, a panic becomes an error naming it, and no half-written
+/// buffer escapes. The reservation is fallible for the same reason the rest of
+/// this file's are: `size` is the TOC's claim.
+fn inflate_oodle(raw: &[u8], size: usize) -> std::result::Result<(Vec<u8>, usize), String> {
+    guard_codec(|| {
+        let mut decoded = Vec::new();
+        decoded
+            .try_reserve_exact(size)
+            .map_err(|_| format!("cannot reserve {size} bytes"))?;
+        decoded.resize(size, 0);
+        // A fresh extractor per block (it keeps decoder state across calls),
+        // and `read` over a slice so unread input shows.
+        let mut unread: &[u8] = raw;
+        let n = oozextract::Extractor::new()
+            .read(&mut unread, &mut decoded)
+            .map_err(|e| format!("{e:?}"))?;
+        if n != size {
+            return Err(format!("decompressed to {n} bytes, declares {size}"));
+        }
+        Ok((decoded, unread.len()))
+    })
+}
+
+/// The panic boundary of [`inflate_oodle`], separate so a test can drive a
+/// closure that is known to panic: whether a given corrupt stream panics or
+/// returns `Err` is the codec's choice and may change between versions.
+fn guard_codec<T>(
+    decode: impl FnOnce() -> std::result::Result<T, String> + std::panic::UnwindSafe,
+) -> std::result::Result<T, String> {
+    match std::panic::catch_unwind(decode) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            Err(format!("decoder panicked: {message}"))
         }
     }
 }
@@ -299,5 +333,54 @@ mod tests {
         let mut f = IoCursor::new(ucas);
         let err = c.read_chunk(&mut f, 0, u64::MAX).unwrap_err();
         assert!(err.0.contains("5 of 15"), "{err}");
+    }
+
+    /// A corrupt block must come back as an error, never as a panic that takes
+    /// the worker scope down. This Mermaid block makes oozextract 0.5.4 panic
+    /// (its LZ table asserts `src_used >= 10`); whether it still panics is the
+    /// codec's choice, so the boundary itself is pinned below with a closure
+    /// that always does.
+    #[test]
+    fn a_block_that_panics_the_codec_is_an_error() {
+        let body = [
+            0x0C, 0x0A, 0x00, 0x00, 0x07, 0x88, 0x00, 0x05, 0, 0, 0, 0, 0,
+        ];
+        let spec = one_chunk_toc(
+            1,
+            (0, 64),
+            64,
+            vec!["Oodle"],
+            &[(0, body.len() as u32, 64, 1)],
+        );
+        let c = container(&spec);
+        let mut f = IoCursor::new(body.to_vec());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.read_chunk(&mut f, 0, u64::MAX)
+        }));
+        let error = result
+            .expect("the panic must not escape read_chunk")
+            .unwrap_err();
+        assert!(error.0.contains("Oodle"), "{error}");
+    }
+
+    #[test]
+    fn the_codec_panic_boundary_turns_a_panic_into_an_error() {
+        assert_eq!(
+            guard_codec::<()>(|| panic!("static message")).unwrap_err(),
+            "decoder panicked: static message"
+        );
+        assert_eq!(
+            guard_codec::<()>(|| panic!("formatted {}", 7)).unwrap_err(),
+            "decoder panicked: formatted 7"
+        );
+        assert_eq!(
+            guard_codec::<()>(|| std::panic::panic_any(7_u32)).unwrap_err(),
+            "decoder panicked: non-string panic payload"
+        );
+        assert_eq!(
+            guard_codec(|| Err::<(), _>("rejected".into())).unwrap_err(),
+            "rejected"
+        );
+        assert_eq!(guard_codec(|| Ok(5_u8)), Ok(5));
     }
 }
