@@ -11,7 +11,7 @@ use vrf_container::{
 use vrf_export::{CheckpointIdentity, NetGuidRecord};
 use vrf_frame::{FrameSkips, walk_demo_frames};
 use vrf_net::pipeline::ReplicationReader;
-use vrf_schema::{NetGuidCache, SchemaLimits};
+use vrf_schema::{NetGuidCache, NetGuidEntry, SchemaLimits};
 
 use crate::error::{CliError, replication_reader};
 use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
@@ -273,21 +273,32 @@ impl Pass<'_> {
     }
 }
 
-/// Stable final GUID rows for both main and independent checkpoint streams.
-pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
+/// Stable final GUID rows for both main and independent checkpoint streams:
+/// the cache's entries by GUID, borrowing their paths. A caller turns each
+/// into a [`NetGuidRecord`] with [`net_guid_record`] as it writes, so the owned
+/// copies never all exist at once.
+pub(crate) fn sorted_net_guid_entries(cache: &NetGuidCache) -> Vec<NetGuidEntry<'_>> {
     let mut entries = cache.net_guid_entries();
     entries.sort_unstable_by_key(|entry| entry.net_guid);
     entries
-        .into_iter()
-        .map(|entry| NetGuidRecord {
-            net_guid: entry.net_guid,
-            path: entry.path.to_owned(),
-            outer_net_guid: entry.outer_net_guid,
-        })
+}
+
+pub(crate) fn net_guid_record(entry: &NetGuidEntry<'_>) -> NetGuidRecord {
+    NetGuidRecord {
+        net_guid: entry.net_guid,
+        path: entry.path.to_owned(),
+        outer_net_guid: entry.outer_net_guid,
+    }
+}
+
+/// [`sorted_net_guid_entries`] as owned rows.
+pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
+    sorted_net_guid_entries(cache)
+        .iter()
+        .map(net_guid_record)
         .collect()
 }
 
-/// The binary tests' replay builders, for the unit tests here and in the driver.
 #[cfg(test)]
 #[path = "../tests/common/replay.rs"]
 pub(crate) mod replay_fixtures;

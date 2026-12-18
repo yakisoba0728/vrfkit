@@ -31,7 +31,7 @@ use vrf_export::{
 
 use crate::error::{CliError, io_at};
 use crate::manifest::{self, ManifestQuality};
-use crate::pass::{Chunk, Pass, Replay, net_guid_rows};
+use crate::pass::{Chunk, Pass, Replay, net_guid_record, sorted_net_guid_entries};
 use crate::reader_input::FileInput;
 use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
@@ -265,10 +265,10 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
 
             // After the pass: a GUID's outer may be declared in a later chunk
             // than the one that first referenced it.
-            let net_guids = net_guid_rows(&pass.cache);
+            let net_guids = sorted_net_guid_entries(&pass.cache);
             totals.net_guid_rows = net_guids.len();
             let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
-            net_guid_writer.push_batch(net_guids)?;
+            net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
             net_guid_writer.finish()?;
             pass.into_summary()
         }};

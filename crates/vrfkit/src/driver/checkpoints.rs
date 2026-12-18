@@ -22,7 +22,7 @@ use vrf_schema::SchemaLimits;
 use super::writers::TableSink;
 use crate::checkpoints::{CheckpointDecode, CheckpointOutput, decode_checkpoint};
 use crate::error::CliError;
-use crate::pass::{Replay, net_guid_rows};
+use crate::pass::{Replay, net_guid_record, sorted_net_guid_entries};
 use crate::sink::ExportStats;
 
 /// Counters for the optional checkpoint pass, kept together so the summary
@@ -228,16 +228,16 @@ fn process_chunk<W: Write + Send>(
     stats.movement_rows_dropped += decoded.rows.movement;
     stats.absorb_chunk_net(&mut pass.reader.stats().clone(), decoded.rows.actors);
 
-    let net_guids = net_guid_rows(&pass.cache);
+    let net_guids = sorted_net_guid_entries(&pass.cache);
     stats.net_guid_rows_written += net_guids.len() as u64;
     writers
         .net_guids
         .push_batch(
             net_guids
-                .into_iter()
-                .map(|net_guid| CheckpointNetGuidRecord {
+                .iter()
+                .map(|entry| CheckpointNetGuidRecord {
                     checkpoint: checkpoint.clone(),
-                    net_guid,
+                    net_guid: net_guid_record(entry),
                 }),
         )?;
 
