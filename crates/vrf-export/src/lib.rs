@@ -37,6 +37,14 @@
 
 mod error;
 pub mod record;
+#[cfg(any(
+    feature = "fields",
+    feature = "actors",
+    feature = "net-guids",
+    feature = "events",
+    feature = "checkpoint-context"
+))]
+mod dictionary;
 #[cfg(feature = "parquet")]
 pub mod schema;
 #[cfg(feature = "parquet")]
