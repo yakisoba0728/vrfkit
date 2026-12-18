@@ -1,0 +1,341 @@
+"""`extract_gunfight_state.py`: ammo, zoom and state-machine writes joined to the holder."""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import FIELD_SCHEMA, field_row, packed
+import extract_gunfight_state as gunfight
+
+PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+VANDAL = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C"
+A = {"ps": 10, "pawn": 100, "subject": "subject-a"}
+B = {"ps": 20, "pawn": 200, "subject": "subject-b"}
+GUN, MAG, RESERVE, ZOOM, MACHINE = 300, 301, 302, 303, 304
+IDLE, FIRING, CONTEXT = 401, 402, 403
+NAMES = {MAG: "MagazineAmmo", RESERVE: "ReserveAmmo", IDLE: "IdleState", FIRING: "FiringState",
+         CONTEXT: "SomeContext"}
+ROUNDS = [(1000, 1), (5000, 2)]
+
+
+def row(t, packet, actor, group, name, **kw):
+    return field_row(time_ms=t, packet_id=packet, actor_net_guid=actor, group_path=group,
+                     field_name=name, **kw)
+
+
+def ammo(t, packet, component, amount, actor=GUN):
+    return row(t, packet, actor, gunfight.AMMO_GROUP, gunfight.AMMO_FIELD, object_net_guid=component,
+               value_i64=amount, bit_count=32)
+
+
+def owner(t, packet, value, actor=GUN):
+    return row(t, packet, actor, VANDAL, "Owner", value_i64=value, bit_count=16)
+
+
+def zoom(t, packet, name, actor=GUN, component=ZOOM, **kw):
+    return row(t, packet, actor, gunfight.ZOOM_GROUP, name, object_net_guid=component, **kw)
+
+
+def machine(t, packet, name, actor=GUN, component=MACHINE, **kw):
+    return row(t, packet, actor, gunfight.STATE_GROUP, name, object_net_guid=component, **kw)
+
+
+class GunfightFixture(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self.root / "export"
+        self.export.mkdir()
+
+    def base_rows(self):
+        return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
+                for p in (A, B)] + [owner(1, 2, A["pawn"])]
+
+    def write(self, rows, *, actors=None, rounds=ROUNDS):
+        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
+                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        pq.write_table(pa.table({"net_guid": pa.array(list(NAMES), pa.uint32()),
+                                 "path": list(NAMES.values())}), self.export / "net_guids.parquet")
+        actors = {GUN: [VANDAL]} if actors is None else actors
+        flat = [(guid, path) for guid, paths in actors.items() for path in paths]
+        pq.write_table(pa.table({"actor_net_guid": pa.array([g for g, _ in flat], pa.uint32()),
+                                 "class_path": [p for _, p in flat]}), self.export / "actors.parquet")
+        pq.write_table(pa.table({
+            "group": ["roundStarted"] * len(rounds), "time1": pa.array([t for t, _ in rounds], pa.uint32()),
+            "word0": pa.array([n for _, n in rounds], pa.uint32())}), self.export / "events.parquet")
+        manifest = {"replay_build": "++Ares-Core+release-test",
+                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
+                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
+                                for p in (A, B)]}
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return self.export
+
+    def build(self, rows, **kw):
+        return gunfight.build(self.write([*self.base_rows(), *rows], **kw))
+
+    def player(self, document, subject):
+        return next(p for p in document["players"] if p["subject"] == subject)
+
+
+class AmmoTests(GunfightFixture):
+    def test_every_write_keeps_the_amount_it_replaced_and_names_its_resource(self):
+        document = self.build([ammo(1100, 5, MAG, 25), ammo(1100, 5, RESERVE, 75), ammo(1200, 8, MAG, 24),
+                               ammo(1300, 9, MAG, 23), ammo(1400, 12, MAG, 25)])
+        magazine = [r for r in document["ammo"] if r["resource"] == "MagazineAmmo"]
+        self.assertEqual([(r["amount"], r["previous_amount"], r["delta"]) for r in magazine],
+                         [(25, None, None), (24, 25, -1), (23, 24, -1), (25, 23, 2)])
+        self.assertEqual({r["subject"] for r in document["ammo"]}, {"subject-a"})
+        self.assertEqual(magazine[0]["equippable_name"], "Vandal")
+        self.assertEqual(magazine[0]["round_number"], 1)
+        c = document["counts"]
+        self.assertEqual((c["ammo rows"], c["ammo first writes"], c["ammo decreases"], c["ammo increases"]),
+                         (5, 2, 2, 1))
+
+    def test_the_player_summary_separates_direction_and_size_per_resource(self):
+        document = self.build([ammo(1100, 5, MAG, 25), ammo(1200, 8, MAG, 22), ammo(1300, 9, MAG, 25),
+                               ammo(1300, 9, RESERVE, 90), ammo(1400, 12, RESERVE, 65)])
+        summary = self.player(document, "subject-a")["ammo"]
+        self.assertEqual(summary["MagazineAmmo"], {"writes": 3, "decreases": 1, "decreased_by": 3,
+                                                   "increases": 1, "increased_by": 3})
+        self.assertEqual(summary["ReserveAmmo"], {"writes": 2, "decreases": 1, "decreased_by": 25,
+                                                  "increases": 0, "increased_by": 0})
+        self.assertEqual(self.player(document, "subject-b")["ammo"], {})
+
+    def test_two_writes_of_one_component_in_a_packet_stay_two_records(self):
+        document = self.build([ammo(1100, 5, MAG, 25), ammo(1200, 8, MAG, 24), ammo(1200, 8, MAG, 23)])
+        self.assertEqual([(r["amount"], r["delta"]) for r in document["ammo"]],
+                         [(25, None), (24, -1), (23, -1)])
+        self.assertEqual(document["counts"]["ammo writes sharing a packet"], 1)
+
+    def test_a_write_that_changes_nothing_is_kept_and_counted(self):
+        document = self.build([ammo(1100, 5, MAG, 25), ammo(1200, 8, MAG, 25)])
+        self.assertEqual([r["delta"] for r in document["ammo"]], [None, 0])
+        self.assertEqual(document["counts"]["ammo writes that did not change the amount"], 1)
+        self.assertEqual(self.player(document, "subject-a")["ammo"]["MagazineAmmo"]["decreases"], 0)
+
+    def test_a_component_net_guids_does_not_name_is_unresolved_not_guessed(self):
+        document = self.build([ammo(1100, 5, 999, 25)])
+        self.assertIsNone(document["ammo"][0]["resource"])
+        self.assertEqual(document["counts"]["ammo components without a resolvable name"], 1)
+        self.assertIn("unresolved", self.player(document, "subject-a")["ammo"])
+
+    def test_an_ammo_window_of_the_wrong_width_is_counted_and_has_no_amount(self):
+        bad = row(1100, 5, GUN, gunfight.AMMO_GROUP, gunfight.AMMO_FIELD, object_net_guid=MAG,
+                  bit_count=16, raw_bits=b"\x01\x00")
+        document = self.build([bad])
+        self.assertEqual(document["ammo"], [])
+        self.assertEqual(document["counts"]["ammo rows without a usable value"], 1)
+
+    def test_an_untyped_32_bit_amount_is_read_from_its_bits_and_counted(self):
+        untyped = row(1100, 5, GUN, gunfight.AMMO_GROUP, gunfight.AMMO_FIELD, object_net_guid=MAG,
+                      bit_count=32, raw_bits=struct.pack("<i", -3))
+        document = self.build([untyped])
+        self.assertEqual(document["ammo"][0]["amount"], -3)
+        self.assertEqual(document["counts"]["ammo integer rows read from raw bits"], 1)
+
+
+class HolderTests(GunfightFixture):
+    def test_the_holder_is_the_owner_written_at_or_before_the_row(self):
+        document = self.build([ammo(1100, 5, MAG, 25), owner(1500, 20, B["pawn"]), ammo(1600, 25, MAG, 24),
+                               owner(1700, 30, A["pawn"]), ammo(1800, 35, MAG, 23)])
+        self.assertEqual([r["subject"] for r in document["ammo"]], ["subject-a", "subject-b", "subject-a"])
+
+    def test_an_owner_written_in_the_same_packet_applies_to_that_packet(self):
+        document = self.build([owner(1500, 20, B["pawn"]), ammo(1500, 20, MAG, 24)])
+        self.assertEqual(document["ammo"][0]["subject"], "subject-b")
+
+    def test_an_owner_of_zero_is_unowned_and_counted(self):
+        document = self.build([owner(1500, 20, 0), ammo(1600, 25, MAG, 24)])
+        self.assertIsNone(document["ammo"][0]["subject"])
+        self.assertIsNone(document["ammo"][0]["owner_net_guid"])
+        self.assertEqual(document["counts"]["records whose owner is zero"], 1)
+
+    def test_an_owner_that_is_not_a_player_body_is_kept_and_counted(self):
+        document = self.build([owner(1500, 20, 777), ammo(1600, 25, MAG, 24)])
+        record = document["ammo"][0]
+        self.assertEqual((record["owner_net_guid"], record["subject"]), (777, None))
+        self.assertEqual(document["counts"]["records whose owner is not a player body"], 1)
+
+    def test_an_equippable_with_no_owner_write_is_counted(self):
+        rows = [ammo(1100, 5, MAG, 25, actor=GUN + 50)]
+        document = self.build(rows, actors={GUN: [VANDAL], GUN + 50: [VANDAL]})
+        self.assertIsNone(document["ammo"][0]["subject"])
+        self.assertEqual(document["counts"]["records without an owner write"], 1)
+
+    def test_a_nested_owner_row_is_not_the_equippables_owner(self):
+        nested = row(1500, 20, GUN, VANDAL, "Owner", object_net_guid=MAG, value_i64=B["pawn"])
+        document = self.build([nested, ammo(1600, 25, MAG, 24)])
+        self.assertEqual(document["ammo"][0]["subject"], "subject-a")
+
+    def test_an_actor_with_two_class_paths_and_an_actor_without_one_are_counted(self):
+        document = self.build([ammo(1100, 5, MAG, 25)], actors={GUN: [VANDAL, VANDAL + "2"]})
+        self.assertEqual(document["counts"]["equippable actors with more than one class path"], 1)
+        document = self.build([ammo(1100, 5, MAG, 25)], actors={999: [VANDAL]})
+        self.assertEqual(document["counts"]["equippable actors without an actors row"], 1)
+        self.assertIsNone(document["ammo"][0]["equippable_class_path"])
+
+    def test_rows_before_the_first_round_have_no_round_number(self):
+        document = self.build([ammo(500, 3, MAG, 25), ammo(6000, 40, MAG, 24)])
+        self.assertEqual([r["round_number"] for r in document["ammo"]], [None, 2])
+        self.assertEqual(document["counts"]["records before the first round"], 1)
+
+    def test_a_packet_that_goes_backwards_is_counted(self):
+        rows = [ammo(1100, 9, MAG, 25), ammo(1200, 5, MAG, 24)]
+        self.write(self.base_rows())
+        # The writer sorts; the table is rewritten unsorted over it.
+        pq.write_table(pa.Table.from_pylist([*self.base_rows(), *rows], schema=FIELD_SCHEMA),
+                       self.export / "fields.parquet")
+        self.assertEqual(gunfight.build(self.export)["counts"]["rows out of packet order"], 1)
+
+
+class ZoomTests(GunfightFixture):
+    def test_a_zoom_record_reads_every_member_and_keeps_the_enums_as_wire_integers(self):
+        rows = [zoom(1100, 5, "TargetFov", value_f64=60.0, bit_count=32),
+                zoom(1100, 5, "TargetZoomLevel", value_i64=1, bit_count=32),
+                zoom(1100, 5, "SourceZoomLevel", value_i64=-1, bit_count=32),
+                zoom(1100, 5, "TotalTransitionTimeDuration", value_f64=0.25, bit_count=32),
+                zoom(1100, 5, "TransitionState", bit_count=2, raw_bits=b"\x02"),
+                zoom(1100, 5, "CooldownOption", bit_count=2, raw_bits=b"\x01")]
+        record = self.build(rows)["zoom"][0]
+        self.assertEqual((record["target_fov"], record["target_zoom_level"], record["source_zoom_level"],
+                          record["total_transition_time"]), (60.0, 1, -1, 0.25))
+        self.assertEqual((record["transition_state"], record["cooldown_option"]), (2, 1))
+        self.assertEqual(record["subject"], "subject-a")
+
+    def test_a_member_that_was_not_sent_is_null_not_zero(self):
+        record = self.build([zoom(1100, 5, "TargetFov", value_f64=60.0, bit_count=32)])["zoom"][0]
+        for member in ("source_fov", "target_zoom_level", "transition_state", "cooldown_option",
+                       "total_transition_time"):
+            self.assertIsNone(record[member], member)
+
+    def test_a_member_repeated_in_a_packet_opens_a_second_record(self):
+        rows = [zoom(1100, 5, "TargetFov", value_f64=60.0, bit_count=32),
+                zoom(1100, 5, "TargetZoomLevel", value_i64=1, bit_count=32),
+                zoom(1100, 5, "TargetFov", value_f64=103.0, bit_count=32)]
+        document = self.build(rows)
+        self.assertEqual([(r["target_fov"], r["target_zoom_level"]) for r in document["zoom"]],
+                         [(60.0, 1), (103.0, None)])
+        self.assertEqual(document["counts"]["zoom writes sharing a packet"], 1)
+
+    def test_two_components_in_one_packet_are_two_records(self):
+        rows = [zoom(1100, 5, "TargetFov", value_f64=60.0, bit_count=32, component=ZOOM),
+                zoom(1100, 5, "TargetFov", value_f64=70.0, bit_count=32, component=ZOOM + 10)]
+        document = self.build(rows)
+        self.assertEqual(sorted(r["target_fov"] for r in document["zoom"]), [60.0, 70.0])
+        self.assertEqual(document["counts"]["zoom writes sharing a packet"], 0)
+
+    def test_an_untyped_float_is_read_from_its_bits_and_a_bad_width_is_counted(self):
+        rows = [zoom(1100, 5, "TargetFov", bit_count=32, raw_bits=struct.pack("<f", 0.5)),
+                zoom(1100, 5, "SourceFov", bit_count=16, raw_bits=b"\x00\x00")]
+        document = self.build(rows)
+        self.assertEqual(document["zoom"][0]["target_fov"], 0.5)
+        self.assertIsNone(document["zoom"][0]["source_fov"])
+        c = document["counts"]
+        self.assertEqual((c["zoom float rows read from raw bits"], c["zoom rows without a usable value"]),
+                         (1, 1))
+
+    def test_a_member_nobody_named_is_counted_not_dropped_silently(self):
+        document = self.build([zoom(1100, 5, "Mystery", value_i64=1, bit_count=8)])
+        self.assertEqual(document["zoom"], [])
+        self.assertEqual(document["counts"]["zoom unrecognised members"], 1)
+
+    def test_the_summary_tallies_the_raw_enum_values_without_naming_them(self):
+        rows = [zoom(1100 + i, 5 + i, "TransitionState", bit_count=2, raw_bits=bytes([v]))
+                for i, v in enumerate((0, 1, 2, 1))]
+        summary = self.build(rows)["summary"]
+        self.assertEqual(summary["zoom_transition_states"], {"0": 1, "1": 2, "2": 1})
+        self.assertEqual(summary["zoom_cooldown_options"], {"null": 4})
+
+
+class StateMachineTests(GunfightFixture):
+    def test_a_transition_names_its_state_and_context_through_net_guids(self):
+        rows = [machine(1100, 5, "CurrentState", value_i64=FIRING, bit_count=16),
+                machine(1100, 5, "TransitionContext", value_i64=CONTEXT, bit_count=16),
+                machine(1100, 5, "AuthStartWorldTime", value_f64=10.5, bit_count=32)]
+        record = self.build(rows)["state_transitions"][0]
+        self.assertEqual((record["state"], record["transition_context"], record["auth_start_world_time"]),
+                         ("FiringState", "SomeContext", 10.5))
+        self.assertEqual(record["subject"], "subject-a")
+
+    def test_an_untyped_object_reference_is_decoded_from_its_packed_bits(self):
+        bits = packed(FIRING)
+        rows = [machine(1100, 5, "CurrentState", bit_count=8 * len(bits), raw_bits=bits)]
+        document = self.build(rows)
+        self.assertEqual(document["state_transitions"][0]["state"], "FiringState")
+        self.assertEqual(document["counts"]["state machine object references read from raw bits"], 1)
+
+    def test_a_reference_the_net_guids_do_not_name_keeps_its_guid_and_a_null_name(self):
+        record = self.build([machine(1100, 5, "CurrentState", value_i64=987, bit_count=16)])[
+            "state_transitions"][0]
+        self.assertEqual((record["state_net_guid"], record["state"]), (987, None))
+
+    def test_a_transition_without_a_context_has_a_null_context(self):
+        record = self.build([machine(1100, 5, "CurrentState", value_i64=IDLE, bit_count=16)])[
+            "state_transitions"][0]
+        self.assertIsNone(record["transition_context_net_guid"])
+        self.assertIsNone(record["transition_context"])
+
+    def test_a_repeated_current_state_in_a_packet_is_two_transitions(self):
+        rows = [machine(1100, 5, "CurrentState", value_i64=IDLE, bit_count=16),
+                machine(1100, 5, "CurrentState", value_i64=FIRING, bit_count=16)]
+        document = self.build(rows)
+        self.assertEqual([r["state"] for r in document["state_transitions"]], ["IdleState", "FiringState"])
+        self.assertEqual(document["counts"]["state machine writes sharing a packet"], 1)
+
+    def test_reset_rpcs_are_counted_for_the_holder_and_states_are_tallied(self):
+        rows = [machine(1100, 5, "CurrentState", value_i64=FIRING, bit_count=16),
+                machine(1200, 8, "CurrentState", value_i64=FIRING, bit_count=16),
+                row(1300, 9, GUN, gunfight.STATE_RPC_GROUP, gunfight.RESET_RPC, object_net_guid=MACHINE,
+                    bit_count=0)]
+        document = self.build(rows)
+        a = self.player(document, "subject-a")
+        self.assertEqual((a["state_records"], a["states"], a["state_machine_resets"]),
+                         (2, {"FiringState": 2}, 1))
+        self.assertEqual(document["counts"]["state machine reset RPCs"], 1)
+
+    def test_a_state_machine_member_nobody_named_is_counted(self):
+        document = self.build([machine(1100, 5, "Mystery", value_i64=1, bit_count=8)])
+        self.assertEqual(document["state_transitions"], [])
+        self.assertEqual(document["counts"]["state machine unrecognised members"], 1)
+
+
+class CliTests(GunfightFixture):
+    def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
+        self.write([*self.base_rows(), ammo(1100, 5, MAG, 25), ammo(1200, 8, MAG, 24)])
+        out = self.root / "gunfight_state.json"
+        code, stdout, _ = run_cli(gunfight.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema_version"], gunfight.SCHEMA_VERSION)
+        self.assertEqual(list(document["counts"]), list(gunfight.COUNT_KEYS))
+        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
+        for key in gunfight.COUNT_KEYS:
+            self.assertIn(f"  {key}: ", stdout)
+        self.assertIn("2 ammo write(s), 0 zoom record(s), 0 state transition(s) for 2 player(s)", stdout)
+        first = out.read_bytes()
+        run_cli(gunfight.main, "--export", self.export, "--out", out)
+        self.assertEqual(out.read_bytes(), first)
+
+    def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
+        self.write(self.base_rows())
+        for target in (Path(gunfight.__file__), self.export / "fields.parquet",
+                       self.export / "manifest.json"):
+            with self.subTest(target=target.name):
+                before = target.read_bytes()
+                code, stdout, stderr = run_cli(gunfight.main, "--export", self.export, "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("output aliases an input or implementation file", stderr)
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_an_export_that_lacks_a_table_fails_instead_of_printing_a_partial_result(self):
+        self.write(self.base_rows())
+        (self.export / "actors.parquet").unlink()
+        out = self.root / "gunfight_state.json"
+        code, stdout, stderr = run_cli(gunfight.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("FAILED", stderr)
+        self.assertFalse(out.exists())
