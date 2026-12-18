@@ -235,6 +235,44 @@ impl<'a> Pass<'a> {
     }
 }
 
+/// What the export keeps of the main pass once its tables are written: the
+/// schema and the totals its manifest and summary report. The decode state
+/// (reader, channels, record buffers) is gone, so a serial export's snapshot
+/// pass does not run beside it.
+#[cfg(feature = "export")]
+pub(crate) struct PassSummary {
+    pub cache: NetGuidCache,
+    pub net: vrf_net::stats::NetStats,
+    /// Players whose account is known, by their actor's GUID.
+    pub players: Vec<(u32, crate::sink::PlayerIdentity)>,
+    pub packets: u32,
+    pub frames: u32,
+    pub frame_skips: FrameSkips,
+    pub non_finite_frame_times: u64,
+}
+
+#[cfg(feature = "export")]
+impl Pass<'_> {
+    /// Drop the decode state and keep the [`PassSummary`]. Call after
+    /// [`Self::finish`] and after the last buffered row was written.
+    pub fn into_summary(self) -> PassSummary {
+        let mut players: Vec<_> = (self.channels.players().iter())
+            .filter(|(_, id)| id.subject.is_some())
+            .map(|(&guid, id)| (guid, id.clone()))
+            .collect();
+        players.sort_unstable_by_key(|(guid, _)| *guid);
+        PassSummary {
+            cache: self.cache,
+            net: self.reader.into_stats(),
+            players,
+            packets: self.packets,
+            frames: self.frames,
+            frame_skips: self.frame_skips,
+            non_finite_frame_times: self.non_finite_frame_times,
+        }
+    }
+}
+
 /// Stable final GUID rows for both main and independent checkpoint streams.
 pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
     let mut entries = cache.net_guid_entries();
