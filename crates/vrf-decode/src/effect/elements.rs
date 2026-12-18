@@ -53,8 +53,8 @@ impl EffectValue for u32 {
     const CONTEXT: &'static str = "EffectDataObject";
 
     /// IntPacked, like the tag, so width cannot tell them apart; the tag is the
-    /// lower handle. Per function on `02d4d478` the lower takes 1 to 5 values
-    /// from tag space, the upper 209 to 580 across the net-GUID range.
+    /// lower handle (1 to 5 distinct values per function; the upper takes 209
+    /// to 580 across the net-GUID range).
     fn read(reader: &mut BitReader<'_>, _payload_bits: u32) -> Result<Self> {
         Ok(reader.read_int_packed()?)
     }

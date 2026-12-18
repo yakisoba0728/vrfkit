@@ -14,11 +14,10 @@
 //! `value_str` null, keeps the bits and counts. `tools/to_valplay_bundle.py`
 //! reads its shot inputs from the raw bits, which the JSON leaves untouched.
 //!
-//! Where that Python port can return partial elements on malformed input, this
-//! decoder rejects the whole array (underfilled member windows, missing or
-//! nonzero terminators, repeated or descending element indices, residual bits).
-//! On real blobs the two agree: 91,827 shot arrays from 13.01-13.05 matched in
-//! structure, tag and bit pattern.
+//! Unlike that Python port, which can return partial elements on malformed
+//! input, this decoder rejects the whole array (underfilled member windows,
+//! missing or nonzero terminators, repeated or descending indices, residual
+//! bits).
 //!
 //! # Wire layout (corpus-validated)
 //!
@@ -36,9 +35,7 @@
 //!
 //! An element is a gameplay-tag index (IntPacked) and a value: an f32, an
 //! IntPacked net GUID or three f64s, under a handle pair that depends on the
-//! function ([`EffectHandles`](crate::effect::EffectHandles)). An independent
-//! parser agrees on `02d4d478`'s 2,647 shots (floats at f32 precision, GUIDs
-//! and f64 vectors exactly). Tag indices are replay-specific
+//! function ([`EffectHandles`](crate::effect::EffectHandles)). Tag indices are replay-specific
 //! (`NetworkGameplayTagNodeIndex`); the wiring layer resolves them to names
 //! like `FiringState.AmmoRemaining`.
 //!
@@ -70,8 +67,7 @@ pub enum EffectBlobError {
     ArrayCountTooLarge { count: u32, max: u32 },
     #[error("element index {index} >= declared count {count}")]
     IndexOutOfBounds { index: u32, count: u32 },
-    /// A repeat would overwrite the earlier element; all 61,709 arrays on
-    /// `02d4d478` ascend.
+    /// A repeat would overwrite the earlier element.
     #[error("element index {index} does not follow {previous}")]
     NonAscendingIndex { index: u32, previous: u32 },
     #[error("field payload {bits} bits exceeds remaining {remaining}")]
@@ -81,10 +77,9 @@ pub enum EffectBlobError {
     TooManyFields { context: &'static str },
     #[error("declared {bits} bits but buffer holds {available}")]
     BitLengthExceedsBuffer { bits: u32, available: u64 },
-    /// A blob in this format consumes its window exactly (all 61,617 on
-    /// `02d4d478`); a payload that is not this format usually parses into
-    /// something plausible and leaves a tail. A sub-byte tail counts too:
-    /// `bit_count` is the declared payload length, padding excluded.
+    /// A blob in this format consumes its window exactly; a payload that is
+    /// not this format usually parses into something plausible and leaves a
+    /// tail. A sub-byte tail counts too: `bit_count` excludes padding.
     #[error("{remaining} bits left after terminator")]
     ResidualBits { remaining: u64 },
     /// JSON has no literal for NaN or an infinity, and `null` or `0` would
@@ -99,8 +94,8 @@ pub enum EffectBlobError {
         expected: u32,
         found: u32,
     },
-    /// All 128,000 elements on `02d4d478` carry a tag and a value, and two is
-    /// what makes the handle pair derivable.
+    /// Every element carries a tag and a value; two is what makes the handle
+    /// pair derivable.
     #[error("element has {found} field(s), expected 2")]
     ElementFieldCount { found: u32 },
     #[error("field handles {first} and {second} are not adjacent")]
@@ -128,8 +123,8 @@ pub type Result<T> = core::result::Result<T, EffectBlobError>;
 ///
 /// Not a constant: Unreal numbers a dynamic array's element handles from the
 /// array's own handle in the parent layout, so the same struct arrives under a
-/// different pair in every function (tag bases 3 to 15 across ten functions on
-/// `02d4d478`). One fixed pair decodes the others to all-`None`, or worse:
+/// different pair in every function (tag bases 3 to 15 across ten functions).
+/// One fixed pair decodes the others to all-`None`, or worse:
 /// `MulticastUpdateContinuousEffect`'s float value sits at handle 7, the shot
 /// RPC's tag slot, and read as a tag index. [`scan_element_handles`] derives
 /// the pair from the blob instead.

@@ -1,8 +1,8 @@
 //! Hand-rolled JSON for manifest.json: no serde; one member per line, written
 //! straight into one buffer by [`Object`] and [`write_array`].
 //!
-//! The header's game-specific data entries are JSON documents themselves (on
-//! 02d4d478 entry 1 is a 219,304-character match roster). They are emitted as
+//! The header's game-specific data entries are JSON documents themselves (entry
+//! 1 is a match roster of ~200 KB). They are emitted as
 //! JSON strings, never parsed and re-serialised, which could silently alter
 //! number formatting, key order or duplicate keys; a consumer recovers the
 //! object with one nested parse.
@@ -67,8 +67,8 @@ pub fn write_manifest(
         // Unreal FDateTime ticks (100 ns since 0001-01-01, not FILETIME's
         // 1601), raw: the wire records no timezone.
         .add("timestamp_ticks", info.timestamp)
-        // The info section's unvalidated copy (480767974 on 02d4d478); the
-        // header's validated network_version (19 there) is not emitted.
+        // The info section's unvalidated copy; the header's validated
+        // network_version (19) is not emitted.
         .add("info_network_version", info.network_version)
         // The header's own, validated copies (19 and 32): the unvalidated
         // `info_network_version` above is the one that differs between builds.

@@ -34,7 +34,7 @@ use super::intern::{NameInterner, put};
 use super::rpc::ParamRoute;
 
 /// Group entries held before the memo starts over. Interned paths number in
-/// the hundreds (475 on the reference replay); past the interner's cap every
+/// the hundreds; past the interner's cap every
 /// block's path is a fresh `Arc`, and this bound is what stops the memo
 /// growing with them.
 const MAX_GROUPS: usize = 4_096;

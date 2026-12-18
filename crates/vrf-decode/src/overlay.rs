@@ -406,8 +406,7 @@ pub fn canonical_group(group_path: &str) -> &str {
 
 /// `AActor` / `USceneComponent` object references Unreal replicates on every
 /// actor, always as a NetGUID; the descriptors declare them only for the
-/// classes they cover (untyped on 203 group/field pairs of 02d4d478, one
-/// match's lineup). The engine fixes the type, so this is a fallback by name,
+/// classes they cover. The engine fixes the type, so this is a fallback by name,
 /// not table rows, and it runs late, so a declared type wins.
 const ENGINE_OBJECT_REFS: [&str; 4] = ["Owner", "Instigator", "AttachParent", "Controller"];
 

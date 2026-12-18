@@ -31,8 +31,7 @@ pub(super) fn decode_u64(r: &mut BitReader<'_>) -> Result<DecodedValue, DecodeEr
 }
 
 /// An FName: an `isHardcoded` bit, then either an IntPacked index into the
-/// engine's name table, rendered as its decimal (177 of 581 `DamagedBone`
-/// payloads on 02d4d478 are this 9-bit form), or an inline FString and an i32
+/// engine's name table, rendered as its decimal, or an inline FString and an i32
 /// instance number (0 is the bare name, `N` is `Name_{N-1}`; docs/DATA.md
 /// "FName instance numbers are part of the name"). Generic over the error so
 /// the struct blobs keep their variants; `max_bytes` caps the inline string

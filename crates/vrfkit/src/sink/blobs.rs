@@ -67,8 +67,7 @@ type LeafRule = (
 );
 
 /// The leaf windows the measured routes type: wire types measured across the
-/// corpus (the nested and KillData identities with exact consumption on all
-/// 714 replays), not the values' meaning or units.
+/// corpus, not the values' meaning or units.
 #[rustfmt::skip]
 const LEAF_RULES: &[LeafRule] = {
     use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UInt32, VectorDouble};
@@ -126,7 +125,7 @@ const LEAF_RULES: &[LeafRule] = {
         (ActiveBlinds, 8, Some("InitialDuration"), Some(1_370_668_337), Field(Float), NoneOrSame, &[32]),
         (ActiveBlinds, 9, Some("StartNetMovementTime"), Some(2_358_118_895), Field(Float), NoneOrSame, &[32]),
         (ActiveBlinds, 10, Some("BlindConfig"), Some(4_121_438_116), Field(ObjectNetGuid), NoneOrSame, &[16]),
-        // A null actor is the one-byte IntPacked zero (59 windows in the 81-file audit).
+        // A null actor is the one-byte IntPacked zero.
         (ActiveBlinds, 11, Some("CausingActor"), Some(2_370_661_694), Field(ObjectNetGuid), NoneOrSame, &[8, 16, 24]),
         // The property arrays hold one object reference per element, at the
         // widths measured on every build that declares them (no table entry).
@@ -302,8 +301,7 @@ fn decode_nested(
 }
 
 /// The array bits minus the one extra zero IntPacked an empty ActiveBlinds delta
-/// may carry after its index terminator (60 windows in 41 of the 1,018 corpus
-/// replays, all main pass). The parent keeps its bits and each spared byte is
+/// may carry after its index terminator (main pass only). The parent keeps its bits and each spared byte is
 /// counted (`ExportStats::active_blinds_empty_trailers`); every other shape
 /// keeps the exact-window checks.
 fn active_blind_array_bits(raw: &[u8], bit_count: u32) -> u32 {
@@ -2104,8 +2102,7 @@ mod tests {
     #[test]
     fn active_blinds_empty_delta_with_zero_trailer_is_complete() {
         let identity = BLINDS;
-        // Captured 57 times across 13.01/13.02/13.04/13.05: capacity
-        // one (56 cases) or two (one case), no changed elements, zero trailer.
+        // Captured shape: capacity one or two, no changed elements, zero trailer.
         for capacity in [1, 2] {
             let mut bits = Vec::new();
             bits.int_packed(capacity);
@@ -2140,8 +2137,8 @@ mod tests {
     #[test]
     fn active_blinds_null_causing_actor_is_a_decoded_reference() {
         let identity = BLINDS;
-        // The 59 rejected value windows contain a one-byte IntPacked zero.
-        // Keep the positive reference as a control through the same sink.
+        // A one-byte IntPacked zero is the null actor; the positive reference
+        // is a control through the same sink.
         for reference in [257, 0] {
             let mut payload = Vec::new();
             payload.int_packed(reference);

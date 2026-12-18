@@ -81,9 +81,9 @@ impl Verdict {
 /// `unfinished_partials` is loss: bytes present at EOF and abandoned. The
 /// depth sum is `NetStats::lost_content_blocks`'s alone, so this verdict and
 /// `quality.content_blocks_lost` cannot drift. `bunches_on_unopened_channel`
-/// is 0 on 45 replays of 24 builds, main and checkpoint passes.
+/// is 0 across the measured builds, main and checkpoint passes.
 /// `package_map_exports` (a superset of `rep_layout_export_bunches`) fails the
-/// run: the bunch content after the exports is never read. 0 on 1,018 replays.
+/// run: the bunch content after the exports is never read. 0 in the corpus.
 pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u64) -> Verdict {
     let total_with_content = stats.rep_layout_blocks + stats.class_net_cache_blocks;
     let failures = stats.malformed_packets

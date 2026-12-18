@@ -32,9 +32,8 @@ SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
 
 class _History(list):
     """One actor's or channel's open/close rows with their validation and
-    replay computed once. active_at / active_at_packet used to re-validate and
-    re-replay the whole list per coordinate (O(coordinates x history)); every
-    answer is the same, reached by bisect over the precomputed states."""
+    replay computed once; active_at / active_at_packet bisect over the
+    precomputed states."""
 
     def __init__(self, *args):
         super().__init__(*args)

@@ -8,8 +8,7 @@
 //! never sent there.
 //!
 //! The same six-field header as an Event chunk, then an Oodle archive framed
-//! like a ReplayData chunk's but with no `MemorySizeInBytes`; all 4,024
-//! checkpoints of the 215-replay 13.01 corpus fit it exactly. The plaintext is
+//! like a ReplayData chunk's but with no `MemorySizeInBytes`. The plaintext is
 //! `vrf_schema::checkpoint`'s concern.
 
 use vrf_bitio::BitReader;
@@ -34,8 +33,8 @@ pub struct CheckpointChunk<'a> {
     pub size_in_bytes: i32,
     /// The Oodle archive, exactly `size_in_bytes` bytes.
     pub archive: &'a [u8],
-    /// Bytes after the archive this layout does not account for; 0 in all
-    /// 19,166 checkpoints of 1,014 replays, 11.06-13.06.
+    /// Bytes after the archive this layout does not account for; 0 in every
+    /// measured checkpoint.
     pub trailing_bytes: usize,
 }
 
@@ -97,7 +96,7 @@ pub fn decompress_checkpoint(
 
 /// As [`decompress_checkpoint`], also returning the archive bytes the codec
 /// never read (bytes after the archive are [`CheckpointChunk::trailing_bytes`]).
-/// 0 in all 19,166 checkpoint archives of 1,014 replays, 11.06-13.06.
+/// 0 in every measured checkpoint.
 pub fn decompress_checkpoint_with_trailing(
     archive: &[u8],
     compressed: bool,
