@@ -945,43 +945,28 @@ classify the RPC as a shot.
 
 `manifest.json` forwards the export's `quality` object and `net_field_export_groups`
 **verbatim** (an export with no `quality` is forwarded as `null`, never zeroes)
-and adds an `adapter` object of its own measurements: `events_written`,
-`events_time_ms_regressions`, `field_rows_read`, the movement/net_guid/Event row
-counts read back against the export's declared ones,
-`server_timeline_rows_read` / `server_timeline_events_written`, and the
-conversion `losses` tally. `bundle_schema_version` names the shape (valplay's
-resume marker rebuilds when it moves). `players` is deliberately **not**
-forwarded: valplay derives it from the same `BombPlayerState` rows and keeps a
-*set* of character GUIDs, which attributes a resurrected player's kills.
+and adds an `adapter` object: `events_written`, `events_time_ms_regressions`,
+`field_rows_read`, the movement/net_guid/Event row counts read back against the
+export's declared ones, and a `losses` tally printed with every zero.
+`bundle_schema_version` names the shape (valplay's resume marker rebuilds when
+it moves). `players` is deliberately **not** forwarded: valplay derives it from
+the same `BombPlayerState` rows and keeps a *set* of character GUIDs.
 
-`losses` carries every counter, zeros included: `property_key_collisions`
-(values a same-named row of the same event overwrote, typed and raw alike; rows
-the export tells apart only by `handle`; 28,845 on 02d4d478),
-`payload_shape_conflicts` (rows disagreeing about a key's shape; 0 on 02d4d478),
-`non_finite_movement_rows` (written `Infinity` / `-Infinity` / `NaN`, which
-Python's `json` reads and a strict parser rejects; none on the 1,018-export
-corpus), `raw_blobs_unavailable` (blobs such as `RoundInfos` or a damage RPC's
-`LifeChangeEvents` that `raw_bits` could not build) and `damaged_bone_undecoded`
-(`DamagedBone` published as `null`, never rendered from raw bytes). The last
-three are 0 on 11 exports of 11.06-13.06.
-
-RPC grouping keeps packet, actor, nullable subobject, group and function handle;
-`rpc_received` and shot events keep `object_net_guid` null for actor rows, so a
-consumer needing an effective target makes its actor fallback explicit.
+`losses`: `property_key_collisions` (values a same-named row of the same event
+overwrote, rows the export tells apart only by `handle`; 28,845 on 02d4d478),
+`payload_shape_conflicts` (0 on 02d4d478), `non_finite_movement_rows` (written
+`Infinity` / `-Infinity` / `NaN`; none on the 1,018-export corpus),
+`raw_blobs_unavailable` and `damaged_bone_undecoded` (published as `null`, never
+rendered from raw bytes); the last three are 0 on 11 exports of 11.06-13.06.
 `events.parquet` crosses as additive `server_timeline_event` rows through a
-narrow allowlist (`event_group`, `time_ms`, `time2_ms`, `word0`/`word1` for
-groups whose arity Rust validated, and the `payload_*` tuple only after the
-adapter rechecks the public tag/name allowlist, finiteness and the 1.001 ms
-tolerance); event id, free-form metadata, payload size and raw payload never
-enter the bundle, and absent actor rotation stays null instead of a zero.
-
-Events are written in `(packet_id, time_ms)` order with a stable sort (ties keep
-wire order); Event chunks carry no packet id, so their ordering-only key is the
-greatest packet at or before their timestamp and is never published. `time_ms`
-is not guaranteed monotonic, so regressions are counted, not repaired.
-`crates/vrfkit/tests/adapter_contract.rs` pins the constants the adapter shares
-with Rust and `tools/tests/test_to_valplay_bundle.py` the manifest shape and
-ordering.
+narrow allowlist, with `payload_*` only after the adapter rechecks the public
+tag/name allowlist and the 1.001 ms tolerance; free-form metadata and raw
+payloads never enter the bundle. Events are stably sorted by
+`(packet_id, time_ms)` (Event chunks take the greatest packet at or before
+their timestamp, never published); `time_ms` regressions are counted, not
+repaired. `crates/vrfkit/tests/adapter_contract.rs` and
+`tools/tests/test_to_valplay_bundle.py` pin the shared constants, manifest shape
+and ordering.
 
 ```bash
 python tools/to_valplay_bundle.py <export_dir> -o <bundle_dir>
@@ -1054,31 +1039,25 @@ python tools/minimap.py --export <export-directory> --maps maps.json
 | `minimap.py` | Minimap projection (`project`, crossed axes: u from `pos_y`, v from `pos_x`) and park-slot mask (`parked`, on both x and z), importable. As a command, `--export <dir> --maps <valorant-api /v1/maps JSON>` prints the share of live movement rows inside [0,1]^2 and the u/v range, exiting 1 for a map the file lacks or leaves at zero, or a share below 99%. The constants file is the user's ([DATA.md](DATA.md#minimap-projection)) |
 
 **Python modules (not commands).** `kill_state.py` validates complete KillData
-bases and finisher revisions and compares checkpoint snapshots without counting
-them as new kills (the ledger's engine, using `_clone` instead of `deepcopy`).
-`wire_bits.py` holds the bit reader, replicated-array and FastArray-header
-parsers and the Arrow-filtered Parquet row reader (row-group pruning by
-statistics, column projection, `read_selected`, `read_net_guids`) shared by the
-section, healing, kill, ground-volume and FastArray extractors; the
-`validate_type_evidence.py` and `to_valplay_bundle.py` readers subclass its
-`Bits`. `player_identity.py` serves `extract_player_effects.py`,
-`extract_spike_carrier.py`, `extract_ability_lifecycle.py`,
-`extract_healing_observations.py` and `extract_damage_events.py`: it admits every
-non-zero `SpawnedCharacter` value in main `fields.parquet` (BombPlayerState and
-its Swiftplay alias) as a player body joined to the manifest `subject`, not only
-the manifest's last value (which drops a reconnecting player's earlier pawn); a
-pawn claimed by two PlayerStates or subjects is a conflict, and the counts
-(earlier pawns, conflicts, manifest disagreements, untyped or foreign rows) are
-reported with their zeros by every user.
+bases and finisher revisions (the ledger's engine). `wire_bits.py` holds the
+bit reader, replicated-array and FastArray-header parsers and the
+Arrow-filtered Parquet row reader (row-group pruning, column projection,
+`read_selected`, `read_net_guids`) shared by the section, healing, kill,
+ground-volume and FastArray extractors; `validate_type_evidence.py` and
+`to_valplay_bundle.py` subclass its `Bits`. `player_identity.py` serves
+`extract_player_effects.py`, `extract_spike_carrier.py`,
+`extract_ability_lifecycle.py`, `extract_healing_observations.py` and
+`extract_damage_events.py`: it admits every non-zero `SpawnedCharacter` value in
+main `fields.parquet` as a player body joined to the manifest `subject` (not only
+the last value, which drops a reconnecting player's earlier pawn); a pawn
+claimed by two PlayerStates or subjects is a conflict, and every user reports
+its counts with their zeros.
 
-**Reload observations** recognize `ReloadState` and `ReloadStateEmpty`, each with
-packet endpoints, start/end boundary labels and left/right censor flags.
-`observed_span_ms` is the retained interval, and `duration_ms` is null when an
-entry or exit is uncertain; round resets and unknown state paths break
-intervals. `reload_magazine_increases` links positive ammo transitions strictly
-inside an observed interval through one non-null weapon outer GUID
-(boundary-packet ordering is unresolved and excluded). They support, but are
-not, completed reloads, shots or a purchase ledger.
+**Reload observations** recognize `ReloadState` and `ReloadStateEmpty` with
+packet endpoints, boundary labels and censor flags; `duration_ms` is null when
+an entry or exit is uncertain, and `reload_magazine_increases` links positive
+ammo transitions inside an observed interval through one weapon outer GUID.
+They support, but are not, completed reloads, shots or a purchase ledger.
 
 **Type and array evidence.** `validate_type_evidence.py <export-or-parent>
 <specifications.json>` independently reads raw payloads against explicit type
