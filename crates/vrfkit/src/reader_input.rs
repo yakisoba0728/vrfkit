@@ -220,7 +220,8 @@ fn walk_chunks(
         ) = (&replay_data, kind)
         {
             main.read_payload(size, &mut payload)?;
-            let unread = decompress_replay_data_into(&payload, *compressed, *encrypted, &mut plain)?;
+            let unread =
+                decompress_replay_data_into(&payload, *compressed, *encrypted, &mut plain)?;
             on_chunk(Chunk::ReplayData(&plain, unread))?;
             progress(main.position, main.len)?;
             continue;
@@ -241,9 +242,9 @@ fn walk_chunks(
                 let Prefetched::Helper { chunks, spare } = &replay_data else {
                     unreachable!("an inline walk decompresses ReplayData above");
                 };
-                let (plain, unread) = chunks
-                    .recv()
-                    .map_err(|_| CliError::Usage("the decompression thread stopped".to_owned()))??;
+                let (plain, unread) = chunks.recv().map_err(|_| {
+                    CliError::Usage("the decompression thread stopped".to_owned())
+                })??;
                 on_chunk(Chunk::ReplayData(&plain, unread))?;
                 // The helper may already be gone; the buffer is then just freed.
                 let _ = spare.send(plain);

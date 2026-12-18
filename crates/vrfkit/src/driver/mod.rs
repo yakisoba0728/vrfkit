@@ -155,9 +155,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     let (preamble, input) = FileInput::open(Path::new(vrf_path))?;
     let file_size = usize::try_from(input.len())
         .map_err(|_| std::io::Error::other("replay size exceeds address space"))?;
-    let checkpoint_input = with_checkpoints
-        .then(|| input.checkpoints())
-        .transpose()?;
+    let checkpoint_input = with_checkpoints.then(|| input.checkpoints()).transpose()?;
     let replay = Replay::new(&preamble);
     eprintln!(
         "branch: {}, flags: 0x{:04X}, compressed: {}, duration: {} ms",

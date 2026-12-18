@@ -60,6 +60,11 @@ impl OutputTransaction {
         input: &Path,
         warnings: &mut dyn Write,
     ) -> io::Result<Self> {
+        // `out/.` names `out`, but a rename to the literal spelling fails with
+        // the whole export already decoded: rebuild the path from its
+        // components, which drops every `.` and any trailing separator.
+        let destination = destination.components().collect::<PathBuf>();
+        let destination = destination.as_path();
         // Staging and the prior-output backup are siblings named after the
         // last component, so `.`, `..` and a root (no such component) are refused.
         let file_name = destination.file_name().ok_or_else(|| {
@@ -619,6 +624,40 @@ mod tests {
         .expect("begin an export transaction");
         let warnings = String::from_utf8(warnings).expect("warnings are UTF-8");
         (transaction, warnings)
+    }
+
+    #[test]
+    fn a_destination_spelled_with_a_trailing_dot_publishes_to_the_directory_it_names() {
+        let root = TestDir::new();
+        let spelled = root.path().join("export").join(".");
+        assert!(spelled.as_os_str().to_string_lossy().ends_with('.'));
+
+        let (transaction, _) = begin_capturing(&spelled);
+        // The rename target is what Unix rejects for `export/.`; Windows
+        // normalizes it away, so the stored spelling is asserted directly.
+        // `Path` equality ignores `.`, so compare the spelling itself.
+        assert_eq!(
+            transaction.destination.as_os_str(),
+            root.path().join("export").as_os_str()
+        );
+        fs::write(transaction.path().join("manifest.json"), b"complete").unwrap();
+        transaction
+            .publish()
+            .expect("`export/.` must publish like `export`");
+
+        assert_eq!(
+            fs::read(root.path().join("export").join("manifest.json")).unwrap(),
+            b"complete"
+        );
+        assert!(staging_entries(root.path()).is_empty());
+    }
+
+    #[test]
+    fn a_bare_dot_destination_is_still_refused_before_any_decode() {
+        let error = OutputTransaction::begin(Path::new("./."), &std::env::current_exe().unwrap())
+            .err()
+            .expect("`./.` names no directory to stage beside");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -479,3 +479,122 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// The same command line spelled with the file first, last, behind `--`, and
+/// with `--out=<dir>` must produce the same tables, on the replay's own path
+/// (a name starting with `-` is only reachable behind `--`).
+#[cfg(feature = "export")]
+#[test]
+fn export_accepts_the_file_and_options_in_any_order() {
+    let dir = scratch("cli-input", "export-arg-order");
+    let path = dir.join("replay.vrf");
+    fs::write(&path, compact_replay()).unwrap();
+    let dashed = dir.join("-replay.vrf");
+    fs::copy(&path, &dashed).unwrap();
+    let file = path_arg(&path).to_owned();
+
+    let tables = |out: &std::path::Path| {
+        let mut tables: Vec<_> = fs::read_dir(out)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "parquet"))
+            .map(|path| {
+                (
+                    path.file_name().unwrap().to_owned(),
+                    fs::read(&path).unwrap(),
+                )
+            })
+            .collect();
+        tables.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        tables
+    };
+
+    let reference = dir.join("reference");
+    let run = vrfkit(&[
+        "export",
+        &file,
+        "--out",
+        path_arg(&reference),
+        "--checkpoints",
+    ]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let expected = tables(&reference);
+    assert_eq!(expected.len(), 13);
+
+    let spelled = |name: &str| dir.join(name);
+    let out_a = spelled("a");
+    let out_b = spelled("b");
+    let out_c = spelled("c");
+    let equals = format!("--out={}", path_arg(&spelled("d")));
+    let runs: [(&std::path::Path, Vec<&str>); 4] = [
+        (
+            &out_a,
+            vec!["export", "--checkpoints", "--out", path_arg(&out_a), &file],
+        ),
+        (
+            &out_b,
+            vec![
+                "export",
+                "--out",
+                path_arg(&out_b),
+                "--",
+                &file,
+                "--checkpoints",
+            ],
+        ),
+        (
+            &out_c,
+            vec![
+                "export",
+                "--checkpoints",
+                "--out",
+                path_arg(&out_c),
+                "--",
+                &file,
+            ],
+        ),
+        (
+            &spelled("d"),
+            vec!["export", &equals, &file, "--checkpoints"],
+        ),
+    ];
+    for (out, args) in runs {
+        let run = vrfkit(&args);
+        if args.contains(&"--") && args.last() == Some(&"--checkpoints") {
+            // `--checkpoints` after `--` is a second positional, not a flag.
+            assert_eq!(
+                run.code,
+                Some(1),
+                "{args:?}: {}\n{}",
+                run.stdout,
+                run.stderr
+            );
+            assert!(!out.exists(), "{args:?} wrote output");
+            continue;
+        }
+        assert_eq!(
+            run.code,
+            Some(0),
+            "{args:?}: {}\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert_eq!(tables(out), expected, "{args:?}");
+    }
+
+    // A name that starts with `-` is a file only behind `--`; before it, an
+    // unknown option, refused before anything is decoded or written.
+    let out_e = spelled("e");
+    let dashed = path_arg(&dashed).to_owned();
+    let run = vrfkit(&["export", "-replay.vrf", "--out", path_arg(&out_e)]);
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(!out_e.exists());
+    assert!(
+        run.stderr.contains("unknown export option"),
+        "{}",
+        run.stderr
+    );
+    let run = vrfkit(&["export", "--out", path_arg(&out_e), "--", &dashed]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    fs::remove_dir_all(dir).unwrap();
+}

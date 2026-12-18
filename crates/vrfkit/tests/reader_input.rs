@@ -200,9 +200,8 @@ fn a_buffered_chunk_over_the_encoded_cap_is_refused_before_it_is_allocated() {
             let end = file.stream_position().unwrap() + size as u64;
             file.set_len(end).unwrap();
             drop(file);
-            let result = ReplayReader.read_path_with_options(&path, options, |_| {
-                Ok::<(), Infallible>(())
-            });
+            let result =
+                ReplayReader.read_path_with_options(&path, options, |_| Ok::<(), Infallible>(()));
             let message = match &result {
                 Ok(_) => String::new(),
                 Err(error) => error.to_string(),
