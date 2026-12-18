@@ -101,7 +101,7 @@ peak RSS 64.1 -> 48.2 MiB (-24.8%).
 - `tools/check_docs.py` now always runs its mojibake check (Hangul or U+FFFD in a
   checked doc); `--check-mojibake` is accepted and does nothing extra. One
   mis-decoded `[0,1]^2` in `docs/USAGE.md` was repaired.
-- Suite sizes: 1003 Rust tests (Windows), 1002 (non-Windows) and 1622 Python tests.
+- Suite sizes: 1003 Rust tests (Windows), 1002 (non-Windows) and 1623 Python tests.
 
 ## 0.8.2
 
