@@ -407,18 +407,18 @@ impl ReplicationReader {
     /// them through `sink`. Call after the last packet (until then an
     /// unfinished partial looks in progress); they land in
     /// [`NetStats::unfinished_partials`], not `partial_errors`. Idempotent.
-    pub fn finish_with_sink(&mut self, sink: &mut dyn ReplicationSink) {
+    pub fn finish_with_sink<S: ReplicationSink + ?Sized>(&mut self, sink: &mut S) {
         self.finish_partials(Some(sink));
     }
 
     /// Account for unfinished partials without a preservation consumer.
     pub fn finish(&mut self) {
-        self.finish_partials(None);
+        self.finish_partials::<dyn ReplicationSink>(None);
     }
 
     /// Count every assembly still in flight and, given a sink, preserve it
     /// there as [`PartialPayloadReason::EndOfStream`].
-    fn finish_partials(&mut self, mut sink: Option<&mut dyn ReplicationSink>) {
+    fn finish_partials<S: ReplicationSink + ?Sized>(&mut self, mut sink: Option<&mut S>) {
         for partial in self.accumulator.drain_unfinished() {
             self.stats.unfinished_partials += 1;
             self.stats.unfinished_partial_bits += partial.bit_count as u64;
@@ -432,11 +432,11 @@ impl ReplicationReader {
     }
 
     /// Process one raw packet (byte slice as received from the demo frame).
-    pub fn process_packet(
+    pub fn process_packet<S: ReplicationSink + ?Sized>(
         &mut self,
         packet_data: &[u8],
         packet_id: i32,
-        sink: &mut dyn ReplicationSink,
+        sink: &mut S,
     ) {
         self.stats.packets += 1;
 
@@ -521,13 +521,13 @@ impl ReplicationReader {
     }
 
     /// Route one bunch: reassemble it if partial, otherwise frame it directly.
-    fn process_bunch(
+    fn process_bunch<S: ReplicationSink + ?Sized>(
         header: &mut RawBunchHeader,
         payload: BitReader<'_>,
         stage: &mut Stage<'_>,
         accumulator: &mut PartialBunchAccumulator,
         fragment_stage: &mut Vec<u8>,
-        sink: &mut dyn ReplicationSink,
+        sink: &mut S,
         ids: BunchIds,
     ) {
         let ch_index = header.ch_index;
@@ -655,21 +655,21 @@ impl ReplicationReader {
     /// channel row and its reassembly state, whose partial could otherwise
     /// never complete nor be counted lost; a dormant close keeps both, as the
     /// packet reader keeps its sequence state. Every `b_close` site calls this.
-    fn close_channel(
+    fn close_channel<S: ReplicationSink + ?Sized>(
         header: &RawBunchHeader,
         stage: &mut Stage<'_>,
         accumulator: &mut PartialBunchAccumulator,
-        sink: &mut dyn ReplicationSink,
+        sink: &mut S,
     ) {
         channel::handle_channel_close(header, stage.channels, stage.stats, sink);
         Self::retire_destroyed_channel(header, stage, accumulator, sink);
     }
 
-    fn retire_destroyed_channel(
+    fn retire_destroyed_channel<S: ReplicationSink + ?Sized>(
         header: &RawBunchHeader,
         stage: &mut Stage<'_>,
         accumulator: &mut PartialBunchAccumulator,
-        sink: &mut dyn ReplicationSink,
+        sink: &mut S,
     ) {
         if header.b_dormant {
             return;
@@ -733,11 +733,11 @@ impl ReplicationReader {
     }
 
     /// Walk one whole (reassembled, if it was partial) bunch payload.
-    fn process_complete_payload(
+    fn process_complete_payload<S: ReplicationSink + ?Sized>(
         header: &RawBunchHeader,
         payload: &mut BitReader<'_>,
         stage: &mut Stage<'_>,
-        sink: &mut dyn ReplicationSink,
+        sink: &mut S,
         ids: BunchIds,
     ) {
         let ch_index = header.ch_index;
