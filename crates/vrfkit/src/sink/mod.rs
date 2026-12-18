@@ -30,8 +30,8 @@ use vrf_decode::{
     OverlayTable, group_hash_state,
 };
 use vrf_export::{
-    ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, MovementProvenance,
-    MovementRecord, PartialRecord,
+    ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, FieldValue,
+    MovementProvenance, MovementRecord, PartialRecord,
 };
 use vrf_net::net_guid::GuidPathSink;
 use vrf_net::pipeline::ContentBlockContext;
@@ -710,10 +710,7 @@ impl<'a> ExportSink<'a> {
             compatible_checksum: row.compatible_checksum,
             bit_count: row.bit_count,
             raw_bits: row.raw_bits,
-            value_i64: row.value_i64,
-            value_f64: row.value_f64,
-            value_bool: row.value_bool,
-            value_str: row.value_str,
+            value: row.value,
         });
         if self.checkpoint_block_scope.is_some() {
             if let Some(block) = self.records.checkpoint_blocks.last_mut() {
@@ -733,10 +730,7 @@ struct FieldValues {
     compatible_checksum: Option<u32>,
     bit_count: u32,
     raw_bits: Option<SmallVec<[u8; 16]>>,
-    value_i64: Option<i64>,
-    value_f64: Option<f64>,
-    value_bool: Option<bool>,
-    value_str: Option<String>,
+    value: FieldValue,
 }
 
 /// The group path a sink starts with: one process-wide empty `Arc`, not an

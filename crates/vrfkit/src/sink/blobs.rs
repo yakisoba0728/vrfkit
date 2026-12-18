@@ -16,6 +16,8 @@ use vrf_decode::{
 };
 use vrf_schema::NetGuidCache;
 
+use vrf_export::FieldValue;
+
 use super::intern::put;
 use super::{ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 
@@ -543,9 +545,6 @@ pub(super) enum StructBlob {
     RoundInfos,
 }
 
-/// One struct-blob element's `(member, value_i64, value_str)` rows.
-type BlobMembers = Vec<(&'static str, Option<i64>, Option<String>)>;
-
 impl ExportSink<'_> {
     /// The replay's declared name and checksum for every handle of
     /// `group_path` (empty for an unknown group), borrowed from `cache` alone so
@@ -805,10 +804,7 @@ impl ExportSink<'_> {
             compatible_checksum: None,
             bit_count,
             raw_bits: Some(SmallVec::from_slice(raw)),
-            value_i64,
-            value_f64,
-            value_bool,
-            value_str,
+            value: FieldValue::from_columns((value_i64, value_f64, value_bool, value_str)),
         });
     }
 
@@ -845,142 +841,147 @@ impl ExportSink<'_> {
         let (Some(name), Some(kind)) = (field_name, kind) else {
             return;
         };
-        // One nested array per RoundResults update, aligned to the flat rows.
-        // Other blob kinds leave this vector empty; existing output is unchanged.
-        let mut nested_team_results = Vec::new();
-        let elements: Option<Vec<(u32, BlobMembers)>> = match kind {
+        match kind {
             StructBlob::RoundResults => {
-                let decoded = self.decode_blob(raw, bit_count, structs::decode_round_results);
-                decoded.map(|rows| {
-                    rows.into_iter()
-                        .map(|rr| {
-                            nested_team_results.push(rr.team_results);
-                            let role = rr.winning_team_role.map(|r| r.as_str().to_owned());
-                            let outcome = rr.round_result.map(|o| o.as_str().to_owned());
-                            let members = vec![
-                                ("RoundNumber", Some(i64::from(rr.round_number)), None),
-                                ("WinningTeam", None, rr.winning_team),
-                                ("WinningTeamRole", None, role),
-                                ("RoundResult", None, outcome),
-                                ("WinningTeamMode", rr.winning_team_mode.map(i64::from), None),
-                            ];
-                            (rr.round_number, members)
-                        })
-                        .collect()
-                })
+                let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_results)
+                else {
+                    return;
+                };
+                self.count_decoded_blob(rows.len());
+                for rr in rows {
+                    let index = rr.round_number;
+                    let role = rr.winning_team_role.map(|r| r.as_str().to_owned());
+                    let outcome = rr.round_result.map(|o| o.as_str().to_owned());
+                    self.emit_blob_members(
+                        name,
+                        index,
+                        [
+                            ("RoundNumber", Some(i64::from(rr.round_number)), None),
+                            ("WinningTeam", None, rr.winning_team),
+                            ("WinningTeamRole", None, role),
+                            ("RoundResult", None, outcome),
+                            ("WinningTeamMode", rr.winning_team_mode.map(i64::from), None),
+                        ],
+                    );
+                    if let Some(teams) = rr.team_results {
+                        self.emit_team_results(name, index, teams);
+                    }
+                }
             }
             StructBlob::TeamEconomy => {
-                let decoded =
-                    self.decode_blob(raw, bit_count, structs::decode_team_economy_declared);
-                decoded.map(|rows| {
-                    rows.into_iter()
-                        .map(|te| {
-                            let members = vec![
-                                ("Index", Some(i64::from(te.index)), None),
-                                ("ReplicationId", te.replication_id.map(i64::from), None),
-                                ("LoadoutValue", te.loadout_value.map(i64::from), None),
-                                (
-                                    "AverageLoadoutValue",
-                                    te.average_loadout_value.map(i64::from),
-                                    None,
-                                ),
-                            ];
-                            (te.index, members)
-                        })
-                        .collect()
-                })
-            }
-            StructBlob::RoundInfos => {
-                let decoded = self.decode_blob(raw, bit_count, structs::decode_round_infos);
-                decoded.map(|rows| {
-                    rows.into_iter()
-                        .map(|ri| {
-                            let members = [
-                                ("RoundNumber", ri.round_number),
-                                ("StartOfRoundMoney", ri.start_of_round_money),
-                                ("StartOfRoundLoadoutValue", ri.start_of_round_loadout_value),
-                                ("EndOfRoundMoney", ri.end_of_round_money),
-                                ("EndOfRoundLoadoutValue", ri.end_of_round_loadout_value),
-                            ];
-                            let members =
-                                members.map(|(member, v)| (member, v.map(i64::from), None));
-                            (ri.index, Vec::from(members))
-                        })
-                        .collect()
-                })
-            }
-        };
-        let Some(elements) = elements else {
-            return;
-        };
-        if !elements.is_empty() {
-            self.stats.struct_blobs_decoded += 1;
-        }
-        let mut teams_per_round = nested_team_results.into_iter();
-        for (index, members) in elements {
-            for (member, value_i64, value_str) in members {
-                if value_i64.is_some() || value_str.is_some() {
-                    self.emit_struct_sub_field(
-                        |out| put(out, format_args!("{name}[{index}].{member}")),
-                        value_i64,
-                        value_str,
+                let Some(rows) =
+                    self.decode_blob(raw, bit_count, structs::decode_team_economy_declared)
+                else {
+                    return;
+                };
+                self.count_decoded_blob(rows.len());
+                for te in rows {
+                    self.emit_blob_members(
+                        name,
+                        te.index,
+                        [
+                            ("Index", Some(i64::from(te.index)), None),
+                            ("ReplicationId", te.replication_id.map(i64::from), None),
+                            ("LoadoutValue", te.loadout_value.map(i64::from), None),
+                            (
+                                "AverageLoadoutValue",
+                                te.average_loadout_value.map(i64::from),
+                                None,
+                            ),
+                        ],
                     );
                 }
             }
-            // Emit only observed nested fields; absent sparse entries have no
-            // synthetic zero. The existing parent raw_bits remains intact.
-            if let Some(Some(teams)) = teams_per_round.next() {
-                for team in teams {
-                    let ti = team.index;
-                    if let Some(value) = team.team_name {
-                        self.emit_struct_sub_field(
-                            |out| {
-                                put(
-                                    out,
-                                    format_args!("{name}[{index}].TeamResults[{ti}].TeamName"),
-                                )
-                            },
-                            None,
-                            Some(value),
-                        );
-                    }
-                    if let Some(value) = team.team_number {
-                        self.emit_struct_sub_field(
-                            |out| {
-                                put(
-                                    out,
-                                    format_args!("{name}[{index}].TeamResults[{ti}].TeamNumber"),
-                                )
-                            },
-                            Some(i64::from(value)),
-                            None,
-                        );
-                    }
-                    if let Some(value) = team.team_role {
-                        self.emit_struct_sub_field(
-                            |out| {
-                                put(
-                                    out,
-                                    format_args!("{name}[{index}].TeamResults[{ti}].TeamRole"),
-                                )
-                            },
-                            None,
-                            Some(value.as_str().to_owned()),
-                        );
-                    }
-                    if let Some(value) = team.team_outcome {
-                        self.emit_struct_sub_field(
-                            |out| {
-                                put(
-                                    out,
-                                    format_args!("{name}[{index}].TeamResults[{ti}].TeamOutcome"),
-                                )
-                            },
-                            Some(i64::from(value)),
-                            None,
-                        );
-                    }
+            StructBlob::RoundInfos => {
+                let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_infos)
+                else {
+                    return;
+                };
+                self.count_decoded_blob(rows.len());
+                for ri in rows {
+                    self.emit_blob_members(
+                        name,
+                        ri.index,
+                        [
+                            ("RoundNumber", ri.round_number.map(i64::from), None),
+                            (
+                                "StartOfRoundMoney",
+                                ri.start_of_round_money.map(i64::from),
+                                None,
+                            ),
+                            (
+                                "StartOfRoundLoadoutValue",
+                                ri.start_of_round_loadout_value.map(i64::from),
+                                None,
+                            ),
+                            (
+                                "EndOfRoundMoney",
+                                ri.end_of_round_money.map(i64::from),
+                                None,
+                            ),
+                            (
+                                "EndOfRoundLoadoutValue",
+                                ri.end_of_round_loadout_value.map(i64::from),
+                                None,
+                            ),
+                        ],
+                    );
                 }
+            }
+        }
+    }
+
+    /// One decoded blob counts once, however many elements it held; an empty
+    /// one counts nothing.
+    fn count_decoded_blob(&mut self, elements: usize) {
+        if elements != 0 {
+            self.stats.struct_blobs_decoded += 1;
+        }
+    }
+
+    /// One `{name}[{index}].{member}` row per member that carries a value.
+    fn emit_blob_members<const N: usize>(
+        &mut self,
+        name: &str,
+        index: u32,
+        members: [(&'static str, Option<i64>, Option<String>); N],
+    ) {
+        for (member, value_i64, value_str) in members {
+            if value_i64.is_some() || value_str.is_some() {
+                self.emit_struct_sub_field(
+                    |out| put(out, format_args!("{name}[{index}].{member}")),
+                    value_i64,
+                    value_str,
+                );
+            }
+        }
+    }
+
+    /// The nested `TeamResults` of one `RoundResults` element. Only observed
+    /// members are emitted: absent sparse entries have no synthetic zero, and
+    /// the parent's raw_bits stays intact.
+    fn emit_team_results(&mut self, name: &str, index: u32, teams: Vec<structs::TeamRoundResult>) {
+        for team in teams {
+            let ti = team.index;
+            let row = |member: &'static str| {
+                move |out: &mut String| {
+                    put(
+                        out,
+                        format_args!("{name}[{index}].TeamResults[{ti}].{member}"),
+                    )
+                }
+            };
+            if let Some(value) = team.team_name {
+                self.emit_struct_sub_field(row("TeamName"), None, Some(value));
+            }
+            if let Some(value) = team.team_number {
+                self.emit_struct_sub_field(row("TeamNumber"), Some(i64::from(value)), None);
+            }
+            if let Some(value) = team.team_role {
+                self.emit_struct_sub_field(row("TeamRole"), None, Some(value.as_str().to_owned()));
+            }
+            if let Some(value) = team.team_outcome {
+                self.emit_struct_sub_field(row("TeamOutcome"), Some(i64::from(value)), None);
             }
         }
     }
@@ -1034,8 +1035,7 @@ impl ExportSink<'_> {
             field_name: Some(field_name),
             bit_count: 0,
             raw_bits: None,
-            value_i64,
-            value_str,
+            value: FieldValue::from_columns((value_i64, None, None, value_str)),
             ..FieldValues::default()
         });
     }
@@ -1130,10 +1130,10 @@ mod tests {
     /// A row's four typed columns.
     fn values(row: &FieldRecord) -> (Option<i64>, Option<f64>, Option<bool>, Option<&str>) {
         (
-            row.value_i64,
-            row.value_f64,
-            row.value_bool,
-            row.value_str.as_deref(),
+            row.value_i64(),
+            row.value_f64(),
+            row.value_bool(),
+            row.value_str(),
         )
     }
 
@@ -1479,7 +1479,7 @@ mod tests {
             child.field_name.as_deref(),
             Some("AllPlayersObfuscatedPlayerInformation[0].bIsAfk")
         );
-        assert_eq!(child.value_bool, Some(true));
+        assert_eq!(child.value_bool(), Some(true));
         assert_eq!(child.raw_bits.as_deref(), Some([1u8].as_slice()));
         assert_eq!(child.bit_count, 1);
         assert_eq!(child.compatible_checksum, None);
@@ -1529,8 +1529,8 @@ mod tests {
                 Some(MEASURED_BUILD),
             );
             let child = &records.fields[0];
-            assert_eq!(child.value_i64, want_i64, "{name}");
-            assert_eq!(child.value_str.as_deref(), want_str, "{name}");
+            assert_eq!(child.value_i64(), want_i64, "{name}");
+            assert_eq!(child.value_str(), want_str, "{name}");
             assert_eq!(child.raw_bits.as_deref(), Some(pack(&payload).as_slice()));
         }
     }
@@ -1545,7 +1545,7 @@ mod tests {
                 &bits,
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_i64, None, "{name}/{checksum}");
+            assert_eq!(records.fields[0].value_i64(), None, "{name}/{checksum}");
         }
         assert_eq!(
             typed(
@@ -1594,7 +1594,7 @@ mod tests {
         );
         assert_eq!(records.fields.len(), 2);
         assert_eq!(records.fields[0].raw_bits.as_deref(), Some([0].as_slice()));
-        assert_eq!(records.fields[0].value_i64, None);
+        assert_eq!(records.fields[0].value_i64(), None);
         assert_eq!(stats.array_leaf_decode_errors, 1);
     }
 
@@ -1640,7 +1640,7 @@ mod tests {
             &one_leaf(3, &multi_byte),
             Some(MEASURED_BUILD),
         );
-        assert_eq!(records.fields[0].value_i64, Some(128));
+        assert_eq!(records.fields[0].value_i64(), Some(128));
         assert_eq!(
             records.fields[0].raw_bits.as_deref(),
             Some([1, 2].as_slice())
@@ -1653,7 +1653,7 @@ mod tests {
             &one_leaf(8, &zero),
             Some(MEASURED_BUILD),
         );
-        assert_eq!(records.fields[0].value_i64, Some(0));
+        assert_eq!(records.fields[0].value_i64(), Some(0));
 
         for (name, checksum) in [("Other", 1_793_937_854), ("EquippableDataAsset", 0)] {
             let (records, _) = export_array(
@@ -1662,7 +1662,7 @@ mod tests {
                 &one_leaf(3, &multi_byte),
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_i64, None, "{name}/{checksum}");
+            assert_eq!(records.fields[0].value_i64(), None, "{name}/{checksum}");
         }
         for (handle, name, checksum) in [
             (9, "A", 3_055_317_389),
@@ -1676,7 +1676,7 @@ mod tests {
                 &one_leaf(handle, &multi_byte),
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_i64, None, "{name} remains raw");
+            assert_eq!(records.fields[0].value_i64(), None, "{name} remains raw");
         }
         // A contradictory overlay, or an explicit Raw/Skip (not an absent
         // overlay), leaves the leaf raw.
@@ -1704,7 +1704,7 @@ mod tests {
                 &one_leaf(3, &payload),
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_i64, None);
+            assert_eq!(records.fields[0].value_i64(), None);
             assert_eq!(stats.array_leaf_decode_errors, 1);
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
@@ -1801,9 +1801,9 @@ mod tests {
                 Some(MEASURED_BUILD),
             );
             let child = &records.fields[0];
-            assert_eq!(child.value_i64, vi, "{name}");
-            assert_eq!(child.value_f64, vf, "{name}");
-            assert_eq!(child.value_bool, vb, "{name}");
+            assert_eq!(child.value_i64(), vi, "{name}");
+            assert_eq!(child.value_f64(), vf, "{name}");
+            assert_eq!(child.value_bool(), vb, "{name}");
             assert_eq!(child.raw_bits.as_deref(), Some(pack(&payload).as_slice()));
         }
     }
@@ -1822,7 +1822,7 @@ mod tests {
                 &one_leaf(5, &payload),
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_str.as_deref(), Some(value));
+            assert_eq!(records.fields[0].value_str(), Some(value));
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
                 Some(pack(&payload).as_slice())
@@ -1860,7 +1860,7 @@ mod tests {
                 &one_leaf(5, &payload),
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_str, None);
+            assert_eq!(records.fields[0].value_str(), None);
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
                 Some(pack(&payload).as_slice())
@@ -1882,7 +1882,7 @@ mod tests {
                 &one_leaf(10, &payload),
                 Some(MEASURED_BUILD),
             );
-            assert_eq!(records.fields[0].value_f64, None);
+            assert_eq!(records.fields[0].value_f64(), None);
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
                 Some(pack(&payload).as_slice())
@@ -1895,7 +1895,7 @@ mod tests {
             &one_leaf(5, &payload),
             Some(MEASURED_BUILD),
         );
-        assert_eq!(records.fields[0].value_str, None);
+        assert_eq!(records.fields[0].value_str(), None);
         for blocked in [FieldType::Int32, FieldType::Raw, FieldType::Skip] {
             assert!(typed(kill, 10, "DamageTaken", 2_001_471_495, Some(blocked)).is_none());
         }
@@ -1933,7 +1933,7 @@ mod tests {
             records.fields[1].field_name.as_deref(),
             Some("SelectedV2[0].EquippableAttachments[0].SocketAsset")
         );
-        assert_eq!(records.fields[1].value_i64, Some(128));
+        assert_eq!(records.fields[1].value_i64(), Some(128));
         assert_eq!(
             records.fields[1].raw_bits.as_deref(),
             Some(pack(&first).as_slice())
@@ -1942,7 +1942,7 @@ mod tests {
             records.fields[2].field_name.as_deref(),
             Some("SelectedV2[0].EquippableAttachments[0].AttachmentAsset")
         );
-        assert_eq!(records.fields[2].value_i64, Some(9));
+        assert_eq!(records.fields[2].value_i64(), Some(9));
         assert_eq!(
             records.fields[3].field_name.as_deref(),
             Some(SELECTED_PARENT)
@@ -1968,7 +1968,7 @@ mod tests {
             records.fields[1].field_name.as_deref(),
             Some("KillData[0].AssistingPlayers[0].AssistingPlayers")
         );
-        assert_eq!(records.fields[1].value_i64, Some(128));
+        assert_eq!(records.fields[1].value_i64(), Some(128));
         assert_eq!(records.fields[2].field_name.as_deref(), Some(KILL_PARENT));
         assert_eq!(stats.array.fields_emitted, 2);
     }
@@ -2100,7 +2100,7 @@ mod tests {
             assert_eq!(stats.array.errors, 0);
             assert_eq!(stats.array_leaf_decode_errors, 0, "reference {reference}");
             assert_eq!(records.fields.len(), 2);
-            assert_eq!(records.fields[0].value_i64, Some(i64::from(reference)));
+            assert_eq!(records.fields[0].value_i64(), Some(i64::from(reference)));
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
                 Some(pack(&payload).as_slice())
@@ -2135,7 +2135,7 @@ mod tests {
                 Some(MEASURED_BUILD),
             );
             assert_eq!(stats.array_leaf_decode_errors, 1);
-            assert!(records.fields.iter().all(|row| row.value_i64.is_none()));
+            assert!(records.fields.iter().all(|row| row.value_i64().is_none()));
             assert_eq!(
                 records.fields.last().unwrap().raw_bits.as_deref(),
                 Some(pack(&bits).as_slice())
@@ -2222,7 +2222,7 @@ mod tests {
                     row.field_name.as_deref(),
                     Some(format!("ActiveBlinds[{index}].CausingActor").as_str())
                 );
-                assert_eq!(row.value_i64, Some(i64::from(reference)));
+                assert_eq!(row.value_i64(), Some(i64::from(reference)));
             }
             assert_eq!(
                 records.fields[2].raw_bits.as_deref(),
@@ -2237,8 +2237,8 @@ mod tests {
         let (valid, clean) = export_array(BLINDS, &BLIND_MEMBERS, &bits, Some(MEASURED_BUILD));
         assert_eq!(valid.fields.len(), 10);
         assert_eq!(clean.array_leaf_decode_errors, 0);
-        assert_eq!(valid.fields[0].value_i64, Some(7));
-        assert_eq!(valid.fields[8].value_i64, Some(257));
+        assert_eq!(valid.fields[0].value_i64(), Some(7));
+        assert_eq!(valid.fields[8].value_i64(), Some(257));
 
         let mut changed = BLIND_MEMBERS;
         changed[0].2 += 1;
@@ -2268,7 +2268,7 @@ mod tests {
             .iter()
             .find(|f| f.field_name.as_deref() == Some("ActiveBlinds[0].EffectID"))
             .expect("the EffectID leaf is emitted");
-        assert_eq!(effect_id.value_i64, Some(-2));
+        assert_eq!(effect_id.value_i64(), Some(-2));
         assert_eq!(effect_id.bit_count, 64);
     }
 
@@ -2435,7 +2435,7 @@ mod tests {
         );
         assert_eq!(records.fields.len(), 2);
         assert_eq!(
-            records.fields[0].value_f64.unwrap().to_bits(),
+            records.fields[0].value_f64().unwrap().to_bits(),
             (-0.0f64).to_bits()
         );
 
@@ -2471,7 +2471,7 @@ mod tests {
             None,
         );
         assert_eq!(records.fields.len(), 2);
-        assert_eq!(records.fields[0].value_f64, Some(12.5));
+        assert_eq!(records.fields[0].value_f64(), Some(12.5));
         assert_eq!(
             records.fields[0].field_name.as_deref(),
             Some("AbilityCastsThisRound[0].CastTime_4_5AE288704801A9B74D6D159DFC2BD147")
@@ -2610,9 +2610,9 @@ mod tests {
                     assert_eq!(records.fields.len(), 2, "{at}");
                     let child = &records.fields[0];
                     assert!(
-                        child.value_i64.is_some()
-                            || child.value_f64.is_some()
-                            || child.value_bool.is_some(),
+                        child.value_i64().is_some()
+                            || child.value_f64().is_some()
+                            || child.value_bool().is_some(),
                         "{at}: the admitted child is typed"
                     );
                 } else {
@@ -2817,7 +2817,7 @@ mod tests {
             let leaves = [(handle, name, checksum)];
             let (records, stats) = export_array(identity, &leaves, &bits, Some(MEASURED_BUILD));
             let child = &records.fields[0];
-            assert_eq!(child.value_str.as_deref(), want, "{name} {checksum}");
+            assert_eq!(child.value_str(), want, "{name} {checksum}");
             assert_eq!(child.raw_bits.as_deref(), Some(pack(payload).as_slice()));
             assert_eq!(stats.array_leaf_decode_errors, errors, "{name} {checksum}");
         }
@@ -2838,10 +2838,7 @@ mod tests {
                 Some(MEASURED_BUILD),
             );
             assert_eq!(records.fields.len(), 2);
-            assert_eq!(
-                records.fields[0].value_str.as_deref(),
-                Some("(1.25,-0,-2.5)")
-            );
+            assert_eq!(records.fields[0].value_str(), Some("(1.25,-0,-2.5)"));
         }
         let effects = MeasuredArrayRoute::ServerActiveEffects;
         let member = Some("DifferentMember");

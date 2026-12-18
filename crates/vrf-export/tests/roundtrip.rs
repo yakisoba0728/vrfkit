@@ -22,9 +22,9 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use vrf_export::{
-    ActorRecord, ActorsTable, EventRecord, EventsTable, FieldRecord, FieldWriter, FieldsTable,
-    MovementRecord, MovementTable, MovementWriter, NetGuidRecord, NetGuidsTable, Table,
-    TableWriter,
+    ActorRecord, ActorsTable, EventRecord, EventsTable, FieldRecord, FieldValue, FieldWriter,
+    FieldsTable, MovementRecord, MovementTable, MovementWriter, NetGuidRecord, NetGuidsTable,
+    Table, TableWriter,
 };
 
 /// Test output directory: `VRFKIT_INTEROP_DIR` when set, used as the exact
@@ -61,21 +61,12 @@ fn make_field_record(i: u32) -> FieldRecord {
         } else {
             Some(vec![(i & 0xFF) as u8; ((i % 16) + 1) as usize].into())
         },
-        value_i64: if i % 5 == 0 {
-            Some(i as i64 * 100)
-        } else {
-            None
-        },
-        value_f64: if i % 5 == 1 {
-            Some(i as f64 * 0.1)
-        } else {
-            None
-        },
-        value_bool: if i % 5 == 2 { Some(i % 2 == 0) } else { None },
-        value_str: if i % 5 == 3 {
-            Some(format!("val_{}", i))
-        } else {
-            None
+        value: match i % 5 {
+            0 => FieldValue::I64(i as i64 * 100),
+            1 => FieldValue::F64(i as f64 * 0.1),
+            2 => FieldValue::Bool(i % 2 == 0),
+            3 => FieldValue::Str(format!("val_{}", i)),
+            _ => FieldValue::None,
         },
     }
 }
@@ -180,8 +171,7 @@ fn field_null_preservation() {
                 handle: u32::MAX,
                 field_name: Some("Health".into()),
                 raw_bits: Some(vec![0xAB].into()),
-                value_f64: None,
-                value_str: Some("hello".into()),
+                value: FieldValue::Str("hello".into()),
                 ..make_field_record(1)
             },
         ],
@@ -995,12 +985,12 @@ mod dictionary_encoding {
                 resolution_memo_hit: i % 2 == 0,
                 function_count: i % 4,
                 function_count_source: "rep_layout_not_applicable",
-                actor_archetype_path: Some(format!("Archetype_{}", i % 2)),
+                actor_archetype_path: Some(format!("Archetype_{}", i % 2).into()),
                 actor_archetype_outer_path: Some("ArchetypeOuter".into()),
-                actor_guid_path: Some(format!("Actor_{i}")),
+                actor_guid_path: Some(format!("Actor_{i}").into()),
                 class_guid_path: Some("Class".into()),
-                object_guid_path: (i % 2 == 0).then(|| format!("Object_{i}")),
-                object_outer_path: (i % 2 == 1).then(|| format!("Outer_{i}")),
+                object_guid_path: (i % 2 == 0).then(|| format!("Object_{i}").into()),
+                object_outer_path: (i % 2 == 1).then(|| format!("Outer_{i}").into()),
                 field_row_start: 16 * u64::from(i),
                 field_row_count: i % 5,
             })

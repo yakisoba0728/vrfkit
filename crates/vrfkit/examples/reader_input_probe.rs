@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for field in batch.fields {
                 raw_bytes += field.raw_bits.as_ref().map_or(0, |bits| bits.len()) as u64;
                 if fingerprint {
-                    write!(&mut digest, "{:?}", field.value_f64.map(f64::to_bits)).unwrap();
+                    write!(&mut digest, "{:?}", field.value_f64().map(f64::to_bits)).unwrap();
                 }
             }
             if fingerprint {

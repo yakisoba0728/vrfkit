@@ -73,66 +73,78 @@ fn checkpoint_batch<'a>(
     batch(schema, all)
 }
 
-impl Table for CheckpointGuidEntriesTable {
-    type Row = CheckpointGuidEntryRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-    const DICTIONARY_COLUMNS: &'static [&'static str] = &["checkpoint_id", "literal_path", "flags"];
-    fn schema() -> Arc<Schema> {
-        checkpoint_guid_entries_schema_ref()
-    }
-    fn retained_bytes(row: &Self::Row) -> usize {
-        row.checkpoint.checkpoint_id.len() + row.literal_path.as_ref().map_or(0, String::len)
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = CheckpointGuidEntryRecord::columns(rows.iter());
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+/// One checkpoint table's [`Table`] impl. Every checkpoint table is the same
+/// shape: the two identity columns, then the columns of the wrapped record
+/// (`columns`, given the rows and returning the arrays). What differs is
+/// spelled out per table: the record, the schema, the dictionary columns and
+/// any size accounting passed through `extra`.
+macro_rules! checkpoint_table {
+    (
+        $table:ident, $row:ty, $schema:ident,
+        dictionary: [$($dictionary:literal),+ $(,)?],
+        columns: |$rows:ident| $columns:expr
+        $(, extra: { $($extra:tt)* })? $(,)?
+    ) => {
+        impl Table for $table {
+            type Row = $row;
+            const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
+            const DICTIONARY_COLUMNS: &'static [&'static str] = &[$($dictionary),+];
+            fn schema() -> Arc<Schema> {
+                $schema()
+            }
+            $($($extra)*)?
+            fn build_batch($rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
+                let columns = $columns;
+                checkpoint_batch(Self::schema(), $rows.iter().map(|r| &r.checkpoint), columns)
+            }
+        }
+    };
 }
 
-impl Table for CheckpointExportGroupsTable {
-    type Row = CheckpointExportGroupRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-    const DICTIONARY_COLUMNS: &'static [&'static str] = &["checkpoint_id", "group_path"];
-    fn schema() -> Arc<Schema> {
-        checkpoint_export_groups_schema_ref()
-    }
-    fn retained_bytes(row: &Self::Row) -> usize {
-        row.checkpoint.checkpoint_id.len() + row.group_path.len()
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = CheckpointExportGroupRecord::columns(rows.iter());
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+checkpoint_table! {
+    CheckpointGuidEntriesTable, CheckpointGuidEntryRecord, checkpoint_guid_entries_schema_ref,
+    dictionary: ["checkpoint_id", "literal_path", "flags"],
+    columns: |rows| CheckpointGuidEntryRecord::columns(rows.iter()),
+    extra: {
+        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+        fn retained_bytes(row: &Self::Row) -> usize {
+            row.checkpoint.checkpoint_id.len() + row.literal_path.as_ref().map_or(0, String::len)
+        }
+    },
 }
 
-impl Table for CheckpointExportFieldsTable {
-    type Row = CheckpointExportFieldRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-    const DICTIONARY_COLUMNS: &'static [&'static str] =
-        &["checkpoint_id", "rendered_name", "fname_kind", "fname_base"];
-    fn schema() -> Arc<Schema> {
-        checkpoint_export_fields_schema_ref()
-    }
-    fn retained_bytes(row: &Self::Row) -> usize {
-        row.checkpoint.checkpoint_id.len()
-            + row.rendered_name.len()
-            + row.fname_base.as_ref().map_or(0, String::len)
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = CheckpointExportFieldRecord::columns(rows.iter());
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+checkpoint_table! {
+    CheckpointExportGroupsTable, CheckpointExportGroupRecord, checkpoint_export_groups_schema_ref,
+    dictionary: ["checkpoint_id", "group_path"],
+    columns: |rows| CheckpointExportGroupRecord::columns(rows.iter()),
+    extra: {
+        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+        fn retained_bytes(row: &Self::Row) -> usize {
+            row.checkpoint.checkpoint_id.len() + row.group_path.len()
+        }
+    },
 }
 
-impl Table for CheckpointBlocksTable {
-    type Row = CheckpointBlockRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-    // Listed numbers 0.76-0.91, unlisted 1.04-4.18.
-    const DICTIONARY_COLUMNS: &'static [&'static str] = &[
+checkpoint_table! {
+    CheckpointExportFieldsTable, CheckpointExportFieldRecord, checkpoint_export_fields_schema_ref,
+    dictionary: ["checkpoint_id", "rendered_name", "fname_kind", "fname_base"],
+    columns: |rows| CheckpointExportFieldRecord::columns(rows.iter()),
+    extra: {
+        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+        fn retained_bytes(row: &Self::Row) -> usize {
+            row.checkpoint.checkpoint_id.len()
+                + row.rendered_name.len()
+                + row.fname_base.as_ref().map_or(0, String::len)
+        }
+    },
+}
+
+// Listed numbers 0.76-0.91, unlisted 1.04-4.18. The six path columns are
+// shared `Arc`s; `retained_bytes` counts their full text regardless, which
+// bounds what the buffered rows keep alive.
+checkpoint_table! {
+    CheckpointBlocksTable, CheckpointBlockRecord, checkpoint_blocks_schema_ref,
+    dictionary: [
         "checkpoint_id",
         "class_net_guid",
         "resolved_group_path",
@@ -145,38 +157,32 @@ impl Table for CheckpointBlocksTable {
         "object_guid_path",
         "object_outer_path",
         "field_row_count",
-    ];
-    fn schema() -> Arc<Schema> {
-        checkpoint_blocks_schema_ref()
-    }
-    /// The owned path strings, the only per-row allocations: the checkpoint id
-    /// and resolved group path are `Arc`s shared with every sibling row.
-    fn retained_bytes(row: &Self::Row) -> usize {
-        [
-            &row.actor_archetype_path,
-            &row.actor_archetype_outer_path,
-            &row.actor_guid_path,
-            &row.class_guid_path,
-            &row.object_guid_path,
-            &row.object_outer_path,
-        ]
-        .into_iter()
-        .map(|path| path.as_ref().map_or(0, String::len))
-        .sum()
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = CheckpointBlockRecord::columns(rows.iter());
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+    ],
+    columns: |rows| CheckpointBlockRecord::columns(rows.iter()),
+    extra: {
+        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+        fn retained_bytes(row: &Self::Row) -> usize {
+            [
+                &row.actor_archetype_path,
+                &row.actor_archetype_outer_path,
+                &row.actor_guid_path,
+                &row.class_guid_path,
+                &row.object_guid_path,
+                &row.object_outer_path,
+            ]
+            .into_iter()
+            .map(|path| path.as_ref().map_or(0, |path| path.len()))
+            .sum()
+        }
+    },
 }
 
-impl Table for CheckpointFieldsTable {
-    type Row = CheckpointFieldRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    // Listed numbers 0.51-0.91, unlisted 1.08-1.37. raw_bits and value_f64 are
-    // listed here, not in `fields`: snapshots restate values (7,084 distinct
-    // raw_bits in 343,683 on the reference replay).
-    const DICTIONARY_COLUMNS: &'static [&'static str] = &[
+// Listed numbers 0.51-0.91, unlisted 1.08-1.37. raw_bits and value_f64 are
+// listed here, not in `fields`: snapshots restate values (7,084 distinct
+// raw_bits in 343,683 on the reference replay).
+checkpoint_table! {
+    CheckpointFieldsTable, CheckpointFieldRecord, checkpoint_fields_schema_ref,
+    dictionary: [
         "checkpoint_index",
         "checkpoint_id",
         "time_ms",
@@ -188,23 +194,16 @@ impl Table for CheckpointFieldsTable {
         "value_i64",
         "value_f64",
         "value_str",
-    ];
-    fn schema() -> Arc<Schema> {
-        checkpoint_fields_schema_ref()
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = FieldRecord::columns(rows.iter().map(|r| &r.field));
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+    ],
+    columns: |rows| FieldRecord::columns(rows.iter().map(|r| &r.field)),
 }
 
-impl Table for CheckpointActorsTable {
-    type Row = CheckpointActorRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    // Listed numbers 0.77-0.98, unlisted 1.07-1.93. The spawn columns are
-    // listed here, not in `actors`: each checkpoint restates the live actors
-    // (163 distinct spawn_x in 2,549 on the reference replay).
-    const DICTIONARY_COLUMNS: &'static [&'static str] = &[
+// Listed numbers 0.77-0.98, unlisted 1.07-1.93. The spawn columns are listed
+// here, not in `actors`: each checkpoint restates the live actors (163
+// distinct spawn_x in 2,549 on the reference replay).
+checkpoint_table! {
+    CheckpointActorsTable, CheckpointActorRecord, checkpoint_actors_schema_ref,
+    dictionary: [
         "checkpoint_id",
         "channel_index",
         "event",
@@ -214,35 +213,25 @@ impl Table for CheckpointActorsTable {
         "spawn_y",
         "spawn_z",
         "spawn_yaw",
-    ];
-    fn schema() -> Arc<Schema> {
-        checkpoint_actors_schema_ref()
-    }
-    fn initial_capacity(_: usize) -> usize {
-        4096
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = ActorRecord::columns(rows.iter().map(|r| &r.actor));
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+    ],
+    columns: |rows| ActorRecord::columns(rows.iter().map(|r| &r.actor)),
+    extra: {
+        fn initial_capacity(_: usize) -> usize {
+            4096
+        }
+    },
 }
 
-impl Table for CheckpointNetGuidsTable {
-    type Row = CheckpointNetGuidRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    // Listed number 0.92, unlisted 1.78-2.30.
-    const DICTIONARY_COLUMNS: &'static [&'static str] =
-        &["checkpoint_index", "checkpoint_id", "path"];
-    fn schema() -> Arc<Schema> {
-        checkpoint_net_guids_schema_ref()
-    }
-    fn initial_capacity(_: usize) -> usize {
-        4096
-    }
-    fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-        let columns = NetGuidRecord::columns(rows.iter().map(|r| &r.net_guid));
-        checkpoint_batch(Self::schema(), rows.iter().map(|r| &r.checkpoint), columns)
-    }
+// Listed number 0.92, unlisted 1.78-2.30.
+checkpoint_table! {
+    CheckpointNetGuidsTable, CheckpointNetGuidRecord, checkpoint_net_guids_schema_ref,
+    dictionary: ["checkpoint_index", "checkpoint_id", "path"],
+    columns: |rows| NetGuidRecord::columns(rows.iter().map(|r| &r.net_guid)),
+    extra: {
+        fn initial_capacity(_: usize) -> usize {
+            4096
+        }
+    },
 }
 
 #[cfg(test)]
@@ -279,11 +268,11 @@ mod tests {
             function_count: 0,
             function_count_source: "rep_layout_not_applicable",
             actor_archetype_path: None,
-            actor_archetype_outer_path: Some("outer".to_owned()),
-            actor_guid_path: Some("x".repeat(path_len)),
+            actor_archetype_outer_path: Some(Arc::from("outer")),
+            actor_guid_path: Some(Arc::from("x".repeat(path_len))),
             class_guid_path: None,
             object_guid_path: None,
-            object_outer_path: Some("y".repeat(2)),
+            object_outer_path: Some(Arc::from("y".repeat(2))),
             field_row_start: 0,
             field_row_count: 0,
         }
@@ -367,10 +356,7 @@ mod tests {
                 compatible_checksum: Some(12),
                 bit_count: 5,
                 raw_bits: Some(smallvec![0x15]),
-                value_i64: Some(42),
-                value_f64: None,
-                value_bool: None,
-                value_str: None,
+                value: crate::record::FieldValue::I64(42),
             },
         };
         let batch =
@@ -449,7 +435,7 @@ mod tests {
             actor_archetype_outer_path: None,
             actor_guid_path: None,
             class_guid_path: None,
-            object_guid_path: Some("object".into()),
+            object_guid_path: Some(Arc::from("object")),
             object_outer_path: None,
             field_row_start: 12,
             field_row_count: 2,

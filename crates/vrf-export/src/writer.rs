@@ -103,8 +103,7 @@ pub trait Table {
 ///     handle: 7, field_name: Some("Health".into()),
 ///     compatible_checksum: Some(2_983_776_962),
 ///     bit_count: 32, raw_bits: Some(vec![0x64, 0, 0, 0].into()),
-///     value_i64: Some(100), value_f64: None,
-///     value_bool: None, value_str: None,
+///     value: vrf_export::record::FieldValue::I64(100),
 /// })?;
 /// writer.finish()?;
 /// # Ok(())

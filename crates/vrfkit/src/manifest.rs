@@ -1,5 +1,5 @@
-//! Hand-rolled JSON for manifest.json: no serde; one member per line, joined
-//! by [`Object`] and [`array()`].
+//! Hand-rolled JSON for manifest.json: no serde; one member per line, written
+//! straight into one buffer by [`Object`] and [`write_array`].
 //!
 //! The header's game-specific data entries are JSON documents themselves (on
 //! 02d4d478 entry 1 is a 219,304-character match roster). They are emitted as
@@ -7,7 +7,7 @@
 //! number formatting, key order or duplicate keys; a consumer recovers the
 //! object with one nested parse.
 
-use std::fmt::Display;
+use std::fmt::{Display, Write};
 use std::fs;
 use std::path::Path;
 
@@ -20,6 +20,7 @@ use vrf_schema::NetGuidCache;
 use crate::driver::RunTotals;
 use crate::driver::checkpoints::CheckpointStats;
 use crate::error::CliError;
+use crate::json::push_json_string;
 use crate::sink::{ExportStats, PlayerIdentity};
 
 /// Every run-level value needed to judge whether the published tables are
@@ -45,7 +46,8 @@ pub fn write_manifest(
     let ver = &header.replay_version;
     let info = &preamble.info;
 
-    let mut doc = Object::new(0);
+    let mut text = String::with_capacity(1 << 16);
+    let mut doc = Object::begin(&mut text, 0);
     // The first six keys are read by tools/to_valplay_bundle.py; keep their
     // names and types stable.
     doc.add("source_file", json_str(source_file))
@@ -77,7 +79,7 @@ pub fn write_manifest(
         // would impose a byte order nothing here can confirm.
         .add(
             "guid",
-            format!(
+            format_args!(
                 "[{}, {}, {}, {}]",
                 header.guid[0], header.guid[1], header.guid[2], header.guid[3]
             ),
@@ -98,77 +100,80 @@ pub fn write_manifest(
             "checkpoint_limit_in_ms",
             json_f32(header.checkpoint_limit_in_ms),
         );
-    let levels = (header.level_names_and_times.iter())
-        .map(|(name, time)| format!("{{ \"name\": {}, \"time_ms\": {time} }}", json_str(name)))
-        .collect();
-    doc.add("level_names_and_times", array(1, levels));
+    doc.array(
+        "level_names_and_times",
+        header.level_names_and_times.iter(),
+        |out, _, (name, time)| {
+            out.push_str("{ \"name\": ");
+            push_json_string(out, name);
+            let _ = write!(out, ", \"time_ms\": {time} }}");
+        },
+    );
     // After the scalars, so the readable metadata precedes the large blob.
-    let gsd = header
-        .game_specific_data
-        .iter()
-        .map(|s| json_str(s))
-        .collect();
-    doc.add("game_specific_data", array(1, gsd));
+    doc.array(
+        "game_specific_data",
+        header.game_specific_data.iter(),
+        |out, _, entry| push_json_string(out, entry),
+    );
 
-    let mut summary = Object::new(1);
-    summary
-        .add("packet_count", quality.run.total_packets)
-        .add("bunch_count", stats.bunches)
-        .add("malformed_packet_count", stats.malformed_packets)
-        .add("partial_error_count", stats.partial_errors)
-        .add("partial_fragments", stats.partial_fragments)
-        .add("partial_completed", stats.partial_completed);
-    doc.add("stats", summary.render());
-    let mut counts = Object::new(1);
-    counts
-        .add("content_blocks", stats.content_blocks)
-        .add("rep_layout_blocks", stats.rep_layout_blocks)
-        .add("class_net_cache_blocks", stats.class_net_cache_blocks)
-        .add("deleted_blocks", stats.deleted_blocks)
-        .add("fields", stats.fields)
-        .add("rpcs", stats.rpcs)
-        .add("actor_opens", stats.actor_opens)
-        .add("actor_closes", stats.actor_closes)
-        .add("exported_guids", stats.exported_guids)
-        .add("skipped_bits", stats.skipped_bits)
-        .add("malformed_content_blocks", stats.malformed_content_blocks);
-    doc.add("counts", counts.render());
+    doc.object("stats", |summary| {
+        summary
+            .add("packet_count", quality.run.total_packets)
+            .add("bunch_count", stats.bunches)
+            .add("malformed_packet_count", stats.malformed_packets)
+            .add("partial_error_count", stats.partial_errors)
+            .add("partial_fragments", stats.partial_fragments)
+            .add("partial_completed", stats.partial_completed);
+    });
+    doc.object("counts", |counts| {
+        counts
+            .add("content_blocks", stats.content_blocks)
+            .add("rep_layout_blocks", stats.rep_layout_blocks)
+            .add("class_net_cache_blocks", stats.class_net_cache_blocks)
+            .add("deleted_blocks", stats.deleted_blocks)
+            .add("fields", stats.fields)
+            .add("rpcs", stats.rpcs)
+            .add("actor_opens", stats.actor_opens)
+            .add("actor_closes", stats.actor_closes)
+            .add("exported_guids", stats.exported_guids)
+            .add("skipped_bits", stats.skipped_bits)
+            .add("malformed_content_blocks", stats.malformed_content_blocks);
+    });
     // Every loss and fallback counter, checkpoint pass included; `stats` and
     // `counts` above stay unchanged for the readers they already have.
-    doc.add("quality", quality_json(quality));
+    doc.object("quality", |out| write_quality(out, quality));
 
-    let players = (players.iter())
-        .map(|&(guid, id)| player_json(guid, id))
-        .collect();
-    doc.add("players", array(1, players));
+    doc.array("players", players.iter(), |out, _, &(guid, id)| {
+        write_player(out, guid, id)
+    });
     // Net-field exports the cache could not place (an out-of-range handle), and
     // declarations that renamed what later rows mean. Expected zero.
     doc.add("dropped_field_exports", cache.dropped_field_exports())
         .add("replaced_export_groups", cache.replaced_export_groups())
         .add("renamed_field_exports", cache.renamed_field_exports());
-    let groups = (cache.groups().iter())
-        .map(|group| {
-            let fields = (group.populated_fields())
-                .map(|field| {
-                    format!(
-                        "{{ \"handle\": {}, \"name\": {}, \"compatible_checksum\": {} }}",
-                        field.handle,
-                        json_str(&field.name),
-                        field.compatible_checksum
-                    )
-                })
-                .collect();
-            let mut object = Object::new(2);
+    doc.array(
+        "net_field_export_groups",
+        cache.groups().iter(),
+        |out, level, group| {
+            let mut object = Object::begin(out, level);
             object
                 .add("path", json_str(&group.path))
-                .add("path_name_index", group.path_name_index)
-                .add("fields", array(3, fields));
-            object.render()
-        })
-        .collect();
-    doc.add("net_field_export_groups", array(1, groups));
+                .add("path_name_index", group.path_name_index);
+            object.array("fields", group.populated_fields(), |out, _, field| {
+                out.push_str(&format!(
+                    "{{ \"handle\": {}, \"name\": {}, \"compatible_checksum\": {} }}",
+                    field.handle,
+                    json_str(&field.name),
+                    field.compatible_checksum
+                ));
+            });
+            object.finish();
+        },
+    );
+    doc.finish();
+    text.push('\n');
 
-    fs::write(path, doc.render() + "\n")?;
+    fs::write(path, text)?;
     Ok(())
 }
 
@@ -177,20 +182,20 @@ pub fn write_manifest(
 /// playerLoadouts identities, even when two players share an agent. The last
 /// body is `character_net_guid`; `character_net_guids` keeps the pawns a
 /// reconnect replaced.
-fn player_json(guid: u32, id: &PlayerIdentity) -> String {
+fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
     let bodies: Vec<String> = id.character_net_guids.iter().map(u32::to_string).collect();
-    format!(
+    let _ = write!(
+        out,
         "{{ \"actor_net_guid\": {guid}, \"subject\": {}, \"character_net_guid\": {}, \
          \"character_net_guids\": [{}] }}",
         json_option(id.subject.as_deref()),
         bodies.last().map_or("null", String::as_str),
         bodies.join(", "),
-    )
+    );
 }
 
-fn quality_json(quality: &ManifestQuality<'_>) -> String {
+fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
     let run = quality.run;
-    let mut out = Object::new(1);
     // First: the verdict on whether anything is missing from the tables, from
     // the function `validate` prints. Everything after it is evidence.
     out.add("content_blocks_lost", quality.net.lost_content_blocks())
@@ -204,7 +209,7 @@ fn quality_json(quality: &ManifestQuality<'_>) -> String {
         .add("partial_bits", run.partial_bits)
         .add("event_trailing_bytes", run.event_trailing_bytes)
         .add("replay_data_trailing_bytes", run.replay_data_trailing_bytes);
-    add_frame_skips(&mut out, "frame_", &run.frame_skips);
+    add_frame_skips(out, "frame_", &run.frame_skips);
     out.add("frame_non_finite_times", run.non_finite_frame_times)
         .add("event_layout_mismatches", run.event_layout_mismatches)
         .add(
@@ -226,17 +231,19 @@ fn quality_json(quality: &ManifestQuality<'_>) -> String {
             quality.error_report.overflow_errors(),
         )
         .add("checkpoints_enabled", quality.checkpoints.is_some())
-        .add("net", net_json(2, quality.net))
-        .add("sink", sink_json(2, &run.sink));
-    let checkpoints = quality
-        .checkpoints
-        .map_or_else(|| "null".to_owned(), checkpoints_json);
-    out.add("checkpoints", checkpoints);
-    out.render()
+        .object("net", |net| write_net(net, quality.net))
+        .object("sink", |sink| write_sink(sink, &run.sink));
+    match quality.checkpoints {
+        Some(cp) => {
+            out.object("checkpoints", |object| write_checkpoints(object, cp));
+        }
+        None => {
+            out.add("checkpoints", "null");
+        }
+    }
 }
 
-fn checkpoints_json(cp: &CheckpointStats) -> String {
-    let mut out = Object::new(2);
+fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     out.add(
         "checkpoint_path_resolution_mode",
         json_str("preceding_literal_zero_based"),
@@ -252,7 +259,7 @@ fn checkpoints_json(cp: &CheckpointStats) -> String {
     .add("checkpoint_group_records", cp.group_records)
     .add("checkpoint_exported_fields", cp.exported_fields)
     .add("checkpoint_frames", cp.frames);
-    add_frame_skips(&mut out, "checkpoint_frame_", &cp.frame_skips);
+    add_frame_skips(out, "checkpoint_frame_", &cp.frame_skips);
     out.add(
         "checkpoint_frame_non_finite_times",
         cp.non_finite_frame_times,
@@ -278,13 +285,12 @@ fn checkpoints_json(cp: &CheckpointStats) -> String {
     .add("checkpoint_partial_bits", cp.partial_bits)
     .add("checkpoint_actor_rows_dropped", cp.actor_rows_dropped)
     .add("checkpoint_movement_rows_dropped", cp.movement_rows_dropped)
-    .add("net", net_json(3, &cp.net))
-    .add("sink", sink_json(3, &cp.sink));
-    out.render()
+    .object("net", |net| write_net(net, &cp.net))
+    .object("sink", |sink| write_sink(sink, &cp.sink));
 }
 
 /// The three [`FrameSkips`] tallies, each key after `prefix`.
-fn add_frame_skips(out: &mut Object, prefix: &str, skips: &FrameSkips) {
+fn add_frame_skips(out: &mut Object<'_>, prefix: &str, skips: &FrameSkips) {
     out.add(
         format_args!("{prefix}external_data_blobs"),
         skips.external_data_blobs,
@@ -299,13 +305,11 @@ fn add_frame_skips(out: &mut Object, prefix: &str, skips: &FrameSkips) {
     );
 }
 
-fn net_json(level: usize, stats: &NetStats) -> String {
-    let mut out = Object::new(level);
+fn write_net(out: &mut Object<'_>, stats: &NetStats) {
     for (key, value) in stats.counters() {
         out.add(key, value);
     }
     out.add("diagnostics_retained", stats.diagnostics.len());
-    out.render()
 }
 
 /// A sink counter's manifest key: `sink_` on the four that must equal the
@@ -322,8 +326,7 @@ fn sink_key(name: &str) -> String {
     format!("{prefix}{name}")
 }
 
-fn sink_json(level: usize, sink: &ExportStats) -> String {
-    let mut out = Object::new(level);
+fn write_sink(out: &mut Object<'_>, sink: &ExportStats) {
     for (key, value) in sink.counters() {
         out.add(sink_key(key), value);
     }
@@ -335,52 +338,106 @@ fn sink_json(level: usize, sink: &ExportStats) -> String {
         "movement_first_error",
         json_option(sink.movement_first_error.as_deref()),
     );
-    out.render()
 }
 
-/// A JSON object whose members are rendered as they are added, one per line
-/// at `level + 1` (two spaces a level); `"key": value`, the separator the
-/// integration tests search for.
-struct Object {
+/// A JSON object written straight into the caller's buffer, one member per
+/// line at `level + 1` (two spaces a level); `"key": value`, the separator the
+/// integration tests search for. Nothing is rendered into a temporary string
+/// and re-copied: a nested object or array writes in place.
+struct Object<'a> {
+    out: &'a mut String,
     level: usize,
-    members: Vec<String>,
+    members: usize,
 }
 
-impl Object {
-    fn new(level: usize) -> Self {
+impl<'a> Object<'a> {
+    /// Open an object at `level`; [`Self::finish`] closes it.
+    fn begin(out: &'a mut String, level: usize) -> Self {
+        out.push('{');
         Self {
+            out,
             level,
-            members: Vec::new(),
+            members: 0,
         }
+    }
+
+    /// The separator, indentation and `"key": ` of the next member.
+    fn key(&mut self, key: impl Display) {
+        self.out
+            .push_str(if self.members == 0 { "\n" } else { ",\n" });
+        push_indent(self.out, self.level + 1);
+        let _ = write!(self.out, "\"{key}\": ");
+        self.members += 1;
     }
 
     /// `value` must already be JSON: numbers and bools print as themselves.
     fn add(&mut self, key: impl Display, value: impl Display) -> &mut Self {
-        let indent = "  ".repeat(self.level + 1);
-        self.members.push(format!("{indent}\"{key}\": {value}"));
+        self.key(key);
+        let _ = write!(self.out, "{value}");
         self
     }
 
-    fn render(&self) -> String {
-        format!(
-            "{{\n{}\n{}}}",
-            self.members.join(",\n"),
-            "  ".repeat(self.level)
-        )
+    /// A nested object member, filled by `fill`.
+    fn object(&mut self, key: impl Display, fill: impl FnOnce(&mut Object<'_>)) -> &mut Self {
+        self.key(key);
+        let mut inner = Object::begin(self.out, self.level + 1);
+        fill(&mut inner);
+        inner.finish();
+        self
+    }
+
+    /// An array member: `write` renders each item, given the indentation
+    /// level its own members would use as an object.
+    fn array<T>(
+        &mut self,
+        key: impl Display,
+        items: impl IntoIterator<Item = T>,
+        write: impl FnMut(&mut String, usize, T),
+    ) -> &mut Self {
+        self.key(key);
+        write_array(self.out, self.level + 1, items, write);
+        self
+    }
+
+    fn finish(self) {
+        // An empty object keeps the blank line the buffered writer left.
+        if self.members == 0 {
+            self.out.push('\n');
+        }
+        self.out.push('\n');
+        push_indent(self.out, self.level);
+        self.out.push('}');
     }
 }
 
-/// A JSON array of already-rendered items, one per line; `[]` when empty.
-fn array(level: usize, items: Vec<String>) -> String {
-    if items.is_empty() {
-        return "[]".to_owned();
+fn push_indent(out: &mut String, level: usize) {
+    for _ in 0..level {
+        out.push_str("  ");
     }
-    let indent = "  ".repeat(level + 1);
-    let items: Vec<String> = items
-        .into_iter()
-        .map(|item| indent.clone() + &item)
-        .collect();
-    format!("[\n{}\n{}]", items.join(",\n"), "  ".repeat(level))
+}
+
+/// A JSON array of items rendered by `write`, one per line; `[]` when empty.
+/// The array sits at `level`, its items one level in.
+fn write_array<T>(
+    out: &mut String,
+    level: usize,
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(&mut String, usize, T),
+) {
+    let mut any = false;
+    for item in items {
+        out.push_str(if any { ",\n" } else { "[\n" });
+        any = true;
+        push_indent(out, level + 1);
+        write(out, level + 1, item);
+    }
+    if any {
+        out.push('\n');
+        push_indent(out, level);
+        out.push(']');
+    } else {
+        out.push_str("[]");
+    }
 }
 
 fn json_option(value: Option<&str>) -> String {
@@ -398,25 +455,10 @@ fn json_f32(value: f32) -> String {
     }
 }
 
-/// JSON-escape a string: only what RFC 8259 requires (`"`, `\`, U+0000..U+001F);
-/// everything else passes through into the UTF-8 manifest. That holds for the
-/// UTF-16 game-specific blob too: `BitReader::read_fstring` decodes with the
-/// strict `String::from_utf16`, so no unpaired surrogate reaches this function.
+/// [`push_json_string`] into a fresh string.
 fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < '\x20' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
+    push_json_string(&mut out, s);
     out
 }
 
@@ -426,6 +468,21 @@ mod tests {
 
     use super::*;
     use vrf_decode::{DecodeErrorKind, FieldType};
+
+    /// `write_quality` as the standalone level-1 object it nests as.
+    fn quality_json(quality: &ManifestQuality<'_>) -> String {
+        let mut text = String::new();
+        let mut object = Object::begin(&mut text, 1);
+        write_quality(&mut object, quality);
+        object.finish();
+        text
+    }
+
+    fn player_json(guid: u32, id: &PlayerIdentity) -> String {
+        let mut text = String::new();
+        write_player(&mut text, guid, id);
+        text
+    }
 
     /// Every scalar member of `quality`, both passes included, against the
     /// values the test put in: each counter of both passes' `NetStats` and
@@ -642,13 +699,35 @@ mod tests {
 
     #[test]
     fn objects_and_arrays_render_one_member_per_line() {
-        let mut object = Object::new(1);
+        let mut text = String::new();
+        let mut object = Object::begin(&mut text, 1);
         object
-            .add("empty", array(2, Vec::new()))
-            .add("pair", array(2, vec!["1".into(), "2".into()]));
+            .array("empty", Vec::<&str>::new(), |_, _, _| {})
+            .array("pair", ["1", "2"], |out, _, item| out.push_str(item));
+        object.finish();
         assert_eq!(
-            object.render(),
+            text,
             "{\n    \"empty\": [],\n    \"pair\": [\n      1,\n      2\n    ]\n  }"
+        );
+    }
+
+    /// A nested object closes at its own indentation and an empty one keeps
+    /// the blank line the buffered writer produced.
+    #[test]
+    fn nested_objects_close_at_their_own_level() {
+        let mut text = String::new();
+        let mut doc = Object::begin(&mut text, 0);
+        doc.object("a", |a| {
+            a.add("x", 1).object("b", |b| {
+                b.add("y", 2);
+            });
+        })
+        .object("empty", |_| {})
+        .add("z", 3);
+        doc.finish();
+        assert_eq!(
+            text,
+            "{\n  \"a\": {\n    \"x\": 1,\n    \"b\": {\n      \"y\": 2\n    }\n  },\n  \"empty\": {\n\n  },\n  \"z\": 3\n}"
         );
     }
 }

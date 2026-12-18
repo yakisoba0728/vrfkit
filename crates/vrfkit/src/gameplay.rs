@@ -316,10 +316,10 @@ pub fn round_phase_event(field: &FieldRecord) -> Result<Option<GameplayEvent<'_>
         return Err(GameplayError::PhaseIdentity);
     }
     let value = field
-        .value_i64
+        .value_i64()
         .and_then(|value| u8::try_from(value).ok())
         .ok_or(GameplayError::PhaseValue)?;
-    if field.value_f64.is_some() || field.value_bool.is_some() || field.value_str.is_some() {
+    if field.value_f64().is_some() || field.value_bool().is_some() || field.value_str().is_some() {
         return Err(GameplayError::PhaseValue);
     }
     if field.bit_count != 8 || field.raw_bits.as_deref() != Some(&[value][..]) {

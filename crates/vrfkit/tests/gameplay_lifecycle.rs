@@ -1,7 +1,7 @@
 //! Public-API regressions for retired versus concurrently written identity evidence.
 
 use vrfkit::gameplay::{ActorReference, IdentityResolution, MainIdentityTimeline};
-use vrfkit::{ActorRecord, FieldRecord};
+use vrfkit::{ActorRecord, FieldRecord, FieldValue};
 
 const OLD_STATE: u32 = 12;
 const NEW_STATE: u32 = 19;
@@ -31,10 +31,7 @@ fn declaration(packet: u32, state: u32) -> FieldRecord {
         compatible_checksum: Some(1_413_303_948),
         bit_count: 8,
         raw_bits: Some(vec![BODY as u8 * 2].into()),
-        value_i64: Some(i64::from(BODY)),
-        value_f64: None,
-        value_bool: None,
-        value_str: None,
+        value: FieldValue::I64(i64::from(BODY)),
     }
 }
 

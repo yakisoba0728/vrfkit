@@ -15,7 +15,7 @@ macro_rules! columns {
     (
         $(#[$doc:meta])* $vis:vis fn $schema:ident;
         #[cfg($cfg:meta)] $row:ident {
-            $($name:ident $(?: $opt:ident)? $(: $kind:ident)? $(($($size:literal),*))?,)+
+            $($name:ident $(?: $opt:ident)? $(: $kind:ident)? $(($($size:literal),*))? $(=> $get:expr)?,)+
         }
     ) => {
         $(#[$doc])*
@@ -32,7 +32,7 @@ macro_rules! columns {
             pub(crate) fn columns<'a>(
                 rows: impl ExactSizeIterator<Item = &'a Self> + Clone,
             ) -> Vec<arrow_array::ArrayRef> {
-                vec![$(column!(rows $name $(@opt $opt)? $(@kind $kind)? $(($($size),*))?)),+]
+                vec![$(column!(rows $name $(@opt $opt)? $(@kind $kind)? $(($($size),*))? $(@get $get)?)),+]
             }
         }
     };
@@ -64,6 +64,19 @@ macro_rules! column {
     (@prim f32) => { arrow_array::types::Float32Type };
     (@prim f64) => { arrow_array::types::Float64Type };
     (@array $array:expr) => { Arc::new($array) as arrow_array::ArrayRef };
+    // A column read through a closure, for a value the row stores in another
+    // shape (the typed value is one enum, not four options).
+    ($rows:ident $name:ident @opt bool @get $get:expr) => {
+        column!(@array arrow_array::BooleanArray::from_iter($rows.clone().map($get)))
+    };
+    ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal) @get $get:expr) => {
+        column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes))
+    };
+    ($rows:ident $name:ident @opt $prim:ident @get $get:expr) => {
+        column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter(
+            $rows.clone().map($get),
+        ))
+    };
     // Every bool form reaches the same builder through arrow's `BooleanAdapter`.
     ($rows:ident $name:ident $(@opt)? $(@kind)? bool) => {
         column!(@array arrow_array::BooleanArray::from_iter($rows.clone().map(|r| r.$name)))
@@ -289,11 +302,11 @@ columns! {
         compatible_checksum?: u32,
         bit_count: u32,
         raw_bits?: bytes,
-        value_i64?: i64,
-        value_f64?: f64,
-        value_bool?: bool,
+        value_i64?: i64 => |r| r.value_i64(),
+        value_f64?: f64 => |r| r.value_f64(),
+        value_bool?: bool => |r| r.value_bool(),
         // A dictionary although the most varied string: enum strings and JSON repeat.
-        value_str?: dict(2048, 32),
+        value_str?: dict(2048, 32) => |r| r.value_str(),
     }
 }
 
