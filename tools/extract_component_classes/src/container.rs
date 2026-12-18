@@ -357,7 +357,9 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.read_chunk(&mut f, 0, u64::MAX)
         }));
-        let error = result.expect("the panic must not escape read_chunk").unwrap_err();
+        let error = result
+            .expect("the panic must not escape read_chunk")
+            .unwrap_err();
         assert!(error.0.contains("Oodle"), "{error}");
     }
 
@@ -375,7 +377,10 @@ mod tests {
             guard_codec::<()>(|| std::panic::panic_any(7_u32)).unwrap_err(),
             "decoder panicked: non-string panic payload"
         );
-        assert_eq!(guard_codec(|| Err::<(), _>("rejected".into())).unwrap_err(), "rejected");
+        assert_eq!(
+            guard_codec(|| Err::<(), _>("rejected".into())).unwrap_err(),
+            "rejected"
+        );
         assert_eq!(guard_codec(|| Ok(5_u8)), Ok(5));
     }
 }

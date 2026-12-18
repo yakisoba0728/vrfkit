@@ -294,6 +294,8 @@ fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
         out.resize(size, 0);
         return Ok(());
     }
+    // The old buffer goes first: holding both would put two chunks resident.
+    *out = Vec::new();
     let mut probe = Vec::<u8>::new();
     probe.try_reserve_exact(size).map_err(|_| {
         ContainerError::OodleDecompression(format!(

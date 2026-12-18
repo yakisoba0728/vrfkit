@@ -400,7 +400,8 @@ mod tests {
     use super::*;
     use crate::bunch::RawBunchHeader;
     use crate::test_bits::{
-        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, write_bunch, write_bunch_header,
+        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, write_bunch,
+        write_bunch_header,
     };
 
     #[test]
@@ -797,7 +798,11 @@ mod tests {
         for claim in [2 * 1024 * 1024, 40] {
             let mut bits = BitWriter::new();
             bits.bit(false).bit(false).bit(true); // control, paused, reliable
-            bits.int_packed(9).bit(false).bit(false).bit(false).bit(false);
+            bits.int_packed(9)
+                .bit(false)
+                .bit(false)
+                .bit(false)
+                .bit(false);
             bits.bit(false); // not a hardcoded name
             bits.i32(claim).bytes(b"ab");
             let packet = build_packet(&bits);
@@ -834,13 +839,21 @@ mod tests {
         let (mut tracked, mut untracked) = (RawPacketReader::new(), RawPacketReader::new());
         let (mut a, mut b) = (Vec::new(), Vec::new());
         let ra = tracked.read_packet(&packet, 4, |h, _| a.push((record(h), h.has_partial_error)));
-        let rb = untracked.read_packet_untracked(&packet, 4, |h, _| {
-            b.push((record(h), h.has_partial_error))
-        });
+        let rb = untracked
+            .read_packet_untracked(&packet, 4, |h, _| b.push((record(h), h.has_partial_error)));
         assert_eq!(a.len(), 5);
-        assert_eq!(a.iter().map(|x| x.0).collect::<Vec<_>>(), b.iter().map(|x| x.0).collect::<Vec<_>>());
-        assert_eq!((ra.bunch_count, ra.is_malformed), (rb.bunch_count, rb.is_malformed));
-        assert!(ra.partial_error_count > 0 && a.iter().any(|x| x.1), "the tracker saw the overlap");
+        assert_eq!(
+            a.iter().map(|x| x.0).collect::<Vec<_>>(),
+            b.iter().map(|x| x.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (ra.bunch_count, ra.is_malformed),
+            (rb.bunch_count, rb.is_malformed)
+        );
+        assert!(
+            ra.partial_error_count > 0 && a.iter().any(|x| x.1),
+            "the tracker saw the overlap"
+        );
         assert_eq!(rb.partial_error_count, 0);
         assert!(b.iter().all(|x| !x.1));
         assert!(untracked.partial_bunches.is_empty());

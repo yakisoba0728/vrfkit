@@ -203,7 +203,6 @@ fn walk_chunks(
 ) -> Result<u64, CliError> {
     let mut unknown = 0;
     let mut payload = Vec::new();
-    let mut plain = Vec::new();
     while let Some((kind, size)) = main.next_header()? {
         if let (
             Prefetched::Inline {
@@ -214,6 +213,9 @@ fn walk_chunks(
         ) = (&replay_data, kind)
         {
             main.read_payload(size, &mut payload)?;
+            // A buffer per chunk, not one kept: a retained one stays as large as
+            // the largest chunk while a smaller one is handled.
+            let mut plain = Vec::new();
             let unread =
                 decompress_replay_data_into(&payload, *compressed, *encrypted, &mut plain)?;
             on_chunk(Chunk::ReplayData(&plain, unread))?;

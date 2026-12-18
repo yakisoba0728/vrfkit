@@ -125,7 +125,10 @@ mod tests {
     fn dense_and_overflow_indices_behave_alike() {
         for index in [0, 7, DENSE_CHANNELS - 1, DENSE_CHANNELS, 4_000, u32::MAX] {
             let mut map = ChannelMap::<u32>::default();
-            assert_eq!((map.get(index), map.len(), map.contains_key(index)), (None, 0, false));
+            assert_eq!(
+                (map.get(index), map.len(), map.contains_key(index)),
+                (None, 0, false)
+            );
             assert_eq!(map.remove(index), None);
             assert_eq!(map.insert(index, 5), None);
             assert_eq!(map.insert(index, 6), Some(5));

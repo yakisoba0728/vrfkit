@@ -35,8 +35,6 @@
 
 #![forbid(unsafe_code)]
 
-mod error;
-pub mod record;
 #[cfg(any(
     feature = "fields",
     feature = "actors",
@@ -45,6 +43,8 @@ pub mod record;
     feature = "checkpoint-context"
 ))]
 mod dictionary;
+mod error;
+pub mod record;
 #[cfg(feature = "parquet")]
 pub mod schema;
 #[cfg(feature = "parquet")]

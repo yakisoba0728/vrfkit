@@ -507,7 +507,13 @@ fn a_tiny_archive_declaring_the_maximum_output_is_refused_before_allocation() {
 #[test]
 fn an_archive_opening_with_an_invalid_block_header_is_refused_before_allocation() {
     let mut out = Vec::new();
-    for (b1, b2) in [(0x00, 0x06), (0x4D, 0x06), (0x5C, 0x06), (0x4C, 0x00), (0x4C, 0x07)] {
+    for (b1, b2) in [
+        (0x00, 0x06),
+        (0x4D, 0x06),
+        (0x5C, 0x06),
+        (0x4C, 0x00),
+        (0x4C, 0x07),
+    ] {
         let mut body = vec![0; 2048];
         body[..2].copy_from_slice(&[b1, b2]);
         let archive = archive_claiming(256 * 1024 * 1024, &body);
@@ -549,7 +555,11 @@ fn decompress_into_reuses_and_bounds_the_callers_buffer() {
             0
         );
         assert_eq!(out, [1, 2, 3, 4, 5]);
-        assert_eq!(out.capacity(), capacity, "the buffer is reused, not replaced");
+        assert_eq!(
+            out.capacity(),
+            capacity,
+            "the buffer is reused, not replaced"
+        );
     }
 
     let bad = replay_data(archive.len() as i32, 6, &archive);

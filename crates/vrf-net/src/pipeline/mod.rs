@@ -22,11 +22,11 @@ mod spawn;
 use vrf_bitio::BitReader;
 use vrf_transform::TransformVersion;
 
-use crate::channel_map::ChannelMap;
 use crate::bunch::{
     PartialBunchAccumulator, PartialDiscardCause, PartialResourceLimit, PreservedPartial,
     RawBunchHeader,
 };
+use crate::channel_map::ChannelMap;
 use crate::content::ContentBlockHeader;
 use crate::error::{PartialSequenceKind, Result};
 use crate::field::FieldSink;
@@ -470,56 +470,58 @@ impl ReplicationReader {
         };
         let mut bunch_index_in_packet: u32 = 0;
 
-        let result = packet_reader.read_packet_untracked(packet_data, packet_id, |header, payload| {
-            stage.stats.bunches += 1;
+        let result =
+            packet_reader.read_packet_untracked(packet_data, packet_id, |header, payload| {
+                stage.stats.bunches += 1;
 
-            // The global and in-packet indexes are the values *before* the
-            // increment, the per-channel one the value *after*.
-            let (global_index, index_in_packet) = (*global_bunch_index, bunch_index_in_packet);
-            *global_bunch_index += 1;
-            bunch_index_in_packet += 1;
-            if header.has_channel_limit_error
-                || (!stage.channels.contains_key(header.ch_index)
-                    && stage.channels.len() >= MAX_ACTIVE_CHANNELS)
-            {
-                stage.stats.channel_state_limit_failures += 1;
-                if header.b_partial {
-                    // Attempted, then refused: counted here because this
-                    // return skips `process_bunch`, which counts the rest.
-                    stage.stats.partial_bunches += 1;
-                    let bit_count = payload.bits_remaining() as usize;
-                    let staged = stage_fragment(payload.clone(), fragment_stage);
-                    let reason = PartialPayloadReason::ChannelStateLimit;
-                    let row = RejectedPartialFragment::current(header, reason, bit_count, staged);
-                    sink.on_rejected_partial(row);
+                // The global and in-packet indexes are the values *before* the
+                // increment, the per-channel one the value *after*.
+                let (global_index, index_in_packet) = (*global_bunch_index, bunch_index_in_packet);
+                *global_bunch_index += 1;
+                bunch_index_in_packet += 1;
+                if header.has_channel_limit_error
+                    || (!stage.channels.contains_key(header.ch_index)
+                        && stage.channels.len() >= MAX_ACTIVE_CHANNELS)
+                {
+                    stage.stats.channel_state_limit_failures += 1;
+                    if header.b_partial {
+                        // Attempted, then refused: counted here because this
+                        // return skips `process_bunch`, which counts the rest.
+                        stage.stats.partial_bunches += 1;
+                        let bit_count = payload.bits_remaining() as usize;
+                        let staged = stage_fragment(payload.clone(), fragment_stage);
+                        let reason = PartialPayloadReason::ChannelStateLimit;
+                        let row =
+                            RejectedPartialFragment::current(header, reason, bit_count, staged);
+                        sink.on_rejected_partial(row);
+                    }
+                    // Retired before the close, so an open+close bunch closes
+                    // nothing it did not open.
+                    Self::abandon_bunch(header, &mut payload.clone(), &mut stage);
+                    if header.b_close {
+                        Self::close_channel(header, &mut stage, accumulator, sink);
+                    }
+                    return;
                 }
-                // Retired before the close, so an open+close bunch closes
-                // nothing it did not open.
-                Self::abandon_bunch(header, &mut payload.clone(), &mut stage);
-                if header.b_close {
-                    Self::close_channel(header, &mut stage, accumulator, sink);
-                }
-                return;
-            }
-            let slot = stage.channels.get_or_insert_default(header.ch_index);
-            slot.bunch_count += 1;
-            let ids = BunchIds {
-                packet_id,
-                bunch_index_in_packet: index_in_packet,
-                global_bunch_index: global_index,
-                channel_bunch_index: slot.bunch_count,
-            };
+                let slot = stage.channels.get_or_insert_default(header.ch_index);
+                slot.bunch_count += 1;
+                let ids = BunchIds {
+                    packet_id,
+                    bunch_index_in_packet: index_in_packet,
+                    global_bunch_index: global_index,
+                    channel_bunch_index: slot.bunch_count,
+                };
 
-            Self::process_bunch(
-                header,
-                payload,
-                &mut stage,
-                accumulator,
-                fragment_stage,
-                sink,
-                ids,
-            );
-        });
+                Self::process_bunch(
+                    header,
+                    payload,
+                    &mut stage,
+                    accumulator,
+                    fragment_stage,
+                    sink,
+                    ids,
+                );
+            });
 
         if result.is_malformed {
             stage.stats.malformed_packets += 1;
@@ -2360,7 +2362,10 @@ mod tests {
             .insert(9, "/Game/Default__Archetype_C".into());
         reader.process_packet(&build_packet(&both), 0, &mut sink);
 
-        let state = reader.channels.get(2).unwrap()
+        let state = reader
+            .channels
+            .get(2)
+            .unwrap()
             .state
             .as_ref()
             .expect("channel 2 opened");

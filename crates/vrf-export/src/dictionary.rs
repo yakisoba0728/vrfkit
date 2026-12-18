@@ -90,7 +90,10 @@ impl<'a> Dictionary<'a> {
         let expected = distinct.min(rows);
         Self {
             keys: PrimitiveBuilder::with_capacity(rows),
-            values: StringBuilder::with_capacity(expected, expected.saturating_mul(bytes_per_value)),
+            values: StringBuilder::with_capacity(
+                expected,
+                expected.saturating_mul(bytes_per_value),
+            ),
             by_text: FxMap::with_capacity_and_hasher(expected, BuildHasherDefault::default()),
         }
     }
@@ -187,8 +190,8 @@ mod tests {
 
     /// What arrow's own builder makes of `values`, the reference every case
     /// below must equal in keys, dictionary and nulls.
-    fn reference<'a>(
-        values: &[Option<&'a str>],
+    fn reference(
+        values: &[Option<&str>],
         distinct: usize,
         bytes: usize,
     ) -> DictionaryArray<Int32Type> {
@@ -243,7 +246,10 @@ mod tests {
             let texts: Vec<Option<&str>> = values.iter().map(|v| Some(v.as_ref())).collect();
             let expected = reference(&texts, 256, 20);
             assert_same(&dict_interned(values.iter(), 256, 20), &expected);
-            assert_same(&dict_interned_opt(values.iter().map(Some), 256, 20), &expected);
+            assert_same(
+                &dict_interned_opt(values.iter().map(Some), 256, 20),
+                &expected,
+            );
             assert_same(&dict_strs(texts.iter().copied(), 256, 20), &expected);
         }
     }
@@ -260,13 +266,25 @@ mod tests {
         let rows: Vec<Vec<Option<&Arc<str>>>> = vec![
             vec![None],
             vec![None, None, None],
-            vec![None, Some(&a), None, Some(&b), Some(&b), None, Some(&a_again), None],
+            vec![
+                None,
+                Some(&a),
+                None,
+                Some(&b),
+                Some(&b),
+                None,
+                Some(&a_again),
+                None,
+            ],
             vec![Some(&b), Some(&a), None],
         ];
         for values in rows {
             let texts: Vec<Option<&str>> = values.iter().map(|v| v.map(|s| s.as_ref())).collect();
             let expected = reference(&texts, 128, 30);
-            assert_same(&dict_interned_opt(values.iter().copied(), 128, 30), &expected);
+            assert_same(
+                &dict_interned_opt(values.iter().copied(), 128, 30),
+                &expected,
+            );
             assert_same(&dict_strs(texts.iter().copied(), 128, 30), &expected);
         }
     }
@@ -279,7 +297,12 @@ mod tests {
             &[Some("")],
             &[None, Some("b"), None, Some("a"), Some("b"), Some("")],
             &[None],
-            &[Some("a\0b"), Some("\u{03bb}"), Some("\u{03bb}"), Some("a\0b")],
+            &[
+                Some("a\0b"),
+                Some("\u{03bb}"),
+                Some("\u{03bb}"),
+                Some("a\0b"),
+            ],
         ];
         for column in columns {
             let expected = reference(column, 8, 4);
@@ -295,6 +318,9 @@ mod tests {
     fn a_dictionary_larger_than_its_hint_still_matches() {
         let texts: Vec<String> = (0..3000).map(|i| format!("value-{}", i % 2500)).collect();
         let refs: Vec<Option<&str>> = texts.iter().map(|t| Some(t.as_str())).collect();
-        assert_same(&dict_strs(refs.iter().copied(), 16, 1), &reference(&refs, 16, 1));
+        assert_same(
+            &dict_strs(refs.iter().copied(), 16, 1),
+            &reference(&refs, 16, 1),
+        );
     }
 }

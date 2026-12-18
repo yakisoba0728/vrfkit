@@ -232,14 +232,10 @@ fn process_chunk<W: Write + Send>(
     stats.net_guid_rows_written += net_guids.len() as u64;
     writers
         .net_guids
-        .push_batch(
-            net_guids
-                .iter()
-                .map(|entry| CheckpointNetGuidRecord {
-                    checkpoint: checkpoint.clone(),
-                    net_guid: net_guid_record(entry),
-                }),
-        )?;
+        .push_batch(net_guids.iter().map(|entry| CheckpointNetGuidRecord {
+            checkpoint: checkpoint.clone(),
+            net_guid: net_guid_record(entry),
+        }))?;
 
     stats.chunks += 1;
     stats.guid_entries += u64::from(tables.guid_count);
