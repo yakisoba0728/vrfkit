@@ -132,7 +132,7 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
     sink.on_actor_open(&state);
     // The row already exists (its bunch counter was bumped): `entry`, since an
     // `insert` would reset it.
-    let slot = channels.entry(ch_index).or_default();
+    let slot = channels.get_or_insert_default(ch_index);
     // A reopen over a live actor stands and is counted, with no close
     // fabricated (see `NetStats::channel_reopens_while_open`).
     if slot.state.as_ref().is_some_and(|s| s.is_open) {
@@ -151,7 +151,7 @@ pub(super) fn handle_channel_close<S: ReplicationSink + ?Sized>(
     sink: &mut S,
 ) {
     let Some(ch) = channels
-        .get_mut(&header.ch_index)
+        .get_mut(header.ch_index)
         .and_then(|s| s.state.as_mut())
     else {
         return;

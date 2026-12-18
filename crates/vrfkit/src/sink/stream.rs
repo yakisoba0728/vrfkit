@@ -247,7 +247,6 @@ fn movement_record(mv: vrf_movement::MovementMove, time_ms: u32, packet_id: u32)
         vel_z: mv.vel_z as f32,
         timestamp: mv.timestamp,
         movement_state: mv.movement_state,
-        // mode_flags duplicates movement_state in the decoder's wire reading.
         move_type: mv.move_type,
     }
 }

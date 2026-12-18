@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bunch;
+mod channel_map;
 pub mod content;
 pub mod error;
 pub mod field;
@@ -66,6 +67,9 @@ mod test_bits {
         pub b_partial: bool,
         pub b_partial_initial: bool,
         pub b_partial_final: bool,
+        /// Write the channel FName as this string and number 0 (a name that is
+        /// not hardcoded) instead of hardcoded index 1.
+        pub spelled_name: Option<&'static str>,
     }
 
     /// Append one bunch header declaring `payload_bit_count` bits, in
@@ -93,7 +97,16 @@ mod test_bits {
             bits.bit(spec.b_partial_initial).bit(spec.b_partial_final);
         }
         if !spec.unreliable || spec.b_open {
-            bits.bit(true).int_packed(1);
+            match spec.spelled_name {
+                None => {
+                    bits.bit(true).int_packed(1);
+                }
+                Some(name) => {
+                    let mut raw = Vec::new();
+                    vrf_testkit::add_fstring(&mut raw, name);
+                    bits.bit(false).bytes(&raw).i32(0);
+                }
+            }
         }
         bits.serialized_int(payload_bit_count, MAX_PACKET_SIZE_BITS);
     }

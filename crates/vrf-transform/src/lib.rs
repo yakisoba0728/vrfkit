@@ -117,7 +117,8 @@ pub fn transform_in_place<T: SeededTransform>(
         offset += 8;
         left -= 64;
     }
-    while left > 31 {
+    // At most one: the 64-bit loop leaves fewer than 64 bits.
+    if left > 31 {
         let value = T::word32(helpers::read_u32(buf, offset), state);
         helpers::write_u32(buf, offset, value);
         stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);

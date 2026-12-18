@@ -336,8 +336,10 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read Unreal's `SerializeIntPacked`: per byte, 7 payload bits above a
-    /// continuation bit, chunks little-endian. A byte loop: callers classify
-    /// malformed blocks by its `requested: 8` EOF. The fifth chunk's overflow
+    /// continuation bit, chunks little-endian. One register load when the
+    /// window holds all five possible bytes, a byte loop otherwise, with the
+    /// same value, error and final position either way; callers classify
+    /// malformed blocks by the byte loop's `requested: 8` EOF. The fifth chunk's overflow
     /// check (unchecked, `16u32 << 28 == 0` is `Ok(0)`, every property loop's
     /// terminator) is peeled out of the loop after the continuation test, so a
     /// runaway wins (docs/PERFORMANCE_NOTES.md#read_int_packed-peeling-the-overflow-check).
@@ -608,8 +610,17 @@ impl<'a> BitReader<'a> {
             // The mask zero-fills the padding; `tail.len()` is
             // `ceil(leftover / 8)`, so nothing past `byte_count` is written.
             let leftover = (count % 64) as u32;
-            let next = self.load_u64(byte + 8);
-            let word = ((carry >> off) | (next << (63 - off) << 1)) & mask_u64(leftover);
+            // `carry >> off` holds the first `64 - off` bits; only a tail
+            // reaching past them needs the next word, and then only its low
+            // `off` (at most 7) bits, so the next word's first byte. At
+            // `off == 0` nothing more is ever needed. A byte past the end
+            // reads as the zero the padded word load would give.
+            let mut word = carry >> off;
+            if off != 0 && leftover > 64 - off {
+                let next = u64::from(self.data.get(byte + 8).copied().unwrap_or(0));
+                word |= next << (64 - off);
+            }
+            word &= mask_u64(leftover);
             // A runtime-length memcpy; a shift-and-peel loop measured neutral
             // (docs/PERFORMANCE_NOTES.md#copy_bits_to-the-tail-write-stays-a-memcpy).
             tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);

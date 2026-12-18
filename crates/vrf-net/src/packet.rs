@@ -12,6 +12,12 @@ use crate::types::{ChannelCloseReason, MAX_ACTIVE_CHANNELS, MAX_PACKET_SIZE_BITS
 
 use vrf_schema::FxHashMap;
 
+use crate::channel_map::ChannelMap;
+
+/// Bound on a channel FName's string, when it is not a hardcoded index. The
+/// same bound the container and schema readers put on an FString.
+const MAX_FSTRING_BYTES: i64 = 1024 * 1024;
+
 /// Result of reading one packet.
 ///
 /// [`crate::ReplicationReader`] reads only `is_malformed`; the rest is for
@@ -51,7 +57,7 @@ struct PartialState {
 /// that count would be a permanent 0.
 pub struct RawPacketReader {
     partial_bunches: FxHashMap<u32, PartialState>,
-    in_reliable_sequence: FxHashMap<u32, i32>,
+    in_reliable_sequence: ChannelMap<i32>,
     max_channels: usize,
 }
 
@@ -65,7 +71,7 @@ impl RawPacketReader {
     pub(crate) fn with_max_channels(max_channels: usize) -> Self {
         Self {
             partial_bunches: FxHashMap::default(),
-            in_reliable_sequence: FxHashMap::default(),
+            in_reliable_sequence: ChannelMap::default(),
             max_channels,
         }
     }
@@ -73,6 +79,36 @@ impl RawPacketReader {
     /// Parse all bunches from one packet's bytes, handing `callback` each
     /// parsed header and an owned sub-reader over exactly its payload bits.
     pub fn read_packet<F>(
+        &mut self,
+        packet_data: &[u8],
+        packet_id: i32,
+        callback: F,
+    ) -> PacketReadResult
+    where
+        F: FnMut(&mut RawBunchHeader, BitReader<'_>),
+    {
+        self.read_packet_impl::<true, F>(packet_data, packet_id, callback)
+    }
+
+    /// [`Self::read_packet`] without the advisory partial tracker: the
+    /// pipeline's accumulator is the one reassembly authority and discards the
+    /// tracker's verdicts (`has_partial_error`, `is_partial_completed`,
+    /// `partial_error_count`), so [`crate::ReplicationReader`] does not pay for
+    /// them. Everything else, the reliable sequence and the channel limits
+    /// included, is the same.
+    pub(crate) fn read_packet_untracked<F>(
+        &mut self,
+        packet_data: &[u8],
+        packet_id: i32,
+        callback: F,
+    ) -> PacketReadResult
+    where
+        F: FnMut(&mut RawBunchHeader, BitReader<'_>),
+    {
+        self.read_packet_impl::<false, F>(packet_data, packet_id, callback)
+    }
+
+    fn read_packet_impl<const TRACK_PARTIALS: bool, F>(
         &mut self,
         packet_data: &[u8],
         packet_id: i32,
@@ -123,7 +159,7 @@ impl RawPacketReader {
                 return result;
             }
 
-            if !header.has_channel_limit_error {
+            if TRACK_PARTIALS && !header.has_channel_limit_error {
                 self.track_partial_bunch(&mut header, &mut result.partial_error_count);
             }
 
@@ -163,7 +199,8 @@ impl RawPacketReader {
     /// |   bPartialInitial  : 1 bit                                   |
     /// |   bPartialFinal    : 1 bit                                   |
     /// | [if bReliable || bOpen]                                      |
-    /// |   ChName           : FName (1 bit isHardcoded + IntPacked)   |
+    /// |   ChName           : FName (1 bit isHardcoded; IntPacked,    |
+    /// |                      else FString + i32)                     |
     /// | PayloadBitCount    : SerializedInt(16384)                    |
     /// +--------------------------------------------------------------+
     /// ```
@@ -196,20 +233,7 @@ impl RawPacketReader {
         header.b_has_must_be_mapped_guids = reader.read_bit()?;
         header.b_partial = reader.read_bit()?;
 
-        if header.b_reliable {
-            // No wrap rule is established: overflow refuses the bunch rather
-            // than panicking (debug) or inventing a wrapped sequence (release).
-            header.ch_sequence = match self.in_reliable_sequence.get(&header.ch_index).copied() {
-                Some(previous) => match previous.checked_add(1) {
-                    Some(next) => next,
-                    None => {
-                        header.has_channel_limit_error = true;
-                        previous
-                    }
-                },
-                None => 1,
-            };
-        } else if header.b_partial {
+        if !header.b_reliable && header.b_partial {
             header.ch_sequence = header.packet_id;
         }
 
@@ -222,27 +246,55 @@ impl RawPacketReader {
             header.b_partial_final = reader.read_bit()?;
         }
 
-        // Channel FName, present when reliable or opening: read, not needed.
+        // Channel FName, present when reliable or opening: read to move past
+        // it, not needed. `FNetBitReader::SerializeName`: a hardcoded name is
+        // an `IntPacked` index; any other is an FString and an `i32` number.
         if header.b_reliable || header.b_open {
-            let _is_hardcoded = reader.read_bit()?;
-            let _name_index = reader.read_int_packed()?;
+            if reader.read_bit()? {
+                reader.read_int_packed()?;
+            } else {
+                reader.read_fstring(MAX_FSTRING_BYTES)?;
+                reader.read_i32()?;
+            }
         }
 
         header.payload_bit_count = reader.read_serialized_int(MAX_PACKET_SIZE_BITS)? as i32;
         header.payload_bit_offset = reader.position() as i64;
 
-        if header.b_reliable && !header.has_channel_limit_error {
-            if !self.in_reliable_sequence.contains_key(&header.ch_index)
-                && self.in_reliable_sequence.len() >= self.max_channels
-            {
-                header.has_channel_limit_error = true;
-            } else {
-                self.in_reliable_sequence
-                    .insert(header.ch_index, header.ch_sequence);
-            }
+        if header.b_reliable {
+            self.advance_reliable_sequence(header);
         }
 
         Ok(())
+    }
+
+    /// Number a reliable bunch within its channel: one past the channel's
+    /// previous reliable bunch, 1 for the first. Overflow, and a new channel
+    /// past the table's budget, refuse the bunch (`has_channel_limit_error`)
+    /// rather than panic (debug), invent a wrapped sequence (release) or grow
+    /// the table without bound; neither updates the table. Nothing reads the
+    /// table between the header's first field and here, so one lookup serves
+    /// both the read and the write.
+    fn advance_reliable_sequence(&mut self, header: &mut RawBunchHeader) {
+        if let Some(sequence) = self.in_reliable_sequence.get_mut(header.ch_index) {
+            match sequence.checked_add(1) {
+                Some(next) => {
+                    *sequence = next;
+                    header.ch_sequence = next;
+                }
+                None => {
+                    header.ch_sequence = *sequence;
+                    header.has_channel_limit_error = true;
+                }
+            }
+        } else {
+            header.ch_sequence = 1;
+            if self.in_reliable_sequence.len() >= self.max_channels {
+                header.has_channel_limit_error = true;
+            } else {
+                self.in_reliable_sequence.insert(header.ch_index, 1);
+            }
+        }
     }
 
     /// Track partial bunch state across fragments; advisory, see
@@ -321,7 +373,7 @@ impl RawPacketReader {
 
     fn retire_channel(&mut self, ch_index: u32) {
         self.partial_bunches.remove(&ch_index);
-        self.in_reliable_sequence.remove(&ch_index);
+        self.in_reliable_sequence.remove(ch_index);
     }
 }
 
@@ -348,7 +400,7 @@ mod tests {
     use super::*;
     use crate::bunch::RawBunchHeader;
     use crate::test_bits::{
-        BunchSpec, build_bunch_packet, build_packet, write_bunch, write_bunch_header,
+        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, write_bunch, write_bunch_header,
     };
 
     #[test]
@@ -649,7 +701,7 @@ mod tests {
 
         assert_eq!(result.channel_limit_count, 1);
         assert!(headers[0].has_channel_limit_error);
-        assert_eq!(reader.in_reliable_sequence.get(&2), Some(&i32::MAX));
+        assert_eq!(reader.in_reliable_sequence.get(2), Some(&i32::MAX));
     }
 
     #[test]
@@ -714,6 +766,84 @@ mod tests {
         );
         assert!(headers[0].is_partial_completed, "the partial survives");
         assert_eq!(seen, [0, 1, 2, 3], "the reliable sequence does not restart");
+    }
+
+    /// `FNetBitReader::SerializeName`: a name that is not hardcoded is an
+    /// FString and an `i32`, not an `IntPacked` index. Reading it as one used
+    /// to land the payload size inside the string.
+    #[test]
+    fn a_spelled_out_channel_name_is_read_as_a_string_and_a_number() {
+        let payload = [true, false, true];
+        for spelled in [None, Some("Actor"), Some("")] {
+            let spec = BunchSpec {
+                spelled_name: spelled,
+                ..reliable(9)
+            };
+            let mut reader = RawPacketReader::new();
+            let mut seen = Vec::new();
+            let result = reader.read_packet(&build_bunch_packet(&spec, &payload), 0, |h, p| {
+                seen.push((h.ch_index, h.payload_bit_count, p.bits_remaining()));
+            });
+            assert!(!result.is_malformed, "{spelled:?}");
+            assert_eq!(seen, [(9, 3, 3)], "{spelled:?}");
+        }
+    }
+
+    /// A spelled-out name that does not read fails the bunch header, so the
+    /// packet is malformed instead of the remainder being misread.
+    #[test]
+    fn an_unreadable_spelled_out_channel_name_fails_the_bunch_header() {
+        // A string claiming 2 MiB (past the 1 MiB bound), and one cut short.
+        for claim in [2 * 1024 * 1024, 40] {
+            let mut bits = BitWriter::new();
+            bits.bit(false).bit(false).bit(true); // control, paused, reliable
+            bits.int_packed(9).bit(false).bit(false).bit(false).bit(false);
+            bits.bit(false); // not a hardcoded name
+            bits.i32(claim).bytes(b"ab");
+            let packet = build_packet(&bits);
+
+            let mut reader = RawPacketReader::new();
+            let mut called = false;
+            let result = reader.read_packet(&packet, 0, |_, _| called = true);
+            assert!(result.is_malformed, "claim {claim}");
+            assert!(!called);
+        }
+    }
+
+    /// The pipeline's reader skips the advisory tracker and nothing else.
+    #[test]
+    fn the_untracked_read_matches_the_tracked_one_but_for_the_partial_verdicts() {
+        let mut bits = Vec::new();
+        write_bunch(&mut bits, &reliable(2), &[false; 3]);
+        write_bunch(&mut bits, &fragment(2, true, false), &[false; 8]);
+        write_bunch(&mut bits, &fragment(2, true, false), &[false; 8]);
+        write_bunch(&mut bits, &reliable(5), &[]);
+        write_bunch(&mut bits, &fragment(2, false, true), &[false; 4]);
+        let packet = build_packet(&bits);
+        let record = |h: &RawBunchHeader| {
+            (
+                h.ch_index,
+                h.ch_sequence,
+                h.b_partial,
+                h.payload_bit_count,
+                h.payload_bit_offset,
+                h.has_channel_limit_error,
+            )
+        };
+
+        let (mut tracked, mut untracked) = (RawPacketReader::new(), RawPacketReader::new());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let ra = tracked.read_packet(&packet, 4, |h, _| a.push((record(h), h.has_partial_error)));
+        let rb = untracked.read_packet_untracked(&packet, 4, |h, _| {
+            b.push((record(h), h.has_partial_error))
+        });
+        assert_eq!(a.len(), 5);
+        assert_eq!(a.iter().map(|x| x.0).collect::<Vec<_>>(), b.iter().map(|x| x.0).collect::<Vec<_>>());
+        assert_eq!((ra.bunch_count, ra.is_malformed), (rb.bunch_count, rb.is_malformed));
+        assert!(ra.partial_error_count > 0 && a.iter().any(|x| x.1), "the tracker saw the overlap");
+        assert_eq!(rb.partial_error_count, 0);
+        assert!(b.iter().all(|x| !x.1));
+        assert!(untracked.partial_bunches.is_empty());
     }
 
     #[test]
