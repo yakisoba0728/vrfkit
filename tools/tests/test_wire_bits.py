@@ -88,6 +88,22 @@ class ReadTests(unittest.TestCase):
 
 
 class TakeTests(unittest.TestCase):
+    def test_large_byte_windows_keep_their_edges_and_the_following_bits(self):
+        whole = bytes(range(256)) * 257
+        for offset in range(8):
+            for tail in (0, 3):
+                width = len(whole) * 8 + tail
+                expected = whole + (b"\x05" if tail else b"")
+                wire_value = ((int.from_bytes(expected, "little") << offset)
+                              | (0b11101 << (offset + width)) | ((1 << offset) - 1))
+                length = offset + width + 5
+                raw = wire_value.to_bytes((length + 7) // 8, "little")
+                with self.subTest(offset=offset, tail=tail):
+                    bits = wire.Bits(raw, length)
+                    bits.read(offset)
+                    self.assertEqual(bits.take_bytes(width), expected)
+                    self.assertEqual(bits.read(5), 0b11101)
+
     def test_take_returns_a_bounded_reader_and_skips_the_parent(self):
         parent = bits_of((0b1011, 4), (0xAB, 8), (0b1, 1))
         parent.read(4)
@@ -124,6 +140,20 @@ class TakeTests(unittest.TestCase):
 
 
 class PackedTests(unittest.TestCase):
+    def test_an_unaligned_packed_int_ends_at_the_child_window(self):
+        for offset in range(8):
+            with self.subTest(offset=offset):
+                parent = bits_of((0, offset), (0xff, 8), (0x02, 8), (0x7f, 7))
+                parent.read(offset)
+                self.assertEqual(parent.take(16).packed(), 255)
+                self.assertEqual(parent.read(7), 0x7f)
+                parent = bits_of((0, offset), (0xff, 8), (0x02, 8))
+                parent.read(offset)
+                child = parent.take(15)
+                with self.assertRaisesRegex(wire.WireError, "truncated"):
+                    child.packed()
+                self.assertEqual(child.remaining(), 7)
+
     def test_int_packed_round_trips_across_byte_counts(self):
         for value in (0, 1, 127, 128, 16383, 16384, 2**21, 2**28 - 1, 2**28, 2**32 - 1):
             with self.subTest(value=value):

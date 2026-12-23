@@ -780,6 +780,21 @@ class EffectBlobBitLengthTests(unittest.TestCase):
             reader.read_bits(16)
         self.assertEqual(reader.tell(), 12)
 
+    def test_packed_reads_distinguish_a_short_window_from_a_missing_byte(self):
+        # A continuation and its final byte, starting at bit 3.
+        raw = ((0x02ff << 3) | 7).to_bytes(3, "little")
+        reader = bundle._BitReader(raw, 19)
+        reader.skip_bits(3)
+        self.assertEqual(reader.read_int_packed(), 255)
+        self.assertEqual(reader.tell(), 19)
+        for data, end, error in ((raw, 18, EOFError), (raw[:-1], 19, IndexError)):
+            with self.subTest(end=end):
+                reader = bundle._BitReader(data, end)
+                reader.skip_bits(3)
+                with self.assertRaises(error):
+                    reader.read_int_packed()
+                self.assertEqual(reader.tell(), 11)
+
     def test_a_shot_row_is_decoded_to_its_declared_length(self):
         tags = {"path": "NetworkGameplayTagNodeIndex",
                 "fields": [{"handle": 285, "name": "FiringState.AmmoRemaining"}]}

@@ -1,6 +1,8 @@
 """Bit and Parquet row readers shared by the research extractors."""
 from __future__ import annotations
 
+from io import BytesIO
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -54,6 +56,17 @@ class Bits:
         self.pos += width
         return (value >> shift) & ((1 << width) - 1)
 
+    def _next_byte(self) -> int:
+        """One byte after the caller checked its own bit limit."""
+        pos = self.pos
+        index = pos >> 3
+        shift = pos & 7
+        byte = self.raw[index]
+        if shift:
+            byte = ((byte | self.raw[index + 1] << 8) >> shift) & 0xff
+        self.pos = pos + 8
+        return byte
+
     def read(self, width: int) -> int:
         if width < 0 or width > 64 or width > self.remaining():
             raise WireError(self.TRUNCATED)
@@ -72,7 +85,21 @@ class Bits:
         """The next `width` bits as bytes, LSB first from bit 0."""
         if width < 0 or width > self.remaining():
             raise WireError(self.OVERRUN)
-        return self._next(width).to_bytes((width + 7) // 8, "little")
+        start = self.pos
+        if (start | width) & 7 == 0:
+            self.pos += width
+            return self.raw[start >> 3:self.pos >> 3]
+        # Whole-payload integers, shifted copies and masks can each be
+        # as large as the wire field. Keep them local to one 32 KiB chunk.
+        chunk = 32 * 1024
+        if width <= chunk * 8:
+            return self._next(width).to_bytes((width + 7) // 8, "little")
+        out = BytesIO()
+        while width:
+            part = min(width, chunk * 8)
+            out.write(self._next(part).to_bytes((part + 7) // 8, "little"))
+            width -= part
+        return out.getvalue()
 
     def i32(self) -> int:
         value = self.read(32)
@@ -82,7 +109,9 @@ class Bits:
         """Unreal SerializeIntPacked: 7 value bits and a continue bit per byte."""
         value = 0
         for index in range(5):
-            byte = self.read(8)
+            if self.pos + 8 > self.end:
+                raise WireError(self.TRUNCATED)
+            byte = self._next_byte()
             if index == 4 and byte >> 1 > 15:
                 raise WireError(self.PACKED_OVERFLOW)
             value |= (byte >> 1) << (7 * index)

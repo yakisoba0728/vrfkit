@@ -538,7 +538,7 @@ class _BitReader(Bits):
         while True:
             if self.pos + 8 > self.end:
                 raise EOFError
-            byte_val = self.read_bits(8)
+            byte_val = self._next_byte()
             has_more = byte_val & 1
             value |= (byte_val >> 1) << shift
             shift += 7
