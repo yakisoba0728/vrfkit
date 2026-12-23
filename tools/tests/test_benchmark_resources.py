@@ -334,7 +334,14 @@ class MainTests(TempDirTestCase):
         combined = json.dumps(report) + stdout
         for marker in (str(self.root), "private-replay-marker", "private-player-marker"):
             self.assertNotIn(marker, combined)
-        self.assertFalse(list((self.root / "private-work").glob("*/export")))
+        work = self.root / "private-work"
+        self.assertFalse(list(work.glob("*/export")))
+        requests = [json.loads(p.read_text(encoding="utf-8"))["command"]
+                    for p in work.glob("*/request.json")]
+        self.assertEqual(len(requests), 6)
+        outputs = {cmd[cmd.index("--out") + 1] for cmd in requests}
+        self.assertEqual(len(outputs), 6)
+        self.assertEqual(len({len(path) for path in outputs}), 1)
 
     def test_low_resource_applies_to_both_exporters_including_warmups(self):
         check = "assert sys.argv.count('--low-resource') == sys.argv.count('--checkpoints') == 1"
@@ -385,7 +392,7 @@ class MainTests(TempDirTestCase):
                       ["--timeout", "0"], ["--output", str(self.replay)],
                       ["--output", str(self.root / "private-work" / "report.json")],
                       ["--output", str(self.root / "new-root"), "--work-dir", str(self.root / "new-root" / "private")],
-                      ["--output", str(self.root / "private-work" / "warmup-000-baseline" / "request.json")]):
+                      ["--output", str(self.root / "private-work" / "warmup-000-base" / "request.json")]):
             with self.subTest(extra=extra), mock.patch.object(bench, "run_worker") as run, contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as exc:
                     bench.main([*common, *extra])

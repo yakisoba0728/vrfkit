@@ -376,7 +376,11 @@ def benchmark(argv=None) -> int:
     }
     expected = None
     for phase, number, variant in plan(args.warmups, args.repeats):
-        directory = args.work_dir / f"{phase}-{number:03d}-{variant}"
+        # One extra byte in an output path can change allocator behavior
+        # enough to shift peak RSS even on two runs of the same executable.
+        stage = "warmup" if phase == "warmup" else "sample"
+        tag = "base" if variant == "baseline" else "test"
+        directory = args.work_dir / f"{stage}-{number:03d}-{tag}"
         directory.mkdir(mode=0o700)
         export = directory / "export"
         command = [str(paths[variant]), "export", str(paths["input"]), "--out", str(export)]

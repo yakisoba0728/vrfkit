@@ -45,7 +45,10 @@ Each round runs both executables sequentially. Order alternates baseline /
 candidate, then candidate / baseline, to reduce systematic order effects.
 Warmup pairs use the same alternation and undergo the same output checks, but
 their measurements are excluded from statistics. Five measured pairs are the
-default; more repetitions are useful when dispersion is large.
+default; more repetitions are useful when dispersion is large. The private
+run directories use equal-length names such as `sample-000-base` and
+`sample-000-test`. Different output path lengths can change allocation sizes
+enough to skew peak RSS even when both slots run the same executable.
 
 Run the comparison without other builds, tests or parser jobs on the same
 machine. Filesystem cache state is not reset: this is a warmed comparison, not
