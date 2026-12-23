@@ -289,7 +289,7 @@ everything else: the [changelog](CHANGELOG.md).
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
 **1024 Rust tests (non-Windows)**, with zero failures or ignored tests. The
 Windows suite contains **1025 Rust tests (Windows)**. The full Python suite has
-**1830 Python tests**. The documentation guard measures the executing platform's
+**1831 Python tests**. The documentation guard measures the executing platform's
 suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)

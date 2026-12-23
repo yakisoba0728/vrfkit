@@ -36,7 +36,10 @@ python tools/benchmark_resources.py \
 The example paths are placeholders. Windows accepts native executable and
 directory paths, including an `.exe` suffix. Omit `--checkpoints` to compare
 main-pass exports; both executables always receive the same mode. Both modes
-should be measured when the changed code affects checkpoint work.
+should be measured when the changed code affects checkpoint work. Add
+`--low-resource` to either comparison to run both exporters serially.
+The report records both flags in `configuration`. The same equivalence
+checks apply to the serial and threaded runs.
 
 Each round runs both executables sequentially. Order alternates baseline /
 candidate, then candidate / baseline, to reduce systematic order effects.
