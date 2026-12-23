@@ -330,10 +330,10 @@ impl ReplayReader {
     /// as [`Self::read`]. The input file is only opened for reading and must
     /// remain unchanged until this call returns. It is not snapshotted.
     ///
-    /// Memory depends on the largest encoded chunk, the current and one
-    /// prefetched decompressed chunk, metadata and parser/consumer state;
-    /// it does not retain a copy of the complete file. Checkpoint and unknown
-    /// chunk payloads are range-checked and skipped without buffering.
+    /// ReplayData streams directly into the decoder. Memory depends on
+    /// buffered events, the current and one prefetched decompressed chunk,
+    /// metadata and parser/consumer state. Checkpoint and unknown chunk
+    /// payloads are range-checked and skipped without buffering.
     pub fn read_path<E>(
         &self,
         path: impl AsRef<Path>,

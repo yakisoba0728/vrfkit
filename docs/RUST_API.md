@@ -68,9 +68,11 @@ cargo +1.86.0 run --release -p vrfkit --no-default-features --example stream_rep
 ```
 
 `read_path` opens the file read-only and reads it one container chunk at a
-time. It retains a reusable encoded-chunk buffer (a body is capped at
-`vrf_container::MAX_ENCODED_CHUNK_SIZE`, 256 MiB, reserved fallibly), the
-current decompressed chunk and at most one prepared chunk ahead. Checkpoint, repeated Header and
+time. `vrf_container::read_replay_data` streams the declared archive into
+the decoder. The Reader keeps the current decompressed chunk and at most
+one prepared chunk ahead. Event bodies use a reusable buffer. The 256 MiB
+`vrf_container::MAX_ENCODED_CHUNK_SIZE` cap applies to ReplayData and all
+other chunk bodies read by this walk. Checkpoint, repeated Header and
 unknown payloads are range-checked before seeking past them. Checkpoints are
 counted as skipped by default. `read_path_with_options` can explicitly enable
 snapshot callbacks, as described below. Metadata parsing buffers the format's
@@ -82,10 +84,10 @@ callback ordering and quality counters. The CLI commands (`inspect`, `validate`,
 input source; `export --checkpoints` adds an independent checkpoint cursor. See
 [CLI file input](CLI_INPUT_STREAMING.md).
 
-File-input memory scales with the largest encoded chunk, current and prefetched
-decoded chunks, metadata and parser state, rather than total file size.
-An individual Event payload and Header payload are still buffered in full;
-there is no new fixed total-memory guarantee. The consumer controls how much
+File-input memory scales with buffered Event and optional Checkpoint bodies,
+current and prefetched decoded chunks, metadata and parser state.
+An individual Event payload and Header payload are still buffered in full.
+There is no fixed total-memory guarantee. The consumer controls how much
 output it retains. The file path requires seeking. An arbitrary `Read` source
 can instead use the explicitly capped whole-input mode described below.
 

@@ -472,6 +472,137 @@ fn compressed_replay_data_needing_64_bytes() -> Vec<u8> {
     replay_data(12, 64, &[64, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0])
 }
 
+#[test]
+fn replay_data_reader_matches_the_slice_at_every_chunk_boundary() {
+    let mut archive = archive_with_unread_input(&[3, 5, 8], 4);
+    let size = archive.len() as i32;
+    archive.extend_from_slice(&[1, 2, 3]);
+    let empty = archive_with_unread_input(&[], 5);
+    for (payload, compressed, encrypted) in [
+        (replay_data(empty.len() as i32, 0, &empty), true, false),
+        (replay_data(3, 3, &[1, 2, 3, 4]), false, false),
+        (replay_data(1, 3, &[1, 2, 3]), false, false),
+        (replay_data(size, 3, &archive), true, false),
+        (replay_data(size - 1, 3, &archive), true, false),
+        (replay_data(size, 4, &archive), true, false),
+        (replay_data(-1, 3, &archive), true, false),
+        (replay_data(0, -1, &[]), true, false),
+        (replay_data(0, 0, &[]), false, true),
+        (compressed_replay_data_needing_64_bytes(), true, false),
+    ] {
+        for cut in 0..=payload.len() {
+            let mut input = payload.as_slice();
+            let actual = read_replay_data(&mut input, cut, compressed, encrypted);
+            assert_eq!(input, &payload[cut..]);
+            let expected =
+                decompress_replay_data_with_trailing(&payload[..cut], compressed, encrypted);
+            match (actual, expected) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b),
+                (Err(ContainerReadError::Container(a)), Err(b)) => {
+                    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+                }
+                results => panic!("boundary {cut}: {results:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_data_reader_checks_the_extent_before_and_after_the_codec() {
+    let too_big = MAX_ENCODED_CHUNK_SIZE as usize + 1;
+    let mut input = &[42][..];
+    assert!(matches!(
+        read_replay_data(&mut input, too_big, true, false),
+        Err(ContainerReadError::Container(
+            ContainerError::InvalidChunkSize { .. }
+        ))
+    ));
+    assert_eq!(input, [42]);
+
+    // The source ends within the payload, including in a trailer that the
+    // decoder does not need. A structural error cannot hide a short read.
+    let payload = replay_data(2, 2, &[5, 6, 7, 8]);
+    for compressed in [true, false] {
+        for provided in 0..payload.len() {
+            let result = read_replay_data(&payload[..provided], payload.len(), compressed, false);
+            assert!(matches!(result, Err(ContainerReadError::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        }
+    }
+}
+
+#[cfg(feature = "oodle")]
+#[test]
+fn streaming_counts_unconsumed_input_independently_of_read_ahead() {
+    struct ShortReads<'a>(&'a [u8], usize);
+    impl std::io::Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    for unread in [0, 3, 20_000] {
+        let archive = archive_with_unread_input(&[1, 2, 3, 4, 5], unread);
+        let mut payload = replay_data(archive.len() as i32, 5, &archive);
+        payload.extend([6, 7, 8]);
+        let size = payload.len();
+        payload.extend([90, 91]);
+        for step in [1, 3, 16_384] {
+            let mut input = ShortReads(&payload, step);
+            let result = read_replay_data(&mut input, size, true, false).unwrap();
+            assert_eq!(result, (vec![1, 2, 3, 4, 5], unread + 3));
+            assert_eq!(input.0, [90, 91]);
+        }
+    }
+}
+
+#[cfg(feature = "oodle")]
+#[test]
+fn streaming_preserves_codec_io_errors_and_the_archive_limit() {
+    use std::io::{Error, Read};
+
+    // Fail only in the codec. A permanent failure would mask a lost error
+    // by also failing the subsequent read of the unconsumed tail.
+    struct BrokenOnce<'a>(&'a [u8], bool);
+    impl Read for BrokenOnce<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::take(&mut self.1) {
+                Err(Error::other("injected input failure"))
+            } else {
+                self.0.read(buf)
+            }
+        }
+    }
+
+    let mut archive = archive_with_unread_input(&[3, 4, 5], 0);
+    let payload = replay_data(archive.len() as i32, 3, &archive);
+    let input = payload[..26].chain(BrokenOnce(&payload[26..], true));
+    let result = read_replay_data(input, payload.len(), true, false);
+    assert!(matches!(result, Err(ContainerReadError::Io(error))
+        if error.to_string() == "injected input failure"));
+
+    for len in 26..payload.len() {
+        let result = read_replay_data(&payload[..len], payload.len(), true, false);
+        assert!(matches!(result, Err(ContainerReadError::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+
+    // The last plain byte is present in the chunk, just outside the
+    // declared archive. The codec must never be able to read it.
+    archive[4..8].copy_from_slice(&4_i32.to_le_bytes());
+    let payload = replay_data(archive.len() as i32 - 1, 3, &archive);
+    let mut input = payload.as_slice();
+    let result = read_replay_data(&mut input, payload.len(), true, false);
+    assert!(matches!(
+        result,
+        Err(ContainerReadError::Container(
+            ContainerError::OodleDecompression(_)
+        ))
+    ));
+    assert!(input.is_empty());
+}
+
 /// Without the decoder a compressed archive is refused by name, not emptied.
 #[cfg(not(feature = "oodle"))]
 #[test]

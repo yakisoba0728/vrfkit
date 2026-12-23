@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
 use vrf_container::{
-    ChunkType, ContainerError, MAX_ENCODED_CHUNK_SIZE, Preamble, PreambleReadError,
-    decompress_replay_data_into, read_preamble,
+    ChunkType, ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE, Preamble, read_preamble,
+    read_replay_data,
 };
 
 use crate::error::{CliError, io_at, open_input};
@@ -34,14 +34,18 @@ struct FileChunks {
 /// or the failure to produce one.
 type Decompressed = Result<(Vec<u8>, usize), CliError>;
 
+fn read_error(error: ContainerReadError) -> CliError {
+    match error {
+        ContainerReadError::Io(error) => CliError::Io(error),
+        ContainerReadError::Container(error) => CliError::Container(error),
+    }
+}
+
 impl FileInput {
     pub fn open(path: &Path) -> Result<(Preamble, Self), CliError> {
         let mut file = open_input(path)?;
         let len = file.metadata().map_err(|error| io_at(path, error))?.len();
-        let preamble = read_preamble(&mut file).map_err(|error| match error {
-            PreambleReadError::Io(error) => CliError::Io(error),
-            PreambleReadError::Container(error) => CliError::Container(error),
-        })?;
+        let preamble = read_preamble(&mut file).map_err(read_error)?;
         let position = preamble.remaining_offset as u64;
         Ok((
             preamble,
@@ -164,16 +168,13 @@ fn prefetch(
     encrypted: bool,
     tx: &SyncSender<Decompressed>,
 ) {
-    let mut encoded = Vec::new();
     loop {
         let next = (|| {
             while let Some((kind, size)) = ahead.next_header()? {
                 if kind == ChunkType::ReplayData {
-                    ahead.read_payload(size, &mut encoded)?;
-                    let mut plain = Vec::new();
-                    let unread =
-                        decompress_replay_data_into(&encoded, compressed, encrypted, &mut plain)?;
-                    return Ok(Some((plain, unread)));
+                    return read_replay_data(&mut ahead.file, size, compressed, encrypted)
+                        .map(Some)
+                        .map_err(read_error);
                 }
                 ahead.skip_payload()?;
             }
@@ -212,12 +213,8 @@ fn walk_chunks(
             ChunkType::ReplayData,
         ) = (&replay_data, kind)
         {
-            main.read_payload(size, &mut payload)?;
-            // A buffer per chunk, not one kept: a retained one stays as large as
-            // the largest chunk while a smaller one is handled.
-            let mut plain = Vec::new();
-            let unread =
-                decompress_replay_data_into(&payload, *compressed, *encrypted, &mut plain)?;
+            let (plain, unread) = read_replay_data(&mut main.file, size, *compressed, *encrypted)
+                .map_err(read_error)?;
             on_chunk(Chunk::ReplayData(&plain, unread))?;
             progress(main.position, main.len)?;
             continue;
