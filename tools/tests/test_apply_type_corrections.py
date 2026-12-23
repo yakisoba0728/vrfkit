@@ -54,7 +54,7 @@ class PinTests(unittest.TestCase):
     def test_additions_stay_the_narrow_exception(self):
         """Pinned exactly, so adding or removing an ADDITION updates this
         number in the same commit; check_docs measures the count too."""
-        self.assertEqual(len(atc.ADDITIONS), 169, atc.ADDITIONS)
+        self.assertEqual(len(atc.ADDITIONS), 269, atc.ADDITIONS)
 
 
 class MainTests(TempDirTestCase):
@@ -116,7 +116,8 @@ class MainTests(TempDirTestCase):
                       'field_name: "DefuseProgress"', err)
         extra = [("/AAAAA.First", "Field", "FieldType::Int32"),
                  ("zzz/Tail.Tail_C", "Field", "FieldType::Int32")]
-        dropped = [(g, f) for g, f, _t in atc.ADDITIONS] + [(atc.TIMED_BOMB, "DefuseProgress")]
+        dropped = [(g, f) for g, f, _t in atc.ADDITIONS if "*" not in g] + [
+            (atc.TIMED_BOMB, "DefuseProgress")]
         source = whole_table(drop=dropped, extra=extra)
         self.assertEqual(self.run_main(source, "--check")[0], 1)
         code, out, err = self.run_main(source)

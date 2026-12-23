@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 
 import pyarrow as pa
@@ -81,6 +83,55 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertIsNone(row["closed_time_ms"])
         self.assertEqual(row["last_seen_event_time_ms"], 40)
         self.assertEqual(doc["totals"]["went_dormant"], 1)
+
+    def test_a_wake_on_the_same_channel_keeps_the_same_instance(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path),
+                          self.actor(20, 2, 7, 100, "dormant"),
+                          self.actor(30, 3, 7, 100, "open", path),
+                          self.actor(40, 4, 7, 100, "close")], [])
+        self.assertEqual(len(doc["records"]), 1)
+        row = doc["records"][0]
+        self.assertEqual((row["opened_time_ms"], row["closed_time_ms"],
+                          row["lifecycle_status"]), (10, 40, "closed"))
+        self.assertEqual(row["dormant_observations"],
+                         [{"time_ms": 20, "packet_id": 2}])
+        self.assertNotIn("channel_reused_without_close", row["unresolved_reasons"])
+        self.assertEqual(doc["totals"]["went_dormant"], 1)
+
+    def test_reopen_on_another_channel_without_dormancy_supersedes_the_old_instance(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path),
+                          self.actor(20, 2, 8, 100, "open", path),
+                          self.actor(30, 3, 8, 100, "close")], [])
+        first, second = doc["records"]
+        self.assertIn("channel_reused_without_close", first["unresolved_reasons"])
+        self.assertIsNone(first["closed_time_ms"])
+        self.assertEqual((second["channel_index"], second["closed_time_ms"]), (8, 30))
+
+    def test_a_dormant_event_on_another_channel_does_not_mark_this_channel_dormant(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path),
+                          self.actor(20, 2, 8, 100, "dormant"),
+                          self.actor(30, 3, 7, 100, "open", path)], [])
+        first, second = doc["records"]
+        self.assertIn("channel_reused_without_close", first["unresolved_reasons"])
+        self.assertEqual(first["dormant_observations"], [])
+        self.assertEqual(doc["totals"]["went_dormant"], 0)
+        self.assertEqual((second["opened_time_ms"], second["channel_index"]), (30, 7))
+
+    def test_summary_prints_every_reason_and_counter_including_zeros(self):
+        self.write([self.actor(10, 1, 7, 100, "open", "/Game/Props/X.X_C"),
+                    self.actor(20, 2, 7, 100, "close")], [])
+        out = self.root / "out.json"
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(lifecycle.main(["--export", str(self.root), "--out", str(out)]), 0)
+        text = printed.getvalue()
+        for reason in lifecycle.UNRESOLVED_REASONS:
+            self.assertIn(f'"{reason}": ', text)
+        self.assertIn('"channel_reused_without_close": 0', text)
+        self.assertIn('"dormant": 0', text)
+        self.assertIn("went dormant: 0", text)
 
     def test_channel_reuse_cannot_attach_old_actors_owner(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"

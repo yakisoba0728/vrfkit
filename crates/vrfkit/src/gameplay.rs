@@ -32,6 +32,8 @@ use vrf_export::FieldRecord;
 
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
 const PHASE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
+const PHASE_SWIFT_PLAY_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
+Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
 const PHASE_CHECKSUM: u32 = 3_954_716_686;
 
 /// The boundary of the evidence, not a numeric confidence estimate.
@@ -270,11 +272,13 @@ pub fn native_event<'a>(
 
 /// Project one main-stream phase field using the measured schema identity.
 ///
-/// Pass only fields from [`crate::ReplayEvent::Records`]. This stateless helper
-/// does not deduplicate repetitions, invent missing phases, use future state,
-/// or assemble rounds. The existing Python `extract_rounds.py` performs those
-/// higher-level joins and RPC cross-checks. Unknown phase bytes stay explicit.
-/// Do not pass checkpoint rows: their scope is outside this API contract.
+/// Pass only fields from [`crate::ReplayEvent::Records`]. The Bomb game state
+/// and Swiftplay's canonical alias group carry the same measured RPC field.
+/// This stateless helper does not deduplicate repetitions, invent missing
+/// phases, use future state, or assemble rounds. The existing Python
+/// `extract_rounds.py` performs those higher-level joins and RPC cross-checks.
+/// Unknown phase bytes stay explicit. Do not pass checkpoint rows: their scope
+/// is outside this API contract.
 ///
 /// # Errors
 ///
@@ -285,7 +289,8 @@ pub fn round_phase_event(field: &FieldRecord) -> Result<Option<GameplayEvent<'_>
     if field.field_name.as_deref() != Some(PHASE_FIELD) {
         return Ok(None);
     }
-    if field.group_path.as_ref() != PHASE_GROUP
+    let group = field.group_path.as_ref();
+    if (group != PHASE_GROUP && group != PHASE_SWIFT_PLAY_GROUP)
         || field.object_net_guid.is_some()
         || field.compatible_checksum != Some(PHASE_CHECKSUM)
     {

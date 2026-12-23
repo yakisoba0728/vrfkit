@@ -7,6 +7,7 @@ use core::fmt::Write as _;
 use vrf_bitio::{BitError, BitReader};
 
 use super::{DecodeError, DecodedValue};
+use crate::ftext::json_string;
 
 /// A byte enum or `uint8`, as wide as the payload rather than a fixed 8 bits:
 /// Unreal writes only the significant bits of byte properties nested in
@@ -41,7 +42,9 @@ pub(crate) fn read_fname<E: From<BitError> + From<DecodeError>>(
     max_bytes: i64,
 ) -> Result<String, E> {
     if r.read_bit()? {
-        return Ok(r.read_int_packed()?.to_string());
+        let mut name = String::new();
+        crate::format::push_u32(&mut name, r.read_int_packed()?);
+        return Ok(name);
     }
     let mut name = r.read_fstring(max_bytes)?;
     // Negative has no display form; `i32::MIN - 1` must not wrap into a name.
@@ -50,7 +53,7 @@ pub(crate) fn read_fname<E: From<BitError> + From<DecodeError>>(
         number if number < 0 => Err(DecodeError::InvalidFNameNumber { number }.into()),
         number => {
             name.push('_');
-            let _ = write!(&mut name, "{}", number - 1);
+            crate::format::push_u32(&mut name, (number - 1) as u32);
             Ok(name)
         }
     }
@@ -116,4 +119,51 @@ pub(super) fn read_byte_array_hex(
         hex.push(HEX_DIGITS[(byte & 0x0F) as usize] as char);
     }
     Ok(hex)
+}
+
+/// `FUniqueNetIdRepl`: one prefix byte, then the type and id FStrings. Both
+/// strings must carry their NUL terminator (unlike `read_fstring`, which
+/// tolerates a missing one); the compact JSON keeps the prefix byte as a
+/// number, so a wrong prefix is preserved rather than refused.
+pub(super) fn decode_unique_net_id_repl(
+    r: &mut BitReader<'_>,
+) -> Result<DecodedValue, DecodeError> {
+    let prefix = r.read_u8()?;
+    let kind = read_terminated_fstring(r, 64 * 1024)?;
+    let id = read_terminated_fstring(r, 64 * 1024)?;
+    let mut json = String::new();
+    json.push_str("{\"prefix\":");
+    let _ = write!(&mut json, "{prefix}");
+    json.push_str(",\"type\":");
+    let _ = json_string(&mut json, &kind);
+    json.push_str(",\"id\":");
+    let _ = json_string(&mut json, &id);
+    json.push('}');
+    Ok(DecodedValue::Str(json))
+}
+
+/// An FString whose final unit must be NUL. `read_fstring` strips a terminator
+/// when present but accepts its absence, which would hide a truncated field.
+fn read_terminated_fstring(r: &mut BitReader<'_>, max_bytes: i64) -> Result<String, DecodeError> {
+    let start = r.position();
+    let mut probe = r.clone();
+    let length = probe.read_i32()?;
+    if length != 0 {
+        let utf16 = length < 0;
+        let units = u64::from(length.unsigned_abs());
+        let unit_bits = if utf16 { 16 } else { 8 };
+        let byte_len = units * (unit_bits / 8);
+        if byte_len > max_bytes as u64 {
+            return Err(BitError::InvalidLength {
+                position: start,
+                length: i64::from(length),
+            }
+            .into());
+        }
+        probe.skip_bits((units - 1) * unit_bits)?;
+        if probe.read_bits(unit_bits as u32)? != 0 {
+            return Err(BitError::InvalidString { position: start }.into());
+        }
+    }
+    Ok(r.read_fstring(max_bytes)?)
 }

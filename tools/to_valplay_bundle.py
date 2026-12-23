@@ -223,9 +223,9 @@ class _Tally(dict):
             "movement rows written with a non-finite value (spelled "
             "Infinity/NaN; strict JSON parsers reject the line)",
         "raw_blobs_unavailable":
-            "wire blobs a consumer decodes itself (RoundInfos, damage "
-            "LifeChangeEvents, shot effect arrays) that could not be built: "
-            "the row had no raw bits, or only its decoded members arrived",
+            "wire blobs a consumer decodes itself (RoundInfos, RPC array "
+            "parameters, shot effect arrays) that could not be built: the row "
+            "had no raw bits, or only its decoded members arrived",
         "damaged_bone_undecoded":
             "DamagedBone values the parser could not decode (published as "
             "null, never guessed from the raw bytes)",
@@ -733,6 +733,9 @@ class _ShotContext(NamedTuple):
     guid_class: dict = {}
 
 
+_ATTACK_KEYS = tuple(f"FiringState.AttackVector.{i}" for i in range(1, 16))
+
+
 def _build_shot_event(
     ctx: _ShotContext,
     time_ms, packet_id, actor_net_guid, object_net_guid, channel_index,
@@ -770,9 +773,8 @@ def _build_shot_event(
     loc_obj = _parse_vector_or_zero(location, tally)
     rot_obj = _parse_rotation(rotation, tally)
 
-    attack_keys = (f"FiringState.AttackVector.{i}" for i in range(1, 16))
     attack_vectors = [{"x": x, "y": y, "z": z} for x, y, z in
-                      (vectors[key] for key in attack_keys if key in vectors)]
+                      (vectors[key] for key in _ATTACK_KEYS if key in vectors)]
 
     burst = floats.get("FiringState.BurstShotNumber")
     yaw_switch = floats.get("FiringState.YawSwitch")
@@ -1201,14 +1203,11 @@ def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
     """Rename/reshape one RPC parameter to the reference format as
     ``(name, value)``; None drops it.
 
-    Only the damage RPCs are reshaped. Members of `LifeChangeEvents[]` and
-    `LifeChangeBySection[]` are dropped: the parent blob carries them, and a
-    member arriving without it is counted by `_build_rpc_events`.
+    Decoded array-child rows (`Name[...]`) are dropped for every RPC: the
+    parent parameter's blob carries them, and a child arriving without its blob
+    is counted by `_rpc_events`. Only the damage RPCs are reshaped.
     """
-    if "[" in param and param.split("[", 1)[0] in (
-        "LifeChangeEvents",
-        "LifeChangeBySection",
-    ):
+    if "[" in param:
         return None
     if rpc_name not in DAMAGE_RPC_NAMES:
         return param, value
@@ -1330,14 +1329,18 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
     )
 
 
+def _flat_array(column):
+    return column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+
+
 def _dict_column_to_pylist(column, intern=None):
     """A dictionary-encoded column as a list SHARING its string objects
     (`to_pylist` for any other column): one str per row costs a hundred-odd
     MB of duplicates and is 2.3x slower. `intern` (a dict) makes
     the sharing hold across the batches of one file."""
-    arr = column.combine_chunks()
-    if not pa.types.is_dictionary(arr.type):
+    if not pa.types.is_dictionary(column.type):
         return column.to_pylist()
+    arr = _flat_array(column)
     values = arr.dictionary.to_pylist()
     if intern is not None:
         values = [intern.setdefault(value, value) for value in values]
@@ -1356,7 +1359,7 @@ def _nullable_numeric_to_pylist(column):
     """A nullable numeric column as a list of (value | None), equal to
     `to_pylist` and ~3x faster: nulls are filled with a type-matched sentinel
     so `to_numpy` keeps the type, then the validity mask puts None back."""
-    arr = column.combine_chunks()
+    arr = _flat_array(column)
     n = len(arr)
     if n == 0:
         return []
@@ -1423,7 +1426,7 @@ def _raw_wanted_names() -> frozenset:
 def _string_flags(column, predicate) -> numpy.ndarray:
     """`predicate(s)` for every string of a batch column, nulls False, as a
     bool array; a dictionary column evaluates it once per dictionary entry."""
-    arr = column.combine_chunks()
+    arr = _flat_array(column)
     if pa.types.is_dictionary(arr.type):
         table = numpy.array([bool(predicate(v)) if v is not None else False
                              for v in arr.dictionary.to_pylist()] + [False], dtype=bool)
@@ -1433,11 +1436,48 @@ def _string_flags(column, predicate) -> numpy.ndarray:
                         for v in arr.to_pylist()], dtype=bool)
 
 
+def _field_name_flags(column, rpc_names):
+    """The three per-row field_name predicates, one dictionary decode: the
+    unresolved payload name, whether the name is present, and whether the row's
+    raw bits are wanted."""
+    arr = _flat_array(column)
+    if pa.types.is_dictionary(arr.type):
+        values = arr.dictionary.to_pylist()
+        rows = [
+            (
+                value == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+                value is not None,
+                value is not None and (value in RAW_BLOB_PREFERRED
+                                       or value.partition(".")[0] in rpc_names),
+            ) if value is not None else (False, False, False)
+            for value in values
+        ]
+        rows.append((False, False, False))
+        table = numpy.array(rows, dtype=bool)
+        indices = pc.fill_null(arr.indices, len(values)).to_numpy(zero_copy_only=False)
+        mapped = table[indices]
+        return mapped[:, 0], mapped[:, 1], mapped[:, 2]
+    rows = [
+        (
+            value == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+            value is not None,
+            value is not None and (value in RAW_BLOB_PREFERRED
+                                   or value.partition(".")[0] in rpc_names),
+        ) if value is not None else (False, False, False)
+        for value in arr.to_pylist()
+    ]
+    mapped = numpy.array(rows, dtype=bool)
+    if not len(mapped):
+        empty = numpy.zeros(0, dtype=bool)
+        return empty, empty, empty
+    return mapped[:, 0], mapped[:, 1], mapped[:, 2]
+
+
 def _group_path_ids(column, group_index, flags) -> bytes:
     """A batch's group_path as int64 ids into `group_index` (path -> id, grown
     in place) and, appended to `flags`, a byte per row: 1 when the path holds
     `_ClassNetCache`. Both are decided once per distinct path of the batch."""
-    arr = column.combine_chunks()
+    arr = _flat_array(column)
     if not pa.types.is_dictionary(arr.type):
         arr = pc.dictionary_encode(arr)
     if arr.null_count or arr.indices.null_count:
@@ -1472,7 +1512,7 @@ def _int64_chunk(column, name) -> bytes:
     if column.null_count:
         raise ValueError(f"fields.parquet column {name!r} carries "
                          f"{column.null_count:,} nulls; the export declares it non-null")
-    return (pc.cast(column, pa.int64()).combine_chunks()
+    return (_flat_array(pc.cast(column, pa.int64()))
             .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
 
 
@@ -1502,11 +1542,10 @@ def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
         columns = [name for name in _FIELD_COLUMNS if name in present]
         for batch in source.iter_batches(batch_size=_FIELD_BATCH_ROWS, columns=columns,
                                          use_threads=False):
-            table = pa.Table.from_batches([batch])
-            n_rows += table.num_rows
+            n_rows += batch.num_rows
             for name, values in ints.items():
-                values.frombytes(_int64_chunk(table.column(name), name))
-            bits = table.column("bit_count")
+                values.frombytes(_int64_chunk(batch.column(name), name))
+            bits = batch.column("bit_count")
             if bits.null_count == 0 and bit_count_nulls is None:
                 bit_count.frombytes(_int64_chunk(bits, "bit_count"))
             else:
@@ -1514,23 +1553,24 @@ def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
                     bit_count_nulls = list(bit_count)
                 bit_count_nulls.extend(_nullable_numeric_to_pylist(bits))
             for name in ("value_i64", "value_f64", "value_bool"):
-                lists[name] += _nullable_numeric_to_pylist(table.column(name))
-            for name in ("field_name", "value_str"):
-                lists[name] += _dict_column_to_pylist(table.column(name), intern)
-            unresolved_flags += _string_flags(
-                table.column("field_name"),
-                lambda name: name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
-            ).astype(numpy.uint8).tobytes()
-            named_flags += _string_flags(
-                table.column("field_name"), lambda name: name is not None,
-            ).astype(numpy.uint8).tobytes()
-            guids = table.column("object_net_guid").combine_chunks()
+                lists[name] += _nullable_numeric_to_pylist(batch.column(name))
+            field_column = batch.column("field_name")
+            for name, column in (("field_name", field_column),
+                                 ("value_str", batch.column("value_str"))):
+                lists[name] += _dict_column_to_pylist(column, intern)
+            unresolved, named, raw_named = _field_name_flags(field_column, rpc_names)
+            unresolved_flags += unresolved.astype(numpy.uint8).tobytes()
+            named_flags += named.astype(numpy.uint8).tobytes()
+            guids = batch.column("object_net_guid")
             obj.frombytes(pc.fill_null(pc.cast(guids, pa.int64()), -1)
                           .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
-            group_ids.frombytes(_group_path_ids(table.column("group_path"), group_index,
+            group_ids.frombytes(_group_path_ids(batch.column("group_path"), group_index,
                                                 flags))
-            raw = table.column("raw_bits").combine_chunks()
-            wanted = _raw_wanted(table, rpc_names)
+            raw = batch.column("raw_bits")
+            typed_null = numpy.logical_and.reduce([
+                batch.column(name).is_null().to_numpy(zero_copy_only=False)
+                for name in ("value_i64", "value_f64", "value_bool", "value_str")])
+            wanted = typed_null | raw_named
             lists["raw_bits"] += pc.if_else(
                 pa.array(wanted), raw, pa.scalar(None, type=raw.type)).to_pylist()
     if verbose:
@@ -1676,6 +1716,10 @@ class _EventPlan:
                         [packet for packet, _, _ in entries],
                         [time_ms for _, time_ms, _ in entries])
 
+    def add_lines(self, lines, packets, times) -> None:
+        """Register already encoded lines and their `(packet_id, time_ms)` keys."""
+        self.add_source(lambda slot: [lines[slot]], packets, times)
+
     def __len__(self) -> int:
         return len(self.packets)
 
@@ -1735,8 +1779,12 @@ def _packets_at_or_before(cols: "_FieldColumns", times: list) -> list:
     first sorted time not before it, and a running maximum over the sorted
     times is the answer."""
     queries = numpy.asarray(times, dtype=numpy.int64)
-    row_times = numpy.asarray(cols.time_ms, dtype=numpy.int64)
-    packets = numpy.asarray(cols.packet_id, dtype=numpy.int64)
+    if isinstance(cols.time_ms, list):
+        row_times = numpy.asarray(cols.time_ms, dtype=numpy.int64)
+        packets = numpy.asarray(cols.packet_id, dtype=numpy.int64)
+    else:
+        row_times = numpy.frombuffer(cols.time_ms, dtype=numpy.int64)
+        packets = numpy.frombuffer(cols.packet_id, dtype=numpy.int64)
     order = numpy.argsort(queries, kind="stable")
     ordered = queries[order]
     slot = numpy.searchsorted(ordered, row_times, side="left")
@@ -1771,7 +1819,8 @@ def _build_server_timeline_events(export_dir: Path, cols: "_FieldColumns",
     payload_name = table.column("payload_name").to_pylist()
     payload_seconds = _nullable_numeric_to_pylist(table.column("payload_seconds"))
     packet_keys = _packets_at_or_before(cols, time1)
-    entries = []
+    lines, packets, times = [], [], []
+    encode = _JSON.encode
 
     for (group, first_time, second_time, first_word, second_word, tag,
          payload_enum_name, seconds, packet_key) in zip(
@@ -1806,8 +1855,10 @@ def _build_server_timeline_events(export_dir: Path, cols: "_FieldColumns",
             event["payload_tag"] = tag
             event["payload_name"] = payload_enum_name
             event["payload_seconds"] = _f32_shortest(seconds)
-        entries.append((packet_key, first_time, event))
-    plan.add_encoded(entries)
+        lines.append(encode(event))
+        packets.append(packet_key)
+        times.append(first_time)
+    plan.add_lines(lines, packets, times)
 
     if verbose:
         print(f"  {len(table):,} server timeline events from events.parquet")
@@ -1830,9 +1881,15 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally",
     and `guid_class` (actor GUID -> spawn class path) for the shots' weapon
     identity."""
     guid_class = {}
-    entries = []
+    lines, packets, times = [], [], []
     counts = Counter(dict.fromkeys(_ACTOR_EVENT_TYPES.values(), 0))
-    rows = read_parquet(export_dir / "actors.parquet").to_pylist()
+    rows = read_parquet(
+        export_dir / "actors.parquet",
+        columns=["time_ms", "packet_id", "channel_index", "actor_net_guid", "event",
+                 "class_path", "archetype_path", "spawn_x", "spawn_y", "spawn_z",
+                 "spawn_pitch", "spawn_yaw", "spawn_roll"],
+    ).to_pylist()
+    encode = _JSON.encode
     for row in rows:
         raw_event = row["event"]
         event_type = ("actor_spawned" if raw_event == "open"
@@ -1859,8 +1916,10 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally",
             event["archetype_path"] = row["archetype_path"]
             event["location"] = _spawn_axes(row, ("x", "y", "z"))
             event["rotation"] = _spawn_axes(row, ("pitch", "yaw", "roll"))
-        entries.append((row["packet_id"], row["time_ms"], event))
-    plan.add_encoded(entries)
+        lines.append(encode(event))
+        packets.append(row["packet_id"])
+        times.append(row["time_ms"])
+    plan.add_lines(lines, packets, times)
 
     if verbose:
         print(f"  {len(rows):,} actor lifecycle events from actors.parquet")
@@ -1895,18 +1954,21 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
     first = row_indices[0]
     ms = col_time[first]
     pid, actor, obj, gp = _group_key(cols, first, with_handle=False)
+    combat_report = bool(gp) and COMBAT_REPORT_GROUP in gp
 
     # A container row ("Rounds", "Sel[1].Att") arrives beside its decoded
     # elements, before or after them; every prefix ending at a '[' names
     # one, and the second pass skips it at any depth.
-    indexed_names = set()
+    indexed_names = None
     for ri in row_indices:
         fn = col_fn[ri]
         if fn and '[' in fn:
+            if indexed_names is None:
+                indexed_names = set()
             indexed_names.update(_container_names(fn))
 
     payload = {}
-    blob_state = {}  # {RAW_BLOB_PREFERRED name: blob built?}
+    blob_state = None  # {RAW_BLOB_PREFERRED name: blob built?}
     for ri in row_indices:
         fn = col_fn[ri]
         if fn is None:
@@ -1918,6 +1980,8 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
         )
         type_name = RAW_BLOB_PREFERRED.get(fn)
         if type_name is not None:
+            if blob_state is None:
+                blob_state = {}
             # A second row of this name replaces the first one's blob or
             # stand-in below, or is dropped behind its blob.
             if fn in payload:
@@ -1936,14 +2000,16 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
                     payload[fn] = value
             continue
         # A container is skipped raw or typed: its elements carry the data.
-        if fn in indexed_names or (value is None and not is_raw):
+        if (indexed_names is not None and fn in indexed_names) or (value is None and not is_raw):
             continue
 
         # See "Combat report leaf labels".
-        fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
+        if combat_report:
+            fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
 
         is_bool = col_bool[ri] is not None
-        fn = _normalize_prop_field_name(fn, is_bool)
+        if is_bool and fn.startswith('b') and len(fn) > 1 and fn[1].isupper():
+            fn = fn[1:]
 
         if fn in VECTOR_PROPERTIES and isinstance(value, str):
             parsed_vec = _parse_vector_or_none(value)
@@ -1953,7 +2019,9 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
             # A value that will not parse is a parser bug: it stops the run.
             value = json.loads(value)
 
-        parts = _parse_field_path(fn, tally)
+        parts, unparsable = _parse_field_path_cached(fn)
+        if unparsable:
+            _bump(tally, "unparsable_path_segments", unparsable)
         if len(parts) == 1 and parts[0][1] is None:
             bare_name = parts[0][0]
             # Struct members and static-array elements share a name only
@@ -1964,13 +2032,16 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
                 _count_overwrite(tally, payload[bare_name])
             payload[bare_name] = value
         elif parts[0][0] in RAW_BLOB_PREFERRED:
+            if blob_state is None:
+                blob_state = {}
             # A decoded member of a raw-blob field is not published (the
             # blob carries it), so one whose event built no blob is a loss.
             blob_state.setdefault(parts[0][0], False)
         else:
             _set_nested(payload, parts, value, tally)
 
-    _count_unbuilt_blobs(blob_state, tally)
+    if blob_state is not None:
+        _count_unbuilt_blobs(blob_state, tally)
     _drop_padding_elements(payload)
 
     # Emitted even when empty: some events are existence signals.
@@ -2010,14 +2081,27 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
 
     rpc_name = None
     payload = {}
-    effect_blobs = {}  # shot array parameter -> _EffectBlob
-    blob_state = {}  # {raw-sourced parameter: blob built?}
+    effect_blobs = None  # shot array parameter -> _EffectBlob
+    blob_state = None  # {raw-sourced parameter: blob built?}
+    # Every decoded array child expects its parent parameter's blob. Pre-scan
+    # lazily (allocating blob_state only when a bracketed child is present) so
+    # a parent row before or after its children marks the same state.
+    for ri in row_indices:
+        fn = col_fn[ri]
+        if fn is not None and "[" in fn:
+            _, dot, param = fn.partition(".")
+            if dot and "[" in param:
+                if blob_state is None:
+                    blob_state = {}
+                blob_state.setdefault(param.split("[", 1)[0], False)
     for ri in row_indices:
         fn = col_fn[ri]
         if fn is None:
             tally.bump("unnamed_rpc_rows")
             continue
-        name, param = _split_rpc_field(fn)
+        name, dot, param = fn.partition(".")
+        if not dot:
+            param = None
         if rpc_name is None:
             rpc_name = name
         value, is_raw = _get_value(
@@ -2043,29 +2127,46 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                 if raw is not None:
                     bits = col_bits[ri]
                     if name == "ReplayPlayContinuousEffectAtLocation":
+                        if effect_blobs is None:
+                            effect_blobs = {}
                         effect_blobs[param] = _EffectBlob(bytes(raw), bits)
                     value = _raw_blob(raw, bits)
                     is_raw = True
+                    if blob_state is None:
+                        blob_state = {}
                     blob_state[param] = True
                 else:
                     # Counted when the invocation is complete.
+                    if blob_state is None:
+                        blob_state = {}
                     blob_state.setdefault(param, False)
             elif "[" in param:
                 member_of = param.split("[", 1)[0]
                 if member_of in sourced:
+                    if blob_state is None:
+                        blob_state = {}
                     # A decoded member, dropped by `_normalize_rpc_param`
                     # because the blob carries it: the blob is expected.
                     blob_state.setdefault(member_of, False)
+        if blob_state is not None and param in blob_state and is_raw and isinstance(value, dict):
+            blob_state[param] = True
         if value is None and not is_raw:
             continue
-        param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
+        if rpc_name not in DAMAGE_RPC_NAMES:
+            if "[" in param:
+                param_out = None
+            else:
+                param_out = (param, value)
+        else:
+            param_out = _rpc_param_pair(rpc_name, param, value, is_raw, tally)
         if param_out is not None:
             k, v = param_out
             if k in payload:
                 tally.bump("rpc_param_collisions")
             payload[k] = v
 
-    _count_unbuilt_blobs(blob_state, tally)
+    if blob_state is not None:
+        _count_unbuilt_blobs(blob_state, tally)
 
     if rpc_name is None:
         tally.bump("unnamed_rpc_invocations")
@@ -2080,7 +2181,7 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
             shot_ctx, ms, pid, actor,
             obj,
             cols.channel[first], payload,
-            _EffectBlobs(*map(effect_blobs.get, (
+            _EffectBlobs(*map((effect_blobs or {}).get, (
                 "FloatValues", "ObjectValues", "VectorValues"))),
             tally=tally,
         ))

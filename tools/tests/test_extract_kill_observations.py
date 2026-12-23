@@ -109,6 +109,18 @@ class BuildScopeTests(unittest.TestCase):
                     tool.extract(export)
 
 
+    def test_cli_prints_every_counter_with_its_zero(self):
+        with tempfile.TemporaryDirectory() as t:
+            export = build_export(Path(t) / "export", "++Ares-Core+release-13.11")
+            out = Path(t) / "observations.json"
+            code, printed, _ = run_cli(tool.main, "--export", export, "--out", out, merged=True)
+            self.assertEqual(code, 0, printed)
+            result = json.loads(out.read_text(encoding="utf-8"))
+            for table, counts in result["counts"].items():
+                for key in counts:
+                    self.assertIn(f"  {table}.{key}: ", printed)
+
+
 class HashingAndDeclarationTests(unittest.TestCase):
     BUILD = "++Ares-Core+release-13.11"
 

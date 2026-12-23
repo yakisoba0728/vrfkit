@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import re
 import struct
 from collections import Counter, defaultdict
@@ -50,7 +51,7 @@ import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, text
+from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, string_codes, string_flags
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -77,6 +78,9 @@ RPC_MEMBERS = {
 BOMB_FIELDS = {"BombDefuseState": "enum", "CurrentDefuser": "ref", "CurrentDefuseSection": "int",
                "DefuseProgress": "float", "TimeRemainingToExplode": "float",
                "BombHasBeenDefused": "bool", "PlantedAtSite": "enum"}
+_BOMB_FIELD_SET = frozenset(BOMB_FIELDS)
+_SCALAR_TYPED_COLUMNS = {"float": "value_f64", "bool": "value_bool",
+                         "int": "value_i64", "enum": "value_i64", "ref": "value_i64"}
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
             "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 COUNT_KEYS = (
@@ -84,8 +88,10 @@ COUNT_KEYS = (
     "bomb RPC unrecognised calls", "bomb RPC unrecognised members",
     "bomb RPC rows with an unresolved name",
     "bomb RPC object references read from raw bits", "bomb RPC rows without a usable value",
+    "bomb RPC rows with a non-finite value",
     "TimedBomb object references read from raw bits",
-    "vector rows read from raw bits", "vector rows where typed and raw disagree",
+    "vector rows read from raw bits", "vector rows with a non-finite value",
+    "vector rows where typed and raw disagree",
     "plant starts superseded by another start", "plant cancels without an open start",
     "plants without an open start", "plants by another player than the open start",
     "plant attempts still open at the end", "plants without a site effect",
@@ -94,7 +100,8 @@ COUNT_KEYS = (
     "site letters named by more than one destination", "plants without a bomb actor",
     "plant site sources disagree", "BombDestination name disagrees with plant_site",
     "plant sites from default A",
-    "TimedBomb rows without a usable value", "defuse starts that superseded an open attempt",
+    "TimedBomb rows without a usable value", "TimedBomb rows with a non-finite value",
+    "defuse starts that superseded an open attempt",
     "defuse state 0 without an open attempt", "defuse state 2 without an open attempt",
     "defuse states of another value", "defusers written after the start",
     "defusers that changed within an attempt", "defuse attempts without a defuser",
@@ -113,36 +120,61 @@ COUNT_KEYS = (
 def _round_starts(export: Path):
     """([start times], [round numbers]) from the roundStarted events, by time."""
     table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    rows = sorted((t, n) for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
-                                            table.column("time1").to_pylist(),
-                                            table.column("word0").to_pylist())
-                  if g == "roundStarted" and n is not None)
+    selected = table.filter(pc.and_(
+        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
+        pc.is_valid(table.column("word0"))))
+    rows = sorted(zip(selected.column("time1").to_pylist(),
+                      selected.column("word0").to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]
 
 
+def _field_code(value):
+    code = 0
+    if value is None or value.startswith(UNRESOLVED) or value.startswith(RPC_PREFIXES):
+        code |= 1
+    if value == SITE_EFFECT:
+        code |= 2
+    if value in _BOMB_FIELD_SET:
+        code |= 4
+    return code
+
+
+def _group_code(value):
+    if value is None:
+        return 0
+    code = 0
+    if value.endswith(EVENTS_SUFFIX):
+        code |= 1
+    if value.endswith(DESTINATION_SUFFIX):
+        code |= 2
+    if value.endswith(TIMED_BOMB_SUFFIX):
+        code |= 4
+    return code
+
+
 def _mask(batch):
-    group, field = text(batch, "group_path"), text(batch, "field_name")
-    # A row with no usable name stays in: dropping it would hide an RPC that did not resolve.
-    unnamed = pc.or_(pc.is_null(field), pc.starts_with(field, UNRESOLVED))
-    named = pc.or_(pc.starts_with(field, RPC_PREFIXES[0]), pc.starts_with(field, RPC_PREFIXES[1]))
-    rpc = pc.and_(pc.ends_with(group, EVENTS_SUFFIX), pc.or_(pc.fill_null(named, False), unnamed))
-    site = pc.and_(pc.ends_with(group, DESTINATION_SUFFIX),
-                   pc.fill_null(pc.equal(field, SITE_EFFECT), False))
-    bomb = pc.and_(pc.ends_with(group, TIMED_BOMB_SUFFIX),
-                   pc.fill_null(pc.is_in(field, value_set=pa.array(list(BOMB_FIELDS))), False))
-    return pc.or_(pc.or_(rpc, site), bomb)
+    fields = string_codes(batch.column("field_name"), _field_code)
+    groups = string_codes(batch.column("group_path"), _group_code)
+    return pc.not_equal(pc.bit_wise_and(fields, groups), pa.scalar(0, type=pa.int32()))
 
 
 def _scalar(row, kind, counts, prefix):
     """The row's value: typed, else read from its raw bits (counted), else None."""
-    typed = {"float": "value_f64", "bool": "value_bool"}.get(kind, "value_i64")
+    typed = _SCALAR_TYPED_COLUMNS.get(kind, "value_i64")
     if row[typed] is not None:
-        return row[typed]
+        value = row[typed]
+        if kind == "float" and not math.isfinite(value):
+            counts[f"{prefix} rows with a non-finite value"] += 1
+            return None
+        return value
     width = row["bit_count"]
     try:
         bits = Bits(row["raw_bits"], width)
         if kind == "float" and width in (32, 64):
             value = struct.unpack("<f" if width == 32 else "<d", bits.take_bytes(width))[0]
+            if not math.isfinite(value):
+                counts[f"{prefix} rows with a non-finite value"] += 1
+                return None
         elif kind == "int" and width == 32:
             value = bits.i32()
         elif kind in ("enum", "bool") and 0 < width <= 8:
@@ -168,12 +200,16 @@ def _vector(row, counts):
     typed = raw = None
     if row["value_str"] is not None:
         try:
-            typed = tuple(float(v) for v in row["value_str"].strip("()").split(","))
-            typed = typed if len(typed) == 3 else None
+            parts = row["value_str"].strip("()").split(",")
+            if len(parts) == 3:
+                typed = tuple(float(v) for v in parts)
         except ValueError:
             typed = None
     if row["bit_count"] == 192 and row["raw_bits"] is not None and len(row["raw_bits"]) == 24:
         raw = struct.unpack("<3d", row["raw_bits"])
+    if any(not math.isfinite(v) for v in (typed or ()) + (raw or ())):
+        counts["vector rows with a non-finite value"] += 1
+        return None
     if typed is not None and raw is not None and typed != raw:
         counts["vector rows where typed and raw disagree"] += 1
     if typed is None and raw is not None:
@@ -184,7 +220,9 @@ def _vector(row, counts):
 def _site_letters(export: Path, counts) -> dict:
     """{destination net GUID: (letter, path)} of every `BombDestination_<letter>` in net_guids."""
     table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                          lambda b: pc.starts_with(text(b, "path"), "BombDestination_"))
+                          lambda b: string_flags(
+                              b.column("path"),
+                              lambda path: path is not None and path.startswith("BombDestination_")))
     out = {}
     for guid, path in zip(table["net_guid"], table["path"]):
         if guid in out and out[guid][1] != path:
@@ -203,8 +241,11 @@ def _site_letters(export: Path, counts) -> dict:
 def _bomb_spawns(export: Path) -> dict:
     """{TimedBomb actor: time_ms of its first open} from actors.parquet."""
     table = read_selected(export / "actors.parquet", ["actor_net_guid", "event", "time_ms", "class_path"],
-                          lambda b: pc.and_(pc.equal(text(b, "event"), "open"),
-                                            pc.ends_with(text(b, "class_path"), TIMED_BOMB_SUFFIX)))
+                          lambda b: pc.and_(
+                              string_flags(b.column("event"), lambda event: event == "open"),
+                              string_flags(b.column("class_path"),
+                                           lambda path: path is not None
+                                           and path.endswith(TIMED_BOMB_SUFFIX))))
     spawns = {}
     for guid, time_ms in zip(table["actor_net_guid"], table["time_ms"]):
         spawns[guid] = min(time_ms, spawns.get(guid, time_ms))
@@ -302,10 +343,11 @@ def _order(record):
 def _rpc_row(row, ordinal, calls, open_calls, counts):
     """Group the rows of one RPC invocation: parameters of the same call share
     (actor, component, packet, time); a repeated parameter opens a new call."""
-    base, _, member = (row["field_name"] or "").partition(".")
-    if row["field_name"] is None or row["field_name"].startswith(UNRESOLVED):
+    field_name = row["field_name"]
+    if field_name is None or field_name.startswith(UNRESOLVED):
         counts["bomb RPC rows with an unresolved name"] += 1
         return
+    base, _, member = field_name.partition(".")
     if base not in RPC_MEMBERS:
         counts["bomb RPC unrecognised calls"] += 1
         return
@@ -345,8 +387,11 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
 def _bomb_row(row, bombs, defuses, planted_at_site, counts):
     actor, name, packet, time_ms = (row["actor_net_guid"], row["field_name"], row["packet_id"],
                                     row["time_ms"])
-    bomb = bombs.setdefault(actor, {"guid": actor, "open": None, "section": None, "remaining": None,
-                                    "last_defuser": None, "orphan_completed": None})
+    bomb = bombs.get(actor)
+    if bomb is None:
+        bomb = {"guid": actor, "open": None, "section": None, "remaining": None,
+                "last_defuser": None, "orphan_completed": None}
+        bombs[actor] = bomb
     value = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
     if value is None:
         if name == "PlantedAtSite":
@@ -435,8 +480,9 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
                 "site": None, "site_index": None, "destination_net_guid": None,
                 "destination_path": None, "bomb_net_guid": None, "planted_at_site_property": None}
 
-    for call in sorted((c for c in calls if c["rpc"] in (PLANT_START, PLANT_CANCEL, PLANTED)),
-                       key=lambda c: c["order"]):
+    for call in calls:
+        if call["rpc"] not in (PLANT_START, PLANT_CANCEL, PLANTED):
+            continue
         params = call["params"]
         if call["rpc"] == PLANT_START:
             if current is not None:
@@ -654,7 +700,8 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)],
+                        allow_nan=False)
 
 
 if __name__ == "__main__":

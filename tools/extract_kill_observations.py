@@ -473,9 +473,15 @@ def extract(export, *, hashes=None):
     }
 
 
+def summarize(document, out):
+    yield f"wrote {out}: {len(document['observations'])} serialized updates"
+    for table, counts in document["counts"].items():
+        for key, value in counts.items():
+            yield f"  {table}.{key}: {value}"
+
+
 def main(argv=None):
-    return run_json_cli(__doc__, extract, lambda d, out: [
-        f"wrote {out}: {len(d['observations'])} serialized updates"],
+    return run_json_cli(__doc__, extract, summarize,
         argv, sources=[Path(__file__)], ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 

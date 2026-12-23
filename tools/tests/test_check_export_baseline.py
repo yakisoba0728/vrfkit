@@ -493,7 +493,11 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                    "  PlayspaceAuthPlayspaces trailers: 0 empty deltas\n"
                    "  ActorListActors refused: 0 parent updates with a mismatched declaration\n"
                    "  PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration\n"
-                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces\n"
+                   "  AttachChildren trailers: 0 empty deltas\n"
+                   "  AttachmentDataAssets trailers: 0 empty deltas\n"
+                   "  AttachChildren refused: 0 parent updates with a mismatched declaration\n"
+                   "  AttachmentDataAssets refused: 0 parent updates with a mismatched declaration\n"
+                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets\n"
                    "  Checkpoint ActiveBlinds trailers: 0 empty deltas\n"
                    "  Checkpoint VisibleOverrides trailers: 0 empty deltas\n"
                    "  Checkpoint FocusProjectiles trailers: 0 empty deltas\n"
@@ -503,7 +507,11 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                    "  Checkpoint PlayspaceAuthPlayspaces trailers: 0 empty deltas\n"
                    "  Checkpoint ActorListActors refused: 0 parent updates with a mismatched declaration\n"
                    "  Checkpoint PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces\n"
+                   "  Checkpoint AttachChildren trailers: 0 empty deltas\n"
+                   "  Checkpoint AttachmentDataAssets trailers: 0 empty deltas\n"
+                   "  Checkpoint AttachChildren refused: 0 parent updates with a mismatched declaration\n"
+                   "  Checkpoint AttachmentDataAssets refused: 0 parent updates with a mismatched declaration\n"
+                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets\n"
                    "  Trailing bytes:   {trailing}\n"
                    f"GUID entries: {len(DECLARATIONS)}\n"
                    f"GUID paths: {literals} literals / {indices} indices / {indices} resolved\n")
@@ -804,7 +812,11 @@ ActorListActors trailers: 0 empty deltas
 PlayspaceAuthPlayspaces trailers: 0 empty deltas
 ActorListActors refused: 0 parent updates with a mismatched declaration
 PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
-Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces
+AttachChildren trailers: 0 empty deltas
+AttachmentDataAssets trailers: 0 empty deltas
+AttachChildren refused: 0 parent updates with a mismatched declaration
+AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
+Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
 """
 
     def run_fake_export(self, *, fail: bool):

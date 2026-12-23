@@ -36,7 +36,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli  # also imported from here by the other Parquet views
-from wire_bits import iter_selected, read_selected, text
+from wire_bits import iter_selected, read_selected, string_flags
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -65,9 +65,9 @@ DEFUSING = 1
 HALF_SECTION = 1
 #: The defuser is written when the defuse starts, 8 ms before the defuse event at the latest.
 DEFUSE_SLACK_MS = 100
-_NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
-                   RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
-                   *PHASE_RPCS.values()])
+_NAME_SET = frozenset([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
+                       RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
+                       *PHASE_RPCS.values()])
 _SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
 _FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "field_name", "value_i64", "value_str")
 
@@ -111,9 +111,11 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
 
 
 def _mask(batch):
-    names = text(batch, "field_name")
-    return pc.or_(pc.or_(pc.is_in(names, value_set=_NAMES), pc.starts_with(names, PLANT_START)),
-                  pc.starts_with(names, "RoundResults["))
+    return string_flags(
+        batch.column("field_name"),
+        lambda name: name is not None and (
+            name in _NAME_SET or name.startswith(PLANT_START)
+            or name.startswith("RoundResults[")))
 
 
 def _vector(value):
@@ -155,16 +157,25 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
 def _site_actors(export: Path, counts: Counter) -> dict:
     """{net GUID: site number} of every `BombDestination_<letter>` in net_guids.parquet."""
     names = _named(export, "net_guids", "path",
-                   lambda batch: pc.starts_with(text(batch, "path"), "BombDestination_"),
+                   lambda batch: string_flags(
+                       batch.column("path"),
+                       lambda path: path is not None and path.startswith("BombDestination_")),
                    counts, "BombDestination GUIDs named two sites")
-    letters = {g: _SITE_NAME.match(path) for g, path in names.items() if path}
-    return {g: ord(m.group(1)) - ord("A") for g, m in letters.items() if m}
+    out = {}
+    for guid, path in names.items():
+        if path:
+            match = _SITE_NAME.match(path)
+            if match:
+                out[guid] = ord(match.group(1)) - ord("A")
+    return out
 
 
 def _ceremony_classes(export: Path, counts: Counter) -> dict:
     """{actor GUID: class name} of the ceremony actors in actors.parquet."""
     paths = _named(export, "actors", "class_path",
-                   lambda batch: pc.ends_with(text(batch, "class_path"), "Ceremony_C"),
+                   lambda batch: string_flags(
+                       batch.column("class_path"),
+                       lambda path: path is not None and path.endswith("Ceremony_C")),
                    counts, "ceremony GUIDs named two classes")
     return {g: path.rsplit(".", 1)[-1] for g, path in paths.items() if path}
 
@@ -248,19 +259,24 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     opens = [min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None) for r in rounds]
     placed: dict[tuple[int, str], list] = {}
     with pq.ParquetFile(export / "events.parquet", pre_buffer=False) as source:
-        events = source.read(columns=["group", "time1", "word0"], use_threads=False).to_pylist()
-    ultimates = [e["time1"] for e in events if e["group"] == "characterUltimateUsed"]
-    switches = [e for e in events if e["group"] == "switchTeams"]
-    counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switches)
-    for what, t, value in [
-            *(("round_number", e["time1"], e["word0"]) for e in events if e["group"] == "roundStarted"),
-            *((SPIKE_COLUMNS[e["group"]], e["time1"], e["time1"]) for e in events
-              if e["group"] in SPIKE_COLUMNS), *observed]:
-        index = bisect.bisect_right(opens, t) - 1
-        if index < 0:
-            counts[f"{what} before the first round"] += 1
-        else:
-            placed.setdefault((index, what), []).append((t, value))
+        events = source.read(columns=["group", "time1", "word0"], use_threads=False)
+    groups = events.column("group").to_pylist()
+    times = events.column("time1").to_pylist()
+    words = events.column("word0").to_pylist()
+    ultimates = [t for g, t in zip(groups, times) if g == "characterUltimateUsed"]
+    switch_words = [w for g, w in zip(groups, words) if g == "switchTeams"]
+    counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switch_words)
+    round_started = [("round_number", t, w) for g, t, w in zip(groups, times, words)
+                     if g == "roundStarted"]
+    spike_events = [(SPIKE_COLUMNS[g], t, t) for g, t in zip(groups, times)
+                    if g in SPIKE_COLUMNS]
+    for items in (round_started, spike_events, observed):
+        for what, t, value in items:
+            index = bisect.bisect_right(opens, t) - 1
+            if index < 0:
+                counts[f"{what} before the first round"] += 1
+            else:
+                placed.setdefault((index, what), []).append((t, value))
     for (index, what), values in placed.items():
         if what in ("plant_site", "rpc_site"):
             if any(value is None for _, value in values):
@@ -312,7 +328,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     if rounds and rounds[-1]["start_ms"] is None:  # the last side switch resets into no round
         rounds.pop()
         counts["unstarted final round (dropped)"] += 1
-    switch_rounds = {e["word0"] for e in switches}
+    switch_rounds = set(switch_words)
     for ordinal, r in enumerate(rounds):
         r["round_ordinal"] = ordinal
         _finish_plant(r, counts, problems)

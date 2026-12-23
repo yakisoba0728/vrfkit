@@ -122,6 +122,15 @@ class TakeTests(unittest.TestCase):
         with self.assertRaises(wire.WireError):
             bits_of((0, 8)).take_bytes(9)
 
+    def test_take_int_reads_wide_bits_lsb_first_with_the_overrun_reason(self):
+        bits = bits_of((0b101, 3), (0x1FF, 9))
+        bits.read(3)
+        self.assertEqual(bits.take_int(9), 0x1FF)
+        self.assertEqual(bits_of((0, 8)).take_int(0), 0)
+        with self.assertRaises(wire.WireError) as raised:
+            bits_of((0, 8)).take_int(9)
+        self.assertEqual(str(raised.exception), wire.Bits.OVERRUN)
+
 
 class PackedTests(unittest.TestCase):
     def test_int_packed_round_trips_across_byte_counts(self):
@@ -464,6 +473,27 @@ class ParquetHelperTests(TempDirTestCase):
         batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])
         self.assertEqual(wire.text(batch, "n").to_pylist(), ["a", "b", "a"])
         self.assertEqual(wire.text(batch, "n").type, pa.string())
+
+    def test_string_flags_and_codes_share_dictionary_and_null_semantics(self):
+        dictionary = pa.array(["a", "b", None, "a"]).dictionary_encode()
+        plain = pa.array(["a", None, "b"])
+        self.assertEqual(
+            wire.string_flags(dictionary, lambda value: value in ("a", None)).to_pylist(),
+            [True, False, True, True],
+        )
+        self.assertEqual(
+            wire.string_flags(plain, lambda value: value in ("a", None)).to_pylist(),
+            [True, True, False],
+        )
+        codes = wire.string_codes(
+            dictionary,
+            lambda value: 1 if value == "a" else 2 if value is None else 0,
+        )
+        self.assertEqual(codes.to_pylist(), [1, 0, 2, 1])
+        self.assertEqual(
+            wire.string_codes(plain, lambda value: 1 if value == "b" else 0).to_pylist(),
+            [0, 0, 1],
+        )
 
 
 if __name__ == "__main__":

@@ -86,10 +86,21 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("EquippableStateMachine_Attack", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("EquippableStateMachine_PickUpOnCooldown", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     ("SwapCameras_StateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
+    // Legacy bare state machines (29-build sample): DashStateMachine declares
+    // handles 2 (CurrentState, 8/16/24 bits) and 4 (AuthStartWorldTime, 32
+    // bits); SlowRound, Reclaim and FireLaser also declare handle 3 (8/16/24).
+    ("DashStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
+    ("SlowRoundStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
+    ("ReclaimStateMachine", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
+    ("EquippableStateMachine_FireLaser", "/Script/ShooterGame.EquippableStateMachineComponent", GroupKind::RepLayout),
     // One native class, two instances; handle 2 is `AuthResourceAmount`
     // (magazine 0..100, reserve 0..200).
     ("MagazineAmmo", "/Script/ShooterGame.AmmoComponent", GroupKind::RepLayout),
     ("ReserveAmmo", "/Script/ShooterGame.AmmoComponent", GroupKind::RepLayout),
+    // Legacy bare charge component: handles 2, 5 and 7 all 32 bits
+    // (AuthResourceAmount, ChargesBoughtThisRound,
+    // TotalChargesAllowedToPurchaseThisRound).
+    ("EquipmentChargeComp", "/Script/ShooterGame.EquipmentChargeComponent", GroupKind::RepLayout),
     ("CalloutRegionTracker", "/Script/ShooterGame.CalloutRegionTrackingComponent", GroupKind::RepLayout),
     ("VisionComponent", "/Script/ShooterGame.ShooterCharacterVisionComponent", GroupKind::RepLayout),
     ("HealthDamageSection", "/Script/ShooterGame.ChildDamageSectionComponent", GroupKind::RepLayout),
@@ -702,7 +713,7 @@ mod tests {
                 "{leaf} is RepLayout-only",
             );
         }
-        assert_eq!(rep_layout, 50);
+        assert_eq!(rep_layout, 55);
         let class_net_cache: Vec<&str> = KNOWN_SUBOBJECT_CLASS_PATHS
             .iter()
             .filter(|(_, _, kind)| *kind == GroupKind::ClassNetCache)

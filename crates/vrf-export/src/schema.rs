@@ -2,10 +2,37 @@
 //! file it did not write. Every schema compiles under `parquet` alone; a
 //! table's array builder compiles only with the features that write it.
 
-use arrow_array::builder::{BinaryBuilder, StringBuilder};
-use arrow_array::{BinaryArray, StringArray};
+use arrow_array::builder::{BinaryBuilder, BooleanBuilder, StringBuilder};
+use arrow_array::{BinaryArray, BooleanArray, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
+
+/// A non-null boolean column, sized from the actual rows.
+#[allow(dead_code)]
+fn boolean_values(values: impl ExactSizeIterator<Item = bool> + Clone) -> BooleanArray {
+    let rows = values.len();
+    let mut builder = BooleanBuilder::with_capacity(rows);
+    for value in values {
+        builder.append_value(value);
+    }
+    builder.finish()
+}
+
+/// A nullable boolean column, sized like [`boolean_values`].
+#[allow(dead_code)]
+fn optional_boolean_values(
+    values: impl ExactSizeIterator<Item = Option<bool>> + Clone,
+) -> BooleanArray {
+    let rows = values.len();
+    let mut builder = BooleanBuilder::with_capacity(rows);
+    for value in values {
+        match value {
+            Some(value) => builder.append_value(value),
+            None => builder.append_null(),
+        }
+    }
+    builder.finish()
+}
 
 /// A non-null UTF-8 column, with its value buffer sized from the actual rows:
 /// `from_iter_values` starts at 1024 bytes and doubles, copying every realloc.
@@ -134,7 +161,7 @@ macro_rules! column {
     // A column read through a closure, for a value the row stores in another
     // shape (the typed value is one enum, not four options).
     ($rows:ident $name:ident @opt bool @get $get:expr) => {
-        column!(@array arrow_array::BooleanArray::from_iter($rows.clone().map($get)))
+        column!(@array optional_boolean_values($rows.clone().map($get)))
     };
     ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal) @get $get:expr) => {
         column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes))
@@ -145,8 +172,11 @@ macro_rules! column {
         ))
     };
     // Every bool form reaches the same builder through arrow's `BooleanAdapter`.
-    ($rows:ident $name:ident $(@opt)? $(@kind)? bool) => {
-        column!(@array arrow_array::BooleanArray::from_iter($rows.clone().map(|r| r.$name)))
+    ($rows:ident $name:ident @kind bool) => {
+        column!(@array boolean_values($rows.clone().map(|r| r.$name)))
+    };
+    ($rows:ident $name:ident @opt bool) => {
+        column!(@array optional_boolean_values($rows.clone().map(|r| r.$name)))
     };
     ($rows:ident $name:ident @kind str) => {
         column!(@array string_values($rows.clone().map(|r| &*r.$name)))

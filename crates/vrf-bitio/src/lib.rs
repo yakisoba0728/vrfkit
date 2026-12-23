@@ -717,14 +717,12 @@ fn load_u64_padded(data: &[u8], byte: usize) -> u64 {
             .enumerate()
             .fold(0, |word, (i, &b)| word | u64::from(b) << (8 * i));
     };
-    // `byte` is past `data.len() - 8` here, so the shift is at least 8; it
-    // reaches 64 only when no byte is left.
-    let shift = byte.saturating_sub(data.len() - 8).saturating_mul(8);
-    if shift >= 64 {
-        0
-    } else {
-        u64::from_le_bytes(*last) >> shift
+    if byte >= data.len() {
+        return 0;
     }
+    // `byte` is past `data.len() - 8` here, so the shift is 8..=56.
+    let shift = (byte + 8 - data.len()) * 8;
+    u64::from_le_bytes(*last) >> shift
 }
 
 /// The low `count` bits set, `count` in `1..=64`: a right shift is defined at 64,

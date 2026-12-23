@@ -307,22 +307,6 @@
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C",
-      "field": "CosmeticRandomSeed",
-      "checksum": 2863861815,
-      "type": "Int32",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 56 CosmeticRandomSeed Int32 for Ability_Clay_4_ClusterGrenade_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 32 bits; 719 distinct values among 719 main rows within their exports, a seed's signature. A recorded test vector 4elLQA== reads 1078716897."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C",
-      "field": "AttachComponent",
-      "checksum": 924082277,
-      "type": "ObjectNetGuid",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 9 AttachComponent ObjectNetGuid for Ability_Clay_4_ClusterGrenade_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,212 rows (730 main, 5,482 checkpoint), exactly 8/16/24 bits; on main rows every non-null value resolves to a component in net_guids (CollisionCylinder 724), 6 null, 0 unresolved."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C",
       "field": "RelativeScale3D",
       "checksum": 1992268157,
       "type": "VectorNetQuantize100",
@@ -336,22 +320,6 @@
       "type": "ObjectNetGuid",
       "observed_builds": ["++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
       "evidence": "Declared handle 58 CreatedByCharacter ObjectNetGuid for Ability_Clay_E_Boomba_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 5,823 rows (687 main, 5,136 checkpoint), exactly 8/16/24 bits; on main rows 681 of 687 resolve to a Clay_PC_C actor in the same export, 6 null, 0 unresolved. Same property checksum as the smoke CreatedByCharacter entries."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C",
-      "field": "CosmeticRandomSeed",
-      "checksum": 2863861815,
-      "type": "Int32",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 56 CosmeticRandomSeed Int32 for Ability_Clay_E_Boomba_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 32 bits; 719 distinct values among 719 main rows within their exports, a seed's signature. A recorded test vector 4elLQA== reads 1078716897."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C",
-      "field": "AttachComponent",
-      "checksum": 924082277,
-      "type": "ObjectNetGuid",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 9 AttachComponent ObjectNetGuid for Ability_Clay_E_Boomba_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,212 rows (730 main, 5,482 checkpoint), exactly 8/16/24 bits; on main rows every non-null value resolves to a component in net_guids (CollisionCylinder 724), 6 null, 0 unresolved."
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C",
@@ -371,22 +339,6 @@
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C",
-      "field": "CosmeticRandomSeed",
-      "checksum": 2863861815,
-      "type": "Int32",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 56 CosmeticRandomSeed Int32 for Ability_Clay_Q_Satchel_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 32 bits; 719 distinct values among 719 main rows within their exports, a seed's signature. A recorded test vector 4elLQA== reads 1078716897."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C",
-      "field": "AttachComponent",
-      "checksum": 924082277,
-      "type": "ObjectNetGuid",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 9 AttachComponent ObjectNetGuid for Ability_Clay_Q_Satchel_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,212 rows (730 main, 5,482 checkpoint), exactly 8/16/24 bits; on main rows every non-null value resolves to a component in net_guids (CollisionCylinder 724), 6 null, 0 unresolved."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C",
       "field": "RelativeScale3D",
       "checksum": 1992268157,
       "type": "VectorNetQuantize100",
@@ -403,35 +355,11 @@
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C",
-      "field": "CosmeticRandomSeed",
-      "checksum": 2863861815,
-      "type": "Int32",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 56 CosmeticRandomSeed Int32 for Ability_Clay_X_RocketLauncher_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 32 bits; 719 distinct values among 719 main rows within their exports, a seed's signature. A recorded test vector 4elLQA== reads 1078716897."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C",
-      "field": "AttachComponent",
-      "checksum": 924082277,
-      "type": "ObjectNetGuid",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 9 AttachComponent ObjectNetGuid for Ability_Clay_X_RocketLauncher_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,212 rows (730 main, 5,482 checkpoint), exactly 8/16/24 bits; on main rows every non-null value resolves to a component in net_guids (CollisionCylinder 724), 6 null, 0 unresolved."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C",
       "field": "RelativeScale3D",
       "checksum": 1992268157,
       "type": "VectorNetQuantize100",
       "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
       "evidence": "Declared handle 6 RelativeScale3D FVectorNetQuantize100 for Ability_Clay_X_RocketLauncher_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 31 bits; every row is (1,1,1)."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C",
-      "field": "AttachComponent",
-      "checksum": 924082277,
-      "type": "ObjectNetGuid",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 9 AttachComponent ObjectNetGuid for Projectile_Clay_Q_Satchel_Arming_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 4,833 rows (4,833 main, 0 checkpoint), exactly 8/16/24 bits; on main rows every non-null value resolves to a component in net_guids (StaticMeshComponent0 4,524, Cube 150, InstancedStaticMesh 114, HierarchicalInstancedStaticMesh 20, Grass_1_Clump 7, CollisionCylinder 7, TheScene 5, Slope 4), 2 null, 0 unresolved."
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C",

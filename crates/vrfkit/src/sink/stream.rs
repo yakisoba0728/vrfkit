@@ -23,7 +23,7 @@ use vrf_net::types::{FVector, NetworkGuid};
 
 use super::blobs::PlayerField;
 use super::field_names::FieldInfo;
-use super::intern::put;
+use super::intern::push_u32;
 use super::paths::{
     channel_archetype, combined_candidate, retire_channel_archetype, set_channel_archetype,
 };
@@ -202,16 +202,16 @@ impl FieldSink for ExportSink<'_> {
                 ..FieldValues::default()
             });
         } else if bit_count > 0 {
-            let fallback_reader = reader.clone();
-            let parsed = self.try_parse_rpc_params(handle, reader, field_name.as_deref());
-            if !parsed {
+            if let Err(reader) =
+                self.try_parse_rpc_params_retaining(handle, reader, field_name.as_deref())
+            {
                 // Nothing walked (no function name, or no parameter before the
                 // stream ended): one raw row for the whole payload.
                 self.push_field(FieldValues {
                     handle,
                     field_name,
                     bit_count,
-                    raw_bits: copy_raw_bits(fallback_reader, bit_count),
+                    raw_bits: copy_raw_bits(reader, bit_count),
                     ..FieldValues::default()
                 });
             }
@@ -401,7 +401,8 @@ impl ExportSink<'_> {
             });
 
             let field_name = self.channel_state.names.intern_fmt(|out| {
-                put(out, format_args!("_cnc_h{}", rpc.handle));
+                out.push_str("_cnc_h");
+                push_u32(out, rpc.handle);
             });
 
             self.push_field(FieldValues {

@@ -73,20 +73,25 @@ _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_
 _OWNER_GROUPS = (OEPI_GROUP, *PLAYER_STATE_GROUPS)
 
 COUNT_KEYS = (
-    "RoundInfos child rows", "RoundInfos raw windows", "RoundInfos windows from child rows",
+    "RoundInfos child rows", "RoundInfos child rows without a value", "RoundInfos raw windows",
+    "RoundInfos windows from child rows",
     "RoundInfos windows decoded from bits", "RoundInfos windows with both (agreeing)",
     "RoundInfos windows with both (disagreeing)", "RoundInfos windows that did not decode",
     "RoundInfos start members non-zero", "RoundInfos elements without a RoundNumber",
     "RoundInfos actors without a player", "RoundInfos actors whose controller names two players",
-    "money component rows", "money component actors without a player",
+    "roundStarted events without a round number",
+    "before rewards rows without a time",
+    "money component rows", "money component rows without a value", "money rows without a time",
+    "money component actors without a player",
     "start money carried from an earlier round",
     "end money before rewards carried from an earlier round",
     "money rows before the first round", "end money equals the last Money write",
     "end money differs from the last Money write", "end money without a Money write",
+    "end money with an untyped last Money write",
     "purchase actors", "purchases without a buyer", "purchases with an unknown buyer",
     "purchases without a resolvable item", "purchases for another player",
     "purchase source 2 with buyer == owner", "purchases before the first round",
-    "purchase owners without a player",
+    "purchases without a time", "purchase owners without a player",
 )
 
 
@@ -116,6 +121,10 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
                 add(field["handle"], field["name"])
     groups_path, fields_path = (export / "checkpoint_export_groups.parquet",
                                 export / "checkpoint_export_fields.parquet")
+    if groups_path.exists() != fields_path.exists():
+        raise ValueError(f"{group_suffix} checkpoint declaration tables are incomplete: "
+                         "checkpoint_export_groups.parquet and "
+                         "checkpoint_export_fields.parquet must exist together")
     if groups_path.exists() and fields_path.exists():
         groups = read_parquet(groups_path, columns=["checkpoint_index", "ordinal", "group_path"])
         wanted = {(c, o) for c, o, p in zip(groups.column("checkpoint_index").to_pylist(),
@@ -153,14 +162,43 @@ def _mask(batch):
     return pc.or_(exact, pc.starts_with(names, ROUND_INFOS + "["))
 
 
-def _rounds(export: Path):
-    """([start times], [round numbers]) from the roundStarted events, by time."""
+def _rounds(export: Path, counts=None):
+    """([start times], [round numbers]) from the roundStarted events, by time.
+
+    A roundStarted row without a word0 keeps its time boundary with a None
+    round number and is counted; dropping it would shift every later round.
+    A row without an integer time cannot be ordered and fails the run."""
     table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    rows = sorted((t, n) for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
-                                            table.column("time1").to_pylist(),
-                                            table.column("word0").to_pylist())
-                  if g == "roundStarted" and n is not None)
+    rows = []
+    for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
+                       table.column("time1").to_pylist(),
+                       table.column("word0").to_pylist()):
+        if g != "roundStarted":
+            continue
+        if type(t) is not int:
+            raise ValueError(f"roundStarted event has no usable time: {t!r}")
+        if n is not None and type(n) is not int:
+            raise ValueError(f"roundStarted event has no usable round number: {n!r}")
+        if n is None and counts is not None:
+            counts["roundStarted events without a round number"] += 1
+        rows.append((t, n))
+    rows.sort(key=lambda row: (row[0], row[1] is not None, row[1] if row[1] is not None else 0))
     return [t for t, _ in rows], [n for _, n in rows]
+
+
+def _position(time_ms, packet_id):
+    """Ordering key with a missing coordinate before any present one."""
+    return (time_ms is not None, time_ms if time_ms is not None else 0,
+            packet_id is not None, packet_id if packet_id is not None else 0)
+
+
+def _latest(writes):
+    """The last write by (time_ms, packet_id); an exact tie keeps physical order."""
+    best = None
+    for write in writes:
+        if best is None or _position(write[0], write[1]) >= _position(best[0], best[1]):
+            best = write
+    return best
 
 
 def _owners(rows: dict, groups: tuple) -> dict:
@@ -174,7 +212,7 @@ def build(export: Path) -> dict:
                                names=set(ROUND_INFO_MEMBERS))
     subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
                 if p.get("actor_net_guid") is not None}
-    starts, round_numbers = _rounds(export)
+    starts, round_numbers = _rounds(export, counts)
 
     owner, windows = {}, defaultdict(lambda: {"child": {}, "raw": []})
     order, money, purchase, first_owner = [], defaultdict(list), {}, {}
@@ -188,7 +226,11 @@ def build(export: Path) -> dict:
                 first_owner.setdefault(actor, row["value_i64"])
         elif name == BEFORE_REWARDS:
             if group == OEPI_GROUP:
-                before_rewards[actor].append((row["time_ms"], row["value_i64"]))
+                if type(row["time_ms"]) is not int:
+                    counts["before rewards rows without a time"] += 1
+                else:
+                    before_rewards[actor].append(
+                        (row["time_ms"], row["packet_id"], row["value_i64"]))
         elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
             if group != OEPI_GROUP:
                 continue
@@ -200,11 +242,18 @@ def build(export: Path) -> dict:
                 windows[key]["raw"].append((row["raw_bits"], row["bit_count"]))
             else:
                 counts["RoundInfos child rows"] += 1
+                if row["value_i64"] is None:
+                    counts["RoundInfos child rows without a value"] += 1
                 index, _, member = name[len(ROUND_INFOS) + 1:].partition("].")
                 windows[key]["child"][(int(index), member)] = row["value_i64"]
         elif group == MONEY_GROUP:
             counts["money component rows"] += 1
-            money[actor].append((row["time_ms"], name, row["value_i64"]))
+            if row["value_i64"] is None:
+                counts["money component rows without a value"] += 1
+            if type(row["time_ms"]) is not int:
+                counts["money rows without a time"] += 1
+                continue
+            money[actor].append((row["time_ms"], row["packet_id"], name, row["value_i64"]))
         elif group == PURCHASED_GROUP:
             record = purchase.setdefault(actor, {})
             record.setdefault("time_ms", row["time_ms"])
@@ -257,17 +306,17 @@ def build(export: Path) -> dict:
         index = bisect.bisect_right(starts, t) - 1
         return index if index >= 0 else None
 
-    per_round = defaultdict(lambda: defaultdict(list))  # (state actor, round index) -> field -> [(t, v)]
+    per_round = defaultdict(lambda: defaultdict(list))  # (state actor, round index) -> field -> [(t, packet, v)]
     for actor, rows in money.items():
         if actor not in subjects:
             counts["money component actors without a player"] += 1
             continue
-        for t, name, value in rows:
+        for t, packet, name, value in rows:
             index = window_of(t)
             if index is None:
                 counts["money rows before the first round"] += 1
             else:
-                per_round[(actor, index)][name].append((t, value))
+                per_round[(actor, index)][name].append((t, packet, value))
 
     snapshots = []
     seen_actors = set()
@@ -293,35 +342,47 @@ def build(export: Path) -> dict:
         window = window_of_round(starts, round_numbers, number)
         if window is not None:
             hi = starts[window + 1] if window + 1 < len(starts) else None
-            written = [(t, v) for t, v in before_rewards.get(actor, ()) if hi is None or t < hi]
+            written = [(t, p, v) for t, p, v in before_rewards.get(actor, ())
+                       if hi is None or t < hi]
             if written:  # an unchanged value is not resent: the last write stands
-                row["end_money_before_rewards"] = written[-1][1]
+                latest = _latest(written)
+                row["end_money_before_rewards"] = latest[2]
                 counts["end money before rewards carried from an earlier round"] += (
-                    written[-1][0] < starts[window])
+                    latest[0] < starts[window])
         if player is not None and window is not None:
             fields = per_round.get((player, window), {})
-            if fields.get("StartOfRoundMoney"):
-                row["start_money"] = fields["StartOfRoundMoney"][-1][1]
+            starts_now = fields.get("StartOfRoundMoney")
+            if starts_now:
+                row["start_money"] = _latest(starts_now)[2]
             else:  # an unchanged property is not sent again: its last value stands
-                earlier = [(t, v) for w in range(window)
-                           for t, v in per_round.get((player, w), {}).get("StartOfRoundMoney", ())]
+                earlier = [(t, p, v) for w in range(window)
+                           for t, p, v in per_round.get((player, w), {}).get("StartOfRoundMoney", ())]
                 if earlier:
-                    row["start_money"] = max(earlier)[1]
+                    row["start_money"] = _latest(earlier)[2]
                     counts["start money carried from an earlier round"] += 1
-            if fields.get("Money"):
-                row["money_low"] = min(v for _, v in fields["Money"])
-                last = fields["Money"][-1][1]
+            money_writes = fields.get("Money")
+            if money_writes:
+                values = [v for _, _, v in money_writes]
+                row["money_low"] = None if any(v is None for v in values) else min(values)
+                last = _latest(money_writes)[2]
                 if row["end_money"] is not None:
-                    counts["end money equals the last Money write" if last == row["end_money"]
-                           else "end money differs from the last Money write"] += 1
+                    if last is None:
+                        counts["end money with an untyped last Money write"] += 1
+                    else:
+                        counts["end money equals the last Money write" if last == row["end_money"]
+                               else "end money differs from the last Money write"] += 1
             elif row["end_money"] is not None:
                 counts["end money without a Money write"] += 1
-            granted = [(t, v) for w in range(window + 1)
-                       for t, v in per_round.get((player, w), {}).get("TotalMoneyGranted", ())]
-            row["total_money_granted"] = max(granted)[1] if granted else None
+            granted = [(t, p, v) for w in range(window + 1)
+                       for t, p, v in per_round.get((player, w), {}).get("TotalMoneyGranted", ())]
+            row["total_money_granted"] = _latest(granted)[2] if granted else None
         snapshots.append(row)
-    snapshots.sort(key=lambda r: (r["subject"] or "", r["round_number"] if r["round_number"] is not None
-                                   else -1, r["owner_info_net_guid"], r["round_index"]))
+    snapshots.sort(key=lambda r: (
+        r["subject"] or "",
+        r["round_number"] if r["round_number"] is not None else -1,
+        r["owner_info_net_guid"] is not None,
+        r["owner_info_net_guid"] if r["owner_info_net_guid"] is not None else 0,
+        r["round_index"]))
 
     purchases = _purchases(export, manifest, subjects, purchase, first_owner, starts, round_numbers,
                            counts)
@@ -360,9 +421,9 @@ def _purchases(export, manifest, subjects, purchase, first_owner, starts, round_
                               lambda b: pc.is_in(b.column("net_guid"), value_set=pa.array(sorted(items), pa.uint32())))
         items.update(zip(named["net_guid"], named["path"]))
     rows = []
-    for actor, record in sorted(purchase.items(), key=lambda kv: (kv[1].get("time_ms", 0), kv[0])):
-        if "Purchaseable" not in record:
-            continue
+    for actor, record in sorted(purchase.items(),
+                                key=lambda kv: _position(kv[1].get("time_ms"), kv[0])):
+        purchaseable = record.get("Purchaseable") or None
         buyer_guid = record.get("PurchasingPlayerState") or None
         buyer = subjects.get(buyer_guid)
         if buyer_guid is None:
@@ -377,20 +438,24 @@ def _purchases(export, manifest, subjects, purchase, first_owner, starts, round_
         counts["purchases for another player"] += bool(other)
         source = record.get("PurchasableTransactionSource")
         counts["purchase source 2 with buyer == owner"] += bool(source == 2 and other is False)
-        item = items.get(record["Purchaseable"])
+        item = items.get(purchaseable)
         counts["purchases without a resolvable item"] += item is None
+        time_ms = record.get("time_ms")
         number = None
-        index = bisect.bisect_right(starts, record["time_ms"]) - 1
-        if index < 0:
-            counts["purchases before the first round"] += 1
+        if type(time_ms) is not int:
+            counts["purchases without a time"] += 1
         else:
-            number = round_numbers[index]
+            index = bisect.bisect_right(starts, time_ms) - 1
+            if index < 0:
+                counts["purchases before the first round"] += 1
+            else:
+                number = round_numbers[index]
         path = classes.get(actor)
         hit = EQUIPPABLE_BY_PATH.get(path)
         rows.append({
-            "time_ms": record["time_ms"], "round_number": number, "equippable_net_guid": actor,
+            "time_ms": time_ms, "round_number": number, "equippable_net_guid": actor,
             "equippable_class_path": path, "equippable_name": hit[0] if hit else None,
-            "purchaseable_net_guid": record["Purchaseable"], "purchaseable": item,
+            "purchaseable_net_guid": purchaseable, "purchaseable": item,
             "buyer_subject": buyer, "buyer_player_state_net_guid": buyer_guid,
             "owner_subject": owner_subject, "purchased_for_other": other,
             "transaction_source": source,

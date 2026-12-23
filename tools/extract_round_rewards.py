@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -42,6 +43,7 @@ MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
 ARRAY = "TrackedRewards"
 EORB = "EndOfRoundBeforeRewardsMoney"
 PLAYERS = "AllPlayersObfuscatedPlayerInformation"
+FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
 REWARDS_LEN = 9
 CREDITS_INDEX = 1
 #: The credit cap: every capped round end in the 60-export sample lands on it.
@@ -132,7 +134,8 @@ def subject_unique_id(raw: bytes, bit_count: int) -> str:
 
 
 def _mask(batch):
-    group, name = text(batch, "group_path"), text(batch, "field_name")
+    group = text(batch, "group_path")
+    name = pc.replace_substring_regex(text(batch, "field_name"), FIELD_SUFFIX, "")
     ours = pc.and_(pc.equal(group, OEPI), pc.or_(
         pc.or_(pc.starts_with(name, ARRAY), pc.is_in(name, value_set=pa.array([EORB, "Owner"]))),
         pc.starts_with(name, PLAYERS)))
@@ -144,7 +147,7 @@ def _mask(batch):
 def _declarations(manifest: dict) -> dict[int, str]:
     for group in manifest.get("net_field_export_groups", []):
         if group["path"] == OEPI:
-            return {f["handle"]: f["name"] for f in group["fields"]}
+            return {f["handle"]: re.sub(FIELD_SUFFIX, "", f["name"]) for f in group["fields"]}
     return {}
 
 
@@ -165,7 +168,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
                "bit_count", "raw_bits", "value_i64", "value_bool"]
     for ordinal, row in iter_selected(export / "fields.parquet", columns, _mask):
-        group, name, actor, t = row["group_path"], row["field_name"], row["actor_net_guid"], row["time_ms"]
+        group, raw_name, actor, t = row["group_path"], row["field_name"], row["actor_net_guid"], row["time_ms"]
+        name = re.sub(FIELD_SUFFIX, "", raw_name) if raw_name is not None else None
         if group == MONEY_GROUP:
             if row["value_i64"] is not None:
                 money[actor].append((t, row["packet_id"], ordinal, row["value_i64"]))
@@ -368,11 +372,6 @@ def _check_round_ends(counts, writes, snapshots, state, money, connection):
         if any(e["rewards"][CREDITS_INDEX] is None for e in elements):
             counts["round ends: an element without Rewards"] += 1
             continue
-        i = bisect.bisect_left(money, position)
-        if i == len(money):
-            counts["round ends: no Money at or after E"] += 1
-            continue
-        after, previous = money[i][3], money[i - 1][3] if i else None
         paid = sum(e["rewards"][CREDITS_INDEX] for e in elements if e["RewardGrantStrategy"] == PAID_AT_ROUND_END)
         now = [e for e in elements if e["RewardGrantStrategy"] != PAID_AT_ROUND_END
                and e["first_ms"] == t and e["rewards"][CREDITS_INDEX]]
@@ -380,6 +379,15 @@ def _check_round_ends(counts, writes, snapshots, state, money, connection):
         granted = sum(e["rewards"][CREDITS_INDEX] for e in now if e["RewardName"] not in RESETS)
         expected = min(MAX_CREDITS, before_rewards + paid)
         with_grant = min(MAX_CREDITS, expected + granted)
+        i = bisect.bisect_left(money, position)
+        if i == len(money):
+            previous = money[-1][3] if money else None
+            if previous in (expected, with_grant) and money[-1][0] < t:
+                counts["round ends: balance already the expected value, no Money row"] += 1
+            else:
+                counts["round ends: no Money at or after E"] += 1
+            continue
+        after, previous = money[i][3], money[i - 1][3] if i else None
         if resets:
             key = "equal, reset to the GameStart/OvertimeStart credits" if after == resets[-1] else None
         elif after == expected:

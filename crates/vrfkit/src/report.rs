@@ -18,7 +18,7 @@ pub fn frame_skips(skips: &FrameSkips) -> String {
 #[cfg(feature = "export")]
 pub fn route_children(sink: &crate::sink::ExportStats) -> String {
     format!(
-        "{} player info / {} rewards / {} selected / {} kills / {} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / {} visible overrides / {} using characters / {} spawned attributes / {} spotted characters / {} effect locations / {} actor list actors / {} playspace auth playspaces",
+        "{} player info / {} rewards / {} selected / {} kills / {} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / {} visible overrides / {} using characters / {} spawned attributes / {} spotted characters / {} effect locations / {} actor list actors / {} playspace auth playspaces / {} attach children / {} attachment data assets",
         sink.route_children_player_information,
         sink.route_children_tracked_rewards,
         sink.route_children_selected_v2,
@@ -34,7 +34,9 @@ pub fn route_children(sink: &crate::sink::ExportStats) -> String {
         sink.route_children_spotted_characters,
         sink.route_children_ability_effect_locations,
         sink.route_children_actor_list_actors,
-        sink.route_children_playspace_auth_playspaces
+        sink.route_children_playspace_auth_playspaces,
+        sink.route_children_attach_children,
+        sink.route_children_attachment_data_assets
     )
 }
 

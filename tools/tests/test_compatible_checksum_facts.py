@@ -107,6 +107,9 @@ FACTS = [
     (541599010, [("PlayerMatchStatsComponent", "UPlayerMatchStatsComponent*")],
      ["APlayerMatchStatsComponent*", "UActorComponent*"], "FieldType::ObjectNetGuid",
      "BombPlayerState.PlayerMatchStatsComponent"),
+    (1496955607, [("UniqueId", "FUniqueNetIdRepl")],
+     ["FString", "FUniqueNetId"], None,
+     "BombPlayerState.UniqueId"),
 ]
 
 #: Blueprint properties typed by exact group, name and checksum

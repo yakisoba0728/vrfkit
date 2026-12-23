@@ -150,12 +150,10 @@ fn parse_rep_layout_impl<S: FieldSink + ?Sized>(
             // case: `sub_reader(0)` is an empty window that cannot overrun.
             let payload_bits = reader.read_int_packed()?;
 
-            if payload_bits as u64 > reader.bits_remaining() {
+            let Ok(sub) = reader.sub_reader(payload_bits as u64) else {
                 remainder = RepLayoutRemainder::Malformed(abandon(reader, record_start));
                 break;
-            }
-
-            let sub = reader.sub_reader(payload_bits as u64)?;
+            };
             sink.on_field(handle, payload_bits, sub);
             *field_count += 1;
         }
@@ -220,12 +218,10 @@ pub(crate) fn parse_class_net_cache_content_block<S: FieldSink + ?Sized>(
                 break;
             }
             let payload_bits = reader.read_int_packed()?;
-            if payload_bits as u64 > reader.bits_remaining() {
+            let Ok(sub) = reader.sub_reader(payload_bits as u64) else {
                 abandoned_bits = abandon(reader, record_start);
                 break;
-            }
-
-            let sub = reader.sub_reader(payload_bits as u64)?;
+            };
             sink.on_rpc(handle, payload_bits, sub);
             *rpc_count += 1;
         }

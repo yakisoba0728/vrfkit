@@ -3,6 +3,7 @@
 //! replay. The bare-name resolvers over the leaf index live in `resolve`; this
 //! module is the storage and the direct lookups.
 
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use crate::error::{Result, SchemaError};
@@ -430,23 +431,29 @@ impl NetGuidCache {
         outer: Option<NetworkGuid>,
     ) {
         let outer = outer.filter(|g| g.is_valid());
-        if let Some(entry) = self.guids.get_mut(&net_guid) {
-            if &*entry.path == path.as_ref() && entry.outer == outer {
-                return;
+        let inserted = match self.guids.entry(net_guid) {
+            Entry::Occupied(mut entry) => {
+                let existing = entry.get_mut();
+                if &*existing.path == path.as_ref() && existing.outer == outer {
+                    return;
+                }
+                existing.path = Arc::from(path.as_ref());
+                existing.outer = outer;
+                false
             }
-            entry.path = Arc::from(path.as_ref());
-            entry.outer = outer;
+            Entry::Vacant(entry) => {
+                entry.insert(GuidEntry {
+                    path: Arc::from(path.as_ref()),
+                    outer,
+                });
+                true
+            }
+        };
+        if inserted {
+            self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
+        } else {
             self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
-            return;
         }
-        self.guids.insert(
-            net_guid,
-            GuidEntry {
-                path: Arc::from(path.as_ref()),
-                outer,
-            },
-        );
-        self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
     }
 
     /// [`Self::set_net_guid_path`] from an already shared path: a reference
@@ -459,17 +466,26 @@ impl NetGuidCache {
         outer: Option<NetworkGuid>,
     ) {
         let outer = outer.filter(|g| g.is_valid());
-        if let Some(entry) = self.guids.get_mut(&net_guid) {
-            if entry.path == path && entry.outer == outer {
-                return;
+        let inserted = match self.guids.entry(net_guid) {
+            Entry::Occupied(mut entry) => {
+                let existing = entry.get_mut();
+                if existing.path == path && existing.outer == outer {
+                    return;
+                }
+                existing.path = path;
+                existing.outer = outer;
+                false
             }
-            entry.path = path;
-            entry.outer = outer;
+            Entry::Vacant(entry) => {
+                entry.insert(GuidEntry { path, outer });
+                true
+            }
+        };
+        if inserted {
+            self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
+        } else {
             self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
-            return;
         }
-        self.guids.insert(net_guid, GuidEntry { path, outer });
-        self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
     }
 
     /// Resolve a NetGUID to its object path.
@@ -829,6 +845,45 @@ mod tests {
             (start.0 + 3, start.1 + 4),
             "a GUID after clear is new"
         );
+    }
+
+    /// The shared-path setter follows the same insert/mutate rules as the
+    /// owned-string one.
+    #[test]
+    fn shared_guid_paths_follow_the_same_generation_rules() {
+        let mut cache = NetGuidCache::new();
+        let start = (
+            cache.guid_insert_generation(),
+            cache.guid_mutate_generation(),
+        );
+        let shared: Arc<str> = Arc::from("/Game/Test.Test_C");
+        cache.set_net_guid_path_arc(17, Arc::clone(&shared), None);
+        assert_eq!(
+            (
+                cache.guid_insert_generation(),
+                cache.guid_mutate_generation()
+            ),
+            (start.0 + 1, start.1)
+        );
+        cache.set_net_guid_path_arc(17, Arc::clone(&shared), None);
+        assert_eq!(
+            (
+                cache.guid_insert_generation(),
+                cache.guid_mutate_generation()
+            ),
+            (start.0 + 1, start.1),
+            "unchanged is no write"
+        );
+        cache.set_net_guid_path_arc(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
+        assert_eq!(
+            (
+                cache.guid_insert_generation(),
+                cache.guid_mutate_generation()
+            ),
+            (start.0 + 1, start.1 + 1)
+        );
+        assert_eq!(cache.get_path_by_guid(17), Some("/Game/Test.Other_C"));
+        assert_eq!(cache.get_outer_guid(17), Some(NetworkGuid(1)));
     }
 
     #[test]

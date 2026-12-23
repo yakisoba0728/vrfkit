@@ -45,6 +45,7 @@ BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
 #: Holder kinds that mean somebody is actually carrying the spike.
 HELD_KINDS = ("player", "proxy")
+HOLDER_KINDS = ("player", "proxy", "loose", "unknown")
 
 #: Owner classes that mean nobody carries it, matched on the leaf name.
 LOOSE_CLASSES = ("EquippableGroundPickup_C", "EquippablePickupProjectile_C")
@@ -210,9 +211,14 @@ def build(out_dir: Path):
             zip(*(f[c] for c in FIELD_COLUMNS))):
         if name == "Instigator":
             if obj is None:
+                if value is None:
+                    raise ValueError(f"Instigator row at {t} ms has no typed value; re-export")
                 histories[actor].append(((t, packet, ordinal), value))
         elif name == "Owner":
-            if obj is None and BOMB_CLASS in grp and value is not None:
+            if obj is None and BOMB_CLASS in grp:
+                if value is None:
+                    raise ValueError(
+                        f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export")
                 owner_log[actor].append(((t, packet, ordinal), value))
         elif grp.endswith("AresInventory") and value in bombs:
             in_hand.setdefault((actor, value), []).append(t)
@@ -303,8 +309,8 @@ def main() -> int:
 
     by_kind = Counter(r["holder_kind"] for r in rows)
     print(f"wrote {args.out} ({len(rows)} custody intervals)")
-    for k, n in sorted(by_kind.items()):
-        print(f"  {k:8s} {n}")
+    for k in sorted(HOLDER_KINDS):
+        print(f"  {k:8s} {by_kind.get(k, 0)}")
     print(f"  malformed roundStarted metadata: {malformed_round_meta} "
           f"(round_number is null for the interval(s) it touches)")
     earlier = sum(r["carrier_identity_provenance"] == EARLIER_PROVENANCE for r in rows)
@@ -312,8 +318,8 @@ def main() -> int:
           f"player identity: {json.dumps(identity, sort_keys=True)}")
 
     held = [r for r in rows if r["holder_kind"] in HELD_KINDS]
-    print(f"  rounds {len({r['round_number'] for r in rows})}, "
-          f"with a carrier {len({r['round_number'] for r in held})}, "
+    print(f"  rounds {len({r['round_number'] for r in rows if r['round_number'] is not None})}, "
+          f"with a carrier {len({r['round_number'] for r in held if r['round_number'] is not None})}, "
           f"bombs {len({r['bomb_net_guid'] for r in rows})}")
 
     # The carrier at plant time is the join's answer: `spikePlanted` names no planter.

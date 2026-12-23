@@ -44,10 +44,10 @@ CHECKPOINT_FIELD_COLS = sections.CP_FIELDS
 EDGE_STATUSES = ("present", "null", "absent", "duplicate", "invalid")
 #: Every status `active_instance()` can return.
 LIFECYCLE_STATUSES = (
-    "active", "lifecycle_time_regression", "ambiguous_actor_lifecycle",
-    "lifecycle_boundary_same_time", "no_prior_actor_open",
-    "actor_reopened_without_unique_active_instance", "actor_close_without_open",
-    "actor_close_identity_mismatch", "actor_closed",
+    "active", "missing_lifecycle_clock", "lifecycle_time_regression",
+    "ambiguous_actor_lifecycle", "lifecycle_boundary_same_time",
+    "no_prior_actor_open", "actor_reopened_without_unique_active_instance",
+    "actor_close_without_open", "actor_close_identity_mismatch", "actor_closed",
 )
 #: Every final source status: a non-present causer edge, a non-active causer
 #: lifecycle, or the reference outcome of an active one.
@@ -147,7 +147,9 @@ class _Lifecycle(list):
     def _index(self):
         if self._built is None or self._built[0] != len(self):
             clocks = [(x["time_ms"], x["packet_id"]) for x in self]
-            if any(b < a for a, b in zip(clocks, clocks[1:])):
+            if any(t is None or p is None for t, p in clocks):
+                error = "missing_lifecycle_clock"
+            elif any(b < a for a, b in zip(clocks, clocks[1:])):
                 error = "lifecycle_time_regression"
             elif len(set(clocks)) != len(clocks):
                 error = "ambiguous_actor_lifecycle"
@@ -187,7 +189,11 @@ class _Lifecycle(list):
 
     def upto(self, event):
         """The rows at or before `event`, in order."""
+        if event[0] is None or event[1] is None:
+            return []
         _, error, clocks = self._index()[:3]
+        if error == "missing_lifecycle_clock":
+            return []
         if error is not None and error != "ambiguous_actor_lifecycle":
             return [x for x in self if (x["time_ms"], x["packet_id"]) <= event]
         # Non-decreasing clocks: the rows at or before an event are a prefix.
@@ -195,6 +201,8 @@ class _Lifecycle(list):
 
 
 def active_instance(rows, guid, event):
+    if event[0] is None or event[1] is None:
+        return None, "missing_lifecycle_clock"
     seq = rows.get(guid, [])
     if not isinstance(seq, _Lifecycle):
         seq = _Lifecycle(seq)
@@ -259,6 +267,10 @@ def amount_of(group):
         return {"status": "validated", "heal_taken": state["scalar"],
                 "sections": state["sections"], "array_capacity": state["array_capacity"]}
     return {"status": "invalid", "error": error, "heal_taken": None, "sections": []}
+
+
+def _coordinate_sort_key(key):
+    return tuple((value is None, value) for value in key)
 
 
 def parse_observation(key, items, guid_paths, actors, refs, players, segments, declared):
@@ -476,7 +488,7 @@ def extract(export):
         section_declarations = sections.declarations(manifest, (ROUTE,))
         observations = [
             parse_observation(k, v, paths, actors, refs, players, segments[k], section_declarations)
-            for k, v in sorted(groups.items())
+            for k, v in sorted(groups.items(), key=lambda item: _coordinate_sort_key(item[0]))
         ]
     else:
         observations = []

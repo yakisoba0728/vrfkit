@@ -7,17 +7,12 @@ use crate::types::{RotatorQuantization, VectorQuantization};
 
 /// Sorted by (field name, group path, compatible checksum).
 #[rustfmt::skip]
-pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 260] = [
+pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 251] = [
     ("A", "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", 988169428, FieldType::UInt32),
     ("A", "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C", 988169428, FieldType::UInt32),
     ("ActiveSlowTimeEffects", "/Game/GameModes/Bomb/BombGameState.BombGameState_C", 1807371052, FieldType::Bool),
     ("ActiveSlowTimeEffects", "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C", 1807371052, FieldType::Bool),
     ("AssignedPlayspace", "/Game/Characters/Sequoia/S0/Ability_X/Actor_Sequoia_X_StandardArena.Actor_Sequoia_X_StandardArena_C", 2379229353, FieldType::ObjectNetGuid),
-    ("AttachComponent", "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C", 924082277, FieldType::ObjectNetGuid),
-    ("AttachComponent", "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C", 924082277, FieldType::ObjectNetGuid),
-    ("AttachComponent", "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C", 924082277, FieldType::ObjectNetGuid),
-    ("AttachComponent", "/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C", 924082277, FieldType::ObjectNetGuid),
-    ("AttachComponent", "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C", 924082277, FieldType::ObjectNetGuid),
     ("AuthInitialRandomSeed", "/Script/ShooterGame.NetworkedRandomNumberGeneratorComponent", 1366626417, FieldType::Int32),
     ("AvatarActor", "/Script/ShooterGame.AresAbilitySystemComponent", 1829222345, FieldType::ObjectNetGuid),
     ("B", "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", 379198054, FieldType::Byte),
@@ -57,10 +52,6 @@ pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 260] = [
     ("ClutchPlayer", "/Game/ClutchCeremony.ClutchCeremony_C", 829915424, FieldType::ObjectNetGuid),
     ("Collision Offset Position", "/Game/Equippables/Finishers/WaterBlaster/Functions/FXC_WaterBlaster_Finisher_Destructible.FXC_WaterBlaster_Finisher_Destructible_C", 4217858995, FieldType::VectorDouble),
     ("Collision Offset Position", "/Game/Equippables/Finishers/_Core/FXC_Finisher_Destructible.FXC_Finisher_Destructible_C", 4217858995, FieldType::VectorDouble),
-    ("CosmeticRandomSeed", "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C", 2863861815, FieldType::Int32),
-    ("CosmeticRandomSeed", "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C", 2863861815, FieldType::Int32),
-    ("CosmeticRandomSeed", "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C", 2863861815, FieldType::Int32),
-    ("CosmeticRandomSeed", "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C", 2863861815, FieldType::Int32),
     ("CreatedByCharacter", "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C", 2035145197, FieldType::ObjectNetGuid),
     ("CreatedByCharacter", "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C", 2035145197, FieldType::ObjectNetGuid),
     ("CreatedByCharacter", "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C", 2035145197, FieldType::ObjectNetGuid),

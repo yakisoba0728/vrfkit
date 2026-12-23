@@ -45,10 +45,14 @@ class ActorIdentityIndex:
                 raise InputError('unknown actor lifecycle event')
             if row['event'] == 'dormant':
                 continue
-            previous = self.lifecycle[guid]
-            if previous and (row['time_ms'], row['packet_id']) < previous[-1]['coordinate']:
+            coordinate = (row['time_ms'], row['packet_id'])
+            if type(coordinate[0]) is not int or type(coordinate[1]) is not int:
                 self.invalid_order.add(guid)
-            previous.append({'coordinate': (row['time_ms'], row['packet_id']),
+                continue
+            previous = self.lifecycle[guid]
+            if previous and coordinate < previous[-1]['coordinate']:
+                self.invalid_order.add(guid)
+            previous.append({'coordinate': coordinate,
                              'event': row['event'], 'class_path': row['class_path'],
                              'source_row': ordinal})
         for ordinal, row in player_states:
@@ -89,6 +93,7 @@ class ActorIdentityIndex:
             return unresolved('non_character_actor')
         samples = [x for x in self.properties.get(guid, [])
                    if x['group_path'] == opened['class_path']
+                   and type(x['time_ms']) is int and type(x['packet_id']) is int
                    and (x['time_ms'], x['packet_id']) >= opened['coordinate']
                    and x['time_ms'] <= timestamp]
         if any(x['time_ms'] == timestamp for x in samples):
@@ -202,8 +207,11 @@ def match_deaths(deaths, complete_main):
     for index, observation in enumerate(complete_main):
         pair = (observation['actor_net_guid'], observation['members']['victim_ref'],
                 observation['members']['round_number'])
-        matches = [i for i in by_pair.get(pair, [])
-                   if 0 <= observation['time_ms']-deaths[i]['time1'] <= MAX_REPLICATION_LAG_MS]
+        observation_time = observation.get('time_ms')
+        matches = []
+        if type(observation_time) is int:
+            matches = [i for i in by_pair.get(pair, [])
+                       if 0 <= observation_time-deaths[i]['time1'] <= MAX_REPLICATION_LAG_MS]
         candidates.append(matches)
         for i in matches:
             reverse[i].append(index)
@@ -243,6 +251,8 @@ def extract(export):
                           payload_issue=validate_event_payload(row, 1, 2, 'EReplayEventGroup::RoundStart'))
             raw = record.pop('raw_payload')
             record['raw_payload_hex'] = raw.hex() if raw is not None else None
+            if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
+                record['payload_seconds'] = None
             rounds.append(record)
     for ordinal,row in enumerate(event_rows):
         if row['group'] != 'characterDeath':
@@ -257,6 +267,8 @@ def extract(export):
         record = dict(row)
         raw_payload = record.pop('raw_payload')
         record['raw_payload_hex'] = raw_payload.hex() if raw_payload is not None else None
+        if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
+            record['payload_seconds'] = None
         record.update(event_row_ordinal=ordinal,payload_issue=issue,killer_identity=killer,
                       victim_identity=victim,identity_relation=relation,
                       round_identity=resolve_round(rounds,row['time1']))
@@ -290,16 +302,18 @@ def extract(export):
                  for i,x in enumerate(complete) if i not in observation_to_event]
     for item in unmatched:
         observation=observations['observations'][item['observation_source_index']]
+        observation_time=observation.get('time_ms')
         item['different_killer_same_victim_context'] = [
             {'event_row_ordinal':death['event_row_ordinal'],
              'event_killer_player_state_ref':death['killer_identity']['player_state_ref'],
-             'replication_lag_ms':observation['time_ms']-death['time1']}
+             'replication_lag_ms':observation_time-death['time1']}
             for death in deaths
-            if joinable(death)
+            if type(observation_time) is int
+            and joinable(death)
             and death['round_identity']['round_number'] == observation['members']['round_number']
             and death['victim_identity']['player_state_ref'] == observation['members']['victim_ref']
             and death['killer_identity']['player_state_ref'] != observation['actor_net_guid']
-            and 0 <= observation['time_ms']-death['time1'] <= MAX_REPLICATION_LAG_MS
+            and 0 <= observation_time-death['time1'] <= MAX_REPLICATION_LAG_MS
         ]
     if inputs != {name:file_sha(export/name) for name in inputs} or manifest_hash != file_sha(export/'manifest.json'):
         raise InputError('source export changed during ledger extraction')
@@ -325,10 +339,20 @@ def extract(export):
     }
 
 
+def summarize(document, out):
+    counts = document['counts']
+    yield (f"wrote {out}: {counts['character_death_events']} character-death events, "
+           f"{counts['matched_pairs']} matched observations")
+    for key, value in counts.items():
+        if isinstance(value, dict):
+            for subkey, count in value.items():
+                yield f"  {key}.{subkey}: {count}"
+        else:
+            yield f"  {key}: {value}"
+
+
 def main(argv=None):
-    return run_json_cli(__doc__, extract, lambda d, out: [
-        f"wrote {out}: {d['counts']['character_death_events']} character-death events, "
-        f"{d['counts']['matched_pairs']} matched observations"],
+    return run_json_cli(__doc__, extract, summarize,
         argv, sources=[Path(__file__).with_name(name) for name in SOURCE_NAMES],
         ensure_ascii=True, separators=(',', ':'), allow_nan=False)
 

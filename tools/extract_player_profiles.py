@@ -9,7 +9,8 @@ replicated value per member), ultimate points and activations, ping and the
 players they spectated. Also: callout regions visited (CalloutRegionTrackingComponent
 `CurrentRegion` ids), every ForceModuleManagerComponent apply/remove RPC with
 its module and source resolved through net_guids, and the server frame-time
-distribution from BombGameState `MulticastUpdateServerPerformanceInfo`.
+distribution from BombGameState (and Swiftplay's game state)
+`MulticastUpdateServerPerformanceInfo`.
 
 A value that is not on the wire is null, never 0. The frame time is read from
 the typed `value_f64` when the exporter typed it and otherwise from the 32
@@ -33,14 +34,18 @@ import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
-from wire_bits import iter_selected, read_parquet, text
+from wire_bits import iter_selected, load_net_guids, read_parquet, text
 
 SCHEMA_VERSION = 1
 PLAYER_STATE = PLAYER_STATE_GROUPS[0]  # Swiftplay replays name their player state otherwise
 CALLOUT_SUFFIX = "CalloutRegionTrackingComponent"
 FORCE_SUFFIX = "ForceModuleManagerComponent_ClassNetCache"
-GAME_STATE_SUFFIX = "BombGameState.BombGameState_C_ClassNetCache"
+GAME_STATE_SUFFIXES = (
+    "BombGameState.BombGameState_C_ClassNetCache",
+    "Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache",
+)
 FRAME_TIME = "MulticastUpdateServerPerformanceInfo.ServerFrameTimeMs"
+FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
 APPLY = "NetMulticastApplyForceModule."
 REMOVE = "NetMulticastRemoveForceModule."
 CROSSHAIR_FLOATS = (
@@ -96,9 +101,12 @@ def read_loadouts(manifest: dict, counts: Counter) -> dict:
         except json.JSONDecodeError:
             counts["game_specific_data entries that did not parse"] += 1
             continue
-        for player in entry.get("playerLoadouts", ()) if isinstance(entry, dict) else ():
+        if not isinstance(entry, dict):
+            counts["game_specific_data entries that did not parse"] += 1
+            continue
+        for player in entry.get("playerLoadouts", ()):
             counts["loadouts"] += 1
-            if not player.get("subject"):
+            if not isinstance(player, dict) or not player.get("subject"):
                 counts["loadouts without a subject"] += 1
                 continue
             loadouts[player["subject"]] = _loadout(player)
@@ -108,8 +116,12 @@ def read_loadouts(manifest: dict, counts: Counter) -> dict:
 def _value(row, counts):
     """The row's value: typed, else the single raw bit of a one-bit member, else None."""
     for key in ("value_bool", "value_i64", "value_f64"):
-        if row[key] is not None:
-            return row[key]
+        value = row[key]
+        if value is not None:
+            if isinstance(value, float) and not math.isfinite(value):
+                counts["rows with no usable value"] += 1
+                return None
+            return value
     if row["bit_count"] == 1 and row["raw_bits"]:
         counts["untyped one-bit rows read from the bit"] += 1
         return bool(row["raw_bits"][0] & 1)
@@ -147,6 +159,8 @@ def _vector(value):
         x, y, z = map(float, value.strip("()").split(","))
     except (AttributeError, ValueError):
         return None, None, None
+    if not all(math.isfinite(v) for v in (x, y, z)):
+        return None, None, None
     return x, y, z
 
 
@@ -154,14 +168,17 @@ def _resolver(export: Path):
     names = {}
     path = export / "net_guids.parquet"
     if path.exists():
-        table = read_parquet(path, columns=["net_guid", "path"])
-        names = dict(zip(table.column("net_guid").to_pylist(), table.column("path").to_pylist()))
+        names = {guid: name for guid, name in load_net_guids(export, "path").items() if name}
     classes = {}
     path = export / "actors.parquet"
     if path.exists():
         table = read_parquet(path, columns=["actor_net_guid", "class_path"])
-        classes = dict(zip(table.column("actor_net_guid").to_pylist(),
-                           table.column("class_path").to_pylist()))
+        seen = defaultdict(set)
+        for guid, class_path in zip(table.column("actor_net_guid").to_pylist(),
+                                    table.column("class_path").to_pylist()):
+            if class_path:
+                seen[guid].add(class_path)
+        classes = {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}
 
     def name(guid):
         if not guid:
@@ -173,11 +190,13 @@ def _resolver(export: Path):
 
 
 def _mask(batch):
-    group, field = text(batch, "group_path"), text(batch, "field_name")
+    group, raw_field = text(batch, "group_path"), text(batch, "field_name")
+    field = pc.replace_substring_regex(raw_field, FIELD_SUFFIX, "")
     state = pc.and_(pc.is_in(group, value_set=pa.array(PLAYER_STATE_GROUPS)), pc.is_in(field, value_set=pa.array(STATE_FIELDS)))
     callout = pc.and_(pc.ends_with(group, CALLOUT_SUFFIX), pc.equal(field, "CurrentRegion"))
     force = pc.and_(pc.ends_with(group, FORCE_SUFFIX), pc.starts_with(field, "NetMulticast"))
-    server = pc.and_(pc.ends_with(group, GAME_STATE_SUFFIX), pc.equal(field, FRAME_TIME))
+    server = pc.and_(pc.or_(*[pc.ends_with(group, suffix) for suffix in GAME_STATE_SUFFIXES]),
+                     pc.equal(field, FRAME_TIME))
     return pc.or_(pc.or_(state, callout), pc.or_(force, server))
 
 
@@ -195,7 +214,7 @@ def build(export: Path) -> dict:
     applies, removes, frames = defaultdict(list), Counter(), []
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
         group, field = row["group_path"], row["field_name"]
-        field = re.sub(r"_\d+_[0-9A-F]{32}$", "", field)
+        field = re.sub(FIELD_SUFFIX, "", field)
         if group in PLAYER_STATE_GROUPS:
             counts["player state rows"] += 1
             if row["actor_net_guid"] not in players:
@@ -209,6 +228,8 @@ def build(export: Path) -> dict:
                 counts["callout rows of actors that are not a player body"] += 1
             elif row["value_i64"] is not None:
                 regions[subject].append(row["value_i64"])
+            else:
+                counts["rows with no usable value"] += 1
         elif group.endswith(FORCE_SUFFIX):
             key = (row["actor_net_guid"], row["packet_id"], row["time_ms"])
             if field.startswith(APPLY):
@@ -221,7 +242,10 @@ def build(export: Path) -> dict:
                 packet_applies[-1][member_name] = row
             elif field == REMOVE + "ModuleType":
                 counts["force module removes"] += 1
-                removes[row["value_i64"]] += 1
+                if row["value_i64"] is None:
+                    counts["rows with no usable value"] += 1
+                else:
+                    removes[row["value_i64"]] += 1
         else:
             value = _frame_time(row, counts)
             if value is not None:
@@ -237,10 +261,19 @@ def build(export: Path) -> dict:
             source = name_of(source_guid)
             counts["force module applies with an unnamed module"] += int(module is None)
             counts["force module applies with an unnamed source"] += int(source_guid is not None and source is None)
-            x, y, z = _vector(members["SourceLocation"]["value_str"]) if "SourceLocation" in members else (None,) * 3
+            if "SourceLocation" in members:
+                x, y, z = _vector(members["SourceLocation"]["value_str"])
+                if (x, y, z) == (None, None, None):
+                    counts["rows with no usable value"] += 1
+            else:
+                x, y, z = (None,) * 3
 
             def member(key, field="value_i64", _members=members):
-                return _members[key][field] if key in _members else None
+                value = _members[key][field] if key in _members else None
+                if field == "value_f64" and value is not None and not math.isfinite(value):
+                    counts["rows with no usable value"] += 1
+                    return None
+                return value
 
             force_modules.append({
                 "time_ms": time_ms, "character_net_guid": character, "subject": bodies.get(character),
@@ -313,7 +346,8 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)],
+                        allow_nan=False)
 
 
 if __name__ == "__main__":

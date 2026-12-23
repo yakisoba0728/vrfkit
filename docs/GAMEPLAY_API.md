@@ -74,8 +74,10 @@ remain unprojected: their words are not assigned additional semantics here.
 
 The helper accepts only the observed
 `/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache` actor field
-`MulticastSetPhase.NewPhase`, checksum `3954716686`. Its sole typed overlay must
-be a byte-valued integer and equal the exact eight-bit raw window.
+`MulticastSetPhase.NewPhase`, checksum `3954716686`, and its canonical Swiftplay
+alias `Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache`
+with the same field and checksum. Its sole typed overlay must be a byte-valued
+integer and equal the exact eight-bit raw window.
 
 | Wire value | Rust observation | Existing Python relation |
 | --- | --- | --- |
