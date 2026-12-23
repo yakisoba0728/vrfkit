@@ -1,11 +1,14 @@
 import copy
 import json
 import struct
-from unittest import mock
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 import support  # puts tools/ on sys.path
 import extract_section_observations as tool
-from wire_fixtures import BitWriter, field_row, packed
+import section_timeline
+from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 
 
 def row(name, raw, width, **typed):
@@ -76,6 +79,73 @@ def parse_fixture(data, paths=None, segments=1):
 
 
 class SectionObservationTests(support.TempDirTestCase):
+    def export(self, rows, manifest, checkpoint=()):
+        export = self.tmp()
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        pq.write_table(pa.table({"net_guid": [1], "path": [tool.HEALTH_SECTION_PATH]}),
+                       export / "net_guids.parquet")
+        for table, items, schema in (("fields", rows, FIELD_SCHEMA),
+                                     ("checkpoint_fields", checkpoint, CHECKPOINT_FIELD_SCHEMA)):
+            physical = [field_row(packet_id=2, field_name="Unrelated")] * (items[-1][0] + 1 if items else 0)
+            for ordinal, record in items:
+                physical[ordinal] = record
+            pq.write_table(pa.Table.from_pylist(physical, schema=schema),
+                           export / f"{table}.parquet", row_group_size=2)
+        return export
+
+    def test_a_late_packet_revisit_or_null_cannot_split_a_coordinate(self):
+        _, items, manifest = fixture()
+        for packet in (3, None):
+            rows = [items[0], (1, {**items[0][1], "packet_id": packet})]
+            rows.extend((ordinal + 1, record) for ordinal, record in items[1:])
+            export = self.export(rows, manifest)
+            with self.subTest(packet=packet):
+                self.assertFalse(tool._packets_in_order(export / "fields.parquet"))
+                result = tool.extract(export, timeline_only=True)
+                self.assertEqual(len(result["observations"]), 2)
+                first, second = result["observations"]
+                self.assertEqual(first["physical_row_ordinals"], [0, 2, 3, 4, 5, 6])
+                self.assertIn("disjoint_physical_segments", first["ambiguity_reasons"])
+                self.assertEqual(second["physical_row_ordinals"], [1])
+
+    def test_timeline_projection_keeps_every_ordinal_token_barrier_and_count(self):
+        route, rows, manifest = fixture()
+        manifest["net_field_export_groups"][1]["fields"].append(
+            {"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
+        token = row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+        # An invalid intervening group splits the first coordinate's rows.
+        rows += [(10, {**token, "time_ms": 2, "handle": 99}), (11, token)]
+        checkpoint = [(7, {**token, "checkpoint_index": 0, "checkpoint_id": "snapshot"})]
+        export = self.export(rows, manifest, checkpoint)
+        self.assertTrue(tool._packets_in_order(export / "fields.parquet"))
+        full = tool.extract(export)
+        projected = tool.extract(export, hash_inputs=False, timeline_only=True)
+        self.assertNotIn("kind", projected)
+        self.assertEqual(projected["counts"], full["counts"])
+        self.assertEqual(projected["counts"]["checkpoint_selected_rows"], 1)
+        self.assertEqual(full["checkpoint_observations"][0]["checkpoint_id"], "snapshot")
+        self.assertEqual(section_timeline.build(projected, []), section_timeline.build(full, []))
+        first, invalid = projected["observations"]
+        self.assertEqual(first["physical_row_ordinals"],
+                         [n for n, _ in rows if n != 10])
+        self.assertIn("disjoint_physical_segments", first["ambiguity_reasons"])
+        self.assertTrue(invalid["schema_errors"])
+        self.assertNotIn("source_rows", first)
+        self.assertIn("raw_bits_hex", full["observations"][0]["source_rows"][0])
+        self.assertEqual(first["raw_lifecycle_tokens"]["RespawnNumber"][0]["raw_bits_hex"], "01")
+
+    def test_timeline_projection_still_rejects_typed_raw_mismatches(self):
+        _, rows, manifest = fixture()
+        rows[0][1]["value_f64"] = -1.0
+        # A later packet leaves the main reader active when the first group fails.
+        rows.extend((6 + ordinal, {**record, "packet_id": 3}) for ordinal, record in rows.copy())
+        export = self.export(rows, manifest)
+        with support.retained_parquet_readers() as readers:
+            with self.assertRaisesRegex(tool.IntegrityError, "f32 typed/raw mismatch"):
+                tool.extract(export, hash_inputs=False, timeline_only=True)
+            self.assertTrue(readers)
+            self.assertTrue(all(reader.closed for reader in readers))
+
     def test_a_delta_sum_that_overflows_f32_is_invalid_not_a_crash(self):
         data = fixture("MulticastNotifyHeal",
                        sections=[(1, 50.0, 3e38, True), (2, 50.0, 3e38, True)],
@@ -141,14 +211,9 @@ class SectionObservationTests(support.TempDirTestCase):
 
     def test_cli_reports_wrong_damage_layout_and_retains_source(self):
         route, rows, manifest = fixture("MulticastNotifyDamage_Base", build="++Ares-Core+release-13.11")
-        export = self.tmp()
-        for name in tool.INPUT_NAMES:
-            (export / name).touch()
-        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        export = self.export(rows, manifest)
         out = export / "sections.json"
-        with mock.patch.object(tool, "selected_rows", side_effect=[rows, []]), \
-                mock.patch.object(tool, "load_net_guids", return_value={}):
-            code, stdout, stderr = support.run_cli(tool.main, "--export", export, "--out", out)
+        code, stdout, stderr = support.run_cli(tool.main, "--export", export, "--out", out)
         self.assertEqual(code, 0, stderr)
         self.assertIn("invalid arrays=1", stdout)
         self.assertIn("unsupported damage array layout for replay build", stdout)

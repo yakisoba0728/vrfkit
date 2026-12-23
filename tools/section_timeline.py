@@ -229,20 +229,27 @@ def build(raw, actor_rows):
     """Strict nodes and barriers from section observations, then each node's
     packet-ordered `packet_view`."""
     actors, channels = _traces(actor_rows)
-    observations = sorted(raw["observations"], key=lambda o: min(
-        r["physical_row_ordinal"] for r in o["source_rows"]))
+    # Accept both the standalone raw document and the private projection.
+    observations = []
+    for obs in raw["observations"]:
+        if "source_rows" in obs:
+            ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
+        else:
+            ordinals = obs["physical_row_ordinals"]
+        observations.append((ordinals, obs))
+    observations.sort(key=lambda item: min(item[0]))
     scope_epochs, actor_epochs = collections.Counter(), collections.Counter()
     last_objects, last_clocks, previous = {}, {}, {}
     barrier_ends = {}
     time_counts = collections.Counter()
-    for obs in observations:
+    for _, obs in observations:
         ident = obs["identity"]
         if obs["section_state"]["status"] == "validated_array" and not obs.get("schema_errors"):
             for section in obs["section_state"]["sections"]:
                 time_counts[(ident["actor_net_guid"], ident["object_net_guid"],
                              section["changed_component_ref"], ident["time_ms"])] += 1
     nodes, barriers, warnings = [], [], []
-    for obs in observations:
+    for ordinals, obs in observations:
         ident, state = obs["identity"], obs["section_state"]
         actor_id, object_id = ident["actor_net_guid"], ident["object_net_guid"]
         scope = actor_id, object_id
@@ -253,7 +260,6 @@ def build(raw, actor_rows):
         if object_changed or clock_regressed:
             actor_epochs[actor_id] += 1
         last_objects[actor_id], last_clocks[actor_id] = object_id, clock
-        ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
         # An invalid group can straddle a valid one. Break adjacency again
         # after its final row, so a node inside it cannot seed the next link.
         if scope in barrier_ends:
@@ -411,7 +417,7 @@ def actor_rows(path):
 def extract(export):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
-    raw = extract_section_observations.extract(export, hash_inputs=False)
+    raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
     timeline = build(raw, list(actor_rows(export / "actors.parquet")))
     after = {p.name: sha(p) for p in inputs}
     if before != after:

@@ -468,7 +468,7 @@ class HashingTests(unittest.TestCase):
              mock.patch.object(tool, "build", return_value={}), \
              mock.patch.object(tool, "sha", side_effect=lambda p: "h") as sha:
             tool.extract(Path("e"))
-        self.assertEqual(calls, [{"hash_inputs": False}])
+        self.assertEqual(calls, [{"hash_inputs": False, "timeline_only": True}])
         hashed = [c.args[0].name for c in sha.call_args_list]
         self.assertEqual(sorted(hashed), sorted(
             [*tool.INPUT_NAMES, *tool.INPUT_NAMES, *(p.name for p in tool.SOURCES)]))

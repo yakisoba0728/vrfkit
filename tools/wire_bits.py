@@ -308,7 +308,7 @@ def _row_group_outside(group, index, low, high):
     return (high is not None and stats.min >= high) or (low is not None and stats.max < low)
 
 
-def iter_selected(path, columns, mask, window=None, probe_columns=None):
+def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -320,7 +320,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None):
     `probe_columns` first reads only those columns per row group and skips a
     group whose `mask` matches no row there; `mask` must only read those
     columns in that pass. It halves work for a selective predicate on a large
-    table with one column dictionary."""
+    table with one column dictionary. Smaller `batch_size` limits the live
+    projected columns for wide rows."""
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if window is None and probe_columns is None:
@@ -348,7 +349,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None):
                         ordinal += meta.num_rows
                         continue
                 options["row_groups"] = [group]
-            for batch in source.iter_batches(batch_size=65536, columns=columns,
+            for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                              use_threads=False, **options):
                 positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
                 if len(positions):
