@@ -11,6 +11,7 @@ import location_effects as location
 from wire_bits import text
 
 FUNCTIONS = (*effects.ROUTES, *location.ROUTES, UPDATE, RECORD)
+COMMAND_SLOTS = {effects.CNC: (0, 2, 3, 4), location.CNC: (0, 2), LOCATION: (8,)}
 COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count",
            "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 
@@ -20,7 +21,7 @@ def selected(batch, *, checkpoint):
     mask = pc.or_kleene(pc.equal(path, effects.BASE), pc.starts_with(field, ROOT))
     if not checkpoint:
         mask = pc.or_kleene(mask, pc.match_substring_regex(field, "^(" + "|".join(FUNCTIONS) + r")(\.|$)"))
-        for group, slots in ((effects.CNC, [0, 2, 3, 4]), (location.CNC, [0, 2]), (LOCATION, [8])):
+        for group, slots in COMMAND_SLOTS.items():
             routed = pc.and_(pc.equal(path, group), pc.is_in(batch.column("handle"), pa.array(slots)))
             mask = pc.or_kleene(mask, routed)
     return mask
