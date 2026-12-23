@@ -11,10 +11,7 @@ the component):
   (`MapTargetingState`, no field names): its 192-bit rows on handle 2 are read
   as three little-endian doubles, the shape `CursorWorldLocation` has on 13.11,
   and counted as `cursor rows from an unnamed group` so the reading is visible.
-  Any other row of that group is counted, not read. Its RPCs are not decodable
-  there (21-bit `unresolved_class_net_cache_payload` rows) and are counted as
-  `unresolved map targeting RPC payloads`: those builds carry cursor tracks and
-  no clicks.
+  By default its unresolved RPCs are counted and left in the source export.
 * `MulticastRespondToValidSingleMapClick.ClickedLocation`: one confirmed click.
 * `MulticastRespondToValidMapClick.WorldLocation`: a confirmed multi-point
   click, an array of locations. The exporter writes each element as a child row
@@ -27,11 +24,18 @@ packet (in file order within a packet), joined to a player through
 `player_identity.py`; an owner that is unwritten, null, zero or no player body
 is counted and the row keeps a null subject.
 A location that is not on the wire is null, never 0.
+
+--recover-unresolved requires a checkpoint export. It adds confirmed map
+and teleport clicks from strictly framed ClassNetCache records, uses only
+preceding owner writes within each packet, and preserves all selected raw
+records under recovery (schema version 2). See docs/RECOVERED_RPCS.md.
 """
 
 from __future__ import annotations
 
+import argparse
 import bisect
+from functools import partial
 import json
 import math
 import struct
@@ -42,7 +46,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
+from extract_recovered_rpcs import observation, schema_for
 from player_identity import load_player_bodies
+from replication_schema import registries
+from rpc_signatures import MAP_CLASSES, TELEPORT
 from wire_bits import InputError, iter_selected, parse_array, read_parquet, read_selected, text
 
 SCHEMA_VERSION = 1
@@ -90,12 +97,16 @@ def _round_starts(export: Path):
     return [t for t, _ in rows], [n for _, n in rows]
 
 
-def _mask(batch):
+def _mask(batch, recover=False):
     group, field = text(batch, "group_path"), text(batch, "field_name")
     # A null field name (an unnamed handle) must not turn the whole test null.
     owner = pc.and_(pc.fill_null(pc.equal(field, "Owner"), False),
                     pc.is_null(batch.column("object_net_guid")))
-    return pc.or_(owner, pc.is_in(group, value_set=pa.array([COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP])))
+    mask = pc.or_(owner, pc.is_in(group, value_set=pa.array([COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP])))
+    if recover:
+        teleport = pc.and_(pc.equal(group, TELEPORT), pc.equal(field, UNRESOLVED_PAYLOAD))
+        mask = pc.or_kleene(mask, teleport)
+    return mask
 
 
 def _vector(value_str, raw, width, counts):
@@ -127,7 +138,24 @@ def _point(value):
                                                                     "z": value[2]}
 
 
-def build(export: Path) -> dict:
+def _recover(record, base, clicks, rpcs, counts):
+    call = record["call"]
+    if call is None:
+        return
+    name = call["function"]
+    if name in RPC_COUNTED:
+        counts[RPC_COUNTED[name]] += 1
+        rpcs.append({**base, "rpc": name})
+        return
+    (param,) = call["parameters"]
+    single = param["name"] == "ClickedLocation"
+    points = [param["value"]] if single else param["value"]
+    clicks.append({**base, "kind": "single" if single else "multi",
+                   "locations": [_point(p) for p in points], "locations_source": "recovered ClassNetCache",
+                   "source_row_ordinal": record["physical_row_ordinal"]})
+
+
+def build(export: Path, *, recover_unresolved=False) -> dict:
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
@@ -136,10 +164,16 @@ def build(export: Path) -> dict:
 
     owner_writes = defaultdict(list)
     cursor, singles, rpcs, calls = [], [], [], []
+    recovered, windows = [], []
+    columns = _COLUMNS
+    if recover_unresolved:
+        schema = schema_for(export)
+        guids, classes = registries(export, False)
+        columns = [*_COLUMNS, "compatible_checksum"]
     open_call = {}
     shared_singles = set()
     last_packet = -1
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+    for ordinal, row in iter_selected(export / "fields.parquet", columns, partial(_mask, recover=recover_unresolved)):
         packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
         if packet < last_packet:
             counts["rows out of packet order"] += 1
@@ -148,7 +182,12 @@ def build(export: Path) -> dict:
         base = {"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
                 "actor_net_guid": actor, "component_net_guid": component}
         if name == "Owner":
-            owner_writes[actor].append((packet, row["value_i64"]))
+            owner_writes[actor].append(((packet, ordinal), row["value_i64"]))
+        elif recover_unresolved and group in MAP_CLASSES and name == UNRESOLVED_PAYLOAD:
+            counts["unresolved map targeting RPC payloads"] += 1
+            record = observation(row, ordinal, schema, guids[None], classes[None])
+            windows.append(record)
+            _recover(record, base, recovered, rpcs, counts)
         elif group == UNNAMED_GROUP:
             if name == UNRESOLVED_PAYLOAD:
                 counts["unresolved map targeting RPC payloads"] += 1
@@ -182,7 +221,7 @@ def build(export: Path) -> dict:
         else:
             counts["map targeting unrecognised rows"] += 1
 
-    clicks = singles + [_finish_call(call, counts) for call in calls]
+    clicks = singles + [_finish_call(call, counts) for call in calls] + recovered
     actors = _classes(export, {r["actor_net_guid"] for r in (*cursor, *clicks, *rpcs)}, counts)
     histories = {}
     for actor, writes in owner_writes.items():
@@ -192,7 +231,8 @@ def build(export: Path) -> dict:
     def place(record):
         path = actors.get(record["actor_net_guid"])
         packets, owners = histories.get(record["actor_net_guid"], ((), ()))
-        at = bisect.bisect_right(packets, record["packet_id"]) - 1
+        order = record["_order"] if recover_unresolved else math.inf
+        at = bisect.bisect_right(packets, (record["packet_id"], order)) - 1
         owner = subject = None
         if at < 0:
             counts["records without an owner write"] += 1
@@ -223,9 +263,14 @@ def build(export: Path) -> dict:
                "click_locations": sum(len(c["locations"]) for c in clicks),
                "clicks_by_kind": dict(sorted(Counter(c["kind"] for c in clicks).items())),
                "clicks_by_ability": dict(sorted(Counter(c["ability"] or "null" for c in clicks).items()))}
-    return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
-            "players": _players(subjects, cursor, clicks, rpcs), "cursor_samples": cursor,
-            "clicks": clicks, "summary": summary, "counts": {key: counts[key] for key in COUNT_KEYS}}
+    doc = {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
+           "players": _players(subjects, cursor, clicks, rpcs), "cursor_samples": cursor,
+           "clicks": clicks, "summary": summary, "counts": {key: counts[key] for key in COUNT_KEYS}}
+    if recover_unresolved:
+        decoded = sum(w["call"] is not None for w in windows)
+        doc.update(schema_version=2, recovery={"windows": windows, "decoded": decoded,
+                   "rejected": len(windows) - decoded, "clicks": len(recovered)})
+    return doc
 
 
 def _multi_row(row, base, name, open_call, calls, counts):
@@ -364,6 +409,10 @@ def summarize(document: dict, out: Path):
         yield f"  {key}: {value}"
     yield f"  clicks by kind: {s['clicks_by_kind']}"
     yield f"  clicks by ability: {s['clicks_by_ability']}"
+    if "recovery" in document:
+        r = document["recovery"]
+        yield (f"  recovered {r['clicks']} click call(s) in {r['decoded']} decoded RPCs, "
+               f"{r['rejected']} rejected")
     for name, rows in (("cursor", document["cursor_samples"]), ("clicks", document["clicks"])):
         yield f"  non-null {name}: " + ", ".join(
             f"{c} {sum(r[c] is not None for r in rows)}/{len(rows)}"
@@ -375,7 +424,14 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--recover-unresolved", action="store_true")
+    args, argv = parser.parse_known_args(argv)
+    extract = partial(build, recover_unresolved=args.recover_unresolved)
+    sources = [Path(__file__).with_name(name) for name in
+               ("extract_map_targeting.py", "extract_recovered_rpcs.py", "recovered_rpcs.py",
+                "rpc_signatures.py", "replication_schema.py", "wire_bits.py")]
+    return run_json_cli(__doc__, extract, summarize, argv, sources=sources)
 
 
 if __name__ == "__main__":
