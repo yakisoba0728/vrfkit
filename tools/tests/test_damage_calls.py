@@ -176,7 +176,69 @@ def decode(src=None, build=BUILD, *, declarations=None, registry=REG, events=Non
     return decoder.decode(list(enumerate(rows(build) if src is None else src, 100)))
 
 
+SMOKE = "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C"
+MORTAR = "/Game/Characters/Cashew/S0/Ability_E/DmgType_Cashew_E_Missile"
+GRENADE = "/Game/Characters/Cashew/S0/Ability_Q/DmgType_Cashew_Q_ShellShockGrenade"
+STICKY = "/Game/Characters/Grenadier/S0/Ability_Q/DmgType_Grenadier_StickyGrenade"
+
+
+def smoke_registry(package):
+    return {**REG, 115: (package.rsplit("/", 1)[-1] + "_C", 117), 117: (package, None)}
+
+
+def smoke_hit(x=-900):
+    src = rows(players=())
+    put(src, "DamageOrigin", qvec(x, -1170, 305))
+    put(src, "DamageDirection", (normal(32767 if x > 0 else -32768, -32768, 32767), 48))
+    for key in ("DamageImpactLocation", "DamageImpactBoneRelativeLocation"):
+        put(src, key, qvec(0, 0, 0))
+    put(src, "DamageImpactNormal", (normal(0, 0, 0), 48))
+    for key in ("DamagedComponent", "Character"):
+        put(src, key, (packed(0), 8))
+    put(src, "RegionalDamage", (b"\5", 8))
+    put(src, "DamagedBone", (b"\1\0", 9))
+    put(src, "bIsWallPenetration", (b"\0", 1))
+    return src
+
+
 class DamageTests(unittest.TestCase):
+    def test_saturated_smoke_direction_is_distinct_from_missing_or_unit_direction(self):
+        def read(src, package=MORTAR, version="13.01", path=SMOKE):
+            opens = [dict(z, class_path=path) if z["actor_net_guid"] == 80 else z for z in actors()]
+            return decode(src, PREFIX + version, registry=smoke_registry(package), declarations=decl(), events=opens)
+
+        low = -32768 / 32767
+        for x, package, version in ((-900, MORTAR, "13.01"), (-800, GRENADE, "13.01"),
+                                    (200, STICKY, "13.02")):
+            src = smoke_hit(x)
+            expected = (1. if x > 0 else low, low, 1.)
+            get(src, "DamageDirection")["value_str"] = "(" + ",".join(map(str, expected)) + ")"
+            got = read(src, package, version)
+            self.assertEqual(got["DamageDirection"], expected)
+            self.assertEqual(got["DamageImpactNormal"], (0., 0., 0.))
+            self.assertGreater(math.hypot(*got["DamageDirection"]), 1.7)
+            get(src, "DamageDirection")["value_str"] = "(1,-1,1)"
+            with self.assertRaises(WireError):
+                read(src, package, version)
+        for kw in (dict(path=PC), dict(version="13.05"), dict(package=STICKY),
+                   dict(package=ROOT + "/DmgType_Cashew_E_Missile")):
+            with self.assertRaises(WireError):
+                read(smoke_hit(), **kw)
+        for key, value in (("Character", (packed(80), 8)), ("DamagedComponent", (packed(64), 8)),
+                           ("DamageImpactNormal", (normal(-32768, -32768, 32767), 48)),
+                           ("DamageImpactNormal", (normal(-1, 0, 0), 48)),
+                           ("DamageImpactLocation", qvec(0, 1, 0)),
+                           ("DamageImpactBoneRelativeLocation", qvec(0, 0, 1)),
+                           ("DamageDirection", (normal(-32768, 0, 32767), 48)),
+                           ("DamageDirection", (normal(-32768, -32768, 32766), 48)),
+                           ("DamageOrigin", qvec(-1, -500, 500)), ("DamageOrigin", qvec(500, -500, 500)),
+                           ("RegionalDamage", (b"\4", 8)), ("bIsWallPenetration", (b"\1", 1)),
+                           ("DamagedBone", fname("Head"))):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                read(put(smoke_hit(), key, value))
+        with self.assertRaises(WireError):
+            decode(put(rows(), "DamageDirection", (normal(0, -32768, 0), 48)))
+
     def test_complete_damage_calls_separate_explicit_null_and_missing(self):
         for build in (OLD, INSTANCE, CLASS, TAGGED, BUILD, LATE):
             for fn in (DIRECT, POINT):
@@ -220,6 +282,8 @@ class DamageTests(unittest.TestCase):
         v = decode()
         self.assertEqual(v["DamagedBone"], "Spine_2")
         self.assertEqual(v["DamageDirection"], (1., 0., 0.))
+        reversed_x = put(rows(), "DamageDirection", (normal(-32767, 0, 0), 48))
+        self.assertEqual(decode(reversed_x)["DamageDirection"], (-1., 0., 0.))
         self.assertEqual(v["DamageImpactNormal"], (-1., 0., 0.))
         self.assertEqual(v["DamageImpactLocation"], (2051, -15, 76))
         self.assertEqual(v["DamageImpactBoneRelativeLocation"], (5, -2, -3))

@@ -47,7 +47,7 @@ def records():
     return [*begin(), *call(), *shot(amount=1, count=3), *end()]
 
 
-def fixture(root, fields=None, *, profiles=None, moves=None, alternate=False):
+def fixture(root, fields=None, *, profiles=None, moves=None, alternate=False, smoke=False):
     profiles = profiles or a.declarations() | e.EQUIPMENT | d.decl() | loc.declared()
     profiles[loc.TAGS].update(d.decl()[loc.TAGS])
     controller = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
@@ -56,6 +56,10 @@ def fixture(root, fields=None, *, profiles=None, moves=None, alternate=False):
     profiles[arguments] = {0: ("PlayerID", 2396673102), 1: ("InputEventData", 2690731358)}
     lives = [loc.actors()[0], loc.actors()[-1]]
     registry = e.MORE | loc.REGISTRY
+    if smoke:
+        lives.append(d.opening(330, 42, d.SMOKE))
+        registry.update(d.smoke_registry(d.MORTAR))
+        registry[332] = "DamageHandlerComponent", 330
     if alternate:
         path = "/Game/Equippables/Guns/Shotguns/PumpShotgun/"
         lives[-1]["class_path"] = path + "PumpShotgun.PumpShotgun_C"
@@ -63,6 +67,9 @@ def fixture(root, fields=None, *, profiles=None, moves=None, alternate=False):
                          62: ("FiringStateAirBurst", 60), 115: ("DmgType_PumpShotgun_C", 117),
                          117: (path + "DmgType_PumpShotgun", None)})
     src = export(root, records() if fields is None else fields, extra=lives, registry=registry, declarations=profiles)
+    if smoke:
+        meta = src / "manifest.json"
+        meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), replay_build=d.BUILD)), encoding="utf-8")
     if moves is None:
         moves = motion.records()
         moves[1].update(pos_x=11.25, pos_y=-15.5, pos_z=0.)
@@ -103,7 +110,7 @@ class ExportTests(TempDirTestCase):
                     "unique_intersecting", "damage_intersecting", "burst_number"):
             self.assertEqual(c[key], 1, key)
         for key in ("near_plus_2s", "previous_press", "burst_agrees", "ammo_omitted_then_zero", "multiple_hits",
-                    "with_airburst_damage", "zero_direction", "ambiguous_direct", "airburst"):
+                    "with_airburst_damage", "zero_direction", "saturated_direction", "ambiguous_direct", "airburst"):
             self.assertEqual(c[key], 0, key)
         command, stop = load(out, "commands")
         self.assertEqual((command["event"]["function"], stop["event"]["function"]), (loc.PLAY, loc.STOP))
@@ -203,6 +210,20 @@ class ExportTests(TempDirTestCase):
         self.assertEqual((c["owner"], c["held"], c["body"], c["all_reciprocal"]), (0, 0, 1, 0))
         self.assertEqual((c["unique_direct"], c["points_with_candidates"]), (0, 0))
         self.assertEqual(load(out, "points")[0]["other_shooter"]["direct_matches"], [len(begin()) + 2 * len(hit)])
+
+    def test_saturated_smoke_hit_keeps_wire_and_marks_no_distance(self):
+        rows = [dict(r, channel_index=42, actor_net_guid=330, object_net_guid=332) for r in d.smoke_hit()]
+        out, c = self.run_export(rows, smoke=True)
+        self.assertEqual((c["points"], c["saturated_direction"], c["zero_direction"]), (1, 1, 0))
+        self.assertEqual((c["unique_direct"], c["damage_intersecting"]), (0, 0))
+        point, = load(out, "points")
+        self.assertTrue(point["saturated_direction"])
+        self.assertIsNone(point["damage_distance_cm"])
+        event, = load(out, "damage")
+        direction = d.get(rows, "DamageDirection")
+        win, = (w for w in event["windows"] if w["name"] == "DamageDirection")
+        self.assertEqual(win["raw_bits_hex"], direction["raw_bits"].hex())
+        self.assertEqual(event["parameters"]["DamageDirection"], [-32768/32767, -32768/32767, 1.])
 
     def test_corrupt_children_never_supply_a_join(self):
         src = records()

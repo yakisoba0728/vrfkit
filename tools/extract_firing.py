@@ -41,7 +41,8 @@ COUNTS = (
     *OUTPUTS, "rejected", "command_rows", "damage_rows", "location_plays", "location_stops", "other_plays",
     "input_calls", "input_state_errors", "button_edges", "body_edges", "points_with_candidates", "unique_direct",
     "ambiguous_direct",
-    "zero_direction", "unique_intersecting", "airburst", "airburst_type_agrees", "damage_intersecting",
+    "zero_direction", "saturated_direction", "unique_intersecting", "airburst", "airburst_type_agrees",
+    "damage_intersecting",
     "plus_2s_candidates", "plus_2s_matches", "other_shooter_candidates", "other_shooter_matches",
     "projectiles", "linked_projectiles", "multiple_hits", "with_damage", "with_airburst_damage",
     "body", "owner", "held", "all_reciprocal", "same_tick_state", "ammo_reported", "ammo_agrees",
@@ -162,6 +163,7 @@ class Firing:
         count["unique_direct"] += row["direct_count"] == 1
         count["ambiguous_direct"] += row["direct_count"] > 1
         count["zero_direction"] += row["zero_direction"]
+        count["saturated_direction"] += row["saturated_direction"]
         count["damage_intersecting"] += row["damage_distance_cm"] is not None
         count["airburst"] += bool(row["airburst_count"])
         for q in row["candidates"]:

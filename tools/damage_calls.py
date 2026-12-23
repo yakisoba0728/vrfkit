@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import struct
 
-from continuous_effects import PREFIX, split_calls
+from continuous_effects import PREFIX, class_package, split_calls
 import continuous_values as payload
 import damage_arrays as arrays
 from extract_section_observations import array_layout
@@ -43,6 +43,12 @@ TAIL = (
 )
 TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 POST_DEATH = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
+WORLD_SMOKE = "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C"
+SMOKE_DAMAGE = {
+    "13.01": {"/Game/Characters/Cashew/S0/Ability_E/DmgType_Cashew_E_Missile",
+              "/Game/Characters/Cashew/S0/Ability_Q/DmgType_Cashew_Q_ShellShockGrenade"},
+    "13.02": {"/Game/Characters/Grenadier/S0/Ability_Q/DmgType_Grenadier_StickyGrenade"},
+}
 
 
 def grouped(fields):
@@ -91,7 +97,9 @@ def _vector(row, key):
         if width != 48:
             raise WireError("damage_normal_width")
         values = struct.unpack("<HHH", raw)
-        if 0 in values:
+        # Direction has a measured saturated form. Verify it against
+        # the entire Point call once the later impact fields are known.
+        if key == "DamageImpactNormal" and 0 in values:
             raise WireError("damage_normal_range")
         return payload.checked_vector(row, tuple((v - 32768) / 32767 for v in values))
     n = bits.read(6)
@@ -102,6 +110,20 @@ def _vector(row, key):
     sign = 1 << (n - 1)
     xyz = tuple(((bits.read(n) ^ sign) - sign) / scale for _ in range(3))
     return payload.checked_vector(row, xyz)
+
+
+def _smoke_direction(version, path, params, registry):
+    """A zero uint16 is below -1 on this grid. Retain the exact quotient."""
+    if (path != WORLD_SMOKE or params["Character"] or params["DamagedComponent"]
+            or params["DamagedBone"] != "0" or params["RegionalDamage"] != 5 or params["bIsWallPenetration"]
+            or any(params["DamageImpactLocation"]) or any(params["DamageImpactNormal"])
+            or any(params["DamageImpactBoneRelativeLocation"])):
+        return False
+    _, package = class_package(registry, params["DamageType"])
+    origin = params["DamageOrigin"]
+    # Each direction component is at the endpoint with the origin's sign.
+    return (package in SMOKE_DAMAGE.get(version, ()) and all(abs(x) > 1 for x in origin)
+            and params["DamageDirection"] == tuple(1. if x > 0 else -32768 / 32767 for x in origin))
 
 
 def read_value(row, key):
@@ -180,6 +202,9 @@ class Decoder:
                 out[key] = read_value(r, key)
         if children or not needed <= out.keys():
             raise WireError("damage_missing")
+        if (fn == POINT and min(out["DamageDirection"]) < -1
+                and not _smoke_direction(self.version, path, out, self.registry)):
+            raise WireError("damage_normal_range")
         # The post-death actor sends both zero-damage Base calls and
         # Point hits with positive DamageDealt but no damage taken.
         if arrays.LIFE not in out and (path != POST_DEATH or out["DamageTaken"] != 0

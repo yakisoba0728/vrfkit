@@ -132,11 +132,15 @@ class Trajectories:
                     self.direct[i, index].append({"damage_row_ordinal": ordinal, "unique": direct == 1})
             if (air := candidate["airburst"]) and air["origin_agrees"]:
                 self.air[i].append({"damage_row_ordinal": ordinal, "unique": bursts == 1})
+        # The low fixed-point endpoint is outside the unit sphere.
+        # Its magnitude cannot convert a ray parameter to a distance.
+        saturated = min(data["DamageDirection"]) < -1
+        distance = None if saturated else interval(data["DamageOrigin"], data["DamageDirection"],
+                                                   data["DamageImpactLocation"], quantized=True)
         return {"damage_row_ordinal": ordinal, "time_ms": t, "candidates": candidates,
                 "direct_count": direct, "airburst_count": bursts,
                 "zero_direction": not any(data["DamageDirection"]),
-                "damage_distance_cm": interval(data["DamageOrigin"], data["DamageDirection"],
-                                               data["DamageImpactLocation"], quantized=True),
+                "saturated_direction": saturated, "damage_distance_cm": distance,
                 "plus_2s": _control(later, data), "other_shooter": _control(others, data)}
 
     def shot(self, shot):
