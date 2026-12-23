@@ -71,12 +71,13 @@ type LeafRule = (
 /// corpus, not the values' meaning or units.
 #[rustfmt::skip]
 const LEAF_RULES: &[LeafRule] = {
-    use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UInt32, VectorDouble};
+    use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UInt32, UniqueNetIdRepl, VectorDouble};
     use EffectArrayKind::{Float as Floats, Object as Objects};
     use Leaf::{Effect, Field, Nested, WeaponTheme};
     use MeasuredArrayRoute::*;
     use Overlay::*;
     &[
+        (AllPlayersObfuscatedPlayerInformation, 48, Some("SubjectUniqueId"), Some(436_080_552), Field(UniqueNetIdRepl), NoneOrSame, &[408]),
         (AllPlayersObfuscatedPlayerInformation, 49, None, None, Field(Bool), SameType, &[]),
         (AllPlayersObfuscatedPlayerInformation, 50, None, None, Field(EnumByte), SameType, &[]),
         (TrackedRewards, 28, Some("RewardName"), Some(1_337_472_711), Field(FName), SameType, &[]),
@@ -484,6 +485,20 @@ fn single_object_array_spec(route: MeasuredArrayRoute) -> Option<SingleObjectArr
             member_checksum: 2_423_962_200,
             layouts: &[(2, 3)],
         },
+        MeasuredArrayRoute::AttachChildren => SingleObjectArraySpec {
+            route,
+            name: "AttachChildren",
+            parent_checksum: 810_359_350,
+            member_checksum: 204_961_225,
+            layouts: &[(4, 5)],
+        },
+        MeasuredArrayRoute::AttachmentDataAssets => SingleObjectArraySpec {
+            route,
+            name: "AttachmentDataAssets",
+            parent_checksum: 1_096_870_928,
+            member_checksum: 412_140_949,
+            layouts: &[(18, 19), (19, 20)],
+        },
         _ => return None,
     };
     Some(spec)
@@ -627,6 +642,14 @@ fn measured_array_route(
         }
         ("/Script/ShooterGame.PlayspaceComponent", "AuthPlayspaces", Some(3_019_321_445)) => {
             MeasuredArrayRoute::PlayspaceAuthPlayspaces
+        }
+        (
+            "/Script/InputTooling.AimToolingPointsTargetComponent",
+            "AttachChildren",
+            Some(810_359_350),
+        ) => MeasuredArrayRoute::AttachChildren,
+        (_, "AttachmentDataAssets", Some(1_096_870_928)) => {
+            MeasuredArrayRoute::AttachmentDataAssets
         }
         (
             "/Script/ShooterGame.ShooterCharacterVisionComponent",
@@ -908,6 +931,17 @@ impl ExportSink<'_> {
                         resolved
                     }
                 };
+                // Treat a placeholder Raw overlay entry for this measured
+                // leaf as no entry: the route's exact checksum and 408-bit
+                // width are the evidence.
+                let resolved = match route {
+                    Some(MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation)
+                        if f.handle == 48 =>
+                    {
+                        resolved.filter(|t| *t != FieldType::Raw)
+                    }
+                    _ => resolved,
+                };
                 let (leaf, nested_members) = match route {
                     None => {
                         let typed =
@@ -1082,6 +1116,13 @@ impl ExportSink<'_> {
                 self.stats.playspace_auth_playspaces_empty_trailers +=
                     u64::from(array_bits != bit_count);
             }
+            MeasuredArrayRoute::AttachChildren => {
+                self.stats.attach_children_empty_trailers += u64::from(array_bits != bit_count);
+            }
+            MeasuredArrayRoute::AttachmentDataAssets => {
+                self.stats.attachment_data_assets_empty_trailers +=
+                    u64::from(array_bits != bit_count);
+            }
             _ => unreachable!("not a single-object array route"),
         }
         *self.stats.route_children(spec.route) += flattened.len() as u64;
@@ -1106,6 +1147,12 @@ impl ExportSink<'_> {
             }
             MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
                 self.stats.playspace_auth_playspaces_declaration_refusals += 1;
+            }
+            MeasuredArrayRoute::AttachChildren => {
+                self.stats.attach_children_declaration_refusals += 1;
+            }
+            MeasuredArrayRoute::AttachmentDataAssets => {
+                self.stats.attachment_data_assets_declaration_refusals += 1;
             }
             _ => unreachable!("not a single-object array route"),
         }
@@ -1598,6 +1645,8 @@ mod tests {
             "FocusProjectiles" => 45,
             "Actors" => 1,
             "AuthPlayspaces" => 2,
+            "AttachChildren" => 4,
+            "AttachmentDataAssets" => 19,
             _ => 0,
         };
         export_array_at(parent_handle, identity, leaves, bits, branch)
@@ -2015,6 +2064,178 @@ mod tests {
             assert_eq!(stats.route_children_actor_list_actors, 0, "{raw:?}");
             assert_eq!(stats.array.errors, 1, "{raw:?}");
             assert_eq!(stats.actor_list_actors_empty_trailers, 0, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn attach_children_and_attachment_data_assets_routes_emit_single_object_children() {
+        let mut reference = Vec::new();
+        reference.int_packed(5);
+        const ATTACH: (&str, &str, u32) = (
+            "/Script/InputTooling.AimToolingPointsTargetComponent",
+            "AttachChildren",
+            810_359_350,
+        );
+        const ATTACH_MEMBER: (u32, &str, u32) = (5, "AttachChildren", 204_961_225);
+        const ASSETS: (&str, &str, u32) = (
+            "/Script/ShooterGame.EquippableComponent",
+            "AttachmentDataAssets",
+            1_096_870_928,
+        );
+        const ASSETS_MEMBER_20: (u32, &str, u32) = (20, "AttachmentDataAssets", 412_140_949);
+        const ASSETS_MEMBER_19: (u32, &str, u32) = (19, "AttachmentDataAssets", 412_140_949);
+
+        // AttachChildren: 13.05 layout 4/5, typed child at handle 5.
+        let (records, stats) = export_array(
+            ATTACH,
+            &[ATTACH_MEMBER],
+            &one_leaf(5, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 5);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AttachChildren[0].AttachChildren")
+        );
+        assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+        assert_eq!(stats.route_children_attach_children, 1);
+        assert_eq!(stats.attach_children_declaration_refusals, 0);
+        assert_eq!(stats.route_children_attachment_data_assets, 0);
+
+        // AttachmentDataAssets: both measured layouts, 19/20 and 18/19.
+        let (records, stats) = export_array(
+            ASSETS,
+            &[ASSETS_MEMBER_20],
+            &one_leaf(20, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 20);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AttachmentDataAssets[0].AttachmentDataAssets")
+        );
+        assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+        assert_eq!(stats.route_children_attachment_data_assets, 1);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+        let (records, stats) = export_array_at(
+            18,
+            ASSETS,
+            &[ASSETS_MEMBER_19],
+            &one_leaf(19, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(stats.route_children_attachment_data_assets, 1);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+
+        // Empty deltas spare and count exactly one final zero byte.
+        let (records, stats) = export_array(
+            ATTACH,
+            &[ATTACH_MEMBER],
+            &unpack(&[2, 0, 0]),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.attach_children_empty_trailers, 1);
+        assert!(stats.array.is_clean());
+        let (records, stats) = export_array(
+            ASSETS,
+            &[ASSETS_MEMBER_20],
+            &unpack(&[2, 0, 0]),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.attachment_data_assets_empty_trailers, 1);
+        assert!(stats.array.is_clean());
+
+        // A mismatched declaration refuses the route and keeps the raw parent.
+        let (records, stats) = export_array(
+            ATTACH,
+            &[(5, "AttachChildren", 204_961_224)],
+            &one_leaf(5, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_attach_children, 0);
+        assert_eq!(stats.attach_children_declaration_refusals, 1);
+        assert!(stats.array.is_clean());
+        let (records, stats) = export_array(
+            ASSETS,
+            &[(20, "WrongName", 412_140_949)],
+            &one_leaf(20, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_attachment_data_assets, 0);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 1);
+        assert!(stats.array.is_clean());
+
+        // Non-admitting branch: raw parent, no child, no refusal.
+        for (identity, member) in [(ATTACH, ATTACH_MEMBER), (ASSETS, ASSETS_MEMBER_20)] {
+            let (records, stats) = export_array(
+                identity,
+                &[member],
+                &one_leaf(member.0, &reference),
+                Some("++Ares-Core+release-12.10"),
+            );
+            assert_eq!(records.fields.len(), 1, "{identity:?}");
+            assert_eq!(stats.route_children_attach_children, 0);
+            assert_eq!(stats.route_children_attachment_data_assets, 0);
+            assert_eq!(stats.attach_children_declaration_refusals, 0);
+            assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+        }
+    }
+
+    #[test]
+    fn subject_unique_id_route_types_exact_identity_and_width() {
+        let mut subject = Vec::new();
+        subject.u8(248);
+        subject.fstring("Riot");
+        subject.fstring("12345678-1234-1234-1234-123456789abc");
+        assert_eq!(subject.len(), 408);
+        let want = r#"{"prefix":248,"type":"Riot","id":"12345678-1234-1234-1234-123456789abc"}"#;
+
+        let (records, stats) = export_array(
+            (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
+            &[(48, "SubjectUniqueId", 436_080_552)],
+            &one_leaf(48, &subject),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 48);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AllPlayersObfuscatedPlayerInformation[0].SubjectUniqueId")
+        );
+        assert_eq!(values(&records.fields[0]), (None, None, None, Some(want)));
+        assert_eq!(stats.route_children_player_information, 1);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+
+        // Wrong checksum, name or width leaves the child untyped but raw.
+        for (member, payload) in [
+            ((48, "SubjectUniqueId", 436_080_551), one_leaf(48, &subject)),
+            ((48, "Other", 436_080_552), one_leaf(48, &subject)),
+            (
+                (48, "SubjectUniqueId", 436_080_552),
+                one_leaf(48, &subject[..407]),
+            ),
+        ] {
+            let (records, stats) = export_array(
+                (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
+                &[member],
+                &payload,
+                Some(MEASURED_BUILD),
+            );
+            assert_eq!(records.fields.len(), 2, "{member:?}");
+            assert_eq!(
+                values(&records.fields[0]),
+                (None, None, None, None),
+                "{member:?}"
+            );
+            assert_eq!(stats.route_children_player_information, 1, "{member:?}");
+            assert_eq!(stats.array_leaf_decode_errors, 0, "{member:?}");
         }
     }
 
@@ -3115,6 +3336,24 @@ mod tests {
                 (3, "AuthPlayspaces", 2_423_962_200),
                 one_leaf(3, &reference),
             ),
+            MeasuredArrayRoute::AttachChildren => (
+                (
+                    "/Script/InputTooling.AimToolingPointsTargetComponent",
+                    "AttachChildren",
+                    810_359_350,
+                ),
+                (5, "AttachChildren", 204_961_225),
+                one_leaf(5, &reference),
+            ),
+            MeasuredArrayRoute::AttachmentDataAssets => (
+                (
+                    "/Script/ShooterGame.EquippableComponent",
+                    "AttachmentDataAssets",
+                    1_096_870_928,
+                ),
+                (20, "AttachmentDataAssets", 412_140_949),
+                one_leaf(20, &reference),
+            ),
             MeasuredArrayRoute::VisibleCharacterOverrides => {
                 (VISIBLE.0, VISIBLE.1, one_leaf(VISIBLE.1.0, &wide))
             }
@@ -3191,6 +3430,8 @@ mod tests {
                     stats.route_children_ability_effect_locations,
                     stats.route_children_actor_list_actors,
                     stats.route_children_playspace_auth_playspaces,
+                    stats.route_children_attach_children,
+                    stats.route_children_attachment_data_assets,
                 ];
                 let want = MeasuredArrayRoute::ALL
                     .map(|r| u64::from(r == route && admitted.admits(route)));
@@ -3217,9 +3458,9 @@ mod tests {
                 }
             }
         }
-        // Not vacuous: each of the thirteen flattened routes expanded on some
+        // Not vacuous: each of the fifteen flattened routes expanded on some
         // branch, and the run with no branch kept every one of them raw.
-        assert_eq!(expanded.len(), 13, "{expanded:?}");
+        assert_eq!(expanded.len(), 15, "{expanded:?}");
     }
 
     /// Every flattened route keeps only its raw parent when the group, parent

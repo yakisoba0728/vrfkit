@@ -120,6 +120,8 @@ admitting build), and `FocusProjectiles` widens:
 | `FocusProjectiles` (every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C`; layouts 45/46 and 47/48) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 | 12.10, 12.11, 13.00: no character PC group carries a parent update |
 | `ActorListTransitionContext.Actors` (layouts 0/1 on 11.06, 1/2 on 11.07+) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 | 12.10, 12.11, 13.00: the group is not declared |
 | `PlayspaceComponent.AuthPlayspaces` (parent 2, member 3) | all 29 builds | -- |
+| `AimToolingPointsTargetComponent.AttachChildren` (single-object array, parent 4 / member 5, checksums 810359350 / 204961225) | all builds except 12.10, 12.11, 13.00 | 12.10, 12.11, 13.00: the fixture declares no such parent update |
+| `AttachmentDataAssets` on equippable groups (single-object array, parent/member 18/19 on 11.06-11.08 and 19/20 on 11.09+, checksums 1096870928 / 412140949) | all builds except 12.10, 12.11, 13.00 | 12.10, 12.11, 13.00: the fixture declares no such parent update |
 
 Per-build admission is the table in `measured_routes.rs` (`nested_routes`,
 `structured_routes` and `property_routes`), pinned for every supported branch by
@@ -128,7 +130,28 @@ list actors` and `playspace auth playspaces` in the `Route children:` line,
 `EffectLocations trailers:`, `ActorListActors trailers:` and
 `PlayspaceAuthPlayspaces trailers:`, and the declaration refusal lines.
 Measurements are in [DATA.md](DATA.md#whats-new-after-090) and
-[DATA.md](DATA.md#whats-new-in-this-branch).
+[DATA.md](DATA.md#whats-new-in-this-branch). The two Round 2 single-object
+routes (`AttachChildren` and `AttachmentDataAssets`) follow the same admission
+rule; their counters are `route_children_attach_children`,
+`attach_children_empty_trailers`, `attach_children_declaration_refusals`,
+`route_children_attachment_data_assets`,
+`attachment_data_assets_empty_trailers` and
+`attachment_data_assets_declaration_refusals`, printed in the `Route children:`
+line and the `AttachChildren trailers:` / `AttachmentDataAssets trailers:` and
+refusal lines. Their full-corpus measurements are in
+[DATA.md](DATA.md#round-2-data-typing).
+
+### Component remaps
+
+The new Round 2 component remaps are RepLayout pairs; the target class is
+declared in every replay that carried the bare instance on the 29-build sample.
+`DashStateMachine` (14 builds), `SlowRoundStateMachine` (13), `ReclaimStateMachine`
+(7) and `EquippableStateMachine_FireLaser` (9) carry handles 2 (`CurrentState`,
+8/16/24 bits) and 4 (`AuthStartWorldTime`, 32 bits), with handle 3
+(`TransitionContext`, 8/16/24 bits) also present on the latter three;
+`EquipmentChargeComp` (5 builds) carries handles 2, 5 and 7 at 32 bits.
+`check_component_remaps.py` on a sample reads `55 ok, 4 absent, 0 broken` (the
+five new pairs included in the 55; the previous 50 RepLayout pairs still ok).
 
 ### 13.08 and 13.09
 

@@ -34,6 +34,11 @@ pub enum FieldType {
     /// properties that send histories other than 11 (the empty 255 most often).
     FTextTree,
     FName,
+    /// `FUniqueNetIdRepl` as replicated on `BombPlayerState.UniqueId` and
+    /// `OwnerExclusivePlayerInfo.SubjectUniqueId`: one prefix byte, then two
+    /// FStrings (type and id), rendered as compact JSON. Every measured row is
+    /// 408 bits with prefix 248 (`0xF8`), type `Riot` and a UUID id.
+    UniqueNetIdRepl,
     ObjectNetGuid,
     Guid,
     SerializedInt {
@@ -163,6 +168,7 @@ fn dispatch_decode(ft: FieldType, r: &mut BitReader<'_>) -> Result<DecodedValue,
             .map_err(DecodeError::FTextTree)?
             .to_json()),
         FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024)?),
+        FieldType::UniqueNetIdRepl => scalar::decode_unique_net_id_repl(r)?,
         // Both are wire IntPacked values; only the declared type tells them apart.
         FieldType::ObjectNetGuid | FieldType::GameplayTag => I64(i64::from(r.read_int_packed()?)),
         FieldType::Guid => Str(scalar::read_guid(r)?),

@@ -39,6 +39,7 @@ TYPES = {
     "FTextTree": ("FieldType::FTextTree",),
     "ObjectNetGuid": ("FieldType::ObjectNetGuid",),
     "EnumRemainingBits": ("FieldType::EnumRemainingBits",),
+    "UniqueNetIdRepl": ("FieldType::UniqueNetIdRepl",),
     "RotationShort": ("FieldType::RotationShort",),
     "VectorNetQuantize100": ("FieldType::VectorNetQuantize { scale: 100 }",),
     "RepMovementByte": ("FieldType::RepMovement { rotation: RotatorQuantization::"

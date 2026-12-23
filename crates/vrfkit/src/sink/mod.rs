@@ -173,6 +173,18 @@ pub struct ExportStats {
     /// PlayspaceComponent.AuthPlayspaces parents routed on the observed build
     /// whose parent/member declarations differ: raw parent kept, no children.
     pub playspace_auth_playspaces_declaration_refusals: u64,
+    /// Empty AttachChildren deltas carrying exactly one final zero byte. The
+    /// measured route keeps that byte in its raw parent.
+    pub attach_children_empty_trailers: u64,
+    /// AttachChildren parents routed on the observed build whose parent/member
+    /// declarations differ: raw parent kept, no children.
+    pub attach_children_declaration_refusals: u64,
+    /// Empty AttachmentDataAssets deltas carrying exactly one final zero byte.
+    /// The measured route keeps that byte in its raw parent.
+    pub attachment_data_assets_empty_trailers: u64,
+    /// AttachmentDataAssets parents routed on the observed build whose
+    /// parent/member declarations differ: raw parent kept, no children.
+    pub attachment_data_assets_declaration_refusals: u64,
     /// EffectContainer RPC parameters turned into a `value_str` JSON array:
     /// the decoder's only success signal there, as the overlay buckets are
     /// filled first. Failures land in `overlay.decoded_err`; the
@@ -289,6 +301,8 @@ pub struct ExportStats {
     pub route_children_ability_effect_locations: u64,
     pub route_children_actor_list_actors: u64,
     pub route_children_playspace_auth_playspaces: u64,
+    pub route_children_attach_children: u64,
+    pub route_children_attachment_data_assets: u64,
 }
 
 /// `counters` and `counters_mut` over one list per struct. Each destructure
@@ -329,6 +343,8 @@ export_counters! {
         visible_character_overrides_empty_trailers, focus_projectiles_empty_trailers, focus_projectiles_declaration_refusals,
         actor_list_actors_empty_trailers, actor_list_actors_declaration_refusals,
         playspace_auth_playspaces_empty_trailers, playspace_auth_playspaces_declaration_refusals,
+        attach_children_empty_trailers, attach_children_declaration_refusals,
+        attachment_data_assets_empty_trailers, attachment_data_assets_declaration_refusals,
         ability_effect_locations_empty_trailers,
         effect_blobs_decoded,
         struct_blobs_decoded, multi_contents_items_emitted, cnc_rpcs_emitted,
@@ -347,7 +363,8 @@ export_counters! {
         route_children_visible_character_overrides, route_children_auth_using_characters,
         route_children_spawned_attributes, route_children_spotted_characters,
         route_children_ability_effect_locations, route_children_actor_list_actors,
-        route_children_playspace_auth_playspaces
+        route_children_playspace_auth_playspaces, route_children_attach_children,
+        route_children_attachment_data_assets
     } except { overlay, array, struct_blob_first_error, movement_first_error }
     "overlay_" OverlayStats.overlay {
         decoded_ok, decoded_err, raw_or_skip, not_in_table, no_field_name, handle_conflicts_refused
@@ -394,6 +411,10 @@ impl ExportStats {
             MeasuredArrayRoute::ActorListActors => &mut self.route_children_actor_list_actors,
             MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
                 &mut self.route_children_playspace_auth_playspaces
+            }
+            MeasuredArrayRoute::AttachChildren => &mut self.route_children_attach_children,
+            MeasuredArrayRoute::AttachmentDataAssets => {
+                &mut self.route_children_attachment_data_assets
             }
         }
     }

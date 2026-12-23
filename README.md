@@ -250,7 +250,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   ([schema limits](docs/SCHEMA_LIMITS.md)).
 - **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
   the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1034 Rust tests (Windows)** / **1033 Rust tests (non-Windows)** plus
+- **1043 Rust tests (Windows)** / **1042 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode errors / semantics).
 
 ## Output
@@ -287,9 +287,9 @@ API changes: the [migration notes](docs/RUST_API.md#migrating-from-082-to-090);
 everything else: the [changelog](CHANGELOG.md).
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**1033 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **1034 Rust tests (Windows)**. The full Python suite has
-**1832 Python tests**. The documentation guard measures the executing platform's
+**1042 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **1043 Rust tests (Windows)**. The full Python suite has
+**1897 Python tests**. The documentation guard measures the executing platform's
 suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)
@@ -369,7 +369,7 @@ identified: it emits one preservation row (`handle` = `u32::MAX`, full payload
 in `raw_bits`) and an explicit unresolved/raw diagnostic rather than pretending
 the properties were decoded.
 
-The overlay table (`crates/vrf-decode/src/table.rs`) -- 226 groups, 1,143
+The overlay table (`crates/vrf-decode/src/table.rs`) -- 282 groups, 1,234
 entries, 96 handles -- is maintained in the repository, and
 `tools/apply_type_corrections.py --check` keeps every measured type in it.
 Four names resolve without a table entry: `Owner`, `Instigator`,
@@ -381,14 +381,14 @@ and the scoped types miss -- a claim about Unreal, not about one Blueprint.
 committed export baseline `tools/baselines/export_02d4d478.json`:
 
 ```
-Decoded OK:   834,439      Decode errors:      0
-Raw/Skip:      24,107      Not in table: 129,200
-No field name:  1,249      Typed:          84.4%
+Decoded OK:   843,283      Decode errors:      0
+Raw/Skip:      22,409      Not in table: 122,054
+No field name:  1,249      Typed:          85.3%
 Effect blobs:  61,617
 ```
 
 The five buckets (with `Decode errors: 0`) partition `Rows offered` exactly
-(834,439 + 0 + 24,107 + 129,200 + 1,249 = 988,995), and `Typed` is
+(843,283 + 0 + 22,409 + 122,054 + 1,249 = 988,995), and `Typed` is
 `Decoded OK / Rows offered`. `check_docs.py`
 compares these counters and USAGE's Parquet row/byte table with that baseline.
 

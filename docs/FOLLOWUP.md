@@ -12,6 +12,17 @@ fix, the failing-before regressions and the remaining Windows and
 private-corpus limits) and the
 [`FocusProjectiles` route evidence](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
+`BombPlayerState.UniqueId` and
+`OwnerExclusivePlayerInfo.AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId`
+are typed `FUniqueNetIdRepl` (408 bits: one u8 prefix byte then two FStrings;
+`value_str` compact JSON `{"prefix":248,"type":"Riot","id":"<uuid>"}`). The
+decoded id equals `manifest.players.subject`, not a display name; measured on
+all 1,073 replays (210,507 `UniqueId` rows on 29 builds and 2,037,181
+`SubjectUniqueId` rows on 19 builds; all 96,657 rows of the 29-build sample
+matched a manifest subject with 0 mismatches). `tools/extract_unique_ids.py`
+independently decodes the raw windows and cross-checks the typed values and
+manifest subjects.
+
 ## Remaining work
 
 - Establish meanings before adding typed fields or game-action labels: the
@@ -23,12 +34,11 @@ private-corpus limits) and the
   payloads, `StopEffectType` (2 bits on all 961,215 13.01 rows, all value 1;
   no scalar spelling reproduces its checksum 2591136279),
   `BombTeamComponent.241` (hardcoded FName `Team`, 8 bits, values 0/1, no
-  scalar checksum match), `AimTooling*.TargetID` (8 bits, enum-like domain, no
-  scalar checksum match), and `BombPlayerState.UniqueId` (checksum 1496955607
-  reproduces as `FUniqueNetIdRepl`; 408 bits = one byte then two FStrings, no
-  decoder yet). A bit walk that closes is not evidence: pilot with an exact
-  raw/value comparison and malformed controls, then a full-corpus comparison
-  that keeps every previous value and prints zero and nonzero failures.
+  scalar checksum match), and `AimTooling*.TargetID` (8 bits, enum-like domain,
+  no scalar checksum match). A bit walk that closes is not evidence: pilot with
+  an exact raw/value comparison and malformed controls, then a full-corpus
+  comparison that keeps every previous value and prints zero and nonzero
+  failures.
 - Do not claim effective HP or healing totals from the section views: the
   packet-eligible arithmetic disagreements and scalar warnings are wire
   clamping/accumulation semantics, and the full-corpus recheck is recorded in

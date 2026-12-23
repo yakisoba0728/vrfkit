@@ -43,12 +43,16 @@ pub(super) enum MeasuredArrayRoute {
     ActorListActors,
     /// `PlayspaceComponent.AuthPlayspaces` (single object-reference member).
     PlayspaceAuthPlayspaces,
+    /// `AimToolingPointsTargetComponent.AttachChildren` (single object member).
+    AttachChildren,
+    /// `AttachmentDataAssets` (single object member; group ignored).
+    AttachmentDataAssets,
 }
 
 impl MeasuredArrayRoute {
     /// Every route, in declaration order.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 18] = [
         Self::AllPlayersObfuscatedPlayerInformation,
         Self::TrackedRewards,
         Self::SelectedV2,
@@ -65,6 +69,8 @@ impl MeasuredArrayRoute {
         Self::AbilityEffectLocations,
         Self::ActorListActors,
         Self::PlayspaceAuthPlayspaces,
+        Self::AttachChildren,
+        Self::AttachmentDataAssets,
     ];
 
     /// Whether a leaf this route's rules refuse drops the whole array
@@ -79,7 +85,7 @@ impl MeasuredArrayRoute {
         )
     }
 
-    const fn bit(self) -> u16 {
+    const fn bit(self) -> u32 {
         1 << (self as u8)
     }
 }
@@ -181,7 +187,7 @@ impl ArrayRoutePlan {
 
 /// The set of routes admitted for one replay branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct MeasuredArrayRoutes(u16);
+pub(super) struct MeasuredArrayRoutes(u32);
 
 impl MeasuredArrayRoutes {
     /// No route: every parent stays one raw row, and no child is emitted.
@@ -261,21 +267,30 @@ impl MeasuredArrayRoutes {
         }
     }
 
-    /// The three object-reference property arrays, on the builds a replay
-    /// carried them with every array counter at zero (the rest stay off).
-    /// `SpawnedAttributes` is on all 29 builds; `AuthUsingCharacters` is
-    /// unobserved on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides` is
-    /// unobserved on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00.
+    /// The object-reference property arrays, on the builds a replay carried
+    /// them with every array counter at zero (the rest stay off).
+    /// `SpawnedAttributes` is on all 29 builds; `AuthUsingCharacters`,
+    /// `AttachChildren` and `AttachmentDataAssets` are unobserved on 12.10,
+    /// 12.11 and 13.00; `VisibleCharacterOverrides` is unobserved on 11.09,
+    /// 12.06, 12.09, 12.10, 12.11 and 13.00.
     fn property_routes(branch: &str) -> Self {
         use MeasuredArrayRoute::{
-            AuthUsingCharacters, SpawnedAttributes, VisibleCharacterOverrides,
+            AttachChildren, AttachmentDataAssets, AuthUsingCharacters, SpawnedAttributes,
+            VisibleCharacterOverrides,
         };
         const ALL3: &[MeasuredArrayRoute] = &[
             VisibleCharacterOverrides,
             AuthUsingCharacters,
             SpawnedAttributes,
+            AttachChildren,
+            AttachmentDataAssets,
         ];
-        const NO_VISIBLE: &[MeasuredArrayRoute] = &[AuthUsingCharacters, SpawnedAttributes];
+        const NO_VISIBLE: &[MeasuredArrayRoute] = &[
+            AuthUsingCharacters,
+            SpawnedAttributes,
+            AttachChildren,
+            AttachmentDataAssets,
+        ];
         const ONLY_SPAWNED: &[MeasuredArrayRoute] = &[SpawnedAttributes];
         match branch {
             "++Ares-Core+release-11.06"
@@ -489,9 +504,9 @@ mod tests {
     use super::NestedArrayLayout::{self, Legacy, Release1310};
     use Route::{
         ActiveBlinds, ActorListActors, AllPlayersObfuscatedPlayerInformation as PlayerInfo,
-        FocusProjectiles, KillData, NetworkedProjectilePath as ProjectilePath,
-        PlayspaceAuthPlayspaces, RequestedIgnoreActors, SelectedV2, ServerActiveEffects,
-        TrackedRewards,
+        AttachChildren, AttachmentDataAssets, FocusProjectiles, KillData,
+        NetworkedProjectilePath as ProjectilePath, PlayspaceAuthPlayspaces, RequestedIgnoreActors,
+        SelectedV2, ServerActiveEffects, TrackedRewards,
     };
 
     /// 13.09: every structured route.
@@ -686,11 +701,13 @@ mod tests {
         }
     }
 
-    /// The three property-array routes, pinned apart from the structured ones.
-    const PROPERTY_ROUTES: [Route; 3] = [
+    /// The property-array routes, pinned apart from the structured ones.
+    const PROPERTY_ROUTES: [Route; 5] = [
         Route::VisibleCharacterOverrides,
         Route::AuthUsingCharacters,
         Route::SpawnedAttributes,
+        AttachChildren,
+        AttachmentDataAssets,
     ];
 
     /// The two nested/parameter-array routes, pinned apart from the rest.
@@ -725,39 +742,68 @@ mod tests {
         assert!(on > 0);
     }
 
-    /// `(build, VisibleCharacterOverrides, AuthUsingCharacters, SpawnedAttributes)`
-    /// for every supported branch: each `false` is a build whose replays never
-    /// carried that array, so the route stays off there.
-    const PROPERTY_PINNED: &[(&str, bool, bool, bool)] = &[
-        ("++Ares-Core+release-11.06", true, true, true),
-        ("++Ares-Core+release-11.07", true, true, true),
-        ("++Ares-Core+release-11.08", true, true, true),
-        ("++Ares-Core+release-11.09", false, true, true),
-        ("++Ares-Core+release-11.10", true, true, true),
-        ("++Ares-Core+release-11.11", true, true, true),
-        ("++Ares-Core+release-12.00", true, true, true),
-        ("++Ares-Core+release-12.01", true, true, true),
-        ("++Ares-Core+release-12.02", true, true, true),
-        ("++Ares-Core+release-12.03", true, true, true),
-        ("++Ares-Core+release-12.04", true, true, true),
-        ("++Ares-Core+release-12.05", true, true, true),
-        ("++Ares-Core+release-12.06", false, true, true),
-        ("++Ares-Core+release-12.07", true, true, true),
-        ("++Ares-Core+release-12.08", true, true, true),
-        ("++Ares-Core+release-12.09", false, true, true),
-        ("++Ares-Core+release-12.10", false, false, true),
-        ("++Ares-Core+release-12.11", false, false, true),
-        ("++Ares-Core+release-13.00", false, false, true),
-        ("++Ares-Core+release-13.01", true, true, true),
-        ("++Ares-Core+release-13.02", true, true, true),
-        ("++Ares-Core+release-13.04", true, true, true),
-        ("++Ares-Core+release-13.05", true, true, true),
-        ("++Ares-Core+release-13.06", true, true, true),
-        ("++Ares-Core+release-13.08", true, true, true),
-        ("++Ares-Core+release-13.09", true, true, true),
-        ("++Ares-Core+release-13.10", true, true, true),
-        ("++Ares-Core+release-13.11", true, true, true),
-        ("++Ares-Core+release-china-13.11", true, true, true),
+    /// `(build, VisibleCharacterOverrides, AuthUsingCharacters, SpawnedAttributes,
+    /// AttachChildren, AttachmentDataAssets)` for every supported branch: each
+    /// `false` is a build whose replays never carried that array, so the route
+    /// stays off there.
+    const PROPERTY_PINNED: &[(&str, bool, bool, bool, bool, bool)] = &[
+        ("++Ares-Core+release-11.06", true, true, true, true, true),
+        ("++Ares-Core+release-11.07", true, true, true, true, true),
+        ("++Ares-Core+release-11.08", true, true, true, true, true),
+        ("++Ares-Core+release-11.09", false, true, true, true, true),
+        ("++Ares-Core+release-11.10", true, true, true, true, true),
+        ("++Ares-Core+release-11.11", true, true, true, true, true),
+        ("++Ares-Core+release-12.00", true, true, true, true, true),
+        ("++Ares-Core+release-12.01", true, true, true, true, true),
+        ("++Ares-Core+release-12.02", true, true, true, true, true),
+        ("++Ares-Core+release-12.03", true, true, true, true, true),
+        ("++Ares-Core+release-12.04", true, true, true, true, true),
+        ("++Ares-Core+release-12.05", true, true, true, true, true),
+        ("++Ares-Core+release-12.06", false, true, true, true, true),
+        ("++Ares-Core+release-12.07", true, true, true, true, true),
+        ("++Ares-Core+release-12.08", true, true, true, true, true),
+        ("++Ares-Core+release-12.09", false, true, true, true, true),
+        (
+            "++Ares-Core+release-12.10",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "++Ares-Core+release-12.11",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            "++Ares-Core+release-13.00",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        ("++Ares-Core+release-13.01", true, true, true, true, true),
+        ("++Ares-Core+release-13.02", true, true, true, true, true),
+        ("++Ares-Core+release-13.04", true, true, true, true, true),
+        ("++Ares-Core+release-13.05", true, true, true, true, true),
+        ("++Ares-Core+release-13.06", true, true, true, true, true),
+        ("++Ares-Core+release-13.08", true, true, true, true, true),
+        ("++Ares-Core+release-13.09", true, true, true, true, true),
+        ("++Ares-Core+release-13.10", true, true, true, true, true),
+        ("++Ares-Core+release-13.11", true, true, true, true, true),
+        (
+            "++Ares-Core+release-china-13.11",
+            true,
+            true,
+            true,
+            true,
+            true,
+        ),
     ];
 
     #[test]
@@ -768,7 +814,7 @@ mod tests {
             .collect();
         let pinned: Vec<&str> = PROPERTY_PINNED.iter().map(|row| row.0).collect();
         assert_eq!(pinned, supported);
-        for &(branch, visible, auth, spawned) in PROPERTY_PINNED {
+        for &(branch, visible, auth, spawned, attach, assets) in PROPERTY_PINNED {
             let admitted = MeasuredArrayRoutes::for_branch(branch);
             assert_eq!(
                 admitted.admits(Route::VisibleCharacterOverrides),
@@ -785,11 +831,15 @@ mod tests {
                 spawned,
                 "{branch}"
             );
+            assert_eq!(admitted.admits(AttachChildren), attach, "{branch}");
+            assert_eq!(admitted.admits(AttachmentDataAssets), assets, "{branch}");
         }
         // Not vacuous: each route is on somewhere and off somewhere.
         for column in [
-            |r: &(&str, bool, bool, bool)| r.1,
-            |r: &(&str, bool, bool, bool)| r.2,
+            |r: &(&str, bool, bool, bool, bool, bool)| r.1,
+            |r: &(&str, bool, bool, bool, bool, bool)| r.2,
+            |r: &(&str, bool, bool, bool, bool, bool)| r.4,
+            |r: &(&str, bool, bool, bool, bool, bool)| r.5,
         ] {
             assert!(PROPERTY_PINNED.iter().any(column));
             assert!(!PROPERTY_PINNED.iter().all(column));

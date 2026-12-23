@@ -280,6 +280,22 @@ pub(super) fn print(
         "  PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
         totals.sink.playspace_auth_playspaces_declaration_refusals
     );
+    eprintln!(
+        "  AttachChildren trailers: {} empty deltas",
+        totals.sink.attach_children_empty_trailers
+    );
+    eprintln!(
+        "  AttachmentDataAssets trailers: {} empty deltas",
+        totals.sink.attachment_data_assets_empty_trailers
+    );
+    eprintln!(
+        "  AttachChildren refused: {} parent updates with a mismatched declaration",
+        totals.sink.attach_children_declaration_refusals
+    );
+    eprintln!(
+        "  AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
+        totals.sink.attachment_data_assets_declaration_refusals
+    );
     eprintln!("  Truncated RPCs:   {}", totals.sink.truncated_rpcs);
     eprintln!("  RPC param walks:  {}", totals.sink.rpc_param_walks);
     eprintln!(
@@ -526,6 +542,22 @@ fn print_checkpoints(cp: &CheckpointStats) {
     eprintln!(
         "  Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
         cp.sink.playspace_auth_playspaces_declaration_refusals
+    );
+    eprintln!(
+        "  Checkpoint AttachChildren trailers: {} empty deltas",
+        cp.sink.attach_children_empty_trailers
+    );
+    eprintln!(
+        "  Checkpoint AttachmentDataAssets trailers: {} empty deltas",
+        cp.sink.attachment_data_assets_empty_trailers
+    );
+    eprintln!(
+        "  Checkpoint AttachChildren refused: {} parent updates with a mismatched declaration",
+        cp.sink.attach_children_declaration_refusals
+    );
+    eprintln!(
+        "  Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
+        cp.sink.attachment_data_assets_declaration_refusals
     );
     eprintln!(
         "  Checkpoint movement: {} failures",

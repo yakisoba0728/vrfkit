@@ -301,6 +301,14 @@ def _enum_remaining_bits(reader: Bits) -> int:
     return reader.bits(reader.remaining())
 
 
+def _unique_net_id_repl(reader: Bits) -> dict:
+    """``FUniqueNetIdRepl``: an 8-bit prefix, then the type and id FStrings."""
+    prefix = reader.bits(8)
+    type_name = reader.fstring()
+    id_value = reader.fstring()
+    return {"prefix": prefix, "type": type_name, "id": id_value}
+
+
 #: Byte-aligned types: exact width, struct format, exported column.
 FIXED = {"Byte": (8, "<B", "value_i64"), "Int32": (32, "<i", "value_i64"),
          "UInt32": (32, "<I", "value_i64"), "Float": (32, "<f", "value_f64"),
@@ -314,6 +322,7 @@ BIT_LEVEL_TYPES = {
     "EnumRemainingBits": (_enum_remaining_bits, "value_i64"),
     "FName": (fname, "value_str"),
     "FTextTree": (_ftext_tree, "value_str"),
+    "UniqueNetIdRepl": (_unique_net_id_repl, "value_str"),
     "RotationShort": (lambda reader: _rotator(reader, 16), "value_str"),
     "VectorNetQuantize100": (_vector_net_quantize100, "value_str"),
     "RepMovementByte": (lambda reader: _rep_movement(reader, 8), "value_str"),
@@ -387,7 +396,7 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
     compared as f32, whose shortest spelling does not parse back exactly."""
     if type_name in {"VectorNetQuantize100", "VectorDouble"}:
         return _parse_triple(exported, "(") == decoded
-    if type_name == "FTextTree":
+    if type_name in {"FTextTree", "UniqueNetIdRepl"}:
         try:
             return json.loads(exported) == decoded
         except (TypeError, ValueError):
