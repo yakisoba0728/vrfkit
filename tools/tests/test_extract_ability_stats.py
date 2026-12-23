@@ -305,6 +305,52 @@ class CastTests(AbilityFixture):
         with self.assertRaisesRegex(ValueError, "declares 0 Effects handles"):
             ability.build(export)
 
+    def _short_export(self, *, effects=False, extra=(), corrupt=False):
+        fields = [(2, "AbilityCastsThisRound", 576266545), (3, "Player", 1654862958),
+                  (4, "Slot", 4228208913), (5, "Round", 2136933654), (6, "RoundPhase", 2267879547),
+                  (7, "CastTime", 3411988874), (8, "CastLocation", 2086392256),
+                  (9, "EffectLocations", 4177120669), (10, "EffectLocations", 157437919),
+                  (12, "DestroyedCount", 3570241064)]
+        rows = [*cast_rows(100, 1, COMP_1, 0), *locations_rows(100, 1, COMP_1, 0, (50, 80, 110))]
+        leaves = []
+        if effects:
+            fields.extend([(13, "Effects", 4212215710), (14, "Statistic", 1046360960),
+                           (15, "LocalizedStat", 1501442154), (16, "Value", 1381242086),
+                           (17, "Time", 3277153980)])
+            rows.extend(effect_rows(100, 1, COMP_1, 0))
+            leaves.append(effects_leaf((0, None)))
+        rows.extend([window(100, 1, COMP_1, [(0, leaves)]), *extra])
+        export = self.write(rows)
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["replay_build"] = "++Ares-Core+release-13.01"
+        decl = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in fields]
+        if corrupt:
+            decl[1]["compatible_checksum"] += 1
+        manifest["net_field_export_groups"][0]["fields"] = decl
+        path.write_text(json.dumps(manifest))
+        return export
+
+    def test_two_observed_short_declarations_keep_casts_and_mark_absent_arrays(self):
+        for effects in (False, True):
+            doc = ability.build(self._short_export(effects=effects))
+            (cast,) = doc["casts"]
+            self.assertEqual(cast["effect_locations"], [{"x": 50.0, "y": 80.0, "z": 110.0}])
+            self.assertEqual(len(cast["effects"]), int(effects))
+            self.assertEqual(doc["undeclared_arrays"], ["AffectedTargetsArray"] if effects else
+                             ["Effects", "AffectedTargetsArray"])
+        with self.assertRaises(ValueError):
+            ability.build(self._short_export(corrupt=True))
+
+    def test_short_declarations_refuse_undeclared_nested_writes_in_children_and_raw_windows(self):
+        for effects, extra in (
+                (False, effect_rows(200, 2, COMP_1, 0)),
+                (True, target_rows(200, 2, COMP_1, 0, 0, 0, 10, 1.0)),
+                (False, [window(200, 2, COMP_1, [(0, [effects_leaf((0, None))])])]),
+                (True, [window(200, 2, COMP_1, [(0, [effects_leaf((0, 1))])])])):
+            with self.assertRaisesRegex(ValueError, "undeclared"):
+                ability.build(self._short_export(effects=effects, extra=extra))
+
     def test_a_row_for_another_group_is_ignored(self):
         other = field_row(time_ms=100, packet_id=1, actor_net_guid=COMP_1, group_path="/Game/Other",
                           field_name=child(0, "Slot"), value_i64=9)
