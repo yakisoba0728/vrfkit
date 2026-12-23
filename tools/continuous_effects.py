@@ -113,13 +113,18 @@ def parameters(rows, sig, needed):
 
 def container(registry, row):
     guid = _ref(row)
+    name, package = class_package(registry, guid)
+    return {"container_net_guid": guid, "container_path": name, "container_package": package}
+
+
+def class_package(registry, guid):
     name, parent = registry.get(guid, (None, None))
     package, outer = registry.get(parent, (None, None))
     if (not guid & 1 or not parent or not parent & 1 or not name or not name.endswith("_C")
             or not package or not package.startswith("/Game/") or outer is not None
             or package.rsplit("/", 1)[-1].lower() != name[:-2].lower()):
         raise WireError("effect_container")
-    return {"container_net_guid": guid, "container_path": name, "container_package": package}
+    return name, package
 
 
 class Decoder:

@@ -25,7 +25,7 @@ def _text_value(row, value):
     return value
 
 
-def name(row):
+def name(row, *, numbered=False):
     bits = _bits(row)
     if bits.read(1):
         value = str(bits.packed())
@@ -34,9 +34,13 @@ def name(row):
         if not 2 <= count <= 256 or bits.remaining() != count * 8 + 32:
             raise WireError("effect_name_length")
         raw = bits.take_bytes(count * 8)
-        if raw[-1] or not all(32 <= b <= 126 for b in raw[:-1]) or bits.i32():
+        number = bits.i32()
+        if (raw[-1] or not all(32 <= b <= 126 for b in raw[:-1])
+                or number < 0 or (number and not numbered)):
             raise WireError("effect_name")
         value = raw[:-1].decode("ascii")
+        if number:
+            value += f"_{number - 1}"
     bits.finish()
     return _text_value(row, value)
 
@@ -83,7 +87,10 @@ def vector(raw, width):
 
 
 def transform(row):
-    xyz = vector(row["raw_bits"], row["bit_count"])
+    return checked_vector(row, vector(row["raw_bits"], row["bit_count"]))
+
+
+def checked_vector(row, xyz):
     text = row["value_str"]
     if text is not None:
         try:
