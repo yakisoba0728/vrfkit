@@ -187,6 +187,28 @@ list supplies no index, including when the transmitted word is zero.
 These comparisons use first transmission times. They cannot establish
 when an unreplicated cast occurred or the engine's internal counter.
 
+The 513 disagreements split by ability as follows.
+
+| Associated item | Groups | Before and through open | Only before | Only through | Neither |
+|---|---:|---:|---:|---:|---:|
+| `Sarge_4_MapTargetSmoke_Production` | 265 | 262 | 3 | 0 | 0 |
+| `Gumshoe_Q_CageTrap` | 142 | 141 | 0 | 1 | 0 |
+| `Thorne_4_SlowField_Production` | 44 | 39 | 0 | 4 | 1 |
+| `Nox_BarbedWire` | 33 | 33 | 0 | 0 | 0 |
+| `Wushu_4_Smoke` | 21 | 19 | 0 | 2 | 0 |
+| `Gumshoe_4_CageTrap` | 8 | 8 | 0 | 0 | 0 |
+
+For 512 groups the word equals one or both opening counts minus one.
+Moving the cutoff two seconds earlier gives 447 agreements. Two seconds
+later gives 248, as does counting through the first effect update.
+In the remaining Thorne group, two resource decreases preceded the
+patch opening by 1,352 ms and 110 ms. The second cast first appeared
+219 ms **after** the opening. The word was 1 and the linked cast's
+ordinal was 0. Counting visible casts at opening also fails as a general
+rule. In 27,338 of the 60,832 groups that agree with cast order, neither
+opening count supplies the same index. Keep the original evidence for
+all three comparisons.
+
 ### Compare the references with damage calls
 
 For `Debuff_GrievousWounds` changes, 409,209 observations had exactly one
