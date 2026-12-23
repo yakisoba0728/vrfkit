@@ -26,6 +26,7 @@ ACTOR_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
                  "event", "class_path")
 FIELD_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
                  "group_path", "field_name", "value_i64")
+ACTOR_EVENTS = ("open", "close", "dormant")
 UNRESOLVED_REASONS = (
     "channel_reused_without_close", "same_packet_channel_reopen_ambiguous",
     "component_reference_rows_ignored", "manifest_character_guid_conflict",
@@ -98,9 +99,10 @@ def build(export_dir: Path) -> dict:
 
     open_instances: dict[tuple[int, int], dict] = {}
     open_by_channel: dict[int, tuple[int, int]] = {}
+    open_by_actor: dict[int, tuple[int, int]] = {}
     last_close_by_channel: dict[int, tuple[tuple[int, int], int, int]] = {}
     records = []
-    event_counts = Counter()
+    event_counts = Counter({event: 0 for event in ACTOR_EVENTS})
 
     def finish(open_row: dict, close_row: dict | None, superseded: bool = False,
                evidence_end: tuple[int, int] | None = None) -> None:
@@ -169,16 +171,12 @@ def build(export_dir: Path) -> dict:
 
     for row in sorted(actors, key=lambda r: (_position(r), int(r["channel_index"]))):
         event_counts[row["event"]] += 1
-        key = int(row["actor_net_guid"]), int(row["channel_index"])
+        guid, channel = int(row["actor_net_guid"]), int(row["channel_index"])
+        key = guid, channel
         if row["event"] == "open":
             classification = classify_candidate(row.get("class_path"))
-            previous_key = open_by_channel.pop(int(row["channel_index"]), None)
-            previous = open_instances.pop(previous_key, None) if previous_key else None
-            same_packet = bool(previous and _position(previous) == _position(row))
-            previous_close = last_close_by_channel.get(int(row["channel_index"]))
-            same_packet = same_packet or bool(
-                previous_close and previous_close[0] == _position(row)
-            )
+            previous_close = last_close_by_channel.get(channel)
+            same_packet = bool(previous_close and previous_close[0] == _position(row))
             if previous_close and previous_close[0] == _position(row):
                 closed_record = records[previous_close[2]]
                 closed_record["linked_player_net_guid"] = None
@@ -190,23 +188,65 @@ def build(export_dir: Path) -> dict:
                         "no_unambiguous_manifest_player_reference",
                     ]
                 ))
-            if previous is not None:
-                # Reuse can be ambiguous at either end of this instance.
-                previous["same_packet_reopen"] |= same_packet
-                finish(previous, None, True, _position(row))
-            if classification:
+            prior_keys = []
+            for prior_key in (open_by_channel.get(channel), open_by_actor.get(guid)):
+                if prior_key is not None and prior_key in open_instances and prior_key not in prior_keys:
+                    prior_keys.append(prior_key)
+            wake = None
+            wake_same_packet = False
+            for prior_key in prior_keys:
+                previous = open_instances.pop(prior_key)
+                previous_channel = int(previous["channel_index"])
+                previous_guid = int(previous["actor_net_guid"])
+                same_actor = previous_guid == guid
+                same_channel = previous_channel == channel
+                prior_same_packet = same_packet or _position(previous) == _position(row)
+                if same_actor and same_channel and previous.get("pending_dormant"):
+                    wake = previous
+                    wake_same_packet = prior_same_packet
+                    if open_by_channel.get(previous_channel) == prior_key:
+                        open_by_channel.pop(previous_channel)
+                    if open_by_actor.get(previous_guid) == prior_key:
+                        open_by_actor.pop(previous_guid)
+                    continue
+                superseded = not (
+                    same_actor and not same_channel and previous.get("pending_dormant")
+                )
+                if open_by_channel.get(previous_channel) == prior_key:
+                    open_by_channel.pop(previous_channel)
+                if open_by_actor.get(previous_guid) == prior_key:
+                    open_by_actor.pop(previous_guid)
+                if superseded:
+                    # Reuse can be ambiguous at either end of this instance.
+                    previous["same_packet_reopen"] |= prior_same_packet
+                finish(previous, None, superseded, _position(row))
+                if prior_same_packet:
+                    same_packet = True
+            if wake is not None:
+                wake["same_packet_reopen"] |= wake_same_packet
+                wake["pending_dormant"] = False
+                wake["following_events"].append(row)
+                open_instances[key] = wake
+                open_by_channel[channel] = key
+                open_by_actor[guid] = key
+            elif classification:
                 open_instances[key] = {**row, "classification": classification,
                                        "following_events": [],
-                                       "same_packet_reopen": same_packet}
-                open_by_channel[int(row["channel_index"])] = key
+                                       "same_packet_reopen": same_packet,
+                                       "pending_dormant": False}
+                open_by_channel[channel] = key
+                open_by_actor[guid] = key
         elif key in open_instances:
             open_instances[key]["following_events"].append(row)
-            if row["event"] == "close":
+            if row["event"] == "dormant":
+                open_instances[key]["pending_dormant"] = True
+            elif row["event"] == "close":
                 finish(open_instances.pop(key), row)
-                open_by_channel.pop(int(row["channel_index"]), None)
-                last_close_by_channel[int(row["channel_index"])] = (
-                    _position(row), int(row["actor_net_guid"]), len(records) - 1
-                )
+                if open_by_channel.get(channel) == key:
+                    open_by_channel.pop(channel)
+                if open_by_actor.get(guid) == key:
+                    open_by_actor.pop(guid)
+                last_close_by_channel[channel] = (_position(row), guid, len(records) - 1)
     for open_row in open_instances.values():
         finish(open_row, None)
 
@@ -247,6 +287,12 @@ def summary(document, out):
     yield "  linked via an earlier SpawnedCharacter pawn: {}; player identity: {}".format(
         totals["linked_via_non_final_spawned_character"],
         json.dumps(totals["player_identity"], sort_keys=True))
+    yield "  unresolved reasons: {}".format(
+        json.dumps(totals["unresolved_reasons"], sort_keys=True))
+    yield "  actor events seen: {}".format(
+        json.dumps(totals["actor_events_seen"], sort_keys=True))
+    yield "  went dormant: {}; conflicting manifest character guids: {}".format(
+        totals["went_dormant"], totals["conflicting_manifest_character_guids"])
 
 
 def main(argv: list[str] | None = None) -> int:

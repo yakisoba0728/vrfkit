@@ -552,6 +552,35 @@ class Tests(TempDirTestCase):
         self.assertEqual([ordinal for ordinal, _ in got], [65534, 65536])
 
 
+    def test_nullable_coordinate_groups_sort_without_a_type_error(self):
+        rows = fixture()
+        second = copy.deepcopy(rows)
+        for item in second:
+            item["object_net_guid"] = None
+        document = tool.extract(self.make(rows + second))
+        self.assertEqual(
+            [o["identity"]["object_net_guid"] for o in document["observations"]],
+            [41, None],
+        )
+        self.assertEqual(document["counts"]["amount_validated"], 2)
+
+
+    def test_a_null_lifecycle_clock_is_unresolved_not_a_type_error(self):
+        for field in ("time_ms", "packet_id"):
+            with self.subTest(field=field):
+                opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9,
+                          "actor_net_guid": 70, "event": "open",
+                          "class_path": "/Game/X.X_C", "_ordinal": 0}
+                opened[field] = None
+                rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened])})
+                self.assertEqual(tool.active_instance(rows, 70, (40, 4)),
+                                 (None, "missing_lifecycle_clock"))
+                self.assertEqual(tool._evidence(rows, 70, (40, 4)), [])
+                p = self.make(actors=[{k: v for k, v in opened.items() if k != "_ordinal"}])
+                source = tool.extract(p)["observations"][0]["source_corroboration"]
+                self.assertEqual(source["status"], "missing_lifecycle_clock")
+                self.assertEqual(source["lifecycle_evidence"], [])
+
 class EarlierPawnTests(TempDirTestCase):
     """The recipient pawn 40 is the one a player had before reconnecting:
     SpawnedCharacter goes 40 -> 0 -> 45 and the manifest keeps 45."""
@@ -583,6 +612,8 @@ class EarlierPawnTests(TempDirTestCase):
 def linear_active_instance(rows, guid, event):
     """The original per-observation whole-list scan, kept as the oracle."""
     seq = rows.get(guid, [])
+    if any(x["time_ms"] is None or x["packet_id"] is None for x in seq):
+        return None, "missing_lifecycle_clock"
     if any((b["time_ms"], b["packet_id"]) < (a["time_ms"], a["packet_id"]) for a, b in zip(seq, seq[1:])):
         return None, "lifecycle_time_regression"
     if len({(x["time_ms"], x["packet_id"]) for x in seq}) != len(seq):
@@ -628,21 +659,26 @@ class IndexedLifecycleTests(unittest.TestCase):
             for ordinal in range(rng.randint(0, 6)):
                 time += rng.choice((1, 1, 2, 0, -1))
                 packet += rng.choice((1, 1, 0, -1, 2))
-                seq.append({"time_ms": time, "packet_id": packet, "_ordinal": ordinal,
-                            "channel_index": rng.choice((9, 9, 10)),
-                            "event": rng.choice(("open", "close", "open", "close", "dormant"))})
+                row = {"time_ms": time, "packet_id": packet, "_ordinal": ordinal,
+                       "channel_index": rng.choice((9, 9, 10)),
+                       "event": rng.choice(("open", "close", "open", "close", "dormant"))}
+                if rng.random() < 0.05:
+                    row[rng.choice(("time_ms", "packet_id"))] = None
+                seq.append(row)
             plain, indexed = {7: seq}, collections.defaultdict(tool._Lifecycle, {7: tool._Lifecycle(seq)})
+            missing_clock = any(x["time_ms"] is None or x["packet_id"] is None for x in seq)
             for t in range(-1, 9):
                 for p in range(-1, 9):
                     expected = linear_active_instance(plain, 7, (t, p))
                     with self.subTest(seq=seq, event=(t, p)):
                         self.assertEqual(tool.active_instance(indexed, 7, (t, p)), expected)
                         self.assertEqual(tool.active_instance(plain, 7, (t, p)), expected)
-                        evidence = [x for x in seq if (x["time_ms"], x["packet_id"]) <= (t, p)]
+                        evidence = [] if missing_clock else [
+                            x for x in seq if (x["time_ms"], x["packet_id"]) <= (t, p)]
                         self.assertEqual(tool._evidence(indexed, 7, (t, p)), evidence)
                         self.assertEqual(tool._evidence(plain, 7, (t, p)), evidence)
                     seen.add(expected[1])
-        self.assertEqual(seen, set(tool.LIFECYCLE_STATUSES) - {"actor_closed"} | {"actor_closed"})
+        self.assertEqual(seen, set(tool.LIFECYCLE_STATUSES))
         self.assertEqual(tool.active_instance({}, 1, (0, 0)), (None, "no_prior_actor_open"))
 
     def test_a_wake_after_dormancy_is_active_and_keeps_the_lifetime(self):

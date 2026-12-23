@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import re
 import struct
 from collections import Counter, defaultdict
@@ -87,8 +88,10 @@ COUNT_KEYS = (
     "bomb RPC unrecognised calls", "bomb RPC unrecognised members",
     "bomb RPC rows with an unresolved name",
     "bomb RPC object references read from raw bits", "bomb RPC rows without a usable value",
+    "bomb RPC rows with a non-finite value",
     "TimedBomb object references read from raw bits",
-    "vector rows read from raw bits", "vector rows where typed and raw disagree",
+    "vector rows read from raw bits", "vector rows with a non-finite value",
+    "vector rows where typed and raw disagree",
     "plant starts superseded by another start", "plant cancels without an open start",
     "plants without an open start", "plants by another player than the open start",
     "plant attempts still open at the end", "plants without a site effect",
@@ -97,7 +100,8 @@ COUNT_KEYS = (
     "site letters named by more than one destination", "plants without a bomb actor",
     "plant site sources disagree", "BombDestination name disagrees with plant_site",
     "plant sites from default A",
-    "TimedBomb rows without a usable value", "defuse starts that superseded an open attempt",
+    "TimedBomb rows without a usable value", "TimedBomb rows with a non-finite value",
+    "defuse starts that superseded an open attempt",
     "defuse state 0 without an open attempt", "defuse state 2 without an open attempt",
     "defuse states of another value", "defusers written after the start",
     "defusers that changed within an attempt", "defuse attempts without a defuser",
@@ -158,12 +162,19 @@ def _scalar(row, kind, counts, prefix):
     """The row's value: typed, else read from its raw bits (counted), else None."""
     typed = _SCALAR_TYPED_COLUMNS.get(kind, "value_i64")
     if row[typed] is not None:
-        return row[typed]
+        value = row[typed]
+        if kind == "float" and not math.isfinite(value):
+            counts[f"{prefix} rows with a non-finite value"] += 1
+            return None
+        return value
     width = row["bit_count"]
     try:
         bits = Bits(row["raw_bits"], width)
         if kind == "float" and width in (32, 64):
             value = struct.unpack("<f" if width == 32 else "<d", bits.take_bytes(width))[0]
+            if not math.isfinite(value):
+                counts[f"{prefix} rows with a non-finite value"] += 1
+                return None
         elif kind == "int" and width == 32:
             value = bits.i32()
         elif kind in ("enum", "bool") and 0 < width <= 8:
@@ -196,6 +207,9 @@ def _vector(row, counts):
             typed = None
     if row["bit_count"] == 192 and row["raw_bits"] is not None and len(row["raw_bits"]) == 24:
         raw = struct.unpack("<3d", row["raw_bits"])
+    if any(not math.isfinite(v) for v in (typed or ()) + (raw or ())):
+        counts["vector rows with a non-finite value"] += 1
+        return None
     if typed is not None and raw is not None and typed != raw:
         counts["vector rows where typed and raw disagree"] += 1
     if typed is None and raw is not None:
@@ -686,7 +700,8 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)],
+                        allow_nan=False)
 
 
 if __name__ == "__main__":
