@@ -32,6 +32,7 @@
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
+//! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!
 //! # Feature flags
 //!
@@ -62,6 +63,8 @@ pub mod fastarray;
 pub mod gameplay_effects;
 
 pub mod input_event;
+
+pub mod unique_net_id;
 
 #[cfg(feature = "array")]
 mod array;

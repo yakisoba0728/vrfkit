@@ -1,0 +1,135 @@
+"""Synthetic PlayerState strings. No account or replay data."""
+import json
+import struct
+import unittest
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from check_checksum_types import compatible_checksum
+import check_unique_ids as checker
+from wire_bits import WireError
+from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
+
+BUILD = "++Ares-Core+release-11.06"
+GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+ONE, TWO = ["-".join(c * n for n in (8, 4, 4, 4, 12)) for c in ("a", "2")]
+
+
+def string(value):
+    return struct.pack("<i", len(value) + 1) + value.encode("ascii") + bytes(1)
+
+
+def account(value):
+    return bytes([248]) + string("Riot") + string(value)
+
+
+def pair(actor=8, account_id=ONE, subject=ONE):
+    defaults = dict(time_ms=80, packet_id=7, channel_index=3, actor_net_guid=actor,
+                    group_path=GROUP, checkpoint_id="shared", checkpoint_index=4)
+    return [
+        field_row(defaults, handle=20, field_name="UniqueId", compatible_checksum=1496955607,
+                  bit_count=408, raw_bits=account(account_id)),
+        field_row(defaults, handle=23, field_name="Subject", compatible_checksum=739601100,
+                  bit_count=328, raw_bits=string(subject), value_str=subject),
+    ]
+
+
+class WireTests(unittest.TestCase):
+    def test_type_checksum_and_complete_window(self):
+        self.assertEqual(compatible_checksum("UniqueId", "FUniqueNetIdRepl"), 1496955607)
+        for value in (ONE, TWO):
+            self.assertEqual(checker.decode(account(value), 408), value)
+
+    def test_rejects_every_bad_position_including_subsystem_and_nuls(self):
+        raw = account(ONE)
+        for i in range(len(raw)):
+            for replacement in (b"\xff", b"g"):
+                with self.assertRaises(WireError):
+                    checker.decode(raw[:i] + replacement + raw[i + 1:], 408)
+        for n in range(408):
+            with self.assertRaises(WireError):
+                checker.decode(raw[:(n + 7) // 8], n)
+        for bad in (raw + bytes(1), account(ONE.upper()), account(ONE.replace("-", "a")),
+                    bytes([248]) + string("Riot") + struct.pack("<i", -37) + raw[14:]):
+            with self.assertRaises(WireError):
+                checker.decode(bad, len(bad) * 8)
+
+
+class CheckTests(TempDirTestCase):
+    def fixture(self, main, snapshot, *, conflict=False):
+        root = self.tmp()
+        decl = [dict(handle=h, name=n, compatible_checksum=c)
+                for h, n, c in [(20, "UniqueId", 1496955607), (23, "Subject", 739601100)]]
+        doc = dict(replay_build=BUILD, players=[dict(actor_net_guid=8, subject=ONE),
+                                               dict(actor_net_guid=10, subject=TWO)],
+                   net_field_export_groups=[dict(path=GROUP, fields=decl)])
+        (root / "manifest.json").write_text(json.dumps(doc))
+        groups = [dict(checkpoint_index=i, ordinal=2, path_name_index=9, group_path=GROUP, declared_slots=220)
+                  for i in (4, 5)]
+        fields = [dict(checkpoint_index=i, group_ordinal=2, path_name_index=9, handle=f["handle"],
+                       rendered_name=f["name"], compatible_checksum=f["compatible_checksum"])
+                  for i in (4, 5) for f in decl]
+        if conflict:
+            fields[0]["compatible_checksum"] += 1
+        for name, rows, schema in (("fields", main, FIELD_SCHEMA),
+                                   ("checkpoint_fields", snapshot, CHECKPOINT_FIELD_SCHEMA),
+                                   ("checkpoint_export_groups", groups, None),
+                                   ("checkpoint_export_fields", fields, None)):
+            pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / f"{name}.parquet")
+        return root
+
+    def test_counts_only_even_when_the_decoded_identities_disagree(self):
+        for bad in (False, True):
+            roots = pair() + pair(10, TWO, ONE if bad else TWO)
+            src = self.fixture(roots, pair())
+            status, printed, error = run_cli(checker.main, "--export-dir", src)
+            for private in (ONE, TWO, account(ONE).hex(), account(TWO).hex()):
+                self.assertNotIn(private, printed + error)
+            self.assertEqual(status, int(bad))
+            report = json.loads(printed)
+            self.assertEqual(report["fields"]["verified"], 2 - bad)
+            self.assertEqual(report["checkpoint_fields"]["verified"], 1)
+            self.assertEqual(report["fields"]["other_state_matches"], int(bad))
+            self.assertEqual(report["fields"]["checked"], 2)
+
+    def test_does_not_cross_actors_snapshots_or_use_final_subject_as_missing_evidence(self):
+        a, b = pair()
+        for other in (dict(b, checkpoint_index=5), dict(b, actor_net_guid=10),
+                      dict(b, object_net_guid=4), dict(b, handle=24), dict(b, value_str=TWO),
+                      dict(b, raw_bits=string(TWO))):
+            src = self.fixture(pair(), [a, other])
+            receipt = checker.check(src)
+            self.assertEqual(receipt["fields"]["verified"], 1)
+            self.assertEqual(receipt["checkpoint_fields"]["verified"], 0)
+        src = self.fixture(pair(), pair(), conflict=True)
+        self.assertEqual(checker.check(src)["checkpoint_fields"]["verified"], 0)
+
+    def test_single_corrupt_field_does_not_hide_following_rows(self):
+        uid, subject = pair()
+        for mutation in (dict(compatible_checksum=2), dict(handle=19), dict(object_net_guid=10),
+                         dict(raw_bits=None), dict(bit_count=407)):
+            src = self.fixture([dict(uid, **mutation), subject, *pair(10, TWO, TWO)], [])
+            report = checker.check(src)["fields"]
+            self.assertEqual((report["checked"], report["verified"]), (2, 1))
+            self.assertEqual(sum(report["reasons"].values()), 1)
+        for extra in (subject, dict(subject, value_str=TWO, raw_bits=string(TWO))):
+            src = self.fixture([uid, subject, extra], [])
+            self.assertEqual(checker.check(src)["fields"]["verified"], 0)
+
+    def test_wrong_manifest_and_unknown_build_cannot_confirm_a_valid_pair(self):
+        src = self.fixture(pair(), [])
+        path = src / "manifest.json"
+        doc = json.loads(path.read_text())
+        doc["players"][0]["subject"] = TWO
+        path.write_text(json.dumps(doc))
+        self.assertEqual(checker.check(src)["fields"]["reasons"], {"manifest_mismatch": 1})
+        doc["replay_build"] = "++Ares-Core+release-99.99"
+        path.write_text(json.dumps(doc))
+        self.assertEqual(checker.check(src)["fields"]["reasons"], {"unvalidated_build": 1})
+        path.write_text(json.dumps({ONE: TWO}))
+        status, printed, error = run_cli(checker.main, "--export-dir", src)
+        self.assertEqual(status, 1)
+        self.assertNotIn(ONE, error + printed)
+        self.assertNotIn(TWO, error + printed)
