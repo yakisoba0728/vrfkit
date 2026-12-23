@@ -51,6 +51,8 @@ class CounterTests(unittest.TestCase):
                 part, = changed["regions"]
                 self.assertEqual(part["basis"], "prior")
                 self.assertEqual((part["hits"], part["damage"]), (4, 126.5))
+                self.assertEqual((part["previous_hits"], part["previous_damage"]), (1, 50.))
+                self.assertIsNone(initial["previous_damage"])
                 self.assertEqual((part["hit_change"], part["damage_change"]), (3, 76.5))
                 self.assertEqual(part["region"], initial["region"])
                 self.assertEqual(part["wall_row_ordinal"], initial["wall_row_ordinal"])

@@ -68,6 +68,7 @@ def _counter(change, amount, hits, kill, initial):
     else:
         basis = "unknown"
     return {"basis": basis, "hits": _value(now, hits), "damage": _value(now, amount),
+            "previous_hits": _value(old, hits), "previous_damage": _value(old, amount),
             "hit_change": count, "damage_change": delta,
             "kill_change": kill in patch and patch[kill].value and not _value(old, kill),
             "kill_after": _value(now, kill), "kill_row_ordinal": _ordinal(now, kill),
