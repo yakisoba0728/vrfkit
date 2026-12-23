@@ -249,10 +249,9 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             options.check()?;
             options.stage("finishing tables");
 
-            // Joined before the elapsed time is taken and any file size is read,
-            // so both files are complete and both results are checked.
-            fields.finish()?;
-            movement.finish()?;
+            // End the pass and release its decode state before joining the
+            // table writers, so their final row groups do not run beside the
+            // reader, channel state and record buffers.
             pass.finish();
             push_partials(
                 &mut partial_writer,
@@ -260,17 +259,24 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
                 &mut totals.partial_rows,
                 &mut totals.partial_bits,
             )?;
+            let mut summary = pass.into_summary();
+
+            // Joined before the elapsed time is taken and any file size is read,
+            // so both files are complete and both results are checked.
+            fields.finish()?;
+            movement.finish()?;
             actor_writer.finish()?;
             event_writer.finish()?;
 
             // After the pass: a GUID's outer may be declared in a later chunk
             // than the one that first referenced it.
-            let net_guids = sorted_net_guid_entries(&pass.cache);
+            let net_guids = sorted_net_guid_entries(&summary.cache);
             totals.net_guid_rows = net_guids.len();
             let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
             net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
             net_guid_writer.finish()?;
-            pass.into_summary()
+            summary.cache.release_lookup_tables();
+            summary
         }};
     }
 

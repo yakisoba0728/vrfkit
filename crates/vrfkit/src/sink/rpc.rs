@@ -520,50 +520,53 @@ impl ExportSink<'_> {
                 .saturating_mul(members.len() as u64)
                 == len;
         let prior_errors = self.stats.array_leaf_decode_errors;
-        let mut paths = HashSet::new();
-        let children: Option<Vec<_>> = complete
-            .then(|| {
-                flattened
-                    .into_iter()
-                    .map(|field| {
-                        let &(.., kind) =
-                            members.iter().find(|&&(handle, widths, suffix, _)| {
-                                field.handle == handle
-                                    && widths.contains(&field.bit_count)
-                                    && field.path.ends_with(suffix)
-                            })?;
-                        let finite = kind != FieldType::VectorDouble
-                            || field.raw_bits.chunks_exact(8).all(|chunk| {
-                                f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"))
-                                    .is_finite()
-                            });
-                        if !finite || !paths.insert(field.path.clone()) {
-                            return None;
-                        }
-                        let columns = super::blobs::decode_leaf_with_stats(
-                            kind,
-                            &field.raw_bits,
-                            field.bit_count,
-                            &mut self.stats.array_leaf_decode_errors,
-                        );
-                        let typed = match kind {
-                            FieldType::Float => columns.1.is_some_and(f64::is_finite),
-                            FieldType::ObjectNetGuid => columns.0.is_some(),
-                            _ => columns.3.is_some(),
-                        };
-                        typed.then_some((field, columns))
-                    })
-                    .collect()
-            })
-            .flatten();
-        let Some(children) = children else {
+        let mut paths: HashSet<&str> = HashSet::new();
+        let mut decoded = Vec::with_capacity(flattened.len());
+        let mut failed = !complete;
+        if !failed {
+            for field in &flattened {
+                let Some(&(.., kind)) = members.iter().find(|&&(handle, widths, suffix, _)| {
+                    field.handle == handle
+                        && widths.contains(&field.bit_count)
+                        && field.path.ends_with(suffix)
+                }) else {
+                    failed = true;
+                    break;
+                };
+                let finite = kind != FieldType::VectorDouble
+                    || field.raw_bits.chunks_exact(8).all(|chunk| {
+                        f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")).is_finite()
+                    });
+                if !finite || !paths.insert(field.path.as_str()) {
+                    failed = true;
+                    break;
+                }
+                let columns = super::blobs::decode_leaf_with_stats(
+                    kind,
+                    &field.raw_bits,
+                    field.bit_count,
+                    &mut self.stats.array_leaf_decode_errors,
+                );
+                let typed = match kind {
+                    FieldType::Float => columns.1.is_some_and(f64::is_finite),
+                    FieldType::ObjectNetGuid => columns.0.is_some(),
+                    _ => columns.3.is_some(),
+                };
+                if !typed {
+                    failed = true;
+                    break;
+                }
+                decoded.push(columns);
+            }
+        }
+        if failed {
             if self.stats.array_leaf_decode_errors == prior_errors {
                 self.stats.array_leaf_decode_errors += 1;
             }
             return 0;
-        };
-        let pushed = children.len() as u64;
-        for (field, columns) in children {
+        }
+        let pushed = flattened.len() as u64;
+        for (field, columns) in flattened.into_iter().zip(decoded) {
             self.push_child(
                 rpc_handle,
                 &[prefix, &field.path],

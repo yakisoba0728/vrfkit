@@ -8,11 +8,13 @@
 //! - **Struct blobs.** `RoundResults`, `TeamEconomy` and `RoundInfos`, opaque
 //!   to the overlay, have dedicated decoders in `vrf-decode`.
 
+use std::fmt::Write as _;
+
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 use vrf_decode::{
     ABILITY_CASTS_SCHEMA, ArrayDecodeStats, COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310,
-    EffectArrayKind, FieldType, FlattenedField, structs,
+    EffectArrayKind, FieldType, FlattenedField, GroupHashState, structs,
 };
 use vrf_schema::NetGuidCache;
 
@@ -258,12 +260,14 @@ pub(super) fn strict_nested_array_preflight(raw: &[u8], bit_count: u32, allowed:
 /// The array inside a [`Leaf::Nested`] container, all or nothing: the strict
 /// preflight, a clean exact walk, then every member matching [`NESTED_RULES`]
 /// and decoding. A member refused after a clean walk counts once in `failures`.
+#[allow(clippy::too_many_arguments)]
 fn decode_nested(
     route: MeasuredArrayRoute,
     container: &FlattenedField,
     names: &[Option<&str>],
     checksums: &[Option<u32>],
     group_path: &str,
+    group_hash: GroupHashState,
     array: &mut ArrayDecodeStats,
     failures: &mut u64,
 ) -> Option<Vec<(FlattenedField, DecodedColumns)>> {
@@ -281,7 +285,14 @@ fn decode_nested(
     let mut members = Vec::with_capacity(flattened.len());
     for leaf in flattened {
         let name = declared_at(names, leaf.handle);
-        let resolved = vrf_decode::resolve_field_type(&TABLE, group_path, name, Some(leaf.handle));
+        let resolved = vrf_decode::resolve_field_type_with_checksum_hashed(
+            &TABLE,
+            group_path,
+            group_hash,
+            name,
+            Some(leaf.handle),
+            None,
+        );
         let checksum = declared_at(checksums, leaf.handle);
         let rule = leaf_rule(
             NESTED_RULES,
@@ -361,7 +372,8 @@ fn decode_effect_locations(
     if !walk.is_clean() {
         return None;
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = [0u64; 64];
+    let mut seen_overflow: Vec<u32> = Vec::new();
     let mut members = Vec::with_capacity(flattened.len());
     for mut member in flattened {
         let index = member
@@ -376,10 +388,23 @@ fn decode_effect_locations(
             *failures += 1;
             return None;
         };
-        if member.handle != EFFECT_LOCATIONS_ELEMENT.0
-            || member.bit_count != 192
-            || !seen.insert(index)
-        {
+        let duplicate = match seen.get_mut((index / 64) as usize) {
+            Some(word) => {
+                let bit = 1u64 << (index % 64);
+                let seen_before = *word & bit != 0;
+                *word |= bit;
+                seen_before
+            }
+            None => {
+                if seen_overflow.contains(&index) {
+                    true
+                } else {
+                    seen_overflow.push(index);
+                    false
+                }
+            }
+        };
+        if member.handle != EFFECT_LOCATIONS_ELEMENT.0 || member.bit_count != 192 || duplicate {
             *failures += 1;
             return None;
         }
@@ -390,7 +415,8 @@ fn decode_effect_locations(
             failures,
         );
         columns.3.as_ref()?;
-        member.path = format!("[{index}]");
+        member.path.clear();
+        let _ = write!(&mut member.path, "[{index}]");
         members.push((member, columns));
     }
     Some(members)
@@ -790,17 +816,32 @@ impl ExportSink<'_> {
             && self.admits(MeasuredArrayRoute::AbilityEffectLocations)
             && effect_locations_declared(&names, &checksums);
         let group_path = &*self.current_group_path;
+        let group_hash = self.current_group_hash;
         let (array, leaf_errors, location_trailers) = (
             &mut self.stats.array,
             &mut self.stats.array_leaf_decode_errors,
             &mut self.stats.ability_effect_locations_empty_trailers,
         );
+        let mut resolved_cache: SmallVec<[(u32, Option<FieldType>); 16]> = SmallVec::new();
         let leaves: Vec<_> = flattened
             .iter()
             .map(|f| {
                 let name = declared_at(&names, f.handle);
-                let resolved =
-                    vrf_decode::resolve_field_type(&TABLE, group_path, name, Some(f.handle));
+                let resolved = match resolved_cache.iter().find(|(h, _)| *h == f.handle) {
+                    Some((_, resolved)) => *resolved,
+                    None => {
+                        let resolved = vrf_decode::resolve_field_type_with_checksum_hashed(
+                            &TABLE,
+                            group_path,
+                            group_hash,
+                            name,
+                            Some(f.handle),
+                            None,
+                        );
+                        resolved_cache.push((f.handle, resolved));
+                        resolved
+                    }
+                };
                 let Some(route) = route else {
                     let typed = resolved.filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip));
                     let locations = (effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0)
@@ -827,7 +868,16 @@ impl ExportSink<'_> {
                     resolved,
                 );
                 let nested = if leaf == Some(Leaf::Nested) {
-                    decode_nested(route, f, &names, &checksums, group_path, array, leaf_errors)
+                    decode_nested(
+                        route,
+                        f,
+                        &names,
+                        &checksums,
+                        group_path,
+                        group_hash,
+                        array,
+                        leaf_errors,
+                    )
                 } else {
                     None
                 };

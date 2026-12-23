@@ -76,7 +76,7 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
 /// result. `T` is the record type of the table it owns.
 pub(super) struct WriterThread<T> {
     tx: Option<SyncSender<Vec<T>>>,
-    recycled: Receiver<Vec<T>>,
+    recycled: Option<Receiver<Vec<T>>>,
     handle: Option<thread::JoinHandle<Result<(), ExportError>>>,
     batch: Vec<T>,
     /// Names the failing table in an error message.
@@ -101,7 +101,7 @@ impl<T: Send + 'static> WriterThread<T> {
         let handle = thread::spawn(move || run(rx, give_back));
         Self {
             tx: Some(tx),
-            recycled,
+            recycled: Some(recycled),
             handle: Some(handle),
             batch: Vec::with_capacity(WRITER_BATCH_ROWS),
             table,
@@ -134,8 +134,11 @@ impl<T: Send + 'static> WriterThread<T> {
     }
 
     fn ship(&mut self) -> Result<(), CliError> {
-        let next =
-            (self.recycled.try_recv()).unwrap_or_else(|_| Vec::with_capacity(WRITER_BATCH_ROWS));
+        let next = self
+            .recycled
+            .as_ref()
+            .and_then(|recycled| recycled.try_recv().ok())
+            .unwrap_or_else(|| Vec::with_capacity(WRITER_BATCH_ROWS));
         let full = std::mem::replace(&mut self.batch, next);
         let tx = self
             .tx
@@ -176,8 +179,12 @@ impl<T: Send + 'static> WriterThread<T> {
         if !self.batch.is_empty() {
             self.ship()?;
         }
-        // Dropping the sender is what ends the writer loop.
+        // Dropping the sender is what ends the writer loop. Release the
+        // pending batch and recycled queue before joining so the last row
+        // group closes with less memory held.
         self.tx = None;
+        self.batch = Vec::new();
+        self.recycled = None;
         match self.handle.take().map(thread::JoinHandle::join) {
             Some(Ok(result)) => result.map_err(CliError::Export),
             Some(Err(_)) => Err(CliError::Usage(format!("{table} writer thread panicked"))),
