@@ -269,6 +269,24 @@ class MovementTextRuleTests(unittest.TestCase):
             per_value_text(TEXT_RULE_EDGES, shorten=False),
         )
 
+    def test_halfway_values_and_positional_boundaries_match_the_per_value_encoder(self):
+        # Both .12 and .13 round back to 192070.125 at this spacing. Exercise
+        # the tie, adjacent floats, signs and both fallback boundaries.
+        edges = numpy.array([192070.125, 192070.375, 1e-4, 1e6, 2**24], dtype=numpy.float32)
+        values = numpy.concatenate([edges, numpy.nextafter(edges, numpy.float32(0)),
+                                    numpy.nextafter(edges, numpy.float32(numpy.inf))])
+        values = numpy.concatenate([values, -values, values])
+        for shorten in (True, False):
+            with self.subTest(shorten=shorten):
+                self.assertEqual(column_text(values, shorten=shorten),
+                                 per_value_text(values, shorten=shorten))
+
+    def test_signaling_nans_still_follow_the_nonfinite_text_policy(self):
+        values = numpy.array([0x7F800001, 0xFF800001], dtype=numpy.uint32).view(numpy.float32)
+        with numpy.errstate(invalid="raise"):
+            for shorten in (True, False):
+                self.assertEqual(column_text(values, shorten=shorten), ["NaN", "NaN"])
+
     def test_a_candidate_rounded_past_float32_is_skipped_on_every_python(self):
         # struct.pack("f", x) past FLT_MAX returns inf on 3.12 and raises
         # OverflowError on 3.13, and shortening FLT_MAX tries 3.403e+38.
@@ -396,6 +414,21 @@ class MovementLineAssemblyTests(TempDirTestCase):
 
     def test_an_empty_table_writes_an_empty_file(self):
         self.assertEqual(self.write([], 7), b"")
+
+    def test_last_sub_move_across_batches_and_after_a_late_packet_revisit(self):
+        rows = [
+            {"packet_id": 1, "char": 4, "pos_x": float("nan")},
+            {"packet_id": 1, "char": 7, "pos_y": 0.5},
+            {"packet_id": 1, "char": 4, "pos_x": 2.25},
+            {"packet_id": 1, "char": 7, "yaw": -0.0},
+            {"packet_id": 1, "char": 4, "pos_x": 3.25},
+            {"packet_id": 2, "char": 4, "pos_x": 4.25},
+            {"packet_id": 3, "char": 4, "pos_x": 5.25},
+        ]
+        for packet in (4, 1):
+            records = rows + [{"packet_id": packet, "char": 4, "pos_x": 6.25}]
+            with self.subTest(packet=packet), mock.patch.object(bundle, "_MOVEMENT_BATCH_ROWS", 2):
+                self.assertEqual(self.write(records, 1), oracle_movement_bytes(records))
 
     def test_a_null_in_a_movement_column_stops_the_conversion(self):
         """A null would reach `to_numpy` as float64 NaN: float-spelled times."""
@@ -2395,9 +2428,11 @@ class ServerTimelineEventTests(unittest.TestCase):
 
     def test_the_packet_key_is_the_greatest_packet_at_or_before_the_time(self):
         # Packet 3 arrives at 30 ms after packet 5 at 20 ms: the key stays 5.
-        cols = mock.Mock(time_ms=[20, 10, 30, 20], packet_id=[5, 1, 3, 2])
-        self.assertEqual(bundle._packets_at_or_before(cols, [5, 10, 15, 20, 30, 99]),
-                         [0, 1, 1, 5, 5, 5])
+        table = pa.table({"time_ms": [20, 10, 30, 20], "packet_id": [5, 1, 3, 2]})
+        source = mock.Mock()
+        source.iter_batches.return_value = iter(table.to_batches(max_chunksize=1))
+        self.assertEqual(bundle._packet_order(source, batch_size=1, times=[5, 10, 15, 20, 30, 99]),
+                         (False, [0, 1, 1, 5, 5, 5]))
 
 
 class EventOrderingContractTests(unittest.TestCase):
@@ -2419,6 +2454,61 @@ class EventOrderingContractTests(unittest.TestCase):
     #: Each actor opens in the packet and millisecond of its property row.
     SPAWNS = [{**row, "event": "open", "class_path": "/Game/Test/Test_C"}
               for row in SHUFFLED]
+
+    def test_long_packet_ties_and_time_regressions_survive_tiny_input_batches(self):
+        base = MINIMAL_FIELD_ROWS[0]
+        rpc = {**base, "group_path": RPC_GROUP, "field_name": "Notify.A"}
+        fields = [
+            base, rpc, {**base, "field_name": "Armor", "value_i64": 2**62 + 1},
+            {**rpc, "field_name": "Notify.B"}, {**base, "field_name": "Level"},
+            {**rpc, "packet_id": 2, "field_name": None},
+            {**base, "packet_id": 3, "time_ms": 0},
+            {**base, "packet_id": 4, "time_ms": 40},
+        ]
+        args = dict(
+            actors=[{**base, "packet_id": 5, "event": "close", "time_ms": 50},
+                    {**base, "event": "open"}],
+            timeline=[{"group": "switchTeams", "time1": 40},
+                      {"group": "roundStarted", "time1": 10}],
+            manifest={**MANIFEST, "timestamp_ticks": 1},
+        )
+        expected = run(fields, **args)
+        with (mock.patch.object(bundle, "_FIELD_BATCH_ROWS", 2),
+              mock.patch.object(bundle, "_load_field_columns",
+                                wraps=bundle._load_field_columns) as load):
+            actual = run(fields, **args)
+        self.assertGreater(load.call_count, 1)
+        self.assertEqual(actual.files, expected.files)
+        self.assertEqual(actual.tally["events_time_ms_regressions"], 1)
+        self.assertEqual(actual.tally["unnamed_rpc_invocations"], 1)
+        self.assertEqual([x["type"] for x in actual.events()[:3]],
+                         ["actor_spawned", "export_group_received", "rpc_received"])
+        self.assertEqual(actual.events()[1]["payload"]["Armor"], 2**62 + 1)
+        self.assertEqual(actual.events()[2]["payload"], {"A": 100, "B": 100})
+        self.assertEqual(actual.events()[-1]["type"], "actor_closed")
+
+    def test_late_out_of_order_field_rejoins_the_first_packet(self):
+        base = MINIMAL_FIELD_ROWS[0]
+        fields = [base, {**base, "packet_id": 2}, {**base, "packet_id": 3},
+                  {**base, "field_name": "Armor", "value_i64": 25}]
+        with mock.patch.object(bundle, "_FIELD_BATCH_ROWS", 1):
+            events = run(fields).events()
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[0]["payload"], {"Health": 100, "Armor": 25})
+
+    def test_empty_call_bytes_preserve_escaped_names_objects_and_real_payloads(self):
+        name = 'Marker"\n\\\u00e9'
+        base = dict(group_path=RPC_GROUP, actor=12, field_name=name, bit_count=0)
+        rows = [{**base, "packet_id": 1, "time_ms": 1},
+                {**base, "packet_id": 2, "time_ms": 2, "object": 0},
+                {**base, "packet_id": 3, "time_ms": 3, "object": 3, "value_bool": False},
+                {**base, "packet_id": 4, "time_ms": 4, "object": 3, "raw_bits": b""}]
+        payloads = [None, None, {name: False}, {name: {"BitCount": 0, "Data": ""}}]
+        expected = "".join(json.dumps({
+            "type": "rpc_received", "time_ms": row["time_ms"], "function_name": name,
+            "actor_net_guid": 12, "object_net_guid": row.get("object"), "payload": payload,
+        }, separators=(",", ":")) + os.linesep for row, payload in zip(rows, payloads, strict=True))
+        self.assertEqual(run(rows).files["events.ndjson"], expected.encode())
 
     def test_events_are_written_in_non_decreasing_time_order(self):
         result = run(self.SHUFFLED, actors=self.SPAWNS)

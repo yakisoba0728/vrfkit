@@ -285,6 +285,15 @@ class ExportJsonlTests(TempDirTestCase):
             export_jsonl.export_jsonl(export, output)
         self.assertEqual(output.read_bytes(), original)
 
+    def test_shared_float_encoder_cannot_be_overwritten(self):
+        root, export, _ = self.fixture()
+        module = root / "arrow_json.py"
+        module.write_bytes(b"implementation")
+        with mock.patch.object(export_jsonl.arrow_json, "__file__", str(module)):
+            with self.assertRaisesRegex(ValueError, "protected input"):
+                export_jsonl.export_jsonl(export, module)
+        self.assertEqual(module.read_bytes(), b"implementation")
+
     def test_cli_protection_failure_does_not_print_the_manifests_replay_path(self):
         root, export, _ = self.fixture()
         replay = root / "distinctive-private-source.data"

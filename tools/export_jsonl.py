@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+import arrow_json
 import atomic_io
 
 DEFAULT_BATCH_SIZE = 8_192
@@ -65,7 +66,7 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
     if output.suffix.lower() in (".vrf", ".replay") or resolved.suffix.lower() in (".vrf", ".replay"):
         raise ValueError("output must not be a replay path")
     manifest = export / "manifest.json"
-    protected = [source, manifest, Path(__file__), Path(atomic_io.__file__),
+    protected = [source, manifest, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
                  *export.glob("*.parquet")]
     if manifest.exists():
         document = json.loads(manifest.read_text(encoding="utf-8"))
@@ -188,9 +189,11 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
     if encoding in ("json_integer", "json_boolean"):
         return pc.cast(column, _TEXT)
     if encoding == "json_number_finite":
-        # Arrow's float spelling differs from Python's. Deduplicate quantized
-        # moves by bits, keeping -0.0 distinct, then widen as to_pylist does.
-        bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[column.type.bit_width]
+        if column.type == pa.float32():
+            tokens, indices = arrow_json.float32_tokens(column, repr, text_type=_TEXT)
+            return tokens.take(indices)
+        # Keep -0.0 distinct, then widen as to_pylist does.
+        bits = {16: pa.uint16(), 64: pa.uint64()}[column.type.bit_width]
         used = column.view(bits).dictionary_encode()
         values = used.dictionary.view(column.type).to_numpy(zero_copy_only=False)
         return pa.array(list(map(repr, values.tolist())), type=_TEXT).take(used.indices)
