@@ -49,24 +49,31 @@ def _array(raw, width, handles, previous_count=0):
         count, elements, leaves = parse_array(raw, width, set(handles))
     except InputError as exc:
         raise WireError("inventory_array") from exc
-    # A MultiContents update may send a contiguous suffix after the
-    # previous array. Never invent missing elements or fill a gap.
-    prefix = count - elements
-    if (count > 127 or (prefix and (not elements or prefix != previous_count))
-            or [(i, h) for i, h, _, _ in leaves] != [
-                (i, h) for i in range(prefix, count) for h in handles]):
+    # The two observed sparse shapes only apply to MultiContents. A
+    # three-entry list can replace its first two items without re-sending
+    # the third. Otherwise an incomplete write must append to known data.
+    if count == elements:
+        start = 0
+    elif handles == (2,) and count == previous_count == 3 and elements == 2:
+        start = 0
+    elif handles == (2,) and elements and previous_count + elements == count:
+        start = previous_count
+    else:
+        raise WireError("inventory_members")
+    if count > 127 or [(i, h) for i, h, _, _ in leaves] != [
+            (i, h) for i in range(start, start + elements) for h in handles]:
         raise WireError("inventory_members")
     # Each observed array count, index, handle, width and terminator takes
     # exactly one IntPacked byte. An overlong header must not be accepted.
     if width != 16 + 16 * elements + sum(16 + w for _, _, w, _ in leaves):
         raise WireError("inventory_framing")
-    return prefix, [(data, w) for _, _, w, data in leaves]
+    return count, start, [(data, w) for _, _, w, data in leaves]
 
 
 def multi_contents(raw, width, previous_count=0):
-    """Count of preceding entries to retain and newly observed references."""
-    prefix, leaves = _array(raw, width, (2,), previous_count)
-    return prefix, [reference(data, n) for data, n in leaves]
+    """Declared size and indexed writes. An explicit zero clears that item."""
+    count, start, leaves = _array(raw, width, (2,), previous_count)
+    return count, [(i, reference(data, n)) for i, (data, n) in enumerate(leaves, start)]
 
 
 def slot_modifiers(row, build):
@@ -80,7 +87,7 @@ def slot_modifiers(row, build):
         raise WireError("modifier_identity")
     legacy = build in LEGACY
     handles = (h + 1,) if legacy else (h + 1, h + 2)
-    _, leaves = _array(row["raw_bits"], row["bit_count"], handles)
+    _, _, leaves = _array(row["raw_bits"], row["bit_count"], handles)
     if len(leaves) != 2 * len(handles):
         raise WireError("modifier_count")
     if legacy:
@@ -98,7 +105,7 @@ def slot_modifiers(row, build):
 
 
 def slot_value(row, build, previous_count=0):
-    """Return (index, slot object) or (retained prefix length, new items)."""
+    """Return (index, slot object) or (array length, indexed item writes)."""
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     h, checksum = row["handle"], row["compatible_checksum"]
@@ -110,7 +117,7 @@ def slot_value(row, build, previous_count=0):
             raise WireError("slot_identity")
         return index, reference(raw, width, row["value_i64"])
     if (group, name, h, checksum) == (SINGLE, "Contents", 0, 914122246):
-        return 0, [reference(raw, width, row["value_i64"])]
+        return 1, [(0, reference(raw, width, row["value_i64"]))]
     if (group, name, h, checksum) == (MULTI, "MultiContents", 1, 3216223256):
         return multi_contents(raw, width, previous_count)
     raise WireError("contents_identity")
@@ -134,8 +141,13 @@ class InventoryState:
         else:
             key = actor, obj
             _, group, previous = self.items.pop(key, (None, None, []))
-            prefix, values = slot_value(row, build, len(previous) if group == MULTI else 0)
-            items = previous[:prefix] + [(ordinal, value) for value in values]
+            count, writes = slot_value(row, build, len(previous) if group == MULTI else 0)
+            items = previous[:count]
+            for index, value in writes:
+                if index == len(items):
+                    items.append((ordinal, value))
+                else:
+                    items[index] = (ordinal, value)
             self.items[key] = (ordinal, row["group_path"], items)
 
     def lookup(self, actor, index, item_index):
