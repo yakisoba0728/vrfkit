@@ -275,6 +275,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             totals.net_guid_rows = net_guids.len();
             let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
             net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
+            drop(net_guids);
             net_guid_writer.finish()?;
             summary.cache.release_guid_lookup_tables();
             summary

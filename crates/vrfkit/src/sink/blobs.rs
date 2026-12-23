@@ -8,25 +8,24 @@
 //! - **Struct blobs.** `RoundResults`, `TeamEconomy` and `RoundInfos`, opaque
 //!   to the overlay, have dedicated decoders in `vrf-decode`.
 
-use std::fmt::Write as _;
-
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 use vrf_decode::{
     ABILITY_CASTS_SCHEMA, ArrayDecodeStats, COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310,
     EffectArrayKind, FieldType, FlattenedField, GroupHashState, structs,
 };
-use vrf_schema::NetGuidCache;
+use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 use vrf_export::FieldValue;
 
-use super::intern::put;
+use super::intern::push_u32;
 use super::{ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 
 /// The four typed columns a decoded value lands in. At most one is ever
 /// populated; `vrf_export`'s crate doc ("sparse value columns vs. Union") says
 /// why this is four nullable columns rather than a union.
 type DecodedColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
+type NestedMembers = Vec<(FlattenedField, DecodedColumns)>;
 
 /// What the replay declares at `handle`.
 fn declared_at<T: Copy>(slots: &[Option<T>], handle: u32) -> Option<T> {
@@ -265,7 +264,7 @@ fn decode_nested(
     route: MeasuredArrayRoute,
     container: &FlattenedField,
     names: &[Option<&str>],
-    checksums: &[Option<u32>],
+    group: Option<&NetFieldExportGroup>,
     group_path: &str,
     group_hash: GroupHashState,
     array: &mut ArrayDecodeStats,
@@ -293,7 +292,9 @@ fn decode_nested(
             Some(leaf.handle),
             None,
         );
-        let checksum = declared_at(checksums, leaf.handle);
+        let checksum = group
+            .and_then(|group| group.get_field(leaf.handle))
+            .map(|field| field.compatible_checksum);
         let rule = leaf_rule(
             NESTED_RULES,
             route,
@@ -333,14 +334,19 @@ const EFFECT_LOCATIONS_ELEMENT: (u32, u32) = (10, 157_437_919);
 
 /// Whether the replay declares `EffectLocations` as measured: both handles
 /// carry the one measured `EffectLocations_<n>_<GUID>` name at its checksums.
-fn effect_locations_declared(names: &[Option<&str>], checksums: &[Option<u32>]) -> bool {
+fn effect_locations_declared(names: &[Option<&str>], group: Option<&NetFieldExportGroup>) -> bool {
     let (array, element) = (EFFECT_LOCATIONS_ARRAY, EFFECT_LOCATIONS_ELEMENT);
+    let checksum = |handle| {
+        group
+            .and_then(|group| group.get_field(handle))
+            .map(|field| field.compatible_checksum)
+    };
     let name = declared_at(names, array.0);
     name == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.1)
         && declared_at(names, element.0) == name
-        && declared_at(checksums, array.0) == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.2)
+        && checksum(array.0) == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.2)
         && array.1 == ABILITY_EFFECT_LOCATIONS_ROUTE.2
-        && declared_at(checksums, element.0) == Some(element.1)
+        && checksum(element.0) == Some(element.1)
 }
 
 /// The `FVector` elements of one cast's `EffectLocations` container, all or
@@ -416,7 +422,9 @@ fn decode_effect_locations(
         );
         columns.3.as_ref()?;
         member.path.clear();
-        let _ = write!(&mut member.path, "[{index}]");
+        member.path.push('[');
+        push_u32(&mut member.path, index);
+        member.path.push(']');
         members.push((member, columns));
     }
     Some(members)
@@ -494,18 +502,29 @@ fn single_object_array_bits(raw: &[u8], bit_count: u32, member_encoded: u32) -> 
     if capacity > vrf_decode::MAX_ELEMENTS {
         return None;
     }
-    let mut seen = std::collections::BTreeSet::new();
+    // Indices are 1..=capacity <= MAX_ELEMENTS, so a 4096-bit stack set
+    // replaces a heap hash table for every routed parent.
+    let mut seen = [0u64; 64];
+    let mut elements = 0u32;
     loop {
         let encoded_index = reader.read_int_packed().ok()?;
         if encoded_index == 0 {
-            if seen.is_empty() && reader.bits_remaining() == 8 {
+            if elements == 0 && reader.bits_remaining() == 8 {
                 return (reader.read_int_packed().ok()? == 0).then_some(bit_count - 8);
             }
             return reader.at_end().then_some(bit_count);
         }
-        if encoded_index > capacity || !seen.insert(encoded_index) {
+        if encoded_index > capacity {
             return None;
         }
+        let bit = encoded_index - 1;
+        let word = &mut seen[(bit / 64) as usize];
+        let mask = 1u64 << (bit % 64);
+        if *word & mask != 0 {
+            return None;
+        }
+        *word |= mask;
+        elements += 1;
         if reader.read_int_packed().ok()? != member_encoded {
             return None;
         }
@@ -729,24 +748,23 @@ pub(super) enum StructBlob {
 }
 
 impl ExportSink<'_> {
-    /// The replay's declared name and checksum for every handle of
-    /// `group_path` (empty for an unknown group), borrowed from `cache` alone so
-    /// `&mut self.stats` stays free.
-    fn declared_handles<'g>(
+    /// The group and its declared names by handle (empty for an unknown group),
+    /// borrowed from `cache` alone so `&mut self.stats` stays free. Checksums
+    /// are read from the same group where a rule needs them, instead of a
+    /// second Vec per array parent.
+    fn declared_names<'g>(
         cache: &'g NetGuidCache,
         group_path: &str,
-    ) -> (Vec<Option<&'g str>>, Vec<Option<u32>>) {
+    ) -> (Option<&'g NetFieldExportGroup>, Vec<Option<&'g str>>) {
         let Some(group) = cache.get_group_by_path(group_path) else {
-            return Default::default();
+            return (None, Vec::new());
         };
-        group
+        let names = group
             .fields
             .iter()
-            .map(|slot| match slot {
-                Some(field) => (Some(field.name.as_str()), Some(field.compatible_checksum)),
-                None => (None, None),
-            })
-            .unzip()
+            .map(|slot| slot.as_ref().map(|field| field.name.as_str()))
+            .collect();
+        (Some(group), names)
     }
 
     /// The array a field is on this replay: its cached route, minus a measured
@@ -781,7 +799,7 @@ impl ExportSink<'_> {
                 return;
             }
         }
-        let (names, checksums) = Self::declared_handles(self.cache, &self.current_group_path);
+        let (group, names) = Self::declared_names(self.cache, &self.current_group_path);
         let route = match kind {
             ArrayKind::Measured(route) => Some(route),
             ArrayKind::Rounds | ArrayKind::AbilityCasts => None,
@@ -861,18 +879,19 @@ impl ExportSink<'_> {
         // none of the untyped array leaves measured.
         let effect_locations = kind == ArrayKind::AbilityCasts
             && self.admits(MeasuredArrayRoute::AbilityEffectLocations)
-            && effect_locations_declared(&names, &checksums);
+            && effect_locations_declared(&names, group);
         let group_path = &*self.current_group_path;
         let group_hash = self.current_group_hash;
-        let (array, leaf_errors, location_trailers) = (
-            &mut self.stats.array,
-            &mut self.stats.array_leaf_decode_errors,
-            &mut self.stats.ability_effect_locations_empty_trailers,
-        );
+        let mut leaves: SmallVec<[Option<Leaf>; 16]> = SmallVec::new();
+        let mut nested: SmallVec<[(usize, NestedMembers); 2]> = SmallVec::new();
         let mut resolved_cache: SmallVec<[(u32, Option<FieldType>); 16]> = SmallVec::new();
-        let leaves: Vec<_> = flattened
-            .iter()
-            .map(|f| {
+        {
+            let (array, leaf_errors, location_trailers) = (
+                &mut self.stats.array,
+                &mut self.stats.array_leaf_decode_errors,
+                &mut self.stats.ability_effect_locations_empty_trailers,
+            );
+            for (index, f) in flattened.iter().enumerate() {
                 let name = declared_at(&names, f.handle);
                 let resolved = match resolved_cache.iter().find(|(h, _)| *h == f.handle) {
                     Some((_, resolved)) => *resolved,
@@ -889,66 +908,80 @@ impl ExportSink<'_> {
                         resolved
                     }
                 };
-                let Some(route) = route else {
-                    let typed = resolved.filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip));
-                    let locations = (effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0)
-                        .then(|| {
-                            decode_effect_locations(
+                let (leaf, nested_members) = match route {
+                    None => {
+                        let typed =
+                            resolved.filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip));
+                        let locations = (effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0)
+                            .then(|| {
+                                decode_effect_locations(
+                                    f,
+                                    &names,
+                                    array,
+                                    leaf_errors,
+                                    location_trailers,
+                                )
+                            })
+                            .flatten();
+                        (typed.map(Leaf::Field), locations)
+                    }
+                    Some(route) => {
+                        let checksum = group
+                            .and_then(|group| group.get_field(f.handle))
+                            .map(|field| field.compatible_checksum);
+                        let leaf = leaf_rule(
+                            LEAF_RULES,
+                            route,
+                            f.handle,
+                            f.bit_count,
+                            name,
+                            checksum,
+                            resolved,
+                        );
+                        let nested_members = if leaf == Some(Leaf::Nested) {
+                            decode_nested(
+                                route,
                                 f,
                                 &names,
+                                group,
+                                group_path,
+                                group_hash,
                                 array,
                                 leaf_errors,
-                                location_trailers,
                             )
-                        })
-                        .flatten();
-                    return (typed.map(Leaf::Field), locations);
+                        } else {
+                            None
+                        };
+                        (leaf, nested_members)
+                    }
                 };
-                let checksum = declared_at(&checksums, f.handle);
-                let leaf = leaf_rule(
-                    LEAF_RULES,
-                    route,
-                    f.handle,
-                    f.bit_count,
-                    name,
-                    checksum,
-                    resolved,
-                );
-                let nested = if leaf == Some(Leaf::Nested) {
-                    decode_nested(
-                        route,
-                        f,
-                        &names,
-                        &checksums,
-                        group_path,
-                        group_hash,
-                        array,
-                        leaf_errors,
-                    )
-                } else {
-                    None
-                };
-                (leaf, nested)
-            })
-            .collect();
+                leaves.push(leaf);
+                if let Some(members) = nested_members {
+                    nested.push((index, members));
+                }
+            }
+        }
         if route.is_some_and(|route| route.is_all_or_nothing())
-            && leaves.iter().any(|(leaf, _)| leaf.is_none())
+            && leaves.iter().any(|leaf| leaf.is_none())
         {
             self.stats.array_leaf_decode_errors += 1;
             return;
         }
 
         let rows_before = self.stats.fields_emitted;
-        for (f, (leaf, nested)) in flattened.iter().zip(leaves) {
-            let errors = &mut self.stats.array_leaf_decode_errors;
-            let columns = match leaf {
-                Some(leaf) => decode_leaf(leaf, &f.raw_bits, f.bit_count, errors),
-                // CombatReport-only: handle 3 is Int32 there and an FString in
-                // AbilityCastsThisRound.
-                None if kind == ArrayKind::Rounds => {
-                    decode_array_leaf(f.handle, &f.raw_bits, f.bit_count, errors)
+        let mut nested_iter = nested.into_iter().peekable();
+        for (index, (f, leaf)) in flattened.iter().zip(leaves).enumerate() {
+            let columns = {
+                let errors = &mut self.stats.array_leaf_decode_errors;
+                match leaf {
+                    Some(leaf) => decode_leaf(leaf, &f.raw_bits, f.bit_count, errors),
+                    // CombatReport-only: handle 3 is Int32 there and an FString in
+                    // AbilityCastsThisRound.
+                    None if kind == ArrayKind::Rounds => {
+                        decode_array_leaf(f.handle, &f.raw_bits, f.bit_count, errors)
+                    }
+                    None => (None, None, None, None),
                 }
-                None => (None, None, None, None),
             };
             // `f.path` carries its own leading separator: "Rounds[0].RoundNumber".
             self.push_child(
@@ -958,12 +991,18 @@ impl ExportSink<'_> {
                 &f.raw_bits,
                 columns,
             );
-            for (member, columns) in nested.into_iter().flatten() {
-                let (handle, bits) = (member.handle, member.bit_count);
-                let name: [&str; 3] = [parent, &f.path, &member.path];
-                self.push_child(handle, &name, bits, &member.raw_bits, columns);
-                if kind == ArrayKind::AbilityCasts {
-                    self.stats.route_children_ability_effect_locations += 1;
+            if nested_iter
+                .peek()
+                .is_some_and(|(nested_index, _)| *nested_index == index)
+            {
+                let (_, members) = nested_iter.next().expect("peeked nested members");
+                for (member, columns) in members {
+                    let (handle, bits) = (member.handle, member.bit_count);
+                    let name: [&str; 3] = [parent, &f.path, &member.path];
+                    self.push_child(handle, &name, bits, &member.raw_bits, columns);
+                    if kind == ArrayKind::AbilityCasts {
+                        self.stats.route_children_ability_effect_locations += 1;
+                    }
                 }
             }
         }
@@ -988,7 +1027,7 @@ impl ExportSink<'_> {
         bit_count: u32,
         spec: SingleObjectArraySpec,
     ) {
-        let (names, checksums) = Self::declared_handles(self.cache, &self.current_group_path);
+        let (group, names) = Self::declared_names(self.cache, &self.current_group_path);
         let Some((parent, member)) = spec
             .layouts
             .iter()
@@ -998,11 +1037,14 @@ impl ExportSink<'_> {
             self.note_single_object_array_refusal(spec.route);
             return;
         };
-        if declared_at(&names, parent) != Some(spec.name)
-            || declared_at(&checksums, parent) != Some(spec.parent_checksum)
-            || declared_at(&names, member) != Some(spec.name)
-            || declared_at(&checksums, member) != Some(spec.member_checksum)
-        {
+        let matches = |handle: u32, checksum: u32| {
+            group
+                .and_then(|group| group.get_field(handle))
+                .is_some_and(|field| {
+                    field.name.as_str() == spec.name && field.compatible_checksum == checksum
+                })
+        };
+        if !matches(parent, spec.parent_checksum) || !matches(member, spec.member_checksum) {
             self.note_single_object_array_refusal(spec.route);
             return;
         }
@@ -1016,7 +1058,7 @@ impl ExportSink<'_> {
         if !walk.is_clean() {
             return;
         }
-        let mut decoded = Vec::with_capacity(flattened.len());
+        let mut decoded: SmallVec<[i64; 16]> = SmallVec::new();
         for field in &flattened {
             let columns = decode_leaf_with_stats(
                 FieldType::ObjectNetGuid,
@@ -1024,10 +1066,10 @@ impl ExportSink<'_> {
                 field.bit_count,
                 &mut self.stats.array_leaf_decode_errors,
             );
-            if columns.0.is_none() {
+            let Some(value) = columns.0 else {
                 return;
-            }
-            decoded.push(columns);
+            };
+            decoded.push(value);
         }
         match spec.route {
             MeasuredArrayRoute::FocusProjectiles => {
@@ -1043,13 +1085,13 @@ impl ExportSink<'_> {
             _ => unreachable!("not a single-object array route"),
         }
         *self.stats.route_children(spec.route) += flattened.len() as u64;
-        for (field, columns) in flattened.iter().zip(decoded) {
+        for (field, value) in flattened.iter().zip(decoded) {
             self.push_child(
                 field.handle,
                 &[spec.name, &field.path],
                 field.bit_count,
                 &field.raw_bits,
-                columns,
+                (Some(value), None, None, None),
             );
         }
     }
@@ -1107,7 +1149,11 @@ impl ExportSink<'_> {
             vrf_decode::decode_object_ref_array_with_stats(raw, bit_count, &mut self.stats.array);
         for (index, guid) in &guids {
             self.emit_struct_sub_field(
-                |out| put(out, format_args!("MultiContents[{index}]")),
+                |out| {
+                    out.push_str("MultiContents[");
+                    push_u32(out, *index);
+                    out.push(']');
+                },
                 Some(i64::from(*guid)),
                 None,
             );
@@ -1235,7 +1281,13 @@ impl ExportSink<'_> {
         for (member, value_i64, value_str) in members {
             if value_i64.is_some() || value_str.is_some() {
                 self.emit_struct_sub_field(
-                    |out| put(out, format_args!("{name}[{index}].{member}")),
+                    |out| {
+                        out.push_str(name);
+                        out.push('[');
+                        push_u32(out, index);
+                        out.push_str("].");
+                        out.push_str(member);
+                    },
                     value_i64,
                     value_str,
                 );
@@ -1251,10 +1303,13 @@ impl ExportSink<'_> {
             let ti = team.index;
             let row = |member: &'static str| {
                 move |out: &mut String| {
-                    put(
-                        out,
-                        format_args!("{name}[{index}].TeamResults[{ti}].{member}"),
-                    )
+                    out.push_str(name);
+                    out.push('[');
+                    push_u32(out, index);
+                    out.push_str("].TeamResults[");
+                    push_u32(out, ti);
+                    out.push_str("].");
+                    out.push_str(member);
                 }
             };
             if let Some(value) = team.team_name {
@@ -1296,7 +1351,7 @@ impl ExportSink<'_> {
         };
         // The decoded elements own their strings, so once `decode` returns
         // nothing borrows `self.cache` and a failure can be recorded.
-        let (names, _) = Self::declared_handles(self.cache, &self.current_group_path);
+        let (_, names) = Self::declared_names(self.cache, &self.current_group_path);
         match decode(&mut reader, &names) {
             Ok(results) => Some(results),
             Err(err) => {

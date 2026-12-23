@@ -17,6 +17,7 @@
 //! can hold, `min(distinct, rows)`, not for one value per row.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -111,8 +112,15 @@ impl<'a> Dictionary<'a> {
         key
     }
 
-    fn finish(mut self) -> DictionaryArray<Int32Type> {
-        DictionaryArray::try_new(self.keys.finish(), Arc::new(self.values.finish()))
+    fn finish(self) -> DictionaryArray<Int32Type> {
+        let Self {
+            mut keys,
+            mut values,
+            by_text,
+        } = self;
+        // The text index is no longer needed once every row has its key.
+        drop(by_text);
+        DictionaryArray::try_new(keys.finish(), Arc::new(values.finish()))
             .expect("every key was issued by the dictionary it indexes")
     }
 }
@@ -168,11 +176,11 @@ pub(crate) fn dict_interned_opt<'a>(
         let address = Arc::as_ptr(name).cast::<u8>() as usize;
         let key = match previous {
             Some((last, key)) if last == address => key,
-            _ => match by_address.get(&address) {
-                Some(&key) => key,
-                None => {
+            _ => match by_address.entry(address) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
                     let key = dictionary.key_of(name);
-                    by_address.insert(address, key);
+                    entry.insert(key);
                     key
                 }
             },
@@ -180,6 +188,7 @@ pub(crate) fn dict_interned_opt<'a>(
         previous = Some((address, key));
         dictionary.keys.append_value(key);
     }
+    drop(by_address);
     dictionary.finish()
 }
 

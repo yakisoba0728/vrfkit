@@ -668,8 +668,7 @@ impl<'a> ExportSink<'a> {
         records.actors.clear();
         records.partials.clear();
         records.checkpoint_blocks.clear();
-        let current_group_path = empty_group_path();
-        let current_group_hash = group_hash_state(&current_group_path);
+        let (current_group_path, current_group_hash) = empty_group();
         Self {
             cache,
             channel_state,
@@ -783,13 +782,18 @@ struct FieldValues {
     value: FieldValue,
 }
 
-/// The group path a sink starts with: one process-wide empty `Arc`, not an
-/// allocation per packet. Observable only if a field arrived before its
-/// content block, which the framer never does.
-fn empty_group_path() -> Arc<str> {
+/// The group path and hash state a sink starts with: one process-wide empty
+/// `Arc`, not an allocation or a hash per packet. Observable only if a field
+/// arrived before its content block, which the framer never does.
+fn empty_group() -> (Arc<str>, GroupHashState) {
     use std::sync::OnceLock;
-    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
+    static EMPTY: OnceLock<(Arc<str>, GroupHashState)> = OnceLock::new();
+    let (path, hash) = EMPTY.get_or_init(|| {
+        let path: Arc<str> = Arc::from("");
+        let hash = group_hash_state(&path);
+        (path, hash)
+    });
+    (Arc::clone(path), *hash)
 }
 
 impl GuidPathSink for ExportSink<'_> {

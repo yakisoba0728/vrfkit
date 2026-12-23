@@ -20,8 +20,10 @@
 //! group path (the entry), the handle (the slot), the field name and the
 //! checksum, against the static table, and a plan is reused only for the exact
 //! name and checksum it was built from. One lookup and one validation therefore
-//! serve the route and the resolution of a field. Only an RPC parameter the
-//! group does not declare has no plan; its resolution is computed directly.
+//! serve the route and the resolution of a field. An RPC parameter the group
+//! does not declare (or whose function has no parameter group) gets an unnamed
+//! plan too, validated against its `"{function}._h{handle}"` text, so only a
+//! new (function, handle) pays formatting and resolution.
 
 use std::sync::Arc;
 
@@ -30,7 +32,7 @@ use vrf_schema::{FxHashMap, NetGuidCache};
 
 use super::TABLE;
 use super::blobs::{FieldRoute, classify_field_route};
-use super::intern::{NameInterner, put};
+use super::intern::{NameInterner, push_u32};
 use super::rpc::ParamRoute;
 
 /// Group entries held before the memo starts over. Interned paths number in
@@ -106,6 +108,12 @@ struct ParamPlan {
     /// The overlay's resolution for this declared parameter name, checksum and
     /// handle in the parameter group.
     overlay: OverlayResolution,
+    /// Whether the plan came from a declared parameter name (as opposed to a
+    /// synthesized `"{function}._h{handle}"`).
+    named: bool,
+    /// Whether the route was classified against this entry's path as the
+    /// parameter group, or with no parameter group (`None`).
+    grouped: bool,
 }
 
 /// What an RPC parameter row needs from its handle's [`ParamPlan`].
@@ -139,13 +147,17 @@ impl FieldNameMemo {
             _ => {
                 let groups = &mut self.groups;
                 let position = *self.index.entry(key).or_insert_with(|| {
+                    let group = cache.group_index_by_path(path);
+                    let slots = group
+                        .and_then(|i| cache.groups().get(i))
+                        .map_or(0, |g| g.fields.len().min(MAX_HANDLES));
                     groups.push(GroupNames {
                         path: Arc::clone(path),
-                        group: cache.group_index_by_path(path),
+                        group,
                         hash: group_hash_state(path),
-                        plans: Vec::new(),
-                        params: Vec::new(),
-                        param_groups: Vec::new(),
+                        plans: Vec::with_capacity(slots),
+                        params: Vec::with_capacity(slots),
+                        param_groups: Vec::with_capacity(slots),
                     });
                     groups.len() - 1
                 });
@@ -218,6 +230,7 @@ impl GroupNames {
     }
 
     /// The overlay key's hash state for this entry's path.
+    #[cfg(test)]
     pub(super) fn hash(&self) -> GroupHashState {
         self.hash
     }
@@ -257,7 +270,11 @@ impl GroupNames {
         let path = &self.path;
         let hash = self.hash;
         let build = |names: &mut NameInterner| ParamPlan {
-            qualified: names.intern_fmt(|out| put(out, format_args!("{function}.{param}"))),
+            qualified: names.intern_fmt(|out| {
+                out.push_str(function);
+                out.push('.');
+                out.push_str(param);
+            }),
             checksum,
             route: ParamRoute::classify(
                 function,
@@ -267,6 +284,8 @@ impl GroupNames {
                 Some(path.as_ref()),
             ),
             overlay: resolve_overlay(&TABLE, path, hash, Some(param), handle, checksum),
+            named: true,
+            grouped: true,
         };
         let info = |plan: &ParamPlan| ParamInfo {
             qualified: Arc::clone(&plan.qualified),
@@ -276,10 +295,65 @@ impl GroupNames {
         let Some(slot) = slot(&mut self.params, handle) else {
             return info(&build(names));
         };
-        if let Some(hit) = slot
-            .as_ref()
-            .filter(|hit| hit.checksum == checksum && is_qualified(&hit.qualified, function, param))
-        {
+        if let Some(hit) = slot.as_ref().filter(|hit| {
+            hit.named
+                && hit.grouped
+                && hit.checksum == checksum
+                && is_qualified(&hit.qualified, function, param)
+        }) {
+            return info(hit);
+        }
+        let plan = build(names);
+        let out = info(&plan);
+        *slot = Some(plan);
+        out
+    }
+
+    /// The plan for an RPC parameter the group does not declare (or whose
+    /// function has no parameter group): `"{function}._h{handle}"`, with
+    /// `grouped` telling whether the route is classified against this entry's
+    /// path or with no parameter group. Pure in those inputs, so cached beside
+    /// the declared plans and revalidated by text and `grouped`.
+    pub(super) fn param_unnamed(
+        &mut self,
+        names: &mut NameInterner,
+        handle: u32,
+        function: &str,
+        grouped: bool,
+    ) -> ParamInfo {
+        let path = &self.path;
+        let hash = self.hash;
+        let build = |names: &mut NameInterner| ParamPlan {
+            qualified: names.intern_fmt(|out| {
+                out.push_str(function);
+                out.push_str("._h");
+                push_u32(out, handle);
+            }),
+            checksum: None,
+            route: ParamRoute::classify(
+                function,
+                None,
+                handle,
+                None,
+                grouped.then_some(path.as_ref()),
+            ),
+            overlay: resolve_overlay(&TABLE, path, hash, None, handle, None),
+            named: false,
+            grouped,
+        };
+        let info = |plan: &ParamPlan| ParamInfo {
+            qualified: Arc::clone(&plan.qualified),
+            route: plan.route,
+            overlay: plan.overlay,
+        };
+        let Some(slot) = slot(&mut self.params, handle) else {
+            return info(&build(names));
+        };
+        if let Some(hit) = slot.as_ref().filter(|hit| {
+            !hit.named
+                && hit.grouped == grouped
+                && is_unnamed_qualified(&hit.qualified, function, handle)
+        }) {
             return info(hit);
         }
         let plan = build(names);
@@ -326,6 +400,34 @@ fn is_qualified(text: &str, function: &str, param: &str) -> bool {
         && text.starts_with(function)
         && text[function.len()..].starts_with('.')
         && text.ends_with(param)
+}
+
+/// Whether `text` is exactly the canonical `"{function}._h{handle}"`.
+fn is_unnamed_qualified(text: &str, function: &str, handle: u32) -> bool {
+    let Some(rest) = text
+        .strip_prefix(function)
+        .and_then(|rest| rest.strip_prefix("._h"))
+    else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return false;
+    }
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        let Some(next) = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u32::from(byte - b'0')))
+        else {
+            return false;
+        };
+        value = next;
+    }
+    value == handle
 }
 
 #[cfg(test)]
@@ -777,6 +879,47 @@ mod tests {
             let param = entry.param(&mut interner, 3, "F", name, Some(checksum));
             assert_eq!(param.overlay, direct(name, checksum), "{name} / {checksum}");
         }
+    }
+
+    /// An undeclared parameter's plan is cached for its exact function, handle
+    /// and route-group mode, and equals a freshly computed one.
+    #[test]
+    fn an_unnamed_parameter_plan_is_reused_only_for_its_inputs() {
+        let path: Arc<str> = Arc::from("/Script/Game.Thing_ClassNetCache");
+        let mut interner = NameInterner::default();
+        let mut memo = FieldNameMemo::default();
+        let cache = NetGuidCache::new();
+        let entry = memo.group(&cache, &path);
+        let state = group_hash_state(&path);
+        for (function, handle, grouped) in [
+            ("Fire", 0, true),
+            ("Fire", 1, true),
+            ("Fire", 1, false),
+            ("Reload", 1, false),
+        ] {
+            let fresh_route = ParamRoute::classify(
+                function,
+                None,
+                handle,
+                None,
+                grouped.then_some(path.as_ref()),
+            );
+            let fresh_overlay = resolve_overlay(&TABLE, &path, state, None, handle, None);
+            let qualified = format!("{function}._h{handle}");
+            for _ in 0..2 {
+                let plan = entry.param_unnamed(&mut interner, handle, function, grouped);
+                assert_eq!(&*plan.qualified, qualified.as_str());
+                assert_eq!(plan.route, fresh_route);
+                assert_eq!(plan.overlay, fresh_overlay);
+            }
+        }
+        assert!(is_unnamed_qualified("Fire._h0", "Fire", 0));
+        assert!(is_unnamed_qualified("Fire._h4294967295", "Fire", u32::MAX));
+        assert!(!is_unnamed_qualified("Fire._h00", "Fire", 0));
+        assert!(!is_unnamed_qualified("Fire._h", "Fire", 0));
+        assert!(!is_unnamed_qualified("Fire._h4294967296", "Fire", 0));
+        assert!(!is_unnamed_qualified("Fire._h2x", "Fire", 2));
+        assert!(!is_unnamed_qualified("Fire._h3", "Fire", 2));
     }
 
     /// A schema change discards the remembered position, so a path the cache
