@@ -425,11 +425,29 @@ class InteractionEffectTests(TempDirTestCase):
         self.assertNotIn("interaction_effects", read(plain, "holds")[0])
 
     def test_no_cross_actor_nearest_time_or_similarly_named_effect(self):
-        for kw in (dict(actor=400), dict(first=101), dict(name="Example_InteractionFreeze_C")):
+        for kw in (dict(actor=400), dict(first=101), dict(name="Example_InteractionFreeze_C"),
+                   dict(name="Default__Buff_RemoveObject_C", actor=400),
+                   dict(name="Default__Buff_RemoveObject_C", first=99),
+                   dict(name="Default__Buff_Grenadier_AllyRechargingUsable_C", first=101),
+                   dict(name="Default__Buff_RemoveObject_Variant_C"),
+                   dict(name="Default__Buff_Grenadier_AllyRechargingUsable")):
             source, out = self.source(**kw)
             doc = tool.extract(source, out, with_effects=True)
             self.assertEqual(doc["counts"]["rejected"], 0)
             self.assertEqual(read(out, "holds")[0]["interaction_effects"], [])
+
+    def test_removal_and_ally_recharge_use_the_original_history_and_signed_end_difference(self):
+        for effect in ("Default__Buff_RemoveObject_C", "Default__Buff_Grenadier_AllyRechargingUsable_C"):
+            with self.subTest(effect=effect):
+                source, out = self.source(name=effect)
+                doc = tool.extract(source, out, with_effects=True)
+                self.assertEqual(doc["effect_counts"]["histories"], 1)
+                self.assertEqual(doc["effect_counts"]["histories_without_start"], 0)
+                hold, = read(out, "holds")
+                history, = read(out / "effects", "histories")
+                self.assertEqual(history["definition_path"], effect)
+                self.assertEqual(hold["interaction_effects"], [
+                    {"history": history, "delete_minus_end_ms": -16}])
 
     def test_multiple_matches_keep_both_ids_and_absent_deletions(self):
         source, out = self.source(duplicate=True, name="Default__BombInteractionBuff_C", deleted=False)

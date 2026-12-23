@@ -260,8 +260,8 @@ Check the following evidence separately.
    clear tick is kept out of the peak and error calculation.
 4. `start_inputs` and `end_inputs` retain same-character tag-10 captures
    at the boundary times. With `--with-effects`, the nested effects report
-   supplies observed `BombInteractionBuff` and `Buff_InteractionFreeze`
-   histories on that character starting at the same time. The signed
+   supplies four kinds of effect history on that character starting at
+   the same time. The signed
    `delete_minus_end_ms` can be negative. A missing deletion or end
    leaves the difference null.
 5. For a closed hold with a continuous, unique character mapping,
@@ -279,6 +279,24 @@ resulting 45,815 segments, 45,569 closed, 164 ended on a replacement,
 the target confirmed the original user component. Replacing that reference
 with the user's character gave zero matches. Moving the lookup two seconds
 later gave 102. The two unconfirmed starts were on ultimate point orbs.
+
+An independent read of the user writes and FastArray changes found
+one matching history for each of 45,692 segments. All 123 unmatched
+segments were on `GameObject_Pine_4_UsableTeleport_C`. The table drops
+the `Default__` prefix from definition names.
+
+| Definition | Observed targets | Starts | Deleted on the end tick |
+|---|---|---:|---:|
+| `BombInteractionBuff_C` | Plant site | 17,628 | 17,556 |
+| `Buff_InteractionFreeze_C` | 17,111 point orbs, 8,806 timed bombs and 871 Aggrobot reclaims | 26,788 | 26,557 |
+| `Buff_RemoveObject_C` | 688 tracking darts, 500 Cable nets and 27 `NetTossRemovableDebuff_C` | 1,215 | 1,214 |
+| `Buff_Grenadier_AllyRechargingUsable_C` | 57 Grenadier recharge game objects and 4 recharge items | 61 | 60 |
+
+Using the target actor in place of the user gave zero matches across
+all four definitions. Moving the lookup two seconds later gave 77
+freeze and 31 plant matches, zero for removal or recharge. Deletion
+preceded the end in 223 cases. Another 82 lacked a comparable pair
+of times. The report keeps both observations.
 
 The clock offset matters for defuses. In 2,087 segments on `TimedBomb_C`,
 the character clock was about 3.5 seconds ahead of the supplied start.

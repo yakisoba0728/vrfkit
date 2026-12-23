@@ -228,7 +228,10 @@ def _packet(rows, declared, guids, build, index, counts, reasons):
 def _interaction_effects(holds, directory, counts):
     """Match only first observations on the same character and tick.
     Preserve all matches and both clocks, even when deletion comes early."""
-    definitions = {"Default__BombInteractionBuff_C", "Default__Buff_InteractionFreeze_C"}
+    definitions = {
+        "Default__BombInteractionBuff_C", "Default__Buff_InteractionFreeze_C",
+        "Default__Buff_RemoveObject_C", "Default__Buff_Grenadier_AllyRechargingUsable_C",
+    }
     starts = defaultdict(list)
     with (directory / "histories.ndjson").open(encoding="utf-8") as histories:
         for line in histories:
