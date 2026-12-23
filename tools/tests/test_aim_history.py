@@ -31,6 +31,13 @@ def close(i, tm, pk, ch=None):
 
 
 class TargetHistoryTests(unittest.TestCase):
+    def test_missing_seeker_window_also_interrupts_the_sequence(self):
+        data = {**GUIDS, 402: ("AimToolingSkeletalTarget", 400)}
+        rows = list(records(reader(data=data), grouped(fields(BODY) + fields(first=23))))
+        self.assertEqual([r["status"] for r in rows], ["decoded", "decoded", "aim_missing"])
+        self.assertEqual(rows[-1]["object_net_guid"], 402)
+        self.assertEqual(list(allocations(rows, Actors(opens()))), [])
+
     def test_all_windows_and_fully_missing_registration(self):
         first, second = captured()
         self.assertEqual((first["first_row_ordinal"], first["last_row_ordinal"]), (20, 22))

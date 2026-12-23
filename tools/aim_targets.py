@@ -15,6 +15,13 @@ PREFIX = "/Script/InputTooling.AimTooling"
 SKELETAL = PREFIX + "SkeletalTargetComponent"
 POINTS = PREFIX + "PointsTargetComponent"
 COMPONENTS = {SKELETAL: "PMAimToolingTarget", POINTS: "PMAimToolingPointsTarget"}
+SEEKER = "/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C"
+SEEKER_COMPONENT = "AimToolingSkeletalTarget"
+TARGET_NAMES = frozenset((*COMPONENTS.values(), SEEKER_COMPONENT))
+SEEKER_BUILDS = {"++Ares-Core+release-" + v for v in (
+    "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01", "12.02", "12.03", "12.06",
+    "12.07", "13.01", "13.02", "13.04", "13.05", "13.08", "13.10", "13.11", "china-13.11",
+)}
 POINT_BUILDS = BUILDS - {"++Ares-Core+release-" + v for v in ("12.10", "12.11", "13.00")}
 PARENTS = {SKELETAL: {"CollisionCylinder"},
            POINTS: {"TheScene", "CollisionCylinder", "Collision", "SageWallCollision"}}
@@ -100,7 +107,12 @@ class Decoder:
         opening = self.actors.at(actor, row)
         if (not opening or actor & 1 or any(row[k] != opening[k] for k in ("time_ms", "packet_id", "channel_index"))):
             raise WireError("aim_open")
-        component = self._component(obj, actor, {COMPONENTS[group]})
+        expected = COMPONENTS[group]
+        if opening["class_path"] == SEEKER:
+            if group != SKELETAL or self.scope is not None or self.build not in SEEKER_BUILDS:
+                raise WireError("aim_seeker_scope")
+            expected = SEEKER_COMPONENT
+        component = self._component(obj, actor, {expected})
         parent = reference(row["raw_bits"], row["bit_count"])
         _check_value(row, "value_i64", parent)
         parent_path = self._component(parent, actor, PARENTS[group])

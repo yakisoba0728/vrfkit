@@ -52,7 +52,10 @@ def checkpoints(src, broken=None):
         for h, (n, crc) in declarations()[BODY].items():
             data["export_fields"].append(dict(scope, group_ordinal=2, path_name_index=10 + cp,
                                               handle=h, rendered_name=n, compatible_checksum=crc))
-    if broken == "missing":
+    if broken == "missing_seeker":
+        del data["fields"][3:]
+        data["net_guids"][2]["path"] = "AimToolingSkeletalTarget"
+    elif broken == "missing":
         del data["fields"][3:]
     elif broken == "wrong":
         data["fields"][-1]["raw_bits"] = b"\1"
@@ -153,7 +156,7 @@ class ToolTests(TempDirTestCase):
         self.assertFalse(load(out, "snapshots")[1]["main"]["target_id_agrees"])
 
     def test_invalid_snapshot_disables_only_its_own_join(self):
-        for defect in ("missing", ("export_fields", {"path_name_index": 10}),
+        for defect in ("missing", "missing_seeker", ("export_fields", {"path_name_index": 10}),
                        ("net_guids", {"outer_net_guid": 300}), ("actors", {"packet_id": 0}),
                        ("fields", {"field_name": "Wrong"}), ("export_groups", {"group_path": "Other"})):
             with self.subTest(defect=defect):
@@ -161,7 +164,7 @@ class ToolTests(TempDirTestCase):
                 checkpoints(src, defect)
                 out, c = self.run_tool(src, cp=True, expected=1)
                 self.assertEqual((c["rejected"], c["allocations"], c["matching_snapshots"]), (1, 2, 1))
-                self.assertEqual(c["missing"], int(defect == "missing"))
+                self.assertEqual(c["missing"], int(defect in ("missing", "missing_seeker")))
                 good, bad = load(out, "snapshots")
                 self.assertTrue(good["main"]["target_id_agrees"])
                 self.assertIsNone(bad["main"])

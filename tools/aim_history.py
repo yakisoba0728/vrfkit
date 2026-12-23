@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from aim_targets import COORDS, COMPONENTS
+from aim_targets import COORDS, TARGET_NAMES
 from effect_links import witness
 from wire_bits import WireError
 
@@ -37,7 +37,7 @@ def records(decoder, batches):
         yield dict(item, registration=registration, status="decoded", windows=windows)
     # Catch a lost whole group even if no field in it could be selected.
     for obj, (path, actor) in decoder.registry.items():
-        if path in COMPONENTS.values() and obj not in components:
+        if path in TARGET_NAMES and obj not in components:
             yield {"status": "aim_missing", "checkpoint_index": decoder.scope, "object_net_guid": obj,
                    "component_path": path, "actor_net_guid": actor, "registration": None, "windows": []}
 

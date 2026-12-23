@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from aim_history import Snapshots, allocations, records
-from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, grouped
+from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads
 from effect_links import write_line
 from extract_section_observations import FIELDS
@@ -59,7 +59,7 @@ def _saved(export, manifest):
     # Include a component even if all its rows are missing. A repeated
     # checkpoint ID does not merge two checkpoint indices.
     refs = read_parquet(export / "checkpoint_net_guids.parquet", columns=["checkpoint_index"],
-                        filters=[("path", "in", list(COMPONENTS.values()))])
+                        filters=[("path", "in", sorted(TARGET_NAMES))])
     scopes = set(by_index) | set(refs["checkpoint_index"].to_pylist())
     declared = read_declarations(export, manifest, COMPONENTS)
     registries, actors = checkpoint_registries(export, scopes)

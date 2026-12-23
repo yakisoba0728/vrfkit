@@ -12,6 +12,7 @@ from wire_fixtures import array, field_row, packed
 BUILD = "++Ares-Core+release-13.02"
 BODY = "/Script/InputTooling.AimToolingSkeletalTargetComponent"
 POINT = "/Script/InputTooling.AimToolingPointsTargetComponent"
+SEEKER = "/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C"
 FIELDS = {2: ("AttachParent", 4168371630), 4: ("AttachChildren", 810359350), 5: ("AttachChildren", 204961225),
           14: ("bShouldBeAttached", 78135473), 19: ("TargetID", 2097128563)}
 GUIDS = {202: ("PMAimToolingTarget", 200), 204: ("CollisionCylinder", 200),
@@ -61,6 +62,27 @@ def modify(j, **kw):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_seeker_has_its_own_skeletal_component(self):
+        actor = dict(opens()[0], class_path=SEEKER)
+        name = "AimToolingSkeletalTarget"
+        registry = {**GUIDS, 202: (name, 200)}
+        for version in ("11.09", "12.00", "12.02"):
+            item = decode(fields(BODY, 61), actors=[actor], registry=registry,
+                          build="++Ares-Core+release-" + version)
+            self.assertEqual((item["component_path"], item["target_id"], item["point_net_guid"]), (name, 61, None))
+        for args in ({"registry": registry}, {"actors": [actor]},
+                     {"actors": [actor], "registry": {**registry, 202: (name, 300)}},
+                     {"actors": [dict(actor, class_path="/Other/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C")],
+                      "registry": registry}):
+            with self.assertRaisesRegex(WireError, "aim_component"):
+                decode(fields(BODY), **args)
+        with self.assertRaisesRegex(WireError, "aim_seeker_scope"):
+            decode(fields(), actors=[dict(opens()[1], class_path=SEEKER)])
+        with self.assertRaisesRegex(WireError, "aim_seeker_scope"):
+            decode(fields(BODY, scope=0), actors=[actor], registry=registry, scope=0)
+        with self.assertRaisesRegex(WireError, "aim_seeker_scope"):
+            decode(fields(BODY), actors=[actor], registry=registry, build="++Ares-Core+release-11.06")
+
     def test_points_require_a_measured_build_and_population(self):
         for version in ("12.10", "12.11", "13.00"):
             build = "++Ares-Core+release-" + version
