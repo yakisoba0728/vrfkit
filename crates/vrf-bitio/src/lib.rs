@@ -525,24 +525,64 @@ impl<'a> BitReader<'a> {
         if scale == 0 {
             return Err(BitError::InvalidVectorScale { scale });
         }
-        let info = u64::from(self.read_serialized_int(128)?);
-        let component_bits = (info & 63) as u32;
-        let extra_info = info >> 6;
-
-        if component_bits > 0 {
-            let [x, y, z] = self.read_quantized_components(component_bits)?;
-            if extra_info > 0 {
-                let divisor = f64::from(scale);
-                Ok([x as f64 / divisor, y as f64 / divisor, z as f64 / divisor])
-            } else {
-                Ok([x as f64, y as f64, z as f64])
-            }
-        } else if extra_info == 0 {
-            let mut f32_component = || self.read_f32().map(f64::from);
-            Ok([f32_component()?, f32_component()?, f32_component()?])
+        let (components, scaled) = if let Some(vector) = self.try_small_vector() {
+            vector
         } else {
-            Ok([self.read_f64()?, self.read_f64()?, self.read_f64()?])
+            let info = self.read_serialized_int(128)?;
+            let bits = info & 63;
+            let scaled = info & 64 != 0;
+            if bits == 0 {
+                if scaled {
+                    return Ok([self.read_f64()?, self.read_f64()?, self.read_f64()?]);
+                }
+                let mut component = || self.read_f32().map(f64::from);
+                return Ok([component()?, component()?, component()?]);
+            }
+            (self.read_quantized_components(bits)?, scaled)
+        };
+        if scaled {
+            Ok(components.map(|x| x as f64 / f64::from(scale)))
+        } else {
+            Ok(components.map(|x| x as f64))
         }
+    }
+
+    /// Most movement positions and velocities fit in the low 63 bits of
+    /// one word after the 7-bit header. Ten input bytes cover any alignment.
+    /// A short logical window must still take the ordinary reads for their
+    /// exact EOF positions, even with more bytes in the backing slice.
+    #[inline]
+    fn try_small_vector(&mut self) -> Option<([i64; 3], bool)> {
+        let abs = self.start_bit + self.pos;
+        let (low, rest) = self
+            .data
+            .get((abs >> 3) as usize..)?
+            .split_first_chunk::<8>()?;
+        let high = rest.first_chunk::<2>()?;
+        let offset = (abs & 7) as u32;
+        let low = u64::from_le_bytes(*low);
+        let header = (low >> offset) as u32;
+        let bits = header & 63;
+        let width = 7 + 3 * bits;
+        if !(1..=21).contains(&bits) || u64::from(width) > self.bits_remaining() {
+            return None;
+        }
+        let shift = offset + 7;
+        let packed = (low >> shift) | (u64::from(u16::from_le_bytes(*high)) << (64 - shift));
+        self.pos += u64::from(width);
+        Some((Self::unpack_components(packed, bits), header & 64 != 0))
+    }
+
+    #[inline]
+    fn unpack_components(raw: u64, bits: u32) -> [i64; 3] {
+        let sign = 1u64 << (bits - 1);
+        let mask = (1u64 << bits) - 1;
+        let component = |word: u64| ((word & mask) ^ sign).wrapping_sub(sign) as i64;
+        [
+            component(raw),
+            component(raw >> bits),
+            component(raw >> (bits * 2)),
+        ]
     }
 
     /// Three two's-complement components of `bits` bits each: one read when
@@ -555,18 +595,11 @@ impl<'a> BitReader<'a> {
             (1..=63).contains(&bits),
             "component_bits must be 1..=63, got {bits}"
         );
-        let sign_bit = 1u64 << (bits - 1);
-        let sign_extend = |raw: u64| (raw ^ sign_bit).wrapping_sub(sign_bit) as i64;
-
         if bits * 3 <= 64 {
-            let raw = self.read_bits(bits * 3)?;
-            let mask = (1u64 << bits) - 1;
-            Ok([
-                sign_extend(raw & mask),
-                sign_extend((raw >> bits) & mask),
-                sign_extend((raw >> (bits * 2)) & mask),
-            ])
+            Ok(Self::unpack_components(self.read_bits(bits * 3)?, bits))
         } else {
+            let sign_bit = 1u64 << (bits - 1);
+            let sign_extend = |raw: u64| (raw ^ sign_bit).wrapping_sub(sign_bit) as i64;
             let mut component = || self.read_bits(bits).map(sign_extend);
             Ok([component()?, component()?, component()?])
         }
@@ -1292,6 +1325,78 @@ mod tests {
             r.read_serialized_int(0).unwrap_err(),
             BitError::InvalidSerializedIntMax { max: 0 }
         );
+    }
+
+    #[test]
+    fn vectors_match_the_wire_and_stop_at_every_truncated_window() {
+        for offset in 0..8u64 {
+            for header in 0..128u32 {
+                let mut data = pattern(32);
+                for i in 0..7 {
+                    let at = offset as usize + i;
+                    let mask = 1 << (at % 8);
+                    data[at / 8] &= !mask;
+                    if header & (1 << i) != 0 {
+                        data[at / 8] |= mask;
+                    }
+                }
+                let width = match header {
+                    0 => 32,
+                    64 => 64,
+                    _ => header & 63,
+                };
+                let size = 7 + 3 * u64::from(width);
+                let expected = [0, 1, 2].map(|i| {
+                    let raw = reference_bits(&data, offset + 7 + i * u64::from(width), width);
+                    match header {
+                        0 => f64::from(f32::from_bits(raw as u32)),
+                        64 => f64::from_bits(raw),
+                        _ => {
+                            let shift = 64 - width;
+                            let signed = ((raw << shift) as i64) >> shift;
+                            signed as f64 / if header < 64 { 1.0 } else { 100.0 }
+                        }
+                    }
+                });
+                // Exercise both the full backing slice and a physical tail.
+                let end = (offset + size).div_ceil(8) as usize;
+                for bytes in [&data[..], &data[..end]] {
+                    let mut parent = BitReader::new(bytes);
+                    parent.skip_bits(offset).unwrap();
+                    let mut r = parent.sub_reader(size).unwrap();
+                    let got = r.read_quantized_vector(100).unwrap();
+                    assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
+                    assert_eq!(r.position(), size);
+                }
+                // A short packed triple fails atomically. Wide vectors
+                // retain the preceding complete components on failure.
+                let step = if width <= 21 {
+                    size - 7
+                } else {
+                    u64::from(width)
+                };
+                let mut parent = BitReader::new(&data);
+                parent.skip_bits(offset).unwrap();
+                for length in 0..size {
+                    let mut r = parent.clone().sub_reader(length).unwrap();
+                    let (position, requested) = if length < 7 {
+                        (0, 7)
+                    } else {
+                        (7 + (length - 7) / step * step, step)
+                    };
+                    assert_eq!(
+                        r.read_quantized_vector(100),
+                        Err(BitError::Eof {
+                            position,
+                            length,
+                            requested
+                        }),
+                        "header={header} offset={offset} length={length}",
+                    );
+                    assert_eq!(r.position(), position);
+                }
+            }
+        }
     }
 
     #[test]
