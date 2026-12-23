@@ -23,8 +23,8 @@ pub fn for_each_replay_path_key(path: &str, mut visit: impl FnMut(&str)) {
 /// gave back; aliases past the hit are never built.
 pub fn find_replay_path_key<T>(path: &str, mut probe: impl FnMut(&str) -> Option<T>) -> Option<T> {
     probe(path)
-        .or_else(|| default_object_alias(path).and_then(|alias| probe(&alias)))
-        .or_else(|| core_alias(path).and_then(|alias| probe(&alias)))
+        .or_else(|| probe_default_alias(path, &mut probe))
+        .or_else(|| probe_core_alias(path, &mut probe))
 }
 
 /// Like [`find_replay_path_key`], but each base key is followed by its
@@ -33,7 +33,6 @@ pub fn find_class_net_cache_key<T>(
     path: &str,
     mut probe: impl FnMut(&str) -> Option<T>,
 ) -> Option<T> {
-    let mut toggled = String::new();
     find_replay_path_key(path, |key| {
         if let Some(hit) = probe(key) {
             return Some(hit);
@@ -42,21 +41,7 @@ pub fn find_class_net_cache_key<T>(
             // A path that is only the suffix strips to "", which is not a key.
             Some("") => None,
             Some(stripped) => probe(stripped),
-            None => {
-                let total = key.len() + CLASS_NET_CACHE_SUFFIX.len();
-                if total <= 256 {
-                    let mut buf = [0u8; 256];
-                    buf[..key.len()].copy_from_slice(key.as_bytes());
-                    buf[key.len()..total].copy_from_slice(CLASS_NET_CACHE_SUFFIX.as_bytes());
-                    if let Ok(joined) = core::str::from_utf8(&buf[..total]) {
-                        return probe(joined);
-                    }
-                }
-                toggled.clear();
-                toggled.push_str(key);
-                toggled.push_str(CLASS_NET_CACHE_SUFFIX);
-                probe(&toggled)
-            }
+            None => probe_joined(key, CLASS_NET_CACHE_SUFFIX, &mut probe),
         }
     })
 }
@@ -69,38 +54,47 @@ pub fn has_path_separator(name: &str) -> bool {
     name.bytes().any(|b| matches!(b, b'/' | b'.' | b':'))
 }
 
+/// The probe borrows an alias for just one call. Most paths fit on
+/// the stack, and UTF-8 remains valid at a string boundary.
+fn probe_joined<T>(
+    first: &str,
+    second: &str,
+    probe: &mut impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    let len = first.len() + second.len();
+    if len <= 256 {
+        let mut buf = [0; 256];
+        let joined = &mut buf[..len];
+        let (left, right) = joined.split_at_mut(first.len());
+        left.copy_from_slice(first.as_bytes());
+        right.copy_from_slice(second.as_bytes());
+        return probe(core::str::from_utf8(joined).expect("two complete strings"));
+    }
+    let mut alias = String::with_capacity(len);
+    alias.push_str(first);
+    alias.push_str(second);
+    probe(&alias)
+}
+
 /// Toggle the `Default__` prefix: strip it, or add it to a bare leaf.
-fn default_object_alias(path: &str) -> Option<String> {
+fn probe_default_alias<T>(path: &str, probe: &mut impl FnMut(&str) -> Option<T>) -> Option<T> {
     if let Some(rest) = path.strip_prefix(DEFAULT_OBJECT_PREFIX) {
-        return Some(rest.to_owned());
+        return probe(rest);
     }
     if !has_path_separator(path) {
-        let mut prefixed = String::with_capacity(DEFAULT_OBJECT_PREFIX.len() + path.len());
-        prefixed.push_str(DEFAULT_OBJECT_PREFIX);
-        prefixed.push_str(path);
-        return Some(prefixed);
+        return probe_joined(DEFAULT_OBJECT_PREFIX, path, probe);
     }
     None
 }
 
 /// Replace the first `/_Core/` with `/`, or insert `_Core/` after
 /// `/Game/Characters/`.
-fn core_alias(path: &str) -> Option<String> {
+fn probe_core_alias<T>(path: &str, probe: &mut impl FnMut(&str) -> Option<T>) -> Option<T> {
     if let Some(idx) = path.find(CORE_SEGMENT) {
-        let mut alias = String::with_capacity(path.len());
-        alias.push_str(&path[..idx]);
-        alias.push('/');
-        alias.push_str(&path[idx + CORE_SEGMENT.len()..]);
-        return Some(alias);
+        return probe_joined(&path[..=idx], &path[idx + CORE_SEGMENT.len()..], probe);
     }
-    if let Some(rest) = path.strip_prefix(CHARACTERS_ROOT) {
-        let mut alias = String::with_capacity(CHARACTERS_ROOT.len() + 6 + rest.len());
-        alias.push_str(CHARACTERS_ROOT);
-        alias.push_str("_Core/");
-        alias.push_str(rest);
-        return Some(alias);
-    }
-    None
+    let rest = path.strip_prefix(CHARACTERS_ROOT)?;
+    probe_joined("/Game/Characters/_Core/", rest, probe)
 }
 
 #[cfg(test)]
@@ -123,6 +117,30 @@ mod tests {
         });
         assert!(hit.is_none());
         out
+    }
+
+    #[test]
+    fn joined_aliases_preserve_multibyte_names_across_the_stack_limit() {
+        for length in 220..=258 {
+            let name = format!("{}\u{e9}", "x".repeat(length));
+            let prefixed = format!("Default__{name}");
+            assert_eq!(
+                cnc_keys(&name),
+                [
+                    name.clone(),
+                    format!("{name}_ClassNetCache"),
+                    prefixed.clone(),
+                    format!("{prefixed}_ClassNetCache"),
+                ]
+            );
+            assert_eq!(replay_keys(&prefixed), [prefixed, name.clone()]);
+            let base = format!("/Game/Characters/{name}");
+            let core = format!("/Game/Characters/_Core/{name}");
+            assert_eq!(replay_keys(&base), [base.clone(), core.clone()]);
+            assert_eq!(replay_keys(&core), [core, base]);
+            let nested = format!("{name}/_Core/A/_Core/B");
+            assert_eq!(replay_keys(&nested), [nested, format!("{name}/A/_Core/B")]);
+        }
     }
 
     #[test]

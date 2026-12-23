@@ -110,8 +110,9 @@ Code: `for_each_replay_path_key` in `crates/vrf-schema/src/path.rs`.
 
 The sink calls it once per content block (608,080 times per replay). A visitor
 handing out `&str` makes the common no-alias case allocation-free; returning a
-`Vec<String>` cost two heap allocations per call. An alias still costs one
-`String`, because it is new text.
+`Vec<String>` cost two heap allocations per call. Stripping a prefix or
+suffix borrows a slice of the original key. Joined aliases up to 256 bytes
+use a stack buffer for the callback, with a sized `String` for longer keys.
 
 ### Registering a new export group
 
