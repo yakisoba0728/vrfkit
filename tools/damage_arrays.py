@@ -54,7 +54,12 @@ def _items(row, parent, names):
         yield item
 
 
-def life(row, fn, parent, names, children):
+def life(row, fn, parent, names, children, *, member=LIFE):
+    """Verify the four leaves against every preceding expanded child.
+
+    Heal and decay have the same element shape at a different array slot.
+    The caller validates the specific parent and child declarations.
+    """
     readers = (sections.reference, sections.f32, sections.f32, sections.boolean)
     results = []
     remaining = iter(children)
@@ -62,7 +67,7 @@ def life(row, fn, parent, names, children):
         item = {}
         for (key, (raw, width)), read in zip(fields.items(), readers):
             r = next(remaining, None)
-            if (r is None or r["field_name"] != f"{fn}.{LIFE}[{index}].{key}"
+            if (r is None or r["field_name"] != f"{fn}.{member}[{index}].{key}"
                     or r["compatible_checksum"] is not None or r["raw_bits"] != raw or r["bit_count"] != width):
                 raise WireError("damage_child")
             try:

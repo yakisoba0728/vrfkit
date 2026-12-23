@@ -78,7 +78,7 @@ def _signature(fn, build, version, params):
     return valid, needed, tuple(members.values())
 
 
-def _column(row, expected):
+def check_column(row, expected):
     for column, kind in TYPES.items():
         if row[column] is not None and (column != expected or type(row[column]) is not kind):
             raise WireError("damage_typed_column")
@@ -104,21 +104,22 @@ def _vector(row, key):
     return payload.checked_vector(row, xyz)
 
 
-def _value(row, key):
+def read_value(row, key):
+    """Read one scalar from a verified damage, heal, decay or section call."""
     if key.startswith("b") or key == "DeathMontageEffectOverrideIsQueued":
-        _column(row, "value_bool")
+        check_column(row, "value_bool")
         return bool(payload.small(row, 1, "value_bool"))
-    if key in ("DamageTaken", "DamageDealt", "NetTimestamp", "FalloffMultiplier"):
-        _column(row, "value_f64")
+    if key in ("DamageTaken", "DamageDealt", "NetTimestamp", "FalloffMultiplier", "HealTaken", "DecayApplied"):
+        check_column(row, "value_f64")
         return payload.scalar(row, "<f", "value_f64")
     if key == "DamagedBone":
-        _column(row, "value_str")
+        check_column(row, "value_str")
         return payload.name(row, numbered=True)
     if key in ("DamageOrigin", "DamageDirection", "DamageImpactLocation", "DamageImpactNormal",
                "DamageImpactBoneRelativeLocation"):
-        _column(row, "value_str")
+        check_column(row, "value_str")
         return _vector(row, key)
-    _column(row, "value_i64")
+    check_column(row, "value_i64")
     if key in ("RespawnNumber", "VictimRespawnNumber", "LifeChangeEventIndex", "KillsForKiller", "KillsForVictim"):
         return payload.scalar(row, "<i", "value_i64")
     if key == "RegionalDamage":
@@ -169,14 +170,14 @@ class Decoder:
                 raise WireError("damage_parameter")
             last = slot
             if key == arrays.LIFE:
-                _column(r, None)
+                check_column(r, None)
                 out[key] = arrays.life(r, fn, slot, members, children)
                 children = []
             elif key == arrays.ASSISTS:
-                _column(r, None)
+                check_column(r, None)
                 out[key] = arrays.assists(r, fn, self.version, slot, self.declared, self.registry, self.actors)
             else:
-                out[key] = _value(r, key)
+                out[key] = read_value(r, key)
         if children or not needed <= out.keys():
             raise WireError("damage_missing")
         # The post-death actor sends both zero-damage Base calls and
