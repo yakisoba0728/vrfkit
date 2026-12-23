@@ -221,6 +221,11 @@ def _observations(export, build, declared, counts, reasons):
         yield record(pending, None)
 
 
+def observations(export, manifest, counts, reasons):
+    """The same ordered observations used by the full action report."""
+    return _observations(export, manifest["replay_build"], _declared(manifest), counts, reasons)
+
+
 def write(export, stage):
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     build, declared = manifest["replay_build"], _declared(manifest)
@@ -229,7 +234,7 @@ def write(export, stage):
     reasons, state_errors, associations, slots, buttons = (Counter() for _ in range(5))
     out = stage / "actions.ndjson"
     with out.open("w", encoding="utf-8", newline="\n") as handle:
-        for record in _observations(export, build, declared, counts, state_errors):
+        for record in observations(export, manifest, counts, state_errors):
             counts["calls"] += 1
             handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
             value = record["input"]
