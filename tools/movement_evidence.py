@@ -10,18 +10,18 @@ from wire_bits import read_parquet
 
 
 class Actors:
-    """Locate one unambiguous dynamic open in a single population.
+    """Locate one unambiguous open in a single population.
 
     Open and close packet IDs disambiguate events with the same millisecond.
     Never infer an actor from a channel number or a later open.
     """
 
-    def __init__(self, rows):
+    def __init__(self, rows, *, include_static=False):
         self.opens, self.closes = {}, {}
         self.conflicts = set()
         for i, row in enumerate(rows):
             actor = row["actor_net_guid"]
-            if not actor or actor & 1 or row["event"] not in ("open", "close"):
+            if not actor or (actor & 1 and not include_static) or row["event"] not in ("open", "close"):
                 continue
             index = self.opens if row["event"] == "open" else self.closes
             if actor in index:
@@ -29,13 +29,13 @@ class Actors:
             index[actor] = {**row, "physical_row_ordinal": i}
 
     @classmethod
-    def read(cls, export):
+    def read(cls, export, *, include_static=False):
         columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-        return cls(read_parquet(export / "actors.parquet", columns=columns).to_pylist())
+        return cls(read_parquet(export / "actors.parquet", columns=columns).to_pylist(), include_static=include_static)
 
     def at(self, actor, row):
         found = self.opens.get(actor)
-        if (not found or actor in self.conflicts or not found["class_path"]
+        if (not found or actor in self.conflicts or (not actor & 1 and not found["class_path"])
                 or found["packet_id"] > row["packet_id"] or found["time_ms"] > row["time_ms"]):
             return None
         end = self.closes.get(actor)
