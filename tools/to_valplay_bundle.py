@@ -974,10 +974,10 @@ def _combat_report_leaf_name(group_path: str, field_name: str, handle,
 # ---------------------------------------------------------------------------
 # Field rows -> nested payloads
 # ---------------------------------------------------------------------------
-def _normalize_prop_field_name(field_name: str, is_bool: bool) -> str:
+def _bool_property_name(field_name: str) -> str:
     """Strip the 'b' of a boolean property name ('bUltimateActive' ->
     'UltimateActive'), as the reference format does and compute_metrics.py expects."""
-    if is_bool and field_name.startswith('b') and len(field_name) > 1 and field_name[1].isupper():
+    if field_name.startswith('b') and len(field_name) > 1 and field_name[1].isupper():
         return field_name[1:]
     return field_name
 
@@ -1150,6 +1150,7 @@ def _count_unbuilt_blobs(blob_state, tally) -> None:
         tally.bump("raw_blobs_unavailable", unbuilt)
 
 
+@lru_cache(maxsize=4096)
 def _split_rpc_field(field_name: str):
     """Split "Rpc.Param" into (rpc_name, param_name); param_name is None when
     the field_name is the function itself (no dot)."""
@@ -1195,7 +1196,7 @@ def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
 
     Only the damage RPCs are reshaped. Members of `LifeChangeEvents[]` and
     `LifeChangeBySection[]` are dropped: the parent blob carries them, and a
-    member arriving without it is counted by `_build_rpc_events`.
+    member arriving without it is counted by `_rpc_events`.
     """
     if "[" in param and param.split("[", 1)[0] in (
         "LifeChangeEvents",
@@ -1499,7 +1500,7 @@ class _RowGroups:
     ascending. Held as sorted index arrays, not a list per group (270 MB on
     the reference replay)."""
 
-    __slots__ = ("rows", "starts", "ends", "order")
+    __slots__ = ("rows", "starts", "order", "_ordered_starts", "_ordered_ends", "_view")
 
     def __init__(self, rows, keys):
         # lexsort is stable, so a group's rows stay ascending and its first
@@ -1513,23 +1514,27 @@ class _RowGroups:
                 key = key[sorted_at]
                 change[1:] |= key[1:] != key[:-1]
         self.starts = numpy.flatnonzero(change)
-        self.ends = numpy.append(self.starts[1:], len(rows)).astype(numpy.int64)
+        ends = numpy.append(self.starts[1:], len(rows)).astype(numpy.int64)
         self.order = numpy.argsort(self.rows[self.starts], kind="stable")
+        # At write time the plan visits one group at a time. Index the
+        # bounds as Python integers and slice the same row buffer directly.
+        self._ordered_starts = memoryview(self.starts[self.order])
+        self._ordered_ends = memoryview(ends[self.order])
+        self._view = memoryview(self.rows)
 
     def __len__(self) -> int:
         return len(self.order)
 
     def rows_of(self, slot: int) -> list:
         """The ascending row indices of the `slot`'th group in iteration order."""
-        group = self.order[slot]
-        return self.rows[self.starts[group]:self.ends[group]].tolist()
+        return self._view[self._ordered_starts[slot]:self._ordered_ends[slot]].tolist()
 
     def first_rows(self) -> numpy.ndarray:
         """Each group's first row, in iteration order (so ascending)."""
-        return self.rows[self.starts[self.order]]
+        return self.rows[self._ordered_starts]
 
     def sizes(self) -> numpy.ndarray:
-        return (self.ends - self.starts)[self.order]
+        return numpy.subtract(self._ordered_ends, self._ordered_starts)
 
     def any_row(self, mask) -> numpy.ndarray:
         """Per group in iteration order: does `mask` (per row) hold on any row."""
@@ -1851,17 +1856,8 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     return guid_class, deque(sorted(entries, key=lambda entry: entry[0]))
 
 
-def _group_key(cols: _FieldColumns, row: int, *, with_handle: bool) -> tuple:
-    """(packet_id, actor, object or None, group_path[, handle]) of one row:
-    what its group is keyed on."""
-    obj = cols.obj[row]
-    key = (cols.packet_id[row], cols.actor[row], None if obj < 0 else obj,
-           cols.group_names[cols.group_id[row]])
-    return key + (cols.handle[row],) if with_handle else key
-
-
 def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
-                    combat_report_names=None) -> dict:
+                    quote, combat_report_names=None) -> str:
     """The export_group_received event of one replicated-property group. An
     unnamed row is dropped and counted; its group still emits an event."""
     col_time = cols.time_ms
@@ -1876,7 +1872,10 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
 
     first = row_indices[0]
     ms = col_time[first]
-    pid, actor, obj, gp = _group_key(cols, first, with_handle=False)
+    actor, obj = cols.actor[first], cols.obj[first]
+    gp = cols.group_names[cols.group_id[first]]
+
+    report = COMBAT_REPORT_GROUP in gp
 
     # A container row ("Rounds", "Sel[1].Att") arrives beside its decoded
     # elements, before or after them; every prefix ending at a '[' names
@@ -1907,7 +1906,7 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
                 tally.bump("property_key_collisions")
             raw = col_raw[ri]
             if raw is not None:
-                blob = _raw_blob(raw, col_bits[ri])
+                blob = value if is_raw else _raw_blob(raw, col_bits[ri])
                 blob["TypeName"] = type_name
                 payload[fn] = blob
                 blob_state[fn] = True
@@ -1923,10 +1922,11 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
             continue
 
         # See "Combat report leaf labels".
-        fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
+        if report:
+            fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
 
-        is_bool = col_bool[ri] is not None
-        fn = _normalize_prop_field_name(fn, is_bool)
+        if col_bool[ri] is not None:
+            fn = _bool_property_name(fn)
 
         if fn in VECTOR_PROPERTIES and isinstance(value, str):
             parsed_vec = _parse_vector_or_none(value)
@@ -1937,9 +1937,10 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
             value = json.loads(value)
             needs_padding_check = True
 
-        parts = _parse_field_path(fn, tally)
-        if len(parts) == 1 and parts[0][1] is None:
-            bare_name = parts[0][0]
+        # Either bracket can signal an unread subscript, even on a literal key.
+        parts = _parse_field_path(fn, tally) if "." in fn or "[" in fn or "]" in fn else None
+        if parts is None or (len(parts) == 1 and parts[0][1] is None):
+            bare_name = fn if parts is None else parts[0][0]
             # Struct members and static-array elements share a name only
             # `handle` tells apart, so a repeat is a different property
             # (most collisions); keyed by name anyway,
@@ -1960,22 +1961,18 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
     if needs_padding_check:
         _drop_padding_elements(payload)
 
-    # Emitted even when empty: some events are existence signals.
-    return {
-        "type": "export_group_received",
-        "time_ms": ms,
-        "export_group_path": gp,
-        "actor_net_guid": actor,
-        "object_net_guid": obj if obj is not None else actor,
-        "payload": payload,
-    }
+    # Even an empty property group is an existence signal. In both event
+    # envelopes the only plain substitutions are integers and JSON null.
+    # The JSON encoder handles every string and every nested payload.
+    return ('{"type":"export_group_received","time_ms":%d,"export_group_path":%s,'
+            '"actor_net_guid":%d,"object_net_guid":%d,"payload":%s}'
+            % (ms, quote(gp), actor, obj if obj >= 0 else actor,
+               _JSON.encode(payload)))
 
 
 def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                 tally: _Tally) -> tuple:
-    """The events of one RPC invocation group: ``(events, is_shot)``, the shot
-    event first when the RPC is a shot, ``([], False)`` for a group no row
-    names.
+    """Return (shot event or None, RPC name, payload).
 
     Counted, not fixed: a function invoked TWICE on one object in one packet
     is one group whose second call overwrites the first's parameters (nothing
@@ -1990,10 +1987,6 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
     col_f64 = cols.value_f64
     col_bool = cols.value_bool
     col_str = cols.value_str
-
-    first = row_indices[0]
-    ms = col_time[first]
-    pid, actor, obj, gp = _group_key(cols, first, with_handle=False)
 
     rpc_name = None
     payload = {}
@@ -2031,7 +2024,8 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                     bits = col_bits[ri]
                     if name == "ReplayPlayContinuousEffectAtLocation":
                         effect_blobs[param] = _EffectBlob(bytes(raw), bits)
-                    value = _raw_blob(raw, bits)
+                    if not is_raw:
+                        value = _raw_blob(raw, bits)
                     is_raw = True
                     blob_state[param] = True
                 else:
@@ -2056,31 +2050,23 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
 
     if rpc_name is None:
         tally.bump("unnamed_rpc_invocations")
-        return [], False
+        return None, None, None
 
-    events = []
-    is_shot = rpc_name == "ReplayPlayContinuousEffectAtLocation"
-    if is_shot:
+    shot = None
+    if rpc_name == "ReplayPlayContinuousEffectAtLocation":
         # No blob guard: an effect with only scalar params is still a shot,
         # as in the reference.
-        events.append(_build_shot_event(
-            shot_ctx, ms, pid, actor,
-            obj,
-            cols.channel[first], payload,
+        first = row_indices[0]
+        obj = cols.obj[first]
+        shot = _build_shot_event(
+            shot_ctx, col_time[first], cols.packet_id[first], cols.actor[first],
+            None if obj < 0 else obj, cols.channel[first], payload,
             _EffectBlobs(*map(effect_blobs.get, (
                 "FloatValues", "ObjectValues", "VectorValues"))),
             tally=tally,
-        ))
+        )
 
-    events.append({
-        "type": "rpc_received",
-        "time_ms": ms,
-        "function_name": rpc_name,
-        "actor_net_guid": actor,
-        "object_net_guid": obj,
-        "payload": payload if payload else None,
-    })
-    return events, is_shot
+    return shot, rpc_name, payload or None
 
 
 class _RpcCounts:
@@ -2099,10 +2085,12 @@ def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
     its key is the packet and time of its first row, and it is built, counted
     and encoded when `plan` is written."""
     first = prop_groups.first_rows()
-    encode = _JSON.encode
+    # Keep quoted names local to this window. A replay may carry many
+    # paths that other windows never reference.
+    quote = lru_cache(maxsize=4096)(_JSON.encode)
     plan.add_source(
-        lambda slot: [encode(_property_event(
-            cols, prop_groups.rows_of(slot), tally, combat_report_names))],
+        lambda slot: [_property_event(
+            cols, prop_groups.rows_of(slot), tally, quote, combat_report_names)],
         numpy.frombuffer(cols.packet_id, dtype=numpy.int64)[first],
         numpy.frombuffer(cols.time_ms, dtype=numpy.int64)[first])
 
@@ -2125,6 +2113,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     encode = _JSON.encode
     single = numpy.where(sizes[keep] == 1, first[keep], -1).tolist()
     groups = keep.tolist()
+    quote = lru_cache(maxsize=4096)(encode)
 
     def build(slot):
         # The common movement marker is just a named call with no parameters.
@@ -2137,17 +2126,27 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
                     and cols.raw_bits[row] is None and cols.value_i64[row] is None
                     and cols.value_f64[row] is None and cols.value_bool[row] is None
                     and cols.value_str[row] is None):
-                obj = cols.obj[row]
-                return ['{"type":"rpc_received","time_ms":%d,"function_name":%s,'
-                        '"actor_net_guid":%d,"object_net_guid":%s,"payload":null}'
-                        % (cols.time_ms[row], encode(name), cols.actor[row],
-                           "null" if obj < 0 else obj)]
-        events, is_shot = _rpc_events(cols, rpc_groups.rows_of(groups[slot]), shot_ctx, tally)
-        if is_shot:
-            counts.shots += 1
-            if events[0]["shot"]["equippable"] is not None:
-                counts.resolved_weapons += 1
-        return [encode(event) for event in events]
+                shot, payload = None, None
+            else:
+                shot, name, payload = _rpc_events(cols, [row], shot_ctx, tally)
+        else:
+            rows = rpc_groups.rows_of(groups[slot])
+            row = rows[0]
+            shot, name, payload = _rpc_events(cols, rows, shot_ctx, tally)
+        if name is None:
+            return []
+        obj = cols.obj[row]
+        rpc = ('{"type":"rpc_received","time_ms":%d,"function_name":%s,'
+               '"actor_net_guid":%d,"object_net_guid":%s,"payload":%s}'
+               % (cols.time_ms[row], quote(name), cols.actor[row],
+                  "null" if obj < 0 else obj,
+                  "null" if payload is None else encode(payload)))
+        if shot is None:
+            return [rpc]
+        counts.shots += 1
+        if shot["shot"]["equippable"] is not None:
+            counts.resolved_weapons += 1
+        return [encode(shot), rpc]
 
     plan.add_source(
         build,

@@ -2525,6 +2525,37 @@ class EventOrderingContractTests(unittest.TestCase):
         }, separators=(",", ":")) + os.linesep for row, payload in zip(rows, payloads, strict=True))
         self.assertEqual(run(rows).files["events.ndjson"], expected.encode())
 
+    def test_property_bytes_preserve_escaping_null_identity_and_literal_brackets(self):
+        group = 'State"%\n\\\u00e9'
+        actor = 2**32 - 1
+        base = dict(time_ms=12, packet_id=1, group_path=group, actor=actor,
+                    bit_count=32, object=0)
+        fields = [{**base, "field_name": "bReady", "value_bool": False},
+                  {**base, "field_name": 'Odd]"', "value_f64": -0.0},
+                  {**base, "field_name": "RoundInfos", "raw_bits": b"\xff", "bit_count": 8},
+                  {**base, "field_name": None, "object": None}]
+        payload = {"Ready": False, 'Odd]"': -0.0,
+                   "RoundInfos": {"BitCount": 8, "Data": "/w==",
+                                  "TypeName": "TArray<FAresPlayerRoundInfo>"}}
+        expected = "".join(json.dumps({
+            "type": "export_group_received", "time_ms": 12, "export_group_path": group,
+            "actor_net_guid": actor, "object_net_guid": obj, "payload": values,
+        }, separators=(",", ":")) + os.linesep for obj, values in [(0, payload), (actor, {})])
+        result = run(fields)
+        self.assertEqual(result.files["events.ndjson"], expected.encode())
+        self.assertEqual(result.tally["unparsable_path_segments"], 1)
+        self.assertEqual(result.tally["unnamed_property_rows"], 1)
+
+    def test_a_shot_precedes_its_rpc_even_among_same_packet_ties(self):
+        base = dict(time_ms=12, packet_id=1, group_path=SHOT_RPC, actor=7, bit_count=0)
+        fields = [{**base, "handle": 1, "field_name": "First"},
+                  {**base, "handle": 2, "field_name": "ReplayPlayContinuousEffectAtLocation"},
+                  {**base, "handle": 3, "field_name": "Last"}]
+        result = run(fields)
+        self.assertEqual([event.get("function_name", event["type"]) for event in result.events()],
+                         ["First", "valorant_shot_received",
+                          "ReplayPlayContinuousEffectAtLocation", "Last"])
+
     def test_events_are_written_in_non_decreasing_time_order(self):
         result = run(self.SHUFFLED, actors=self.SPAWNS)
         times = [e["time_ms"] for e in result.events()]
