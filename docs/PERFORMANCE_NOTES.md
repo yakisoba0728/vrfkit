@@ -671,3 +671,92 @@ summary matched. Verbose progress messages changed with the grouping pass.
   `--batch-size 1024` on the new writer lowered that peak from 118.8 to
   104.8 MiB for 3.1% more CPU. The same setting lowered the peak for
   `checkpoint_guid_entries` from 116.8 to 100.8 MiB for 1.9% more CPU.
+
+Running 25 Python commands on the largest replay in each of the 29
+builds gave 725 more pairs. The output checks passed on 722 pairs.
+On 12.10, 12.11 and 13.00 the kill extractor returned the same refusal
+and diagnostics. Bundle, fields JSONL and movement JSONL used less CPU
+on all 29 inputs, with paired median changes of -42.2%, -62.1% and
+-63.8%. Movement JSONL used more peak RSS in every pair (+10.0% median).
+Events and partials JSONL took 1.7% and 0.9% more CPU respectively.
+
+### Sequential export and conversion
+
+Each run on `02d4d478` started with `export --checkpoints`, then wrote
+a full bundle and separate fields and movement JSONL files in sequence.
+CPU and wall time are the totals for the four commands. Peak RSS is the
+largest child peak. Verification of all files ran outside the timing.
+One warmup preceded six measured runs per configuration, covering all six
+orders of the three configurations.
+
+| Configuration | CPU seconds | Peak RSS MiB | Wall seconds |
+| --- | ---: | ---: | ---: |
+| `b851b1aa` | 61.809 | 440.3 | 59.223 |
+| Updated Rust and Python | 29.980 | 200.0 | 27.379 |
+| Updated tools with the Arrow system pool | 30.023 | 147.6 | 27.509 |
+
+With the default allocator, the paired reductions were 51.5% CPU, 54.5%
+peak RSS and 53.7% wall time. Switching the updated Python commands from
+this Linux wheel's default mimalloc to the system pool cut another 26.3%
+off the peak at a 0.6% CPU cost. A POSIX shell can select the system
+pool for a single command.
+
+```sh
+ARROW_DEFAULT_MEMORY_POOL=system python tools/export_jsonl.py \
+  --export "$EXPORT" --table movement --out "$OUTPUT"
+```
+
+On the largest replay in each build, the same setting reduced peak RSS
+in all 145 pairs across five workloads. These were bundle, timeline and
+JSONL for fields, movement and checkpoint net GUIDs. Per-command median
+RSS fell by 24.0% to 27.6%. Paired CPU changes ranged from -1.0% to
++1.6%. The tools leave the allocator to the caller. Wheels and platforms
+can differ. The PyArrow 15 environment used for compatibility tests
+already selected jemalloc.
+
+Allow space for temporary files when using the streaming extractors.
+At the atomic rename, the reference `section_timeline` run still had a
+42.6 MiB temporary file open alongside its 45.6 MiB JSON output. With
+`extract_input_events --include-events` both were about 10.2 MiB. These
+are logical file sizes before replacing any previous result. The Python
+temporary directory and the output can live on different filesystems.
+
+### Corpus checks and the cost of PR 104's extra rows
+
+Across 1,073 replays on 29 builds, `validate` matched after removing
+the elapsed-time line. One checkpoint pair per replay matched all
+13 Parquet files by length and SHA-256, the normalized manifest and
+191 counters. Each side wrote 38,535,312,048 Parquet bytes in total.
+A separate serial checkpoint export matched each pair.
+The baseline always ran first in this single-pair check. Across the
+1,073 pairs, median CPU fell by 7.0% and peak RSS by 8.9%. Use the
+repeated, alternating measurements above for timing comparisons.
+
+The coverage check distinguished rows carrying a checksum from rows
+that gained a typed value. Comparing `9f6083ac` (PR 104's parent) with
+`b851b1aa` gave the following counts across main and checkpoint fields.
+
+| Coverage | Rows |
+| --- | ---: |
+| Carry one of 154 added checksum mappings | 62,238,425 |
+| Already typed in the parent | 56,079,183 |
+| Gained a typed value | 6,159,242 |
+| Children in the four expanded array families | 2,439,042 |
+| Children added across those families | 2,163,204 |
+
+Independent decoders checked every mapped value and route child.
+The type generator recovered all 154 mappings from export declarations.
+Emitted field rows carried 142 of them. The remaining 12 had no values
+to compare. Substituting only the earlier checksum table in
+`b851b1aa` left 4,056,588 cells raw. Name, alias, handle and scoped
+lookups remained in effect. Restoring those mappings added 3.3 MiB
+across the two field tables for the whole corpus.
+
+An isolated build of `b851b1aa` also let us disable those four route
+families (including previously supported children) and select either
+checksum table in the same binary. With one warmup and four balanced
+measurement rounds, restoring both features on `02d4d478` added 0.078%
+to retired user instructions in `validate` and 0.090% in serial
+checkpoint export. These differences isolate the two features within
+one build. The comparison with PR 104's parent includes other code
+changes. The shipping CLI has no such switches.
