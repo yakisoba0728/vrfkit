@@ -7,7 +7,7 @@ use crate::types::{RotatorQuantization, VectorQuantization};
 
 /// Sorted by (field name, group path, compatible checksum).
 #[rustfmt::skip]
-pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 263] = [
+pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 264] = [
     ("A", "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", 988169428, FieldType::UInt32),
     ("A", "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C", 988169428, FieldType::UInt32),
     ("ActiveSlowTimeEffects", "/Game/GameModes/Bomb/BombGameState.BombGameState_C", 1807371052, FieldType::Bool),
@@ -152,6 +152,7 @@ pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 263] = [
     ("ReplicatedMovement", "/Game/Characters/Breach/S0/Ability_Q/Projectile_Breach_Q_ThroughWalls_Flash.Projectile_Breach_Q_ThroughWalls_Flash_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Cable/S0/Ability_4/Projectile_Cable_4_NetToss.Projectile_Cable_4_NetToss_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss.Projectile_NetToss_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
+    ("ReplicatedMovement", "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Cable/S0/Ability_E/Projectile_CableJam_InAir.Projectile_CableJam_InAir_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Cashew/S0/Ability_E/AIPawn_Cashew_E_SeekingTargetMissile.AIPawn_Cashew_E_SeekingTargetMissile_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ShortComponents, location: VectorQuantization::RoundTwoDecimals }),
     ("ReplicatedMovement", "/Game/Characters/Cashew/S0/Ability_Q/Projectile_Cashew_Q_ShellShockGrenade.Projectile_Cashew_Q_ShellShockGrenade_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),

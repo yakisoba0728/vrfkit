@@ -1417,6 +1417,15 @@
       "evidence": "tools/check_rep_movement_levels.py over a 123-replay sample: 69 spawn joins on 3 builds, ratio p1-p99 0.9998-1.0002, every join within 0.5000 of its spawn at /1, speed check 1.00 over 1,297 pairs; ByteComponents consumes all 1,366 rows, ShortComponents fails 884."
     },
     {
+      "group": "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementByte",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-11.08"],
+      "evidence": "tools/check_spawn_rotations.py on the one 11.08 replay with this class. Both widths consume all 32 main rows and give different angles on every row. On the first update in each of two actor-open packets, all three byte angles agree with the separately sent spawn rotations within both rounding errors. Short angles fail on both. Locations and velocities match the spawns at whole units. Neither /10 nor /100 matches either location. All 11 overhand NetToss spawns in this replay also agree at byte and whole units."
+    },
+    {
       "group": "/Game/Characters/Cable/S0/Ability_E/Projectile_CableJam_InAir.Projectile_CableJam_InAir_C",
       "field": "ReplicatedMovement",
       "checksum": 2749104612,

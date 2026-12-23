@@ -1083,13 +1083,15 @@ fn a_declared_entry_outranks_the_engine_and_checksum_fallbacks() {
     }
 }
 
+const NET_TOSS: &str = "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C";
 const PAPRIKA_PROXY: &str = "/Game/Characters/Paprika/S0/Ability_X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C";
 const PAPRIKA_PULL: &str = "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C";
 const PAPRIKA_FLASH: &str = "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C";
 
 /// Every group the overlay assigns a `RepMovement` type (table or scoped), by
-/// the level measured with `tools/check_rep_movement_levels.py` or, for the
-/// three constants above, `tools/check_paprika_movement.py`.
+/// the level measured with `tools/check_rep_movement_levels.py`. Paprika uses
+/// `tools/check_paprika_movement.py`. When both widths consume a NetToss throw,
+/// `tools/check_spawn_rotations.py` resolves the width against its spawn.
 const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
     (
         VectorQuantization::RoundTwoDecimals,
@@ -1120,6 +1122,7 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
             "/Game/Characters/Breach/S0/Ability_Q/Projectile_Breach_Q_ThroughWalls_Flash.Projectile_Breach_Q_ThroughWalls_Flash_C",
             "/Game/Characters/Cable/S0/Ability_4/Projectile_Cable_4_NetToss.Projectile_Cable_4_NetToss_C",
             "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss.Projectile_NetToss_C",
+            NET_TOSS,
             "/Game/Characters/Cable/S0/Ability_E/Projectile_CableJam_InAir.Projectile_CableJam_InAir_C",
             "/Game/Characters/Cashew/S0/Ability_Q/Projectile_Cashew_Q_ShellShockGrenade.Projectile_Cashew_Q_ShellShockGrenade_C",
             "/Game/Characters/Cashew/S0/Ability_Q/Projectile_Cashew_Q_ShellShockGrenade_Bounce.Projectile_Cashew_Q_ShellShockGrenade_Bounce_C",
@@ -1263,10 +1266,11 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
 }
 
 #[test]
-fn paprika_rep_movement_needs_the_exact_class_field_and_checksum() {
+fn scoped_rep_movement_needs_the_exact_class_field_and_checksum() {
     let field = "ReplicatedMovement";
     let checksum = Some(2_749_104_612);
     for (group, rotation) in [
+        (NET_TOSS, RotatorQuantization::ByteComponents),
         (PAPRIKA_PULL, RotatorQuantization::ByteComponents),
         (PAPRIKA_FLASH, RotatorQuantization::ByteComponents),
         (PAPRIKA_PROXY, RotatorQuantization::ShortComponents),
