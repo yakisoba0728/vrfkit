@@ -34,6 +34,8 @@ def _entry(rows, event, function):
         info.update({key: event[key] for key in OWNER + ("target_class",)})
     if function in START or function == ROOT:
         info.update({key: event[key] for key in CONTAINER})
+    if function == effects.PLAY:
+        info["context_net_guid"] = event.get("context_net_guid")
     if function == ROOT:
         info.update(array_index=event["index"], parent_row_ordinal=event["parent_row_ordinal"],
                     first_row_ordinal=event["first_row_ordinal"], last_row_ordinal=event["last_row_ordinal"],
