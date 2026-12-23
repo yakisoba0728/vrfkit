@@ -1,8 +1,10 @@
 """Read both sides of a hold, its progress, input captures and point writes.
 
 Main stream only. Supply a new directory outside the export. users.ndjson
-keeps every complete or rejected user update. A change without a target is
-never counted as a completed hold. See docs/INPUT_EVENTS.md.
+keeps every complete or rejected user update. Use --with-effects on a
+checkpoint export to include same-tick interaction buffs and their explicit
+deletions. A change without a target is never counted as a completed hold.
+See docs/INPUT_EVENTS.md.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output
 from effect_links import witness, write_line
+import extract_gameplay_effects as effects
 import extract_input_actions as actions
 import hold_interactions as wire
 from replication_schema import main_declarations, registries
@@ -222,7 +225,36 @@ def _packet(rows, declared, guids, build, index, counts, reasons):
     return packet
 
 
-def write(export, stage):
+def _interaction_effects(holds, directory, counts):
+    """Match only first observations on the same character and tick.
+    Preserve all matches and both clocks, even when deletion comes early."""
+    definitions = {"Default__BombInteractionBuff_C", "Default__Buff_InteractionFreeze_C"}
+    starts = defaultdict(list)
+    with (directory / "histories.ndjson").open(encoding="utf-8") as histories:
+        for line in histories:
+            item = json.loads(line)
+            if item["definition_path"] in definitions:
+                starts[item["actor_net_guid"], item["first_time_ms"]].append(item)
+                counts["histories"] += 1
+    used = set()
+    for hold in holds:
+        key = hold["character_net_guid"], hold["start_ms"]
+        matches, end = starts.get(key, ()), hold["end_ms"]
+        if matches:
+            used.add(key)
+            counts["holds_with_observations"] += 1
+            counts["holds_with_multiple"] += len(matches) > 1
+        items = []
+        for item in matches:
+            deleted = item["delete_time_ms"]
+            delta = None if end is None or deleted is None else deleted - end
+            counts["same_end"] += delta == 0
+            items.append({"history": item, "delete_minus_end_ms": delta})
+        yield {**hold, "interaction_effects": items}
+    counts["histories_without_start"] = sum(len(starts[k]) for k in starts.keys() - used)
+
+
+def write(export, stage, *, with_effects=False):
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     build = manifest["replay_build"]
     declared = main_declarations(manifest)
@@ -302,6 +334,16 @@ def write(export, stage):
 
     holds = _holds(users, spans, guids, actors, authority, samples, clocks, spawns, points, inputs, counts)
     hashes = {}
+    effect_counts = None
+    if with_effects:
+        upstream = effects.extract(export, stage / "effects")
+        hashes["effects/receipt.json"] = sha(stage / "effects" / "receipt.json")
+        if rejected := upstream["counts"]["rejected"]:
+            reasons["effect_window"] += rejected
+            counts["rejected"] += rejected
+        effect_counts = dict.fromkeys(("histories", "holds_with_observations", "holds_with_multiple",
+                                       "same_end", "histories_without_start"), 0)
+        holds = _interaction_effects(holds, stage / "effects", effect_counts)
     for name, records in (("users", users), ("holds", holds), ("rejections", rejections)):
         dest = stage / f"{name}.ndjson"
         with dest.open("w", encoding="utf-8", newline="\n") as out:
@@ -310,6 +352,7 @@ def write(export, stage):
         hashes[dest.name] = sha(dest)
     return {
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
+        "effect_counts": effect_counts,
         "rejection_reasons": dict(reasons), "input_association_errors": dict(association_errors),
         "artifacts_sha256": hashes,
         "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
@@ -320,22 +363,27 @@ def write(export, stage):
     }
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".interactions-")
+def extract(export, out, *, with_effects=False):
+    files = sorted(set(INPUTS) | set(effects.INPUTS)) if with_effects else INPUTS
+    return staged_output(export, out, files, lambda stage: write(export, stage, with_effects=with_effects),
+                         prefix=".interactions-")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--export-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--with-effects", action="store_true", help="also read GAS histories (requires --checkpoints)")
     args = parser.parse_args(argv)
     try:
-        receipt = extract(args.export_dir, args.out_dir)
+        receipt = extract(args.export_dir, args.out_dir, with_effects=args.with_effects)
     except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
         print(f"hold-interactions: {error}", file=sys.stderr)
         return 1
     for key in ("counts", "rejection_reasons", "input_association_errors"):
         print(json.dumps(receipt[key], sort_keys=True))
+    if args.with_effects:
+        print(json.dumps(receipt["effect_counts"], sort_keys=True))
     return int(bool(receipt["counts"]["rejected"] or receipt["input_association_errors"]))
 
 

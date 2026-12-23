@@ -11,6 +11,7 @@ from wire_fixtures import FIELD_SCHEMA, array, field_row, packed
 from wire_bits import WireError
 import hold_interactions as wire
 import extract_hold_interactions as tool
+import test_gameplay_effects as effects
 
 BUILD = "++Ares-Core+release-13.11"
 USER = "/Script/ShooterGame.InteractableUserComponent"
@@ -380,3 +381,72 @@ class Reports(TempDirTestCase):
         before = (dest / "receipt.json").read_bytes()
         self.assertNotEqual(run_cli(tool.main, "--export-dir", source, "--out-dir", dest)[0], 0)
         self.assertEqual((dest / "receipt.json").read_bytes(), before)
+
+
+class InteractionEffectTests(TempDirTestCase):
+    def source(self, *, actor=200, first=100, name="Default__Buff_InteractionFreeze_C", duplicate=False,
+               malformed=False, deleted=True):
+        root = self.tmp()
+        net = {**NET, 32: ("AresAbilitySystem", actor), 321: (name, 333), 333: ("Example", None)}
+        declared = {**NAMES, effects.GROUP: effects.DECLARED, effects.CNC: {1: effects.SCHEMA.active}}
+        changes = [(7, effects.fields().items())]
+        if duplicate:
+            changes.append((8, effects.fields().items()))
+        start = effects.native(effects.body(changes=changes), first)
+        start["actor_net_guid"] = actor
+        if malformed:
+            start["bit_count"] -= 1
+        rows = scenario()
+        rows.insert(12, start)
+        if deleted:
+            end = effects.native(effects.body(3, 2, changes=[], deleted=[7]), 2084)
+            end["actor_net_guid"] = actor
+            rows.insert(17, end)
+        source = emit(root, rows, declarations=declared, net=net)
+        snapshot = effects.generate(root, [])
+        for file in snapshot.glob("checkpoint_*.parquet"):
+            file.rename(source / file.name)
+        return source, root / "out"
+
+    def test_effect_history_stays_distinct_from_the_hold(self):
+        source, out = self.source()
+        result = tool.extract(source, out, with_effects=True)
+        self.assertIn("effects/receipt.json", result["artifacts_sha256"])
+        self.assertIn("checkpoint_fields.parquet", result["input_sha256_before"])
+        self.assertEqual(result["effect_counts"]["holds_with_observations"], 1)
+        hold, = read(out, "holds")
+        entry, = hold["interaction_effects"]
+        self.assertEqual((entry["history"]["first_row_ordinal"], entry["history"]["replication_id"]), (12, 7))
+        self.assertEqual((hold["end_ms"], entry["history"]["delete_time_ms"],
+                          entry["delete_minus_end_ms"]), (2100, 2084, -16))
+        self.assertEqual(read(out / "effects", "histories"), [entry["history"]])
+        plain = out.parent / "plain"
+        tool.extract(source, plain)
+        self.assertNotIn("interaction_effects", read(plain, "holds")[0])
+
+    def test_no_cross_actor_nearest_time_or_similarly_named_effect(self):
+        for kw in (dict(actor=400), dict(first=101), dict(name="Example_InteractionFreeze_C")):
+            source, out = self.source(**kw)
+            doc = tool.extract(source, out, with_effects=True)
+            self.assertEqual(doc["counts"]["rejected"], 0)
+            self.assertEqual(read(out, "holds")[0]["interaction_effects"], [])
+
+    def test_multiple_matches_keep_both_ids_and_absent_deletions(self):
+        source, out = self.source(duplicate=True, name="Default__BombInteractionBuff_C", deleted=False)
+        doc = tool.extract(source, out, with_effects=True)
+        self.assertEqual(doc["effect_counts"]["holds_with_multiple"], 1)
+        self.assertEqual(doc["effect_counts"]["same_end"], 0)
+        items = read(out, "holds")[0]["interaction_effects"]
+        self.assertEqual([x["history"]["replication_id"] for x in items], [7, 8])
+        self.assertEqual([x["delete_minus_end_ms"] for x in items], [None, None])
+
+    def test_nested_window_rejection_propagates_and_retains_original_bits(self):
+        source, out = self.source(malformed=True)
+        code, _, _ = run_cli(tool.main, "--export-dir", source, "--out-dir", out, "--with-effects")
+        self.assertEqual(code, 1)
+        doc = json.loads((out / "receipt.json").read_text())
+        self.assertEqual(doc["rejection_reasons"]["effect_window"], 1)
+        self.assertEqual(len(read(out, "holds")), 1)
+        rejected = read(out / "effects", "windows")[0]
+        self.assertIsNone(rejected["delta"])
+        self.assertEqual(bytes.fromhex(rejected["raw_bits_hex"]), effects.body().to_bytes()[0])
