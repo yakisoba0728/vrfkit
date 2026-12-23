@@ -76,15 +76,18 @@ class Roster:
 
     def observe(self, i, row):
         actor, key = row["actor_net_guid"], row["field_name"]
-        try:
-            value, status = self._value(row), "decoded"
-        except WireError as error:
-            value, status = None, str(error)
-        if key == "UniqueId":
-            sample = witness({**row, "raw_bits": None}, i, None)
-            sample["redacted"] = True
+        if (key != "UniqueId" and row["group_path"] in PLAYER_STATE_GROUPS
+                and row["handle"] == FIELDS["UniqueId"][0]):
+            # This slot is still an invalidation of the last account,
+            # even if a different name routed it into a reference reader.
+            self.history[actor, "UniqueId"].append((i, row["time_ms"], row["packet_id"], None))
+            value, status = None, "combat_identity_name"
         else:
-            sample = witness(row, i, value)
+            try:
+                value, status = self._value(row), "decoded"
+            except WireError as error:
+                value, status = None, str(error)
+        sample = witness(row, i, value)
         sample["status"] = status
         if key in COUNTERS:
             if value is not None:

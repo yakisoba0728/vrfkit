@@ -5,6 +5,7 @@ import struct
 import unittest
 
 import support  # Puts tools/ on sys.path.
+from effect_links import witness
 from movement_evidence import Actors
 from test_check_unique_ids import ONE, TWO, account
 from test_combat_reports import actor
@@ -72,6 +73,39 @@ AT = dict(time_ms=100, packet_id=12)
 
 
 class ActorTests(unittest.TestCase):
+    def test_misnamed_or_misrouted_account_windows_have_only_coordinates(self):
+        original = row(90, "UniqueId", TWO)
+        protected = {"BombPlayerState_C": (20, 23), "Swiftplay_EoRCredits_PlayerState_C": (20, 23),
+                     "BaseObserverPlayerState_C": (20, 23), "Comp_AbilityStatisticsReplicator_C": (2, 3),
+                     "Bomb_CombatReportComponent_C": (2, 4, 10, 11)}
+        for suffix, slots in protected.items():
+            changed = dict(original, field_name="Owner", group_path="/Game/Example." + suffix)
+            for h in slots:
+                item = witness(dict(changed, handle=h), 12, TWO)
+                self.assertEqual((item["physical_row_ordinal"], item["handle"], item["bit_count"]), (12, h, 408))
+                self.assertTrue(item["redacted"])
+                self.assertIsNone(item["raw_bits_hex"])
+                self.assertIsNone(item["value"])
+            for h in ({4, 8, 13} if suffix.startswith("Comp_") else {14}):
+                public = witness(dict(changed, handle=h, bit_count=8, raw_bits=b"\0"), 12, 0)
+                self.assertEqual((public["raw_bits_hex"], public["value"]), ("00", 0))
+        for field in ("UniqueId", "Subject", "AbilityCastsThisRound", "Rounds"):
+            item = witness(dict(original, group_path=None, field_name=field, handle=0), 12, TWO)
+            self.assertTrue(item["redacted"])
+            self.assertNotIn(TWO, repr(item))
+            self.assertNotIn(account(TWO).hex(), repr(item))
+        sample = witness(dict(original, field_name="Other", group_path=None, raw_bits=b"*", bit_count=8), 12, None)
+        self.assertEqual(sample["raw_bits_hex"], "2a")
+
+    def test_renamed_identity_cuts_an_earlier_binding(self):
+        for name in ("Renamed", "Owner", "SpawnedCharacter"):
+            idx, out = read(records() + [dict(row(90, "UniqueId", TWO), field_name=name)])
+            self.assertTrue(out[-1]["redacted"])
+            self.assertEqual(out[-1]["status"], "combat_identity_name")
+            self.assertIsNotNone(idx.resolve(TWO, AT, 11))
+            self.assertIsNone(idx.resolve(TWO, AT, 12))
+            self.assertIsNotNone(idx.resolve(ONE, AT, 12))
+
     def test_priors_only_redacted_in_both_forms(self):
         idx, out = read()
         self.assertEqual({r["status"] for r in out}, {"decoded"})
