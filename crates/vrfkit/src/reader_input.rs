@@ -355,7 +355,10 @@ impl FileChunks {
         } else {
             buf.truncate(size);
         }
-        self.file.read_exact(&mut buf[..size])?;
+        if let Err(error) = self.file.read_exact(&mut buf[..size]) {
+            buf.clear();
+            return Err(error.into());
+        }
         Ok(())
     }
 

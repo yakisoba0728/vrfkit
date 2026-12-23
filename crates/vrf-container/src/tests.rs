@@ -645,6 +645,20 @@ fn decompress_into_reuses_and_bounds_the_callers_buffer() {
     }
 }
 
+/// The uncompressed checkpoint form replaces a reused buffer instead of
+/// appending to it, and an error still leaves the buffer empty.
+#[cfg(feature = "checkpoint")]
+#[test]
+fn decompress_checkpoint_into_replaces_a_nonempty_buffer_when_uncompressed() {
+    let mut out = vec![9, 8, 7, 6];
+    let unread = decompress_checkpoint_into(&[1, 2, 3], false, false, &mut out).unwrap();
+    assert_eq!((unread, out.as_slice()), (0, &[1, 2, 3][..]));
+
+    let mut stale = vec![4, 5, 6];
+    assert!(decompress_checkpoint_into(&[1, 2, 3], false, true, &mut stale).is_err());
+    assert!(stale.is_empty(), "an error leaves nothing behind");
+}
+
 /// The boundary `inflate` runs the codec behind, driven by closures that are
 /// known to panic, so it stays tested whatever the codec does with a given
 /// stream: a `&str` or `String` panic becomes `OodleDecompression` carrying its

@@ -123,6 +123,7 @@ pub fn decompress_checkpoint_into(
     }
     if !compressed {
         // Every corpus replay is compressed: no framing guess could be checked.
+        out.clear();
         crate::oodle::shrink_retained(out);
         out.extend_from_slice(archive);
         return Ok(0);
