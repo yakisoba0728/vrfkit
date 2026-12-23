@@ -47,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import remove_tree, require_descendant  # noqa: E402
-from wire_bits import Bits, read_net_guids, read_parquet  # noqa: E402
+from wire_bits import Bits, column_values, read_net_guids, read_parquet  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -1322,51 +1322,6 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
     )
 
 
-def _dict_column_to_pylist(column, intern=None):
-    """A dictionary-encoded column as a list SHARING its string objects
-    (`to_pylist` for any other column): one str per row costs a hundred-odd
-    MB of duplicates and is 2.3x slower. `intern` (a dict) makes
-    the sharing hold across the batches of one window."""
-    arr = column.combine_chunks()
-    if not pa.types.is_dictionary(arr.type):
-        return column.to_pylist()
-    values = arr.dictionary.to_pylist()
-    if intern is not None:
-        values = [intern.setdefault(value, value) for value in values]
-    # A signed index leaves -1 free for nulls even on a full int8 dictionary.
-    indices = pc.fill_null(pc.cast(arr.indices, pa.int64()), -1)
-    return numpy.asarray(values + [None], dtype=object)[indices.to_numpy()].tolist()
-
-
-def _numeric_column_to_pylist(column):
-    """A numeric column with NO nulls as a Python list, via numpy (~14x
-    faster than `to_pylist`); numpy would widen a nullable integer column to
-    float64, see `_nullable_numeric_to_pylist`."""
-    return column.to_numpy(zero_copy_only=False).tolist()
-
-
-def _nullable_numeric_to_pylist(column):
-    """A nullable numeric column as a list of (value | None), equal to
-    `to_pylist` and ~3x faster: nulls are filled with a type-matched sentinel
-    so `to_numpy` keeps the type, then the validity mask puts None back."""
-    arr = column.combine_chunks()
-    n = len(arr)
-    if not arr.null_count:
-        return _numeric_column_to_pylist(arr)
-    if arr.null_count == n:
-        return [None] * n
-    t = arr.type
-    if pa.types.is_boolean(t):
-        fill = False
-    elif pa.types.is_floating(t):
-        fill = 0.0
-    else:
-        fill = 0
-    values = pc.fill_null(arr, fill).to_numpy(zero_copy_only=False).astype(object)
-    values[arr.is_null().to_numpy(zero_copy_only=False)] = None
-    return values.tolist()
-
-
 class _FieldColumns(NamedTuple):
     """fields.parquet as one sequence per column (row iteration is slow).
 
@@ -1499,11 +1454,11 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         else:
             if bit_count_nulls is None:
                 bit_count_nulls = list(bit_count)
-            bit_count_nulls.extend(_nullable_numeric_to_pylist(bits))
+            bit_count_nulls.extend(column_values(bits))
         for name in ("value_i64", "value_f64", "value_bool"):
-            lists[name] += _nullable_numeric_to_pylist(table.column(name))
+            lists[name] += column_values(table.column(name))
         for name in ("field_name", "value_str"):
-            lists[name] += _dict_column_to_pylist(table.column(name), intern)
+            lists[name] += column_values(table.column(name), intern)
         unresolved_flags += _string_flags(
             table.column("field_name"),
             lambda name: name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
@@ -1796,14 +1751,14 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
     table = read_parquet(export_dir / "events.parquet", columns=[
         "group", "time1", "time2", "word0", "word1", "payload_tag", "payload_name",
         "payload_seconds"])
-    groups = _dict_column_to_pylist(table.column("group"))
-    time1 = _numeric_column_to_pylist(table.column("time1"))
-    time2 = _numeric_column_to_pylist(table.column("time2"))
-    word0 = _nullable_numeric_to_pylist(table.column("word0"))
-    word1 = _nullable_numeric_to_pylist(table.column("word1"))
-    payload_tag = _nullable_numeric_to_pylist(table.column("payload_tag"))
+    groups = column_values(table.column("group"))
+    time1 = column_values(table.column("time1"))
+    time2 = column_values(table.column("time2"))
+    word0 = column_values(table.column("word0"))
+    word1 = column_values(table.column("word1"))
+    payload_tag = column_values(table.column("payload_tag"))
     payload_name = table.column("payload_name").to_pylist()
-    payload_seconds = _nullable_numeric_to_pylist(table.column("payload_seconds"))
+    payload_seconds = column_values(table.column("payload_seconds"))
     ordered, packet_keys = _packet_order(fields, batch_size=_FIELD_BATCH_ROWS, times=time1)
     entries = []
 

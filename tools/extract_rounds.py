@@ -36,7 +36,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli  # also imported from here by the other Parquet views
-from wire_bits import iter_selected, read_selected, text
+from wire_bits import iter_selected, read_selected, text, text_mask
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -111,9 +111,11 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
 
 
 def _mask(batch):
-    names = text(batch, "field_name")
-    return pc.or_(pc.or_(pc.is_in(names, value_set=_NAMES), pc.starts_with(names, PLANT_START)),
-                  pc.starts_with(names, "RoundResults["))
+    def selected(names):
+        return pc.or_(pc.or_(pc.is_in(names, value_set=_NAMES), pc.starts_with(names, PLANT_START)),
+                      pc.starts_with(names, "RoundResults["))
+
+    return text_mask(batch, "field_name", selected)
 
 
 def _vector(value):

@@ -13,7 +13,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli, sha256_file as sha
-from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text
+from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text_mask
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -98,7 +98,8 @@ def route_name(field):
 def selected_rows(path, columns):
     """Rows whose field name is `<route>.` for any route."""
     pattern = "^(?:" + "|".join(ROUTES) + r")\."
-    return iter_selected(path, columns, lambda b: pc.match_substring_regex(text(b, "field_name"), pattern))
+    return iter_selected(path, columns, lambda b: text_mask(
+        b, "field_name", lambda names: pc.match_substring_regex(names, pattern)))
 
 
 def array_layout(route, replay_build):

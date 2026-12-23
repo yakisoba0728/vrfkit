@@ -1,6 +1,7 @@
 """Bit and Parquet row readers shared by the research extractors."""
 from __future__ import annotations
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -197,7 +198,7 @@ def read_net_guids(export, *columns):
     physical row and nothing deduplicated: the callers differ on what a repeated
     GUID means."""
     table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns])
-    return table.column("net_guid").to_pylist(), [table.column(c).to_pylist() for c in columns]
+    return column_values(table.column("net_guid")), [column_values(table.column(c)) for c in columns]
 
 
 def load_net_guids(export, *columns):
@@ -215,6 +216,76 @@ def text(batch, name):
     return pc.cast(batch.column(name), pa.string())
 
 
+def _string_dictionary(column):
+    return (pa.types.is_dictionary(column.type)
+            and (pa.types.is_string(column.type.value_type)
+                 or pa.types.is_large_string(column.type.value_type)))
+
+
+def text_mask(batch, name, predicate):
+    """Evaluate a string predicate once per dictionary entry, then gather.
+
+    A null index never visits the dictionary. Apply the same predicate to
+    null explicitly, since equality, membership and Kleene combinations can
+    give different answers there.
+    """
+    column = batch.column(name)
+    if not _string_dictionary(column):
+        return predicate(text(batch, name))
+    matches = predicate(pc.cast(column.dictionary, pa.string()))
+    mask = matches.take(column.indices)
+    if column.indices.null_count:
+        missing = predicate(pa.nulls(1, type=pa.string()))[0]
+        if missing.is_valid:
+            mask = pc.if_else(column.indices.is_null(), missing, mask)
+    return mask
+
+
+def column_values(column, intern=None):
+    """As Arrow's to_pylist, sharing dictionary strings without a scalar per row.
+
+    An optional dict shares strings across separate calls, e.g. the batches
+    of a packet window. Process chunks separately as their dictionaries can
+    assign different indices to the same text.
+    """
+    if not len(column):
+        return []
+    if isinstance(column, pa.ChunkedArray):
+        if column.num_chunks == 1:
+            return column_values(column.chunk(0), intern)
+        result = []
+        for chunk in column.chunks:
+            result.extend(column_values(chunk, intern))
+        return result
+    if _string_dictionary(column):
+        indices, values = column.indices, column.dictionary
+        # A few hits can point into a large dictionary from the whole row
+        # group. Only materialize the selected strings, sharing repetitions.
+        if len(indices) < len(values):
+            used = indices.dictionary_encode()
+            values, indices = values.take(used.dictionary), used.indices
+        words = values.to_pylist()
+        if intern is not None:
+            words = [intern.setdefault(word, word) for word in words]
+        # The signed index leaves -1 free even for a full int8 dictionary.
+        lookup = np.asarray(words + [None], dtype=object)
+        ids = pc.fill_null(pc.cast(indices, pa.int64()), -1).to_numpy()
+        return lookup[ids].tolist()
+    if (pa.types.is_integer(column.type) or pa.types.is_boolean(column.type)
+            or column.type in (pa.float32(), pa.float64())):
+        if not column.null_count:
+            return column.to_numpy(zero_copy_only=False).tolist()
+        if column.null_count == len(column):
+            return [None] * len(column)
+        # Fill before conversion to preserve 64-bit integers exactly, then
+        # restore the validity mask in the Python object array.
+        fill = False if pa.types.is_boolean(column.type) else 0
+        values = pc.fill_null(column, fill).to_numpy(zero_copy_only=False).astype(object)
+        values[column.is_null().to_numpy(zero_copy_only=False)] = None
+        return values.tolist()
+    return column.to_pylist()
+
+
 def read_selected(path, columns, mask):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
@@ -224,7 +295,7 @@ def read_selected(path, columns, mask):
         for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
             hits = batch.filter(pc.fill_null(mask(batch), False))
             for name in columns:
-                out[name] += hits.column(name).to_pylist()
+                out[name] += column_values(hits.column(name))
     return out
 
 
@@ -280,6 +351,11 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None):
             for batch in source.iter_batches(batch_size=65536, columns=columns,
                                              use_threads=False, **options):
                 positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
-                for at, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
-                    yield ordinal + at, row
+                if len(positions):
+                    hits = batch.take(positions)
+                    names = hits.schema.names
+                    values = [column_values(column) for column in hits.columns]
+                    rows = zip(*values, strict=True)
+                    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
+                        yield ordinal + at, dict(zip(names, row, strict=True))
                 ordinal += batch.num_rows

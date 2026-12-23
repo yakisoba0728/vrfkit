@@ -465,6 +465,52 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(wire.text(batch, "n").to_pylist(), ["a", "b", "a"])
         self.assertEqual(wire.text(batch, "n").type, pa.string())
 
+    def test_text_predicates_distinguish_null_indices_from_null_words(self):
+        words = pa.array(["alpha", "beta", None])
+        indices = pa.array([None, 2, 1, 0] * 20, pa.int8())
+        names = pa.DictionaryArray.from_arrays(indices, words)
+        for column in (names, pa.array(names.to_pylist())):
+            batch = pa.record_batch([column], names=["n"])
+            for predicate in (
+                lambda a: wire.pc.starts_with(a, "a"),
+                lambda a: wire.pc.is_in(a, value_set=pa.array(["alpha"])),
+                lambda a: wire.pc.is_in(a, value_set=pa.array(["alpha", None])),
+            ):
+                calls = []
+
+                def observed(values):
+                    calls.append(len(values))
+                    return predicate(values)
+
+                actual = wire.text_mask(batch, "n", observed)
+                self.assertEqual(actual.to_pylist(), predicate(wire.text(batch, "n")).to_pylist())
+                self.assertEqual(calls, [3, 1] if column is names else [80])
+
+    def test_selected_strings_use_local_dictionary_indices_even_after_slicing(self):
+        for kind in (pa.string(), pa.large_string()):
+            words = pa.array([f"value-{n}" for n in range(128)], kind)
+            chunks = [pa.DictionaryArray.from_arrays(
+                pa.array([1, 127, None, 0, 127, 3], pa.int8()), values).slice(1, 4)
+                      for values in (words, words.take(pa.array(list(reversed(range(128))))))]
+            data = pa.chunked_array(chunks)
+            result = wire.column_values(data, intern={})
+            self.assertEqual(result, data.to_pylist())
+            self.assertIs(result[0], result[-2])
+            self.assertIs(result[2], result[-1])
+
+    def test_selected_nullable_numbers_keep_width_sign_and_validity(self):
+        for kind, values in (
+            (pa.int64(), [-(2**63), None, 2**63 - 1]),
+            (pa.uint64(), [2**64 - 1, None, 2**53 + 1]),
+            (pa.float32(), [1.125, None, -0.0]),
+            (pa.bool_(), [True, False, None]),
+        ):
+            with self.subTest(kind=kind):
+                column = pa.array([None, *values, None], kind).slice(1, 3)
+                result = wire.column_values(column)
+                self.assertEqual(repr(result), repr(column.to_pylist()))
+                self.assertEqual(wire.column_values(pa.nulls(3, kind)), [None] * 3)
+
 
 if __name__ == "__main__":
     unittest.main()
