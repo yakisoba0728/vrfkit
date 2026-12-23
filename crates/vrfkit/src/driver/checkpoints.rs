@@ -142,19 +142,12 @@ pub(super) fn run<W: Write + Send + 'static>(
     chunks: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), CliError>) -> Result<(), CliError>,
 ) -> Result<CheckpointPass, CliError> {
     let mut out = CheckpointPass::default();
-    // One decompressed snapshot and one field-row batch at a time, in buffers
-    // every snapshot reuses.
-    let mut scratch = Scratch::default();
+    // Reuse one decompression buffer. Field rows acquire their checkpoint
+    // identity directly as they enter the writer's batch.
+    let mut scratch = Vec::new();
     chunks(&mut |payload| process_chunk(payload, replay, &mut writers, &mut out, &mut scratch))?;
     writers.finish()?;
     Ok(out)
-}
-
-/// Buffers [`process_chunk`] reuses from one snapshot to the next.
-#[derive(Default)]
-struct Scratch {
-    plain: Vec<u8>,
-    field_records: Vec<CheckpointFieldRecord>,
 }
 
 /// Decode one Checkpoint chunk and write its rows.
@@ -163,15 +156,11 @@ fn process_chunk<W: Write + Send>(
     replay: &Replay<'_>,
     writers: &mut CheckpointWriters<W>,
     out: &mut CheckpointPass,
-    scratch: &mut Scratch,
+    plain: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     let CheckpointPass { stats, partials } = out;
     let checkpoint_index = u32::try_from(stats.chunks)
         .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
-    let Scratch {
-        plain,
-        field_records,
-    } = scratch;
     let decoded = decode_checkpoint(
         payload,
         replay,
@@ -194,13 +183,12 @@ fn process_chunk<W: Write + Send>(
                     writers
                         .blocks
                         .push_batch(buffers.checkpoint_blocks.drain(..))?;
-                    field_records.extend(buffers.fields.drain(..).map(|field| {
-                        CheckpointFieldRecord {
+                    writers
+                        .fields
+                        .extend(buffers.fields.drain(..).map(|field| CheckpointFieldRecord {
                             checkpoint: metadata.identity.clone(),
                             field,
-                        }
-                    }));
-                    writers.fields.append(field_records)?;
+                        }))?;
                     writers
                         .actors
                         .push_batch(buffers.actors.drain(..).map(|actor| {
