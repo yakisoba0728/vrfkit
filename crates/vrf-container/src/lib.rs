@@ -10,6 +10,8 @@
 //! where the chunk stream resumes; [`ChunkIterator`] walks it lazily from there.
 //! [`decompress_replay_data_with_trailing`] inflates a ReplayData chunk, and
 //! `parse_event_chunk` and `parse_checkpoint_chunk` read the other two kinds.
+//! [`read_replay_data`] accepts a bounded payload length and streams the
+//! archive from an I/O source with the same framing and unread-byte checks.
 //!
 //! # Cargo features
 //!
@@ -41,13 +43,13 @@ mod checkpoint;
 mod event;
 
 pub use chunk::{ChunkIterator, ChunkType, RawChunk};
-pub use error::ContainerError;
+pub use error::{ContainerError, ContainerReadError};
 pub use header::{ReplayHeader, ReplayVersion};
 pub use info::ReplayInfo;
 pub use limits::MAX_ENCODED_CHUNK_SIZE;
 pub use oodle::{
     ReplayDataMeta, decompress_replay_data, decompress_replay_data_into,
-    decompress_replay_data_with_trailing, parse_replay_data_meta,
+    decompress_replay_data_with_trailing, parse_replay_data_meta, read_replay_data,
 };
 pub use preamble::{Preamble, PreambleReadError, parse_preamble, read_preamble};
 

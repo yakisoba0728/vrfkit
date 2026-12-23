@@ -36,13 +36,25 @@ python tools/benchmark_resources.py \
 The example paths are placeholders. Windows accepts native executable and
 directory paths, including an `.exe` suffix. Omit `--checkpoints` to compare
 main-pass exports; both executables always receive the same mode. Both modes
-should be measured when the changed code affects checkpoint work.
+should be measured when the changed code affects checkpoint work. Add
+`--low-resource` to either comparison to run both exporters serially.
+The report records both flags in `configuration`. The same equivalence
+checks apply to the serial and threaded runs.
 
 Each round runs both executables sequentially. Order alternates baseline /
 candidate, then candidate / baseline, to reduce systematic order effects.
 Warmup pairs use the same alternation and undergo the same output checks, but
 their measurements are excluded from statistics. Five measured pairs are the
-default; more repetitions are useful when dispersion is large.
+default; more repetitions are useful when dispersion is large. The private
+run directories use equal-length names such as `sample-000-base` and
+`sample-000-test`. Different output path lengths can change allocation sizes
+enough to skew peak RSS even when both slots run the same executable.
+
+For example, running `b851b1aa` in both slots on `02d4d478` with
+`--low-resource --checkpoints` on Linux gave a 6.1% paired RSS gap
+when the directory names differed by one byte. With equal-length names
+the gap fell below 0.1%. Each control used one warmup and three measured
+pairs. A same-binary control can help interpret small differences.
 
 Run the comparison without other builds, tests or parser jobs on the same
 machine. Filesystem cache state is not reset: this is a warmed comparison, not
@@ -56,6 +68,8 @@ noise or make runs on different hosts comparable.
 |---|---|---|
 | 0.8.2 vs `v0.8.1` | `validate` -15.0%, `export` -12.6%, `export --checkpoints` -13.4% wall | [0.8.2 pass](PERFORMANCE_NOTES.md#tier-1-hot-path-pass-and-rejected-experiments-082) |
 | 0.9.0 vs `v0.8.2` | `validate` -3.4%, `export` -3.9% (RSS -6.6%), `export --checkpoints` -4.0% (RSS -8.4%), `export --checkpoints --low-resource` RSS -24.8% | [0.9.0 pass](PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass) |
+| After PR 104, shared Linux host | Against `b851b1aa`, `validate` CPU -22.9%, `export` CPU -3.0% and RSS -10.6%, `export --checkpoints` CPU -7.9% and RSS -8.4%, serial checkpoint CPU -5.6% and RSS -7.3% | [Same-overlay measurements](PERFORMANCE_NOTES.md#shared-linux-measurements-after-pr-104) |
+| Checkpoint export, bundle and two JSONL tables on the shared Linux host | Against `b851b1aa`, total CPU -51.5% and peak RSS -54.5% on `02d4d478` | [Sequential measurements](PERFORMANCE_NOTES.md#sequential-export-and-conversion) |
 | Quiet Linux Xeon (`v0.8.1`..`0c9bc6c`) | `02d4d478` `v0.8.1->v0.9.0`: `validate` -13.5% (RSS +9.9%), `export` -14.8%, `export --checkpoints` -21.1% wall, `--low-resource --checkpoints` RSS -17.9%; post-0.9.0 additive work (`0c9bc6c` vs `v0.9.0`): `validate` -0.6%, `export` -3.8%, `export --checkpoints` +8.8% wall (CPU +1.8%, RSS -0.6 MiB), `--low-resource --checkpoints` RSS +1.9 MiB (+3.6%) | [Linux Xeon pass](PERFORMANCE_NOTES.md#quiet-linux-measurements-64-core-xeon) |
 
 The exact-output gate below compares two executables that must write the same

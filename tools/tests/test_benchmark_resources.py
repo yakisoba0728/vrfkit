@@ -290,15 +290,16 @@ class MainTests(TempDirTestCase):
         self.replay = self.root / "private-replay-marker.vrf"
         self.replay.write_bytes(b"replay")
 
-    def executable(self, name, mutation=""):
+    def executable(self, name, mutation="", *, checkpoints=False):
         script = self.root / (name + ".py")
+        tables = bench.MAIN_TABLES + (bench.CHECKPOINT_TABLES if checkpoints else ())
         script.write_text(
             "import json, pathlib, sys\n"
             "out=pathlib.Path(sys.argv[sys.argv.index('--out')+1]); out.mkdir()\n"
-            f"manifest={valid_manifest()!r}\n"
-            f"tables={bench.MAIN_TABLES!r}\n"
+            f"manifest={valid_manifest(checkpoints)!r}\n"
+            f"tables={tables!r}\n"
             "for table in tables: (out/(table+'.parquet')).write_bytes(b'PAR1syntheticPAR1')\n"
-            f"text={valid_log()!r}\n" + mutation + "\n"
+            f"text={valid_log(checkpoints)!r}\n" + mutation + "\n"
             "(out/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')\n"
             "print(text)\n", encoding="utf-8")
         return script
@@ -319,8 +320,11 @@ class MainTests(TempDirTestCase):
         return result, json.loads(output.read_text(encoding="utf-8")), stdout.getvalue()
 
     def test_complete_run_is_paired_private_and_preserves_input(self):
-        result, report, stdout = self.run_benchmark(self.executable("baseline"), self.executable("candidate"))
+        check = "assert '--low-resource' not in sys.argv"
+        result, report, stdout = self.run_benchmark(self.executable("baseline", check),
+                                                    self.executable("candidate", check))
         self.assertEqual(result, 0, stdout)
+        self.assertFalse(report["configuration"]["low_resource"])
         self.assertTrue(report["equivalent"])
         self.assertEqual(report["status"], "completed")
         self.assertEqual(len(report["samples"]), 6)
@@ -330,7 +334,25 @@ class MainTests(TempDirTestCase):
         combined = json.dumps(report) + stdout
         for marker in (str(self.root), "private-replay-marker", "private-player-marker"):
             self.assertNotIn(marker, combined)
-        self.assertFalse(list((self.root / "private-work").glob("*/export")))
+        work = self.root / "private-work"
+        self.assertFalse(list(work.glob("*/export")))
+        requests = [json.loads(p.read_text(encoding="utf-8"))["command"]
+                    for p in work.glob("*/request.json")]
+        self.assertEqual(len(requests), 6)
+        outputs = {cmd[cmd.index("--out") + 1] for cmd in requests}
+        self.assertEqual(len(outputs), 6)
+        self.assertEqual(len({len(path) for path in outputs}), 1)
+
+    def test_low_resource_applies_to_both_exporters_including_warmups(self):
+        check = "assert sys.argv.count('--low-resource') == sys.argv.count('--checkpoints') == 1"
+        result, report, stdout = self.run_benchmark(
+            self.executable("baseline", check, checkpoints=True),
+            self.executable("candidate", check, checkpoints=True),
+            extra=["--low-resource", "--checkpoints"])
+        self.assertEqual(result, 0, stdout)
+        self.assertTrue(report["configuration"]["low_resource"])
+        self.assertTrue(report["configuration"]["checkpoints"])
+        self.assertEqual(len(report["reference_output"]["tables"]), 13)
 
     def test_changed_raw_output_invalidates_even_equal_counters(self):
         mutation = "(out/'fields.parquet').write_bytes(b'PAR1MUTATION!PAR1')"
@@ -370,7 +392,7 @@ class MainTests(TempDirTestCase):
                       ["--timeout", "0"], ["--output", str(self.replay)],
                       ["--output", str(self.root / "private-work" / "report.json")],
                       ["--output", str(self.root / "new-root"), "--work-dir", str(self.root / "new-root" / "private")],
-                      ["--output", str(self.root / "private-work" / "warmup-000-baseline" / "request.json")]):
+                      ["--output", str(self.root / "private-work" / "warmup-000-base" / "request.json")]):
             with self.subTest(extra=extra), mock.patch.object(bench, "run_worker") as run, contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as exc:
                     bench.main([*common, *extra])

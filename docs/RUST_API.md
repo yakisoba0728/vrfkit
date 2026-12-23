@@ -68,9 +68,11 @@ cargo +1.86.0 run --release -p vrfkit --no-default-features --example stream_rep
 ```
 
 `read_path` opens the file read-only and reads it one container chunk at a
-time. It retains a reusable encoded-chunk buffer (a body is capped at
-`vrf_container::MAX_ENCODED_CHUNK_SIZE`, 256 MiB, reserved fallibly), the
-current decompressed chunk and at most one prepared chunk ahead. Checkpoint, repeated Header and
+time. `vrf_container::read_replay_data` streams the declared archive into
+the decoder. The Reader keeps the current decompressed chunk and at most
+one prepared chunk ahead. Event bodies use a reusable buffer. The 256 MiB
+`vrf_container::MAX_ENCODED_CHUNK_SIZE` cap applies to ReplayData and all
+other chunk bodies read by this walk. Checkpoint, repeated Header and
 unknown payloads are range-checked before seeking past them. Checkpoints are
 counted as skipped by default. `read_path_with_options` can explicitly enable
 snapshot callbacks, as described below. Metadata parsing buffers the format's
@@ -82,10 +84,10 @@ callback ordering and quality counters. The CLI commands (`inspect`, `validate`,
 input source; `export --checkpoints` adds an independent checkpoint cursor. See
 [CLI file input](CLI_INPUT_STREAMING.md).
 
-File-input memory scales with the largest encoded chunk, current and prefetched
-decoded chunks, metadata and parser state, rather than total file size.
-An individual Event payload and Header payload are still buffered in full;
-there is no new fixed total-memory guarantee. The consumer controls how much
+File-input memory scales with buffered Event and optional Checkpoint bodies,
+current and prefetched decoded chunks, metadata and parser state.
+An individual Event payload and Header payload are still buffered in full.
+There is no fixed total-memory guarantee. The consumer controls how much
 output it retains. The file path requires seeking. An arbitrary `Read` source
 can instead use the explicitly capped whole-input mode described below.
 
@@ -467,9 +469,15 @@ consumers. For output differences, read the [changelog](../CHANGELOG.md).
 
 ## Additions after 0.9.0
 
-Additive only; nothing above moves.
+Existing callers can keep using the owning decoders and the row-at-a-time
+writer. The lower-level alternatives below allow a caller to lend storage
+or check values it has no reason to retain.
 
 | Crate | Addition |
 |---|---|
+| `vrf-bitio` | `BitReader::read_packed_field_header` returns a zero-based handle and payload width, or `None` at the terminator. The caller still checks the payload bounds. |
+| `vrf-container` | `read_replay_data` reads a size-checked chunk from a reader and returns plaintext and the unused byte count. The caller checks the file extent first. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
+| `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
+| `vrf-export` | `TableWriter::push_buffer` consumes the rows of a mutable vector in order, leaving its allocation available to the caller on success. It preserves the batch and byte limits of `push_batch`. |
 | `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
 | `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

@@ -67,6 +67,14 @@ class EventsFixture(TempDirTestCase):
 
 
 class FramingTests(EventsFixture):
+    def test_every_one_byte_length_keeps_the_highest_bit_of_its_padded_payload(self):
+        for n in range(5, 128):
+            width = ((n + 15) // 8) * 8 - 5
+            tag, flag = n % 16, n % 2
+            payload = (1 << (width - 1)) | 5
+            self.assertEqual(events.decode_window(*window(n, tag, flag, payload)),
+                             (n, tag, flag, width, payload))
+
     def test_a_window_is_n_then_exactly_the_rounded_up_bit_count(self):
         for n, remaining in ((41, 56), (8, 16), (9, 24), (40, 48), (5, 16)):
             with self.subTest(n=n):
@@ -410,6 +418,15 @@ class CliTests(EventsFixture):
         document = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(len(document["events"]), 3)
         self.assertIs(document["include_events"], True)
+
+    def test_cli_preserves_the_all_events_document_across_batches(self):
+        self.write([row for i in range(127) for row in call(1000 + i, i + 1, 256, seq_event(i))])
+        expected = events.build(self.export, include_events=True)
+        self.assertEqual([row["sequence"] for row in expected["events"]], list(range(127)))
+        out = self.root / "input_events.json"
+        code, _, err = run_cli(events.main, "--export", self.export, "--out", out, "--include-events")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.read_bytes(), (json.dumps(expected) + "\n").encode())
 
     def test_a_missing_manifest_fails_loudly(self):
         self.write(self.rows())

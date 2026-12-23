@@ -339,6 +339,8 @@ def benchmark(argv=None) -> int:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--checkpoints", action="store_true")
+    parser.add_argument("--low-resource", action="store_true",
+                        help="run both exporters in serial mode, with or without checkpoints")
     parser.add_argument("--keep-exports", action="store_true", help="retain private Parquet and manifests for independent checks")
     args = parser.parse_args(argv)
     if args.warmups < 0 or args.repeats < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -363,7 +365,8 @@ def benchmark(argv=None) -> int:
                         "machine": platform.machine(), "python": platform.python_version(),
                         "logical_cpu_count": os.cpu_count()},
         "configuration": {"warmup_pairs": args.warmups, "measured_pairs": args.repeats,
-                          "checkpoints": args.checkpoints, "timeout_seconds": args.timeout},
+                          "checkpoints": args.checkpoints, "low_resource": args.low_resource,
+                          "timeout_seconds": args.timeout},
         "equivalence_scope": "exact Parquet bytes, all nonvolatile manifest values and required summary counters",
         "unmeasured": ["allocation_count", "allocated_bytes", "io_time_seconds", "independent_semantic_correctness"],
         "resource_scope": ("CPU and peak working set of the launched process only, so a launcher stub hides its child; descendants and block I/O are unmeasured"
@@ -373,12 +376,18 @@ def benchmark(argv=None) -> int:
     }
     expected = None
     for phase, number, variant in plan(args.warmups, args.repeats):
-        directory = args.work_dir / f"{phase}-{number:03d}-{variant}"
+        # One extra byte in an output path can change allocator behavior
+        # enough to shift peak RSS even on two runs of the same executable.
+        stage = "warmup" if phase == "warmup" else "sample"
+        tag = "base" if variant == "baseline" else "test"
+        directory = args.work_dir / f"{stage}-{number:03d}-{tag}"
         directory.mkdir(mode=0o700)
         export = directory / "export"
         command = [str(paths[variant]), "export", str(paths["input"]), "--out", str(export)]
         if args.checkpoints:
             command.append("--checkpoints")
+        if args.low_resource:
+            command.append("--low-resource")
         sample = {"phase": phase, "round": number, "variant": variant, "valid": False,
                   "measurements": {}}
         try:

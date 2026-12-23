@@ -1,0 +1,51 @@
+"""JSON number tokens shared by the two streaming writers."""
+
+from __future__ import annotations
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+
+# Below 2**24 all float32 integers are exact. Outside this positional band
+# the encoders can disagree on exponent notation. Compare in float64 because
+# the nearest float32 to 1e-4 lies just below it.
+EXACT_INT_LIMIT = 1 << 24
+POSITIONAL_BAND = (1e-4, 1e6)
+
+
+def float32_tokens(column, encode, *, shorten=None, text_type=pa.string()):
+    """Return JSON texts and nullable indices, encoding each bit pattern once.
+
+    The generic JSONL writer and bundle angles widen to Python floats. Bundle
+    positions and velocities instead use the shortest decimal that round-trips
+    through float32, with integral results written as integers. Both contracts
+    agree with Arrow's shortest positional text in the band below, at their
+    respective precisions. Route exceptional values through the caller's own
+    encoder, including both zeros and all potentially exponential spellings.
+    """
+    encoded = column.view(pa.uint32()).dictionary_encode()
+    distinct = encoded.dictionary.view(pa.float32())
+    values = distinct.to_numpy()
+    # Inspect signaling NaNs without triggering a conversion warning. They
+    # go through the caller's non-finite policy along with quiet NaNs.
+    with np.errstate(invalid="ignore"):
+        magnitude = np.abs(values.astype(np.float64))
+        integral = np.isfinite(values) & (values == np.trunc(values))
+    low, high = POSITIONAL_BAND
+    direct = ~integral & (magnitude >= low) & (magnitude < high)
+    if shorten is None:
+        # Python preserves ".0" on widened integral values.
+        distinct = pc.cast(distinct, pa.float64())
+    else:
+        # Arrow writes negative zero as "-0". Shortening gives "0".
+        direct |= integral & (magnitude > 0) & (magnitude < EXACT_INT_LIMIT)
+    texts = pc.cast(distinct, text_type)
+    if not direct.all():
+        fallback = ~direct
+        remaining = values[fallback].tolist()
+        if shorten is not None:
+            remaining = map(shorten, remaining)
+        replacements = pa.array(list(map(encode, remaining)), type=text_type)
+        texts = pc.replace_with_mask(texts, pa.array(fallback), replacements)
+    return texts, encoded.indices

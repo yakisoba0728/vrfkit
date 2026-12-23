@@ -12,14 +12,7 @@ use crate::limits::{
 
 use std::io::{Read, Seek, SeekFrom};
 
-/// An I/O failure or the unchanged structural error from parsing a preamble.
-#[derive(Debug, thiserror::Error)]
-pub enum PreambleReadError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Container(#[from] ContainerError),
-}
+pub use crate::error::ContainerReadError as PreambleReadError;
 
 /// The parsed info and header, and where the chunk stream resumes.
 #[derive(Debug)]

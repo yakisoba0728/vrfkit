@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -250,6 +251,66 @@ class JsonStreamingTests(TempDirTestCase):
         with mock.patch.object(atomic_io, "JSON_CHUNK_ELEMENTS", 5):
             self.assertGreater(len(list(atomic_io.json_pieces(doc, indent=2))), 20)
         self.assertEqual(len(list(atomic_io.json_pieces(doc, indent=2))), 1)
+
+    def test_spooled_arrays_keep_exact_json_across_batches_and_nested_splits(self):
+        export = self.tmp()
+        target = export / "result.json"
+        rows = [{"text": "a\n\"\\\u00e9", "v": i} for i in range(113)]
+        rows.insert(35, {"nested": list(range(5000))})
+        rows.append({"text": "\u00e9" * (1 << 20)})
+        expected = {"rows": rows, "empty": [], "count": len(rows)}
+
+        def extract(_, *, array):
+            items = array()
+            for row in rows:
+                items.append(row)
+            return {"rows": items, "empty": array(), "count": len(items)}
+
+        for options in (dict(indent=2, sort_keys=True),
+                        dict(indent=None, ensure_ascii=False),
+                        dict(indent="\t", separators=(", ", ": "), ensure_ascii=False)):
+            with self.subTest(options=options):
+                def cli(argv):
+                    return atomic_io.run_json_cli("", extract, lambda d, o: [], argv,
+                                                  spool_arrays=True, **options)
+
+                code, _, error = run_cli(cli, "--export", export, "--out", target)
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(target.read_bytes(), (json.dumps(expected, **options) + "\n").encode())
+
+    def test_spool_errors_close_the_temporary_and_keep_the_previous_file(self):
+        export = self.tmp()
+        target = export / "result.json"
+        target.write_bytes(b"original")
+
+        class Full(io.StringIO):
+            def write(self, text):
+                raise OSError("simulated full disk")
+
+        for stage in ("write", "extract", "encode"):
+            with self.subTest(stage=stage):
+                stream = Full() if stage == "write" else io.StringIO()
+
+                def extract(_, *, array):
+                    rows = array()
+                    for i in range(17):
+                        rows.append(i)
+                    if stage == "extract":
+                        raise ValueError("changed input")
+                    rows.append(float("nan"))
+                    return {"rows": rows}
+
+                def cli(argv):
+                    return atomic_io.run_json_cli("", extract, lambda d, o: [], argv,
+                                                  spool_arrays=True, indent=2, allow_nan=False)
+
+                with mock.patch.object(atomic_io.tempfile, "SpooledTemporaryFile", return_value=stream):
+                    code, _, error = run_cli(cli, "--export", export, "--out", target)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED", error)
+                self.assertTrue(stream.closed)
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(list(export.iterdir()), [target])
 
     def test_the_file_is_the_dumps_bytes_with_lf_and_a_final_newline(self):
         path = self.tmp() / "doc.json"
