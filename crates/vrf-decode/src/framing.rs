@@ -78,10 +78,9 @@ pub(crate) fn read_element_index(
 pub(crate) fn read_field_header(
     reader: &mut BitReader<'_>,
 ) -> Result<Option<(u32, u32)>, FramingError> {
-    let Some(handle) = reader.read_int_packed()?.checked_sub(1) else {
+    let Some((handle, bits)) = reader.read_packed_field_header()? else {
         return Ok(None);
     };
-    let bits = reader.read_int_packed()?;
     let remaining = reader.bits_remaining();
     if bits > MAX_FIELD_PAYLOAD_BITS || u64::from(bits) > remaining {
         return Err(FramingError::PayloadTooLarge { bits, remaining });

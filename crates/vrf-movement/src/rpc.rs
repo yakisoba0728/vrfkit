@@ -11,6 +11,9 @@ use crate::types::{MovementContext, MovementMove, MovementMoveRaw, MovementWire,
 /// Maximum number of character updates in a single RPC batch.
 const MAX_REMOTE_CHARACTER_UPDATES: u32 = 256;
 
+const INPUT_MAGIC: u8 = 0xA3;
+const DISCREPANCY_MAGIC: u8 = 0xA4;
+
 /// Property handles, `pub(crate)` so the tests build payloads from the same numbers.
 pub(crate) const REMOTE_CHARACTER_UPDATES_HANDLE: u32 = 1;
 pub(crate) const SHOOTER_CHARACTER_NET_GUID_HANDLE: u32 = 2;
@@ -70,12 +73,9 @@ fn decode_rpc<const RAW: bool>(
 
     let mut array_ordinal = 0;
     while !reader.at_end() {
-        let encoded_handle = reader.read_int_packed()?;
-        if encoded_handle == 0 {
+        let Some((handle, payload_bits)) = reader.read_packed_field_header()? else {
             break;
-        }
-        let handle = encoded_handle - 1;
-        let payload_bits = reader.read_int_packed()?;
+        };
 
         if handle != REMOTE_CHARACTER_UPDATES_HANDLE {
             reader.skip_bits(u64::from(payload_bits))?;
@@ -94,6 +94,27 @@ fn decode_rpc<const RAW: bool>(
     }
 
     Ok(result)
+}
+
+/// The common update prefix fits in one unaligned load: a one-byte array
+/// index, one-byte GUID handle, one-byte bit count and the u32 GUID itself.
+/// A terminator, a long IntPacked or a different leading field leaves the
+/// cursor untouched for the ordinary field loop, including its error paths.
+#[inline]
+pub(crate) fn update_prefix(reader: &mut BitReader<'_>, capacity: u32) -> Option<(u32, u32)> {
+    const GUID_HEADER: u16 = u16::from_le_bytes([
+        ((SHOOTER_CHARACTER_NET_GUID_HANDLE + 1) << 1) as u8,
+        32 << 1,
+    ]);
+    let mut probe = reader.clone();
+    let bits = probe.read_bits(56).ok()?;
+    let first = bits as u8;
+    let index = u32::from(first >> 1);
+    if index == 0 || index > capacity || first & 1 != 0 || (bits >> 8) as u16 != GUID_HEADER {
+        return None;
+    }
+    *reader = probe;
+    Some((index, (bits >> 24) as u32))
 }
 
 fn decode_updates_array<const RAW: bool>(
@@ -116,7 +137,10 @@ fn decode_updates_array<const RAW: bool>(
             result.error_count += 1;
             break;
         }
-        let encoded_index = reader.read_int_packed()?;
+        let (encoded_index, shooter_guid) = match update_prefix(reader, update_count) {
+            Some((index, guid)) => (index, Some(guid)),
+            None => (reader.read_int_packed()?, None),
+        };
         if encoded_index == 0 {
             // Only a trailing 8-bit IntPacked may follow (never seen); any
             // other remainder is lost updates or a drifted cursor.
@@ -139,7 +163,7 @@ fn decode_updates_array<const RAW: bool>(
             move_index: 0,
         };
         if encoded_index > update_count
-            || decode_single_update::<RAW>(reader, context, result, emit).is_err()
+            || decode_single_update::<RAW>(reader, shooter_guid, context, result, emit).is_err()
         {
             result.error_count += 1;
             break;
@@ -152,18 +176,15 @@ fn decode_updates_array<const RAW: bool>(
 
 fn decode_single_update<const RAW: bool>(
     reader: &mut BitReader<'_>,
+    mut shooter_guid: Option<u32>,
     mut context: MovementContext,
     result: &mut RpcDecodeResult,
     emit: &mut impl FnMut(MovementMove, MovementWire, MovementContext),
 ) -> Result<(), MovementError> {
-    let mut shooter_guid: Option<u32> = None;
     while !reader.at_end() {
-        let encoded_handle = reader.read_int_packed()?;
-        if encoded_handle == 0 {
+        let Some((handle, payload_bits)) = reader.read_packed_field_header()? else {
             break;
-        }
-        let handle = encoded_handle - 1;
-        let payload_bits = reader.read_int_packed()?;
+        };
 
         match handle {
             SHOOTER_CHARACTER_NET_GUID_HANDLE => {
@@ -265,6 +286,20 @@ fn decode_component_data_stream<const RAW: bool>(
 
     let mut components = payload.sub_reader(payload_bits - u64::from(unused_bits))?;
     parse_movement_section::<RAW>(&mut components, shooter_guid, result, emit)?;
+    // Exact empty input and discrepancy components occupy the last 32 bits.
+    // Check all bits, including the absolute boundary. On any discrepancy
+    // leave the reader alone so the ordinary checks report the precise loss.
+    if components.bits_remaining() == 32 {
+        let footer = components.clone().read_u32()?;
+        let headers = u16::from_le_bytes([INPUT_MAGIC, DISCREPANCY_MAGIC]);
+        if u64::from(footer as u16) == components.position() + 24
+            && (footer >> 16) as u16 == headers
+        {
+            result.component_input_headers += 1;
+            result.component_discrepancy_headers += 1;
+            return Ok(());
+        }
+    }
     let end_bit = components.read_u16()?;
     let minimum = components.position() + 8;
     if u64::from(end_bit) < minimum || u64::from(end_bit) > components.len_bits() {
@@ -275,11 +310,11 @@ fn decode_component_data_stream<const RAW: bool>(
         });
     }
     let mut input = components.sub_reader(u64::from(end_bit) - components.position())?;
-    read_component_header(&mut input, 0xA3, "input")?;
+    read_component_header(&mut input, INPUT_MAGIC, "input")?;
     result.component_input_headers += 1;
     require_component_end(&input, "input")?;
     if !components.at_end() {
-        read_component_header(&mut components, 0xA4, "discrepancy")?;
+        read_component_header(&mut components, DISCREPANCY_MAGIC, "discrepancy")?;
         result.component_discrepancy_headers += 1;
     }
     require_component_end(&components, "discrepancy")?;

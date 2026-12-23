@@ -317,16 +317,13 @@ fn walk_fields(
             }
             return false;
         }
-        let Ok(encoded_handle) = reader.read_int_packed() else {
-            stats.errors += 1;
-            return false;
-        };
-        if encoded_handle == 0 {
-            return true;
-        }
-        let Ok(payload_bits) = reader.read_int_packed() else {
-            stats.errors += 1;
-            return false;
+        let (handle, payload_bits) = match reader.read_packed_field_header() {
+            Ok(Some(header)) => header,
+            Ok(None) => return true,
+            Err(_) => {
+                stats.errors += 1;
+                return false;
+            }
         };
         // Fails only on a payload past the stream: the lost leaves are an
         // error. `sub_reader` advances the parent past the whole window.
@@ -335,7 +332,7 @@ fn walk_fields(
             reader.skip_remaining();
             return false;
         };
-        sink.field(encoded_handle - 1, sub, stats);
+        sink.field(handle, sub, stats);
     }
     false
 }

@@ -389,6 +389,76 @@ fn decode(rpc: &[bool]) -> (RpcDecodeResult, Vec<MovementMove>) {
 }
 
 #[test]
+fn only_a_complete_canonical_guid_prefix_advances_the_reader() {
+    let guid = 0xfedc_1234;
+    for offset in 0..8 {
+        let mut wire = BitWriter::new();
+        wire.repeat(true, offset)
+            .int_packed(127)
+            .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
+            .int_packed(32)
+            .u32(guid);
+        let bytes = pack(&wire);
+        for bits in 0..=56 {
+            let mut reader = BitReader::with_bit_len(&bytes, offset as u64 + bits).unwrap();
+            reader.skip_bits(offset as u64).unwrap();
+            assert_eq!(crate::rpc::update_prefix(&mut reader, 126), None);
+            assert_eq!(reader.position(), offset as u64);
+            assert_eq!(
+                crate::rpc::update_prefix(&mut reader, 127),
+                (bits == 56).then_some((127, guid))
+            );
+            assert_eq!(
+                reader.position(),
+                offset as u64 + if bits == 56 { 56 } else { 0 }
+            );
+        }
+    }
+    for bytes in [
+        [0, 6, 64], // Index terminator.
+        [3, 6, 64], // Multi-byte index.
+        [2, 8, 64], // Other handle.
+        [2, 6, 62], // Wrong width.
+        [2, 6, 65], // Multi-byte width.
+    ] {
+        let mut data = bytes.to_vec();
+        data.extend(guid.to_le_bytes());
+        let mut reader = BitReader::new(&data);
+        assert_eq!(crate::rpc::update_prefix(&mut reader, 127), None);
+        assert_eq!(reader.position(), 0);
+    }
+}
+
+#[test]
+fn noncanonical_guid_fields_and_long_indices_still_emit_the_same_move() {
+    let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
+    let update = update_with_stream(0xfedc_1234, &stream);
+    let (expected, expected_moves) = decode(&build_rpc_payload(0xfedc_1234, &stream));
+    for index in [1, 128, 256] {
+        let mut array = BitWriter::new();
+        array
+            .int_packed(index)
+            .int_packed(index)
+            .u8(7)
+            .u8(0) // Encoded handle 3.
+            .u8(65)
+            .u8(0) // Width 32.
+            .extend_bits(&update[16..])
+            .int_packed(0);
+        let (actual, moves) = decode_with_context(&wrap_updates_array(&array));
+        assert_eq!(actual.update_count, index);
+        assert_eq!(actual.error_count, 0);
+        assert_eq!(actual.total_moves, expected.total_moves);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].1.update_index, index - 1);
+        assert_eq!(
+            movement_values(moves[0].0),
+            movement_values(expected_moves[0])
+        );
+    }
+}
+
+#[test]
 fn an_out_of_range_update_index_is_counted_not_discarded_in_silence() {
     // updateCount 1, index 2, then a well-formed update only the index check
     // refuses; uncounted, the lost update looks like none was sent.
@@ -778,6 +848,20 @@ fn movement_context_counts_empty_failed_and_orphaned_components() {
     assert_eq!(moves[1].1.component_ordinal, 4);
     assert_eq!(moves[0].1.move_index, 0);
     assert_eq!(moves[1].1.move_index, 0);
+}
+
+#[test]
+fn a_wrapped_input_boundary_cannot_match_a_header_only_tail() {
+    // The on-wire boundary is u16. Even matching low bits and both magic
+    // bytes cannot make it point beyond a movement section this long.
+    let samples = vec![build_move(true, 5, 1.0, 2.0, 3.0); 512];
+    assert!(section(&samples, &[]).len() > usize::from(u16::MAX));
+    let (result, moves) = decode(&build_rpc_payload(7, &real_stream(&samples)));
+    assert_eq!(moves.len(), samples.len());
+    assert_eq!(result.error_count, 1);
+    assert_eq!(result.component_errors, 1);
+    assert_eq!(result.component_input_headers, 0);
+    assert_eq!(result.component_discrepancy_headers, 0);
 }
 
 #[test]

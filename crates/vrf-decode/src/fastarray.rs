@@ -109,13 +109,7 @@ pub fn decode_fast_array_delta(
             r.read_bit().ok()?;
         }
         let mut fields = Vec::new();
-        loop {
-            let encoded_handle = r.read_int_packed().ok()?;
-            if encoded_handle == 0 {
-                break;
-            }
-            let handle = encoded_handle - 1;
-            let payload_bit_count = r.read_int_packed().ok()?;
+        while let Some((handle, payload_bit_count)) = r.read_packed_field_header().ok()? {
             let payload_bit_offset = u32::try_from(r.position()).ok()?;
             r.skip_bits(u64::from(payload_bit_count)).ok()?;
             fields.push(RawField {

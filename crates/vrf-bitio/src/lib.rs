@@ -368,6 +368,42 @@ impl<'a> BitReader<'a> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
+    /// Read a RepLayout field header: handle plus one, then its payload bit
+    /// count. A zero encoded handle ends the list with no length. This only
+    /// consumes the header; the caller still checks the declared payload.
+    /// Same errors and final position as the individual packed reads.
+    #[inline]
+    pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>> {
+        // One load covers a one-byte handle and a one- or two-byte width.
+        // Bytes after a short header can be anything, including payload bits.
+        if self.bits_remaining() >= 24 {
+            let abs = self.start_bit + self.pos;
+            let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
+            let first = word as u8;
+            if first & 1 == 0 {
+                if first == 0 {
+                    self.pos += 8;
+                    return Ok(None);
+                }
+                let handle = u32::from(first >> 1) - 1;
+                let width = (word >> 9) as u32 & 127;
+                if word & 0x100 == 0 {
+                    self.pos += 16;
+                    return Ok(Some((handle, width)));
+                }
+                if word & 0x1_0000 == 0 {
+                    self.pos += 24;
+                    let high = (word >> 17) as u32 & 127;
+                    return Ok(Some((handle, width | (high << 7))));
+                }
+            }
+        }
+        let Some(handle) = self.read_int_packed()?.checked_sub(1) else {
+            return Ok(None);
+        };
+        Ok(Some((handle, self.read_int_packed()?)))
+    }
+
     /// Read Unreal's `SerializeIntPacked`: per byte, 7 payload bits above a
     /// continuation bit, chunks little-endian. One register load when the
     /// window holds all five possible bytes, a byte loop otherwise, with the
@@ -1034,6 +1070,50 @@ mod tests {
             slow.position(),
             "{data:02x?} skip {skip} len {bit_len}"
         );
+    }
+
+    #[test]
+    fn packed_field_headers_match_two_reads_at_every_alignment_and_truncation() {
+        fn reference(reader: &mut BitReader<'_>) -> Result<Option<(u32, u32)>> {
+            match reference_int_packed(reader)? {
+                0 => Ok(None),
+                encoded => Ok(Some((encoded - 1, reference_int_packed(reader)?))),
+            }
+        }
+
+        let mut headers = vec![
+            vec![3, 0, 1, 0], // Noncanonical one and zero.
+            vec![0xff; 5],
+            vec![2, 0xff, 0xff, 0xff, 0xff, 32],
+        ];
+        for handle in [0, 1, 127, 128, u32::MAX] {
+            for width in [0, 1, 127, 128, 341, 16_383, 16_384, u32::MAX] {
+                let mut header = encode_int_packed(handle);
+                header.extend(encode_int_packed(width));
+                header.extend([0xff, 0x85, 0]);
+                headers.push(header);
+            }
+        }
+        for header in headers {
+            for offset in 0..8 {
+                let mut data = vec![0; header.len() + 1];
+                for (i, &byte) in header.iter().enumerate() {
+                    put_bits(&mut data, offset + 8 * i as u64, u64::from(byte), 8);
+                }
+                for bits in 0..=header.len() as u64 * 8 {
+                    let mut parent = BitReader::new(&data);
+                    parent.skip_bits(offset).unwrap();
+                    let mut fast = parent.sub_reader(bits).unwrap();
+                    let mut slow = fast.clone();
+                    assert_eq!(
+                        fast.read_packed_field_header(),
+                        reference(&mut slow),
+                        "{header:?} offset {offset} length {bits}"
+                    );
+                    assert_eq!(fast.position(), slow.position());
+                }
+            }
+        }
     }
 
     #[test]
