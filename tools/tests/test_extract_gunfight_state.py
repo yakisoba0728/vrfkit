@@ -317,6 +317,13 @@ class StateMachineTests(GunfightFixture):
         self.assertEqual(document["state_transitions"], [])
         self.assertEqual(document["counts"]["state machine unrecognised members"], 1)
 
+    def test_a_reset_without_an_owner_write_is_counted_like_other_records(self):
+        document = self.build([row(1300, 9, GUN + 50, gunfight.STATE_RPC_GROUP, gunfight.RESET_RPC,
+                                   object_net_guid=MACHINE, bit_count=0)],
+                              actors={GUN: [VANDAL], GUN + 50: [VANDAL]})
+        self.assertEqual(document["counts"]["records without an owner write"], 1)
+        self.assertEqual(document["players"][-1]["state_machine_resets"], 1)
+
 
 class CliTests(GunfightFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):

@@ -37,7 +37,7 @@ import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
 from extract_economy import declared_members
-from wire_bits import InputError, iter_selected, parse_array, text
+from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text
 
 SCHEMA_VERSION = 1
 GROUP = ("/Game/Characters/_Core/Comp_AbilityStatisticsReplicator."
@@ -59,6 +59,7 @@ _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "field_name", "bit_count",
 COUNT_KEYS = (
     "child rows", "array windows", "array windows that did not parse",
     "array windows with no child rows", "EffectLocations windows",
+    "EffectLocations windows with a spared empty trailer",
     "EffectLocations windows that did not decode", "EffectLocations element rows",
     "EffectLocations element rows that disagree with their window", "unrecognised member rows",
     "elements without an identity", "casts that share an identity with an older cast",
@@ -137,6 +138,20 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
             for effect_index, count in targets:
                 if effect_index < len(cast["effects"]):
                     del cast["effects"][effect_index]["targets"][count:]
+
+
+def _spared_empty_delta(raw, bit_count: int) -> bool:
+    """The measured empty EffectLocations delta with one trailing zero byte,
+    spared by the Rust route (blobs.rs `active_blind_array_bits`)."""
+    if raw is None or bit_count <= 8 or len(raw) != (bit_count + 7) // 8:
+        return False
+    try:
+        bits = Bits(raw, bit_count)
+        if bits.packed() > MAX_ELEMENTS or bits.packed() != 0:
+            return False
+        return bits.remaining() == 8 and bits.packed() == 0
+    except InputError:
+        return False
 
 
 def _apply_locations(state: ActorState, index: int, raw: bytes, bit_count: int, handles: dict) -> None:
@@ -277,8 +292,14 @@ def build(export: Path) -> dict:
         children += 1
         if match.group(4) == "EffectLocations" and match.group(2) is None:
             counts["EffectLocations windows"] += 1
+            raw, bit_count = row["raw_bits"], row["bit_count"]
             try:
-                _apply_locations(state, int(match.group(1)), row["raw_bits"], row["bit_count"], handles)
+                if _spared_empty_delta(raw, bit_count):
+                    counts["EffectLocations windows with a spared empty trailer"] += 1
+                    _apply_locations(state, int(match.group(1)), raw[: (bit_count - 8 + 7) // 8],
+                                     bit_count - 8, handles)
+                else:
+                    _apply_locations(state, int(match.group(1)), raw, bit_count, handles)
             except InputError:
                 counts["EffectLocations windows that did not decode"] += 1
             continue

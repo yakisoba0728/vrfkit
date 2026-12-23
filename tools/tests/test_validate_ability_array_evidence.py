@@ -145,12 +145,14 @@ def export_rows(parent):
     return rows + [{**parent, "handle": 1, "compatible_checksum": PATH_KEY[2]}]
 
 
-def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes")):
+def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None):
     """main() over one synthetic export: `(exit code, stdout)`."""
     with tempfile.TemporaryDirectory() as directory:
         export = Path(directory)
-        groups = [{"path": evidence.PATH_GROUP, "fields": [
-            {"handle": 0, "name": "NetworkedProjectilePath", "compatible_checksum": PATH_KEY[2]}]}]
+        fields = declaration or [
+            {"handle": h, "name": n, "compatible_checksum": c}
+            for h, (n, c) in evidence.DECLARATIONS[PATH_KEY[1]][2].items()]
+        groups = [{"path": evidence.PATH_GROUP, "fields": fields}]
         (export / "manifest.json").write_text(
             json.dumps({"net_field_export_groups": groups if declared else []}), encoding="utf-8")
         types = {"compatible_checksum": pa.uint32(), "bit_count": pa.uint32(), "raw_bits": pa.binary(),
@@ -183,6 +185,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("orphan children: {'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 1}", out)
         self.assertIn(f"declaration mismatch: '{evidence.PATH_GROUP}'", out)
+
+    def test_a_changed_path_member_declaration_fails(self):
+        rows = export_rows(path_point())
+        fields = [
+            {"handle": h, "name": n, "compatible_checksum": c}
+            for h, (n, c) in evidence.DECLARATIONS[PATH_KEY[1]][2].items()]
+        fields[1]["name"] = "Other"
+        code, out = run_main(rows, flags=["--compare-typed"], declaration=fields)
+        self.assertEqual(code, 1)
+        self.assertIn("declaration mismatch: MulticastSetPath handle 1", out)
 
     def test_children_in_the_wrong_order_are_not_counted(self):
         rows = export_rows(path_point())

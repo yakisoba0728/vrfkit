@@ -47,7 +47,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, iter_selected, text
+from wire_bits import Bits, InputError, WireError, iter_selected, text
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -58,8 +58,8 @@ TAG_BITS, FLAG_BITS = 4, 1
 #: Distinct payload values kept per subtype before new ones are only counted.
 PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "bit_count",
-            "raw_bits", "value_i64"]
+_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+            "field_name", "bit_count", "raw_bits", "value_i64"]
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
@@ -80,8 +80,13 @@ def decode_window(raw, bit_count):
     reason it does not frame: the lengths are checked before any field is read."""
     try:
         bits = Bits(raw, bit_count)
+    except WireError:
+        return "framing: window too short for the length prefix"
+    try:
         n = bits.packed()
-    except InputError:
+    except WireError as error:
+        if str(error) in (Bits.PACKED_OVERFLOW, Bits.PACKED_UNTERMINATED):
+            return "framing: length prefix is not one byte"
         return "framing: window too short for the length prefix"
     if bits.pos != 8:
         return "framing: length prefix is not one byte"
@@ -99,8 +104,13 @@ def _player_id(row, counts):
     if row["value_i64"] is not None:
         return row["value_i64"]
     if row["bit_count"] == 32 and row["raw_bits"] is not None:
+        try:
+            value = Bits(row["raw_bits"], 32).i32()
+        except InputError:
+            counts["PlayerID rows without a usable value"] += 1
+            return None
         counts["PlayerID rows read from raw bits"] += 1
-        return Bits(row["raw_bits"], 32).i32()
+        return value
     counts["PlayerID rows without a usable value"] += 1
     return None
 
@@ -144,7 +154,8 @@ def build(export: Path, include_events: bool = False) -> dict:
         if name not in (PLAYER_ID, EVENT_DATA):
             counts["input event unrecognised members"] += 1
             continue
-        key = (row["actor_net_guid"], row["object_net_guid"], packet, row["time_ms"])
+        key = (row["actor_net_guid"], row["object_net_guid"], row["channel_index"], packet,
+               row["time_ms"])
         slot = "player_id" if name == PLAYER_ID else "data"
         taken = open_call is not None and open_call["key"] == key and (
             open_call["has_player_id"] if slot == "player_id" else open_call["data"] is not None)

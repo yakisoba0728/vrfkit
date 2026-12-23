@@ -109,6 +109,12 @@ class FramingTests(EventsFixture):
                 self.assertIn("remaining bits differ",
                               events.decode_window(*window(41, 1, 0, 0, remaining=remaining)))
 
+    def test_a_multi_byte_prefix_is_not_misclassified_as_a_short_window(self):
+        for raw in (b"\x01" * 5, b"\x01" * 4 + b"\xff"):
+            with self.subTest(raw=raw):
+                self.assertEqual(events.decode_window(raw, 40),
+                                 "framing: length prefix is not one byte")
+
     def test_an_unframed_event_is_kept_with_null_framing_fields(self):
         document = self.build(call(1000, 1, 256, window(41, 1, 0, 0, remaining=48)), include_events=True)
         event = document["events"][0]
@@ -236,6 +242,22 @@ class PairingTests(EventsFixture):
         document = self.build(pid_row(1000, 1, 259, typed=False), data_row(1000, 1, window(41, 1, 0, 1)))
         self.assertEqual(document["players"][0]["player_id"], 259)
         self.assertEqual(document["counts"]["PlayerID rows read from raw bits"], 1)
+
+    def test_a_truncated_player_id_raw_window_is_unusable_not_a_crash(self):
+        broken = pid_row(1000, 1, 0, typed=False)
+        broken.update(raw_bits=b"\x01", bit_count=32)
+        document = self.build(broken, data_row(1000, 1, window(41, 1, 0, 1)))
+        self.assertEqual(document["counts"]["PlayerID rows without a usable value"], 1)
+        self.assertEqual(document["players"][0]["player_id"], None)
+
+    def test_calls_on_two_channels_with_the_same_packet_and_time_stay_apart(self):
+        rows = []
+        for channel, pid in ((1, 256), (2, 257)):
+            for part in call(1000, 1, pid, window(41, 1, 0, 1)):
+                rows.append({**part, "channel_index": channel})
+        document = self.build(rows)
+        self.assertEqual(sorted(p["player_id"] for p in document["players"]), [256, 257])
+        self.assertEqual(document["counts"]["input event calls sharing a packet"], 0)
 
     def test_a_negative_player_id_is_read_as_signed(self):
         document = self.build(pid_row(1000, 1, -3, typed=False), data_row(1000, 1, window(41, 1, 0, 1)))

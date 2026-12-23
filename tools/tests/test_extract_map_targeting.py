@@ -226,6 +226,23 @@ class ClickTests(TargetingFixture):
         document = self.build(bad)
         self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
 
+    def test_a_window_element_of_another_handle_does_not_decode(self):
+        raw, count = array([(0, [(2, 192, struct.pack("<3d", *P1))])])
+        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=count, raw_bits=raw)
+        document = self.build(bad)
+        click = document["clicks"][0]
+        self.assertEqual((click["locations"], click["locations_source"]), ([], "unreadable"))
+        self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
+
+    def test_child_rows_and_a_window_in_another_packet_do_not_merge(self):
+        document = self.build(multi(2000, 5, [P1], window=False),
+                              multi(3000, 9, [P2], children=False))
+        self.assertEqual([(c["locations"], c["locations_source"]) for c in document["clicks"]],
+                         [([xyz(P1)], "child rows only"), ([xyz(P2)], "window only")])
+        c = document["counts"]
+        self.assertEqual((c["multi click calls"],
+                          c["multi click calls with child rows and a window (disagreeing)"]), (2, 0))
+
     def test_a_repeated_element_index_in_one_packet_opens_a_second_call(self):
         document = self.build(multi(2000, 5, [P1], window=False), multi(2000, 5, [P2], window=False))
         self.assertEqual([c["locations"] for c in document["clicks"]], [[xyz(P1)], [xyz(P2)]])

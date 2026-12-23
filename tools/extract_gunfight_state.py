@@ -282,7 +282,7 @@ def build(export: Path) -> dict:
     stray = sorted(set(counts) - set(COUNT_KEYS))
     if stray:  # a counter the summary would never print
         raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
-    players = _players(subjects, ammo, zoom, state, resets, owner_of, bodies)
+    players = _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts)
     summary = {"players": len(subjects), "ammo_writes": len(ammo), "zoom_records": len(zoom),
                "state_records": len(state),
                "ammo_resources": _tally(r["resource"] for r in ammo),
@@ -334,7 +334,7 @@ def _guid_names(export, guids) -> dict:
     return names
 
 
-def _players(subjects, ammo, zoom, state, resets, owner_of, bodies) -> list:
+def _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts) -> list:
     def blank():
         return {"ammo_writes": 0, "ammo": {}, "zoom_records": 0, "zoom_transition_states": Counter(),
                 "zoom_cooldown_options": Counter(), "zoom_target_zoom_levels": Counter(),
@@ -365,8 +365,17 @@ def _players(subjects, ammo, zoom, state, resets, owner_of, bodies) -> list:
         entry["states"][record["state"]] += 1
     for packet, actor in resets:
         owner, why = owner_of(actor, packet)
-        table.setdefault(None if why or not owner else bodies.get(owner), blank())[
-            "state_machine_resets"] += 1
+        subject = None
+        if why:
+            counts["records without an owner write"] += 1
+        elif owner is None:
+            counts["records whose owner is null"] += 1
+        elif owner == 0:
+            counts["records whose owner is zero"] += 1
+        else:
+            subject = bodies.get(owner)
+            counts["records whose owner is not a player body"] += int(subject is None)
+        table.setdefault(subject, blank())["state_machine_resets"] += 1
     rows = []
     for subject, entry in table.items():
         if subject is None and not any((entry["ammo_writes"], entry["zoom_records"],
