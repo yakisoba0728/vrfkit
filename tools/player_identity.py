@@ -78,7 +78,8 @@ def spawned_character_rows(fields_path: Path) -> list[dict]:
     # every column (146 MB for the 10 rows a 61 MB replay has).
     return [row for _, row in iter_selected(
         fields_path, _COLUMNS,
-        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"))]
+        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"),
+        probe_columns=["field_name"])]
 
 
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
@@ -120,7 +121,8 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
             bodies_of[int(state)] = player.get("character_net_guids")
         if character:
             finals.add(int(character))
-            subjects[int(character)].add(player.get("subject"))
+            if player.get("subject") is not None:
+                subjects[int(character)].add(player.get("subject"))
             if state is not None:
                 states[int(character)].add(int(state))
 
@@ -138,7 +140,7 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
             counts["manifest_history_disagreements"] += 1
         for pawn in set(named):
             states[pawn].add(state)
-            if state in subject_of:
+            if state in subject_of and subject_of[state] is not None:
                 subjects[pawn].add(subject_of[state])
     for state, character in final_of.items():
         if character and not any(value for _, _, value in history.get(state, ())):

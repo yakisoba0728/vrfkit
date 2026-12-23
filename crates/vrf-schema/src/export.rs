@@ -1,15 +1,25 @@
 //! Net field export groups: one object path each, with a sparse table of
 //! [`NetFieldExport`] descriptors keyed by handle.
 
+use core::fmt::Write as _;
+
 /// An `FName`'s instance number is its displayed suffix plus one: 0 renders
 /// the bare name, `N` renders `Name_{N-1}`. A negative number has no display
 /// form and is appended as is, never wrapped into a plausible suffix
 /// (`vrf-decode`'s reader rejects one; the schema must still name the field).
-pub(crate) fn render_fname(name: String, number: i32) -> String {
+pub(crate) fn render_fname(mut name: String, number: i32) -> String {
     match number {
         0 => name,
-        n if n > 0 => format!("{name}_{}", n - 1),
-        n => format!("{name}_{n}"),
+        n if n > 0 => {
+            name.push('_');
+            let _ = write!(&mut name, "{}", n - 1);
+            name
+        }
+        n => {
+            name.push('_');
+            let _ = write!(&mut name, "{n}");
+            name
+        }
     }
 }
 

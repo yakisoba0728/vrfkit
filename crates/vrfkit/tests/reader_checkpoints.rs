@@ -223,7 +223,7 @@ fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
         assert_eq!(summary.net_guids.len(), 2);
         assert_eq!(summary.net_guids[0].net_guid, 42);
         assert_eq!(
-            summary.net_guids[0].path,
+            summary.net_guids[0].path.as_ref(),
             if index == 0 { "SnapshotA" } else { "SnapshotB" }
         );
         assert_eq!(summary.net_guids[1].outer_net_guid, Some(42));

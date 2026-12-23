@@ -150,12 +150,11 @@ def _heavy(value) -> bool:
     if kind is not dict:
         return False
     if len(value) <= JSON_CHUNK_ELEMENTS:
-        # The common record has no container child: settled without a Python loop.
-        if _CONTAINERS.isdisjoint(map(type, value.values())):
-            return False
-        if not any(type(child) in _CONTAINERS and len(child) > JSON_CHUNK_ELEMENTS
-                   for child in value.values()):
-            return False
+        for child in value.values():
+            child_kind = type(child)
+            if (child_kind is dict or child_kind is list) and len(child) > JSON_CHUNK_ELEMENTS:
+                return all(type(key) is str for key in value)
+        return False
     return all(type(key) is str for key in value)
 
 

@@ -39,12 +39,16 @@ pub(super) enum MeasuredArrayRoute {
     SpottedCharactersOnDeath,
     /// The `EffectLocations` vectors of `AbilityCastsThisRound`.
     AbilityEffectLocations,
+    /// `ActorListTransitionContext.Actors` (single object-reference member).
+    ActorListActors,
+    /// `PlayspaceComponent.AuthPlayspaces` (single object-reference member).
+    PlayspaceAuthPlayspaces,
 }
 
 impl MeasuredArrayRoute {
     /// Every route, in declaration order.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::AllPlayersObfuscatedPlayerInformation,
         Self::TrackedRewards,
         Self::SelectedV2,
@@ -59,6 +63,8 @@ impl MeasuredArrayRoute {
         Self::SpawnedAttributes,
         Self::SpottedCharactersOnDeath,
         Self::AbilityEffectLocations,
+        Self::ActorListActors,
+        Self::PlayspaceAuthPlayspaces,
     ];
 
     /// Whether a leaf this route's rules refuse drops the whole array
@@ -308,9 +314,10 @@ impl MeasuredArrayRoutes {
     /// The nine structured-array routes.
     fn structured_routes(branch: &str) -> Self {
         use MeasuredArrayRoute::{
-            ActiveBlinds, AllPlayersObfuscatedPlayerInformation as PlayerInfo, FocusProjectiles,
-            KillData, NetworkedProjectilePath as ProjectilePath, RequestedIgnoreActors, SelectedV2,
-            ServerActiveEffects, TrackedRewards,
+            ActiveBlinds, ActorListActors, AllPlayersObfuscatedPlayerInformation as PlayerInfo,
+            FocusProjectiles, KillData, NetworkedProjectilePath as ProjectilePath,
+            PlayspaceAuthPlayspaces, RequestedIgnoreActors, SelectedV2, ServerActiveEffects,
+            TrackedRewards,
         };
         match branch {
             "++Ares-Core+release-13.11" | "++Ares-Core+release-china-13.11" => Self::of(&[
@@ -323,15 +330,25 @@ impl MeasuredArrayRoutes {
                 ActiveBlinds,
                 ProjectilePath,
                 FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
-            "++Ares-Core+release-11.06" => {
-                Self::of(&[KillData, ServerActiveEffects, RequestedIgnoreActors])
-            }
+            "++Ares-Core+release-11.06" => Self::of(&[
+                KillData,
+                ServerActiveEffects,
+                RequestedIgnoreActors,
+                FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
+            ]),
             "++Ares-Core+release-11.07" | "++Ares-Core+release-11.08" => Self::of(&[
                 KillData,
                 ServerActiveEffects,
                 RequestedIgnoreActors,
                 ProjectilePath,
+                FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             "++Ares-Core+release-11.09"
             | "++Ares-Core+release-11.10"
@@ -345,6 +362,9 @@ impl MeasuredArrayRoutes {
                 ServerActiveEffects,
                 RequestedIgnoreActors,
                 ProjectilePath,
+                FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             "++Ares-Core+release-12.04" => Self::of(&[
                 PlayerInfo,
@@ -354,10 +374,14 @@ impl MeasuredArrayRoutes {
                 ServerActiveEffects,
                 RequestedIgnoreActors,
                 ProjectilePath,
+                FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
-            // FocusProjectiles: the declaration matched and every parent
-            // parsed on the builds below; 12.04, 12.07, 12.10, 12.11, 13.00
-            // and 13.09 carried no Clay group and stay off.
+            // FocusProjectiles: every character PC declares the array (45/46
+            // on 12.04+, 47/48 on 11.06-12.03) and every parent parsed on
+            // every build except 12.10, 12.11 and 13.00, whose fixtures carry
+            // no character PC and stay off.
             "++Ares-Core+release-12.05"
             | "++Ares-Core+release-12.08"
             | "++Ares-Core+release-12.09" => Self::of(&[
@@ -369,6 +393,8 @@ impl MeasuredArrayRoutes {
                 RequestedIgnoreActors,
                 ProjectilePath,
                 FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             "++Ares-Core+release-12.06" => Self::of(&[
                 PlayerInfo,
@@ -378,6 +404,8 @@ impl MeasuredArrayRoutes {
                 ServerActiveEffects,
                 RequestedIgnoreActors,
                 FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             "++Ares-Core+release-12.07" => Self::of(&[
                 PlayerInfo,
@@ -386,12 +414,19 @@ impl MeasuredArrayRoutes {
                 KillData,
                 ServerActiveEffects,
                 RequestedIgnoreActors,
+                FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             "++Ares-Core+release-12.10"
             | "++Ares-Core+release-12.11"
-            | "++Ares-Core+release-13.00" => {
-                Self::of(&[PlayerInfo, TrackedRewards, SelectedV2, ServerActiveEffects])
-            }
+            | "++Ares-Core+release-13.00" => Self::of(&[
+                PlayerInfo,
+                TrackedRewards,
+                SelectedV2,
+                ServerActiveEffects,
+                PlayspaceAuthPlayspaces,
+            ]),
             // The builds every route was first measured on.
             "++Ares-Core+release-13.01"
             | "++Ares-Core+release-13.02"
@@ -408,6 +443,8 @@ impl MeasuredArrayRoutes {
                 ActiveBlinds,
                 ProjectilePath,
                 FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             "++Ares-Core+release-13.09" => Self::of(&[
                 PlayerInfo,
@@ -418,6 +455,9 @@ impl MeasuredArrayRoutes {
                 RequestedIgnoreActors,
                 ActiveBlinds,
                 ProjectilePath,
+                FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             // The one sample declares no MulticastSetPath group: the path is unobserved.
             "++Ares-Core+release-13.08" => Self::of(&[
@@ -429,6 +469,8 @@ impl MeasuredArrayRoutes {
                 RequestedIgnoreActors,
                 ActiveBlinds,
                 FocusProjectiles,
+                ActorListActors,
+                PlayspaceAuthPlayspaces,
             ]),
             _ => Self::NONE,
         }
@@ -446,12 +488,13 @@ mod tests {
     use super::MeasuredArrayRoutes;
     use super::NestedArrayLayout::{self, Legacy, Release1310};
     use Route::{
-        ActiveBlinds, AllPlayersObfuscatedPlayerInformation as PlayerInfo, FocusProjectiles,
-        KillData, NetworkedProjectilePath as ProjectilePath, RequestedIgnoreActors, SelectedV2,
-        ServerActiveEffects, TrackedRewards,
+        ActiveBlinds, ActorListActors, AllPlayersObfuscatedPlayerInformation as PlayerInfo,
+        FocusProjectiles, KillData, NetworkedProjectilePath as ProjectilePath,
+        PlayspaceAuthPlayspaces, RequestedIgnoreActors, SelectedV2, ServerActiveEffects,
+        TrackedRewards,
     };
 
-    /// 13.09: every route but FocusProjectiles, which its samples never carry.
+    /// 13.09: every structured route.
     const ALL: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -461,15 +504,28 @@ mod tests {
         RequestedIgnoreActors,
         ActiveBlinds,
         ProjectilePath,
+        FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
     /// 11.06: the path is unobserved and SelectedV2's layout differs.
-    const B1106: &[Route] = &[KillData, ServerActiveEffects, RequestedIgnoreActors];
+    const B1106: &[Route] = &[
+        KillData,
+        ServerActiveEffects,
+        RequestedIgnoreActors,
+        FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
+    ];
     /// 11.07-11.08: SelectedV2's nested attachment handle moved.
     const B1107: &[Route] = &[
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
         ProjectilePath,
+        FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
     /// 11.09-12.03: the OwnerExclusivePlayerInfo handles are shifted by +3.
     const B1109: &[Route] = &[
@@ -478,8 +534,11 @@ mod tests {
         ServerActiveEffects,
         RequestedIgnoreActors,
         ProjectilePath,
+        FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
-    /// 12.04: everything but ActiveBlinds and FocusProjectiles.
+    /// 12.04: everything but ActiveBlinds.
     const B1204: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -488,6 +547,9 @@ mod tests {
         ServerActiveEffects,
         RequestedIgnoreActors,
         ProjectilePath,
+        FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
     /// 12.05, 12.08 and 12.09 qualify FocusProjectiles but not ActiveBlinds.
     const B1205: &[Route] = &[
@@ -499,6 +561,8 @@ mod tests {
         RequestedIgnoreActors,
         ProjectilePath,
         FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
     /// 13.01-13.06, 13.10, 13.11 and china 13.11: every structured route.
     const B1311: &[Route] = &[
@@ -511,8 +575,10 @@ mod tests {
         ActiveBlinds,
         ProjectilePath,
         FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
-    /// 12.07: no projectile path and no Clay group in any sample.
+    /// 12.07: no projectile path in any sample.
     const B1207: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -520,8 +586,11 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
-    /// 12.06: as 12.07, plus FocusProjectiles.
+    /// 12.06: as 12.07.
     const B1206: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -530,9 +599,17 @@ mod tests {
         ServerActiveEffects,
         RequestedIgnoreActors,
         FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
     /// 12.10, 12.11 and 13.00: the only four routes their one fixture holds.
-    const FIXTURE: &[Route] = &[PlayerInfo, TrackedRewards, SelectedV2, ServerActiveEffects];
+    const FIXTURE: &[Route] = &[
+        PlayerInfo,
+        TrackedRewards,
+        SelectedV2,
+        ServerActiveEffects,
+        PlayspaceAuthPlayspaces,
+    ];
     /// 13.08: every route but the path, which its one sample never declares,
     /// plus FocusProjectiles.
     const B1308: &[Route] = &[
@@ -544,6 +621,8 @@ mod tests {
         RequestedIgnoreActors,
         ActiveBlinds,
         FocusProjectiles,
+        ActorListActors,
+        PlayspaceAuthPlayspaces,
     ];
 
     /// Every supported branch and the routes it admits, in the order of

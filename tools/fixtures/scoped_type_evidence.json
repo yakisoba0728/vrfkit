@@ -298,46 +298,6 @@
       "evidence": "Declared ObjectNetGuid for this exact path. Baseline main/checkpoint raw audit: 261 rows (16-bit: 261), 0 exported typed non-null, 261 independently decoded exactly, 0 failures. Final candidate re-export of 12 replays (12.10, 12.11, 13.00, 13.02, 13.04, 13.05, six 13.06): 225 matching rows, 225 exported typed non-null and equal to decode_exact, 0 failures/mismatches. The candidate subset excludes standalone 13.01; its raw evidence remains in observed_builds. Only this group/name/checksum identity is accepted."
     },
     {
-      "group": "/Game/Characters/Iris/S0/Ability_E/Ability_Iris_E_MT_Smoke_Production.Ability_Iris_E_MT_Smoke_Production_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-13.02", "++Ares-Core+release-13.06"],
-      "evidence": "Declared Bool for this exact path. Baseline main/checkpoint raw audit: 84 rows (1-bit: 84), 0 exported typed non-null, 84 independently decoded exactly, 0 failures. Final candidate re-export of 12 replays (12.10, 12.11, 13.00, 13.02, 13.04, 13.05, six 13.06): 84 matching rows, 84 exported typed non-null and equal to decode_exact, 0 failures/mismatches. The candidate subset excludes standalone 13.01; its raw evidence remains in observed_builds. Only this group/name/checksum identity is accepted."
-    },
-    {
-      "group": "/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/Ability_Sarge_4_MapTargetSmoke_Production.Ability_Sarge_4_MapTargetSmoke_Production_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-13.06"],
-      "evidence": "Declared Bool for this exact path. Baseline main/checkpoint raw audit: 18 rows (1-bit: 18), 0 exported typed non-null, 18 independently decoded exactly, 0 failures. Final candidate re-export of 12 replays (12.10, 12.11, 13.00, 13.02, 13.04, 13.05, six 13.06): 18 matching rows, 18 exported typed non-null and equal to decode_exact, 0 failures/mismatches. The candidate subset excludes standalone 13.01; its raw evidence remains in observed_builds. Only this group/name/checksum identity is accepted."
-    },
-    {
-      "group": "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/Ability_Smonk_E_MapTargetSmokeV2.Ability_Smonk_E_MapTargetSmokeV2_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-13.01", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared Bool for this exact path. Baseline main/checkpoint raw audit: 594 rows (1-bit: 594), 0 exported typed non-null, 594 independently decoded exactly, 0 failures. Final candidate re-export of 12 replays (12.10, 12.11, 13.00, 13.02, 13.04, 13.05, six 13.06): 546 matching rows, 546 exported typed non-null and equal to decode_exact, 0 failures/mismatches. The candidate subset excludes standalone 13.01; its raw evidence remains in observed_builds. Only this group/name/checksum identity is accepted."
-    },
-    {
-      "group": "/Game/Characters/Wushu/S0/Ability_4/Ability_Wushu_4_Smoke.Ability_Wushu_4_Smoke_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-13.01", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared Bool for this exact path. Baseline main/checkpoint raw audit: 702 rows (1-bit: 702), 0 exported typed non-null, 702 independently decoded exactly, 0 failures. Final candidate re-export of 12 replays (12.10, 12.11, 13.00, 13.02, 13.04, 13.05, six 13.06): 606 matching rows, 606 exported typed non-null and equal to decode_exact, 0 failures/mismatches. The candidate subset excludes standalone 13.01; its raw evidence remains in observed_builds. Only this group/name/checksum identity is accepted."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 14 bInPersistentData Bool for Ability_Clay_4_ClusterGrenade_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 16,417 rows (10,935 main, 5,482 checkpoint), exactly 1 bit; main rows true 5,468, false 5,467. Same property checksum as the smoke bInPersistentData entries."
-    },
-    {
       "group": "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C",
       "field": "CreatedByCharacter",
       "checksum": 2035145197,
@@ -368,14 +328,6 @@
       "type": "VectorNetQuantize100",
       "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
       "evidence": "Declared handle 6 RelativeScale3D FVectorNetQuantize100 for Ability_Clay_4_ClusterGrenade_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 31 bits; every row is (1,1,1)."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 14 bInPersistentData Bool for Ability_Clay_E_Boomba_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 16,417 rows (10,935 main, 5,482 checkpoint), exactly 1 bit; main rows true 5,468, false 5,467. Same property checksum as the smoke bInPersistentData entries."
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C",
@@ -411,14 +363,6 @@
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 14 bInPersistentData Bool for Ability_Clay_Q_Satchel_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 16,417 rows (10,935 main, 5,482 checkpoint), exactly 1 bit; main rows true 5,468, false 5,467. Same property checksum as the smoke bInPersistentData entries."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C",
       "field": "CreatedByCharacter",
       "checksum": 2035145197,
       "type": "ObjectNetGuid",
@@ -448,14 +392,6 @@
       "type": "VectorNetQuantize100",
       "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
       "evidence": "Declared handle 6 RelativeScale3D FVectorNetQuantize100 for Ability_Clay_Q_Satchel_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 6,201 rows (719 main, 5,482 checkpoint), exactly 31 bits; every row is (1,1,1)."
-    },
-    {
-      "group": "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C",
-      "field": "bInPersistentData",
-      "checksum": 4104327948,
-      "type": "Bool",
-      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.00", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
-      "evidence": "Declared handle 14 bInPersistentData Bool for Ability_Clay_X_RocketLauncher_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 16,417 rows (10,935 main, 5,482 checkpoint), exactly 1 bit; main rows true 5,468, false 5,467. Same property checksum as the smoke bInPersistentData entries."
     },
     {
       "group": "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C",

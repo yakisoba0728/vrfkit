@@ -49,7 +49,12 @@ ROUTES = {
 DECLARATIONS = {
     BLINDS[1]: ("BlindManager", BLINDS[0], {2: BLINDS[1:], **{
         handle: (name, checksum) for handle, (name, _, checksum) in ROUTES[BLINDS].items()}}),
-    PATH[1]: ("MulticastSetPath", PATH_GROUP, {0: ("NetworkedProjectilePath", PATH[2])}),
+    PATH[1]: ("MulticastSetPath", PATH_GROUP, {
+        0: ("NetworkedProjectilePath", PATH[2]),
+        1: ("Timestamp", 428236735),
+        2: ("248", 3297288707),
+        3: ("Velocity", 3164680651),
+    }),
 }
 
 

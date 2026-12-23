@@ -907,7 +907,7 @@ mod dictionary_encoding {
         (0..ROWS)
             .map(|i| NetGuidRecord {
                 net_guid: 100 + i,
-                path: format!("Path_{}", i % 3),
+                path: format!("Path_{}", i % 3).into(),
                 outer_net_guid: (i % 2 == 0).then_some(i),
             })
             .collect()

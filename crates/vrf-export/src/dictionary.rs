@@ -156,7 +156,8 @@ pub(crate) fn dict_interned_opt<'a>(
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
     // Every allocation seen so far and its key. The column holds each `Arc`
     // for the whole build, so an address names one allocation throughout.
-    let mut by_address: FxMap<usize> = FxMap::default();
+    let mut by_address: FxMap<usize> =
+        FxMap::with_capacity_and_hasher(distinct.min(values.len()), BuildHasherDefault::default());
     // Rows repeat the previous row's group often enough to skip even that.
     let mut previous: Option<(usize, i32)> = None;
     for value in values {

@@ -107,33 +107,43 @@ pub fn transform_in_place<T: SeededTransform>(
     let mut stream_byte = seed as u8;
     let mut prng_a = T::initial_prng_a(seed);
     let mut prng_b = helpers::initial_prng_b(seed);
-    let mut offset = 0usize;
     let mut left = bit_count;
+    let full_words = bit_count / 64;
+    let (word_bytes, rest) = buf.split_at_mut(full_words * 8);
 
-    while left > 63 {
-        let value = T::word64(helpers::read_u64(buf, offset), state);
-        helpers::write_u64(buf, offset, value);
-        stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);
-        offset += 8;
+    for out in word_bytes.chunks_exact_mut(8) {
+        let raw = u64::from_le_bytes(out.try_into().expect("eight-byte chunk"));
+        let value = T::word64(raw, state);
+        out.copy_from_slice(&value.to_le_bytes());
         left -= 64;
+        if left != 0 {
+            stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);
+        }
     }
-    // At most one: the 64-bit loop leaves fewer than 64 bits.
+    let mut pos = 0usize;
+    // At most one: the 64-bit stage leaves fewer than 64 bits.
     if left > 31 {
-        let value = T::word32(helpers::read_u32(buf, offset), state);
-        helpers::write_u32(buf, offset, value);
-        stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);
-        offset += 4;
+        let raw = u32::from_le_bytes(rest[pos..pos + 4].try_into().expect("four-byte chunk"));
+        let value = T::word32(raw, state);
+        rest[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
         left -= 32;
+        pos += 4;
+        if left != 0 {
+            stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);
+        }
     }
-    while left > 7 {
-        buf[offset] = T::byte(buf[offset], state);
-        stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);
-        offset += 1;
+    let byte_count = left / 8;
+    for byte in &mut rest[pos..pos + byte_count] {
+        *byte = T::byte(*byte, state);
         left -= 8;
+        if left != 0 {
+            stream_byte = helpers::advance_state(&mut state, &mut prng_a, &mut prng_b);
+        }
     }
+    pos += byte_count;
     if left != 0 {
         let mask = 0xffu8 >> (7 - ((bit_count - 1) & 7));
-        buf[offset] ^= mask & (stream_byte ^ T::TAIL_XOR);
+        rest[pos] ^= mask & (stream_byte ^ T::TAIL_XOR);
     }
     Ok(())
 }

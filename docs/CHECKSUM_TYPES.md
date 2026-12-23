@@ -52,6 +52,11 @@ property keeps its checksum across all of them -- `249` in the effect RPCs is
 2. Resolves the `FieldType` vrfkit gives it by parsing `table.rs`,
    `scoped_types.rs`, `checksum_table.rs` and the resolution constants in
    `overlay.rs`, in `overlay::resolve_entry`'s order.
+   Checksums carried by any entry in `scoped_types.rs` are excluded from
+   learning: a scoped type must stay reachable only through its exact group,
+   field and checksum, never by checksum alone (the scoped invariant test
+   enforces this). `extract_checksum_types.py` prints how many scoped
+   checksums it excluded.
 3. **Tier 1.** Recomputes the checksum from the C++ spellings that `FieldType`
    can stand for (`CPP_TYPES`), under every known parent seed: 0, and the
    struct chains in `PARENT_CHAINS`. Every variant `decode.rs` declares must
@@ -75,6 +80,10 @@ to expect (0.0031 on the corpus run below).
 
 It checks `checksum_table.rs` too. The table maps a checksum to a type with no
 name, so each entry is recomputed under every name that declares its checksum.
+After this branch's regeneration against all 1,073 manifests (29 builds), the
+table holds 620 checksums, with 105 scoped checksums excluded and the one
+`ReplicatedMovement` conflict excluded; the corpus result below is the earlier
+1,018-replay measurement.
 Last, it sorts every mismatch by the [expected-mismatch list](#expected-mismatches):
 one that no item names by its exact shape fails the run.
 

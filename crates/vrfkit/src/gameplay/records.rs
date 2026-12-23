@@ -8,11 +8,14 @@
 //! # Grouping
 //!
 //! A projection keeps one frame per replicated invocation: the rows of its
-//! group and name prefix that share packet, channel, actor and subobject and
-//! arrive one after another (rows of other groups between them are skipped). A
-//! frame ends where any of those change, where the prefix changes, or where a
-//! member repeats, which is the second invocation in one packet. Array
-//! projections cut each frame into its `Name[i]` elements.
+//! canonical group and name prefix that share packet, channel, actor and
+//! subobject and arrive one after another (rows of other groups between them
+//! are skipped). A frame ends where any of those change, where the prefix
+//! changes, where an unrelated row of the same group appears, where a member
+//! repeats, or after a parent row that follows its child rows (the second
+//! invocation in one packet). Swiftplay's canonical bomb game state group is
+//! matched as `BombGameState`. Array projections cut each frame into its
+//! `Name[i]` elements; unknown nested members create no element.
 //!
 //! # Refusals
 //!
@@ -94,11 +97,14 @@ struct Frame<'a> {
 fn frames<'a>(fields: &'a [FieldRecord], group: &str, prefixes: &[&str]) -> Vec<Frame<'a>> {
     let mut out: Vec<Frame<'a>> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
+    let mut closed = false;
+    let mut has_children = false;
     for field in fields {
-        if field.group_path.as_ref() != group {
+        if vrf_decode::canonical_group(&field.group_path) != group {
             continue;
         }
         let Some(name) = field.field_name.as_deref() else {
+            closed = true;
             continue;
         };
         let Some((prefix, rest)) = prefixes.iter().enumerate().find_map(|(index, prefix)| {
@@ -107,19 +113,23 @@ fn frames<'a>(fields: &'a [FieldRecord], group: &str, prefixes: &[&str]) -> Vec<
             (prefix.ends_with('.') || rest.is_empty() || rest.starts_with('['))
                 .then_some((index, rest))
         }) else {
+            closed = true;
             continue;
         };
-        let continues = out.last().is_some_and(|frame| {
-            let first = frame.first;
-            frame.prefix == prefix
-                && first.packet_id == field.packet_id
-                && first.channel_index == field.channel_index
-                && first.actor_net_guid == field.actor_net_guid
-                && first.object_net_guid == field.object_net_guid
-                && !seen.contains(&rest)
-        });
+        let continues = !closed
+            && out.last().is_some_and(|frame| {
+                let first = frame.first;
+                frame.prefix == prefix
+                    && first.packet_id == field.packet_id
+                    && first.channel_index == field.channel_index
+                    && first.actor_net_guid == field.actor_net_guid
+                    && first.object_net_guid == field.object_net_guid
+                    && !seen.contains(&rest)
+            });
         if !continues {
             seen.clear();
+            has_children = false;
+            closed = false;
             out.push(Frame {
                 prefix,
                 first: field,
@@ -127,6 +137,13 @@ fn frames<'a>(fields: &'a [FieldRecord], group: &str, prefixes: &[&str]) -> Vec<
             });
         }
         seen.push(rest);
+        if rest.is_empty() {
+            if has_children {
+                closed = true;
+            }
+        } else {
+            has_children = true;
+        }
         out.last_mut()
             .expect("a frame was just pushed or continued")
             .rows
@@ -294,18 +311,55 @@ fn damage_event(frame: &Frame<'_>, kind: DamageKind) -> Result<DamageEvent, ()> 
                 let Some((index, member)) = split_index(rest) else {
                     continue;
                 };
-                let change = changes.entry(index).or_insert(LifeChange {
-                    index,
-                    changed_component: None,
-                    life_result: None,
-                    delta_life: None,
-                    alive_after_change: None,
-                });
                 match member {
-                    "ChangedComponent" => change.changed_component = Some(reference(field)?),
-                    "LifeResult" => change.life_result = Some(float(field)?),
-                    "DeltaLife" => change.delta_life = Some(float(field)?),
-                    "bAliveAfterChange" => change.alive_after_change = Some(boolean(field)?),
+                    "ChangedComponent" => {
+                        changes
+                            .entry(index)
+                            .or_insert_with(|| LifeChange {
+                                index,
+                                changed_component: None,
+                                life_result: None,
+                                delta_life: None,
+                                alive_after_change: None,
+                            })
+                            .changed_component = Some(reference(field)?);
+                    }
+                    "LifeResult" => {
+                        changes
+                            .entry(index)
+                            .or_insert_with(|| LifeChange {
+                                index,
+                                changed_component: None,
+                                life_result: None,
+                                delta_life: None,
+                                alive_after_change: None,
+                            })
+                            .life_result = Some(float(field)?);
+                    }
+                    "DeltaLife" => {
+                        changes
+                            .entry(index)
+                            .or_insert_with(|| LifeChange {
+                                index,
+                                changed_component: None,
+                                life_result: None,
+                                delta_life: None,
+                                alive_after_change: None,
+                            })
+                            .delta_life = Some(float(field)?);
+                    }
+                    "bAliveAfterChange" => {
+                        changes
+                            .entry(index)
+                            .or_insert_with(|| LifeChange {
+                                index,
+                                changed_component: None,
+                                life_result: None,
+                                delta_life: None,
+                                alive_after_change: None,
+                            })
+                            .alive_after_change = Some(boolean(field)?);
+                    }
                     _ => {}
                 }
             }
@@ -387,18 +441,27 @@ fn round_result(frame: &Frame<'_>, index: usize, rows: &[Row<'_>]) -> Result<Rou
                 let Some((team_index, member)) = split_index(rest) else {
                     continue;
                 };
-                let team = teams.entry(team_index).or_insert(TeamResult {
+                let make = || TeamResult {
                     index: team_index,
                     team_name: None,
                     team_number: None,
                     team_role: None,
                     team_outcome: None,
-                });
+                };
                 match member {
-                    "TeamName" => team.team_name = Some(text(field)?),
-                    "TeamNumber" => team.team_number = Some(int(field)?),
-                    "TeamRole" => team.team_role = Some(text(field)?),
-                    "TeamOutcome" => team.team_outcome = Some(int(field)?),
+                    "TeamName" => {
+                        teams.entry(team_index).or_insert_with(make).team_name = Some(text(field)?)
+                    }
+                    "TeamNumber" => {
+                        teams.entry(team_index).or_insert_with(make).team_number = Some(int(field)?)
+                    }
+                    "TeamRole" => {
+                        teams.entry(team_index).or_insert_with(make).team_role = Some(text(field)?)
+                    }
+                    "TeamOutcome" => {
+                        teams.entry(team_index).or_insert_with(make).team_outcome =
+                            Some(int(field)?)
+                    }
                     _ => {}
                 }
             }

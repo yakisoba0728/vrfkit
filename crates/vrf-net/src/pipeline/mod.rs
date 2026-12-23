@@ -480,8 +480,8 @@ impl ReplicationReader {
                 *global_bunch_index += 1;
                 bunch_index_in_packet += 1;
                 if header.has_channel_limit_error
-                    || (!stage.channels.contains_key(header.ch_index)
-                        && stage.channels.len() >= MAX_ACTIVE_CHANNELS)
+                    || (stage.channels.len() >= MAX_ACTIVE_CHANNELS
+                        && !stage.channels.contains_key(header.ch_index))
                 {
                     stage.stats.channel_state_limit_failures += 1;
                     if header.b_partial {

@@ -17,15 +17,22 @@ private-corpus limits) and the
 - Establish meanings before adding typed fields or game-action labels: the
   AbilitiesAndBuffs FastArray item/property schema
   ([GAS observations](GAS_AND_PATCHVOLUME_INVESTIGATION.md)), the
-  `InputEventData` tags (DATA's seven tags come from a 53,605-row sample and
-  are not revalidated on the 42,545,425-row population), whole raw
-  post-RepLayout tails, unresolved RPC payloads, and `StopEffectType`'s width
-  and domain. A bit walk that closes is not evidence: pilot with an exact
+  `InputEventData` tags (framing revalidated on all 58,595,804 windows /
+  117,191,608 selected rows of the 1,073-replay corpus with zero failures; the
+  meanings are still unnamed), whole raw post-RepLayout tails, unresolved RPC
+  payloads, `StopEffectType` (2 bits on all 961,215 13.01 rows, all value 1;
+  no scalar spelling reproduces its checksum 2591136279),
+  `BombTeamComponent.241` (hardcoded FName `Team`, 8 bits, values 0/1, no
+  scalar checksum match), `AimTooling*.TargetID` (8 bits, enum-like domain, no
+  scalar checksum match), and `BombPlayerState.UniqueId` (checksum 1496955607
+  reproduces as `FUniqueNetIdRepl`; 408 bits = one byte then two FStrings, no
+  decoder yet). A bit walk that closes is not evidence: pilot with an exact
   raw/value comparison and malformed controls, then a full-corpus comparison
   that keeps every previous value and prints zero and nonzero failures.
-- Resolve the 15 packet-eligible section arithmetic disagreements and the 46
-  scalar warnings ([section observations](SECTION_OBSERVATIONS.md)) before
-  claiming effective HP or healing totals.
+- Do not claim effective HP or healing totals from the section views: the
+  packet-eligible arithmetic disagreements and scalar warnings are wire
+  clamping/accumulation semantics, and the full-corpus recheck is recorded in
+  [section observations](SECTION_OBSERVATIONS.md).
 - Associate healing, ability and GAS `OwnerActor`/`AvatarActor` references
   with their role conflicts, missing references and lifecycle uncertainty
   kept; an association is not player credit.
@@ -33,20 +40,17 @@ private-corpus limits) and the
   ([DATA.md](DATA.md#whats-new-after-090)): four need their rotator width
   from the native class (they never send a rotation), three have no spawn join
   to measure a location level against.
-- `Clay_PC_C.FocusProjectiles` is off where a build declares the array at
-  handles 47 and 48 (11.06-12.02) or carries no parent update (12.03, 12.04,
-  12.07, 12.10, 12.11, 13.00, 13.09). Admit one only with exact live
-  declarations, complete payload consumption and an independent re-derivation
-  of every child; the [route](archive/PHASE_C_FOCUS_PROJECTILES.md) preserves raw
-  parents and accepts the proved empty-array zero trailer.
+- The two single-object array routes added in this branch
+  (`ActorListTransitionContext.Actors` and `PlayspaceComponent.AuthPlayspaces`)
+  are admitted on the builds that carry them; `AresInventory.SlotModifiers`
+  stays raw because its element member types (`TargetSlot` 117149320 and
+  `AddedCompatibility` 615017706) do not reproduce as scalar types and its
+  layout has three forms across builds.
 - The property-array routes are off where a build never carried them
   (`AuthUsingCharacters` on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides`
   on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00; `SoundTheAlarm` and
   `EffectLocations` on 12.10, 12.11 and 13.00); admit one only after a replay
   with the array and every counter at zero.
-- The 13.01 `Swiftplay_EoRCredits_GameState_C_ClassNetCache` carries the same
-  `SoundTheAlarm` parameter (2,624 parents in the corpus); its group is not
-  admitted, so those parents stay raw.
 
 ## Considered and not done
 

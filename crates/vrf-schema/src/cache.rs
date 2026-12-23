@@ -426,26 +426,50 @@ impl NetGuidCache {
     pub fn set_net_guid_path(
         &mut self,
         net_guid: u32,
-        path: impl AsRef<str> + Into<String>,
+        path: impl AsRef<str>,
         outer: Option<NetworkGuid>,
     ) {
         let outer = outer.filter(|g| g.is_valid());
-        if let Some(entry) = self.guids.get(&net_guid) {
+        if let Some(entry) = self.guids.get_mut(&net_guid) {
             if &*entry.path == path.as_ref() && entry.outer == outer {
                 return;
             }
+            entry.path = Arc::from(path.as_ref());
+            entry.outer = outer;
+            self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
+            return;
         }
-        let entry = GuidEntry {
-            path: Arc::from(path.into()),
-            outer,
-        };
-        let replaced = self.guids.insert(net_guid, entry).is_some();
-        let generation = if replaced {
-            &mut self.guid_mutate_generation
-        } else {
-            &mut self.guid_insert_generation
-        };
-        *generation = generation.wrapping_add(1);
+        self.guids.insert(
+            net_guid,
+            GuidEntry {
+                path: Arc::from(path.as_ref()),
+                outer,
+            },
+        );
+        self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
+    }
+
+    /// [`Self::set_net_guid_path`] from an already shared path: a reference
+    /// count instead of allocating and copying the text again.
+    #[cfg_attr(not(feature = "checkpoint"), allow(dead_code))]
+    pub(crate) fn set_net_guid_path_arc(
+        &mut self,
+        net_guid: u32,
+        path: Arc<str>,
+        outer: Option<NetworkGuid>,
+    ) {
+        let outer = outer.filter(|g| g.is_valid());
+        if let Some(entry) = self.guids.get_mut(&net_guid) {
+            if entry.path == path && entry.outer == outer {
+                return;
+            }
+            entry.path = path;
+            entry.outer = outer;
+            self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
+            return;
+        }
+        self.guids.insert(net_guid, GuidEntry { path, outer });
+        self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
     }
 
     /// Resolve a NetGUID to its object path.
@@ -542,6 +566,31 @@ impl NetGuidCache {
     #[must_use]
     pub fn replaced_export_groups(&self) -> u64 {
         self.replaced_export_groups
+    }
+
+    /// Drop the path-to-group lookup indexes while keeping the declared
+    /// groups, GUID map and counters. Bumps [`Self::schema_generation`], since
+    /// every group-path lookup now misses.
+    pub fn release_group_lookup_tables(&mut self) {
+        self.by_path = FxHashMap::default();
+        self.by_index = FxHashMap::default();
+        self.by_leaf = FxHashMap::default();
+        self.schema_generation = self.schema_generation.wrapping_add(1);
+    }
+
+    /// Drop the NetGUID-to-path table while keeping groups and counters. Bumps
+    /// [`Self::guid_mutate_generation`], since every GUID lookup now misses.
+    pub fn release_guid_lookup_tables(&mut self) {
+        self.guids = FxHashMap::default();
+        self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
+    }
+
+    /// Release every lookup index once the schema is only read for the
+    /// manifest: keeps [`Self::groups`] and the declaration counters, drops
+    /// every path-to-group and NetGUID-to-path table.
+    pub fn release_lookup_tables(&mut self) {
+        self.release_group_lookup_tables();
+        self.release_guid_lookup_tables();
     }
 
     /// Field exports that overwrote a populated handle with another name.
@@ -804,11 +853,33 @@ mod tests {
 
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].net_guid, 11);
-        assert_eq!(entries[0].path, "/Game/Test.Test_C");
+        assert_eq!(entries[0].path.as_ref(), "/Game/Test.Test_C");
         assert_eq!(entries[0].outer_net_guid, None);
         assert_eq!(entries[1].net_guid, 17);
-        assert_eq!(entries[1].path, "FiringState");
+        assert_eq!(entries[1].path.as_ref(), "FiringState");
         assert_eq!(entries[1].outer_net_guid, Some(11));
+    }
+
+    #[test]
+    fn releasing_lookup_tables_bumps_the_matching_generations() {
+        let mut cache = NetGuidCache::new();
+        cache
+            .declare_export_group("/Game/Test.Test_C".into(), 1, 4)
+            .unwrap();
+        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        let schema = cache.schema_generation();
+        let mutate = cache.guid_mutate_generation();
+
+        cache.release_group_lookup_tables();
+        assert!(cache.get_group_by_path("/Game/Test.Test_C").is_none());
+        assert_eq!(cache.get_path_by_guid(17), Some("/Game/Test.Test_C"));
+        assert_ne!(cache.schema_generation(), schema);
+        assert_eq!(cache.guid_mutate_generation(), mutate);
+
+        cache.release_guid_lookup_tables();
+        assert!(cache.get_path_by_guid(17).is_none());
+        assert_eq!(cache.group_count(), 1);
+        assert_ne!(cache.guid_mutate_generation(), mutate);
     }
 
     #[test]

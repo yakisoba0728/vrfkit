@@ -102,6 +102,7 @@ impl OverlayTable {
     }
 
     /// The `b`-prefixed lookup under the hash of the UNprefixed key.
+    #[cfg(test)]
     #[inline]
     fn lookup_b_prefixed_hashed(
         &self,
@@ -352,12 +353,33 @@ pub fn resolve_field_type_with_checksum(
     handle: Option<u32>,
     checksum: Option<u32>,
 ) -> Option<FieldType> {
+    resolve_field_type_with_checksum_hashed(
+        table,
+        group_path,
+        group_hash_state(group_path),
+        field_name,
+        handle,
+        checksum,
+    )
+}
+
+/// [`resolve_field_type_with_checksum`] with the group's cacheable hash state
+/// in hand: the same resolution, without re-hashing the path per leaf.
+#[must_use]
+pub fn resolve_field_type_with_checksum_hashed(
+    table: &OverlayTable,
+    group_path: &str,
+    group_state: GroupHashState,
+    field_name: Option<&str>,
+    handle: Option<u32>,
+    checksum: Option<u32>,
+) -> Option<FieldType> {
     // No stats here: the refusal still applies, it is just not tallied.
     let mut refused = false;
     resolve_entry(
         table,
         group_path,
-        group_hash_state(group_path),
+        group_state,
         field_name,
         handle,
         checksum,
@@ -485,23 +507,35 @@ fn resolve_in_group(
     handle: Option<u32>,
     refused: &mut bool,
 ) -> Option<(FieldType, DiagnosticName)> {
+    let index = table.index();
+    let entries = table.entries;
     if let Some(name) = field_name {
         // One hash serves both probes; only the field name is folded here.
         let hash = name_hash_from_group(group_state, name);
-        if let Some(field_type) = table
-            .lookup_hashed(hash, group_path, name)
-            .or_else(|| table.lookup_b_prefixed_hashed(hash, group_path, name))
+        if let Some(i) = index
+            .by_name
+            .find(hash, |i| {
+                entries[i].field_name == name && entries[i].group_path == group_path
+            })
+            .or_else(|| {
+                index.by_stripped_name.find(hash, |i| {
+                    entries[i].field_name.strip_prefix('b') == Some(name)
+                        && entries[i].group_path == group_path
+                })
+            })
         {
-            return Some((field_type, DiagnosticName::Wire));
+            return Some((entries[i].field_type, DiagnosticName::Wire));
         }
     }
 
     let handle = handle?;
-    let descriptor_name = table.lookup_handle_hashed(
-        handle_hash_from_group(group_state, handle),
-        group_path,
-        handle,
-    )?;
+    let handle_entries = table.handle_entries;
+    let descriptor_name = handle_entries[index
+        .by_handle
+        .find(handle_hash_from_group(group_state, handle), |i| {
+            handle_entries[i].handle == handle && handle_entries[i].group_path == group_path
+        })?]
+    .field_name;
     // Fail closed when the wire names something ELSE at this handle: reading a
     // new property with the old one's type is the silent shape of a patch (the
     // width often fits, so no counter moves). A bare decimal (`"248"`, an
@@ -513,11 +547,12 @@ fn resolve_in_group(
             return None;
         }
     }
-    let field_type = table.lookup_hashed(
-        name_hash_from_group(group_state, descriptor_name),
-        group_path,
-        descriptor_name,
-    )?;
+    let field_type = entries[index
+        .by_name
+        .find(name_hash_from_group(group_state, descriptor_name), |i| {
+            entries[i].field_name == descriptor_name && entries[i].group_path == group_path
+        })?]
+    .field_type;
     // Report the DESCRIPTOR's name: the type came from it, and the only wire
     // name left here is a bare index like `"248"`.
     Some((field_type, DiagnosticName::Descriptor(descriptor_name)))

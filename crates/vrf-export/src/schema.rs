@@ -2,8 +2,75 @@
 //! file it did not write. Every schema compiles under `parquet` alone; a
 //! table's array builder compiles only with the features that write it.
 
+use arrow_array::builder::{BinaryBuilder, StringBuilder};
+use arrow_array::{BinaryArray, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
+
+/// A non-null UTF-8 column, with its value buffer sized from the actual rows:
+/// `from_iter_values` starts at 1024 bytes and doubles, copying every realloc.
+#[allow(dead_code)]
+fn string_values<'a>(values: impl ExactSizeIterator<Item = &'a str> + Clone) -> StringArray {
+    let rows = values.len();
+    let bytes = values.clone().map(str::len).sum::<usize>();
+    let mut builder = StringBuilder::with_capacity(rows, bytes);
+    for value in values {
+        builder.append_value(value);
+    }
+    builder.finish()
+}
+
+/// A nullable UTF-8 column, sized like [`string_values`].
+#[allow(dead_code)]
+fn optional_string_values<'a>(
+    values: impl ExactSizeIterator<Item = Option<&'a str>> + Clone,
+) -> StringArray {
+    let rows = values.len();
+    let bytes = values
+        .clone()
+        .map(|value| value.map_or(0, str::len))
+        .sum::<usize>();
+    let mut builder = StringBuilder::with_capacity(rows, bytes);
+    for value in values {
+        match value {
+            Some(value) => builder.append_value(value),
+            None => builder.append_null(),
+        }
+    }
+    builder.finish()
+}
+
+/// A non-null binary column, sized like [`string_values`].
+#[allow(dead_code)]
+fn binary_values<'a>(values: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> BinaryArray {
+    let rows = values.len();
+    let bytes = values.clone().map(<[u8]>::len).sum::<usize>();
+    let mut builder = BinaryBuilder::with_capacity(rows, bytes);
+    for value in values {
+        builder.append_value(value);
+    }
+    builder.finish()
+}
+
+/// A nullable binary column, sized like [`string_values`].
+#[allow(dead_code)]
+fn optional_binary_values<'a>(
+    values: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone,
+) -> BinaryArray {
+    let rows = values.len();
+    let bytes = values
+        .clone()
+        .map(|value| value.map_or(0, <[u8]>::len))
+        .sum::<usize>();
+    let mut builder = BinaryBuilder::with_capacity(rows, bytes);
+    for value in values {
+        match value {
+            Some(value) => builder.append_value(value),
+            None => builder.append_null(),
+        }
+    }
+    builder.finish()
+}
 
 /// Declares a table's columns once, in file order. `$schema()` is the Arrow
 /// schema and `$row::columns(rows)` builds the matching arrays, so a column's
@@ -39,8 +106,8 @@ macro_rules! columns {
 }
 
 /// One column of [`columns!`]: its Arrow type, its nullability, or its array.
-/// Non-null columns use `from_iter_values` and nullable ones `from_iter`, the
-/// calls the file bytes are pinned to.
+/// The string and binary builders produce the same arrays `from_iter_values`
+/// and `from_iter` did, with their value buffers pre-sized.
 macro_rules! column {
     (@nullable) => { false };
     (@nullable $kind:ident) => { true };
@@ -82,16 +149,16 @@ macro_rules! column {
         column!(@array arrow_array::BooleanArray::from_iter($rows.clone().map(|r| r.$name)))
     };
     ($rows:ident $name:ident @kind str) => {
-        column!(@array arrow_array::StringArray::from_iter_values($rows.clone().map(|r| &*r.$name)))
+        column!(@array string_values($rows.clone().map(|r| &*r.$name)))
     };
     ($rows:ident $name:ident @opt str) => {
-        column!(@array arrow_array::StringArray::from_iter($rows.clone().map(|r| r.$name.as_deref())))
+        column!(@array optional_string_values($rows.clone().map(|r| r.$name.as_deref())))
     };
     ($rows:ident $name:ident @kind bytes) => {
-        column!(@array arrow_array::BinaryArray::from_iter_values($rows.clone().map(|r| &*r.$name)))
+        column!(@array binary_values($rows.clone().map(|r| &*r.$name)))
     };
     ($rows:ident $name:ident @opt bytes) => {
-        column!(@array arrow_array::BinaryArray::from_iter($rows.clone().map(|r| r.$name.as_deref())))
+        column!(@array optional_binary_values($rows.clone().map(|r| r.$name.as_deref())))
     };
     ($rows:ident $name:ident @kind dict($distinct:literal, $bytes:literal)) => {
         column!(@array crate::dictionary::dict_strs(

@@ -6,7 +6,7 @@ use crate::overlay::{OverlayEntry, OverlayHandleEntry};
 use crate::types::{RotatorQuantization, VectorQuantization};
 
 #[rustfmt::skip]
-pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
+pub static OVERLAY_TABLE: [OverlayEntry; 1143] = [
     OverlayEntry { group_path: "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C:MulticastTriggerExplodeIndicator", field_name: "IndicatorLocation", field_type: FieldType::VectorDouble },
     OverlayEntry { group_path: "/Game/BaseGameState.BaseGameState_C:OrbPickedUpRPC", field_name: "Collectable Orb", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/BaseGameState.BaseGameState_C:OrbPickedUpRPC", field_name: "Orb Gatherer", field_type: FieldType::ObjectNetGuid },
@@ -450,6 +450,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C", field_name: "Time_8_6CD58DD7441CBD0407DD1F89FDD05167", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C", field_name: "Value_5_203891704B7EF064EDB5528BFECC4807", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C", field_name: "Value_7_E46F38AE4D245059AF7BB09E301C3C65", field_type: FieldType::Float },
+    OverlayEntry { group_path: "/Game/Characters/_Core/Equippable_Unarmed.Equippable_Unarmed_C", field_name: "bInPersistentData", field_type: FieldType::Bool },
     OverlayEntry { group_path: "/Game/Equippables/Finishers/Rogue/Desturctible/FXC_Rogue_Finisher_Destructible.FXC_Rogue_Finisher_Destructible_C:Set skeletal Collision", field_name: "Collision Static Mesh Scale", field_type: FieldType::VectorDouble },
     OverlayEntry { group_path: "/Game/Equippables/Guns/HvyMachineGuns/HMG/HeavyMachineGun.HeavyMachineGun_C", field_name: "215", field_type: FieldType::EnumRemainingBits },
     OverlayEntry { group_path: "/Game/Equippables/Guns/HvyMachineGuns/HMG/HeavyMachineGun.HeavyMachineGun_C", field_name: "216", field_type: FieldType::EnumRemainingBits },
@@ -715,6 +716,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache", field_name: "MulticastReceivePlayerTemporaryDeathEvent_Point", field_type: FieldType::Skip },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache", field_name: "MulticastResetForRespawn", field_type: FieldType::Skip },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache", field_name: "MulticastSetPhase", field_type: FieldType::Skip },
+    OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "AFKDetectionComponent", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "CenterDotOpacity", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "CenterDotSize", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "CompetitiveTier", field_type: FieldType::Int32 },
@@ -733,6 +735,8 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "PlayerID", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "PlayerId", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "PlayerInfo", field_type: FieldType::ObjectNetGuid },
+    OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "PlayerMatchStatsComponent", field_type: FieldType::ObjectNetGuid },
+    OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "PlayerScoreComponent", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "PossessedCharacter", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "ProfileName", field_type: FieldType::FString },
     OverlayEntry { group_path: "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", field_name: "R", field_type: FieldType::Byte },
@@ -834,6 +838,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C", field_name: "216", field_type: FieldType::EnumRemainingBits },
     OverlayEntry { group_path: "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C", field_name: "MyEquippable", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C", field_name: "ReplicatedMovement", field_type: FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber } },
+    OverlayEntry { group_path: "/Script/InputTooling.AimToolingSkeletalTargetComponent", field_name: "bShouldBeAttached", field_type: FieldType::Bool },
     OverlayEntry { group_path: "/Script/ShooterGame.AbilityRechargeComponent", field_name: "CurrentCharges", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.AbilityRechargeComponent", field_name: "MaxCharges", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.AbilityRechargeCooldownComponent", field_name: "ChargesInUse", field_type: FieldType::Int32 },
@@ -846,6 +851,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Script/ShooterGame.AbilityResourceComponent", field_name: "PredictedResourceAmount", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.AbilityTrackingDelegateComponent", field_name: "AbilityTrackingComponent", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Script/ShooterGame.AmmoComponent", field_name: "AuthResourceAmount", field_type: FieldType::Int32 },
+    OverlayEntry { group_path: "/Script/ShooterGame.AresAbilitySystemComponent", field_name: "CachedAttributeSet", field_type: FieldType::ObjectNetGuid },
     OverlayEntry { group_path: "/Script/ShooterGame.AresAbilitySystemComponent_ClassNetCache", field_name: "ClientActivateAbility", field_type: FieldType::Skip },
     OverlayEntry { group_path: "/Script/ShooterGame.AresAttributeSet", field_name: "BaseValue", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.AresAttributeSet", field_name: "CurrentValue", field_type: FieldType::Float },
@@ -884,6 +890,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Script/ShooterGame.BasicCombatStatsComponent", field_name: "AggregateKills", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.BlindManagerComponent", field_name: "LongestActiveBlindDuration", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.CalloutRegionTrackingComponent", field_name: "CurrentRegion", field_type: FieldType::ObjectNetGuid },
+    OverlayEntry { group_path: "/Script/ShooterGame.ChildDamageSectionComponent", field_name: "Life", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.ChildDamageSectionComponent", field_name: "MaximumLife", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.ChildDamageSectionComponent", field_name: "bAlive", field_type: FieldType::Bool },
     OverlayEntry { group_path: "/Script/ShooterGame.ChildDamageSectionComponent_ClassNetCache", field_name: "MulticastNotifySetLife", field_type: FieldType::Skip },
@@ -1133,6 +1140,7 @@ pub static OVERLAY_TABLE: [OverlayEntry; 1135] = [
     OverlayEntry { group_path: "/Script/ShooterGame.SignatureAbilityResourceComponent", field_name: "PredictedResourceAmount", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.SignatureAbilityResourceComponent", field_name: "TotalChargesAllowedToPurchaseThisRound", field_type: FieldType::Int32 },
     OverlayEntry { group_path: "/Script/ShooterGame.SplineMovementComponent", field_name: "ServerMovementTime", field_type: FieldType::Float },
+    OverlayEntry { group_path: "/Script/ShooterGame.SplineMovementComponent", field_name: "SpeedAlongSpline", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.UsableComponent", field_name: "HighestProgress", field_type: FieldType::Float },
     OverlayEntry { group_path: "/Script/ShooterGame.UsableComponent", field_name: "bIsActive", field_type: FieldType::Bool },
     OverlayEntry { group_path: "/Script/ShooterGame.ZoomMultiplierComponent", field_name: "SourceFov", field_type: FieldType::Float },

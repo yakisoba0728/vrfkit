@@ -377,6 +377,24 @@ class ParquetHelperTests(TempDirTestCase):
                                        lambda batch: wire.pa.nulls(batch.num_rows, wire.pa.bool_())))
         self.assertEqual(none, [])
 
+    def test_iter_selected_probe_columns_keeps_ordinals_and_skips_unmatched_groups(self):
+        path = self.window_file(self.tmp())
+        mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
+        expected = list(wire.iter_selected(path, ["t", "v"], mask))
+        calls = []
+        original = pq.ParquetFile.iter_batches
+
+        def spy(self_, *args, **kwargs):
+            calls.append((tuple(kwargs.get("columns") or ()),
+                          tuple(kwargs.get("row_groups") or ())))
+            return original(self_, *args, **kwargs)
+
+        with unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
+            got = list(wire.iter_selected(path, ["t", "v"], mask, probe_columns=["t"]))
+        self.assertEqual(got, expected)
+        full_groups = {g for cols, groups in calls if cols == ("t", "v") for g in groups}
+        self.assertEqual(full_groups, {2, 3})
+
     def window_file(self, root, *, statistics=True):
         # Ten rows per row group, time ascending: groups cover [0,9], [10,19], ...
         pq.write_table(pa.table({"t": pa.array(range(50), pa.int64()), "v": pa.array(range(50), pa.int64())}),

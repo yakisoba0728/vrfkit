@@ -331,7 +331,8 @@ impl FileChunks {
     }
 
     /// Read the `size`-byte body the last header declared into `buf`, which
-    /// is emptied first and reused. Only bodies that are buffered are bounded:
+    /// is resized and reused without zeroing initialized bytes. Only bodies
+    /// that are buffered are bounded:
     /// a skipped one is seeked over and costs no memory, which keeps the
     /// errors of a walk identical to the slice path's. The bound and the
     /// reservation are checked before any byte is read, so a crafted header
@@ -343,15 +344,21 @@ impl FileChunks {
             }
             .into());
         }
-        buf.clear();
-        buf.try_reserve_exact(size).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                format!("cannot reserve {size} bytes for a chunk"),
-            )
-        })?;
-        buf.resize(size, 0);
-        self.file.read_exact(buf)?;
+        if buf.len() < size {
+            buf.try_reserve_exact(size - buf.len()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    format!("cannot reserve {size} bytes for a chunk"),
+                )
+            })?;
+            buf.resize(size, 0);
+        } else {
+            buf.truncate(size);
+        }
+        if let Err(error) = self.file.read_exact(&mut buf[..size]) {
+            buf.clear();
+            return Err(error.into());
+        }
         Ok(())
     }
 

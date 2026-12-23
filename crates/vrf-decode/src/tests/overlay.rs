@@ -8,7 +8,7 @@ use crate::decode::{DecodeError, FieldType, decode_field};
 use crate::overlay::{
     OverlayEntry, OverlayHandleEntry, OverlayResult, OverlayStats, OverlayTable, apply_overlay,
     apply_overlay_with_checksum, canonical_group, group_hash_state, lookup_checksum,
-    resolve_field_type, resolve_field_type_with_checksum,
+    resolve_field_type, resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed,
 };
 use crate::scoped_types::SCOPED_TYPES;
 use crate::types::{RotatorQuantization, VectorQuantization};
@@ -1419,4 +1419,31 @@ fn interactable_user_fields_decode_their_wire_payloads() {
     let cancelled = apply("UseFinishType", 3, 985_368_745, &[0x02], 2);
     assert_eq!(cancelled.value_i64, Some(2));
     assert_eq!((stats.decoded_ok, stats.decoded_err), (12, 0));
+}
+
+/// The cached-hash entry point resolves exactly like the path-hashing one,
+/// for every table, alias, handle and checksum fallback.
+#[test]
+fn hashed_field_resolution_matches_the_path_entry_point() {
+    let cases = [
+        (BOMB_GS, Some("Owner"), Some(2), None),
+        (BOMB_GS, Some("NoSuchField"), Some(2), Some(2_976_205_367)),
+        (SWIFT_GS, Some("Owner"), Some(2), None),
+        ("/test", Some("PlayerID"), None, Some(CHECKSUM_TYPES[0].0)),
+        ("/Game/NeverSeen.NeverSeen_C", Some("Owner"), Some(3), None),
+    ];
+    for (group, field, handle, checksum) in cases {
+        assert_eq!(
+            resolve_field_type_with_checksum_hashed(
+                &TABLE,
+                group,
+                group_hash_state(group),
+                field,
+                handle,
+                checksum,
+            ),
+            resolve_field_type_with_checksum(&TABLE, group, field, handle, checksum),
+            "{group} {field:?} {handle:?} {checksum:?}"
+        );
+    }
 }

@@ -264,6 +264,22 @@ pub(super) fn print(
         "  FocusProjectiles refused: {} parent updates with a mismatched declaration",
         totals.sink.focus_projectiles_declaration_refusals
     );
+    eprintln!(
+        "  ActorListActors trailers: {} empty deltas",
+        totals.sink.actor_list_actors_empty_trailers
+    );
+    eprintln!(
+        "  PlayspaceAuthPlayspaces trailers: {} empty deltas",
+        totals.sink.playspace_auth_playspaces_empty_trailers
+    );
+    eprintln!(
+        "  ActorListActors refused: {} parent updates with a mismatched declaration",
+        totals.sink.actor_list_actors_declaration_refusals
+    );
+    eprintln!(
+        "  PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
+        totals.sink.playspace_auth_playspaces_declaration_refusals
+    );
     eprintln!("  Truncated RPCs:   {}", totals.sink.truncated_rpcs);
     eprintln!("  RPC param walks:  {}", totals.sink.rpc_param_walks);
     eprintln!(
@@ -494,6 +510,22 @@ fn print_checkpoints(cp: &CheckpointStats) {
     eprintln!(
         "  Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
         cp.sink.focus_projectiles_declaration_refusals
+    );
+    eprintln!(
+        "  Checkpoint ActorListActors trailers: {} empty deltas",
+        cp.sink.actor_list_actors_empty_trailers
+    );
+    eprintln!(
+        "  Checkpoint PlayspaceAuthPlayspaces trailers: {} empty deltas",
+        cp.sink.playspace_auth_playspaces_empty_trailers
+    );
+    eprintln!(
+        "  Checkpoint ActorListActors refused: {} parent updates with a mismatched declaration",
+        cp.sink.actor_list_actors_declaration_refusals
+    );
+    eprintln!(
+        "  Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
+        cp.sink.playspace_auth_playspaces_declaration_refusals
     );
     eprintln!(
         "  Checkpoint movement: {} failures",

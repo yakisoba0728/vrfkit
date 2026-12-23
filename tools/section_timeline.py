@@ -52,8 +52,14 @@ def _opened(row, ordinal):
 
 def _replay(history, stop=None):
     """(states, error_at, error): states[i] is the open record after i rows;
-    error is the first lifetime defect and error_at its row index (or None)."""
-    states, active = [None], None
+    error is the first lifetime defect and error_at its row index (or None).
+
+    A dormant close releases the channel without ending the actor. A wake-up
+    open after dormancy continues the same lifetime: on the same channel the
+    original open record stays, and on another channel the new open becomes
+    the active record. A different actor after dormancy starts a new channel
+    occupancy. A second open without a dormant in between is still a defect."""
+    states, active, dormant = [None], None, False
     for i, (ordinal, row) in enumerate(history):
         if stop is not None:
             reason = stop(i, row)
@@ -61,14 +67,25 @@ def _replay(history, stop=None):
                 return states, i, reason
         if row["event"] == "open":
             if active is not None:
-                return states, i, "reopen_without_close"
-            active = _opened(row, ordinal)
+                if not dormant:
+                    return states, i, "reopen_without_close"
+                if (row["actor_net_guid"] != active["actor_net_guid"]
+                        or row["channel_index"] != active["channel_index"]):
+                    active = _opened(row, ordinal)
+                dormant = False
+            else:
+                active = _opened(row, ordinal)
+                dormant = False
         elif row["event"] == "close":
             if active is None:
                 return states, i, "close_without_open"
             if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
                 return states, i, "close_identity_mismatch"
             active = None
+            dormant = False
+        elif row["event"] == "dormant":
+            if active is not None:
+                dormant = True
         states.append(active)
     return states, None, None
 
@@ -96,20 +113,17 @@ def _packet_index(history):
         last[0] = packet
         return None
 
-    _, _, error = _replay(history, stop)
+    states, error_at, error = _replay(history, stop)
     if error:
         return error, None, None, None
     packets = [r["packet_id"] for _, r in history]
-    # The prefix read keeps a record only while the last row opened it; for a
-    # validated trace that is the same state, and any other event clears it.
-    states = [None, *(_opened(r, o) if r["event"] == "open" else None for o, r in history)]
     return None, packets, set(packets), states
 
 
 def _traces(rows):
     actors, channels = collections.defaultdict(_History), collections.defaultdict(_History)
     for ordinal, row in rows:
-        if row.get("event") in ("open", "close"):
+        if row.get("event") in ("open", "close", "dormant"):
             actors[row["actor_net_guid"]].append((ordinal, row))
             channels[row["channel_index"]].append((ordinal, row))
     return actors, channels
@@ -190,8 +204,10 @@ def _arithmetic(prior, section, route):
         except OverflowError:
             prediction = math.inf
         if math.isfinite(prediction):
-            result.update(predicted_result=prediction, matches=prediction == section["life_result"],
-                          status="observed_arithmetic_only")
+            result.update(
+                predicted_result=prediction,
+                matches=struct.pack("<f", prediction) == struct.pack("<f", section["life_result"]),
+                status="observed_arithmetic_only")
         else:
             result["status"] = "f32_prediction_overflow"
     return result
@@ -383,10 +399,10 @@ def build(raw, actor_rows):
 
 
 def actor_rows(path):
-    """(physical row ordinal, row) for each open/close row of actors.parquet."""
+    """(physical row ordinal, row) for each open/close/dormant row of actors.parquet."""
     columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
     with closing(iter_selected(path, columns, lambda b: pc.is_in(
-            text(b, "event"), value_set=pa.array(["open", "close"])))) as selected:
+            text(b, "event"), value_set=pa.array(["open", "close", "dormant"])))) as selected:
         for ordinal, row in selected:
             row["_ordinal"] = ordinal
             yield ordinal, row

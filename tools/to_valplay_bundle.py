@@ -1393,13 +1393,15 @@ class _FieldColumns(NamedTuple):
     group_names: list
     handle: object
     field_name: list
-    bit_count: list
+    bit_count: object
     raw_bits: list
     value_i64: list
     value_f64: list
     value_bool: list
     value_str: list
     class_net_cache: bytearray
+    unresolved: bytearray
+    named: bytearray
 
 
 #: The columns `_load_field_columns` reads: not `compatible_checksum`, which
@@ -1483,10 +1485,14 @@ def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
             ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle")}
     obj = array.array("q")
     group_ids = array.array("q")
+    bit_count = array.array("q")
+    bit_count_nulls = None
     lists = {name: [] for name in (
-        "bit_count", "field_name", "raw_bits",
+        "field_name", "raw_bits",
         "value_i64", "value_f64", "value_bool", "value_str")}
     flags = bytearray()
+    unresolved_flags = bytearray()
+    named_flags = bytearray()
     group_index = {}
     intern = {}
     rpc_names = _raw_wanted_names()
@@ -1500,10 +1506,24 @@ def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
             n_rows += table.num_rows
             for name, values in ints.items():
                 values.frombytes(_int64_chunk(table.column(name), name))
-            for name in ("bit_count", "value_i64", "value_f64", "value_bool"):
+            bits = table.column("bit_count")
+            if bits.null_count == 0 and bit_count_nulls is None:
+                bit_count.frombytes(_int64_chunk(bits, "bit_count"))
+            else:
+                if bit_count_nulls is None:
+                    bit_count_nulls = list(bit_count)
+                bit_count_nulls.extend(_nullable_numeric_to_pylist(bits))
+            for name in ("value_i64", "value_f64", "value_bool"):
                 lists[name] += _nullable_numeric_to_pylist(table.column(name))
             for name in ("field_name", "value_str"):
                 lists[name] += _dict_column_to_pylist(table.column(name), intern)
+            unresolved_flags += _string_flags(
+                table.column("field_name"),
+                lambda name: name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+            ).astype(numpy.uint8).tobytes()
+            named_flags += _string_flags(
+                table.column("field_name"), lambda name: name is not None,
+            ).astype(numpy.uint8).tobytes()
             guids = table.column("object_net_guid").combine_chunks()
             obj.frombytes(pc.fill_null(pc.cast(guids, pa.int64()), -1)
                           .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
@@ -1524,11 +1544,12 @@ def _load_field_columns(fields_path: Path, verbose: bool) -> _FieldColumns:
         obj=obj,
         channel=ints["channel_index"],
         group_id=group_ids, group_names=list(group_index), handle=ints["handle"],
-        field_name=lists["field_name"], bit_count=lists["bit_count"],
+        field_name=lists["field_name"],
+        bit_count=bit_count_nulls if bit_count_nulls is not None else bit_count,
         raw_bits=lists["raw_bits"],
         value_i64=lists["value_i64"], value_f64=lists["value_f64"],
         value_bool=lists["value_bool"], value_str=lists["value_str"],
-        class_net_cache=flags,
+        class_net_cache=flags, unresolved=unresolved_flags, named=named_flags,
     )
 
 
@@ -1595,9 +1616,7 @@ def _group_rows(cols: _FieldColumns):
     order decides how events tying on (packet_id, time_ms) are written."""
     n = cols.n_rows
     # Counted, to compare with quality.net.unresolved_rpc_payloads_preserved.
-    unresolved = numpy.fromiter(
-        (name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME for name in cols.field_name),
-        dtype=bool, count=n)
+    unresolved = numpy.frombuffer(cols.unresolved, dtype=numpy.uint8).astype(bool)
     rpc = numpy.frombuffer(cols.class_net_cache, dtype=numpy.uint8).astype(bool)
     packet = numpy.frombuffer(cols.packet_id, dtype=numpy.int64)
     actor = numpy.frombuffer(cols.actor, dtype=numpy.int64)
@@ -2110,8 +2129,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     counts = _RpcCounts()
     first = rpc_groups.first_rows()
     sizes = rpc_groups.sizes()
-    named = numpy.fromiter((name is not None for name in cols.field_name),
-                           dtype=bool, count=cols.n_rows)
+    named = numpy.frombuffer(cols.named, dtype=numpy.uint8).astype(bool)
     # Whether any row of a group is named, per group in iteration order.
     group_named = rpc_groups.any_row(named)
     dropped = ~group_named

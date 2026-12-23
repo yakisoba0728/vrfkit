@@ -211,15 +211,12 @@ def build(export_dir: Path) -> dict:
     shot_times = []
     weapon_rpc_times = defaultdict(list)
 
-    for row in range(len(fields["time_ms"])):
-        time_ms = fields["time_ms"][row]
-        packet_id = fields["packet_id"][row]
-        actor = fields["actor_net_guid"][row]
-        obj = fields["object_net_guid"][row]
-        group = fields["group_path"][row] or ""
-        name = fields["field_name"][row]
-        integer = fields["value_i64"][row]
-        floating = fields["value_f64"][row]
+    for row, (time_ms, packet_id, actor, obj, group, name, integer, floating) in enumerate(zip(
+        fields["time_ms"], fields["packet_id"], fields["actor_net_guid"],
+        fields["object_net_guid"], fields["group_path"], fields["field_name"],
+        fields["value_i64"], fields["value_f64"], strict=True,
+    )):
+        group = group or ""
 
         if group.endswith("AmmoComponent") and name == "AuthResourceAmount" and integer is not None:
             if path_of.get(obj) == MAGAZINE_PATH:

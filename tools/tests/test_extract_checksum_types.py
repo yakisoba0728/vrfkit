@@ -263,6 +263,24 @@ class LearnTests(TempDirTestCase):
         })
         self.assertEqual((resolved, conflicts), ({3: "FieldType::RawBits"}, {}))
 
+    def test_a_scoped_checksum_is_never_learned(self):
+        """Scoped types must not become reachable by checksum alone, even when
+        an exact table entry shares the checksum."""
+        temp = self.tmp()
+        manifest = temp / "manifest.json"
+        manifest.write_text(json.dumps({"net_field_export_groups": [
+            {"path": "/g", "fields": [
+                {"name": "Scoped", "compatible_checksum": 7},
+                {"name": "Other", "compatible_checksum": 8},
+            ]},
+        ]}), encoding="utf-8")
+        resolved, conflicts = gen.learn([manifest], {
+            ("/g", "Scoped"): "FieldType::Bool",
+            ("/g", "Other"): "FieldType::Int32",
+        }, {7})
+        self.assertEqual((resolved, conflicts), ({8: "FieldType::Int32"}, {}))
+        self.assertIn(2035145197, gen.load_scoped_checksums())
+
 
 class CliGuardTests(TempDirTestCase):
     def test_missing_manifest_is_a_failure_not_a_successful_skip(self):

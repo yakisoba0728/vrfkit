@@ -24,12 +24,14 @@ from atomic_io import atomic_write_text
 ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {} kills / "
                   "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
                   "{} visible overrides / {} using characters / {} spawned attributes / "
-                  "{} spotted characters / {} effect locations")
+                  "{} spotted characters / {} effect locations / {} actor list actors / "
+                  "{} playspace auth playspaces")
 ROUTES = tuple(f"route_children_{name}" for name in (
     "player_information", "tracked_rewards", "selected_v2", "kill_data",
     "server_active_effects", "requested_ignore_actors", "active_blinds", "projectile_path",
     "focus_projectiles", "visible_character_overrides", "auth_using_characters",
-    "spawned_attributes", "spotted_characters", "ability_effect_locations"))
+    "spawned_attributes", "spotted_characters", "ability_effect_locations",
+    "actor_list_actors", "playspace_auth_playspaces"))
 
 # Added with the exact 12.05 FocusProjectiles route. A summary or manifest
 # without them is from an older executable; their absence is never a zero.
@@ -39,6 +41,13 @@ FOCUS_PROJECTILES_COUNTERS = ("route_children_focus_projectiles", "focus_project
 # Added with the AbilityCastsThisRound EffectLocations route: empty deltas whose one
 # extra zero byte was spared. Absent in an older executable's output, never a zero.
 ABILITY_EFFECT_LOCATIONS_COUNTERS = ("ability_effect_locations_empty_trailers",)
+
+# Added with the ActorListTransitionContext.Actors and
+# PlayspaceComponent.AuthPlayspaces single-object array routes.
+SINGLE_OBJECT_ARRAY_COUNTERS = (
+    "actor_list_actors_empty_trailers", "actor_list_actors_declaration_refusals",
+    "playspace_auth_playspaces_empty_trailers", "playspace_auth_playspaces_declaration_refusals",
+)
 
 # Current native ComponentDataStream counters. A baseline, summary or manifest
 # carrying any legacy tail/trailer name is refused; its numbers are never
@@ -152,6 +161,13 @@ LINES = (
     # refused, raw kept. Not a count of distinct declarations.
     ("FocusProjectiles refused: {} parent updates with a mismatched declaration",
      "focus_projectiles_declaration_refusals", "PG"),
+    ("ActorListActors trailers: {} empty deltas", "actor_list_actors_empty_trailers", "PG"),
+    ("PlayspaceAuthPlayspaces trailers: {} empty deltas",
+     "playspace_auth_playspaces_empty_trailers", "PG"),
+    ("ActorListActors refused: {} parent updates with a mismatched declaration",
+     "actor_list_actors_declaration_refusals", "PG"),
+    ("PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
+     "playspace_auth_playspaces_declaration_refusals", "PG"),
     ("Truncated RPCs: {}", "truncated_rpcs", "G"),
     ("RPC param walks: {}", "rpc_param_walks", "PG"),
     # Legitimately nonzero (ActiveGameplayEffects custom delta): pinned, not gated.
@@ -219,6 +235,14 @@ LINES = (
      "cp_ability_effect_locations_empty_trailers", "PG"),
     ("Checkpoint FocusProjectiles refused: {} parent updates with a mismatched declaration",
      "cp_focus_projectiles_declaration_refusals", "PG"),
+    ("Checkpoint ActorListActors trailers: {} empty deltas",
+     "cp_actor_list_actors_empty_trailers", "PG"),
+    ("Checkpoint PlayspaceAuthPlayspaces trailers: {} empty deltas",
+     "cp_playspace_auth_playspaces_empty_trailers", "PG"),
+    ("Checkpoint ActorListActors refused: {} parent updates with a mismatched declaration",
+     "cp_actor_list_actors_declaration_refusals", "PG"),
+    ("Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
+     "cp_playspace_auth_playspaces_declaration_refusals", "PG"),
     ("Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
      "cp_movement_component_streams cp_movement_component_complete "
      "cp_movement_component_errors cp_movement_component_empty", "PG"),

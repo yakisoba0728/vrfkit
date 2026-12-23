@@ -123,9 +123,10 @@ assert counts["columns"] == 2
 ## Resource and failure behavior
 
 The implementation reads `ParquetFile.iter_batches`, with read-ahead buffering
-and threaded column reads disabled. It holds one Arrow batch and converts one
-row at a time. It never calls `read_table`, materializes a complete table or
-collects the batch iterator. The default batch limit is 8,192 rows;
+and threaded column reads disabled. It holds one Arrow batch, pre-encodes its
+distinct dictionary values once, and assembles one row at a time. It never
+calls `read_table`, materializes a complete table or collects the batch
+iterator. The default batch limit is 8,192 rows;
 `--batch-size` must be a positive integer representable on the platform.
 
 This is a row-count bound, not a fixed byte or RSS limit. A single large binary

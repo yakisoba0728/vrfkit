@@ -11,16 +11,16 @@ phase the replay lacks stays null.
 `RoundResults` is joined by `RoundNumber` but never makes a row: a surrender
 pads it with awarded rounds nobody played (12 on each public fixture).
 
-`plant_site` is the letter of the `BombDestination_<letter>` actor that sent
-`MulticastActivateBombSiteEffects.BombLocation` for the plant (A = 0, B = 1,
-C = 2), named by net_guids.parquet. `TimedBomb.PlantedAtSite` and
-`BombPlantedRPC.PlantSite` are only the fallback: UE delta compression omits
-the default enum value, so site A never replicates there (8 of 12 plants on
-a 13.11 export carried no site). Two sources that name different sites fail
-the run. The bomb columns (`plant_x/y/z`, `planter_guid`, `defuser_guid`,
-`defuse_reached_half`, `plant_attempts`, `defuse_taps`) are filed into a round
-by time like the plant; a count is null, not 0, when the replay never
-replicates its field. `ceremony` is the class of the actor
+`plant_site` is the replicated site (A = 0, B = 1, C = 2):
+`TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` are the wire sources,
+and when neither sends a value the enum's omitted default is site A. A
+`BombDestination_<letter>` actor name is not a site source (Icebox's
+`BombDestination_A_0` has `BombSite` B); a differing name is counted, never
+used to name the site or fail the run. Two replicated sources that name
+different sites fail the run. The bomb columns (`plant_x/y/z`, `planter_guid`,
+`defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps`) are
+filed into a round by time like the plant; a count is null, not 0, when the
+replay never replicates its field. `ceremony` is the class of the actor
 `BombGameState.ChosenCeremonyForRound` names, written after the round ends.
 """
 
@@ -75,7 +75,7 @@ SCHEMA = pa.schema([
     ("round_ordinal", pa.int32()), ("round_number", pa.int32()),
     *((column, pa.int64()) for column in PHASE_COLUMNS.values()),
     *((column, pa.string()) for column in (*RESULT_COLUMNS.values(), "attacker_team")),
-    # plant_site: 0 = A, 1 = B, 2 = C, from the BombDestination actor that played the plant.
+    # plant_site: 0 = A, 1 = B, 2 = C, from the replicated site values (omitted default A).
     ("plant_ms", pa.int64()), ("plant_site", pa.int32()),
     ("defuse_ms", pa.int64()), ("explode_ms", pa.int64()),
     *((axis, pa.float64()) for axis in ("plant_x", "plant_y", "plant_z")),
@@ -89,7 +89,7 @@ SCHEMA = pa.schema([
 PLACED = ("round_number", "plant_site", *SPIKE_COLUMNS.values(), "site_effects", "rpc_site",
           "effects_location", "rpc_location", "planter", "ceremony")
 #: Columns whose count is null when the replay never replicates the field.
-SITE_SOURCES = ("BombDestination", "PlantedAtSite", "BombPlantedRPC.PlantSite")
+SITE_SOURCES = ("PlantedAtSite", "BombPlantedRPC.PlantSite", "default A")
 COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "phase repeated in a round (first kept)", *PHASE_RPCS.values(),
               "named RPC repeated in its frame", "unstarted final round (dropped)",
@@ -100,6 +100,7 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
               "max |roundStarted - start_ms| ms",
               *(f"plant_site from {source}" for source in SITE_SOURCES),
               "plants without a plant_site", "plant site sources disagree",
+              "BombDestination name disagrees with plant_site",
               "plant location sources disagree", "BombLocation rows on an unnamed actor",
               "BombDestination GUIDs named two sites", "BombPlantStartRPC invocations",
               "BombDefuseState defusing writes", "CurrentDefuseSection rows",
@@ -134,10 +135,20 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
     guid = "net_guid" if file == "net_guids" else "actor_net_guid"
     rows = read_selected(path, [guid, column], mask)
     out = {}
+    conflicted = set()
     for g, value in zip(rows[guid], rows[column]):
-        if out.setdefault(g, value) not in (value, None):
+        if value is None:
+            out.setdefault(g, None)
+            continue
+        if g in conflicted:
+            continue
+        previous = out.get(g)
+        if previous is None:
+            out[g] = value
+        elif previous != value:
             counts[key] += 1
             out[g] = None
+            conflicted.add(g)
     return out
 
 
@@ -251,8 +262,16 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         else:
             placed.setdefault((index, what), []).append((t, value))
     for (index, what), values in placed.items():
+        if what in ("plant_site", "rpc_site"):
+            if any(value is None for _, value in values):
+                rounds[index]["_site_unusable"] = True
+            values = [(t, value) for t, value in values if value is not None]
+            if not values:
+                continue
         if len(values) > 1:  # never pick one
             counts[f"{what} repeated in a round (left null)"] += 1
+            if what in ("plant_site", "rpc_site"):
+                rounds[index]["_site_ambiguous"] = True
             continue
         t, value = values[0]
         if what in ("plant_site", "round_number") or what in SPIKE_COLUMNS.values():
@@ -280,7 +299,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if index >= 0 and section is not None and section >= HALF_SECTION:
             reached[index] = True
     last_defuser = {}
-    for t, who in sorted(defusers):
+    for t, who in sorted(defusers, key=lambda x: x[0]):
         index = bisect.bisect_right(opens, t) - 1
         if index >= 0:
             last_defuser.setdefault(index, []).append((t, who))
@@ -336,20 +355,36 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
 
 def _finish_plant(r: dict, counts: Counter, problems: list) -> None:
     """Resolve one round's site and location from the sources filed into it,
-    then drop the private keys. The BombDestination actor that played the
-    effects names the site; PlantedAtSite and the plant RPC only back it up,
-    and a source that disagrees with another fails the run."""
-    named = {"BombDestination": r.pop("_site_effects", None), "PlantedAtSite": r["plant_site"],
+    then drop the private keys. The replicated `PlantedAtSite` and
+    `BombPlantedRPC.PlantSite` values name the site; an omitted enum is the
+    default site A. A `BombDestination` actor name is only diagnostic evidence
+    and never names the site or fails the run."""
+    destination = r.pop("_site_effects", None)
+    ambiguous = r.pop("_site_ambiguous", False)
+    unusable = r.pop("_site_unusable", False)
+    named = {"PlantedAtSite": r["plant_site"],
              "BombPlantedRPC.PlantSite": r.pop("_rpc_site", None)}
     seen = {source: site for source, site in named.items() if site is not None}
-    if len(set(seen.values())) > 1:
+    planted = r["plant_ms"] is not None or r.get("_effects_location") is not None or r.get("_rpc_location") is not None
+    conflict = len(set(seen.values())) > 1
+    if conflict:
         counts["plant site sources disagree"] += 1
         problems.append(f"plant site sources disagree in round {r['round_number']}: {seen}")
-    source = next(iter(seen), None)
-    r["plant_site"] = seen[source] if source else None
-    if source:
+        r["plant_site"] = None
+    elif ambiguous:
+        r["plant_site"] = None
+    elif seen:
+        source = next(iter(seen))
+        r["plant_site"] = seen[source]
         counts[f"plant_site from {source}"] += 1
-    elif r["plant_ms"] is not None or r.get("_effects_location") or r.get("_rpc_location"):
+    elif planted and not unusable:
+        r["plant_site"] = 0
+        counts["plant_site from default A"] += 1
+    else:
+        r["plant_site"] = None
+    if destination is not None and r["plant_site"] is not None and destination != r["plant_site"]:
+        counts["BombDestination name disagrees with plant_site"] += 1
+    if not conflict and r["plant_site"] is None and planted:
         counts["plants without a plant_site"] += 1
     where = {r.pop("_effects_location", None), r.pop("_rpc_location", None)} - {None}
     if len(where) > 1:

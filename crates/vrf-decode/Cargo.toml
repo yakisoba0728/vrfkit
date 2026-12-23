@@ -9,6 +9,7 @@ description = "Type-aware field decoders for Unreal Engine replay primitives"
 
 [dependencies]
 vrf-bitio = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

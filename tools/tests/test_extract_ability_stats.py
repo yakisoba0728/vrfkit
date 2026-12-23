@@ -238,6 +238,15 @@ class CastTests(AbilityFixture):
         self.assertEqual(document["counts"]["EffectLocations windows that did not decode"], 1)
         self.assertEqual(document["casts"][0]["effect_locations"], [None])  # a visible absence
 
+    def test_the_spared_empty_delta_trailer_decodes_as_an_empty_update(self):
+        trailer = row(100, 1, COMP_1, child(0, "EffectLocations"), handle=LOCATIONS_ARRAY,
+                      bit_count=24, raw_bits=bytes([2, 0, 0]))
+        document = self.build([*cast_rows(100, 1, COMP_1, 0), trailer])
+        counts = document["counts"]
+        self.assertEqual(counts["EffectLocations windows with a spared empty trailer"], 1)
+        self.assertEqual(counts["EffectLocations windows that did not decode"], 0)
+        self.assertEqual(document["casts"][0]["effect_locations"], [None])
+
     def test_typed_effect_location_rows_are_checked_against_the_window_not_replayed(self):
         points = ((1.0, 2.0, 3.0), (4.5, -5.5, 6.5))
         rows = [*cast_rows(100, 1, COMP_1, 0), *locations_rows(100, 1, COMP_1, 0, *points),

@@ -119,6 +119,13 @@ class PlayerBodiesTests(unittest.TestCase):
                          .counts["manifest_history_disagreements"], 1)
         self.assertEqual(self.bodies(RECONNECT).counts["manifest_history_disagreements"], 0)
 
+    def test_a_player_without_a_subject_does_not_admit_its_pawn_as_a_body(self):
+        manifest = {"players": [{"actor_net_guid": 256, "subject": None,
+                                 "character_net_guid": 100}]}
+        bodies = identity.player_bodies(manifest, [spawned(256, 100, 66)])
+        self.assertEqual(bodies.subjects, {})
+        self.assertEqual(bodies.counts["player_body_pawns"], 0)
+
     def test_a_manifest_character_with_no_history_is_counted_and_still_admitted(self):
         bodies = identity.player_bodies(MANIFEST, [])
         self.assertEqual(bodies.counts["manifest_characters_without_history"], 2)

@@ -130,6 +130,13 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
 
 
 PATH_KEY = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
+#: Independent literal manifest declaration for the path parameter group.
+PATH_DECLARATION = (
+    (0, "NetworkedProjectilePath", 2930105559),
+    (1, "Timestamp", 428236735),
+    (2, "248", 3297288707),
+    (3, "Velocity", 3164680651),
+)
 CONTEXT = {"time_ms": 1, "packet_id": 2, "channel_index": 3, "actor_net_guid": 4, "object_net_guid": 5}
 
 
@@ -145,12 +152,13 @@ def export_rows(parent):
     return rows + [{**parent, "handle": 1, "compatible_checksum": PATH_KEY[2]}]
 
 
-def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes")):
+def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None):
     """main() over one synthetic export: `(exit code, stdout)`."""
     with tempfile.TemporaryDirectory() as directory:
         export = Path(directory)
-        groups = [{"path": evidence.PATH_GROUP, "fields": [
-            {"handle": 0, "name": "NetworkedProjectilePath", "compatible_checksum": PATH_KEY[2]}]}]
+        fields = declaration or [
+            {"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
+        groups = [{"path": evidence.PATH_GROUP, "fields": fields}]
         (export / "manifest.json").write_text(
             json.dumps({"net_field_export_groups": groups if declared else []}), encoding="utf-8")
         types = {"compatible_checksum": pa.uint32(), "bit_count": pa.uint32(), "raw_bits": pa.binary(),
@@ -183,6 +191,23 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("orphan children: {'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 1}", out)
         self.assertIn(f"declaration mismatch: '{evidence.PATH_GROUP}'", out)
+
+    def test_the_pinned_path_declarations_match_the_literal_manifest(self):
+        self.assertEqual(
+            {h: (n, c) for h, (n, c) in evidence.DECLARATIONS[PATH_KEY[1]][2].items()},
+            {h: (n, c) for h, n, c in PATH_DECLARATION})
+
+    def test_a_changed_path_member_declaration_fails(self):
+        rows = export_rows(path_point())
+        for handle in (1, 2, 3):
+            with self.subTest(handle=handle):
+                fields = [
+                    {"handle": h, "name": n, "compatible_checksum": c}
+                    for h, n, c in PATH_DECLARATION]
+                fields[handle]["name"] = "Other"
+                code, out = run_main(rows, flags=["--compare-typed"], declaration=fields)
+                self.assertEqual(code, 1)
+                self.assertIn(f"declaration mismatch: MulticastSetPath handle {handle}", out)
 
     def test_children_in_the_wrong_order_are_not_counted(self):
         rows = export_rows(path_point())

@@ -5,7 +5,8 @@ interpreted.
 
 Each invocation has two parameters, `PlayerID` (a 32-bit integer) and
 `InputEventData` (an opaque window). They are paired by invocation (the rows of
-one actor, packet and time; a parameter that repeats opens a new invocation).
+one actor, object, channel, packet and time; a parameter that repeats opens a
+new invocation).
 `PlayerID` is a small player index (256..265 on the three
 ten-player exports measured, 256 on the one-player 12.10 export), not a
 net GUID, so it is reported as the integer on the wire and never joined to a
@@ -47,7 +48,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, iter_selected, text
+from wire_bits import Bits, InputError, WireError, iter_selected, text
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -58,8 +59,8 @@ TAG_BITS, FLAG_BITS = 4, 1
 #: Distinct payload values kept per subtype before new ones are only counted.
 PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "field_name", "bit_count",
-            "raw_bits", "value_i64"]
+_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+            "field_name", "bit_count", "raw_bits", "value_i64"]
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
@@ -80,8 +81,13 @@ def decode_window(raw, bit_count):
     reason it does not frame: the lengths are checked before any field is read."""
     try:
         bits = Bits(raw, bit_count)
+    except WireError:
+        return "framing: window too short for the length prefix"
+    try:
         n = bits.packed()
-    except InputError:
+    except WireError as error:
+        if str(error) in (Bits.PACKED_OVERFLOW, Bits.PACKED_UNTERMINATED):
+            return "framing: length prefix is not one byte"
         return "framing: window too short for the length prefix"
     if bits.pos != 8:
         return "framing: length prefix is not one byte"
@@ -99,8 +105,13 @@ def _player_id(row, counts):
     if row["value_i64"] is not None:
         return row["value_i64"]
     if row["bit_count"] == 32 and row["raw_bits"] is not None:
+        try:
+            value = Bits(row["raw_bits"], 32).i32()
+        except InputError:
+            counts["PlayerID rows without a usable value"] += 1
+            return None
         counts["PlayerID rows read from raw bits"] += 1
-        return Bits(row["raw_bits"], 32).i32()
+        return value
     counts["PlayerID rows without a usable value"] += 1
     return None
 
@@ -144,7 +155,8 @@ def build(export: Path, include_events: bool = False) -> dict:
         if name not in (PLAYER_ID, EVENT_DATA):
             counts["input event unrecognised members"] += 1
             continue
-        key = (row["actor_net_guid"], row["object_net_guid"], packet, row["time_ms"])
+        key = (row["actor_net_guid"], row["object_net_guid"], row["channel_index"], packet,
+               row["time_ms"])
         slot = "player_id" if name == PLAYER_ID else "data"
         taken = open_call is not None and open_call["key"] == key and (
             open_call["has_player_id"] if slot == "player_id" else open_call["data"] is not None)
@@ -153,6 +165,7 @@ def build(export: Path, include_events: bool = False) -> dict:
                 counts["input event calls sharing a packet"] += 1
             finish(open_call)
             open_call = {"key": key, "time_ms": row["time_ms"], "packet_id": packet,
+                         "channel_index": row["channel_index"],
                          "player_id": None, "has_player_id": False, "data": None}
         if slot == "player_id":
             open_call["player_id"], open_call["has_player_id"] = _player_id(row, counts), True
@@ -178,7 +191,8 @@ def _event(call, data, pid, counts, subtypes, players, events):
     entry["events"] += 1
     entry["first_time_ms"] = call["time_ms"] if entry["first_time_ms"] is None else entry["first_time_ms"]
     entry["last_time_ms"] = call["time_ms"]
-    event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"], "player_id": pid,
+    event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"],
+             "channel_index": call["channel_index"], "player_id": pid,
              "bit_length": None, "tag": None, "flag": None, "payload_bits": None, "payload": None,
              "sequence": None, "framing_error": None}
     if isinstance(framed, str):

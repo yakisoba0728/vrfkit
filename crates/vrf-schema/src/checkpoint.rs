@@ -54,7 +54,7 @@
 //! plausible garbage, which is why [`read_checkpoint_tables`] ends by asserting
 //! the prologue's frame offset.
 
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use vrf_bitio::{BitError, BitReader};
 
@@ -177,6 +177,29 @@ pub enum CheckpointPathMode {
     LiteralPathTable,
 }
 
+/// A checkpoint GUID path, owned when read or indexed in decimal, shared when
+/// it comes from the literal path table.
+enum PathSource {
+    Owned(String),
+    Shared(Arc<str>),
+}
+
+impl PathSource {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(path) => path.len(),
+            Self::Shared(path) => path.len(),
+        }
+    }
+
+    fn into_arc(self) -> Arc<str> {
+        match self {
+            Self::Owned(path) => Arc::from(path),
+            Self::Shared(path) => path,
+        }
+    }
+}
+
 /// Read a checkpoint archive's guid cache and export-group map into `cache`,
 /// and report where its DemoFrame begins.
 ///
@@ -267,7 +290,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
     }
 
     let mut indexed_paths = 0u32;
-    let mut literal_paths: Vec<String> = Vec::new();
+    let mut literal_paths: Vec<Arc<str>> = Vec::new();
     let mut literal_count = 0u32;
     let mut resolved_path_indices = 0u32;
     let mut resolved_path_bytes = 0usize;
@@ -278,13 +301,13 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
         let (path_is_string, path, name_index) = match path_kind {
             1 => {
                 let path = reader.read_fstring(MAX_FSTRING_BYTES)?;
-                (true, Cow::Owned(path), None)
+                (true, PathSource::Owned(path), None)
             }
             0 => {
                 indexed_paths += 1;
                 let index = reader.read_int_packed()?;
                 let path = match mode {
-                    CheckpointPathMode::LegacyDecimal => Cow::Owned(index.to_string()),
+                    CheckpointPathMode::LegacyDecimal => PathSource::Owned(index.to_string()),
                     CheckpointPathMode::LiteralPathTable => {
                         let Some(path) = literal_paths.get(index as usize) else {
                             return Err(SchemaError::CheckpointPathIndexOutOfBounds {
@@ -295,7 +318,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
                             .into());
                         };
                         resolved_path_indices += 1;
-                        Cow::Borrowed(path.as_str())
+                        PathSource::Shared(Arc::clone(path))
                     }
                 };
                 (false, path, Some(index))
@@ -317,11 +340,11 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
             .into());
         }
         resolved_path_bytes = requested;
-        let path = path.into_owned();
+        let path = path.into_arc();
         if path_is_string {
             literal_count += 1;
             if mode == CheckpointPathMode::LiteralPathTable {
-                literal_paths.push(path.clone());
+                literal_paths.push(Arc::clone(&path));
             }
         }
 
@@ -330,13 +353,13 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
             net_guid,
             outer_guid,
             path_is_string,
-            path_is_string.then_some(path.as_str()),
+            path_is_string.then_some(path.as_ref()),
             name_index,
             flags,
         )
         .map_err(CheckpointReadError::Sink)?;
 
-        cache.set_net_guid_path(net_guid, path, Some(NetworkGuid(outer_guid)));
+        cache.set_net_guid_path_arc(net_guid, path, Some(NetworkGuid(outer_guid)));
     }
 
     let group_count = reader.read_u32()?;
@@ -379,7 +402,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
         sink.on_export_group(group_ordinal, path_name_index, &path, declared)
             .map_err(CheckpointReadError::Sink)?;
 
-        let group = cache.declare_export_group(path.clone(), path_name_index, declared)?;
+        let group = cache.declare_export_group(path, path_name_index, declared)?;
 
         for slot in 0..declared {
             let exported_flag = reader.read_u8()?;
@@ -389,7 +412,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
             let handle = reader.read_int_packed()?;
             if handle != slot {
                 return Err(SchemaError::CheckpointHandleNotSlot {
-                    group: path,
+                    group: cache.groups()[group].path.clone(),
                     slot,
                     handle,
                 }

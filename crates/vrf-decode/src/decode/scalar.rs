@@ -43,12 +43,16 @@ pub(crate) fn read_fname<E: From<BitError> + From<DecodeError>>(
     if r.read_bit()? {
         return Ok(r.read_int_packed()?.to_string());
     }
-    let name = r.read_fstring(max_bytes)?;
+    let mut name = r.read_fstring(max_bytes)?;
     // Negative has no display form; `i32::MIN - 1` must not wrap into a name.
     match r.read_i32()? {
         0 => Ok(name),
         number if number < 0 => Err(DecodeError::InvalidFNameNumber { number }.into()),
-        number => Ok(format!("{name}_{}", number - 1)),
+        number => {
+            name.push('_');
+            let _ = write!(&mut name, "{}", number - 1);
+            Ok(name)
+        }
     }
 }
 

@@ -108,31 +108,38 @@ pub fn decompress_checkpoint_with_trailing(
 }
 
 /// As [`decompress_checkpoint_with_trailing`], writing the plaintext into
-/// `out` so a caller can reuse one buffer across checkpoints. `out` is cleared
-/// first and holds exactly the plaintext on success and nothing on error; one
-/// that retained more than 16 MiB is shrunk to that before it is sized.
+/// `out` so a caller can reuse one buffer across checkpoints. `out` holds
+/// exactly the plaintext on success and nothing on error; one that retained
+/// more than 16 MiB is shrunk to that before it is sized.
 pub fn decompress_checkpoint_into(
     archive: &[u8],
     compressed: bool,
     encrypted: bool,
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerError> {
-    out.clear();
     if encrypted {
+        out.clear();
         return Err(ContainerError::EncryptedNotSupported);
     }
     if !compressed {
         // Every corpus replay is compressed: no framing guess could be checked.
+        out.clear();
         crate::oodle::shrink_retained(out);
         out.extend_from_slice(archive);
         return Ok(0);
     }
     // A >2 GiB slice is rejected, not truncated by `as i32`.
-    let declared_size = i32::try_from(archive.len()).map_err(|_| ContainerError::Truncated {
-        context: "checkpoint archive length",
-        needed: archive.len(),
-        available: i32::MAX as usize,
-    })?;
+    let declared_size = match i32::try_from(archive.len()) {
+        Ok(size) => size,
+        Err(_) => {
+            out.clear();
+            return Err(ContainerError::Truncated {
+                context: "checkpoint archive length",
+                needed: archive.len(),
+                available: i32::MAX as usize,
+            });
+        }
+    };
     crate::oodle::decompress_oodle_archive_into(
         archive,
         declared_size,

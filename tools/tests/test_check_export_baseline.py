@@ -489,13 +489,21 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                    "  FocusProjectiles trailers: 0 empty deltas\n"
                    "  EffectLocations trailers: 0 empty deltas\n"
                    "  FocusProjectiles refused: 0 parent updates with a mismatched declaration\n"
-                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations\n"
+                   "  ActorListActors trailers: 0 empty deltas\n"
+                   "  PlayspaceAuthPlayspaces trailers: 0 empty deltas\n"
+                   "  ActorListActors refused: 0 parent updates with a mismatched declaration\n"
+                   "  PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration\n"
+                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces\n"
                    "  Checkpoint ActiveBlinds trailers: 0 empty deltas\n"
                    "  Checkpoint VisibleOverrides trailers: 0 empty deltas\n"
                    "  Checkpoint FocusProjectiles trailers: 0 empty deltas\n"
                    "  Checkpoint EffectLocations trailers: 0 empty deltas\n"
                    "  Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations\n"
+                   "  Checkpoint ActorListActors trailers: 0 empty deltas\n"
+                   "  Checkpoint PlayspaceAuthPlayspaces trailers: 0 empty deltas\n"
+                   "  Checkpoint ActorListActors refused: 0 parent updates with a mismatched declaration\n"
+                   "  Checkpoint PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration\n"
+                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces\n"
                    "  Trailing bytes:   {trailing}\n"
                    f"GUID entries: {len(DECLARATIONS)}\n"
                    f"GUID paths: {literals} literals / {indices} indices / {indices} resolved\n")
@@ -553,6 +561,7 @@ MAIN_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0), "tracked_rewards_opaque_empty_
              "route_children_focus_projectiles": 31, "focus_projectiles_empty_trailers": 2,
              "focus_projectiles_declaration_refusals": 5,
              "ability_effect_locations_empty_trailers": 3,
+             **dict.fromkeys(guard.sc.SINGLE_OBJECT_ARRAY_COUNTERS, 0),
              "movement_component_streams": 11, "movement_component_complete": 11,
              "movement_component_errors": 0, "movement_component_empty": 1,
              "movement_component_envelopes": 11, "movement_component_payload_bytes": 300,
@@ -564,6 +573,7 @@ CP_SINK = {**dict.fromkeys(guard.sc.ROUTES, 0),
            "route_children_focus_projectiles": 41, "focus_projectiles_empty_trailers": 3,
            "focus_projectiles_declaration_refusals": 6,
            "ability_effect_locations_empty_trailers": 4,
+           **dict.fromkeys(guard.sc.SINGLE_OBJECT_ARRAY_COUNTERS, 0),
            "movement_component_streams": 21, "movement_component_complete": 21,
            "movement_component_errors": 0, "movement_component_empty": 2,
            "movement_component_envelopes": 21, "movement_component_payload_bytes": 570,
@@ -790,7 +800,11 @@ VisibleOverrides trailers: 0 empty deltas
 FocusProjectiles trailers: 0 empty deltas
 EffectLocations trailers: 0 empty deltas
 FocusProjectiles refused: 0 parent updates with a mismatched declaration
-Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations
+ActorListActors trailers: 0 empty deltas
+PlayspaceAuthPlayspaces trailers: 0 empty deltas
+ActorListActors refused: 0 parent updates with a mismatched declaration
+PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
+Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces
 """
 
     def run_fake_export(self, *, fail: bool):

@@ -38,17 +38,26 @@ pub fn find_class_net_cache_key<T>(
         if let Some(hit) = probe(key) {
             return Some(hit);
         }
-        toggled.clear();
         match key.strip_suffix(CLASS_NET_CACHE_SUFFIX) {
             // A path that is only the suffix strips to "", which is not a key.
-            Some("") => return None,
-            Some(stripped) => toggled.push_str(stripped),
+            Some("") => None,
+            Some(stripped) => probe(stripped),
             None => {
+                let total = key.len() + CLASS_NET_CACHE_SUFFIX.len();
+                if total <= 256 {
+                    let mut buf = [0u8; 256];
+                    buf[..key.len()].copy_from_slice(key.as_bytes());
+                    buf[key.len()..total].copy_from_slice(CLASS_NET_CACHE_SUFFIX.as_bytes());
+                    if let Ok(joined) = core::str::from_utf8(&buf[..total]) {
+                        return probe(joined);
+                    }
+                }
+                toggled.clear();
                 toggled.push_str(key);
                 toggled.push_str(CLASS_NET_CACHE_SUFFIX);
+                probe(&toggled)
             }
         }
-        probe(&toggled)
     })
 }
 

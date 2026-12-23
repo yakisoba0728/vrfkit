@@ -22,25 +22,38 @@ use crate::path::has_path_separator;
 /// leaf is 61 bytes and the longest suffix 23.
 const JOIN_STACK_CAP: usize = 128;
 
-/// Call `f` with `a` and `b` concatenated, without allocating when the result
-/// fits in [`JOIN_STACK_CAP`] bytes: a `String` per probe is 166,353 mallocs on
-/// the reference replay.
-#[inline]
-fn with_joined<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
-    let total = a.len() + b.len();
-    if total <= JOIN_STACK_CAP {
-        let mut buf = [0u8; JOIN_STACK_CAP];
-        buf[..a.len()].copy_from_slice(a.as_bytes());
-        buf[a.len()..total].copy_from_slice(b.as_bytes());
-        // Always valid UTF-8; falling through on `Err` keeps this panic-free.
-        if let Ok(joined) = core::str::from_utf8(&buf[..total]) {
-            return f(joined);
+/// A stack buffer reused across a resolver's candidate suffixes: call `join`
+/// with `a` and `b` concatenated, without allocating when the result fits in
+/// [`JOIN_STACK_CAP`] bytes (a `String` per probe is 166,353 mallocs on the
+/// reference replay).
+struct JoinScratch {
+    buf: [u8; JOIN_STACK_CAP],
+}
+
+impl JoinScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; JOIN_STACK_CAP],
         }
     }
-    let mut owned = String::with_capacity(total);
-    owned.push_str(a);
-    owned.push_str(b);
-    f(&owned)
+
+    #[inline]
+    fn join<R>(&mut self, a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
+        let total = a.len() + b.len();
+        if total <= JOIN_STACK_CAP {
+            self.buf[..a.len()].copy_from_slice(a.as_bytes());
+            self.buf[a.len()..total].copy_from_slice(b.as_bytes());
+            // Always valid UTF-8; falling through on `Err` keeps this panic-free.
+            if let Ok(joined) = core::str::from_utf8(&self.buf[..total]) {
+                return f(joined);
+            }
+        }
+        let mut owned = String::with_capacity(total);
+        owned.push_str(a);
+        owned.push_str(b);
+        f(&owned)
+    }
 }
 
 /// File a group path under its leaf (the text after its last `.`) in
@@ -53,14 +66,13 @@ pub(crate) fn register_leaf(by_leaf: &mut FxHashMap<String, usize>, path: &str, 
     if leaf.is_empty() {
         return;
     }
-    by_leaf
-        .entry(leaf.to_owned())
-        .and_modify(|existing| {
-            if *existing != idx {
-                *existing = NetGuidCache::AMBIGUOUS_LEAF;
-            }
-        })
-        .or_insert(idx);
+    if let Some(existing) = by_leaf.get_mut(leaf) {
+        if *existing != idx {
+            *existing = NetGuidCache::AMBIGUOUS_LEAF;
+        }
+    } else {
+        by_leaf.insert(leaf.to_owned(), idx);
+    }
 }
 
 impl NetGuidCache {
@@ -73,9 +85,10 @@ impl NetGuidCache {
         if has_path_separator(bare_name) {
             return None;
         }
+        let mut scratch = JoinScratch::new();
         self.leaf_claim(bare_name)
-            .or_else(|| with_joined(bare_name, "Component", |k| self.leaf_claim(k)))
-            .or_else(|| with_joined(bare_name, "_C", |k| self.leaf_claim(k)))
+            .or_else(|| scratch.join(bare_name, "Component", |k| self.leaf_claim(k)))
+            .or_else(|| scratch.join(bare_name, "_C", |k| self.leaf_claim(k)))
             .flatten()
     }
 
@@ -148,13 +161,14 @@ impl NetGuidCache {
     /// The first claim among a stem's three `_ClassNetCache` candidates, in this
     /// order, which decides a stem declared under more than one convention.
     fn try_cnc_leaf_candidates(&self, stem: &str) -> Option<Option<&NetFieldExportGroup>> {
+        let mut scratch = JoinScratch::new();
         [
             "_ClassNetCache",
             "Component_ClassNetCache",
             "_C_ClassNetCache",
         ]
         .into_iter()
-        .find_map(|suffix| with_joined(stem, suffix, |k| self.leaf_claim(k)))
+        .find_map(|suffix| scratch.join(stem, suffix, |k| self.leaf_claim(k)))
     }
 }
 

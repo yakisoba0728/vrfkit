@@ -88,6 +88,25 @@ FACTS = [
      "ClientPlayOneShotEffectAtLocation / ReplayPlay*AtLocation / ReplayRecord*.249"),
     (598402184, [("Location", "FVector")], ["FVector_NetQuantize"], "FieldType::VectorDouble",
      "the effect-placement RPCs' 248"),
+    # Branch feat/expand-parsed-data: new table/checksum types.
+    (4104327948, [("bInPersistentData", "bool")], ["uint8"], "FieldType::Bool",
+     "bInPersistentData (189 groups)"),
+    (785397847, [("SpeedAlongSpline", "float")], ["double", "int32"], "FieldType::Float",
+     "SplineMovementComponent.SpeedAlongSpline"),
+    (962760191, [("Life", "float")], ["double", "int32"], "FieldType::Float",
+     "ChildDamageSectionComponent.Life and checksum siblings"),
+    (3597239476, [("CachedAttributeSet", "UAresAttributeSet*")],
+     ["AAresAttributeSet*", "UAttributeSet*"], "FieldType::ObjectNetGuid",
+     "AresAbilitySystemComponent.CachedAttributeSet"),
+    (2347070634, [("AFKDetectionComponent", "UAFKDetectionComponent*")],
+     ["AAFKDetectionComponent*", "UActorComponent*"], "FieldType::ObjectNetGuid",
+     "BombPlayerState.AFKDetectionComponent"),
+    (2775027286, [("PlayerScoreComponent", "UPlayerScoreComponent*")],
+     ["APlayerScoreComponent*", "UActorComponent*"], "FieldType::ObjectNetGuid",
+     "BombPlayerState.PlayerScoreComponent"),
+    (541599010, [("PlayerMatchStatsComponent", "UPlayerMatchStatsComponent*")],
+     ["APlayerMatchStatsComponent*", "UActorComponent*"], "FieldType::ObjectNetGuid",
+     "BombPlayerState.PlayerMatchStatsComponent"),
 ]
 
 #: Blueprint properties typed by exact group, name and checksum
@@ -232,12 +251,17 @@ FIELD_TYPE_OF = {
     "uint32": "FieldType::UInt32",
     "int32": "FieldType::Int32",
     "double": "FieldType::Double",
+    "float": "FieldType::Float",
     "FText": "FieldType::FTextTree",
     "bool": "FieldType::Bool",
     # Three doubles on this wire (UE5 large world coordinates); FQuat sends
     # X/Y/Z only, W implied.
     "FQuat": "FieldType::VectorDouble",
     "FVector": "FieldType::VectorDouble",
+    "UAresAttributeSet*": "FieldType::ObjectNetGuid",
+    "UAFKDetectionComponent*": "FieldType::ObjectNetGuid",
+    "UPlayerScoreComponent*": "FieldType::ObjectNetGuid",
+    "UPlayerMatchStatsComponent*": "FieldType::ObjectNetGuid",
 }
 
 

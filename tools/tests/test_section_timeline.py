@@ -48,6 +48,13 @@ class TimelineTests(TempDirTestCase):
         view = node["packet_view"]
         self.assertEqual((view["game_life"], view["component_life"]), ("unproved", "unproved"))
 
+    def test_route_arithmetic_compares_f32_bits_not_float_equality(self):
+        first = observation(1, 1, 0.0)
+        second = observation(2, 2, -0.0)
+        second["section_state"]["sections"][0]["delta_life"] = -0.0
+        node = run([first, second])["nodes"][-1]
+        self.assertFalse(node["route_arithmetic"]["matches"])
+
     def test_different_actor_takes_channel(self):
         node = run([observation(1, 1), observation(2, 3)],
                    [event(0, 0), event(1, 2, actor=4)])["nodes"][-1]
@@ -85,6 +92,30 @@ class TimelineTests(TempDirTestCase):
         node = run([observation(1, 1), observation(2, 3)],
                    [event(0, 0), event(1, 2, "dormant")])["nodes"][-1]
         self.assertTrue(node["continuity"]["eligible"])
+
+    def test_a_wake_up_open_after_dormancy_keeps_the_lifetime_active(self):
+        rows = [event(0, 0), event(1, 2, "dormant"), event(2, 4)]
+        result = run([observation(1, 1), observation(2, 3), observation(3, 5)], rows)
+        self.assertTrue(result["nodes"][-1]["continuity"]["eligible"])
+        self.assertEqual(result["nodes"][-1]["actor_lifecycle"]["status"], "active")
+
+    def test_a_wake_up_on_another_channel_updates_the_active_open(self):
+        rows = [event(0, 0), event(1, 2, "dormant"), event(2, 4, channel=2)]
+        after = observation(2, 5)
+        after["identity"]["channel_index"] = 2
+        result = run([observation(1, 1), after], rows)
+        node = result["nodes"][-1]
+        self.assertEqual(node["actor_lifecycle"]["actor_open"]["channel_index"], 2)
+        self.assertIn("channel_changed", node["continuity"]["reasons"])
+
+    def test_a_different_actor_after_dormancy_starts_a_new_channel_occupancy(self):
+        rows = [event(0, 0), event(1, 2, "dormant"), event(2, 4, actor=4)]
+        after = observation(2, 5)
+        after["identity"]["actor_net_guid"] = 4
+        result = run([observation(1, 1), after], rows)
+        self.assertNotEqual(result["nodes"][0]["packet_view"]["actor_lifecycle"]["actor_status"],
+                            "reopen_without_close")
+        self.assertEqual(result["nodes"][-1]["actor_lifecycle"]["status"], "active")
 
     def test_actor_object_return_even_with_other_section(self):
         node = run([observation(1, 1), observation(2, 2, obj=3, ref=10),
@@ -233,7 +264,7 @@ class TimelineTests(TempDirTestCase):
     def test_actor_filter_preserves_ordinals_across_batches(self):
         folder = self.tmp()
         path = folder / "actors.parquet"
-        rows = [{**event(i, i, "dormant")[1], "class_path": "x"} for i in range(65538)]
+        rows = [{**event(i, i, "other")[1], "class_path": "x"} for i in range(65538)]
         rows[1]["event"] = "open"; rows[-1]["event"] = "close"
         pq.write_table(pa.Table.from_pylist(rows), path)
         with retained_parquet_readers() as readers:
@@ -241,6 +272,13 @@ class TimelineTests(TempDirTestCase):
             self.assertTrue(readers)
             self.assertTrue(all(reader.closed for reader in readers))
         self.assertEqual([i for i, _ in actual], [1, 65537])
+
+    def test_actor_rows_keep_dormant_events(self):
+        path = self.tmp() / "actors.parquet"
+        pq.write_table(pa.Table.from_pylist([
+            {**event(i, i + 1, kind)[1], "class_path": "x"}
+            for i, kind in enumerate(("open", "dormant", "open", "close"))]), path)
+        self.assertEqual([i for i, _ in tool.actor_rows(path)], [0, 1, 2, 3])
 
     def test_actor_scan_closes_input_when_filter_raises(self):
         # Given: a real actor input and a failing row filter.
@@ -277,7 +315,7 @@ class TimelineTests(TempDirTestCase):
 
 
 def _linear_active_at(history, coordinate):
-    """The original per-coordinate whole-history scan, kept as the oracle."""
+    """The per-coordinate whole-history scan, kept as the oracle."""
     clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
     if any(t is None or p is None for t, p in clocks):
         return None, "missing_lifecycle_clock"
@@ -285,20 +323,31 @@ def _linear_active_at(history, coordinate):
         return None, "lifecycle_clock_duplicate_or_regression"
     if any(t == coordinate["time_ms"] for t, _ in clocks):
         return None, "lifecycle_boundary_same_time"
-    active = None
+    active, dormant = None, False
     for ordinal, row in history:
         if row["time_ms"] > coordinate["time_ms"]:
             break
         if row["event"] == "open":
             if active is not None:
-                return None, "reopen_without_close"
-            active = {**row, "physical_row_ordinal": ordinal}
+                if not dormant:
+                    return None, "reopen_without_close"
+                if (row["actor_net_guid"] != active["actor_net_guid"]
+                        or row["channel_index"] != active["channel_index"]):
+                    active = {**row, "physical_row_ordinal": ordinal}
+                dormant = False
+            else:
+                active = {**row, "physical_row_ordinal": ordinal}
+                dormant = False
         elif row["event"] == "close":
             if active is None:
                 return None, "close_without_open"
             if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
                 return None, "close_identity_mismatch"
             active = None
+            dormant = False
+        elif row["event"] == "dormant":
+            if active is not None:
+                dormant = True
     if active is None:
         return None, "no_active_actor"
     if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
@@ -307,7 +356,8 @@ def _linear_active_at(history, coordinate):
 
 
 def _linear_active_at_packet(history, coordinate):
-    last = active = reason = None
+    last = reason = None
+    active, dormant, states = None, False, [None]
     for ordinal, row in history:
         packet = row.get("packet_id")
         if packet is None:
@@ -319,21 +369,29 @@ def _linear_active_at_packet(history, coordinate):
             reason = "same_packet_boundary"
         if row["event"] == "open":
             if active is not None:
-                return None, "reopen_without_close"
-            active = {**row, "physical_row_ordinal": ordinal}
+                if not dormant:
+                    return None, "reopen_without_close"
+                if (row["actor_net_guid"] != active["actor_net_guid"]
+                        or row["channel_index"] != active["channel_index"]):
+                    active = {**row, "physical_row_ordinal": ordinal}
+                dormant = False
+            else:
+                active = {**row, "physical_row_ordinal": ordinal}
+                dormant = False
         elif row["event"] == "close":
             if active is None:
                 return None, "close_without_open"
             if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
                 return None, "close_identity_mismatch"
             active = None
+            dormant = False
+        elif row["event"] == "dormant":
+            if active is not None:
+                dormant = True
+        states.append(active)
     if reason:
         return None, reason
-    active = None
-    for ordinal, row in history:
-        if row["packet_id"] >= coordinate["packet_id"]:
-            break
-        active = {**row, "physical_row_ordinal": ordinal} if row["event"] == "open" else None
+    active = states[sum(r["packet_id"] < coordinate["packet_id"] for _, r in history)]
     if active is None:
         return None, "no_active_actor"
     if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):

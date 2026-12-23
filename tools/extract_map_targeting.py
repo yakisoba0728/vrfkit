@@ -57,9 +57,11 @@ RPC_COUNTED = {"MulticastClearClickedLocations": "clear RPCs",
                "MulticastStopClickedLocationsFXCs": "stop FX RPCs", "ClientMapClosed": "map closed RPCs"}
 #: The handle `CursorWorldLocation` has on a build that names it, and the width of an FVector.
 CURSOR_HANDLE, VECTOR_WIDTH = 2, 192
+#: The handle of each multi-click `WorldLocation` element in its array window.
+MULTI_ELEMENT_HANDLE = 1
 UNRESOLVED_PAYLOAD = "__vrfkit_unresolved_class_net_cache_payload__"
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
-            "handle", "bit_count", "raw_bits", "value_i64", "value_str"]
+_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path",
+            "field_name", "handle", "bit_count", "raw_bits", "value_i64", "value_str"]
 COUNT_KEYS = (
     "cursor rows", "cursor rows from an unnamed group", "cursor rows without a usable vector",
     "unnamed group rows not read", "unresolved map targeting RPC payloads",
@@ -165,7 +167,7 @@ def build(export: Path) -> dict:
             cursor.append({**base, "source": "named", **_point(value)})
         elif group == RPC_GROUP and name == SINGLE:
             counts["single click rows"] += 1
-            key = (actor, component, packet, row["time_ms"])
+            key = (actor, component, packet, row["time_ms"], row["channel_index"])
             counts["single click rows sharing a packet"] += key in shared_singles
             shared_singles.add(key)
             value = _vector(row["value_str"], row["raw_bits"], row["bit_count"], counts)
@@ -228,8 +230,10 @@ def build(export: Path) -> dict:
 
 def _multi_row(row, base, name, open_call, calls, counts):
     """Group a multi-click call's child rows and window: a call is closed by its
-    window, and a repeated element index opens a new one."""
-    key = (base["actor_net_guid"], base["component_net_guid"])
+    window, a repeated element index opens a new one, and rows in another
+    packet or time never join it."""
+    key = (base["actor_net_guid"], base["component_net_guid"], base["packet_id"],
+           base["time_ms"], row["channel_index"])
     call = open_call.get(key)
     is_window = name == MULTI
     index = None
@@ -260,12 +264,13 @@ def _window_locations(window, counts):
     """{index: (x, y, z) or None} of a multi-click window, or None if it does not decode exactly."""
     try:
         _, _, leaves = parse_array(*window)
-        found = {}
-        for index, _, width, payload in leaves:
-            if width != VECTOR_WIDTH or index in found:
+        valid, seen = [], set()
+        for index, handle, width, payload in leaves:
+            if handle != MULTI_ELEMENT_HANDLE or width != VECTOR_WIDTH or index in seen:
                 raise InputError("an element is not one 192-bit vector")
-            found[index] = _vector(None, payload, width, counts)
-        return found
+            seen.add(index)
+            valid.append((index, payload, width))
+        return {index: _vector(None, payload, width, counts) for index, payload, width in valid}
     except (InputError, TypeError):
         counts["multi click windows that did not decode"] += 1
         return None

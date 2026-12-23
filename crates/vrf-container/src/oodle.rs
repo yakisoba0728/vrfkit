@@ -186,7 +186,26 @@ pub(crate) fn decompress_oodle_archive_into(
     context: &'static str,
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerError> {
-    out.clear();
+    let result = decompress_oodle_archive_into_inner(
+        archive,
+        declared_size,
+        expected_decompressed,
+        context,
+        out,
+    );
+    if result.is_err() {
+        out.clear();
+    }
+    result
+}
+
+fn decompress_oodle_archive_into_inner(
+    archive: &[u8],
+    declared_size: i32,
+    expected_decompressed: Option<i32>,
+    context: &'static str,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
     if declared_size < OODLE_HEADER_BYTES as i32 {
         return Err(ContainerError::OodleHeaderTooSmall {
             size: declared_size,
@@ -266,7 +285,9 @@ fn inflate_into(
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerError> {
     check_block_framing(input, decompressed_size)?;
-    shrink_retained(out);
+    if out.capacity() > MAX_RETAINED_CAPACITY {
+        *out = Vec::new();
+    }
     zero_into(out, decompressed_size)?;
     let result = catch_codec_panic(std::panic::AssertUnwindSafe(|| {
         inflate_unguarded(input, out)
@@ -277,20 +298,25 @@ fn inflate_into(
     result
 }
 
-/// Make `out` exactly `size` zero bytes, or fail if the allocator cannot
-/// provide them.
+/// Make `out` exactly `size` bytes, or fail if the allocator cannot provide
+/// them. The codec overwrites every byte on success, and [`inflate_into`]
+/// clears `out` on error, so a reused buffer keeps its initialized length:
+/// only newly grown bytes are zeroed, not the whole checkpoint again.
 ///
-/// A buffer that already holds the capacity is zeroed in place: its pages are
-/// resident anyway. Otherwise a fresh zeroed allocation replaces it, which the
-/// OS serves as untouched pages that become resident only as the codec fills
-/// them; `resize` would instead touch all of them up front, and with a
+/// Otherwise a fresh zeroed allocation replaces it, which the OS serves as
+/// untouched pages that become resident only as the codec fills them;
+/// `resize` would instead touch all of them up front, and with a
 /// decompression thread running one chunk ahead that raised the peak resident
 /// size of `validate` on a 48 MB replay from 31 to 39 MiB. The reservation is
 /// probed first because `vec!` aborts where `try_reserve_exact` reports.
 #[cfg(feature = "oodle")]
 fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
     if out.capacity() >= size {
-        out.resize(size, 0);
+        if out.len() >= size {
+            out.truncate(size);
+        } else {
+            out.resize(size, 0);
+        }
         return Ok(());
     }
     // The old buffer goes first: holding both would put two chunks resident.

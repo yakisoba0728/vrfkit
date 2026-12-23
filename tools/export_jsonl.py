@@ -7,6 +7,7 @@ carry rows without interpreting game semantics. See docs/JSONL.md.
 from __future__ import annotations
 
 import argparse
+from itertools import chain
 import json
 import math
 import sys
@@ -155,8 +156,67 @@ def column_values(column: pa.Array) -> list:
     values.append(None)
     indices = column.indices
     if indices.null_count:
-        indices = pc.fill_null(indices, len(values) - 1)
+        indices = pc.fill_null(pc.cast(indices, pa.int64()), len(values) - 1)
     return list(map(values.__getitem__, indices.to_pylist()))
+
+
+def scalar_fragment(value, encoding: str) -> str:
+    """One cell's strict JSON text, matching `_ENCODER.encode(encoded_value(...))`."""
+    if value is None:
+        return "null"
+    if encoding == "json_string":
+        return _ENCODER.encode(value)
+    if encoding == "hex":
+        return '"' + value.hex() + '"'
+    if encoding == "json_number_finite":
+        return repr(value)
+    if encoding == "json_boolean":
+        return "true" if value else "false"
+    if encoding == "json_integer":
+        return str(value)
+    if encoding == "json_null":
+        return "null"
+    raise ValueError(f"unsupported encoding: {encoding}")
+
+
+def column_fragments(column: pa.Array, encoding: str) -> list[str]:
+    """One pre-encoded JSON value per row; dictionary entries are encoded once
+    per distinct value rather than once per row."""
+    if pa.types.is_dictionary(column.type):
+        values = column.dictionary.to_pylist()
+        fragments = [scalar_fragment(value, encoding) for value in values]
+        indices = column.indices
+        if indices.null_count:
+            fragments.append("null")
+            indices = pc.fill_null(pc.cast(indices, pa.int64()), len(fragments) - 1)
+        return list(map(fragments.__getitem__, indices.to_pylist()))
+    values = column.to_pylist()
+    if column.null_count == 0:
+        if encoding == "json_string":
+            return [_ENCODER.encode(value) for value in values]
+        if encoding == "hex":
+            return ['"' + value.hex() + '"' for value in values]
+        if encoding == "json_number_finite":
+            return [repr(value) for value in values]
+        if encoding == "json_boolean":
+            return ["true" if value else "false" for value in values]
+        if encoding == "json_integer":
+            return list(map(str, values))
+        if encoding == "json_null":
+            return ["null"] * len(values)
+    return [scalar_fragment(value, encoding) for value in values]
+
+
+def batch_fragments(batch: pa.RecordBatch, names, encodings, *, first_row: int):
+    """Per-column pre-encoded JSON fragments, or None when a floating column
+    needs the per-cell finite check."""
+    for index, encoding in enumerate(encodings):
+        if encoding == "json_number_finite" and not all_finite(batch.column(index)):
+            return None
+    return [
+        column_fragments(batch.column(index), encoding)
+        for index, encoding in enumerate(encodings)
+    ]
 
 
 def batch_columns(batch: pa.RecordBatch, names, encodings, *, first_row: int) -> list:
@@ -217,6 +277,12 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         }
         rows = 0
         encode = _ENCODER.encode
+        prefixes = [
+            ('{"type":"row","values":{' if index == 0 else ",")
+            + encode(name) + ":"
+            for index, name in enumerate(names)
+        ]
+        suffix = "}}"
 
         def write(handle):
             nonlocal rows
@@ -229,17 +295,28 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                     raise ValueError("Parquet batch columns differ from the selected schema")
                 # One to_pylist() per column replaces a scalar object per cell;
                 # the batch is already bounded by batch_size rows.
-                columns_py = batch_columns(batch, names, encodings, first_row=rows)
+                fragments = batch_fragments(batch, names, encodings, first_row=rows)
                 buffered = []
-                for values in zip(*columns_py):
-                    buffered.append(encode({"type": "row", "values": dict(zip(names, values))}))
-                    rows += 1
-                    if len(buffered) == WRITE_BLOCK_ROWS:
-                        handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
-                        buffered.clear()
+                if fragments is None:
+                    columns_py = batch_columns(batch, names, encodings, first_row=rows)
+                    for values in zip(*columns_py):
+                        buffered.append(encode({"type": "row", "values": dict(zip(names, values))}))
+                        if len(buffered) == WRITE_BLOCK_ROWS:
+                            handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
+                            buffered.clear()
+                    del columns_py
+                else:
+                    for values in zip(*fragments):
+                        buffered.append(
+                            "".join(chain.from_iterable(zip(prefixes, values))) + suffix)
+                        if len(buffered) == WRITE_BLOCK_ROWS:
+                            handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
+                            buffered.clear()
+                    del fragments
                 if buffered:
                     handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
-                del columns_py, batch
+                rows += batch.num_rows
+                del batch
             if rows != expected_rows:
                 raise ValueError("decoded row count differs from Parquet metadata")
 

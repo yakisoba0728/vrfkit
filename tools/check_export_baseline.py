@@ -55,7 +55,7 @@ FRAME_SKIP_KEYS = ("external_data_blobs", "external_data_bytes", "game_specific_
 SINK_TALLY_KEYS = tuple(dict.fromkeys((
     *sc.MOVEMENT_COUNTERS, "active_blinds_empty_trailers",
     "visible_character_overrides_empty_trailers", *sc.ROUTES, *sc.FOCUS_PROJECTILES_COUNTERS,
-    *sc.ABILITY_EFFECT_LOCATIONS_COUNTERS)))
+    *sc.ABILITY_EFFECT_LOCATIONS_COUNTERS, *sc.SINGLE_OBJECT_ARRAY_COUNTERS)))
 
 
 def cross_check_identities(counters: dict, parquet: dict) -> list:
