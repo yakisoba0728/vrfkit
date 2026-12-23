@@ -1828,7 +1828,7 @@
       "type": "RepMovementByte",
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-13.09"],
-      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09, the only build with Hush): 181 rows: 13 spawn joins, ratio p1-p99 0.9999-1.0000, every join within 0.5000 of its spawn at /1, speed check 1.00 over 155 pairs; ByteComponents consumes all 181 rows, ShortComponents fails 112. The underhand Flashbulb and Displacement projectiles have no spawn join, so their level is unmeasured and they stay raw."
+      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09): 181 rows: 13 spawn joins, ratio p1-p99 0.9999-1.0000, every join within 0.5000 of its spawn at /1, speed check 1.00 over 155 pairs; ByteComponents consumes all 181 rows, ShortComponents fails 112."
     },
     {
       "group": "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash.Projectile_Paprika_Q_RedirectFlash_C",
@@ -1837,7 +1837,7 @@
       "type": "RepMovementByte",
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-13.09"],
-      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09, the only build with Hush): 47 rows: 2 spawn joins, ratio 1.0000, every join within 0.4000 of its spawn at /1, speed check 0.99 over 43 pairs; ByteComponents consumes all 47 rows, ShortComponents fails 25. The underhand Flashbulb and Displacement projectiles have no spawn join, so their level is unmeasured and they stay raw."
+      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09): 47 rows: 2 spawn joins, ratio 1.0000, every join within 0.4000 of its spawn at /1, speed check 0.99 over 43 pairs; ByteComponents consumes all 47 rows, ShortComponents fails 25."
     },
     {
       "group": "/Game/Characters/Paprika/S0/Ability_X/Projectile_Paprika_X_FullBendPop.Projectile_Paprika_X_FullBendPop_C",
@@ -1846,7 +1846,34 @@
       "type": "RepMovementByte",
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-13.09"],
-      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09, the only build with Hush): 270 rows: 3 spawn joins, ratio 1.0000, every join within 0.5000 of its spawn at /1, speed check 0.98 over 230 pairs; ByteComponents consumes all 270 rows, ShortComponents fails 20. The underhand Flashbulb and Displacement projectiles have no spawn join, so their level is unmeasured and they stay raw."
+      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09): 270 rows: 3 spawn joins, ratio 1.0000, every join within 0.5000 of its spawn at /1, speed check 0.98 over 230 pairs; ByteComponents consumes all 270 rows, ShortComponents fails 20."
+    },
+    {
+      "group": "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementByte",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "tools/check_paprika_movement.py across 44 replays with relevant declarations. ByteComponents consumes all 372 main rows and ShortComponents fails on 222. At whole units 88 of 88 eligible detached launches aim within 5 cm of Selected Point. Of 91 final positions, 86 reach the same-actor indicator under the forward time and rounding bounds. Five do not fit. Neither /10 nor /100 fits any of the 88 launches or 91 impacts."
+    },
+    {
+      "group": "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementByte",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "tools/check_paprika_movement.py across 44 replays with relevant declarations. ByteComponents consumes all 568 main rows and ShortComponents fails on 321. At whole units 153 of 153 eligible detached launches aim within 5 cm of Selected Point. All 157 final positions match the same-actor indicator to within 0.5 cm per component. Neither /10 nor /100 matches any launch or impact."
+    },
+    {
+      "group": "/Game/Characters/Paprika/S0/Ability_X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementShort",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "tools/check_paprika_movement.py across 44 replays with relevant declarations. ShortComponents consumes 13,652 main and 132 checkpoint rows. ByteComponents fails on 13,613 main and 129 checkpoint rows. All 31 same-time newly spawned ground pickups referencing the proxy through AttachParent match the proxy position at whole units. Exclude 27 older pickups. A separate checkpoint actor-open and first-update comparison matches all 35 non-origin joins. Neither /10 nor /100 matches any of the 66 joins."
     },
     {
       "group": "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull.Projectile_Paprika_E_RedirectPull_C",

@@ -1083,8 +1083,13 @@ fn a_declared_entry_outranks_the_engine_and_checksum_fallbacks() {
     }
 }
 
+const PAPRIKA_PROXY: &str = "/Game/Characters/Paprika/S0/Ability_X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C";
+const PAPRIKA_PULL: &str = "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C";
+const PAPRIKA_FLASH: &str = "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C";
+
 /// Every group the overlay assigns a `RepMovement` type (table or scoped), by
-/// the location level `tools/check_rep_movement_levels.py` measures for it.
+/// the level measured with `tools/check_rep_movement_levels.py` or, for the
+/// three constants above, `tools/check_paprika_movement.py`.
 const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
     (
         VectorQuantization::RoundTwoDecimals,
@@ -1156,7 +1161,10 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
             "/Game/Characters/Pandemic/S0/Ability_E/Projectile_Pandemic_E_SmokeScreen_NoCollision.Projectile_Pandemic_E_SmokeScreen_NoCollision_C",
             "/Game/Characters/Pandemic/S0/Ability_Q/Projectile_Pandemic_Q_AcidGrenade.Projectile_Pandemic_Q_AcidGrenade_C",
             "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull.Projectile_Paprika_E_RedirectPull_C",
+            PAPRIKA_PULL,
             "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash.Projectile_Paprika_Q_RedirectFlash_C",
+            PAPRIKA_FLASH,
+            PAPRIKA_PROXY,
             "/Game/Characters/Paprika/S0/Ability_X/Projectile_Paprika_X_FullBendPop.Projectile_Paprika_X_FullBendPop_C",
             "/Game/Characters/Phoenix/S0/Ability_4/Production/Projectile_Phoenix_4_Molotov_Production.Projectile_Phoenix_4_Molotov_Production_C",
             "/Game/Characters/Phoenix/S0/Ability_E/Production/Projectile_Phoenix_E_FlareCurve_Synced.Projectile_Phoenix_E_FlareCurve_Synced_C",
@@ -1193,7 +1201,7 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
 /// and no unlisted group gets one: the level is not on the wire, so Unreal's
 /// default (`RoundWholeNumber`) is a prior, not a measurement. The table and the
 /// scoped types are held to the list by group, checksum propagation by admitting
-/// no `RepMovement`. Short rotators and two-decimal locations go together (pawns).
+/// no `RepMovement`. The force proxy sends short components with whole units.
 #[test]
 fn every_rep_movement_entry_carries_its_measured_location_level() {
     let table = OVERLAY_TABLE.iter().map(|e| (e.group_path, e.field_type));
@@ -1221,14 +1229,15 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
             assert!(!twice, "{group}: the evidence list names it twice");
         }
     }
-    let two_decimals: BTreeSet<&str> = measured
+    let expected_short: BTreeSet<&str> = measured
         .iter()
         .filter(|&(_, &level)| level == VectorQuantization::RoundTwoDecimals)
         .map(|(&group, _)| group)
+        .chain([PAPRIKA_PROXY])
         .collect();
     assert_eq!(
-        short, two_decimals,
-        "short rotators and two decimals differ"
+        short, expected_short,
+        "short rotators differ from the measured pawns and force proxy"
     );
     for (group, level) in &declared {
         assert_eq!(
@@ -1244,13 +1253,37 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
         );
     }
     // The name rule the checksum map would apply is closed for this field
-    // (donors disagree), so the table is the only route to a RepMovement type.
+    // (donors disagree), leaving only the two per-class routes above.
     assert!(
         CHECKSUM_TYPES
             .iter()
             .all(|(_, t)| !matches!(t, FieldType::RepMovement { .. })),
         "a checksum-propagated RepMovement type would bypass the per-class evidence"
     );
+}
+
+#[test]
+fn paprika_rep_movement_needs_the_exact_class_field_and_checksum() {
+    let field = "ReplicatedMovement";
+    let checksum = Some(2_749_104_612);
+    for (group, rotation) in [
+        (PAPRIKA_PULL, RotatorQuantization::ByteComponents),
+        (PAPRIKA_FLASH, RotatorQuantization::ByteComponents),
+        (PAPRIKA_PROXY, RotatorQuantization::ShortComponents),
+    ] {
+        assert_eq!(
+            resolve(group, field, checksum),
+            Some(FieldType::RepMovement {
+                rotation,
+                location: VectorQuantization::RoundWholeNumber,
+            }),
+            "{group}"
+        );
+        assert_eq!(resolve(group, field, None), None);
+        assert_eq!(resolve(group, field, Some(2_749_104_613)), None);
+        assert_eq!(resolve(group, "OtherMovement", checksum), None);
+        assert_eq!(resolve(&format!("{group}Other"), field, checksum), None);
+    }
 }
 
 /// The map is only useful if it holds something; a silently empty generated

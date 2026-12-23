@@ -1,8 +1,9 @@
 """Check Paprika movement scale using independent world-space coordinates.
 
-Use one export or a parent of exports. This reads the main stream only.
+Use one export or a parent of exports. By default read the main stream.
 The proxy opens at the origin and the two projectiles start attached.
 Compare only coordinates related by a specific NetGUID and timestamp.
+With --checkpoints also test the proxy's own snapshot spawn coordinates.
 See docs/DATA.md for the timing tolerance and negative controls.
 """
 from __future__ import annotations
@@ -208,27 +209,63 @@ def inspect(export, counts, compare):
     return rejected
 
 
+def inspect_checkpoints(export, counts, compare):
+    """A snapshot can open a proxy away from the main-stream origin."""
+    keys = ["checkpoint_index", "actor_net_guid", "channel_index", "time_ms"]
+    opens = defaultdict(list)
+    actors = read_parquet(export / "checkpoint_actors.parquet", columns=[*keys, "spawn_x", "spawn_y", "spawn_z"],
+                          filters=[("event", "==", "open"), ("class_path", "==", PROXY)])
+    for row in actors.to_pylist():
+        opens[tuple(row[k] for k in keys)].append(tuple(row["spawn_" + axis] for axis in "xyz"))
+    fields = read_parquet(export / "checkpoint_fields.parquet", columns=["checkpoint_index", *COLUMNS],
+                          filters=[("group_path", "==", PROXY), ("field_name", "==", MOVEMENT)])
+    rejected = 0
+    for row in fields.to_pylist():
+        key = tuple(row[k] for k in keys)
+        if None in key or row["object_net_guid"] is not None or len(opens[key]) != 1:
+            rejected += 1
+            continue
+        point, = opens.pop(key)
+        try:
+            p, _ = _field(row, {PROXY: counts}, compare)
+        except ValueError:
+            rejected += 1
+            continue
+        if None not in point and math.hypot(*point) >= 50:
+            _measure(counts, lambda s: point_fit(p, point, s, 0.06))
+    return rejected
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", type=Path, nargs="+")
     parser.add_argument("--require-all", action="store_true", help="require anchors and width evidence for all three")
     parser.add_argument("--compare-typed", action="store_true", help="also check every exported movement value")
+    parser.add_argument("--checkpoints", action="store_true", help="also check snapshot proxy spawns and movement")
     args = parser.parse_args(argv)
     counts = {g: Counter(dict.fromkeys(COUNTS, 0)) for g in CLASSES}
+    snapshot = Counter(dict.fromkeys(COUNTS, 0))
     try:
         exports = discover_exports(args.roots)
         rejected = sum(inspect(export, counts, args.compare_typed) for export in exports)
+        if args.checkpoints:
+            rejected += sum(inspect_checkpoints(export, snapshot, args.compare_typed) for export in exports)
     except (OSError, ValueError, pa.ArrowException) as error:
         print(f"paprika-movement: {error}", file=sys.stderr)
         return 2
-    print(json.dumps({"exports": len(exports), "classes": counts, "rejected": rejected}, sort_keys=True))
-    if not any(c["rows"] for c in counts.values()):
+    report = {"exports": len(exports), "classes": counts, "rejected": rejected}
+    if args.checkpoints:
+        report["checkpoint_proxy"] = snapshot
+    print(json.dumps(report, sort_keys=True))
+    all_counts = [*counts.values(), snapshot]
+    if not rejected and not any(c["rows"] for c in all_counts):
         return 2
     insufficient = args.require_all and (
         any(not c["one_width"] or not c["anchor_1"] for c in counts.values())
-        or any(not counts[g]["aim_1"] for g in PROJECTILES))
+        or any(not counts[g]["aim_1"] for g in PROJECTILES)
+        or (args.checkpoints and not snapshot["anchor_1"]))
     return int(bool(rejected or insufficient or any(c["contradictions"] or c["typed_mismatches"]
-                                                     for c in counts.values())))
+                                                     for c in all_counts)))
 
 
 if __name__ == "__main__":

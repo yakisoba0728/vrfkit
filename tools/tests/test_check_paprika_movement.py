@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
-from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row, packed
+from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 import check_paprika_movement as check
 
 ROOT = "/Game/Characters/Paprika/S0/Ability_"
@@ -75,6 +75,23 @@ def export(root, rows, *, spawn_time=500, spawn=(-200.5, 900.2, 149.9), parent=1
     return root
 
 
+def snapshot(root, *, change=None, actor_change=None, duplicate=False):
+    export(root, pickup() + launch() + launch(Q, 102))
+    actors = [dict(checkpoint_index=i, checkpoint_id="same", actor_net_guid=40, channel_index=42,
+                   class_path=PROXY, event="open", time_ms=100, spawn_x=x, spawn_y=0., spawn_z=0.)
+              for i, x in enumerate((0., 601.5))]
+    rows = [dict(movement(PROXY, 40, 100, (x, 0, 0), (0, 0, 0)),
+                 checkpoint_index=i, checkpoint_id="same")
+            for i, x in enumerate((0, 602))]
+    actors[1].update(actor_change or {})
+    rows[1].update(change or {})
+    if duplicate:
+        actors.append(actors[1].copy())
+    pq.write_table(pa.Table.from_pylist(actors), root / "checkpoint_actors.parquet")
+    pq.write_table(pa.Table.from_pylist(rows, schema=CHECKPOINT_FIELD_SCHEMA), root / "checkpoint_fields.parquet")
+    return root
+
+
 class AnchorTests(TempDirTestCase):
     def run_check(self, rows, *args, **kw):
         status, out, err = run_cli(check.main, export(self.tmp(), rows, **kw), *args)
@@ -91,6 +108,30 @@ class AnchorTests(TempDirTestCase):
             self.assertEqual(summary["one_width"], summary["rows"])
             self.assertEqual(summary["anchors"], 1)
         self.assertEqual(doc["classes"][E]["aim_1"], 1)
+
+    def test_checkpoint_proxy_uses_the_open_in_that_snapshot_and_excludes_the_origin(self):
+        status, out, err = run_cli(check.main, snapshot(self.tmp()), "--checkpoints", "--compare-typed",
+                                   "--require-all")
+        self.assertEqual(status, 0, err)
+        counts = json.loads(out)["checkpoint_proxy"]
+        self.assertEqual([counts[k] for k in ("rows", "compared", "one_width")], [2, 2, 2])
+        self.assertEqual([counts[k] for k in ("anchors", "anchor_1", "anchor_10", "anchor_100")], [1, 1, 0, 0])
+        for kw in (dict(change=dict(checkpoint_index=2)), dict(change=dict(channel_index=41)),
+                   dict(change=dict(time_ms=102)), dict(change=dict(compatible_checksum=1)),
+                   dict(change=dict(object_net_guid=40)), dict(actor_change=dict(class_path=PICK)),
+                   dict(duplicate=True), dict(change=dict(value_str=None))):
+            with self.subTest(kw=kw):
+                status, _, _ = run_cli(check.main, snapshot(self.tmp(), **kw), "--checkpoints", "--compare-typed")
+                self.assertEqual(status, 1)
+        # Wrong divisor can still give a perfect fit at the wrong scale.
+        status, out, _ = run_cli(check.main, snapshot(self.tmp(), actor_change=dict(spawn_x=60.2)),
+                                 "--checkpoints")
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out)["checkpoint_proxy"]["contradictions"], 1)
+        status, out, _ = run_cli(check.main, snapshot(self.tmp(), actor_change=dict(spawn_x=100.)),
+                                 "--checkpoints", "--require-all")
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out)["checkpoint_proxy"]["anchor_1"], 0)
 
     def test_proxy_needs_the_open_at_the_time_of_the_parent_write(self):
         for kw in (dict(time_ms=501), dict(channel_index=81), dict(raw_bits=packed(42))):

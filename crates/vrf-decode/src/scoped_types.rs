@@ -7,7 +7,7 @@ use crate::types::{RotatorQuantization, VectorQuantization};
 
 /// Sorted by (field name, group path, compatible checksum).
 #[rustfmt::skip]
-pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 260] = [
+pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 263] = [
     ("A", "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", 988169428, FieldType::UInt32),
     ("A", "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C", 988169428, FieldType::UInt32),
     ("ActiveSlowTimeEffects", "/Game/GameModes/Bomb/BombGameState.BombGameState_C", 1807371052, FieldType::Bool),
@@ -190,7 +190,10 @@ pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 260] = [
     ("ReplicatedMovement", "/Game/Characters/Pandemic/S0/Ability_4/Projectile_Pandemic_4_SmokeGrenade.Projectile_Pandemic_4_SmokeGrenade_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Pandemic/S0/Ability_Q/Projectile_Pandemic_Q_AcidGrenade.Projectile_Pandemic_Q_AcidGrenade_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull.Projectile_Paprika_E_RedirectPull_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
+    ("ReplicatedMovement", "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash.Projectile_Paprika_Q_RedirectFlash_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
+    ("ReplicatedMovement", "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
+    ("ReplicatedMovement", "/Game/Characters/Paprika/S0/Ability_X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ShortComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Paprika/S0/Ability_X/Projectile_Paprika_X_FullBendPop.Projectile_Paprika_X_FullBendPop_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Phoenix/S0/Ability_4/Production/Projectile_Phoenix_4_Molotov_Production.Projectile_Phoenix_4_Molotov_Production_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),
     ("ReplicatedMovement", "/Game/Characters/Phoenix/S0/Ability_E/Production/Projectile_Phoenix_E_FlareCurve_Synced.Projectile_Phoenix_E_FlareCurve_Synced_C", 2749104612, FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, location: VectorQuantization::RoundWholeNumber }),

@@ -5,7 +5,8 @@ to another group or name. Every type name needs an independent decoder in
 validate_type_evidence.py. A RepMovement type carries its rotator width, since
 `ReplicatedMovement` has one checksum for both, and a measured
 `location_quantization`, since exact consumption cannot catch a wrong level:
-join the first update to the actors.parquet spawn (docs/DATA.md,
+join the first update to the actors.parquet spawn or check independent
+world coordinates with check_paprika_movement.py (docs/DATA.md,
 "`ReplicatedMovement.location` is world units, at a per-class level").
 
 `--check` fails when scoped_types.rs or the fixture's own layout
