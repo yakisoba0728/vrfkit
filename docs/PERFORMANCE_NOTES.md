@@ -239,10 +239,16 @@ machine before relying on the size of the gain.
 
 Code: the module doc of `crates/vrfkit/src/sink/mod.rs`.
 
-`vrfkit validate` runs the whole sink and writes no file, so it times the sink
-alone. Five interleaved runs on 02d4d478 against the binary before the memo
-and the name pool: median 1.395 s -> 1.062 s, and peak working set 64.5 MB ->
-65.0 MB (the two together hold under a megabyte).
+At the time of this measurement, `vrfkit validate` built every sink record and
+wrote no files. Five interleaved runs on 02d4d478 against the binary before the
+memo and the name pool gave a median 1.395 s -> 1.062 s, and peak working set
+64.5 MB -> 65.0 MB (the two together held under a megabyte).
+
+Today validation walks the same payloads and counts the rows without retaining
+the field and movement records. Plain fields use their bounded bit reader and
+the same exact-consumption and geometry checks as an export. Display text that
+would be discarded is skipped. Use an actual export to measure record
+construction.
 
 ### RecordBuffers are lent, not owned
 
@@ -262,6 +268,13 @@ walked, reuses the writer batches, and runs the checkpoint pass on its own
 thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 `--checkpoints` -499 ms, `validate` -149 ms, at +7 to +16 MiB peak working set
 (one chunk held ahead, plus the concurrent checkpoint pass).
+
+The current worker splits packets at the 8,192-row Arrow batch boundary
+and queues at most one full buffer per table. Its consumer builds a batch
+directly from a matching buffer and offers it back for reuse. A short batch,
+a byte budget or pending rows use the ordinary push path, so Parquet still
+sees the same writes and row-group cuts. The snapshot pass adds the identity
+as it appends each field, avoiding a second packet-sized vector.
 
 ## Columnar output (vrf-export)
 
@@ -446,7 +459,8 @@ What changed (all kept; details in the code's doc comments):
 - **Release the main pass before the snapshot pass.** `--low-resource --checkpoints`
   closes the main tables and drops the main pass's decode state before it opens
   the snapshot writers, so the two never coexist (the -24.8% row above).
-  Writer batches are 8,192 rows and two deep: `export` -3.0% and
+  This release used a two-batch queue with 8,192 rows per batch. It measured
+  `export` -3.0% and
   `export --checkpoints` -5.4% peak RSS for +0.7% to +1.6% wall (15 pairs).
 - **Dense channel tables and one-lookup reliable sequence**, untracked packet
   reads, pointer-keyed dictionary columns built inline (Fx-hashed, string and
