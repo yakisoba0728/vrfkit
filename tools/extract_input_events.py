@@ -48,7 +48,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, WireError, iter_selected, text
+from wire_bits import Bits, InputError, WireError, iter_selected, string_flags
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -98,7 +98,7 @@ def decode_window(raw, bit_count):
         return "framing: remaining bits differ from ceil((n + 8) / 8) * 8"
     tag, flag = bits.read(TAG_BITS), bits.read(FLAG_BITS)
     width = bits.remaining()
-    return n, tag, flag, width, int.from_bytes(bits.take_bytes(width), "little")
+    return n, tag, flag, width, bits.take_int(width)
 
 
 def _player_id(row, counts):
@@ -117,7 +117,9 @@ def _player_id(row, counts):
 
 
 def _mask(batch):
-    return pc.fill_null(pc.starts_with(text(batch, "field_name"), RPC), False)
+    return string_flags(
+        batch.column("field_name"),
+        lambda name: name is not None and name.startswith(RPC))
 
 
 def build(export: Path, include_events: bool = False) -> dict:
@@ -185,24 +187,36 @@ def build(export: Path, include_events: bool = False) -> dict:
     return document
 
 
+_SEQUENCE_COUNT_KEYS = {
+    "repeats": "sequence repeats",
+    "steps_of_one": "sequence steps of one",
+    "jumps_up": "sequence jumps up",
+    "decreases": "sequence decreases",
+}
+
+
 def _event(call, data, pid, counts, subtypes, players, events):
     framed = decode_window(*data)
     entry = players[pid]
     entry["events"] += 1
     entry["first_time_ms"] = call["time_ms"] if entry["first_time_ms"] is None else entry["first_time_ms"]
     entry["last_time_ms"] = call["time_ms"]
-    event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"],
-             "channel_index": call["channel_index"], "player_id": pid,
-             "bit_length": None, "tag": None, "flag": None, "payload_bits": None, "payload": None,
-             "sequence": None, "framing_error": None}
+    event = None
+    if events is not None:
+        event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"],
+                 "channel_index": call["channel_index"], "player_id": pid,
+                 "bit_length": None, "tag": None, "flag": None, "payload_bits": None, "payload": None,
+                 "sequence": None, "framing_error": None}
     if isinstance(framed, str):
         counts["input events whose framing did not decode"] += 1
         counts[framed] += 1
         entry["unframed"] += 1
-        event["framing_error"] = framed
+        if event is not None:
+            event["framing_error"] = framed
     else:
         n, tag, flag, width, payload = framed
-        event.update(bit_length=n, tag=tag, flag=flag, payload_bits=width, payload=payload)
+        if event is not None:
+            event.update(bit_length=n, tag=tag, flag=flag, payload_bits=width, payload=payload)
         entry["tags"][tag] += 1
         entry["flags"][flag] += 1
         entry["bit_lengths"][n] += 1
@@ -218,13 +232,16 @@ def _event(call, data, pid, counts, subtypes, players, events):
             else:
                 value = payload & ((1 << SEQUENCE_WIDTH) - 1)
                 counts["tag 0 payloads with bits above the 36-bit sequence"] += payload >> SEQUENCE_WIDTH != 0
-                event["sequence"] = value
+                if event is not None:
+                    event["sequence"] = value
                 _sequence(entry["sequence"], value, counts)
-        elif payload in stats["payloads"] or len(stats["payloads"]) < PAYLOAD_CAP:
-            stats["payloads"][payload] += 1
         else:
-            counts["payloads past the distinct cap"] += 1
-    if events is not None:
+            payloads = stats["payloads"]
+            if len(payloads) < PAYLOAD_CAP or payload in payloads:
+                payloads[payload] += 1
+            else:
+                counts["payloads past the distinct cap"] += 1
+    if event is not None:
         events.append(event)
 
 
@@ -235,8 +252,7 @@ def _sequence(stats, value, counts):
         key = ("repeats" if value == previous else "steps_of_one" if value == previous + 1
                else "jumps_up" if value > previous else "decreases")
         stats[key] += 1
-        counts[{"repeats": "sequence repeats", "steps_of_one": "sequence steps of one",
-                "jumps_up": "sequence jumps up", "decreases": "sequence decreases"}[key]] += 1
+        counts[_SEQUENCE_COUNT_KEYS[key]] += 1
     stats["first"] = value if stats["first"] is None else stats["first"]
     stats["last"] = value
     stats["min"] = value if stats["min"] is None else min(stats["min"], value)

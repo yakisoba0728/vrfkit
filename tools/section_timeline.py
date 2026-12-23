@@ -179,11 +179,14 @@ def _lifetime(actors, channels, ident, active=active_at):
 def _token_comparison(prior, current, previous_route, current_route):
     """Compare identical raw roles only; never assign a shared respawn domain."""
     result = []
+    same_domain = previous_route == current_route
     for role in sorted(set(prior) | set(current)):
         left, right = prior.get(role, []), current.get(role, [])
-        same_domain = previous_route == current_route
-        known = (same_domain and len(left) == len(right) == 1 and all(
-            r.get("raw_bits_hex") is not None and r.get("bit_count") is not None for r in left + right))
+        known = (same_domain and len(left) == len(right) == 1
+                 and left[0].get("raw_bits_hex") is not None
+                 and left[0].get("bit_count") is not None
+                 and right[0].get("raw_bits_hex") is not None
+                 and right[0].get("bit_count") is not None)
         equal = ((left[0]["bit_count"], left[0]["raw_bits_hex"]) ==
                  (right[0]["bit_count"], right[0]["raw_bits_hex"])) if known else None
         result.append({"role": role, "previous_route": previous_route, "current_route": current_route,
@@ -351,10 +354,15 @@ def build(raw, actor_rows):
         packet_ties[(*state, c["packet_id"])] += 1
         time_groups[(*state, c["time_ms"])].append(c["packet_id"])
     by_id = {tuple(n["node_id"]): n for n in nodes}
+    packet_lives = {}
     for node in nodes:
         c, k = node["origin"]["coordinate"], node["state_key"]
         state = k["actor_net_guid"], k["object_net_guid"], k["changed_component_ref"]
-        life = _lifetime(actors, channels, c, active_at_packet)
+        life_key = id(c)
+        life = packet_lives.get(life_key)
+        if life is None:
+            life = _lifetime(actors, channels, c, active_at_packet)
+            packet_lives[life_key] = life
         prior = by_id.get(tuple(node["previous_node_id"])) if node["previous_node_id"] else None
         strict = node["continuity"]["reasons"]
         reasons = [x for x in strict if x not in REMOVED_STRICT_REASONS]

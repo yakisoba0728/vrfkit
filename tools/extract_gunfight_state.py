@@ -45,7 +45,7 @@ import pyarrow.compute as pc
 from atomic_io import run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, text
+from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, string_flags
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -60,6 +60,8 @@ ZOOM_INTS = {"SourceZoomLevel": "source_zoom_level", "TargetZoomLevel": "target_
 #: The two 2-bit enums, untyped by the exporter: kept as the integer on the wire.
 ZOOM_ENUMS = {"TransitionState": "transition_state", "CooldownOption": "cooldown_option"}
 ZOOM_MEMBERS = {**ZOOM_FLOATS, **ZOOM_INTS, **ZOOM_ENUMS}
+_ZOOM_FIELDS = tuple(ZOOM_MEMBERS.values())
+_UNSET = object()
 STATE_MEMBERS = ("CurrentState", "TransitionContext", "AuthStartWorldTime")
 STATE_FIELDS = ("state_net_guid", "transition_context_net_guid", "auth_start_world_time")
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
@@ -87,10 +89,11 @@ COUNT_KEYS = (
 def _round_starts(export: Path):
     """([start times], [round numbers]) from the roundStarted events, by time."""
     table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    rows = sorted((t, n) for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
-                                            table.column("time1").to_pylist(),
-                                            table.column("word0").to_pylist())
-                  if g == "roundStarted" and n is not None)
+    selected = table.filter(pc.and_(
+        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
+        pc.is_valid(table.column("word0"))))
+    rows = sorted(zip(selected.column("time1").to_pylist(),
+                      selected.column("word0").to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]
 
 
@@ -127,12 +130,15 @@ def _scalar(row, kind, counts, prefix):
     return value
 
 
+_GROUPS = frozenset((AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP))
+
+
 def _mask(batch):
-    group, field = text(batch, "group_path"), text(batch, "field_name")
     # A null field name (an unnamed handle) must not turn a test null and drop the row.
-    owner = pc.and_(pc.fill_null(pc.equal(field, "Owner"), False),
-                    pc.is_null(batch.column("object_net_guid")))
-    groups = pc.is_in(group, value_set=pa.array([AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP]))
+    owner = pc.and_(
+        string_flags(batch.column("field_name"), lambda name: name == "Owner"),
+        pc.is_null(batch.column("object_net_guid")))
+    groups = string_flags(batch.column("group_path"), lambda group: group in _GROUPS)
     return pc.or_(owner, groups)
 
 
@@ -207,7 +213,7 @@ def build(export: Path) -> dict:
             kind = "float" if name in ZOOM_FLOATS else "enum" if name in ZOOM_ENUMS else "int"
             value = _scalar(row, kind, counts, "zoom")
             _add_member(open_zoom, zoom, (actor, component, packet), ZOOM_MEMBERS[name], value,
-                        row, ordinal, counts, "zoom writes sharing a packet")
+                        row, ordinal, counts, "zoom writes sharing a packet", _ZOOM_FIELDS)
         else:
             counts["state machine rows"] += 1
             if name not in STATE_MEMBERS:
@@ -218,15 +224,20 @@ def build(export: Path) -> dict:
             member = {"CurrentState": "state_net_guid", "TransitionContext": "transition_context_net_guid",
                       "AuthStartWorldTime": "auth_start_world_time"}[name]
             _add_member(open_state, state, (actor, component, packet), member, value, row, ordinal,
-                        counts, "state machine writes sharing a packet")
+                        counts, "state machine writes sharing a packet", STATE_FIELDS)
+    for records, fields in ((zoom, _ZOOM_FIELDS), (state, STATE_FIELDS)):
+        for record in records:
+            for field in fields:
+                if record[field] is _UNSET:
+                    record[field] = None
     counts["zoom records"], counts["state machine records"] = len(zoom), len(state)
-    zoom = [{**dict.fromkeys(ZOOM_MEMBERS.values()), **r} for r in zoom]
-    state = [{**dict.fromkeys(STATE_FIELDS), **r} for r in state]
 
-    actors = _equippable_classes(export, {r["equippable_net_guid"] for r in (*ammo, *zoom, *state)},
-                                 {a for _, a in resets}, counts)
+    guids = {r["equippable_net_guid"] for r in ammo}
+    guids.update(r["equippable_net_guid"] for r in zoom)
+    guids.update(r["equippable_net_guid"] for r in state)
+    actors = _equippable_classes(export, guids, {a for _, a in resets}, counts)
     wanted = {r["component_net_guid"] for r in ammo}
-    wanted |= {r.get(k) for r in state for k in ("state_net_guid", "transition_context_net_guid")}
+    wanted.update(r.get(k) for r in state for k in ("state_net_guid", "transition_context_net_guid"))
     names = _guid_names(export, {g for g in wanted if g})
     for record in ammo:
         record["resource"] = names.get(record["component_net_guid"])
@@ -241,6 +252,7 @@ def build(export: Path) -> dict:
     for actor, writes in owner_writes.items():
         ordered = sorted(writes, key=lambda x: x[0])
         histories[actor] = ([p for p, _ in ordered], [o for _, o in ordered])
+    equippable_hits = {actor: EQUIPPABLE_BY_PATH.get(path) for actor, path in actors.items()}
 
     def owner_of(actor, packet):
         packets, owners = histories.get(actor, ((), ()))
@@ -252,7 +264,7 @@ def build(export: Path) -> dict:
     def place(record, packet, time_ms):
         actor = record["equippable_net_guid"]
         path = actors.get(actor)
-        hit = EQUIPPABLE_BY_PATH.get(path)
+        hit = equippable_hits.get(actor)
         owner, why = owner_of(actor, packet)
         subject = None
         if why:
@@ -295,15 +307,20 @@ def build(export: Path) -> dict:
             "summary": summary, "counts": {key: counts[key] for key in COUNT_KEYS}}
 
 
-def _add_member(open_records, out, key, member, value, row, ordinal, counts, shared_counter):
+def _add_member(open_records, out, key, member, value, row, ordinal, counts, shared_counter,
+                fields):
     """Add one member to the open record of (actor, component, packet); a repeated
     member opens a new record rather than overwriting the earlier write."""
     record = open_records.get(key)
-    if record is None or member in record:
+    if record is None or record.get(member) is not _UNSET:
         if record is not None:
             counts[shared_counter] += 1
-        record = {"_order": ordinal, "time_ms": row["time_ms"], "packet_id": row["packet_id"],
-                  "equippable_net_guid": key[0], "component_net_guid": key[1]}
+        record = dict.fromkeys(fields, _UNSET)
+        record["_order"] = ordinal
+        record["time_ms"] = row["time_ms"]
+        record["packet_id"] = row["packet_id"]
+        record["equippable_net_guid"] = key[0]
+        record["component_net_guid"] = key[1]
         open_records[key] = record
         out.append(record)
     record[member] = value

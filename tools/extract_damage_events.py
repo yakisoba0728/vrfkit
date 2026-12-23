@@ -37,7 +37,7 @@ import pyarrow.compute as pc
 from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import parquet_cli
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies
-from wire_bits import iter_selected, read_parquet, text
+from wire_bits import dictionary_column_to_pylist, iter_selected, read_parquet, string_flags
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -62,6 +62,7 @@ EXTRA_SCALARS = {
     "bEquippableUsedInFocusMode": ("is_focus_mode", "value_bool"),
 }
 NORMAL = ("DamageImpactNormal", "impact_normal")
+_VECTOR_PREFIXES = {**VECTORS, NORMAL[0]: NORMAL[1]}
 #: A GUID of 0 is the null reference in these columns.
 GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_state", "damage_type")
 #: Agent ability class -> display name, for the weapons equippable_table.py does
@@ -129,8 +130,8 @@ def actor_classes(export: Path, counts: Counter) -> dict:
     """actor GUID -> class path from actors.parquet; a GUID opened as two classes maps to None."""
     table = read_parquet(export / "actors.parquet", columns=["actor_net_guid", "class_path"])
     classes = {}
-    for guid, path in zip(table.column("actor_net_guid").to_pylist(),
-                          pc.cast(table.column("class_path"), pa.string()).to_pylist()):
+    for guid, path in zip(dictionary_column_to_pylist(table.column("actor_net_guid")),
+                          dictionary_column_to_pylist(table.column("class_path"))):
         if path and classes.setdefault(guid, path) not in (path, None):
             counts["actor GUIDs with two classes"] += 1
             classes[guid] = None
@@ -143,8 +144,8 @@ def net_guid_paths(export: Path) -> dict:
     if not path.exists():
         return {}
     table = read_parquet(path, columns=["net_guid", "path"])
-    return dict(zip(table.column("net_guid").to_pylist(),
-                    pc.cast(table.column("path"), pa.string()).to_pylist()))
+    return dict(zip(dictionary_column_to_pylist(table.column("net_guid")),
+                    dictionary_column_to_pylist(table.column("path"))))
 
 
 def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter):
@@ -169,7 +170,9 @@ def invocations(export: Path, counts: Counter):
     """Yield (first row, {parameter: row}) per invocation, in wire order."""
     columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
                "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
-    mask = lambda batch: pc.starts_with(text(batch, "field_name"), "MulticastNotifyDamage_")  # noqa: E731
+    mask = lambda batch: string_flags(  # noqa: E731
+        batch.column("field_name"),
+        lambda name: name is not None and name.startswith("MulticastNotifyDamage_"))
     key, current, first = None, None, None
     for _, row in iter_selected(export / "fields.parquet", columns, mask):
         function, _, parameter = row["field_name"].partition(".")
@@ -197,7 +200,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     subject_of_state = {p.get("actor_net_guid"): p.get("subject") for p in manifest.get("players", [])}
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
-    rows = []
+    rows, blows, deaths = [], defaultdict(list), defaultdict(list)
     for first, parameters in invocations(export, counts):
         function = first["field_name"].split(".", 1)[0]
         counts[function] += 1
@@ -224,7 +227,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             if row[value_column] is None:
                 counts["untyped parameter rows"] += 1
             out[column] = row[value_column]
-        for parameter, prefix in {**VECTORS, NORMAL[0]: NORMAL[1]}.items():
+        for parameter, prefix in _VECTOR_PREFIXES.items():
             if parameter in parameters:
                 try:
                     out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = map(
@@ -246,14 +249,15 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             out["damage_type_name"] = net_paths.get(out["damage_type"])
             counts["damage types without a name"] += out["damage_type_name"] is None
         rows.append(out)
+        if out["killed"] and (out["victim_subject"] or victim in identity.conflicts):
+            blows[victim].append(out["time_ms"])
 
-    blows, deaths = defaultdict(list), defaultdict(list)
-    for r in rows:
-        if r["killed"] and (r["victim_subject"] or r["victim_actor_net_guid"] in identity.conflicts):
-            blows[r["victim_actor_net_guid"]].append(r["time_ms"])
-    for event in read_parquet(export / "events.parquet", columns=["group", "time1", "word1"]).to_pylist():
-        if event["group"] == "characterDeath":
-            deaths[event["word1"]].append(event["time1"])
+    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
+    groups = events.column("group").to_pylist()
+    for group, time_ms, victim in zip(groups, events.column("time1").to_pylist(),
+                                      events.column("word1").to_pylist()):
+        if group == "characterDeath":
+            deaths[victim].append(time_ms)
     for victim in blows.keys() | deaths.keys():
         blow_times, death_times = sorted(blows[victim]), sorted(deaths[victim])
         # Skip expired deaths without shifting every later match by one.

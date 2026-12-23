@@ -73,6 +73,12 @@ class Bits:
             raise WireError(self.OVERRUN)
         return self._next(width).to_bytes((width + 7) // 8, "little")
 
+    def take_int(self, width: int) -> int:
+        """The next `width` bits as an unsigned integer, LSB first."""
+        if width < 0 or width > self.remaining():
+            raise WireError(self.OVERRUN)
+        return self._next(width)
+
     def i32(self) -> int:
         value = self.read(32)
         return value - (1 << 32) if value >= 1 << 31 else value
@@ -192,12 +198,59 @@ def weapon_theme(raw, width):
     return payload[:-1].decode("utf-8")
 
 
+def _flat_array(column):
+    return column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+
+
+def dictionary_column_to_pylist(column):
+    """A column as a Python list, sharing a dictionary column's string objects."""
+    if not pa.types.is_dictionary(column.type):
+        return column.to_pylist()
+    arr = _flat_array(column)
+    values = arr.dictionary.to_pylist()
+    return [values[i] if i is not None else None for i in arr.indices.to_pylist()]
+
+
+def string_flags(column, predicate):
+    """A `pa.bool_()` mask applying `predicate(value)` to each row's string.
+
+    A dictionary-encoded column evaluates the predicate once per dictionary
+    entry and maps rows through the indices, avoiding a full string decode;
+    null rows pass None to the predicate."""
+    if not pa.types.is_dictionary(column.type):
+        return pa.array([bool(predicate(v)) for v in column.to_pylist()],
+                        type=pa.bool_())
+    arr = _flat_array(column)
+    values = arr.dictionary.to_pylist()
+    if not values:
+        return pa.array([bool(predicate(None))] * len(arr), type=pa.bool_())
+    flags = pa.array([bool(predicate(v)) for v in values], type=pa.bool_())
+    taken = pc.take(flags, arr.indices)
+    return pc.fill_null(taken, bool(predicate(None)))
+
+
+def string_codes(column, encode, code_type=pa.int32()):
+    """An integer code per row: `encode(value)` on a dictionary once per entry
+    and mapped through its indices; null rows use `encode(None)`."""
+    null_code = encode(None)
+    if not pa.types.is_dictionary(column.type):
+        return pa.array([encode(v) for v in column.to_pylist()], type=code_type)
+    arr = _flat_array(column)
+    values = arr.dictionary.to_pylist()
+    if not values:
+        return pa.array([null_code] * len(arr), type=code_type)
+    codes = pa.array([encode(v) for v in values], type=code_type)
+    taken = pc.take(codes, arr.indices)
+    return pc.fill_null(taken, null_code)
+
+
 def read_net_guids(export, *columns):
     """`(net_guids, [each column's values])` of net_guids.parquet, one entry per
     physical row and nothing deduplicated: the callers differ on what a repeated
     GUID means."""
     table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns])
-    return table.column("net_guid").to_pylist(), [table.column(c).to_pylist() for c in columns]
+    return (dictionary_column_to_pylist(table.column("net_guid")),
+            [dictionary_column_to_pylist(table.column(c)) for c in columns])
 
 
 def load_net_guids(export, *columns):
@@ -280,6 +333,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None):
             for batch in source.iter_batches(batch_size=65536, columns=columns,
                                              use_threads=False, **options):
                 positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
-                for at, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
-                    yield ordinal + at, row
+                if len(positions):
+                    for at, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
+                        yield ordinal + at, row
                 ordinal += batch.num_rows
