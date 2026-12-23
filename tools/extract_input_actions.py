@@ -19,7 +19,7 @@ import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output
 from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
-from input_event import decode
+from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
 from wire_bits import Bits, WireError, iter_selected, read_parquet, text
@@ -37,10 +37,6 @@ STATES = {
     "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
     "Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C",
 }
-BUILDS = frozenset(f"++Ares-Core+release-{s}" for s in (
-    "12.08", "12.09", "12.10", "12.11", "13.00", "13.01", "13.02", "13.04",
-    "13.05", "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11"))
-NO_RELINQUISH = frozenset(f"++Ares-Core+release-{s}" for s in ("12.10", "12.11", "13.00"))
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet")
 COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
@@ -153,9 +149,7 @@ def _record(player, data, build, declared, characters, inventory, classes):
                 or d["compatible_checksum"] != DATA_CHECKSUM):
             raise WireError("route_identity")
         pid = _id(p)
-        value = decode(d["raw_bits"], d["bit_count"])
-        if value["tag"] == 8 and build in NO_RELINQUISH:
-            raise WireError("unvalidated_variant")
+        value = decode(d["raw_bits"], d["bit_count"], build)
         association = characters.lookup(pid)
         if value["tag"] in (4, 8):
             ref = value["item_net_guid"]

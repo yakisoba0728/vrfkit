@@ -1,6 +1,9 @@
 use super::*;
 use vrf_testkit::{BitWrite, BitWriter};
 
+const EARLY: &str = "++Ares-Core+release-13.05";
+const SHIFTED: &str = "++Ares-Core+release-13.11";
+
 fn window(tag: u32, body: &[bool], trailer: u8) -> BitWriter {
     let mut b = BitWriter::new();
     let n = body.len() + 4;
@@ -12,7 +15,7 @@ fn window(tag: u32, body: &[bool], trailer: u8) -> BitWriter {
 
 fn read(w: &BitWriter) -> Result<InputEvent, Error> {
     let (data, width) = w.finish();
-    decode(&data, width)
+    decode(&data, width, EARLY)
 }
 
 #[test]
@@ -73,6 +76,77 @@ fn packed_references_start_before_the_legacy_flag_bit() {
                 }
             );
         }
+    }
+}
+
+#[test]
+fn shifted_slot_selection_reads_the_second_item_instead_of_a_plausible_third() {
+    for pressed in [false, true] {
+        let bits = window(1, BitWriter::new().bit(pressed).bits(13, 8).bits(1, 2), 0);
+        let (bytes, n) = bits.finish();
+        assert_eq!(
+            decode(&bytes, n, SHIFTED).unwrap(),
+            InputEvent::SlotButton {
+                pressed,
+                slot: 13,
+                item_index: 1
+            }
+        );
+        assert_eq!(
+            decode(&bytes, n, EARLY).unwrap(),
+            InputEvent::SlotButton {
+                pressed,
+                slot: 13,
+                item_index: 2
+            }
+        );
+    }
+}
+
+#[test]
+fn every_ten_bit_selection_needs_the_measured_build_slot_and_index() {
+    let early = [(12, 1), (12, 2), (13, 1), (13, 2), (13, 3)];
+    let late = [(13, 1), (13, 2), (14, 1), (14, 2)];
+    for (branch, stride, pairs) in [
+        (EARLY, 128, early.as_slice()),
+        (SHIFTED, 256, late.as_slice()),
+        ("++Ares-Core+release-13.09", 0, &[][..]),
+        ("++Ares-Core+release-china-13.11", 0, &[][..]),
+    ] {
+        for word in 0..1024u64 {
+            let w = window(1, BitWriter::new().bit(true).bits(word, 10), 0);
+            let (bytes, n) = w.finish();
+            let expected = (word < 16).then_some((word as u8, 0)).or_else(|| {
+                pairs
+                    .iter()
+                    .copied()
+                    .find(|&(slot, index)| word == u64::from(slot) + stride * u64::from(index))
+            });
+            assert_eq!(
+                decode(&bytes, n, branch).ok(),
+                expected.map(|(slot, item_index)| InputEvent::SlotButton {
+                    pressed: true,
+                    slot,
+                    item_index
+                }),
+                "{branch} word {word}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_builds_and_unmeasured_relinquish_calls_fail_closed() {
+    let (raw, n) = window(8, BitWriter::new().int_packed(666), 0).finish();
+    assert!(decode(&raw, n, SHIFTED).is_ok());
+    for branch in [
+        "13.11",
+        "++Ares-Core+release-14.11",
+        "++Ares-Core+release-12.10",
+        "++Ares-Core+release-12.11",
+        "++Ares-Core+release-13.00",
+    ] {
+        assert!(matches!(decode(&raw, n, branch), Err(Error::Unsupported)));
     }
 }
 
@@ -159,11 +233,11 @@ fn padding_prefix_and_every_truncation_are_checked() {
         assert!(read(&bits).is_ok());
         let (mut bytes, full) = bits.finish();
         for n in 0..full {
-            assert!(decode(&bytes[..(n as usize).div_ceil(8)], n).is_err());
+            assert!(decode(&bytes[..(n as usize).div_ceil(8)], n, EARLY).is_err());
         }
         bytes.push(0);
-        assert!(decode(&bytes, full).is_err());
-        assert!(decode(&bytes, full + 8).is_err());
+        assert!(decode(&bytes, full, EARLY).is_err());
+        assert!(decode(&bytes, full + 8, EARLY).is_err());
         for i in 8 + usize::from(bytes[0] >> 1)..bits.len() - 8 {
             bits[i] = true;
             assert!(read(&bits).is_err(), "pad bit {i}");

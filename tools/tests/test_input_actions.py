@@ -15,6 +15,7 @@ from wire_bits import WireError
 from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row, packed
 
 BUILD = "++Ares-Core+release-13.11"
+EARLY = "++Ares-Core+release-13.05"
 STATE = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
 
 
@@ -29,8 +30,9 @@ def timed(code, pressed, seconds):
     return window(0, BitWriter().write(pressed, 1).write(code, 4).raw(f, 32))
 
 
-def select(slot, index=0):
-    return window(1, BitWriter().write(1, 1).write(slot, 7).write(index, 3))
+def select(slot, index=0, *, early=False):
+    slot_bits = 7 if early else 8
+    return window(1, BitWriter().write(1, 1).write(slot, slot_bits).write(index, 10 - slot_bits))
 
 
 def item(tag, guid, trailer=0):
@@ -38,7 +40,7 @@ def item(tag, guid, trailer=0):
 
 
 def read(raw):
-    return decode(raw, len(raw) * 8)
+    return decode(raw, len(raw) * 8, BUILD)
 
 
 class PayloadTests(unittest.TestCase):
@@ -67,14 +69,35 @@ class PayloadTests(unittest.TestCase):
         self.assertFalse(read(item(4, 666))["trailer"])
 
     def test_slot_jump_and_interaction(self):
-        self.assertEqual(read(select(13, 3)), dict(kind="slot_button", tag=1, bit_length=15,
-                                                  pressed=True, slot=13, item_index=3))
+        self.assertEqual(read(select(13, 1)), dict(kind="slot_button", tag=1, bit_length=15,
+                                                  pressed=True, slot=13, item_index=1))
         for state in (0, 1):
             self.assertEqual(read(window(3, BitWriter().write(state, 2)))["pressed"], bool(state))
             for code in (1, 254):
                 result = read(window(10, BitWriter().write(code, 8).write(state, 1)))
                 self.assertEqual((result["code"], result["pressed"]), (code, bool(state)))
         self.assertFalse(read(window(10, BitWriter().write(255, 9)))["pressed"])
+
+    def test_all_selection_words_and_both_edges_by_build(self):
+        common = {i: (i, 0) for i in range(16)}
+        early = common | {140: (12, 1), 268: (12, 2), 141: (13, 1), 269: (13, 2), 397: (13, 3)}
+        shifted = common | {269: (13, 1), 525: (13, 2), 270: (14, 1), 526: (14, 2)}
+        for versions, expected in ((("12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06"), early),
+                                   (("13.10", "13.11"), shifted),
+                                   (("12.10", "12.11", "13.00", "13.08", "13.09", "china-13.11"), common)):
+            for version in versions:
+                for edge in (0, 1):
+                    accepted = {}
+                    for word in range(1024):
+                        raw = struct.pack("<I", 30 | (1 << 8) | (edge << 12) | (word << 13))
+                        try:
+                            value = decode(raw, 32, "++Ares-Core+release-" + version)
+                        except WireError as exc:
+                            self.assertEqual(str(exc), "slot_range")
+                        else:
+                            self.assertIs(value["pressed"], bool(edge))
+                            accepted[word] = value["slot"], value["item_index"]
+                    self.assertEqual(accepted, expected, (version, edge))
 
     def test_bad_length_tag_timing_reference_and_variant_fail_closed(self):
         for raw in (b"", b"\x83\0\0", window(2, BitWriter().write(0, 2)),
@@ -84,7 +107,7 @@ class PayloadTests(unittest.TestCase):
                     item(4, 667), item(4, 200, 2), item(8, 0), item(8, 666, 1),
                     window(4, BitWriter().write(1, 8).write(0, 8)),
                     window(4, BitWriter().packed(666).write(0, 8)),
-                    select(16), select(13, 5), select(0, 1)):
+                    select(16), select(13, 3), select(0, 1)):
             with self.subTest(length=len(raw)), self.assertRaises(WireError):
                 read(raw)
 
@@ -95,7 +118,7 @@ class PayloadTests(unittest.TestCase):
             read(raw)
             for n in range(width):
                 with self.assertRaises(WireError):
-                    decode(raw[:(n + 7) // 8], n)
+                    decode(raw[:(n + 7) // 8], n, BUILD)
             for bit in [0, *range(8 + (raw[0] >> 1), width - 8)]:
                 bad = bytearray(raw)
                 bad[bit // 8] ^= 1 << (bit % 8)
@@ -202,6 +225,36 @@ class ExtractionTests(TempDirTestCase):
         first, second = actions(root / "result")
         self.assertEqual(first["slot_observation"]["item_net_guid"], 666)
         self.assertEqual(second["slot_observation"]["status"], "index_unavailable")
+
+    def test_identical_selection_bits_choose_different_items_after_the_slot_shift(self):
+        binding = row(slots.INVENTORY, "ItemSlots", 15, 1245407178, packed(900), 802, 810)
+        raw = packed(3, 1, 3, 16, 660, 0, 2, 3, 16, 662, 0, 3, 3, 16, 664, 0, 0)
+        contents = row(slots.MULTI, "MultiContents", 1, 3216223256, raw, 802, 900)
+        choice = select(13, 2, early=True)
+        self.assertEqual(choice, select(13, 1))
+        for branch, index, expected in ((EARLY, 2, 664), (BUILD, 1, 662)):
+            with self.subTest(branch=branch):
+                root = self.tmp()
+                src = generate(root, [*state(), binding, contents, *call(choice)], build=branch)
+                tool.extract(src, root / "result")
+                record, = actions(root / "result")
+                self.assertEqual(record["input"]["item_index"], index)
+                self.assertEqual(record["slot_observation"]["item_net_guid"], expected)
+                self.assertEqual(record["data_parameter"]["raw_bits_hex"], choice.hex())
+
+    def test_nonzero_selection_requires_a_measured_layout_and_clean_intervening_bits(self):
+        for branch, choice in ((BUILD, select(13, 1, early=True)), (BUILD, select(12, 1)),
+                               (EARLY, select(13, 2)), (EARLY, select(14, 1, early=True)),
+                               ("++Ares-Core+release-13.09", select(13, 1)),
+                               ("++Ares-Core+release-china-13.11", select(14, 1))):
+            with self.subTest(branch=branch):
+                root = self.tmp()
+                src = generate(root, [*state(), *call(choice)], build=branch)
+                tool.extract(src, root / "result")
+                record, = actions(root / "result")
+                self.assertIsNone(record["input"])
+                self.assertIsNone(record["slot_observation"])
+                self.assertEqual(record["data_parameter"]["raw_bits_hex"], choice.hex())
 
     def test_sparse_replacement_preserves_the_unwritten_third_item_only_after_a_complete_write(self):
         def change(n, *refs):
@@ -385,7 +438,7 @@ class ReleaseTests(TempDirTestCase):
             missing.remove(timed(code, False, 8.75))
             self.assertEqual(self.report(missing)[0], [])
         for raw in (timed(8, False, 8.5), timed(8, True, 8.75), timed(7, False, 8.75),
-                    select(0), window(1, BitWriter().write(0, 1).write(14, 7).write(1, 3))):
+                    select(0), window(1, BitWriter().write(0, 1).write(14, 8).write(1, 2))):
             data = entries.copy()
             data[data.index(timed(8, False, 8.75))] = raw
             self.assertEqual(self.report(data)[0], [])

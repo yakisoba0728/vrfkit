@@ -23,7 +23,8 @@ pub enum InputEvent {
         code: u8,
         movement_time_seconds: f32,
     },
-    /// Tag 1. Zero-based inventory slot and multi-item selection.
+    /// Tag 1. Zero-based slot and multi-item selection. The build
+    /// determines which high bits contain the item index.
     SlotButton {
         pressed: bool,
         slot: u8,
@@ -48,7 +49,7 @@ pub enum Error {
     Bits(#[from] BitError),
     #[error("invalid input event length, padding or trailer")]
     Framing,
-    #[error("unsupported input event tag, length or value")]
+    #[error("unsupported input event build, tag, length or value")]
     Unsupported,
     #[error("non-canonical or unsupported item reference")]
     Reference,
@@ -56,9 +57,37 @@ pub enum Error {
     Time,
 }
 
+fn slot_selection(word: u32, index_bits: u8) -> Result<(u8, u8), Error> {
+    // Only the low four bits were nonzero below the index. A ten-bit
+    // selection of 269 means (13, 2) on 13.05 and (13, 1) on 13.11.
+    if word & 0x70 != 0 {
+        return Err(Error::Unsupported);
+    }
+    let slot = (word & 15) as u8;
+    let high = (word >> 7) as u8;
+    let index = match (index_bits, slot, high) {
+        (_, _, 0) => 0,
+        (3, 12 | 13, 1 | 2) | (3, 13, 3) => high,
+        (2, 13 | 14, 2 | 4) => high / 2,
+        _ => return Err(Error::Unsupported),
+    };
+    Ok((slot, index))
+}
+
 /// Decode exactly one `InputEventData` row, including the one-byte IntPacked
-/// bit length, byte-alignment padding and final byte.
-pub fn decode(raw: &[u8], bit_count: u32) -> Result<InputEvent, Error> {
+/// bit length, byte-alignment padding and final byte. Supply the full
+/// `replay_build` string (for example `++Ares-Core+release-13.11`).
+/// Unknown builds and unmeasured nonzero item selections fail closed.
+pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Error> {
+    let version = branch
+        .strip_prefix("++Ares-Core+release-")
+        .ok_or(Error::Unsupported)?;
+    let index_bits = match version {
+        "12.08" | "12.09" | "13.01" | "13.02" | "13.04" | "13.05" | "13.06" => 3,
+        "13.10" | "13.11" => 2,
+        "12.10" | "12.11" | "13.00" | "13.08" | "13.09" | "china-13.11" => 0,
+        _ => return Err(Error::Unsupported),
+    };
     if !(3..=8).contains(&raw.len()) || bit_count != 8 * raw.len() as u32 {
         return Err(Error::Framing);
     }
@@ -93,11 +122,7 @@ pub fn decode(raw: &[u8], bit_count: u32) -> Result<InputEvent, Error> {
         }
         (1, 15) => {
             let pressed = body.read_bit()?;
-            let slot = body.read_bits(7)? as u8;
-            let item_index = body.read_bits(3)? as u8;
-            if slot > 15 || item_index > 4 || (item_index != 0 && !(12..=14).contains(&slot)) {
-                return Err(Error::Unsupported);
-            }
+            let (slot, item_index) = slot_selection(body.read_bits(10)? as u32, index_bits)?;
             InputEvent::SlotButton {
                 pressed,
                 slot,
@@ -112,6 +137,9 @@ pub fn decode(raw: &[u8], bit_count: u32) -> Result<InputEvent, Error> {
             InputEvent::Jump { pressed }
         }
         (4, 12 | 20 | 28) | (8, 20 | 28) => {
+            if tag == 8 && matches!(version, "12.10" | "12.11" | "13.00") {
+                return Err(Error::Unsupported);
+            }
             // The very next bit is the IntPacked continuation bit.
             let item_net_guid = body.read_int_packed()?;
             let bytes = (32 - item_net_guid.leading_zeros()).max(1).div_ceil(7);

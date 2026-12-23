@@ -11,6 +11,14 @@ import struct
 
 from wire_bits import WireError
 
+BUILDS = frozenset(f"++Ares-Core+release-{s}" for s in (
+    "12.08", "12.09", "12.10", "12.11", "13.00", "13.01", "13.02", "13.04",
+    "13.05", "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11"))
+NO_RELINQUISH = frozenset(f"++Ares-Core+release-{s}" for s in ("12.10", "12.11", "13.00"))
+EARLY_SELECTION = frozenset(f"++Ares-Core+release-{s}" for s in (
+    "12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06"))
+LATE_SELECTION = frozenset(f"++Ares-Core+release-{s}" for s in ("13.10", "13.11"))
+
 # These are input associations. A press is never evidence of a completed
 # action. In particular primary can be an ability, melee or gun input.
 BUTTON_HINTS = {0: "primary", 1: "secondary", 2: "reload", 6: "drop", 14: "crouch"}
@@ -28,8 +36,26 @@ def _item(value, groups):
     return guid
 
 
-def decode(raw: bytes, bit_count: int) -> dict:
+def _selection(word, build):
+    # Adjacent non-null equips identify the selected MultiContents element.
+    # The same ten bits can mean slot 13 item 2 or slot 13 item 1.
+    if word <= 15:
+        return word, 0
+    if build in EARLY_SELECTION:
+        index, slot = divmod(word, 128)
+        if (slot == 12 and index in (1, 2)) or (slot == 13 and 1 <= index <= 3):
+            return slot, index
+    elif build in LATE_SELECTION:
+        index, slot = divmod(word, 256)
+        if slot in (13, 14) and index in (1, 2):
+            return slot, index
+    raise WireError("slot_range")
+
+
+def decode(raw: bytes, bit_count: int, build: str) -> dict:
     """Decode one entire window, or raise WireError without a partial event."""
+    if build not in BUILDS:
+        raise WireError("unvalidated_build")
     if (not isinstance(raw, bytes) or type(bit_count) is not int or not 3 <= len(raw) <= 8
             or bit_count != len(raw) * 8):
         raise WireError("input_width")
@@ -53,13 +79,13 @@ def decode(raw: bytes, bit_count: int) -> dict:
         event.update(kind="timed_button", pressed=bool(payload & 1), code=code,
                      button_hint=BUTTON_HINTS.get(code), movement_time_seconds=seconds)
     elif tag == 1 and n == 15:
-        slot, item_index = (payload >> 1) & 127, payload >> 8
-        if slot > 15 or item_index > 4 or (item_index and slot not in (12, 13, 14)):
-            raise WireError("slot_range")
+        slot, item_index = _selection(payload >> 1, build)
         event.update(kind="slot_button", pressed=bool(payload & 1), slot=slot, item_index=item_index)
     elif tag == 3 and n == 6 and payload in (0, 1):
         event.update(kind="jump", pressed=bool(payload))
     elif tag in (4, 8) and (n in (20, 28) or (tag == 4 and n == 12)):
+        if tag == 8 and build in NO_RELINQUISH:
+            raise WireError("unvalidated_variant")
         event.update(kind="equip" if tag == 4 else "relinquish",
                      item_net_guid=_item(payload, (n - 4) // 8))
         if tag == 4:
