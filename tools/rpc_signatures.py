@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+import state_rpc_signatures as state
 from wire_bits import WireError
 
 UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
@@ -95,7 +96,7 @@ DURATION_TIMERS = {"ActiveTimer", "ContractTimer", "DestroyTimer", "DropGunsTime
 STOP_TIMERS = {"BeforePostRoundTransitionSyncTimer", "ContractTimer", "EndTelegraph",
                "Explosion Timer", "InitialFuseTimer", "RestealthTimer"}
 LEAVES = (DAMAGE_CLASSES.keys() | MAP_CLASSES.keys() | VOICE | RESETS | TIMERS
-          | KILL_ASSIST | DAGGERS | HITSCAN | TRAPS.keys())
+          | KILL_ASSIST | DAGGERS | HITSCAN | TRAPS.keys() | state.PROFILES.keys())
 
 # Statically placed actors have no class path on their actor open. Require
 # their exact level, instance naming convention and measured branch set.
@@ -386,6 +387,10 @@ def layout(leaf, replay_build):
         raise WireError("unvalidated_build")
     if key := level_key(leaf):
         return _level_layout(key, build)
+    if leaf in state.PROFILES:
+        measured = state.signatures(leaf, build)
+        return (measured[0].path + CNC, measured[0].slots,
+                {cmd.handle: Function(cmd.name, cmd.checksum) for cmd in measured})
     if leaf in VOICE:
         return ANNOUNCER + CNC, 3, {1: voice(build)}
     if leaf in TIMERS:
