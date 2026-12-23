@@ -231,10 +231,56 @@ class SectionTests(unittest.TestCase):
         self.assertIsNone(short["armor"])
         for wrong in [[unknown, *zeros], [*zeros, element(0, 1., -12.)], [*zeros, element(0, 0., 0.)],
                       [element(44, 15., -10.), zeros[0], unknown], [zeros[0], unknown],
-                      [element(44, 0., -10.), zeros[0], unknown], [*zeros[:2], unknown, zeros[2]],
+                      [element(44, 0., -10.), zeros[0], unknown], [element(44, 1., 0.), zeros[0], unknown],
+                      [*zeros[:2], unknown, zeros[2]],
                       [zeros[0], zeros[0], unknown]]:
             with self.assertRaises(WireError):
                 sections.decode(environment(), call(POINT, entries=wrong))
+
+    def test_depleted_plasma_can_precede_an_unassigned_final_change(self):
+        version = PREFIX + "13.04"
+        character = "/Game/Characters/Grenadier/Grenadier_PC.Grenadier_PC_C"
+        actors = [LIVE[0], {**LIVE[1], "class_path": character}]
+        refs = {**REGISTRY, 180: ("ShieldDamageSection", 26), 192: ("HealthDamageSection", 26)}
+        values = [(44, 0., -20., False), (180, 0., 0., False), (192, 0., 0., False),
+                  (0, 0., -100., False)]
+
+        def parse(leaves=values, *, fn=DIRECT, release=version, opens=actors, registry=refs, amount=120.):
+            env = environment(release, opens=opens, registry=registry)
+            parts = [element(r, life, d, live=b) for r, life, d, b in leaves]
+            return sections.decode(env, call(fn, release, entries=parts, amount=amount))
+
+        result = parse()
+        self.assertEqual(result["armor"]["element_index"], 0)
+        self.assertEqual(result["armor"]["delta"], -20.)
+        self.assertEqual(result["null_element"], {"section_net_guid": 0, "element_index": 3, "life": 0.,
+                                                  "delta": -100., "alive_after": False})
+        self.assertEqual(result["damage_residual"], 0.)
+        self.assertEqual(result["unresolved_references"], 0)
+        for change in (dict(fn=POINT), dict(release=BUILD), dict(opens=LIVE),
+                       dict(opens=[opening(HEAVY), actors[1]]), dict(amount=100.), dict(registry=REGISTRY),
+                       dict(registry={**refs, 180: ("ShieldDamageSection", 32)}),
+                       dict(registry={**refs, 192: ("HealthDamageSection", 32)}),
+                       dict(registry={**refs, 44: ("Other", 22)})):
+            with self.assertRaisesRegex(WireError, "armor_damage_null"):
+                parse(**change)
+        for order in ((1, 0, 2, 3), (0, 2, 1, 3), (0, 2, 3), (0, 1, 3)):
+            with self.assertRaisesRegex(WireError, "armor_damage_null"):
+                parse([values[i] for i in order])
+        for i in range(4):
+            for j, value in ((1, 1.), (2, -30. if not i else -2.), (3, True)):
+                if i == 3 and j == 2:
+                    continue
+                changed = [list(part) for part in values]
+                changed[i][j] = value
+                with self.assertRaisesRegex(WireError, "armor_damage_null"):
+                    parse(changed, amount=-sum(z[2] for z in changed))
+        for pos in (1, 2):
+            malformed = [list(part) for part in values]
+            old = malformed[pos][0]
+            malformed[pos][0] = old + 1
+            with self.assertRaisesRegex(WireError, "armor_damage_null"):
+                parse(malformed, registry={**refs, old + 1: refs[old]})
 
     def test_wrong_scope_and_wrong_route_cannot_inherit_valid_parameter_declarations(self):
         reset = call(RESET, entries=[element(44, 22., 0., 1)])

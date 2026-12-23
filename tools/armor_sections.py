@@ -84,7 +84,25 @@ def _float(leaf):
     return value
 
 
-def _array(reader, row, fn, handles):
+def _split_loss(reader, row, fn, attached, prior, total, amount, alive):
+    """The mixed case depletes plasma before the explicit null entry."""
+    if (reader.version != "13.04" or fn != DIRECT or len(prior) != 3 or alive
+            or not attached or attached["item_class"] != wire.PLASMA
+            or not -25 <= attached["delta"] < 0 or amount != -total):
+        return False
+    actor = row["actor_net_guid"]
+    opening = reader.actors.at(actor, row)
+    if not opening or opening["class_path"] != "/Game/Characters/Grenadier/Grenadier_PC.Grenadier_PC_C":
+        return False
+    if any(life or flag for _, life, _, flag in prior):
+        return False
+    for (section, _, delta, _), name in zip(prior[1:], ("ShieldDamageSection", "HealthDamageSection")):
+        if section & 1 or delta or reader.registry.get(section) != (name, actor):
+            return False
+    return True
+
+
+def _array(reader, row, fn, handles, amount):
     wire.typed(row, None)
     bits = ExactBits(row["raw_bits"], row["bit_count"])
     if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
@@ -93,7 +111,7 @@ def _array(reader, row, fn, handles):
     if not 1 <= count <= 4:
         raise WireError("armor_damage_size")
     seen, missing, total, attached = set(), 0, 0., None
-    null_element, zeros = None, True
+    null_element, prior = None, []
     for i in range(count):
         if bits.packed() != i + 1:
             raise WireError("armor_damage_index")
@@ -112,14 +130,18 @@ def _array(reader, row, fn, handles):
             raise WireError("armor_damage_extra_member")
         total += delta
         if not section:
-            # An explicit null can carry the entire change after two or
-            # three zero-valued sections. Keep its delta unassigned.
-            if fn == RESET or i < 2 or i != count - 1 or not zeros or life != 0 or delta >= 0:
+            # Most null entries carry the entire change after two or
+            # three zero sections. Keep the null delta unassigned even
+            # when the first section took part of the loss.
+            if fn == RESET or i < 2 or i != count - 1 or life != 0 or delta >= 0:
+                raise WireError("armor_damage_null")
+            if (any(v or d for _, v, d, _ in prior)
+                    and not _split_loss(reader, row, fn, attached, prior, total, amount, flag)):
                 raise WireError("armor_damage_null")
             null_element = {"element_index": i, "section_net_guid": 0, "life": life,
                             "delta": delta, "alive_after": flag}
             continue
-        zeros = zeros and life == 0 and delta == 0
+        prior.append((section, life, delta, flag))
         name, outer = reader.registry.get(section, (None, None))
         missing += name is None
         if name != sig.ARMOR:
@@ -175,7 +197,7 @@ def decode(reader, rows):
             for h, name in members.items():
                 reader.schema.require(path, h, name, checksums[h])
             array_row = i
-            elements = _array(reader, row, fn, tuple(members))
+            elements = _array(reader, row, fn, tuple(members), amount)
         else:
             wire.typed(row, int)
             index = scalar(row, "<i", "value_i64")
