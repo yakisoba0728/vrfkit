@@ -1,0 +1,159 @@
+"""Independent synthetic projectile, detonation and attached pickup anchors."""
+import json
+import struct
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row, packed
+import check_paprika_movement as check
+
+ROOT = "/Game/Characters/Paprika/S0/Ability_"
+PROXY = ROOT + "X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C"
+E = ROOT + "E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C"
+Q = ROOT + "Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C"
+PICK = "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPickup_C"
+BLAST = "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C_ClassNetCache"
+CNC = "_ClassNetCache"
+MOVEMENT = "ReplicatedMovement"
+INDICATOR = "MulticastTriggerExplodeIndicator.IndicatorLocation"
+
+
+def field(g, n, h, checksum, a, t, raw, width=None, **more):
+    return field_row(dict(time_ms=t, packet_id=t + 5, channel_index=a + 2, actor_net_guid=a,
+                          group_path=g, field_name=n, handle=h, compatible_checksum=checksum,
+                          raw_bits=raw, bit_count=width if width is not None else 8 * len(raw)), **more)
+
+
+def movement(g, a, t, p, velocity, *, yaw_bits=None):
+    bits = BitWriter().write(0, 4).write(64 + 19, 7)
+    for x in p:
+        bits.write(x, 19)
+    width = yaw_bits or (16 if g == PROXY else 8)
+    bits.write(0, 1).write(1, 1).write(1 << (width - 2), width).write(0, 1).write(64 + 17, 7)
+    for x in velocity:
+        bits.write(x, 17)
+    value = dict(location=dict(zip("xyz", p)), linear_velocity=dict(zip("xyz", velocity)),
+                 angular_velocity=None, rotation=dict(pitch=0, yaw=90, roll=0),
+                 simulated_physics_sleep=False, rep_physics=False, server_frame=None, server_physics_handle=None)
+    return field(g, MOVEMENT, 10, 2749104612, a, t, *bits.to_bytes(), value_str=json.dumps(value))
+
+
+def point(x=1800, y=-2000.2, z=350):
+    return struct.pack("<ddd", x, y, z)
+
+
+def launch(g=E, a=100):
+    rows = [
+        field(g, "AttachParent", 4, 3846863854, a, 50, packed(0)),
+        movement(g, a, 50, (1000, -2000, 350), (3500, 0, 0)),
+        field(g, "Selected Point", 15, 2469525580, a, 50, point()),
+        field(g + CNC, "MulticastStopProjectile", 9, None, a, 100, None, 0),
+        field(BLAST, INDICATOR, 0, 2537364069, a, 100, point(1175.25), object_net_guid=700 + a),
+    ]
+    if g == Q:
+        rows.append(movement(Q, a, 111, (1175, -2000, 350), (-1400, 0, 0)))
+    return rows
+
+
+def pickup(**kw):
+    return [movement(PROXY, 40, 500, (-200, 900, 150), (0, 0, 0)),
+            field(PICK, "AttachParent", 4, 3846863854, 80, 500, packed(40), **kw)]
+
+
+def export(root, rows, *, spawn_time=500, spawn=(-200.5, 900.2, 149.9), parent=100):
+    (root / "manifest.json").write_text("{}", encoding="utf-8")
+    pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root / "fields.parquet")
+    actors = [dict(actor_net_guid=a, event="open", class_path=g, channel_index=a + 2,
+                   time_ms=spawn_time if g == PICK else 0,
+                   **dict(zip(("spawn_x", "spawn_y", "spawn_z"), spawn if g == PICK else (0., 0., 0.))))
+              for a, g in ((100, E), (102, Q), (40, PROXY), (80, PICK))]
+    pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
+    pq.write_table(pa.table({"net_guid": [800, 802], "path": ["GrenadeExplodeIndicator"] * 2,
+                             "outer_net_guid": [parent, 102]}), root / "net_guids.parquet")
+    return root
+
+
+class AnchorTests(TempDirTestCase):
+    def run_check(self, rows, *args, **kw):
+        status, out, err = run_cli(check.main, export(self.tmp(), rows, **kw), *args)
+        self.assertTrue(out, err)
+        return status, json.loads(out)
+
+    def test_independent_anchors_and_wrong_level_controls(self):
+        rows = launch() + launch(Q, 102) + pickup()
+        status, doc = self.run_check(rows, "--require-all", "--compare-typed")
+        self.assertEqual(status, 0, doc)
+        for group in (E, Q, PROXY):
+            summary = doc["classes"][group]
+            self.assertEqual([summary["anchor_" + scale] for scale in ("1", "10", "100")], [1, 0, 0])
+            self.assertEqual(summary["one_width"], summary["rows"])
+            self.assertEqual(summary["anchors"], 1)
+        self.assertEqual(doc["classes"][E]["aim_1"], 1)
+
+    def test_proxy_needs_the_open_at_the_time_of_the_parent_write(self):
+        for kw in (dict(time_ms=501), dict(channel_index=81), dict(raw_bits=packed(42))):
+            rows = pickup()
+            rows[1].update(kw)
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][PROXY]["anchors"], 0)
+        _, doc = self.run_check(pickup(), spawn_time=470)
+        self.assertEqual(doc["classes"][PROXY]["anchors"], 0)
+        status, doc = self.run_check(pickup(), spawn=(-20., 90., 15.))
+        self.assertEqual(status, 1)
+        self.assertEqual(doc["classes"][PROXY]["anchor_10"], 1)
+
+    def test_no_join_to_similar_component_different_stop_or_wrong_packet(self):
+        for edits in (dict(time_ms=101), dict(channel_index=200), dict(actor_net_guid=102)):
+            rows = launch()
+            rows[-1].update(edits)
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][E]["anchors"], 0)
+        _, doc = self.run_check(launch(), parent=102)
+        self.assertEqual(doc["classes"][E]["anchors"], 0)
+        for i in (0, 2):
+            rows = launch()
+            rows[i]["packet_id"] += 1
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][E]["aim_1"], 0)
+        _, doc = self.run_check([field(E, "AttachParent", 4, 3846863854, 100, 50, packed(88)), *launch()])
+        self.assertEqual(doc["classes"][E]["aim_1"], 0)
+        _, doc = self.run_check(launch() + launch()[-1:])
+        self.assertEqual(doc["classes"][E]["anchors"], 0)
+
+    def test_bad_width_padding_and_checksum_fail(self):
+        for i, changes in ((2, dict(compatible_checksum=0)), (0, dict(bit_count=7)),
+                           (4, dict(raw_bits=point(y=float("nan")))), (1, dict(bit_count=1))):
+            rows = launch()
+            rows[i].update(changes)
+            status, doc = self.run_check(rows)
+            self.assertEqual(status, 1)
+            self.assertGreater(doc["rejected"], 0)
+        rows = launch()
+        rows[1] = movement(E, 100, 50, (1000, -2000, 350), (3500, 0, 0), yaw_bits=16)
+        self.assertEqual(self.run_check(rows)[0], 1)
+
+    def test_typed_rendering_must_use_whole_units(self):
+        rows = pickup()
+        shown = json.loads(rows[0]["value_str"])
+        for k in "xyz":
+            shown["location"][k] /= 100
+        rows[0]["value_str"] = json.dumps(shown)
+        status, doc = self.run_check(rows, "--compare-typed")
+        self.assertEqual(status, 1)
+        self.assertEqual(doc["classes"][PROXY]["typed_mismatches"], 1)
+        rows[0]["value_str"] = None
+        self.assertEqual(self.run_check(rows, "--compare-typed")[0], 1)
+        self.assertEqual(self.run_check(pickup(), "--require-all")[0], 1)
+
+    def test_timed_line_fit_requires_one_common_flight_time_and_a_nonzero_velocity(self):
+        p = (1000, -2000, 350)
+        for v, d, gap, expected in (
+                ((3500, 0, 0), (1175.51, -2000, 350), 50, True),
+                ((3500, 0, 0), (1175, -1999, 350), 50, False),
+                ((3500, 0, 0), (1175, -2000, 350), 2000, False),
+                ((0, 0, 0), p, 0, False),
+                ((-2600, 2000, 0), (870, -1900, 350), 50, True),
+                ((-2600, 2000, 0), (870, -1920, 350), 50, False)):
+            self.assertEqual(check.impact_fit(p, v, d, 1, gap), expected)
