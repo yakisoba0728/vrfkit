@@ -21,6 +21,7 @@ mod schema;
 
 use std::fmt::Write as _;
 
+use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 
 pub use schema::{
@@ -51,8 +52,8 @@ pub struct FlattenedField {
     pub handle: u32,
     /// Number of payload bits.
     pub bit_count: u32,
-    /// Raw payload bytes (ceil(bit_count/8) bytes).
-    pub raw_bits: Vec<u8>,
+    /// Raw payload bytes (ceil(bit_count/8) bytes); most leaves stay inline.
+    pub raw_bits: SmallVec<[u8; 16]>,
 }
 
 /// Statistics from one array decode pass.
@@ -160,6 +161,10 @@ fn decode_struct_array_window(
     stats: &mut ArrayDecodeStats,
     trailer: bool,
 ) -> Vec<FlattenedField> {
+    // An empty window is no array and no anomaly.
+    if bit_count == 0 {
+        return Vec::new();
+    }
     let mut sink = StructSink {
         trailer,
         declared,
@@ -169,10 +174,7 @@ fn decode_struct_array_window(
         output: Vec::with_capacity(32),
         leaf_cap_hit: false,
     };
-    // An empty window is no array and no anomaly.
-    if bit_count != 0 {
-        walk_root(data, bit_count, &mut sink, stats);
-    }
+    walk_root(data, bit_count, &mut sink, stats);
     sink.output
 }
 
@@ -392,7 +394,7 @@ impl StructSink<'_, '_> {
             return;
         }
         let bit_count = sub.bits_remaining();
-        let mut raw_bits = vec![0u8; (bit_count as usize).div_ceil(8)];
+        let mut raw_bits = smallvec::smallvec![0u8; (bit_count as usize).div_ceil(8)];
         let _ = sub.copy_bits_to(&mut raw_bits, bit_count);
         let prefix_len = self.path.len();
         self.path.push('.');
@@ -1279,7 +1281,7 @@ mod tests {
         assert_eq!(paths, ["[0].Value", "[0].Time"], "{paths:?}");
         // Positive payload control: the real Value window is float 1.0.
         assert_eq!(out[0].bit_count, 32);
-        assert_eq!(out[0].raw_bits, [0x00, 0x00, 0x80, 0x3f]);
+        assert_eq!(out[0].raw_bits.as_slice(), [0x00, 0x00, 0x80, 0x3f]);
         assert_eq!(
             crate::decode_field(crate::FieldType::Float, &out[0].raw_bits, out[0].bit_count)
                 .unwrap(),
