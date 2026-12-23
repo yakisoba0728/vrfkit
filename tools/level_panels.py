@@ -19,6 +19,7 @@ import rpc_signatures as sig
 from wire_bits import WireError, iter_selected, text
 
 PHASE = "MulticastSetPhase.NewPhase"
+CLIENT_PHASE = "ClientGamePhaseBegin.NewPhase"
 STATES = {
     "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
     "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
@@ -33,6 +34,7 @@ class PanelEvidence:
         self.openings = defaultdict(list)
         self.calls = defaultdict(list)
         self.phases = []
+        self.client_phases = defaultdict(list)
         self.updates = defaultdict(list)
         self.inputs = defaultdict(list)
 
@@ -43,9 +45,11 @@ class PanelEvidence:
                        pa.uint32())
         has_play = 0 in schema.declarations.get(sig.GYM + sig.CNC, {})
 
+        phase_fields = pa.array([PHASE, CLIENT_PHASE])
+
         def mask(batch):
             select = pc.or_kleene(pc.is_in(batch.column("actor_net_guid"), ids),
-                                   pc.equal(text(batch, "field_name"), PHASE))
+                                   pc.is_in(text(batch, "field_name"), phase_fields))
             if has_play:
                 select = pc.or_kleene(select, pc.equal(text(batch, "group_path"), USER))
             return select
@@ -54,6 +58,8 @@ class PanelEvidence:
             actor = r["actor_net_guid"]
             if r["field_name"] == PHASE:
                 evidence.phases.append((i, r))
+            elif r["field_name"] == CLIENT_PHASE:
+                evidence.client_phases[r["time_ms"]].append((i, r))
             elif r["group_path"] == USER:
                 evidence.updates[r["time_ms"]].append((i, r))
             elif r["field_name"] == sig.UNRESOLVED:
@@ -115,8 +121,24 @@ class PanelEvidence:
                 or not first["time_ms"] < row["time_ms"] < next_phase["time_ms"]
                 or not first["packet_id"] < row["packet_id"] < next_phase["packet_id"]):
             raise WireError("panel_phase")
+        # On all observed 3 -> 4 transitions, the controller repeats the
+        # phase in the next packet, with no intervening field window.
+        client = self.client_phases.get(next_phase["time_ms"], ())
+        if len(client) != 1:
+            raise WireError("panel_client_phase")
+        k, r = client[0]
+        h = 21 if self.schema.build.endswith("13.11") else 20
+        self.schema.require(actions.CONTROLLER, h, "ClientGamePhaseBegin", 2539044092)
+        self.schema.require(sig.SHOOTER + "AresPlayerController:ClientGamePhaseBegin", *sig.PHASE)
+        if (k != j + 1 or r["packet_id"] != next_phase["packet_id"] + 1
+                or r["group_path"] != actions.CONTROLLER or r["handle"] != h
+                or self.actors.get(r["actor_net_guid"]) != actions.CONTROLLER.removesuffix(sig.CNC)
+                or r["object_net_guid"] is not None or r["compatible_checksum"] != sig.PHASE[2]
+                or r["bit_count"] != 8 or r["raw_bits"] != bytes([4]) or r["value_i64"] not in (None, 4)):
+            raise WireError("panel_client_phase")
+        self.timeline.opening(r)
         return {"physical_row_ordinal": j, "time_ms": next_phase["time_ms"],
-                "packet_id": next_phase["packet_id"], "phase_three_row_ordinal": i}
+                "packet_id": next_phase["packet_id"], "phase_three_row_ordinal": i, "client_row_ordinal": k}
 
     def _pair(self, row, ordinal, level, usable):
         calls = self.calls.get(row["time_ms"], ())
@@ -183,11 +205,13 @@ class PanelEvidence:
         gap = phase["time_ms"] - row["time_ms"]
         partner, interaction = None, None
         if call["function_handle"] == 1:
-            if not 2975 <= gap <= 3000:
+            # 2,475 adjacent pairs precede phase four by 2983..2999 ms.
+            # One corroborated pair in 13.05 precedes it by 3014 ms.
+            if not 2983 <= gap <= 3014:
                 raise WireError("panel_stop_time")
             partner = self._pair(row, ordinal, level, usable)
         else:
-            if gap <= 3000 or len(self.calls.get(row["time_ms"], ())) != 1:
+            if gap <= 3014 or len(self.calls.get(row["time_ms"], ())) != 1:
                 raise WireError("panel_play_time")
             interaction = self._interaction(row, ordinal)
         return {"opening_row_ordinals": indices, "usable_net_guid": usable, "phase_four": phase,

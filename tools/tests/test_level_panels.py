@@ -17,6 +17,7 @@ GYM = "/Game/Environment/Plummet/Blueprints/GymControlPanel.GymControlPanel_C"
 CACHE = GYM + "_ClassNetCache"
 GAME = "/Game/GameModes/Bomb/BombGameState.BombGameState_C"
 PHASE = "/Script/ShooterGame.ShooterGameState:MulticastSetPhase"
+CLIENT = "/Script/ShooterGame.AresPlayerController:ClientGamePhaseBegin"
 PAWN = "/Example/Player.Example_PC_C"
 DECL = {
     **interaction.NAMES,
@@ -25,6 +26,8 @@ DECL = {
     interaction.USABLE: {1: ("bIsActive", 2967469237)},
     GAME + "_ClassNetCache": {25: ("MulticastSetPhase", 1520891497)},
     PHASE: {0: ("NewPhase", 3954716686)},
+    interaction.CTRL: {**interaction.NAMES[interaction.CTRL], 20: ("ClientGamePhaseBegin", 2539044092)},
+    CLIENT: {0: ("NewPhase", 3954716686)},
 }
 SLOTS = {CACHE: {2}, GYM: {15}, interaction.USABLE: {9}}
 NAMES = {a: "MyButton_C_UAID_" + letter * 18 + "_" + "5" * 10 for a, letter in ((101, "A"), (111, "F"))}
@@ -65,14 +68,16 @@ def panels(play=False, early=False):
         rows.append(interaction.field(interaction.USER, 4, interaction.i32(8), ms=5000, packet=23))
         rows.extend(interaction.capture(254, False, ms=5086, packet=29))
     rows.extend([call(111, 40, 12000, 1), call(101, 41, 12000, 1), phase(14992, 70, 4)])
+    rows.append(field_row(phase(14992, 71, 4), field_name="ClientGamePhaseBegin.NewPhase",
+                          actor_net_guid=20, channel_index=3, group_path=interaction.CTRL, handle=20))
     return rows
 
 
-def report(root, rows, *, registry=REG, declarations=DECL):
+def report(root, rows, *, registry=REG, declarations=DECL, build=BUILD):
     src = fixture(root, rows, declarations=declarations)
     manifest = src / "manifest.json"
     doc = json.loads(manifest.read_text())
-    doc["replay_build"] = BUILD
+    doc["replay_build"] = build
     manifest.write_text(json.dumps(doc))
     actors = [(101, 200, 5, 51, None), (111, 200, 6, 61, None), (40, 0, 1, 12, GAME),
               (20, 0, 1, 3, interaction.CTRL.removesuffix("_ClassNetCache")), (90, 0, 1, 3, interaction.PS),
@@ -121,19 +126,61 @@ class PanelTests(TempDirTestCase):
             self.assertEqual(a["call"]["body_bit_count"], 0)
             self.assertIsNone(panel["interaction"])
 
+    def test_phase_boundaries_can_be_just_over_three_seconds(self):
+        for gap in (2983, 3014):
+            src = panels()
+            for r in src[-2:]:
+                r["time_ms"] = 12000 + gap
+            receipt, records = report(self.tmp(), src)
+            self.assertEqual(receipt["functions"], {"StopSequence": 2})
+            for record in records:
+                phase_four = record["level"]["panel"]["phase_four"]
+                self.assertEqual(phase_four["client_row_ordinal"], len(src) - 1)
+                self.assertEqual(phase_four["time_ms"], 12000 + gap)
+        for gap in (2982, 3015):
+            src = panels()
+            for r in src[-2:]:
+                r["time_ms"] = 12000 + gap
+            self.assertEqual(report(self.tmp(), src)[0]["rejection_reasons"], {"panel_stop_time": 2})
+
+    def test_client_phase_is_in_the_very_next_packet_and_row(self):
+        for change in ({"packet_id": 72}, {"channel_index": 4}, {"time_ms": 14993}, {"actor_net_guid": 40},
+                       {"group_path": GAME + "_ClassNetCache"}, {"object_net_guid": 42},
+                       {"handle": 21}, {"compatible_checksum": 1}, {"bit_count": 7},
+                       {"raw_bits": bytes([3])}, {"value_i64": 3}):
+            src = panels()
+            src[-1].update(change)
+            with self.subTest(change=change):
+                self.assertEqual(report(self.tmp(), src)[0]["counts"]["rejected"], 2)
+        src = panels()
+        unrelated = field_row(src[-2], field_name="Unrelated")
+        for bad in (src[:-1], src + [src[-1]], src[:-1] + [unrelated, src[-1]]):
+            self.assertEqual(report(self.tmp(), bad)[0]["counts"]["rejected"], 2)
+        for path in (interaction.CTRL, CLIENT):
+            self.assertEqual(report(self.tmp(), src, declarations={**DECL, path: {}})[0]["counts"]["rejected"], 2)
+
+    def test_controller_phase_slot_moved_on_the_last_two_branches(self):
+        src = panels()
+        src[-1]["handle"] = 21
+        decl = {**DECL, interaction.CTRL: {21: ("ClientGamePhaseBegin", 2539044092)}}
+        for build in ("++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"):
+            receipt, _ = report(self.tmp(), src, declarations=decl, build=build)
+            self.assertEqual(receipt["functions"], {"StopSequence": 2})
+        self.assertEqual(report(self.tmp(), src, declarations=decl)[0]["counts"]["rejected"], 2)
+
     def test_damaged_open_pair_or_phase_never_supplies_a_stop(self):
         for index, change in ((1, {"handle": 12}), (2, {"bit_count": 2}), (3, {"object_net_guid": 119}),
                               (3, {"raw_bits": bytes([0])}), (3, {"channel_index": 1}),
-                              (-3, {"handle": 1}), (-3, {"raw_bits": bytes([3, 0])}),
-                              (-2, {"time_ms": 12001}), (-2, {"packet_id": 42}),
-                              (-2, {"raw_bits": bytes([1, 2])}), (-1, {"time_ms": 17000}),
-                              (-1, {"raw_bits": bytes([3])}), (-1, {"compatible_checksum": 7})):
+                              (-4, {"handle": 1}), (-4, {"raw_bits": bytes([3, 0])}),
+                              (-3, {"time_ms": 12001}), (-3, {"packet_id": 42}),
+                              (-3, {"raw_bits": bytes([1, 2])}), (-2, {"time_ms": 17000}),
+                              (-2, {"raw_bits": bytes([3])}), (-2, {"compatible_checksum": 7})):
             rows = panels()
             rows[index].update(change)
             receipt, records = report(self.tmp(), rows)
             self.assertEqual(receipt["counts"]["rejected"], 2, (index, change))
-            self.assertEqual([r["raw_bits_hex"] for r in records], [r["raw_bits"].hex() for r in rows[-3:-1]])
-        for rows in (panels()[:-2] + panels()[-1:], panels()[:-1], panels() + [panels()[-1]]):
+            self.assertEqual([r["raw_bits_hex"] for r in records], [r["raw_bits"].hex() for r in rows[-4:-2]])
+        for rows in (panels()[:-3] + panels()[-2:], panels()[:-2], panels() + [panels()[-2]]):
             receipt, records = report(self.tmp(), rows)
             self.assertTrue(records)
             self.assertEqual(receipt["counts"]["decoded"], 0)
