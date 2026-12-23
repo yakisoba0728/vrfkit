@@ -51,6 +51,45 @@ def spawn():
 
 
 class MatchingTests(unittest.TestCase):
+    def test_context_word_checks_count_only_first_observations_in_the_linked_slot(self):
+        index = links.CastIndex([
+            cast(first_seen_ms=201), cast(first_seen_ms=199), cast(first_seen_ms=200),
+            cast(first_seen_ms=200), cast(first_seen_ms=202), cast(first_seen_ms=184, round=2),
+            cast(first_seen_ms=183, slot=4), cast(first_seen_ms=182, component_actor_net_guid=22),
+        ])
+        for word, flags in ((0, (True, False, False)), (2, (False, True, False)),
+                            (3, (False, False, True)), (1, (False, False, False)),
+                            (None, (None, None, None))):
+            with self.subTest(word=word):
+                result = index.word_checks(index.casts[1], 200, 201, word)
+                self.assertEqual(result, {
+                    "before_open": {"cast_indices": [1], "matches_count_minus_one": flags[0]},
+                    "through_open": {"cast_indices": [1, 2, 3], "matches_count_minus_one": flags[1]},
+                    "through_first_update": {"cast_indices": [0, 1, 2, 3], "matches_count_minus_one": flags[2]},
+                })
+
+    def test_empty_slot_at_open_has_no_index_even_when_the_word_is_zero(self):
+        index = links.CastIndex([cast()])
+        for word in (0, 1, None):
+            result = index.word_checks(index.casts[0], 199, 200, word)
+            for key in ("before_open", "through_open"):
+                self.assertEqual(result[key], {"cast_indices": [], "matches_count_minus_one": None})
+            flag = result["through_first_update"]["matches_count_minus_one"]
+            self.assertIs(flag, None if word is None else word == 0)
+
+    def test_opening_and_update_counts_are_independent_of_cast_order(self):
+        index = links.CastIndex([cast(), cast(OTHER, first_seen_ms=210)])
+        groups = [{"status": "ambiguous_item"}]
+        for word, order_check in ((0, True), (1, False), (1, None), (None, None)):
+            groups.append({"status": "linked", "word_matches_order": order_check, "extra_word": word,
+                           "word_checks": index.word_checks(index.casts[0], 210, 220, word)})
+        result = tool.word_summary(groups)
+        self.assertEqual(result["before_open"], {"agrees": 1, "disagrees": 2, "no_word": 1,
+                                               "no_observations": 0, "agrees_when_order_differs": 0})
+        self.assertEqual(result["through_open"], {"agrees": 2, "disagrees": 1, "no_word": 1,
+                                                "no_observations": 0, "agrees_when_order_differs": 1})
+        self.assertEqual(result["through_first_update"], result["through_open"])
+
     def test_spawn_requires_the_exact_exported_binary32_and_rounds_half_away_from_zero(self):
         ci = links.CastIndex([cast()])
         self.assertEqual(ci.find(PAWN, spawn()), [(0, 0)])
@@ -172,6 +211,11 @@ class IntegrationTests(TempDirTestCase):
                          ("linked", 0, 0))
         self.assertEqual((context["extra_word"], context["slot_order"], context["word_matches_order"]),
                          (2, 0, False))
+        checks = context["word_checks"]
+        self.assertEqual(checks["through_open"]["cast_indices"], [])
+        self.assertEqual(checks["through_first_update"], {"cast_indices": [0], "matches_count_minus_one": False})
+        self.assertEqual(receipt["word_checks"]["before_open"]["no_observations"], 1)
+        self.assertEqual(receipt["word_checks"]["through_first_update"]["disagrees"], 1)
         self.assertEqual(context["map_point_indices"], [0])
         self.assertEqual(context["item_owner"]["physical_row_ordinal"], 0)
         self.assertEqual(context["inventory"]["slot_row_ordinal"], 1)

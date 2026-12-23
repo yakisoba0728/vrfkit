@@ -175,6 +175,22 @@ class CastIndex:
         return [(i, j) for i, j in self.by_spawn.get((source, position), ())
                 if abs(self.casts[i]["first_seen_ms"] - opening["time_ms"]) <= SPAWN_MS]
 
+    def word_checks(self, cast, opened_ms, first_update_ms, word):
+        """Compare the word with three counts, after matching independently.
+
+        First transmission can lag the cast. Keep every index in the report's
+        original order and do not break same-tick ties across streams.
+        """
+        slot = self.by_slot[cast["component_actor_net_guid"], cast["round"], cast["slot"]]
+
+        def sample(limit):
+            seen = [i for i in slot if self.casts[i]["first_seen_ms"] <= limit]
+            check = word == len(seen) - 1 if seen and word is not None else None
+            return {"cast_indices": seen, "matches_count_minus_one": check}
+
+        return {"before_open": sample(opened_ms - 1), "through_open": sample(opened_ms),
+                "through_first_update": sample(first_update_ms)}
+
 
 def associate(index, timeline, inventory, owner, record):
     """A missing or conflicting witness leaves the whole candidate unlinked."""
@@ -225,5 +241,6 @@ def associate(index, timeline, inventory, owner, record):
               and index.points[n]["effect_location_index"] == j]
     record.update(cast_index=i, effect_location_index=j, map_point_indices=points, item_index=k,
                   inventory=witness, slot_order=order,
+                  word_checks=index.word_checks(cast, opened["time_ms"], first["time_ms"], word),
                   word_matches_order=word == order if word is not None and order is not None else None)
     return "linked"

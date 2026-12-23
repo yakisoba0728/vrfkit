@@ -183,6 +183,27 @@ def resolve(groups, index, timeline, evidence, counts):
     counts["casts_with_contexts"] = len(matched)
 
 
+def word_summary(groups):
+    result = {at: Counter(dict.fromkeys(("agrees", "disagrees", "no_word", "no_observations",
+                                        "agrees_when_order_differs"), 0))
+              for at in ("before_open", "through_open", "through_first_update")}
+    for row in groups:
+        if row["status"] != "linked":
+            continue
+        for key, counts in result.items():
+            check = row["word_checks"][key]
+            if row["extra_word"] is None:
+                counts["no_word"] += 1
+            elif not check["cast_indices"]:
+                counts["no_observations"] += 1
+            elif check["matches_count_minus_one"]:
+                counts["agrees"] += 1
+                counts["agrees_when_order_differs"] += row["word_matches_order"] is False
+            else:
+                counts["disagrees"] += 1
+    return result
+
+
 def write(export, stage):
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     build = manifest["replay_build"]
@@ -225,6 +246,7 @@ def write(export, stage):
                 write_line(out, record)
     return {
         "schema_version": 1, "replay_build": build, "counts": dict(counts),
+        "word_checks": word_summary(groups),
         "context_statuses": Counter(r["status"] for r in groups),
         "point_statuses": Counter(p["status"] for p in index.points),
         "statistics_counts": result["counts"], "state_rejections": dict(evidence.invalid),
@@ -253,7 +275,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
         print(f"cast-effects: {error}", file=sys.stderr)
         return 1
-    for key in ("counts", "context_statuses", "point_statuses", "state_rejections"):
+    for key in ("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"):
         print(json.dumps(receipt[key], sort_keys=True))
     return int(bool(receipt["counts"]["rejected"]))
 

@@ -154,7 +154,40 @@ A second, two-bit mask selects a 32-bit word and a final packed reference,
 in that order. Extra fields require the source and present references
 must be nonzero. Absent fields stay null. The last reference is labelled
 `associated_net_guid` because it often, but not always, names equipment.
-The word's purpose remains unknown.
+The word often agrees with a zero-based cast number. The observed
+exceptions matter for any attempt to use it for attribution.
+
+### Compare the word with independent cast evidence
+
+Run `tools/extract_cast_effects.py` on the checkpoint export. It groups
+main-stream changes by source, causer, associated actor and optional
+word. Keep the three distinct dynamic actors, then look up every
+candidate effect location for the source. The causer must open within
+20 seconds of the cast's first transmission at the exact exported spawn
+point. Quantize each axis to tenths, rounding halves away from zero, then
+convert to binary32. Require a unique location, the same round throughout,
+a live causer at each update, an earlier item owner pointing to the
+source and a unique occurrence of that item in the cast slot.
+
+This procedure linked 61,596 groups covering 1,204,142 changes. For each
+character, round and slot, sort the observed casts by phase and cast
+time. Break a tie only when one multi-location map call accounts for
+the entire tie in point order. The click comparison requires the same
+owner, round and slot, exact X and Y, and click Z plus 65 within a
+three-second window. Neither the word nor array position breaks a tie.
+The word agreed with the linked cast's ordinal in 60,832 groups,
+disagreed in 513 and lacked a comparison in 251.
+
+`contexts.ndjson` keeps the selected cast even on disagreement.
+`word_checks` lists the same slot's cast indices first observed strictly
+before the causer opened, through its opening millisecond and through
+the first effect update. Each list is in report order. Compare its count
+minus one to the transmitted word only when both are available. An empty
+list supplies no index, including when the transmitted word is zero.
+These comparisons use first transmission times. They cannot establish
+when an unreplicated cast occurred or the engine's internal counter.
+
+### Compare the references with damage calls
 
 For `Debuff_GrievousWounds` changes, 409,209 observations had exactly one
 `EventInstigatorPawn`, `DamageCauser` and `EquippableUsed` on damage calls
