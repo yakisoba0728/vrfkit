@@ -314,8 +314,8 @@ pub struct ActorRecord {
 pub struct NetGuidRecord {
     /// The registered NetGUID.
     pub net_guid: u32,
-    /// Object path as the replay declared it.
-    pub path: String,
+    /// Object path as the replay declared it, shared with the cache.
+    pub path: Arc<str>,
     /// Containing object's GUID. `None` when the replay declared no outer;
     /// never coerced to 0, which is the engine's invalid-GUID sentinel.
     pub outer_net_guid: Option<u32>,

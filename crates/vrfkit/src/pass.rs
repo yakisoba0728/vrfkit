@@ -2,6 +2,7 @@
 //! the ReplayData stream and over each Checkpoint snapshot.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
@@ -286,7 +287,7 @@ pub(crate) fn sorted_net_guid_entries(cache: &NetGuidCache) -> Vec<NetGuidEntry<
 pub(crate) fn net_guid_record(entry: &NetGuidEntry<'_>) -> NetGuidRecord {
     NetGuidRecord {
         net_guid: entry.net_guid,
-        path: entry.path.to_owned(),
+        path: Arc::clone(entry.path),
         outer_net_guid: entry.outer_net_guid,
     }
 }

@@ -1,6 +1,7 @@
 //! NetGUID value types: the identifier itself, its export flags, and the
 //! per-GUID record the cache hands back.
 
+use std::sync::Arc;
 /// A network GUID as transmitted on the wire: `0` is no object, `1` the
 /// default object (its export flags are always read), odd values static
 /// (level-placed) actors and even non-zero values dynamic (spawned) ones.
@@ -48,8 +49,8 @@ impl ExportFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetGuidEntry<'a> {
     pub net_guid: u32,
-    /// Object path as the replay declared it.
-    pub path: &'a str,
+    /// Object path as the replay declared it, shared by the cache.
+    pub path: &'a Arc<str>,
     /// Containing object's GUID, when the replay declared one.
     pub outer_net_guid: Option<u32>,
 }
