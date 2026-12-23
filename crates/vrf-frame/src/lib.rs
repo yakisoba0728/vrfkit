@@ -179,9 +179,15 @@ pub fn walk_demo_frames(
     cache: &mut NetGuidCache,
     mut on_packet: impl FnMut(DemoPacket<'_>, &mut NetGuidCache),
 ) -> Result<FrameWalk, FrameError> {
-    walk::<false>(data, flags, cache, |packet, _, _, cache| {
-        on_packet(packet, cache);
-    })
+    walk::<false>(
+        data,
+        flags,
+        cache,
+        |_| {},
+        |packet, _, _, cache| {
+            on_packet(packet, cache);
+        },
+    )
 }
 
 /// [`walk_demo_frames`] that also hands the callback each frame's
@@ -193,12 +199,43 @@ pub fn walk_frames_detailed(
     data: &[u8],
     flags: u32,
     cache: &mut NetGuidCache,
+    on_packet: impl FnMut(DetailedPacket<'_>, &mut NetGuidCache),
+) -> Result<FrameWalk, FrameError> {
+    walk_frames_with_exports(data, flags, cache, |_| {}, on_packet)
+}
+
+/// A live field declaration at its original frame position.
+/// Both indices start at zero for each decompressed ReplayData chunk.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct FrameExport<'a> {
+    /// Frame containing the command, including frames with no packets.
+    pub frame_index: u32,
+    /// Same timestamp conversion as [`DemoPacket::time_ms`].
+    pub time_ms: u32,
+    /// Number of packets before this frame. Also the first packet index
+    /// if this frame carries packets. Empty frames can share this value.
+    pub first_packet_index: u32,
+    /// The borrowed command, in wire order within this frame.
+    pub command: vrf_schema::FieldExportCommand<'a>,
+}
+
+/// A detailed walk that also observes field export commands. All of
+/// a frame's commands precede any of its packets. An observation alone
+/// does not establish which packet used a declaration. Check the returned
+/// result before treating a walk as complete.
+pub fn walk_frames_with_exports(
+    data: &[u8],
+    flags: u32,
+    cache: &mut NetGuidCache,
+    on_export: impl FnMut(FrameExport<'_>),
     mut on_packet: impl FnMut(DetailedPacket<'_>, &mut NetGuidCache),
 ) -> Result<FrameWalk, FrameError> {
     walk::<true>(
         data,
         flags,
         cache,
+        on_export,
         |packet, frame, seen_level_index, cache| {
             on_packet(
                 DetailedPacket {
@@ -218,6 +255,7 @@ fn walk<const DETAIL: bool>(
     data: &[u8],
     flags: u32,
     cache: &mut NetGuidCache,
+    mut on_export: impl FnMut(FrameExport<'_>),
     mut on_packet: impl FnMut(DemoPacket<'_>, &FrameMeta, Option<u32>, &mut NetGuidCache),
 ) -> Result<FrameWalk, FrameError> {
     let has_streaming_fixes = (flags & FLAG_HAS_STREAMING_FIXES) != 0;
@@ -257,8 +295,14 @@ fn walk<const DETAIL: bool>(
         };
         meta.time_ms = time_ms;
 
-        // ExportData into `cache`; its per-frame counts reach no counter.
-        let _ = vrf_schema::read_net_field_exports(&mut reader, cache)?;
+        let _ = vrf_schema::read_net_field_exports_with(&mut reader, cache, |command| {
+            on_export(FrameExport {
+                frame_index: meta.frame_index,
+                time_ms,
+                first_packet_index: packet_index,
+                command,
+            });
+        })?;
         let _ = vrf_schema::read_export_guids(&mut reader, cache)?;
         meta.streaming_levels.clear();
         read_streaming_level_fixes(
@@ -494,6 +538,57 @@ mod tests {
         .unwrap();
 
         assert_eq!(seen, [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn export_observer_includes_packetless_frames_and_same_time_distinct_frames() {
+        let flags = FLAG_HAS_STREAMING_FIXES;
+        let mut data = build_frame(flags, 1.0, &[0, 0], &[], &[], &[&[4], &[5]]);
+        data.extend(build_frame(flags, 1.5, &group_export(1), &[], &[], &[]));
+        data.extend(build_frame(flags, 1.5, &group_export(3), &[], &[], &[&[6]]));
+        data.extend(build_frame(flags, 2.5, &group_export(2), &[], &[], &[]));
+        let mut observed = Vec::new();
+        let mut packets = Vec::new();
+        let mut cache = NetGuidCache::new();
+        let counts = walk_frames_with_exports(
+            &data,
+            flags,
+            &mut cache,
+            |e| {
+                observed.push((
+                    e.frame_index,
+                    e.time_ms,
+                    e.first_packet_index,
+                    e.command.command_index,
+                    e.command.declared_slots,
+                    e.command.group.len(),
+                ));
+            },
+            |p, c| {
+                packets.push((
+                    p.frame.frame_index,
+                    p.packet.packet_index,
+                    p.packet.data[0],
+                    c.get_group_by_index(7).map(|g| g.len()),
+                ));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            observed,
+            [
+                (1, 1500, 2, 0, Some(1), 1),
+                (2, 1500, 2, 0, Some(3), 3),
+                (3, 2500, 3, 0, Some(2), 3),
+            ]
+        );
+        assert_eq!(
+            packets,
+            [(0, 0, 4, None), (0, 1, 5, None), (2, 2, 6, Some(3))]
+        );
+        assert_eq!((counts.frames, counts.packets), (4, 3));
+        let ordinary = walk_demo_frames(&data, flags, &mut NetGuidCache::new(), |_, _| {}).unwrap();
+        assert_eq!(counts, ordinary);
     }
 
     /// One frame at `time_secs`: its packet's `time_ms`, or the walk's error.

@@ -318,6 +318,31 @@ and timestamps are not used to guess transport identities. A context describes
 the emission observed by this decoder; later empty replacement properties or
 failed streams must not be treated as proof of a final gameplay state.
 
+## Field declaration chronology
+
+`vrf_schema::read_net_field_exports_with` visits each complete
+`FieldExportCommand` in order, including index references and commands
+without a field. Its borrowed `group` includes any size increase by this
+command and still holds the previous entry at the handle. Inspect `field`
+to see the incoming descriptor, including out-of-range handles. The ordinary
+reader still consumes, stores and counts entries as before. A later failure
+does not retract earlier callbacks.
+
+`vrf_frame::walk_frames_with_exports` takes the same arguments as
+`walk_frames_detailed` with one additional callback before the packet
+callback. It receives a `FrameExport` with the command, frame index, time
+and first packet index. Both indices restart at zero per decompressed
+ReplayData chunk. Commands precede the frame's packets. Distinct frames
+can have equal times or no packets. Accumulate the returned `FrameWalk`
+counts across chunks to compare with `fields.packet_id`. Checkpoints
+carry their own tables.
+
+See [field_exports.rs](../crates/vrfkit/examples/field_exports.rs) for a
+complete walk with exclusive packet ends and a final accounting check.
+The [RPC audit](RECOVERED_RPCS.md) joins these commands to the final
+manifest. The frame containing a declaration can hold many unrelated
+calls.
+
 ## Compatibility
 
 The library and the CLI share one parser and decoder, so both inherit the
@@ -467,9 +492,17 @@ consumers. For output differences, read the [changelog](../CHANGELOG.md).
 
 ## Additions after 0.9.0
 
-Additive only; nothing above moves.
+Existing `ReplayReader` calls still compile. Consumers matching every
+`vrf_decode::FieldType` or `vrf_decode::DecodeError` variant need an arm
+for `StationaryRepMovement { location }` or `UnsupportedStationaryMovement`,
+respectively. Only the measured flags, absent rotation axes and zero
+velocity are accepted in this layout. Keep the raw window on rejection.
 
 | Crate | Addition |
 |---|---|
+| `vrf-schema`, `vrf-frame` | [Field declaration observers](#field-declaration-chronology). Existing walks can continue without callbacks for field declarations. |
+| `vrf-decode` | `gameplay_effects::decode(raw, bit_count, Window::Body)` takes one complete handle-1 delta. Use `Window::ClassNetCache` for a window that includes the CNC handle and length. Select by [source route](GAS_AND_PATCHVOLUME_INVESTIGATION.md) before reading. |
+| `vrf-decode` | `input_event::decode(raw, bit_count, branch)` reads a complete [input parameter](INPUT_EVENTS.md). Supply the full `++Ares-Core+release-...` branch because item index bits moved. The caller checks parameter and player identities. |
+| `vrf-decode` | `unique_net_id::decode(raw, bit_count)` returns a borrowed `RiotUniqueNetId` for the measured PlayerState form. `Debug` redacts the identifier. `subject()` exposes sensitive data. Keep it private. |
 | `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
 | `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

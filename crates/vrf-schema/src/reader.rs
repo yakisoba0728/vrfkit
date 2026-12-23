@@ -36,7 +36,7 @@ use vrf_bitio::BitReader;
 
 use crate::cache::NetGuidCache;
 use crate::error::{Result, SchemaError};
-use crate::export::{NetFieldExport, render_fname};
+use crate::export::{NetFieldExport, NetFieldExportGroup, render_fname};
 use crate::guid::{ExportFlags, NetworkGuid};
 
 /// Cap on a path-name FString, so a corrupt prefix cannot size an allocation.
@@ -99,9 +99,38 @@ pub(crate) fn read_fname_rendered(reader: &mut BitReader<'_>) -> Result<String> 
 /// known ones) into `cache`. Returns the number of commands read.
 #[must_use = "the export count is a tally; bind it or discard it explicitly"]
 pub fn read_net_field_exports(reader: &mut BitReader<'_>, cache: &mut NetGuidCache) -> Result<u32> {
+    read_net_field_exports_with(reader, cache, |_| {})
+}
+
+/// One complete command in a frame's ExportData. The group reflects a
+/// declaration made by this command, but still has its previous field at
+/// the incoming handle. The field is visible even when out of range.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct FieldExportCommand<'a> {
+    /// Zero-based, including commands without a field.
+    pub command_index: u32,
+    /// Slot count carried by this command. Absent on an index reference.
+    /// A smaller re-declaration does not shrink the cache's group.
+    pub declared_slots: Option<u32>,
+    /// The currently registered group, including its path-name index.
+    pub group: &'a NetFieldExportGroup,
+    /// New descriptor when the wire sets isFieldExported.
+    pub field: Option<&'a NetFieldExport>,
+}
+
+/// Like [`read_net_field_exports`], observing each complete command before
+/// storing its field. An error leaves earlier observations in wire order.
+/// A failed section is incomplete even when callbacks have run.
+#[must_use = "the export count is a tally; bind it or discard it explicitly"]
+pub fn read_net_field_exports_with(
+    reader: &mut BitReader<'_>,
+    cache: &mut NetGuidCache,
+    mut observe: impl FnMut(FieldExportCommand<'_>),
+) -> Result<u32> {
     let num_exports = reader.read_int_packed()?;
 
-    for _ in 0..num_exports {
+    for command_index in 0..num_exports {
         let path_name_index = reader.read_int_packed()?;
         let is_exported = match reader.read_int_packed()? {
             0 => false,
@@ -114,7 +143,7 @@ pub fn read_net_field_exports(reader: &mut BitReader<'_>, cache: &mut NetGuidCac
             }
         };
 
-        let group = if is_exported {
+        let (group, declared_slots) = if is_exported {
             let path_name = reader.read_fstring(MAX_FSTRING_BYTES)?;
             let num_fields = reader.read_int_packed()?;
 
@@ -125,27 +154,39 @@ pub fn read_net_field_exports(reader: &mut BitReader<'_>, cache: &mut NetGuidCac
                 });
             }
 
-            Some(cache.declare_export_group(path_name, path_name_index, num_fields)?)
+            (
+                cache.declare_export_group(path_name, path_name_index, num_fields)?,
+                Some(num_fields),
+            )
         } else {
             let Some(group) = cache.group_position_by_index(path_name_index) else {
                 return Err(SchemaError::UnknownPathIndex {
                     index: path_name_index,
                 });
             };
-            Some(group)
+            (group, None)
         };
 
-        if reader.read_u8()? == 0 {
-            continue; // isFieldExported
-        }
-        // Struct fields evaluate in the order written, which is the wire order.
-        let field = NetFieldExport {
-            handle: reader.read_int_packed()?,
-            compatible_checksum: reader.read_u32()?,
-            name: read_fname_rendered(reader)?,
+        let field = if reader.read_u8()? == 0 {
+            None
+        } else {
+            // Struct fields evaluate in the order written, which is the wire order.
+            Some(NetFieldExport {
+                handle: reader.read_int_packed()?,
+                compatible_checksum: reader.read_u32()?,
+                name: read_fname_rendered(reader)?,
+            })
         };
-        // An out-of-range handle is dropped and counted (`dropped_field_exports`).
-        cache.set_field_on_group_at(group, field);
+        observe(FieldExportCommand {
+            command_index,
+            declared_slots,
+            group: &cache.groups()[group],
+            field: field.as_ref(),
+        });
+        if let Some(field) = field {
+            // An out-of-range handle is dropped and counted (`dropped_field_exports`).
+            cache.set_field_on_group_at(Some(group), field);
+        }
     }
 
     Ok(num_exports)
@@ -315,6 +356,76 @@ mod tests {
         assert_eq!(field.handle, 2);
         assert_eq!(field.compatible_checksum, 0xAABBCCDD);
         assert_eq!(field.name, "FieldName");
+    }
+
+    #[test]
+    fn observes_absent_replaced_and_out_of_range_fields_in_command_order() {
+        let mut w = BitWriter::new();
+        new_group(w.int_packed(5), 17, "/Game/P.P_C", 4, None);
+        existing_field(&mut w, 17, 3, "First", 0);
+        existing_field(&mut w, 17, 3, "Second", 4);
+        new_group(&mut w, 17, "/Game/P.P_C", 2, Some((2, "Smaller")));
+        existing_field(&mut w, 17, 4, "Outside", 0);
+        let bytes = pack(&w);
+        let mut cache = NetGuidCache::new();
+        let mut reader = BitReader::new(&bytes);
+        let mut seen = Vec::new();
+        let n = read_net_field_exports_with(&mut reader, &mut cache, |cmd| {
+            assert_eq!(cmd.group.path, "/Game/P.P_C");
+            assert_eq!(cmd.group.path_name_index, 17);
+            assert_eq!(cmd.group.len(), 4);
+            let before = cmd.field.and_then(|f| cmd.group.get_field(f.handle));
+            seen.push((
+                cmd.command_index,
+                cmd.declared_slots,
+                cmd.field
+                    .map(|f| (f.handle, f.name.clone(), f.compatible_checksum)),
+                before.map(|f| f.name.clone()),
+            ));
+        })
+        .unwrap();
+        assert_eq!(n, 5);
+        assert!(reader.at_end());
+        let ck = 0xAABB_CCDD;
+        assert_eq!(
+            seen,
+            [
+                (0, Some(4), None, None),
+                (1, None, Some((3, "First".into(), ck)), None),
+                (
+                    2,
+                    None,
+                    Some((3, "Second_3".into(), ck)),
+                    Some("First".into())
+                ),
+                (3, Some(2), Some((2, "Smaller".into(), ck)), None),
+                (4, None, Some((4, "Outside".into(), ck)), None),
+            ]
+        );
+        let (_, original) = run(&w, read_net_field_exports);
+        assert_eq!(cache.dropped_field_exports(), 1);
+        assert_eq!(cache.renamed_field_exports(), 1);
+        assert_eq!(cache.groups()[0].fields, original.groups()[0].fields);
+        assert_eq!(cache.groups()[0].get_field(3).unwrap().name, "Second_3");
+    }
+
+    #[test]
+    fn truncated_command_never_supplies_an_observation() {
+        let mut w = BitWriter::new();
+        new_group(w.int_packed(2), 17, "/Game/P.P_C", 4, Some((1, "First")));
+        existing_field(&mut w, 17, 2, "Second", 1);
+        let mut raw = pack(&w);
+        raw.pop();
+        let mut cache = NetGuidCache::new();
+        let mut seen = Vec::new();
+        assert!(
+            read_net_field_exports_with(&mut BitReader::new(&raw), &mut cache, |c| {
+                seen.push(c.command_index);
+            })
+            .is_err()
+        );
+        assert_eq!(seen, [0]);
+        assert!(cache.groups()[0].get_field(2).is_none());
     }
 
     #[test]
