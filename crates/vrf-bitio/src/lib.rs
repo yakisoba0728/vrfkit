@@ -175,9 +175,16 @@ fn decode_fstring_bytes(bytes: &[u8], utf16: bool, bad: BitError) -> Result<Stri
         let units = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]));
-        char::decode_utf16(units)
-            .collect::<core::result::Result<_, _>>()
-            .map_err(|_| bad)
+        // Checkpoint paths are usually ASCII. Decode into one allocation in
+        // that case; multi-byte scalars can still grow the string as needed.
+        let mut text = String::with_capacity(bytes.len() / 2);
+        for scalar in char::decode_utf16(units) {
+            let Ok(ch) = scalar else {
+                return Err(bad);
+            };
+            text.push(ch);
+        }
+        Ok(text)
     } else {
         let bytes = if bytes.last() == Some(&0) {
             &bytes[..bytes.len() - 1]
@@ -588,15 +595,7 @@ impl<'a> BitReader<'a> {
         let mut bytes = alloc::vec![0; byte_len as usize];
         self.copy_bits_to(&mut bytes, byte_len * 8)?;
         if utf16 {
-            if bytes.ends_with(&[0, 0]) {
-                bytes.truncate(bytes.len() - 2);
-            }
-            let units = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]));
-            char::decode_utf16(units)
-                .collect::<core::result::Result<_, _>>()
-                .map_err(|_| bad)
+            decode_fstring_bytes(&bytes, true, bad)
         } else {
             if bytes.last() == Some(&0) {
                 bytes.pop();
@@ -1274,6 +1273,41 @@ mod tests {
         }
         let mut r = BitReader::new(&data);
         assert_eq!(r.read_fstring(1024).unwrap(), "hi");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn utf16_alignment_preserves_surrogates_terminators_and_error_positions() {
+        for (units, expected) in [
+            (
+                &[0xd83d_u16, 0xde03, 0, 0x20ac, 0][..],
+                Some("\u{1f603}\0\u{20ac}"),
+            ),
+            (&[0xd83d, 0xde03, 0, 0], Some("\u{1f603}\0")),
+            (&[0x20ac, 0x20ac], Some("\u{20ac}\u{20ac}")),
+            (&[0xd83d, 0], None),
+            (&[0xdc00], None),
+        ] {
+            let mut bytes = (-(units.len() as i32)).to_le_bytes().to_vec();
+            bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            let width = bytes.len() as u64 * 8;
+            for offset in 0..8 {
+                let mut data = vec![0; bytes.len() + 1];
+                for pos in 0..width {
+                    let at = pos + offset;
+                    data[(at >> 3) as usize] |= bit(&bytes, pos) << (at & 7);
+                }
+                let mut reader = BitReader::with_bit_len(&data, offset + width).unwrap();
+                reader.skip_bits(offset).unwrap();
+                assert_eq!(
+                    reader.read_fstring(1024),
+                    expected
+                        .map(String::from)
+                        .ok_or(BitError::InvalidString { position: offset })
+                );
+                assert!(reader.at_end());
+            }
+        }
     }
 
     #[cfg(feature = "alloc")]
