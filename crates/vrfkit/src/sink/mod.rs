@@ -63,8 +63,8 @@ pub struct PlayerIdentity {
 }
 
 /// State that must outlive a packet. `ExportSink` is rebuilt for every packet
-/// (it borrows the `NetGuidCache` mutably), so the channel archetypes, the two
-/// memos and the name pool live here, or they would never warm up.
+/// (it borrows the `NetGuidCache` mutably), so persistent state and warm caches
+/// live here.
 #[derive(Debug, Clone, Default)]
 pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
@@ -75,6 +75,7 @@ pub struct ChannelState {
     /// An early refusal just drops the scratch and leaves an empty decoder.
     array_fields: vrf_decode::StructArrayDecoder,
     names: NameInterner,
+    effects: rpc::EffectMemo,
     /// One line per block whose inner stream did not walk, capped at
     /// [`MAX_STREAM_FAILURE_RECORDS`]: a wrong transform fails nearly every
     /// block and the first few dozen say it all; the population is in `failures`.

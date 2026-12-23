@@ -21,6 +21,58 @@ use vrf_export::FieldValue;
 use super::intern::put;
 use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 
+/// Replay-local memo of successful small effect arrays. The wire bytes repeat
+/// for float and object parameters. Vectors are almost always distinct. A
+/// short sparse array can still produce a long JSON string, so cap the
+/// payload and result independently (68 KiB of key and value bytes total).
+#[derive(Default, Debug, Clone)]
+pub(super) struct EffectMemo(vrf_schema::FxHashMap<Box<[u8]>, CachedEffect>);
+
+#[derive(Debug, Clone)]
+struct CachedEffect {
+    kind: EffectArrayKind,
+    bits: u32,
+    json: String,
+}
+
+impl EffectMemo {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_PAYLOAD_BYTES: usize = 80;
+    const MAX_JSON_BYTES: usize = 192;
+
+    fn decode(
+        &mut self,
+        kind: EffectArrayKind,
+        raw: &[u8],
+        bits: u32,
+    ) -> Result<String, EffectBlobError> {
+        if kind == EffectArrayKind::Vector || raw.len() > Self::MAX_PAYLOAD_BYTES {
+            return decode_effect_blob_json(kind, raw, bits);
+        }
+        if let Some(hit) = self.0.get(raw) {
+            // A byte comparison alone would treat padding as payload.
+            if hit.kind == kind && hit.bits == bits {
+                return Ok(hit.json.clone());
+            }
+        }
+        let json = decode_effect_blob_json(kind, raw, bits)?;
+        if json.len() <= Self::MAX_JSON_BYTES {
+            if self.0.len() >= Self::MAX_ENTRIES {
+                self.0.clear();
+            }
+            self.0.insert(
+                raw.into(),
+                CachedEffect {
+                    kind,
+                    bits,
+                    json: json.clone(),
+                },
+            );
+        }
+        Ok(json)
+    }
+}
+
 /// The map-click and projectile-path RPCs whose array parameters are expanded.
 const MAP_CLICK_FUNCTION: &str = "MulticastRespondToValidMapClick";
 const MAP_CLICK_GROUP: &str =
@@ -294,7 +346,7 @@ impl ExportSink<'_> {
             {
                 if let (Some(kind), Some(raw)) = (route.effect, raw_bits.as_deref()) {
                     // `payload_bits`, not `raw.len() * 8`: the padding is not data.
-                    match decode_effect_blob_json(kind, raw, payload_bits) {
+                    match self.channel_state.effects.decode(kind, raw, payload_bits) {
                         Ok(json) => {
                             value_str = Some(json);
                             self.stats.effect_blobs_decoded += 1;
@@ -754,8 +806,8 @@ mod tests {
     use vrf_testkit::{BitWrite, BitWriter};
 
     use super::{
-        EffectBlobError, LifeChangeKind, copy_raw_bits, effect_error_kind,
-        life_change_kind_for_param,
+        EffectArrayKind, EffectBlobError, EffectMemo, LifeChangeKind, copy_raw_bits,
+        effect_error_kind, life_change_kind_for_param,
     };
     use vrf_decode::{
         LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
@@ -1061,6 +1113,69 @@ mod tests {
             assert_eq!(parent.bit_count, array.bit_len());
             assert!(!stats.array.is_clean() || stats.array_leaf_decode_errors > 0);
         }
+    }
+
+    fn float_effect(value: f32) -> (Vec<u8>, u32) {
+        BitWriter::new()
+            .int_packed(1)
+            .int_packed(1)
+            .int_packed(8)
+            .int_packed(8)
+            .int_packed(1)
+            .int_packed(9)
+            .int_packed(32)
+            .f32(value)
+            .int_packed(0)
+            .int_packed(0)
+            .finish()
+    }
+
+    #[test]
+    fn an_effect_hit_requires_the_same_kind_bits_and_bytes() {
+        use EffectArrayKind::{Float, Object};
+        let (raw, bits) = float_effect(1.5);
+        let mut memo = EffectMemo::default();
+        let expected = r#"[{"tag":1,"value":1.5}]"#;
+        assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+        assert_eq!(memo.0.len(), 1);
+        // The same four bytes under the object grammar leave payload bits.
+        assert!(matches!(
+            memo.decode(Object, &raw, bits),
+            Err(EffectBlobError::PayloadUnderread { .. })
+        ));
+        assert!(memo.decode(Float, &raw, bits - 1).is_err());
+        let (nan, _) = float_effect(f32::NAN);
+        assert!(matches!(
+            memo.decode(Float, &nan, bits),
+            Err(EffectBlobError::NonFiniteFloat { .. })
+        ));
+        assert_eq!(memo.0.len(), 1);
+        assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_effect_memo_bounds_payload_result_and_entry_count() {
+        use EffectArrayKind::{Float, Object, Vector};
+        let mut memo = EffectMemo::default();
+        let (mut raw, bits) = float_effect(2.0);
+        raw.resize(EffectMemo::MAX_PAYLOAD_BYTES + 1, 0);
+        assert_eq!(
+            memo.decode(Float, &raw, bits).unwrap(),
+            r#"[{"tag":1,"value":2}]"#
+        );
+        let (sparse, bits) = BitWriter::new().int_packed(8).int_packed(0).finish();
+        assert!(memo.decode(Object, &sparse, bits).unwrap().len() > EffectMemo::MAX_JSON_BYTES);
+        let (empty, bits) = BitWriter::new().int_packed(0).int_packed(0).finish();
+        assert_eq!(memo.decode(Vector, &empty, bits).unwrap(), "[]");
+        assert!(memo.0.is_empty());
+        for n in 0..=EffectMemo::MAX_ENTRIES {
+            let (raw, bits) = float_effect(n as f32);
+            let json = memo.decode(Float, &raw, bits).unwrap();
+            assert_eq!(json, format!(r#"[{{"tag":1,"value":{n}}}]"#));
+            assert!(memo.0.len() <= EffectMemo::MAX_ENTRIES);
+        }
+        assert_eq!(memo.decode(Object, &empty, bits).unwrap(), "[]");
+        assert!(memo.0.contains_key(empty.as_slice()));
     }
 
     /// Effect-blob failures share the overlay's error report, so each cause
