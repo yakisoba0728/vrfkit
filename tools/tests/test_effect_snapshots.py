@@ -5,6 +5,7 @@ import copy
 import struct
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from movement_evidence import Actors
 from wire_bits import WireError
 from wire_fixtures import BitWriter, array, field_row, packed
