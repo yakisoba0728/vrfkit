@@ -5,16 +5,16 @@ defuse attempt of the match, each with its outcome and duration.
 **Plant attempts** come from the `Comp_BombEvents_C` RPCs. `BombPlantStartRPC`
 opens an attempt; the next `BombPlantCancelRPC` closes it as `cancelled`, a
 `BombPlantedRPC` closes it as `planted` (location, planter, and the site the
-`BombDestination` actor that played `MulticastActivateBombSiteEffects` names,
-matched on the same `time_ms` and the exact `(x, y, z)`). A start that is
-followed by another start with no cancel or plant between them is `superseded`;
-one still open when the replay ends is `open_at_end`. A cancel with no open
-start, or a plant with none, is counted and kept (a plant keeps its own fields
-and a null start). `PlantSite` is a 2-bit enum that is not sent when it is the
-default, so site A never carries it: it is kept as `plant_site_param` (null when
-not sent) and only cross-checked against the destination actor, never used to
-name a site. A site letter is the letter of the destination's net_guids path
-(`BombDestination_<letter>...`), never inferred.
+replicated `PlantedAtSite`/`PlantSite` values name, with the omitted enum
+defaulting to site A; the `BombDestination` actor that played
+`MulticastActivateBombSiteEffects` is matched on the same `time_ms` and exact
+`(x, y, z)` for its location and path evidence only, never for its name's
+letter). A start that is followed by another start with no cancel or plant
+between them is `superseded`; one still open when the replay ends is
+`open_at_end`. A cancel with no open start, or a plant with none, is counted
+and kept (a plant keeps its own fields and a null start). A replicated site
+value that differs from the destination name is counted, not used to name the
+site or treated as a failure.
 
 **Defuse attempts** come from `TimedBomb_C` property writes, replayed in packet
 order per bomb actor: `BombDefuseState` 1 opens an attempt, 0 closes it as
@@ -59,6 +59,7 @@ TIMED_BOMB_SUFFIX = "TimedBomb.TimedBomb_C"
 SITE_EFFECT = "MulticastActivateBombSiteEffects.BombLocation"
 UNRESOLVED = "__vrfkit_unresolved"
 SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
+SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
 RPC_PREFIXES = ("BombPlant", "BombDefuse")
 PLANT_START, PLANT_CANCEL, PLANTED = "BombPlantStartRPC", "BombPlantCancelRPC", "BombPlantedRPC"
 DEFUSE_START, DEFUSE_STOP = "BombDefuseStartRPC", "BombDefuseStopRPC"
@@ -83,6 +84,7 @@ COUNT_KEYS = (
     "bomb RPC unrecognised calls", "bomb RPC unrecognised members",
     "bomb RPC rows with an unresolved name",
     "bomb RPC object references read from raw bits", "bomb RPC rows without a usable value",
+    "TimedBomb object references read from raw bits",
     "vector rows read from raw bits", "vector rows where typed and raw disagree",
     "plant starts superseded by another start", "plant cancels without an open start",
     "plants without an open start", "plants by another player than the open start",
@@ -90,7 +92,8 @@ COUNT_KEYS = (
     "site effects not matched to a plant", "BombDestination GUIDs named two paths",
     "destination effects of an actor without a site name",
     "site letters named by more than one destination", "plants without a bomb actor",
-    "plant site sources disagree",
+    "plant site sources disagree", "BombDestination name disagrees with plant_site",
+    "plant sites from default A",
     "TimedBomb rows without a usable value", "defuse starts that superseded an open attempt",
     "defuse state 0 without an open attempt", "defuse state 2 without an open attempt",
     "defuse states of another value", "defusers written after the start",
@@ -309,9 +312,16 @@ def _rpc_row(row, ordinal, calls, open_calls, counts):
     key = (row["actor_net_guid"], row["object_net_guid"], row["packet_id"], row["time_ms"])
     current = open_calls.get(base)
     if not member:
-        calls.append({"rpc": base, "order": ordinal, "time_ms": row["time_ms"],
-                      "packet_id": row["packet_id"], "params": {}})
-        open_calls.pop(base, None)
+        # A bare function-name row is the exporter's raw fallback after a
+        # truncated/unexplained RPC, or the whole row of a zero-parameter RPC.
+        # Merge it into the current call instead of opening a duplicate.
+        if current is not None and current["key"] == key and "" not in current["params"]:
+            current["params"][""] = row
+            return
+        call = {"rpc": base, "order": ordinal, "time_ms": row["time_ms"],
+                "packet_id": row["packet_id"], "params": {"": row}, "key": key}
+        open_calls[base] = call
+        calls.append(call)
         counts["plant RPC calls" if base.startswith("BombPlant") else "defuse RPC calls"] += 1
         return
     if member not in RPC_MEMBERS[base]:
@@ -336,12 +346,13 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
     actor, name, packet, time_ms = (row["actor_net_guid"], row["field_name"], row["packet_id"],
                                     row["time_ms"])
     bomb = bombs.setdefault(actor, {"guid": actor, "open": None, "section": None, "remaining": None,
-                                    "last_defuser": None})
+                                    "last_defuser": None, "orphan_completed": None})
     value = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
     if value is None:
         return
     attempt = bomb["open"]
     if name == "BombDefuseState":
+        bomb["orphan_completed"] = None
         if value == 1:
             if attempt is not None:
                 counts["defuse starts that superseded an open attempt"] += 1
@@ -354,10 +365,12 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
             if attempt is None:
                 counts[f"defuse state {value} without an open attempt"] += 1
                 if value == 2:  # a completion with no start keeps its own fields
-                    orphan = _new_defuse(None, None, bomb, bomb["last_defuser"][1]
-                                         if bomb["last_defuser"] else None)
+                    defuser = bomb["last_defuser"][1] if bomb["last_defuser"] and bomb["last_defuser"][0] == packet \
+                        else None
+                    orphan = _new_defuse(None, None, bomb, defuser)
                     _close_defuse(orphan, bomb, time_ms, packet, "completed")
                     defuses.append(orphan)
+                    bomb["orphan_completed"] = (packet, orphan)
             else:
                 _close_defuse(attempt, bomb, time_ms, packet, "cancelled" if value == 0 else "completed")
                 bomb["open"] = None
@@ -366,11 +379,17 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
     elif name == "CurrentDefuser":
         if value:
             bomb["last_defuser"] = (packet, value)
+            orphan = bomb["orphan_completed"]
             if attempt is not None:
                 if attempt["defuser_net_guid"] is None:
                     attempt["defuser_net_guid"] = value
                     counts["defusers written after the start"] += 1
                 elif attempt["defuser_net_guid"] != value:
+                    counts["defusers that changed within an attempt"] += 1
+            elif orphan is not None and orphan[0] == packet:
+                if orphan[1]["defuser_net_guid"] is None:
+                    orphan[1]["defuser_net_guid"] = value
+                elif orphan[1]["defuser_net_guid"] != value:
                     counts["defusers that changed within an attempt"] += 1
     elif name == "CurrentDefuseSection":
         bomb["section"] = value
@@ -460,6 +479,7 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
             continue
         location = (plant["plant_x"], plant["plant_y"], plant["plant_z"])
         match = [e for e in by_time.get(plant["end_time_ms"], ()) if e["location"] == location]
+        letter = None
         if len(match) == 1:
             guid = match[0]["destination_net_guid"]
             used.add(id(match[0]))
@@ -468,8 +488,6 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
             plant["destination_path"] = path
             if letter is None:
                 counts["destination effects of an actor without a site name"] += 1
-            else:
-                plant["site"], plant["site_index"] = letter, ord(letter) - ord("A")
         else:
             counts["plants without a site effect"] += 1
         spawned = bomb_by_time.get(plant["end_time_ms"], [])
@@ -478,9 +496,20 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
             plant["planted_at_site_property"] = planted_at_site.get(spawned[0])
         else:
             counts["plants without a bomb actor"] += 1
-        named = {v for v in (plant["site_index"], plant["plant_site_param"],
-                             plant["planted_at_site_property"]) if v is not None}
-        counts["plant site sources disagree"] += len(named) > 1
+        replicated = [v for v in (plant["planted_at_site_property"], plant["plant_site_param"])
+                      if v is not None]
+        if len(set(replicated)) > 1:
+            counts["plant site sources disagree"] += 1
+            plant["site_index"] = None
+        elif replicated:
+            plant["site_index"] = replicated[0]
+        else:
+            plant["site_index"] = 0
+            counts["plant sites from default A"] += 1
+        plant["site"] = SITE_LETTERS.get(plant["site_index"])
+        if (letter is not None and plant["site"] is not None
+                and letter != plant["site"]):
+            counts["BombDestination name disagrees with plant_site"] += 1
     counts["site effects not matched to a plant"] = sum(id(e) not in used for e in effects)
     return plants
 

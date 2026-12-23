@@ -132,7 +132,7 @@ class PlantTests(SpikeFixture):
         self.assertIsNone(plant["plant_x"])
         self.assertEqual(document["counts"]["bomb RPC object references read from raw bits"], 1)
 
-    def test_a_plant_names_its_site_from_the_destination_that_played_the_effect(self):
+    def test_a_plant_names_its_site_from_the_replicated_site_and_default_a(self):
         document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]))
         plant = document["plant_attempts"][0]
         self.assertEqual((plant["outcome"], plant["duration_ms"]), ("planted", 4000))
@@ -141,44 +141,56 @@ class PlantTests(SpikeFixture):
         self.assertEqual((plant["plant_x"], plant["plant_y"], plant["plant_z"]), LOCATION)
         self.assertEqual((plant["bomb_net_guid"], plant["bomb_planter_net_guid"]), (BOMB_1, A["pawn"]))
         self.assertIsNone(plant["plant_site_param"], "an unsent default enum is null, not 0")
+        self.assertEqual(document["counts"]["plant sites from default A"], 1)
         self.assertEqual(document["summary"]["plants_by_site"], {"A": 1})
 
-    def test_the_site_comes_from_the_destination_not_from_the_plant_site_parameter(self):
-        # Site B, the parameter agrees: no disagreement. The parameter alone never names a site.
+    def test_the_replicated_site_parameter_names_the_site_and_cross_checks_the_destination(self):
         document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, SITE_B),
                               planted(6000, 31, A["pawn"], site=1))
         plant = document["plant_attempts"][0]
         self.assertEqual((plant["site"], plant["site_index"], plant["plant_site_param"]), ("B", 1, 1))
         self.assertEqual(document["counts"]["plant site sources disagree"], 0)
+        self.assertEqual(document["counts"]["BombDestination name disagrees with plant_site"], 0)
         document = self.build(start(2000, 10, A["pawn"]), planted(6000, 31, A["pawn"], site=1))
-        self.assertIsNone(document["plant_attempts"][0]["site"])
+        self.assertEqual(document["plant_attempts"][0]["site"], "B")
         self.assertEqual(document["counts"]["plants without a site effect"], 1)
 
-    def test_a_site_parameter_that_contradicts_the_destination_is_counted(self):
-        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, SITE_B),
-                              planted(6000, 31, A["pawn"], site=0))
+    def test_a_destination_name_that_contradicts_the_replicated_site_is_counted_not_used(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, SITE_A),
+                              planted(6000, 31, A["pawn"], site=1))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["site"], plant["site_index"]), ("B", 1))
+        self.assertEqual(document["counts"]["plant site sources disagree"], 0)
+        self.assertEqual(document["counts"]["BombDestination name disagrees with plant_site"], 1)
+
+    def test_replicated_site_sources_that_disagree_leave_the_site_null_and_are_counted(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, SITE_A),
+                              planted(6000, 31, A["pawn"], site=1),
+                              bomb(6000, 32, BOMB_1, "PlantedAtSite", value_i64=0, bit_count=2))
+        plant = document["plant_attempts"][0]
+        self.assertIsNone(plant["site"])
+        self.assertIsNone(plant["site_index"])
         self.assertEqual(document["counts"]["plant site sources disagree"], 1)
-        self.assertEqual(document["plant_attempts"][0]["site"], "B")
 
     def test_an_effect_at_the_same_time_but_another_location_is_not_matched(self):
         document = self.build(start(2000, 10, A["pawn"]),
                               effect(6000, 30, location=(1.0, 2.0, 3.0)), planted(6000, 31, A["pawn"]))
-        self.assertIsNone(document["plant_attempts"][0]["site"])
+        self.assertEqual(document["plant_attempts"][0]["site"], "A")
         c = document["counts"]
         self.assertEqual((c["plants without a site effect"], c["site effects not matched to a plant"]), (1, 1))
 
-    def test_a_destination_the_net_guids_do_not_name_keeps_a_null_site_and_is_counted(self):
+    def test_a_destination_the_net_guids_do_not_name_keeps_a_null_path_and_is_counted(self):
         document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30, 999),
                               planted(6000, 31, A["pawn"]), )
         plant = document["plant_attempts"][0]
         self.assertEqual((plant["site"], plant["destination_net_guid"], plant["destination_path"]),
-                         (None, 999, None))
+                         ("A", 999, None))
         self.assertEqual(document["counts"]["destination effects of an actor without a site name"], 1)
 
     def test_a_path_with_no_letter_is_a_destination_without_a_site_name(self):
         document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
                               net_guids={SITE_A: "BombDestination_"})
-        self.assertIsNone(document["plant_attempts"][0]["site"])
+        self.assertEqual(document["plant_attempts"][0]["site"], "A")
         self.assertEqual(document["counts"]["destination effects of an actor without a site name"], 1)
 
     def test_two_destinations_sharing_a_letter_are_counted_not_merged(self):
@@ -213,6 +225,14 @@ class PlantTests(SpikeFixture):
         self.assertEqual((plant["planter_net_guid"], plant["bomb_planter_net_guid"], plant["subject"]),
                          (A["pawn"], B["pawn"], "subject-b"))
         self.assertEqual(document["counts"]["plants by another player than the open start"], 1)
+
+    def test_a_bare_raw_fallback_row_does_not_open_a_second_plant_call(self):
+        document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30),
+                              planted(6000, 31, A["pawn"]),
+                              rpc(6000, 31, "BombPlantedRPC", bit_count=8, raw_bits=b"\x00"))
+        self.assertEqual(len(document["plant_attempts"]), 1)
+        self.assertEqual(document["plant_attempts"][0]["outcome"], "planted")
+        self.assertEqual(document["counts"]["plant RPC calls"], 2)
 
     def test_a_start_that_is_never_closed_is_open_at_the_end(self):
         document = self.build(start(2000, 10, A["pawn"]))
@@ -265,12 +285,14 @@ class PlantTests(SpikeFixture):
         self.assertIsNone(document["plant_attempts"][0]["bomb_net_guid"])
         self.assertEqual(document["counts"]["plants without a bomb actor"], 1)
 
-    def test_the_planted_at_site_property_is_kept_and_cross_checked(self):
+    def test_the_planted_at_site_property_is_kept_and_names_the_site(self):
         document = self.build(start(2000, 10, A["pawn"]), effect(6000, 30), planted(6000, 31, A["pawn"]),
                               bomb(6000, 32, BOMB_1, "PlantedAtSite", value_i64=1, bit_count=2))
         plant = document["plant_attempts"][0]
-        self.assertEqual(plant["planted_at_site_property"], 1)
-        self.assertEqual(document["counts"]["plant site sources disagree"], 1)
+        self.assertEqual((plant["planted_at_site_property"], plant["site"], plant["site_index"]),
+                         (1, "B", 1))
+        self.assertEqual(document["counts"]["plant site sources disagree"], 0)
+        self.assertEqual(document["counts"]["BombDestination name disagrees with plant_site"], 1)
 
 
 class DefuseTests(SpikeFixture):
@@ -336,6 +358,27 @@ class DefuseTests(SpikeFixture):
         attempt, = document["defuse_attempts"]
         self.assertEqual((attempt["outcome"], attempt["start_time_ms"], attempt["duration_ms"]),
                          ("completed", None, None))
+
+    def test_an_orphan_completion_keeps_the_defuser_written_after_it_in_the_same_packet(self):
+        document = self.build(defuse_state(7000, 60, 2, defuser=A["pawn"]))
+        attempt, = document["defuse_attempts"]
+        self.assertEqual((attempt["defuser_net_guid"], attempt["subject"]),
+                         (A["pawn"], "subject-a"))
+        c = document["counts"]
+        self.assertEqual((c["defuse attempts without a defuser"],
+                          c["defuse attempts without a player body"]), (0, 0))
+
+    def test_an_orphan_completion_does_not_inherit_a_defuser_from_an_earlier_packet(self):
+        document = self.build(
+            bomb(6000, 50, BOMB_1, "CurrentDefuser", value_i64=A["pawn"], bit_count=16),
+            bomb(7000, 60, BOMB_1, "BombDefuseState", value_i64=2, bit_count=2))
+        attempt, = document["defuse_attempts"]
+        self.assertIsNone(attempt["defuser_net_guid"])
+
+    def test_an_untyped_timed_bomb_reference_is_read_from_raw_bits_and_counted(self):
+        bits = packed(A["pawn"])
+        document = self.build(bomb(6000, 50, BOMB_1, "CurrentDefuser", bit_count=8 * len(bits), raw_bits=bits))
+        self.assertEqual(document["counts"]["TimedBomb object references read from raw bits"], 1)
 
     def test_a_state_of_another_value_is_counted_not_guessed(self):
         document = self.build(defuse_state(6000, 50, 3))
@@ -459,7 +502,8 @@ class SummaryTests(SpikeFixture):
         document = self.build(
             start(2000, 10, A["pawn"]), cancel(2300, 12),
             start(2500, 14, A["pawn"]), effect(6500, 30), planted(6500, 31, A["pawn"]),
-            start(52000, 100, B["pawn"]), effect(56000, 120, SITE_B), planted(56000, 121, B["pawn"]),
+            start(52000, 100, B["pawn"]), effect(56000, 120, SITE_B),
+            planted(56000, 121, B["pawn"], site=1),
             defuse_state(7000, 40, 1, defuser=B["pawn"]), defuse_state(7200, 42, 0),
             defuse_state(8000, 44, 1, defuser=B["pawn"]), defuse_state(9500, 46, 2))
         self.assertEqual(document["rounds"], [

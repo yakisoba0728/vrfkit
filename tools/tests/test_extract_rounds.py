@@ -277,7 +277,8 @@ class BombColumnsTests(TempDirTestCase):
         self.assertEqual([(r["plant_x"], r["plant_y"], r["plant_z"]) for r in rows],
                          [(1.5, -2.5, 3.0), (4.0, 5.0, 6.0)])
         self.assertEqual([r["planter_guid"] for r in rows], [1220, 1220])
-        self.assertEqual(counts["plant_site from BombDestination"], 2)
+        self.assertEqual(counts["plant_site from default A"], 1)
+        self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
         self.assertEqual(counts["plants without a plant_site"], 0)
 
     def test_the_site_falls_back_to_the_value_a_plant_replicates(self):
@@ -288,14 +289,25 @@ class BombColumnsTests(TempDirTestCase):
         self.assertEqual((problems, rows[0]["plant_site"]), ([], 2))
         self.assertEqual(counts["BombLocation rows on an unnamed actor"], 1)
         self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
-        # With the actor unnamed and no value sent the plant has no site: counted.
+        # With the actor unnamed and no value sent the omitted enum is site A.
         self.write(self.plant(1300, 9999, (1.0, 2.0, 3.0)), self.EVENTS[:2])
         rows, counts, _ = rounds.build(self.export)
-        self.assertIsNone(rows[0]["plant_site"])
-        self.assertEqual(counts["plants without a plant_site"], 1)
+        self.assertEqual(rows[0]["plant_site"], 0)
+        self.assertEqual(counts["plant_site from default A"], 1)
+        self.assertEqual(counts["plants without a plant_site"], 0)
 
-    def test_sources_that_name_different_sites_fail_the_run(self):
-        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=1)], self.EVENTS[:2])
+    def test_destination_name_does_not_name_the_site_or_fail_the_run(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=1),
+                    (1300, 110, 77, "PlantedAtSite", 1, None)], self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual(rows[0]["plant_site"], 1)
+        self.assertEqual(counts["BombDestination name disagrees with plant_site"], 1)
+        self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
+
+    def test_replicated_sources_that_name_different_sites_fail_the_run(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=1),
+                    (1300, 110, 77, "PlantedAtSite", 0, None)], self.EVENTS[:2])
         code, _, stderr = run_cli(rounds.main, "--export", self.export, "--out",
                                   self.export.parent / "rounds.parquet")
         self.assertEqual(code, 1)
@@ -310,12 +322,13 @@ class BombColumnsTests(TempDirTestCase):
         self.assertEqual(counts["plant location sources disagree"], 1)
         self.assertEqual(len(problems), 1)
 
-    def test_a_second_plant_in_a_round_leaves_its_site_null_and_counted(self):
+    def test_a_second_plant_in_a_round_leaves_its_site_default_and_location_null(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     *self.plant(1400, self.SITE_B, (4.0, 5.0, 6.0), packet=200)], self.EVENTS[:2])
         rows, counts, _ = rounds.build(self.export)
-        self.assertEqual((rows[0]["plant_site"], rows[0]["plant_x"]), (None, None))
+        self.assertEqual((rows[0]["plant_site"], rows[0]["plant_x"]), (0, None))
         self.assertEqual(counts["site_effects repeated in a round (left null)"], 1)
+        self.assertEqual(counts["plant_site from default A"], 1)
 
     def test_attempts_taps_half_and_defuser_come_from_their_rpc_and_state(self):
         fields = [
@@ -347,6 +360,38 @@ class BombColumnsTests(TempDirTestCase):
                    [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeExploded", 1900, None)])
         rows, _, _ = rounds.build(self.export)
         self.assertEqual((rows[0]["defuse_taps"], rows[0]["defuser_guid"]), (1, None))
+
+    def test_same_time_defuser_writes_keep_file_order_even_when_guid_decreases(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1400, 30, 88, "BombDefuseState", 1, None),
+                    (1400, 31, 88, "CurrentDefuser", 900, None),
+                    (1400, 32, 88, "CurrentDefuser", 100, None),
+                    (1700, 34, 88, "BombDefuseState", 2, None)],
+                   [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeDefused", 1700, None)])
+        rows, _, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertEqual(rows[0]["defuser_guid"], 100)
+
+    def test_a_same_time_null_defuser_does_not_crash_the_sort(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1400, 30, 88, "BombDefuseState", 1, None),
+                    (1400, 31, 88, "CurrentDefuser", 770, None),
+                    (1400, 32, 88, "CurrentDefuser", None, None),
+                    (1700, 34, 88, "BombDefuseState", 2, None)],
+                   [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeDefused", 1700, None)])
+        rows, _, _ = rounds.build(self.export)
+        self.assertEqual(rows[0]["defuser_guid"], 770)
+
+    def test_a_named_value_after_a_null_is_kept_not_ignored(self):
+        pq.write_table(pa.table({
+            "net_guid": pa.array([7, 7], pa.uint32()),
+            "path": pa.array([None, "BombDestination_A3"], pa.string())}),
+            self.export / "net_guids.parquet")
+        counts = {}
+        found = rounds._named(self.export, "net_guids", "path",
+                              lambda b: b.column("net_guid").is_valid(), counts, "conflicts")
+        self.assertEqual(found, {7: "BombDestination_A3"})
+        self.assertEqual(counts, {})
 
     def test_a_count_is_null_when_the_replay_never_replicates_its_field(self):
         self.write(self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)), self.EVENTS[:2])
