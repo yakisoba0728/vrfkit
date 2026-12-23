@@ -212,9 +212,8 @@ pub fn walk_frames_detailed(
     )
 }
 
-/// The one walk. `DETAIL` only decides whether level names are collected
-/// (they cost a `String` each); the scalars are always filled, as they are
-/// copies of what was just read.
+/// The one walk. `DETAIL` decides whether level names and the current level
+/// index are kept; the non-detailed walk skips the index instead of reading it.
 fn walk<const DETAIL: bool>(
     data: &[u8],
     flags: u32,
@@ -234,7 +233,11 @@ fn walk<const DETAIL: bool>(
     while !reader.at_end() {
         meta.frame_index = frame_count;
         frame_count += 1;
-        meta.current_level_index = reader.read_i32()?;
+        if DETAIL {
+            meta.current_level_index = reader.read_i32()?;
+        } else {
+            reader.skip_bits(32)?;
+        }
         let time_seconds = reader.read_f32()?;
         meta.time_seconds = time_seconds;
         // The consumer bundle's rule: `seconds * 1000` in f64, rounded half away
