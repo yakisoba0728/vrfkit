@@ -34,6 +34,7 @@ from atomic_io import atomic_write_text
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
+SCOPED_RS = REPO / "crates" / "vrf-decode" / "src" / "scoped_types.rs"
 OUT_RS = REPO / "crates" / "vrf-decode" / "src" / "checksum_table.rs"
 
 #: Types that carry no decode, so they teach nothing. Compared whole: a
@@ -74,8 +75,20 @@ def load_overlay_table() -> dict[tuple[str, str], str]:
             for g, n, t in parse(TABLE_RS, overlay_mirror.overlay_entries)}
 
 
-def learn(manifests: list[Path], table: dict[tuple[str, str], str]):
-    """`(map, conflicts)` -- checksum to type, and the ones that disagreed."""
+def load_scoped_checksums() -> set[int]:
+    """Checksums carried by a scoped exact identity. They are never learned
+    here: a scoped type must stay reachable only through its exact group,
+    field and checksum, never by checksum alone."""
+    if not SCOPED_RS.is_file():
+        return set()
+    return {checksum for _name, _group, checksum, _ftype
+            in parse(SCOPED_RS, overlay_mirror.scoped_entries)}
+
+
+def learn(manifests: list[Path], table: dict[tuple[str, str], str],
+          excluded: set[int] | frozenset[int] = frozenset()):
+    """`(map, conflicts)` -- checksum to type, and the ones that disagreed.
+    `excluded` checksums (scoped identities) are ignored as donors."""
     seen: dict[int, set[str]] = collections.defaultdict(set)
     names: dict[int, set[str]] = collections.defaultdict(set)
     for path in manifests:
@@ -84,7 +97,7 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str]):
             group_path = group.get("path") or ""
             for field in group.get("fields") or []:
                 checksum, name = field.get("compatible_checksum"), field.get("name")
-                if checksum is None or not name:
+                if checksum is None or not name or checksum in excluded:
                     continue
                 names[checksum].add(name)
                 declared = table.get((group_path, name))
@@ -232,14 +245,24 @@ def main() -> int:
         return 2
 
     table = load_overlay_table()
-    resolved, conflicts = learn(manifests, table)
+    scoped_checksums = load_scoped_checksums()
+    resolved, conflicts = learn(manifests, table, scoped_checksums)
 
     for checksum, (types, names) in sorted(conflicts.items()):
         print(f"  dropped {checksum}: {names} declared as {types}")
     print(f"{len(table)} table entries, {len(manifests)} manifest(s) -> "
-          f"{len(resolved)} checksums, {len(conflicts)} dropped")
+          f"{len(resolved)} checksums, {len(conflicts)} dropped, "
+          f"{len(scoped_checksums)} scoped checksums excluded")
 
     committed = load_committed()
+    stale_scoped = sorted(set(committed) & scoped_checksums)
+    if stale_scoped:
+        message = (f"committed checksums are scoped identities and must not be "
+                   f"in {OUT_RS.name}: {stale_scoped[:10]}")
+        if args.check:
+            print(f"FAILED: {message}", file=sys.stderr)
+            return 1
+        committed = {c: t for c, t in committed.items() if c not in scoped_checksums}
     verdict = reconcile(committed, resolved, conflicts)
     print(f"vs committed: {len(verdict.disagreed)} disagree, {len(verdict.new)} "
           f"new here, {len(verdict.unseen)} not taught by these manifests, "

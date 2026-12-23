@@ -494,6 +494,32 @@ ADDITIONS = pins([
      "Projectile_Gumshoe_4_CageTrap_C", BYTE_WHOLE, "ReplicatedMovement"),
     ("/Game/Characters/Gumshoe/S0/Ability_Q/Projectile_Gumshoe_Q_CageTrap."
      "Projectile_Gumshoe_Q_CageTrap_C", BYTE_WHOLE, "ReplicatedMovement"),
+    # bInPersistentData: checksum 4104327948 reproduces as bool; 4,416,215 rows
+    # over 189 groups and all 29 builds, every one exactly 1 bit, values 0/1.
+    # The entry teaches the checksum so every group carrying it is typed.
+    ("/Game/Characters/_Core/Equippable_Unarmed.Equippable_Unarmed_C", "Bool",
+     "bInPersistentData"),
+    # bShouldBeAttached: checksum 78135473 reproduces as uint8, the storage
+    # type of a bitfield bool; 338,266 rows over 4 groups and all 29 builds,
+    # every one exactly 1 bit (all true). One entry teaches the checksum.
+    ("/Script/InputTooling.AimToolingSkeletalTargetComponent", "Bool", "bShouldBeAttached"),
+    # SplineMovementComponent.SpeedAlongSpline: checksum 785397847 reproduces
+    # only as float; 267,110 rows over 15 builds, every one 32 bits, finite
+    # 0.0..4500.97.
+    ("/Script/ShooterGame.SplineMovementComponent", "Float", "SpeedAlongSpline"),
+    # Life: checksum 962760191 reproduces only as float; 224,044 rows over 5
+    # groups and 26 builds, every one 32 bits, finite 0.0..99999.0.
+    ("/Script/ShooterGame.ChildDamageSectionComponent", "Float", "Life"),
+    # CachedAttributeSet: checksum 3597239476 reproduces as UAresAttributeSet*;
+    # 455,121 rows on all 29 builds, 8/16/24 bits, every one an exact IntPacked
+    # NetGUID (all even).
+    ("/Script/ShooterGame.AresAbilitySystemComponent", "ObjectNetGuid", "CachedAttributeSet"),
+    # The three component references on BombPlayerState (Swiftplay aliases the
+    # class): each checksum reproduces as its U*Component* pointer; 210,473
+    # rows each on all 29 builds, 8/16 bits, every one an exact IntPacked
+    # NetGUID (all even).
+    (BOMB_PLAYER_STATE, "ObjectNetGuid", (
+        "AFKDetectionComponent", "PlayerScoreComponent", "PlayerMatchStatsComponent")),
 ])
 EXPECTED = CORRECTIONS + ADDITIONS
 

@@ -35,6 +35,8 @@ const PROJECTILE_PATH_BLOCK_GROUP: &str =
 const ALARM_FUNCTION: &str = "SoundTheAlarm";
 const ALARM_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C:SoundTheAlarm";
 const ALARM_BLOCK_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
+const ALARM_SWIFT_BLOCK_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
+/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
 
 /// Which life-change struct array an RPC parameter is, before the branch picks
 /// its member layout.
@@ -327,10 +329,13 @@ impl ExportSink<'_> {
                 && self.current_group_path.as_ref() == PROJECTILE_PATH_BLOCK_GROUP;
 
             // The alarm array's two members must be declared as measured: the
-            // character reference (handle 1) and its position (handle 2).
+            // character reference (handle 1) and its position (handle 2). The
+            // function is declared on BombGameState and inherited by Swiftplay's
+            // game state under the same parameter group.
             let spotted_characters_array = route.spotted_characters
                 && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
-                && self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
+                && (self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
+                    || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
                 && param_group_path_ref
                     .and_then(|path| self.cache.get_group_by_path(path))
                     .is_some_and(|group| {

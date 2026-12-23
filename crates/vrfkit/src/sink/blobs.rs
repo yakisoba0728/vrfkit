@@ -441,10 +441,51 @@ fn active_blind_array_bits(raw: &[u8], bit_count: u32) -> u32 {
     without_empty_trailer.unwrap_or(bit_count)
 }
 
-/// The exact FocusProjectiles grammar: one packed NetGUID member per changed
-/// index, explicit element/root terminators, and one final zero byte only on
-/// an empty delta. The ordinary array walker remains unchanged.
-fn focus_projectile_array_bits(raw: &[u8], bit_count: u32) -> Option<u32> {
+/// One measured single-object-member array route: the parent property and its
+/// element member share `name`, with the measured parent/member checksums and
+/// live declaration handle pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SingleObjectArraySpec {
+    route: MeasuredArrayRoute,
+    name: &'static str,
+    parent_checksum: u32,
+    member_checksum: u32,
+    layouts: &'static [(u32, u32)],
+}
+
+fn single_object_array_spec(route: MeasuredArrayRoute) -> Option<SingleObjectArraySpec> {
+    let spec = match route {
+        MeasuredArrayRoute::FocusProjectiles => SingleObjectArraySpec {
+            route,
+            name: "FocusProjectiles",
+            parent_checksum: 957_945_936,
+            member_checksum: 831_657_485,
+            layouts: &[(45, 46), (47, 48)],
+        },
+        MeasuredArrayRoute::ActorListActors => SingleObjectArraySpec {
+            route,
+            name: "Actors",
+            parent_checksum: 898_531_397,
+            member_checksum: 4_246_115_841,
+            layouts: &[(0, 1), (1, 2)],
+        },
+        MeasuredArrayRoute::PlayspaceAuthPlayspaces => SingleObjectArraySpec {
+            route,
+            name: "AuthPlayspaces",
+            parent_checksum: 3_019_321_445,
+            member_checksum: 2_423_962_200,
+            layouts: &[(2, 3)],
+        },
+        _ => return None,
+    };
+    Some(spec)
+}
+
+/// The exact single-object-member array grammar: one packed NetGUID member per
+/// changed index, explicit element/root terminators, and one final zero byte
+/// only on an empty delta. `member_encoded` is the member declaration handle
+/// plus one. The ordinary array walker remains unchanged.
+fn single_object_array_bits(raw: &[u8], bit_count: u32, member_encoded: u32) -> Option<u32> {
     if raw.len() != (bit_count as usize).div_ceil(8) {
         return None;
     }
@@ -465,7 +506,7 @@ fn focus_projectile_array_bits(raw: &[u8], bit_count: u32) -> Option<u32> {
         if encoded_index > capacity || !seen.insert(encoded_index) {
             return None;
         }
-        if reader.read_int_packed().ok()? != 47 {
+        if reader.read_int_packed().ok()? != member_encoded {
             return None;
         }
         let width = reader.read_int_packed().ok()?;
@@ -561,8 +602,12 @@ fn measured_array_route(
         ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", Some(3_853_965_310)) => {
             MeasuredArrayRoute::ActiveBlinds
         }
-        ("/Game/Characters/Clay/Clay_PC.Clay_PC_C", "FocusProjectiles", Some(957_945_936)) => {
-            MeasuredArrayRoute::FocusProjectiles
+        (_, "FocusProjectiles", Some(957_945_936)) => MeasuredArrayRoute::FocusProjectiles,
+        ("/Script/ShooterGame.ActorListTransitionContext", "Actors", Some(898_531_397)) => {
+            MeasuredArrayRoute::ActorListActors
+        }
+        ("/Script/ShooterGame.PlayspaceComponent", "AuthPlayspaces", Some(3_019_321_445)) => {
+            MeasuredArrayRoute::PlayspaceAuthPlayspaces
         }
         (
             "/Script/ShooterGame.ShooterCharacterVisionComponent",
@@ -730,9 +775,11 @@ impl ExportSink<'_> {
         let Some(kind) = self.admitted_array(array) else {
             return;
         };
-        if kind == ArrayKind::Measured(MeasuredArrayRoute::FocusProjectiles) {
-            self.emit_focus_projectiles(parent_handle, raw, bit_count);
-            return;
+        if let ArrayKind::Measured(route) = kind {
+            if let Some(spec) = single_object_array_spec(route) {
+                self.emit_single_object_array(parent_handle, raw, bit_count, spec);
+                return;
+            }
         }
         let (names, checksums) = Self::declared_handles(self.cache, &self.current_group_path);
         let route = match kind {
@@ -928,19 +975,38 @@ impl ExportSink<'_> {
     /// Expand only the measured parent and member declarations, before the
     /// unchanged raw parent. A malformed array emits no partial child list.
     /// A routed parent whose handles or member declaration differ is counted,
-    /// so a refused route cannot read as "no Clay in the match".
-    fn emit_focus_projectiles(&mut self, parent_handle: u32, raw: &[u8], bit_count: u32) {
+    /// so a refused route cannot read as "no array in the match".
+    ///
+    /// The array is inherited by every character PC (and the possessable
+    /// camera pawn), so the group is not part of the route identity; the live
+    /// declarations must both carry the measured checksums and match the row's
+    /// parent handle.
+    fn emit_single_object_array(
+        &mut self,
+        parent_handle: u32,
+        raw: &[u8],
+        bit_count: u32,
+        spec: SingleObjectArraySpec,
+    ) {
         let (names, checksums) = Self::declared_handles(self.cache, &self.current_group_path);
-        if parent_handle != 45
-            || declared_at(&names, 45) != Some("FocusProjectiles")
-            || declared_at(&checksums, 45) != Some(957_945_936)
-            || declared_at(&names, 46) != Some("FocusProjectiles")
-            || declared_at(&checksums, 46) != Some(831_657_485)
+        let Some((parent, member)) = spec
+            .layouts
+            .iter()
+            .copied()
+            .find(|&(parent, _)| parent == parent_handle)
+        else {
+            self.note_single_object_array_refusal(spec.route);
+            return;
+        };
+        if declared_at(&names, parent) != Some(spec.name)
+            || declared_at(&checksums, parent) != Some(spec.parent_checksum)
+            || declared_at(&names, member) != Some(spec.name)
+            || declared_at(&checksums, member) != Some(spec.member_checksum)
         {
-            self.stats.focus_projectiles_declaration_refusals += 1;
+            self.note_single_object_array_refusal(spec.route);
             return;
         }
-        let Some(array_bits) = focus_projectile_array_bits(raw, bit_count) else {
+        let Some(array_bits) = single_object_array_bits(raw, bit_count, member + 1) else {
             self.stats.array.errors += 1;
             return;
         };
@@ -963,16 +1029,43 @@ impl ExportSink<'_> {
             }
             decoded.push(columns);
         }
-        self.stats.focus_projectiles_empty_trailers += u64::from(array_bits != bit_count);
-        self.stats.route_children_focus_projectiles += flattened.len() as u64;
+        match spec.route {
+            MeasuredArrayRoute::FocusProjectiles => {
+                self.stats.focus_projectiles_empty_trailers += u64::from(array_bits != bit_count);
+            }
+            MeasuredArrayRoute::ActorListActors => {
+                self.stats.actor_list_actors_empty_trailers += u64::from(array_bits != bit_count);
+            }
+            MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
+                self.stats.playspace_auth_playspaces_empty_trailers +=
+                    u64::from(array_bits != bit_count);
+            }
+            _ => unreachable!("not a single-object array route"),
+        }
+        *self.stats.route_children(spec.route) += flattened.len() as u64;
         for (field, columns) in flattened.iter().zip(decoded) {
             self.push_child(
                 field.handle,
-                &["FocusProjectiles", &field.path],
+                &[spec.name, &field.path],
                 field.bit_count,
                 &field.raw_bits,
                 columns,
             );
+        }
+    }
+
+    fn note_single_object_array_refusal(&mut self, route: MeasuredArrayRoute) {
+        match route {
+            MeasuredArrayRoute::FocusProjectiles => {
+                self.stats.focus_projectiles_declaration_refusals += 1;
+            }
+            MeasuredArrayRoute::ActorListActors => {
+                self.stats.actor_list_actors_declaration_refusals += 1;
+            }
+            MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
+                self.stats.playspace_auth_playspaces_declaration_refusals += 1;
+            }
+            _ => unreachable!("not a single-object array route"),
         }
     }
 
@@ -1446,10 +1539,11 @@ mod tests {
         bits: &[bool],
         branch: Option<&str>,
     ) -> (RecordBuffers, ExportStats) {
-        let parent_handle = if identity.1 == "FocusProjectiles" {
-            45
-        } else {
-            0
+        let parent_handle = match identity.1 {
+            "FocusProjectiles" => 45,
+            "Actors" => 1,
+            "AuthPlayspaces" => 2,
+            _ => 0,
         };
         export_array_at(parent_handle, identity, leaves, bits, branch)
     }
@@ -1573,22 +1667,25 @@ mod tests {
 
     /// The route is chosen by the parent's group, name and checksum on the
     /// admitted build; the handle and member checks come after, so only those
-    /// five cases are refusals. The others never reach the route.
+    /// cases are refusals. The others never reach the route. Both measured
+    /// layouts (45/46 and 47/48) and any inherited group are admitted.
     #[test]
     fn focus_projectiles_requires_both_exact_declarations_and_the_observed_build() {
         let raw = [2, 2, 94, 16, 14, 0, 0];
-        let bits = unpack(&raw);
+        let old_raw = [2, 2, 98, 16, 14, 0, 0];
         let wrong_name = [(46, "Other", 831_657_485)];
         let wrong_checksum = [(46, "FocusProjectiles", 831_657_484)];
         let wrong_handle = [(47, "FocusProjectiles", 831_657_485)];
         let right = [FOCUS_MEMBER];
-        for (parent_handle, identity, members, branch, refused) in [
-            (44, FOCUS_PARENT, &right[..], Some(FOCUS_BUILD), 1),
+        let old_right = [(48, "FocusProjectiles", 831_657_485)];
+        for (parent_handle, identity, members, branch, children, refused) in [
+            (44, FOCUS_PARENT, &right[..], Some(FOCUS_BUILD), 0, 1),
             (
                 45,
                 (FOCUS_GROUP, "FocusProjectiles", 957_945_937),
                 &right,
                 Some(FOCUS_BUILD),
+                0,
                 0,
             ),
             (
@@ -1596,25 +1693,27 @@ mod tests {
                 ("/Other/Clay_PC.Clay_PC_C", "FocusProjectiles", 957_945_936),
                 &right,
                 Some(FOCUS_BUILD),
+                1,
                 0,
             ),
-            (45, FOCUS_PARENT, &wrong_name, Some(FOCUS_BUILD), 1),
-            (45, FOCUS_PARENT, &wrong_checksum, Some(FOCUS_BUILD), 1),
-            (45, FOCUS_PARENT, &wrong_handle, Some(FOCUS_BUILD), 1),
-            (45, FOCUS_PARENT, &[], Some(FOCUS_BUILD), 1),
+            (45, FOCUS_PARENT, &wrong_name, Some(FOCUS_BUILD), 0, 1),
+            (45, FOCUS_PARENT, &wrong_checksum, Some(FOCUS_BUILD), 0, 1),
+            (45, FOCUS_PARENT, &wrong_handle, Some(FOCUS_BUILD), 0, 1),
+            (45, FOCUS_PARENT, &[], Some(FOCUS_BUILD), 0, 1),
             (
                 45,
                 FOCUS_PARENT,
                 &right,
                 Some("++Ares-Core+release-12.04"),
+                1,
                 0,
             ),
-            // Builds whose samples carried no Clay group: the route stays off.
             (
                 45,
                 FOCUS_PARENT,
                 &right,
                 Some("++Ares-Core+release-13.09"),
+                1,
                 0,
             ),
             (
@@ -1622,6 +1721,7 @@ mod tests {
                 FOCUS_PARENT,
                 &right,
                 Some("++Ares-Core+release-12.07"),
+                1,
                 0,
             ),
             (
@@ -1630,20 +1730,67 @@ mod tests {
                 &right,
                 Some("++Ares-Core+release-12.10"),
                 0,
+                0,
             ),
-            (45, FOCUS_PARENT, &right, None, 0),
+            (45, FOCUS_PARENT, &right, None, 0, 0),
+            // 11.06-12.03 declare the array at handles 47 and 48; every PC
+            // group carries it, not only Clay.
+            (
+                47,
+                (
+                    "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
+                    "FocusProjectiles",
+                    957_945_936,
+                ),
+                &old_right,
+                Some("++Ares-Core+release-12.03"),
+                1,
+                0,
+            ),
+            // The old layout is refused when its member checksum differs.
+            (
+                47,
+                (
+                    "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
+                    "FocusProjectiles",
+                    957_945_936,
+                ),
+                &[(48, "FocusProjectiles", 831_657_484)],
+                Some("++Ares-Core+release-12.03"),
+                0,
+                1,
+            ),
+            // 12.04+ other character PC groups inherit the same array.
+            (
+                45,
+                (
+                    "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
+                    "FocusProjectiles",
+                    957_945_936,
+                ),
+                &right,
+                Some(FOCUS_BUILD),
+                1,
+                0,
+            ),
         ] {
             let case = format!("{parent_handle} {identity:?} {members:?} {branch:?}");
+            let raw = if parent_handle == 47 { old_raw } else { raw };
+            let bits = unpack(&raw);
             let (records, stats) = export_array_at(parent_handle, identity, members, &bits, branch);
-            assert_eq!(records.fields.len(), 1, "{case}");
-            assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
-            assert_eq!(stats.route_children_focus_projectiles, 0);
-            assert_eq!(stats.focus_projectiles_empty_trailers, 0);
+            assert_eq!(records.fields.len(), children + 1, "{case}");
+            let parent = records.fields.last().unwrap();
+            assert_eq!(parent.raw_bits.as_deref(), Some(raw.as_slice()), "{case}");
+            assert_eq!(
+                stats.route_children_focus_projectiles, children as u64,
+                "{case}"
+            );
+            assert_eq!(stats.focus_projectiles_empty_trailers, 0, "{case}");
             assert_eq!(
                 stats.focus_projectiles_declaration_refusals, refused,
                 "{case}"
             );
-            assert!(stats.array.is_clean());
+            assert!(stats.array.is_clean(), "{case}");
         }
     }
 
@@ -1699,6 +1846,120 @@ mod tests {
                 );
             }
             assert_eq!(stats.array.errors, u64::from(width != 0), "width {width}");
+        }
+    }
+
+    #[test]
+    fn actor_list_and_playspace_routes_emit_single_object_children() {
+        let mut reference = Vec::new();
+        reference.int_packed(5);
+        const ACTOR_LIST: (&str, &str, u32) = (
+            "/Script/ShooterGame.ActorListTransitionContext",
+            "Actors",
+            898_531_397,
+        );
+        const ACTOR_MEMBER: (u32, &str, u32) = (2, "Actors", 4_246_115_841);
+        const PLAYSPACE: (&str, &str, u32) = (
+            "/Script/ShooterGame.PlayspaceComponent",
+            "AuthPlayspaces",
+            3_019_321_445,
+        );
+        const PLAYSPACE_MEMBER: (u32, &str, u32) = (3, "AuthPlayspaces", 2_423_962_200);
+
+        // ActorListTransitionContext.Actors: 13.05 layout 1/2, child at 2.
+        let (records, stats) = export_array(
+            ACTOR_LIST,
+            &[ACTOR_MEMBER],
+            &one_leaf(2, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 2);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("Actors[0].Actors")
+        );
+        assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+        assert_eq!(stats.route_children_actor_list_actors, 1);
+        assert_eq!(stats.actor_list_actors_declaration_refusals, 0);
+        assert_eq!(stats.route_children_playspace_auth_playspaces, 0);
+
+        // 11.06 declares the same property at parent 0 and member 1.
+        let old_member = (1, "Actors", 4_246_115_841);
+        let old_bits = one_leaf(1, &reference);
+        let (records, stats) = export_array_at(
+            0,
+            ACTOR_LIST,
+            &[old_member],
+            &old_bits,
+            Some("++Ares-Core+release-11.06"),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 1);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("Actors[0].Actors")
+        );
+        assert_eq!(stats.route_children_actor_list_actors, 1);
+
+        // PlayspaceComponent.AuthPlayspaces: parent 2, member 3.
+        let (records, stats) = export_array(
+            PLAYSPACE,
+            &[PLAYSPACE_MEMBER],
+            &one_leaf(3, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 3);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AuthPlayspaces[0].AuthPlayspaces")
+        );
+        assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+        assert_eq!(stats.route_children_playspace_auth_playspaces, 1);
+        assert_eq!(stats.playspace_auth_playspaces_declaration_refusals, 0);
+
+        // Empty deltas spare and count exactly one final zero byte.
+        let (records, stats) = export_array(
+            ACTOR_LIST,
+            &[ACTOR_MEMBER],
+            &unpack(&[2, 0, 0]),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_actor_list_actors, 0);
+        assert_eq!(stats.actor_list_actors_empty_trailers, 1);
+        assert!(stats.array.is_clean());
+
+        // A mismatched member checksum refuses the route and keeps the raw parent.
+        let bad_member = (2, "Actors", 4_246_115_840);
+        let (records, stats) = export_array(
+            ACTOR_LIST,
+            &[bad_member],
+            &one_leaf(2, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_actor_list_actors, 0);
+        assert_eq!(stats.actor_list_actors_declaration_refusals, 1);
+        assert!(stats.array.is_clean());
+
+        // Malformed windows emit no partial children and move the array error.
+        for raw in [
+            &[2, 2, 6, 8, 14, 0][..],    // missing root terminator
+            &[2, 2, 5, 8, 14, 0, 0][..], // wrong encoded member handle
+            &[2, 0, 1][..],              // nonzero empty-delta trailer
+        ] {
+            let (records, stats) = export_array(
+                ACTOR_LIST,
+                &[ACTOR_MEMBER],
+                &unpack(raw),
+                Some(MEASURED_BUILD),
+            );
+            assert_eq!(records.fields.len(), 1, "{raw:?}");
+            assert_eq!(stats.route_children_actor_list_actors, 0, "{raw:?}");
+            assert_eq!(stats.array.errors, 1, "{raw:?}");
+            assert_eq!(stats.actor_list_actors_empty_trailers, 0, "{raw:?}");
         }
     }
 
@@ -2781,6 +3042,24 @@ mod tests {
             MeasuredArrayRoute::FocusProjectiles => {
                 (FOCUS_PARENT, FOCUS_MEMBER, one_leaf(46, &reference))
             }
+            MeasuredArrayRoute::ActorListActors => (
+                (
+                    "/Script/ShooterGame.ActorListTransitionContext",
+                    "Actors",
+                    898_531_397,
+                ),
+                (2, "Actors", 4_246_115_841),
+                one_leaf(2, &reference),
+            ),
+            MeasuredArrayRoute::PlayspaceAuthPlayspaces => (
+                (
+                    "/Script/ShooterGame.PlayspaceComponent",
+                    "AuthPlayspaces",
+                    3_019_321_445,
+                ),
+                (3, "AuthPlayspaces", 2_423_962_200),
+                one_leaf(3, &reference),
+            ),
             MeasuredArrayRoute::VisibleCharacterOverrides => {
                 (VISIBLE.0, VISIBLE.1, one_leaf(VISIBLE.1.0, &wide))
             }
@@ -2855,6 +3134,8 @@ mod tests {
                     stats.route_children_spawned_attributes,
                     stats.route_children_spotted_characters,
                     stats.route_children_ability_effect_locations,
+                    stats.route_children_actor_list_actors,
+                    stats.route_children_playspace_auth_playspaces,
                 ];
                 let want = MeasuredArrayRoute::ALL
                     .map(|r| u64::from(r == route && admitted.admits(route)));
@@ -2881,9 +3162,9 @@ mod tests {
                 }
             }
         }
-        // Not vacuous: each of the eleven flattened routes expanded on some
+        // Not vacuous: each of the thirteen flattened routes expanded on some
         // branch, and the run with no branch kept every one of them raw.
-        assert_eq!(expanded.len(), 11, "{expanded:?}");
+        assert_eq!(expanded.len(), 13, "{expanded:?}");
     }
 
     /// Every flattened route keeps only its raw parent when the group, parent
@@ -2899,13 +3180,19 @@ mod tests {
             let mut extra = valid.clone();
             extra.extend([false; 8]);
             let cut = valid[..valid.len() - 8].to_vec();
-            for (identity, bits, inexact) in [
-                ((other_group.as_str(), parent, checksum), &valid, false),
+            // FocusProjectiles is inherited by every character PC, so its
+            // group is deliberately not part of the identity; the parent name
+            // and checksum cases still refuse it.
+            let mut cases = vec![
                 ((group, "Other", checksum), &valid, false),
                 ((group, parent, checksum + 1), &valid, false),
                 ((group, parent, checksum), &extra, true),
                 ((group, parent, checksum), &cut, true),
-            ] {
+            ];
+            if single_object_array_spec(route).is_none() {
+                cases.insert(0, ((other_group.as_str(), parent, checksum), &valid, false));
+            }
+            for (identity, bits, inexact) in cases {
                 let branch = if route == MeasuredArrayRoute::FocusProjectiles {
                     FOCUS_BUILD
                 } else {
@@ -2944,7 +3231,7 @@ mod tests {
             let Some((identity, _, _)) = case_for(route) else {
                 continue;
             };
-            if route.is_all_or_nothing() || route == MeasuredArrayRoute::FocusProjectiles {
+            if route.is_all_or_nothing() || single_object_array_spec(route).is_some() {
                 continue;
             }
             let bits = one_leaf(19, &[true, false, true]);

@@ -199,12 +199,14 @@ def parse_routes(blobs: str, rpc: str, routes: str) -> list[Entry]:
     if start < 0 or end < 0:
         raise EntryParseError("measured_array_route: not found")
     body = blobs[start:end]
+    group_pattern = r'(?:"((?:[^"\\]|\\.)*)"|_)'
     arms = re.findall(
-        r"\(\s*" + STR + r",\s*" + STR + r",\s*Some\(([\d_]+)\),?\s*\)\s*=>\s*\{?\s*"
+        r"\(\s*" + group_pattern + r",\s*" + STR + r",\s*Some\(([\d_]+)\),?\s*\)\s*=>\s*\{?\s*"
         r"MeasuredArrayRoute::(\w+)", body, re.S)
     literal = body.count("MeasuredArrayRoute::")
     mirror.check_count("measured_array_route", literal, literal, len(arms))
-    found = {v: Entry("route", unescape(g), unescape(n), int(c.replace("_", "")))
+    found = {v: Entry("route", unescape(g) if g else "*", unescape(n),
+                      int(c.replace("_", "")))
              for g, n, c, v in arms}
 
     consts = {
@@ -652,7 +654,8 @@ def tally(replays: list[Replay], catalog: Catalog, overlay: Overlay) -> Tally:
                     learned = overlay.checksums.get(checksum)
                     if learned is not None:
                         note(learned, name, checksum)
-                    route = overlay.routes.get((group, name, checksum))
+                    route = (overlay.routes.get((group, name, checksum))
+                             or overlay.routes.get(("*", name, checksum)))
                     if route is not None:
                         note(route, name, checksum)
             for group in r.groups:
@@ -668,7 +671,11 @@ def tally(replays: list[Replay], catalog: Catalog, overlay: Overlay) -> Tally:
                 if entry.group in effective:
                     contexts[entry][build] += 1
             for entry in literal_keyed:
-                if entry.group in r.groups:
+                if entry.group == "*":
+                    if any(n == entry.name and c == entry.checksum
+                           for _, n, c, _ in r.fields):
+                        contexts[entry][build] += 1
+                elif entry.group in r.groups:
                     contexts[entry][build] += 1
             for entry in kinds["checksum"]:
                 if any(g in r.groups for g in carriers.get(entry.checksum, ())):
@@ -831,7 +838,8 @@ def coverage(overlay: Overlay, tally_: Tally, finding: Finding) -> tuple[str, st
         return ("covered", f"successor is itself a {entry.kind} key") if succ in same \
             else ("lost", f"no {entry.kind} entry names the successor")
     if entry.kind == "route":
-        if (succ, entry.name, entry.checksum) in overlay.routes:
+        if ((succ, entry.name, entry.checksum) in overlay.routes
+                or ("*", entry.name, entry.checksum) in overlay.routes):
             return "covered", "the successor is a route key too"
         return "lost", "no route names the successor"
     wanted = set()

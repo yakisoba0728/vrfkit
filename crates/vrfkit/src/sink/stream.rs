@@ -2115,10 +2115,28 @@ mod tests {
             assert_eq!(stats.route_children_spotted_characters, 0, "{block}");
             assert_eq!(records.fields.len(), 1, "{block} {members:?}");
         }
-        // The control: the same bits on the measured identity expand.
+        // The control: the same bits on the measured Bomb identity expand.
         let (records, stats) = alarm_rpc(&valid, branch, ALARM_CNC, ALARM_MEMBERS);
         assert_eq!(stats.route_children_spotted_characters, 2);
         assert_eq!(records.fields.len(), 3);
+
+        // Swiftplay's game state inherits the same function under its own
+        // ClassNetCache group and the same Bomb parameter group.
+        let swift_block = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
+/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
+        let (records, stats) = alarm_rpc(&valid, branch, swift_block, ALARM_MEMBERS);
+        assert_eq!(stats.route_children_spotted_characters, 2);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+        assert_eq!(records.fields.len(), 3);
+        // The build gate still applies to the Swiftplay group.
+        let (records, stats) = alarm_rpc(
+            &valid,
+            "++Ares-Core+release-12.10",
+            swift_block,
+            ALARM_MEMBERS,
+        );
+        assert_eq!(stats.route_children_spotted_characters, 0);
+        assert_eq!(records.fields.len(), 1);
     }
 
     /// A completed walk, with or without the one trailing alignment bit the

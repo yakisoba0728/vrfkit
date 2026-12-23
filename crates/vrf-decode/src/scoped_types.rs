@@ -7,7 +7,7 @@ use crate::types::{RotatorQuantization, VectorQuantization};
 
 /// Sorted by (field name, group path, compatible checksum).
 #[rustfmt::skip]
-pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 268] = [
+pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 260] = [
     ("A", "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", 988169428, FieldType::UInt32),
     ("A", "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C", 988169428, FieldType::UInt32),
     ("ActiveSlowTimeEffects", "/Game/GameModes/Bomb/BombGameState.BombGameState_C", 1807371052, FieldType::Bool),
@@ -253,14 +253,6 @@ pub(crate) static SCOPED_TYPES: [(&str, &str, u32, FieldType); 268] = [
     ("bAIControlled", "/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C", 2583701026, FieldType::Bool),
     ("bAliveOnServer", "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange", 4168057455, FieldType::Bool),
     ("bCanBeExploited", "/Script/ShooterGame.CorpseExploitationComponent", 2677864857, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade.Ability_Clay_4_ClusterGrenade_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Clay/S0/Ability_E/Ability_Clay_E_Boomba.Ability_Clay_E_Boomba_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Clay/S0/Ability_Q/Ability_Clay_Q_Satchel.Ability_Clay_Q_Satchel_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher.Ability_Clay_X_RocketLauncher_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Iris/S0/Ability_E/Ability_Iris_E_MT_Smoke_Production.Ability_Iris_E_MT_Smoke_Production_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/Ability_Sarge_4_MapTargetSmoke_Production.Ability_Sarge_4_MapTargetSmoke_Production_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/Ability_Smonk_E_MapTargetSmokeV2.Ability_Smonk_E_MapTargetSmokeV2_C", 4104327948, FieldType::Bool),
-    ("bInPersistentData", "/Game/Characters/Wushu/S0/Ability_4/Ability_Wushu_4_Smoke.Ability_Wushu_4_Smoke_C", 4104327948, FieldType::Bool),
     ("bLocalOnly", "/Script/ShooterGame.EffectManagerComponent:ReplayRecordOneShotEffect", 1684335163, FieldType::Bool),
     ("bShouldDisplayCeremony", "/Game/Ceremonies/CloserCeremony.CloserCeremony_C", 2636440541, FieldType::Bool),
     ("bShouldDisplayCeremony", "/Game/Ceremonies/ClutchCeremony.ClutchCeremony_C", 2636440541, FieldType::Bool),

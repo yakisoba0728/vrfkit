@@ -86,7 +86,8 @@ def manifest_counts(manifest):
                              "visible_character_overrides_empty_trailers",
                              *summary_counters.ROUTES,
                              *summary_counters.FOCUS_PROJECTILES_COUNTERS,
-                             *summary_counters.ABILITY_EFFECT_LOCATIONS_COUNTERS))
+                             *summary_counters.ABILITY_EFFECT_LOCATIONS_COUNTERS,
+                             *summary_counters.SINGLE_OBJECT_ARRAY_COUNTERS))
             if category == "sink" and prefix == "checkpoint":
                 zero_keys = zero_keys + CHECKPOINT_SINK_ZERO
             for key in sorted(keys):
