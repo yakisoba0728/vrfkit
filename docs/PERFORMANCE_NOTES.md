@@ -628,3 +628,46 @@ validation CPU by 2.6% in five pairs. A separate trial bypassed some dense
 column gathers inside parquet-rs. Its instruction reduction came without
 a clear CPU gain and required a dependency fork. The shipped code keeps
 the existing dependency and wire format.
+
+### Python conversion on the same export
+
+The input for each pair was the same `02d4d478` checkpoint export from
+`b851b1aa`. Each tool ran in a fresh process using Python 3.13, PyArrow 27
+and NumPy 2.5 on the shared Linux host. One warmup and five measured pairs
+alternated the order of the baseline and the scripts at `ab7fcd37`.
+CPU includes startup and all writes. Peak RSS comes from Linux `wait4`.
+Output hashing ran after process exit.
+
+| Workload | CPU seconds | CPU change | Peak RSS MiB | RSS change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `to_valplay_bundle` | 21.852 -> 12.307 | -43.6% | 445.9 -> 199.7 | -55.5% | -43.6% |
+| `export_jsonl` fields | 13.058 -> 4.992 | -62.0% | 131.3 -> 130.7 | -0.5% | -61.1% |
+| `export_jsonl` movement | 22.076 -> 7.963 | -63.9% | 113.7 -> 120.2 | +5.7% | -63.4% |
+| `export_jsonl` checkpoint fields | 4.134 -> 1.739 | -57.4% | 127.2 -> 122.7 | -3.5% | -56.8% |
+| `extract_rounds` | 0.509 -> 0.431 | -15.3% | 152.0 -> 144.1 | -5.2% | -15.0% |
+| `extract_match_observations` | 1.553 -> 0.826 | -46.8% | 190.1 -> 177.6 | -6.6% | -46.5% |
+| `section_timeline` | 4.487 -> 3.083 | -31.2% | 282.8 -> 171.9 | -39.2% | -31.9% |
+| `extract_section_observations` | 4.046 -> 3.025 | -25.1% | 282.9 -> 162.1 | -42.7% | -25.1% |
+| `extract_healing_observations` | 2.856 -> 2.362 | -17.2% | 320.1 -> 172.2 | -46.2% | -16.9% |
+| `extract_player_effects` | 4.484 -> 1.894 | -57.9% | 221.8 -> 154.5 | -30.1% | -57.7% |
+
+All three bundle files and JSONL for every table matched byte for byte.
+Some extractors record hashes of the scripts that generated the output.
+For those, each digest was checked against the corresponding source and
+only its quoted value was masked for the byte comparison. The final bundle
+summary matched. Verbose progress messages changed with the grouping pass.
+
+- The bundle scans packet keys first, keeping each packet together across
+  batch boundaries. Out-of-order input retains the full grouping fallback.
+  A single large packet can still exceed the normal working set.
+- The section, healing, input and effect CLIs can spill encoded arrays to
+  temporary files. This reduces retained Python objects but needs space
+  for the staged arrays alongside the atomic output. Library callers that
+  request a full document still receive the complete lists in memory.
+- [JSONL](JSONL.md) trades extra Arrow buffers for fewer Python calls.
+  On small tables startup can dominate. Events took 0.310 -> 0.316 CPU
+  seconds. The largest relative RSS increase was on `checkpoint_net_guids`
+  (100.9 -> 118.9 MiB). In five additional pairs, setting
+  `--batch-size 1024` on the new writer lowered that peak from 118.8 to
+  104.8 MiB for 3.1% more CPU. The same setting lowered the peak for
+  `checkpoint_guid_entries` from 116.8 to 100.8 MiB for 1.9% more CPU.
