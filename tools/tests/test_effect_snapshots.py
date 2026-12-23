@@ -161,6 +161,37 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 read(rows)
 
+    def test_checkpoint_empty_vector_with_no_declared_pair(self):
+        record = item() | {13: array([])}
+        seq = group([record], cp=0)
+        sparse = declarations(BUILD)
+        for h in (14, 15):
+            del sparse[BASE][h]
+        self.assertEqual(read(seq, cp=0, declared=sparse)["items"][0]["vectors"], {})
+        seq[7][1]["value_str"] = '[{"tag":502,"value":{"x":0,"y":0,"z":0}}]'
+        with self.assertRaises(WireError):
+            read(seq, cp=0, declared=sparse)
+        for bad in (item(), record | {13: b"\0\0\0"}, record | {13: b"\0\1"}, record | {13: (b"\0\0", 9)}):
+            with self.assertRaisesRegex(WireError, "declaration"):
+                read(group([bad], cp=0), cp=0, declared=sparse)
+        with self.assertRaisesRegex(WireError, "declaration"):
+            read(group([record]), declared=sparse)
+        for h in (13, 14, 15):
+            changed = copy.deepcopy(sparse)
+            changed[BASE][h] = SLOTS[h][0], SLOTS[h][1] ^ 1
+            with self.assertRaisesRegex(WireError, "declaration"):
+                read(group([record], cp=0), cp=0, declared=changed)
+        for h in (14, 15):
+            partial = copy.deepcopy(sparse)
+            partial[BASE][h] = SLOTS[h]
+            with self.assertRaisesRegex(WireError, "declaration"):
+                read(group([record], cp=0), cp=0, declared=partial)
+        for h in (9, 17):
+            changed = copy.deepcopy(sparse)
+            del changed[BASE][h + 1], changed[BASE][h + 2]
+            with self.assertRaisesRegex(WireError, "declaration"):
+                read(group([record | {h: array([])}], cp=0), cp=0, declared=changed)
+
     def test_identity_is_scoped_to_registry_channel_and_snapshot(self):
         seq = group([item()], cp=8)
         for kw in (dict(cp=9), dict(cp=None), dict(cp=8, slots=36), dict(cp=8, registry={}),

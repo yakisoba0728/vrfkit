@@ -80,8 +80,14 @@ class Decoder:
                 raise WireError("effect_state_order")
             prev, last = index, h
             entry = self.slots[h]
+            # Two 13.05 checkpoints declare VectorValues but neither of its
+            # children. The parent contains only the zero length and terminator.
+            children = INNER.get(h, ())
+            if (self.scope is not None and h == 13 and w == 16 and raw == b"\0\0"
+                    and 14 not in self.members and 15 not in self.members):
+                children = ()
             if (self.members.get(h) != entry or
-                    any(self.members.get(h + j) != sig for j, sig in enumerate(INNER.get(h, ()), 1))):
+                    any(self.members.get(h + j) != sig for j, sig in enumerate(children, 1))):
                 raise WireError("effect_state_declaration")
             name = entry[0]
             if (i != first + k or any(row.get(c) != parent.get(c) for c in COORDINATES)
