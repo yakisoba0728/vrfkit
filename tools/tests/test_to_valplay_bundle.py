@@ -1597,9 +1597,41 @@ class TypedColumnTallyTests(unittest.TestCase):
     """More than one typed column set is counted as `multi_typed_rows`;
     raw_bits beside one typed value is not."""
 
+    @staticmethod
+    def _value(i64, f64, boolean, text, raw, bits, tally):
+        row = pa.record_batch([pa.array([v]) for v in (i64, f64, boolean, text)],
+                              names=["value_i64", "value_f64", "value_bool", "value_str"])
+        typed = bundle._typed_values(row, {})
+        return bundle._get_value(typed.values[0], typed.multiple[0], raw, bits, tally)
+
+    def test_sparse_selection_preserves_types_priority_and_dictionary_validity(self):
+        # Zero and False are populated. A dictionary null and a null index
+        # are both absent values, but only the latter lacks a physical token.
+        text = pa.DictionaryArray.from_arrays(pa.array([0, 0, 1, None, 2, None]),
+                                              pa.array(["x", None, ""]))
+        row = pa.record_batch([
+            pa.array([2**62 + 1, None, None, None, None, 0]),
+            pa.array([3.0, -0.0, None, None, None, None]),
+            pa.array([True, False, False, None, None, None]), text,
+        ], names=["value_i64", "value_f64", "value_bool", "value_str"])
+        typed = bundle._typed_values(row, {})
+        self.assertEqual(json.dumps(typed.values),
+                         f'[{2**62 + 1}, -0.0, false, null, "", 0]')
+        self.assertEqual(typed.boolean.tolist(), [True, True, True, False, False, False])
+        self.assertEqual(typed.multiple.tolist(), [True, True, False, False, False, False])
+        self.assertEqual(typed.missing.tolist(), [False, False, False, True, False, False])
+        self.assertEqual(typed.numeric.tolist(), [False, False, False, False, False, True])
+        # The same valid index names a missing value without the bool column.
+        single = pa.record_batch([pa.nulls(2)] * 3 + [text.slice(2, 2)], names=row.schema.names)
+        typed = bundle._typed_values(single, {})
+        self.assertEqual(typed.values, [None, None])
+        # Arrow versions differ on whether is_null looks through a valid
+        # dictionary index. Preserve the raw predicate of this installation.
+        self.assertEqual(typed.missing.tolist(), text.slice(2, 2).is_null().to_pylist())
+
     def test_two_populated_typed_columns_are_counted(self):
         tally = bundle._Tally()
-        value, is_raw = bundle._get_value(1, None, False, None, None, None, tally)
+        value, is_raw = self._value(1, None, False, None, None, None, tally)
         self.assertEqual((value, is_raw), (1, False))
         self.assertEqual(tally["multi_typed_rows"], 1)
 
@@ -1610,12 +1642,12 @@ class TypedColumnTallyTests(unittest.TestCase):
                      (None, None, True, None, None, None),
                      (None, None, None, "s", None, None),
                      (None, None, None, None, b"\x01", 8)):
-            bundle._get_value(*args, tally)
+            self._value(*args, tally)
         self.assertEqual(tally["multi_typed_rows"], 0)
 
     def test_a_typed_value_beside_raw_bits_is_not_counted(self):
         tally = bundle._Tally()
-        bundle._get_value(1, None, None, None, b"\x01", 8, tally)
+        self._value(1, None, None, None, b"\x01", 8, tally)
         self.assertEqual(tally["multi_typed_rows"], 0)
 
 
@@ -2524,6 +2556,40 @@ class EventOrderingContractTests(unittest.TestCase):
             "actor_net_guid": 12, "object_net_guid": row.get("object"), "payload": payload,
         }, separators=(",", ":")) + os.linesep for row, payload in zip(rows, payloads, strict=True))
         self.assertEqual(run(rows).files["events.ndjson"], expected.encode())
+
+    def test_flat_numbers_preserve_key_order_collision_count_and_group_fallback(self):
+        base = dict(time_ms=12, packet_id=1, actor=7, group_path="State", bit_count=64)
+        fields = [{**base, "field_name": "A", "value_i64": n} for n in (1, 2, 3)]
+        fields.insert(1, {**base, "field_name": "B", "value_f64": -0.0})
+        fields += [
+            {**base, "field_name": "C", "value_i64": 2**62 + 1},
+            {**base, "packet_id": 2, "field_name": "D", "value_i64": 9},
+            {**base, "packet_id": 2, "field_name": "bReady", "value_i64": 7, "value_bool": False},
+            {**base, "packet_id": 3, "field_name": None, "value_i64": 1, "value_bool": True},
+        ]
+        with mock.patch.object(bundle, "_FIELD_BATCH_ROWS", 2):
+            result = run(fields)
+        payloads = [event["payload"] for event in result.events()]
+        self.assertEqual(json.dumps(payloads), '[{"A": 3, "B": -0.0, "C": 4611686018427387905}, '
+                         '{"D": 9, "Ready": 7}, {}]')
+        self.assertEqual(result.tally["property_key_collisions"], 2)
+        self.assertEqual(result.tally["multi_typed_rows"], 1)
+        self.assertEqual(result.tally["unnamed_property_rows"], 1)
+
+    def test_a_raw_preferred_number_and_a_nested_number_bypass_the_flat_payload(self):
+        base = dict(time_ms=12, actor=7, group_path="State", bit_count=8)
+        fields = [
+            {**base, "packet_id": 1, "field_name": "RoundInfos", "raw_bits": b"\x08", "value_i64": 8},
+            {**base, "packet_id": 2, "field_name": "Nested.Amount", "value_i64": 5},
+            {**base, "packet_id": 3, "field_name": "Broken]", "value_i64": 1},
+        ]
+        result = run(fields)
+        self.assertEqual([event["payload"] for event in result.events()], [
+            {"RoundInfos": {"BitCount": 8, "Data": "CA==", "TypeName": "TArray<FAresPlayerRoundInfo>"}},
+            {"Nested": {"Amount": 5}},
+            {"Broken]": 1},
+        ])
+        self.assertEqual(result.tally["unparsable_path_segments"], 1)
 
     def test_property_bytes_preserve_escaping_null_identity_and_literal_brackets(self):
         group = 'State"%\n\\\u00e9'

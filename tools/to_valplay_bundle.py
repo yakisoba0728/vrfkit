@@ -1105,24 +1105,12 @@ def _drop_padding_elements(node):
     return node
 
 
-def _get_value(row_i64, row_f64, row_bool, row_str, row_raw, row_bits,
-               tally=None):
-    """A fields.parquet row's typed value, else its raw_bits blob:
-    ``(value, is_raw)``. More than one typed column set keeps the first and
-    is counted as `multi_typed_rows`; raw_bits rides beside a typed value by
-    design."""
-    # Bools summed, not a generator: this runs per row (1.4 M on a replay).
-    if ((row_i64 is not None) + (row_f64 is not None)
-            + (row_bool is not None) + (row_str is not None)) > 1:
+def _get_value(typed, multiple, row_raw, row_bits, tally=None):
+    """Count conflicting columns only on rows the consumer actually visits."""
+    if multiple:
         _bump(tally, "multi_typed_rows")
-    if row_i64 is not None:
-        return row_i64, False
-    if row_f64 is not None:
-        return row_f64, False
-    if row_bool is not None:
-        return row_bool, False
-    if row_str is not None:
-        return row_str, False
+    if typed is not None:
+        return typed, False
     if row_raw is not None:
         return _raw_blob(row_raw, row_bits), True
     return None, False
@@ -1331,8 +1319,9 @@ class _FieldColumns(NamedTuple):
     that with -1 for a null object_net_guid, and `group_path` is `group_id`
     (an index into `group_names`).
     `raw_bits` holds bytes only on the rows whose blob a consumer can build
-    (`_raw_wanted`), None elsewhere; `class_net_cache` is 1 on a row whose
-    group_path contains `_ClassNetCache`."""
+    and None elsewhere. `typed` holds the first populated value. `multiple`
+    and `has_bool` preserve the original diagnostics and boolean name rule.
+    `class_net_cache` is 1 on a row whose group_path contains `_ClassNetCache`."""
 
     n_rows: int
     time_ms: object
@@ -1346,13 +1335,13 @@ class _FieldColumns(NamedTuple):
     field_name: list
     bit_count: object
     raw_bits: list
-    value_i64: list
-    value_f64: list
-    value_bool: list
-    value_str: list
+    typed: list
+    has_bool: bytearray
+    multiple: bytearray
     class_net_cache: bytearray
     unresolved: bytearray
     named: bytearray
+    flat_number: bytearray
 
 
 #: The columns `_load_field_columns` reads: not `compatible_checksum`, which
@@ -1366,22 +1355,24 @@ _FIELD_COLUMNS = (
 _FIELD_BATCH_ROWS = 65536
 
 
-def _raw_wanted_names() -> frozenset:
-    """The RPC function names whose `Rpc.Param` rows may read raw_bits."""
-    return frozenset(_RAW_SOURCED_RPC_PARAMS)
+def _field_name_flags(column):
+    """Classify once per dictionary name in this batch. A bare numeric
+    property cannot hide a container, request a blob or need path parsing.
+    Both brackets matter even if the path is malformed."""
+    def classify(name):
+        if name is None:
+            return False, False, False, False
+        blob = name in RAW_BLOB_PREFERRED
+        raw = blob or name.partition(".")[0] in _RAW_SOURCED_RPC_PARAMS
+        bare = not blob and "." not in name and "[" not in name and "]" not in name
+        return name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME, True, raw, bare
 
-
-def _string_flags(column, predicate) -> numpy.ndarray:
-    """`predicate(s)` for every string of a batch column, nulls False, as a
-    bool array; a dictionary column evaluates it once per dictionary entry."""
-    arr = column.combine_chunks()
-    if pa.types.is_dictionary(arr.type):
-        table = numpy.array([bool(predicate(v)) if v is not None else False
-                             for v in arr.dictionary.to_pylist()] + [False], dtype=bool)
-        indices = pc.fill_null(pc.cast(arr.indices, pa.int64()), -1).to_numpy()
-        return table[indices]
-    return numpy.array([bool(predicate(v)) if v is not None else False
-                        for v in arr.to_pylist()], dtype=bool)
+    if pa.types.is_dictionary(column.type):
+        flags = [classify(name) for name in column.dictionary.to_pylist()]
+        flags.append(classify(None))
+        ids = pc.fill_null(pc.cast(column.indices, pa.int64()), -1).to_numpy()
+        return numpy.asarray(flags, dtype=bool)[ids].T
+    return numpy.asarray([classify(v) for v in column.to_pylist()], dtype=bool).reshape(-1, 4).T
 
 
 def _group_path_ids(column, group_index, flags) -> bytes:
@@ -1403,18 +1394,41 @@ def _group_path_ids(column, group_index, flags) -> bytes:
     return ids[indices].astype("<i8", copy=False).tobytes()
 
 
-def _raw_wanted(table, rpc_names) -> numpy.ndarray:
-    """Rows whose raw_bits can reach the bundle: no typed value (the blob
-    stands in for it), a RAW_BLOB_PREFERRED name, or a function in
-    `_RAW_SOURCED_RPC_PARAMS`. A superset only costs memory; a row missing from
-    it would publish a plausible wrong value, so the test is deliberately wide."""
-    typed_null = numpy.logical_and.reduce([
-        table.column(name).is_null().to_numpy(zero_copy_only=False)
-        for name in ("value_i64", "value_f64", "value_bool", "value_str")])
-    named = _string_flags(
-        table.column("field_name"),
-        lambda name: name in RAW_BLOB_PREFERRED or name.partition(".")[0] in rpc_names)
-    return typed_null | named
+class _TypedValues(NamedTuple):
+    values: list
+    multiple: numpy.ndarray
+    boolean: numpy.ndarray
+    numeric: numpy.ndarray
+    missing: numpy.ndarray
+
+
+def _typed_values(batch, intern):
+    """Collapse four sparse columns in priority order, last assignment wins.
+    Scatter non-null values as objects so an int64 beside a float never loses
+    precision. A conflicting bool still controls the property's name."""
+    values = numpy.full(batch.num_rows, None, dtype=object)
+    count = numpy.zeros(batch.num_rows, dtype=numpy.uint8)
+    missing = numpy.ones(batch.num_rows, dtype=bool)
+    masks = {}
+    for name in ("value_str", "value_bool", "value_f64", "value_i64"):
+        column = batch.column(name)
+        valid = column.is_valid().to_numpy(zero_copy_only=False)
+        # The raw-blob selection follows Arrow validity. A valid dictionary
+        # index can still name a null, absent from the decoded values.
+        missing &= ~valid
+        if pa.types.is_dictionary(column.type) and column.dictionary.null_count:
+            column = column.dictionary_decode()
+            valid = column.is_valid().to_numpy(zero_copy_only=False)
+        masks[name] = valid
+        if len(column) != column.null_count:
+            dense = column.drop_null()
+            if name == "value_str":
+                values[valid] = column_values(dense, intern)
+            else:
+                values[valid] = dense.to_numpy(zero_copy_only=False)
+            count += valid
+    numeric = (masks["value_f64"] | masks["value_i64"]) & (count == 1)
+    return _TypedValues(values.tolist(), count > 1, masks["value_bool"], numeric, missing)
 
 
 def _int64_chunk(column, name) -> bytes:
@@ -1435,14 +1449,13 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     group_ids = array.array("q")
     bit_count = array.array("q")
     bit_count_nulls = None
-    lists = {name: [] for name in (
-        "field_name", "raw_bits",
-        "value_i64", "value_f64", "value_bool", "value_str")}
+    lists = {name: [] for name in ("field_name", "raw_bits", "typed")}
+    bool_flags, multiple = bytearray(), bytearray()
     flags = bytearray()
     unresolved_flags = bytearray()
     named_flags = bytearray()
+    flat_numbers = bytearray()
     intern = {}
-    rpc_names = _raw_wanted_names()
     n_rows = 0
     for batch in batches:
         table = pa.Table.from_batches([batch])
@@ -1456,24 +1469,25 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
             if bit_count_nulls is None:
                 bit_count_nulls = list(bit_count)
             bit_count_nulls.extend(column_values(bits))
-        for name in ("value_i64", "value_f64", "value_bool"):
-            lists[name] += column_values(table.column(name))
-        for name in ("field_name", "value_str"):
-            lists[name] += column_values(table.column(name), intern)
-        unresolved_flags += _string_flags(
-            table.column("field_name"),
-            lambda name: name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
-        ).astype(numpy.uint8).tobytes()
-        named_flags += _string_flags(
-            table.column("field_name"), lambda name: name is not None,
-        ).astype(numpy.uint8).tobytes()
+        typed = _typed_values(batch, intern)
+        lists["typed"] += typed.values
+        bool_flags += typed.boolean.tobytes()
+        multiple += typed.multiple.tobytes()
+        names = batch.column("field_name")
+        lists["field_name"] += column_values(names, intern)
+        unresolved, named, raw_name, bare = _field_name_flags(names)
+        unresolved_flags += unresolved.tobytes()
+        named_flags += named.tobytes()
+        flat_numbers += (bare & typed.numeric).tobytes()
         guids = table.column("object_net_guid").combine_chunks()
         obj.frombytes(pc.fill_null(pc.cast(guids, pa.int64()), -1)
                       .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
         group_ids.frombytes(_group_path_ids(table.column("group_path"), group_index,
                                             flags))
         raw = table.column("raw_bits").combine_chunks()
-        wanted = _raw_wanted(table, rpc_names)
+        # A fallback blob for an untyped field, or a name that requests
+        # wire evidence even beside a value.
+        wanted = typed.missing | raw_name
         lists["raw_bits"] += pc.if_else(
             pa.array(wanted), raw, pa.scalar(None, type=raw.type)).to_pylist()
 
@@ -1488,9 +1502,8 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         field_name=lists["field_name"],
         bit_count=bit_count_nulls if bit_count_nulls is not None else bit_count,
         raw_bits=lists["raw_bits"],
-        value_i64=lists["value_i64"], value_f64=lists["value_f64"],
-        value_bool=lists["value_bool"], value_str=lists["value_str"],
-        class_net_cache=flags, unresolved=unresolved_flags, named=named_flags,
+        typed=lists["typed"], has_bool=bool_flags, multiple=multiple,
+        class_net_cache=flags, unresolved=unresolved_flags, named=named_flags, flat_number=flat_numbers,
     )
 
 
@@ -1856,26 +1869,24 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     return guid_class, deque(sorted(entries, key=lambda entry: entry[0]))
 
 
-def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
-                    quote, combat_report_names=None) -> str:
-    """The export_group_received event of one replicated-property group. An
-    unnamed row is dropped and counted; its group still emits an event."""
-    col_time = cols.time_ms
+def _property_payload(cols, row_indices, tally, gp, flat_number, combat_report_names):
+    """Build a property payload, including all collision and blob accounting."""
+    report = COMBAT_REPORT_GROUP in gp
+    if flat_number and not report:
+        # Only bare names and exactly one numeric column. Every row
+        # contributes a value and repeated keys keep their first position.
+        names = cols.field_name
+        values = cols.typed
+        payload = {names[i]: values[i] for i in row_indices}
+        if len(payload) != len(row_indices):
+            tally.bump("property_key_collisions", len(row_indices) - len(payload))
+        return payload
+
     col_fn = cols.field_name
     col_handle = cols.handle
     col_bits = cols.bit_count
     col_raw = cols.raw_bits
-    col_i64 = cols.value_i64
-    col_f64 = cols.value_f64
-    col_bool = cols.value_bool
-    col_str = cols.value_str
-
-    first = row_indices[0]
-    ms = col_time[first]
-    actor, obj = cols.actor[first], cols.obj[first]
-    gp = cols.group_names[cols.group_id[first]]
-
-    report = COMBAT_REPORT_GROUP in gp
+    typed, multiple = cols.typed, cols.multiple
 
     # A container row ("Rounds", "Sel[1].Att") arrives beside its decoded
     # elements, before or after them; every prefix ending at a '[' names
@@ -1895,8 +1906,7 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
             tally.bump("unnamed_property_rows")
             continue
         value, is_raw = _get_value(
-            col_i64[ri], col_f64[ri], col_bool[ri], col_str[ri],
-            col_raw[ri], col_bits[ri], tally
+            typed[ri], multiple[ri], col_raw[ri], col_bits[ri], tally
         )
         type_name = RAW_BLOB_PREFERRED.get(fn)
         if type_name is not None:
@@ -1925,7 +1935,7 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
         if report:
             fn = _combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
 
-        if col_bool[ri] is not None:
+        if cols.has_bool[ri]:
             fn = _bool_property_name(fn)
 
         if fn in VECTOR_PROPERTIES and isinstance(value, str):
@@ -1961,6 +1971,17 @@ def _property_event(cols: _FieldColumns, row_indices: list, tally: _Tally,
     if needs_padding_check:
         _drop_padding_elements(payload)
 
+    return payload
+
+
+def _property_event(cols, row_indices, tally, quote, flat_number, combat_report_names):
+    """Emit even an empty property group as an existence signal."""
+    first = row_indices[0]
+    ms = cols.time_ms[first]
+    actor, obj = cols.actor[first], cols.obj[first]
+    gp = cols.group_names[cols.group_id[first]]
+
+    payload = _property_payload(cols, row_indices, tally, gp, flat_number, combat_report_names)
     # Even an empty property group is an existence signal. In both event
     # envelopes the only plain substitutions are integers and JSON null.
     # The JSON encoder handles every string and every nested payload.
@@ -1983,10 +2004,7 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
     col_fn = cols.field_name
     col_bits = cols.bit_count
     col_raw = cols.raw_bits
-    col_i64 = cols.value_i64
-    col_f64 = cols.value_f64
-    col_bool = cols.value_bool
-    col_str = cols.value_str
+    typed, multiple = cols.typed, cols.multiple
 
     rpc_name = None
     payload = {}
@@ -2001,8 +2019,7 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
         if rpc_name is None:
             rpc_name = name
         value, is_raw = _get_value(
-            col_i64[ri], col_f64[ri], col_bool[ri], col_str[ri],
-            col_raw[ri], col_bits[ri], tally
+            typed[ri], multiple[ri], col_raw[ri], col_bits[ri], tally
         )
         if param is None:
             # The function row itself: a zero-parameter RPC, or the whole
@@ -2085,12 +2102,14 @@ def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
     its key is the packet and time of its first row, and it is built, counted
     and encoded when `plan` is written."""
     first = prop_groups.first_rows()
+    numeric = numpy.frombuffer(cols.flat_number, dtype=bool)
+    flat = (~prop_groups.any_row(~numeric)).tolist()
     # Keep quoted names local to this window. A replay may carry many
     # paths that other windows never reference.
     quote = lru_cache(maxsize=4096)(_JSON.encode)
     plan.add_source(
         lambda slot: [_property_event(
-            cols, prop_groups.rows_of(slot), tally, quote, combat_report_names)],
+            cols, prop_groups.rows_of(slot), tally, quote, flat[slot], combat_report_names)],
         numpy.frombuffer(cols.packet_id, dtype=numpy.int64)[first],
         numpy.frombuffer(cols.time_ms, dtype=numpy.int64)[first])
 
@@ -2123,9 +2142,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
         if row >= 0:
             name = cols.field_name[row]
             if ("." not in name and name != "ReplayPlayContinuousEffectAtLocation"
-                    and cols.raw_bits[row] is None and cols.value_i64[row] is None
-                    and cols.value_f64[row] is None and cols.value_bool[row] is None
-                    and cols.value_str[row] is None):
+                    and cols.raw_bits[row] is None and cols.typed[row] is None):
                 shot, payload = None, None
             else:
                 shot, name, payload = _rpc_events(cols, [row], shot_ctx, tally)
