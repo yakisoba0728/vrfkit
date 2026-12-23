@@ -140,7 +140,65 @@ def find(rows, name):
     return next(r for r in rows if r["field_name"].endswith("." + name))
 
 
+def round_start(index=2, *, omit=0, died=False, number=None, resurrector=0, extra=False, report=0):
+    """Append one round and the first report, with no interactions."""
+    declared = declaration(False)
+    profile = declared[GROUP]
+    profile[98] = ("ResurrectorPlayerState", 1749337708)
+    clocks = {
+        6: (2805709627, 1166465800, 422039311, 115065496),
+        99: (3988919085, 3273043072, 3793339844, 2349523235),
+        105: (3421754260, 186512991, 2047631350, 1731223731),
+    }
+    for start, checksums in clocks.items():
+        profile.update(enumerate(zip(("HUDConfig", "StateRemainingTime", "GameTime", "GamePhase"), checksums), start))
+    first = f"Rounds[{index}]."
+    parent = fixture()[-1]
+    rows, fields = [], []
+    for h in [3, 5, 6, 7, 8, 9, *range(98, 109)]:
+        if h == omit:
+            continue
+        key = profile[h][0]
+        col, val = "value_i64", 0
+        if key in ("RoundNum", "RoundNumber"):
+            val = number if h == 5 and number is not None else index
+            raw, width = struct.pack("<i", val), 32
+        elif key in ("GameTime", "StateRemainingTime"):
+            col, val, raw, width = "value_f64", 4., struct.pack("<f", 4.), 32
+        elif key == "DeathLocation":
+            col, val, raw, width = "value_str", "(0,0,0)", bytes(24), 192
+        elif key == "bDied":
+            col, val, raw, width = "value_bool", died, bytes([died]), 1
+        elif key == "HUDConfig":
+            val, raw, width = 131, packed(131), 16
+        else:
+            raw, width = b"\0", 8
+        if h == 98:
+            raw, val = packed(resurrector), resurrector
+        name = first + ("" if h == 3 else f"Reports[{report}].") + key
+        rows.append(dict(parent, handle=h, field_name=name, compatible_checksum=None,
+                         bit_count=width, raw_bits=raw, **{col: val}))
+        fields.append((h, width, raw))
+    raw, width = array([(report, fields[1:])])
+    array_rows = [(0, [])] if extra else []
+    raw, width = array([*array_rows, (index, [fields[0], (4, width, raw)])])
+    return [*rows, dict(parent, raw_bits=raw, bit_count=width)], declared
+
+
 class NestedReportTests(unittest.TestCase):
+    def test_round_only_recordings_are_no_evidence_for_interactions(self):
+        for version in ("12.10", "12.11", "13.00"):
+            src, scope = round_start()
+            result = decode(src, declared=scope, build=PREFIX + version)
+            self.assertEqual(result.size, 3)
+            self.assertEqual(result.items[2][4].items[0][5].value, 2)
+            for corrupt in ({"died": True}, {"omit": 9}, {"number": 1},
+                            {"resurrector": 18}, {"extra": True}, {"report": 1}):
+                with self.assertRaises(WireError):
+                    decode(round_start(**corrupt)[0], declared=scope, build=PREFIX + version)
+            with self.assertRaises(WireError):
+                decode(fixture(), build=PREFIX + version)
+
     def test_five_arrays_all_children_both_directions_and_handles(self):
         for late in (False, True):
             for taken in (False, True):

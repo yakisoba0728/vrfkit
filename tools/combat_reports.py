@@ -19,6 +19,7 @@ from wire_bits import InputError, WireError, parse_array
 GROUP = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C"
 OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 PARENT = ("Rounds", 3363157907)
+ROUND_ONLY = {f"++Ares-Core+release-{version}" for version in ("12.10", "12.11", "13.00")}
 COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 ICONS = (36, 71)
 NAMES = {
@@ -77,7 +78,24 @@ class Patch:
     items: dict[int, dict[int, Patch | Write]]
 
 
-def grouped(source):
+def _round_start(tree):
+    # Three short builds wrote only one initial report on each new round.
+    # They supply no evidence for the player interaction layout.
+    index = tree.size - 1
+    if tree.items.keys() != {index}:
+        return False
+    entry = tree.items[index]
+    if entry.keys() != {3, 4} or entry[3].value != index:
+        return False
+    reports = entry[4]
+    if reports.size != 1 or reports.items.keys() != {0}:
+        return False
+    data = reports.items[0]
+    return (data.keys() == {*range(5, 10), *range(98, 109)} and data[5].value == index
+            and not data[98].value and not data[103].value)
+
+
+def grouped(source, parent="Rounds"):
     """The exporter writes the parent immediately after its last child."""
     rows = []
     for i, row in source:
@@ -85,7 +103,7 @@ def grouped(source):
             yield rows
             rows = []
         rows.append((i, row))
-        if row["field_name"] == "Rounds":
+        if row["field_name"] == parent:
             yield rows
             rows = []
     if rows:
@@ -158,7 +176,7 @@ class Decoder:
 
     def _array(self, parent, prefix, raw, width, rows):
         try:
-            size, _, parts = parse_array(raw, width, canonical=True)
+            size, count, parts = parse_array(raw, width, canonical=True)
         except InputError as exc:
             raise WireError("report_array") from exc
         items = {}
@@ -180,10 +198,12 @@ class Decoder:
                     raise WireError("report_child")
                 value = Write(i, _value(name, row, i, self.resolve))
             items.setdefault(index, {})[key] = value
+        if len(items) != count:
+            raise WireError("report_empty_update")
         return Patch(size, items)
 
     def decode(self, rows):
-        if self.build not in MEASURED_BUILDS or not rows:
+        if not rows or (self.build not in MEASURED_BUILDS and self.build not in ROUND_ONLY):
             raise WireError("report_scope")
         last, parent = rows[-1]
         if (parent["group_path"] != GROUP or parent["handle"] != 2 or 2 not in self.slots
@@ -202,4 +222,6 @@ class Decoder:
         tree = self._array(2, PARENT[0], parent["raw_bits"], parent["bit_count"], children)
         if next(children, None) is not None:
             raise WireError("report_extra_child")
+        if self.build in ROUND_ONLY and not _round_start(tree):
+            raise WireError("report_round_only")
         return tree
