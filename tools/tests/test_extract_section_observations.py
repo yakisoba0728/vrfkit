@@ -93,6 +93,35 @@ class SectionObservationTests(support.TempDirTestCase):
                            export / f"{table}.parquet", row_group_size=2)
         return export
 
+    def test_both_section_clis_write_the_library_document_across_array_batches(self):
+        route, items, manifest = fixture()
+        rows = []
+        for packet in range(1, 67):
+            for _, item in items:
+                rows.append((len(rows), {**item, "packet_id": packet, "time_ms": 10 + packet // 2}))
+        checkpoints = [(i, {**item, "checkpoint_index": 2, "checkpoint_id": "snapshot"})
+                       for i, item in items]
+        export = self.export(rows, manifest, checkpoints)
+        pq.write_table(pa.table({
+            "actor_net_guid": [4], "channel_index": [3], "packet_id": [0],
+            "time_ms": [1], "event": ["open"], "class_path": ["Declared"],
+        }), export / "actors.parquet")
+        for module in (tool, section_timeline):
+            with self.subTest(module=module.__name__):
+                output = export / "document.json"
+                expected = module.extract(export)
+                if module is tool:
+                    self.assertEqual(expected["counts"]["by_route"][route]["coordinate_groups"], 66)
+                    self.assertEqual(expected["counts"]["checkpoint_selected_rows"], len(items))
+                else:
+                    self.assertEqual(len(expected["nodes"]), 66)
+                    self.assertEqual(expected["packet_counts"]["eligible"], 65)
+                    self.assertEqual(expected["packet_counts"]["packet_view_eligible_arithmetic_false"], 65)
+                code, _, error = support.run_cli(module.main, "--export", export, "--out", output)
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(output.read_bytes(),
+                                 (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode())
+
     def test_a_late_packet_revisit_or_null_cannot_split_a_coordinate(self):
         _, items, manifest = fixture()
         for packet in (3, None):

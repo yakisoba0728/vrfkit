@@ -367,29 +367,61 @@ def _grouped_rows(rows, ordered):
             yield route, key, groups.pop((route, key)), segments[(route, key)]
 
 
-def extract(export, *, hash_inputs=True, timeline_only=False):
+def _counters(ambiguity):
+    return {"validated_arrays": 0, "invalid_arrays": 0, "parentless_rpcs": 0,
+            "schema_invalid": 0, ambiguity: 0, "relation_mismatch": 0}
+
+
+def _count(observation, counts, ambiguity):
+    state = observation["section_state"]
+    reasons = observation["ambiguity_reasons"]
+    counts["validated_arrays"] += state["status"] == "validated_array"
+    counts["invalid_arrays"] += state["status"] == "invalid"
+    counts["parentless_rpcs"] += state["status"] == "parentless_rpc"
+    counts["schema_invalid"] += bool(observation["schema_errors"])
+    counts[ambiguity] += bool(reasons)
+    counts["relation_mismatch"] += "scalar_delta_relation_mismatch" in reasons
+
+
+def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
     """`hash_inputs=False` skips the before/after input hashing (and the
     changed-input check) for a caller that already brackets the call with its
     own. The provenance fields are then None. The internal timeline projection
     keeps ordinals, lifecycle evidence and counts after the same validation.
     It has no document kind or schema version and is never published as raw
-    observations.
+    observations. Library callers get lists. The CLI encodes them in batches
+    as their counts become known.
     """
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs} if hash_inputs else None
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     decl = declarations(manifest)
     paths = load_net_guids(export, "path")
-    selected = collections.Counter()
-    observations = []
+    by_route = {name: {"coordinate_groups": 0, "selected_rows": 0, **_counters("ambiguous")}
+                for name in ROUTES}
+    totals = _counters("ambiguous_groups")
+    iterative_only_matches = 0
+    invalid_reasons = collections.Counter()
+    observations = array()
     main = export / "fields.parquet"
     ordered = _packets_in_order(main)
     with closing(selected_rows(main, FIELDS)) as selected_rows_iter:
         for route, key, rows, segments in _grouped_rows(selected_rows_iter, ordered):
-            selected[route] += len(rows)
-            observations.append(parse_group(route, key, rows, paths, segments, decl,
-                                            timeline_only=timeline_only))
-    checkpoint = []
+            obs = parse_group(route, key, rows, paths, segments, decl, timeline_only=timeline_only)
+            local = by_route[route]
+            local["coordinate_groups"] += 1
+            local["selected_rows"] += len(rows)
+            _count(obs, local, "ambiguous")
+            _count(obs, totals, "ambiguous_groups")
+            state = obs["section_state"]
+            if "scalar_delta_relation_mismatch" in obs["ambiguity_reasons"]:
+                iterative_only_matches += state["relation"]["matches_iterative_f32"]
+            reasons = {e["error"] for e in obs["schema_errors"]}
+            if state["status"] == "invalid":
+                reasons.add(state["error"])
+            invalid_reasons.update(reasons)
+            observations.append(obs)
+    checkpoint = array()
     checkpoint_count = 0
     with closing(selected_rows(export / "checkpoint_fields.parquet", CP_FIELDS)) as snapshots:
         for ordinal, record in snapshots:
@@ -401,27 +433,10 @@ def extract(export, *, hash_inputs=True, timeline_only=False):
     after = {p.name: sha(p) for p in inputs} if hash_inputs else None
     if before != after: raise IntegrityError("input changed during extraction")
 
-    def tally(obs, ambiguous_key):
-        status = collections.Counter(x["section_state"]["status"] for x in obs)
-        return {"validated_arrays": status["validated_array"], "invalid_arrays": status["invalid"], "parentless_rpcs": status["parentless_rpc"], "schema_invalid": sum(bool(x["schema_errors"]) for x in obs), ambiguous_key: sum(bool(x["ambiguity_reasons"]) for x in obs), "relation_mismatch": sum("scalar_delta_relation_mismatch" in x["ambiguity_reasons"] for x in obs)}
-    by_route = {}
-    for route in ROUTES:
-        route_rows = [x for x in observations if x["route"] == route]
-        by_route[route] = {"coordinate_groups": len(route_rows), "selected_rows": selected[route],
-                           **tally(route_rows, "ambiguous")}
-    counts = {"main_coordinate_groups": len(observations), "main_selected_rows": sum(selected.values()),
-              "checkpoint_selected_rows": checkpoint_count, **tally(observations, "ambiguous_groups"),
-              "by_route": by_route}
-    counts["iterative_only_matches"] = sum(
-        "scalar_delta_relation_mismatch" in obs["ambiguity_reasons"]
-        and obs["section_state"]["relation"]["matches_iterative_f32"] for obs in observations)
-    invalid_reasons = collections.Counter()
-    for obs in observations:
-        reasons = {e["error"] for e in obs["schema_errors"]}
-        if obs["section_state"]["status"] == "invalid":
-            reasons.add(obs["section_state"]["error"])
-        invalid_reasons.update(reasons)
-    counts["invalid_reasons"] = dict(invalid_reasons)
+    counts = {"main_coordinate_groups": len(observations),
+              "main_selected_rows": sum(route["selected_rows"] for route in by_route.values()),
+              "checkpoint_selected_rows": checkpoint_count, **totals, "by_route": by_route,
+              "iterative_only_matches": iterative_only_matches, "invalid_reasons": dict(invalid_reasons)}
     if timeline_only:
         return {"observations": observations, "counts": counts,
                 "provenance": {"replay_build": manifest.get("replay_build")}}
@@ -438,7 +453,7 @@ def diagnostics(counts):
 
 def main(argv=None):
     return run_json_cli(__doc__, extract, lambda d, out: [f"wrote {out}", *diagnostics(d["counts"])],
-                        argv, sources=SOURCES, indent=2, sort_keys=True, allow_nan=False)
+                        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True, allow_nan=False)
 
 
 if __name__ == "__main__": raise SystemExit(main())

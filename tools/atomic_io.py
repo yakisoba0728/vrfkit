@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -39,11 +40,18 @@ def refuse_input_path(out: Path, protected) -> None:
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
-def run_json_cli(description, extract, summary, argv=None, *, sources=(), **dumps) -> int:
+def run_json_cli(description, extract, summary, argv=None, *, sources=(),
+                 spool_arrays=False, **dumps) -> int:
     """The --export/--out command of a JSON extractor: write `extract(export)`
     atomically unless --out is an export table, the manifest or one of
     `sources`, then print the lines `summary(document, out)` yields. Bad input
-    prints FAILED and returns 1."""
+    prints FAILED and returns 1.
+
+    With spool_arrays, extract receives an array factory for append-only
+    arrays in the document's top-level object. Each uses up to 1 MiB before
+    spilling to a temporary file. Extraction, input checks and publication
+    share one scope so a failure at any point closes every spool.
+    """
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--export", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
@@ -51,10 +59,15 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(), **dump
     try:
         refuse_input_path(args.out, [*sources, Path(__file__), *args.export.glob("*.parquet"),
                                      args.export / "manifest.json"])
-        document = extract(args.export)
-        # `json.dumps`' own defaults, not `atomic_write_json`'s: a document keeps
-        # the bytes it was written with.
-        atomic_write_json(args.out, document, **{"indent": None, "ensure_ascii": True, **dumps})
+        options = {"indent": None, "ensure_ascii": True, **dumps}
+        with ExitStack() as stack:
+            def array():
+                file = stack.enter_context(tempfile.SpooledTemporaryFile(
+                    max_size=1 << 20, mode="w+", encoding="utf-8", newline=""))
+                return _Spool(file, options)
+
+            document = extract(args.export, array=array) if spool_arrays else extract(args.export)
+            atomic_write_json(args.out, document, **options)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
@@ -137,7 +150,71 @@ JSON_CHUNK_ELEMENTS = 2048
 JSON_BATCH_FLOOR, JSON_BATCH_CEILING = 1 << 16, 1 << 19
 
 
-_CONTAINERS = frozenset((dict, list))
+def _batch_step(step, size):
+    if size > JSON_BATCH_CEILING:
+        return max(1, step // 2)
+    if size < JSON_BATCH_FLOOR:
+        return min(4096, step * 2)
+    return step
+
+
+class _Spool:
+    """An append-only top-level array whose counts may precede it in the JSON.
+
+    Encode short batches while the extractor still owns the inputs. Keep the
+    opening newline of each batch, replacing only its outer brackets and
+    closing newline. The document writer supplies indentation at the use site.
+    """
+
+    def __init__(self, stream, options):
+        self.stream = stream
+        self.options = options
+        indent = options["indent"]
+        self.unit = "" if indent is None else (" " * indent if isinstance(indent, int) else indent)
+        self.newline = "" if indent is None else "\n"
+        self.close = self.newline + "]"
+        separators = options.get("separators")
+        self.separator = separators[0] if separators else (", " if indent is None else ",")
+        self.batch = []
+        self.size = 0
+        self.step = 16
+
+    def append(self, item):
+        if _heavy(item):
+            # A single observation can have thousands of source rows. Let
+            # the ordinary document encoder split those nested lists too.
+            self.flush()
+            self.stream.write(("[" if not self.size else self.separator) + self.newline + self.unit)
+            for piece in json_pieces(item, **self.options):
+                self.stream.write(piece.replace("\n", "\n" + self.unit) if self.unit else piece)
+            self.size += 1
+            return
+        self.batch.append(item)
+        self.size += 1
+        if len(self.batch) >= self.step:
+            self.flush()
+
+    def __len__(self):
+        return self.size
+
+    def flush(self):
+        if not self.batch:
+            return
+        text = json.dumps(self.batch, **self.options)
+        self.stream.write("[" if self.size == len(self.batch) else self.separator)
+        self.stream.write(text[1:-len(self.close)])
+        self.batch.clear()
+        self.step = _batch_step(self.step, len(text))
+
+    def pieces(self):
+        self.flush()
+        if not self.size:
+            yield "[]"
+            return
+        self.stream.seek(0)
+        while chunk := self.stream.read(1 << 18):
+            yield chunk
+        yield self.close
 
 
 def _heavy(value) -> bool:
@@ -152,7 +229,8 @@ def _heavy(value) -> bool:
     if len(value) <= JSON_CHUNK_ELEMENTS:
         for child in value.values():
             child_kind = type(child)
-            if (child_kind is dict or child_kind is list) and len(child) > JSON_CHUNK_ELEMENTS:
+            if child_kind is _Spool or ((child_kind is dict or child_kind is list)
+                                       and len(child) > JSON_CHUNK_ELEMENTS):
                 return all(type(key) is str for key in value)
         return False
     return all(type(key) is str for key in value)
@@ -190,6 +268,9 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
                 first = False
                 yield from pieces(child, depth + 1)
             yield close + "}"
+        elif isinstance(value, _Spool):
+            for chunk in value.pieces():
+                yield reindent(chunk, depth)
         elif isinstance(value, list) and _heavy(value):
             yield "[" + inner
             first, batch, step = True, [], 64
@@ -198,10 +279,7 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
                 nonlocal first, batch, step
                 text = json.dumps(batch, **options)
                 batch = []
-                if len(text) > JSON_BATCH_CEILING:
-                    step = max(1, step // 2)
-                elif len(text) < JSON_BATCH_FLOOR:
-                    step = min(4096, step * 2)
+                step = _batch_step(step, len(text))
                 # Strip "[" + newline + unit and newline + "]", then indent to `depth`.
                 body = reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1],
                                 depth)
