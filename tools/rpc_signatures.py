@@ -60,6 +60,16 @@ HITSCAN = {"Suppression_WaitUntilHitscanEquippableFiredState", "SlowRound_WaitUn
 WEAPON = _state("StateComponent_WaitUntilHitscanEquippableFired")
 STATE = SHOOTER + "EquippableStateMachineComponent"
 CURRENT = ("CurrentState", 4056670932)
+TRAP = SHOOTER + "TrapComponent"
+TRAP_BUILDS = {"11.07", "11.09", "12.01", "12.04", "12.08", "13.01", "13.02",
+               "13.04", "13.05", "13.10", "13.11"}
+TRAPS = {"Trap Component": TRAP_BUILDS, "TrapComp": TRAP_BUILDS | {"11.11", "12.03", "china-13.11"}}
+# Keep transition codes numeric. Code 6 can coincide with actor close
+# without a replicated state write. Do not manufacture a new state row.
+TRAP_CODES = {
+    "TrapComp": {"GameObject_Nox_WallTrap_C": {2, 3, 4, 5}, "GameObject_Pine_Q_SeizeTrap_C": {2, 4, 5, 6}},
+    "Trap Component": {"GameObject_Nox_StealthingTrap_Flash_2_C": {2, 4, 5, 6}},
+}
 RESETS = {
     "Ability State Machine (EquippableStateMachine)", "BoostStateMachine", "CloakStateMachine",
     "EquipStateMachine", "FizzleTimerStateMachine", "Gun_StateMachine", "LaserStateMachine",
@@ -85,7 +95,7 @@ DURATION_TIMERS = {"ActiveTimer", "ContractTimer", "DestroyTimer", "DropGunsTime
 STOP_TIMERS = {"BeforePostRoundTransitionSyncTimer", "ContractTimer", "EndTelegraph",
                "Explosion Timer", "InitialFuseTimer", "RestealthTimer"}
 LEAVES = (DAMAGE_CLASSES.keys() | MAP_CLASSES.keys() | VOICE | RESETS | TIMERS
-          | KILL_ASSIST | DAGGERS | HITSCAN)
+          | KILL_ASSIST | DAGGERS | HITSCAN | TRAPS.keys())
 
 # Statically placed actors have no class path on their actor open. Require
 # their exact level, instance naming convention and measured branch set.
@@ -166,6 +176,8 @@ MAP_NEW = {
     5: Function("MulticastStopClickedLocationsFXCs", 1508343430),
 }
 RESET = Function("ClientResetStateMachine", 248682106)
+TRANSITION = Function("MulticastTransitionToState", 1108685700, TRAP, ((0, "NewState", 1194457553),))
+TRAP_SLOTS = {TRAP: 4, TRAP + CNC: 1, TRANSITION.path: 2}
 EXPIRE = Function("MulticastSetNetExpireTime", 3142790753, TIMER, ((0, "NewNetExpireTime", 1476346269),))
 DURATION = Function("MulticastSetTimerDuration", 223095281, TIMER,
                     ((0, "NewDuration", 4069010149),), optional=(0,))
@@ -255,6 +267,10 @@ def layout(leaf, replay_build):
         return TIMER + CNC, 3, functions
     if leaf in RESETS:
         return STATE + CNC, 1, {0: RESET}
+    if leaf in TRAPS:
+        if build not in TRAPS[leaf]:
+            raise WireError("unvalidated_build")
+        return TRAP + CNC, 1, {0: TRANSITION}
     if build in ("12.10", "12.11", "13.00"):
         raise WireError("unvalidated_build")
     if leaf in DAMAGE_CLASSES:

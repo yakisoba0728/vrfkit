@@ -58,7 +58,7 @@ def schema_for(export):
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
     for path, count in zip(groups["group_path"].to_pylist(), groups["declared_slots"].to_pylist()):
-        if path.endswith(sig.CNC):
+        if path.endswith(sig.CNC) or path in sig.TRAP_SLOTS:
             slots[path].add(count)
     return Schema.read(manifest, slots)
 
@@ -119,6 +119,12 @@ def observation(row, ordinal, schema, registry, actors, states=()):
             if not cls or (leaf in ACTOR_CLASSES and cls.rsplit(".", 1)[-1] not in ACTOR_CLASSES[leaf]):
                 raise WireError("actor_class")
         call = decode(leaf, raw, row["bit_count"], schema, registry)
+        if leaf in sig.TRAPS:
+            codes = sig.TRAP_CODES[leaf].get(cls.rsplit(".", 1)[-1])
+            if not codes:
+                raise WireError("actor_class")
+            if call["parameters"][0]["value"] not in codes:
+                raise WireError("trap_state")
         if leaf in sig.RESETS:
             record["state_observation"] = _reset_state(states, row, ordinal, schema, registry)
         record.update(status="decoded", call=call)

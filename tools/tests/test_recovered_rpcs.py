@@ -539,3 +539,69 @@ class LevelTests(TempDirTestCase):
                                  "class_path": [None, None, "Unexpected", None]}), src / "actors.parquet")
         result = extractor.extract(src, root / "conflicting")
         self.assertEqual(result["functions"], {"RoundBeginBroadcast": 1})
+
+
+TRAP = SHOOTER + "TrapComponent"
+TRANSITION = "MulticastTransitionToState"
+TRAP_CACHE = TRAP + "_ClassNetCache"
+TRAP_PARAMS = TRAP + ":" + TRANSITION
+TRAP_DECL = {TRAP: {2: ("AuthCurrentState", 419838340)}, TRAP_CACHE: {0: (TRANSITION, 1108685700)},
+             TRAP_PARAMS: {0: ("NewState", 1194457553)}}
+TRAP_SLOTS = {TRAP: {4}, TRAP_CACHE: {1}, TRAP_PARAMS: {2}}
+
+
+def transition(state, width=3):
+    return command(0, 1, body((0, BitWriter().write(state, width))))
+
+
+class TrapTests(TempDirTestCase):
+    def test_transition_width_and_independent_state_declarations(self):
+        for alias in ("TrapComp", "Trap Component"):
+            result = read(alias, transition(5), TRAP_DECL, TRAP_SLOTS)
+            self.assertEqual((result["function"], result["body_bit_count"]), (TRANSITION, 28))
+            self.assertEqual(result["parameters"], [
+                {"name": "NewState", "handle": 0, "compatible_checksum": 1194457553,
+                 "value": 5, "bit_offset": 26, "bit_count": 3}])
+            for group in TRAP_DECL:
+                h, = TRAP_DECL[group]
+                changed = {**TRAP_DECL, group: {h: (TRAP_DECL[group][h][0], 1)}}
+                with self.assertRaisesRegex(WireError, "declaration_mismatch"):
+                    read(alias, transition(4), changed, TRAP_SLOTS)
+                for sizes in (set(), TRAP_SLOTS[group] | {7}):
+                    with self.assertRaisesRegex(WireError, "slot_count_conflict"):
+                        read(alias, transition(4), TRAP_DECL, {**TRAP_SLOTS, group: sizes})
+            for broken in (transition(2, 2), transition(4, 4), transition(0), transition(1),
+                           transition(7), command(0, 1, body()), command(1, 1, body())):
+                with self.assertRaises(WireError):
+                    read(alias, broken, TRAP_DECL, TRAP_SLOTS)
+            with self.assertRaisesRegex(WireError, "unvalidated_build"):
+                read(alias, transition(4), TRAP_DECL, TRAP_SLOTS, build=EARLY)
+        with self.assertRaisesRegex(WireError, "unvalidated_build"):
+            read("Trap Component", transition(4), TRAP_DECL, TRAP_SLOTS, build="++Ares-Core+release-12.03")
+
+    def test_transition_rejects_unmeasured_actor_value_and_keeps_raw(self):
+        root = self.tmp()
+        rows = [unresolved("TrapComp", transition(v)) for v in (3, 6, 2)]
+        rows.append(unresolved("Trap Component", transition(4), 42))
+        src = fixture(root, rows, declarations=TRAP_DECL)
+        pq.write_table(pa.table({"actor_net_guid": [22], "event": ["open"],
+                                 "class_path": ["Example.GameObject_Nox_WallTrap_C"]}), src / "actors.parquet")
+        pq.write_table(pa.table({"net_guid": [40, 42], "path": ["TrapComp", "Trap Component"],
+                                 "outer_net_guid": [22, 22]}), src / "net_guids.parquet")
+        pq.write_table(pa.table({"group_path": list(TRAP_SLOTS), "declared_slots": [4, 1, 2]}),
+                       src / "checkpoint_export_groups.parquet")
+        result = extractor.extract(src, root / "out")
+        self.assertEqual(result["functions"], {TRANSITION: 2})
+        self.assertEqual(result["rejection_reasons"], {"actor_class": 1, "trap_state": 1})
+        records = calls(root / "out")
+        self.assertEqual([r["raw_bits_hex"] for r in records], [row["raw_bits"].hex() for row in rows])
+        self.assertEqual([r["call"]["parameters"][0]["value"] if r["call"] else None for r in records],
+                         [3, None, 2, None])
+        for alias, actor, good, bad in (
+                ("TrapComp", "GameObject_Pine_Q_SeizeTrap_C", 6, 3),
+                ("Trap Component", "GameObject_Nox_StealthingTrap_Flash_2_C", 6, 3)):
+            for code, status in ((good, "decoded"), (bad, "trap_state")):
+                row = unresolved(alias, transition(code))
+                record = extractor.observation(row, 2, rpc.Schema(BUILD, TRAP_DECL, TRAP_SLOTS),
+                                               {40: (alias, 22)}, {22: actor})
+                self.assertEqual(record["status"], status)

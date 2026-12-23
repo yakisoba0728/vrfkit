@@ -133,6 +133,11 @@ def _value(leaf, name, bits, nested, registry):
         return _reference(bits, False)
     if name == "VictimCharacter":
         return _reference(bits, False)
+    if name == "NewState":
+        value = bits.read(3)
+        if value not in (2, 3, 4, 5, 6):
+            raise WireError("trap_state")
+        return value
     if name == "NewPhase":
         value = bits.read(8)
         if value not in (2, 3, 4, 5, 6):
@@ -222,6 +227,10 @@ def decode(leaf, raw, width, schema, registry):
         raise WireError("level_slots_missing")
     if observed is not None and observed != {slots}:
         raise WireError("slot_count_conflict")
+    if leaf in sig.TRAPS:
+        schema.require(sig.TRAP, 2, "AuthCurrentState", 419838340)
+        if any(schema.checkpoint_slots.get(p) != {n} for p, n in sig.TRAP_SLOTS.items()):
+            raise WireError("slot_count_conflict")
     bits = ExactBits(raw, width)
     # ClassNetCache clamps a single declared slot to a two-value range.
     handle = bits.serialize_int(max(slots, 2))
