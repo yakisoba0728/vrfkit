@@ -7,12 +7,13 @@ carry rows without interpreting game semantics. See docs/JSONL.md.
 from __future__ import annotations
 
 import argparse
-from itertools import chain
+from binascii import hexlify
 import json
 import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -20,8 +21,12 @@ import pyarrow.parquet as pq
 import atomic_io
 
 DEFAULT_BATCH_SIZE = 8_192
-#: Row lines joined into one write.
+#: Rows encoded into one Arrow buffer even on a larger user-selected batch.
 WRITE_BLOCK_ROWS = 2_048
+#: A joined block can exceed a 32-bit offset even when each input fits.
+_TEXT = pa.large_string()
+_EMPTY = pa.scalar("", type=_TEXT)
+_QUOTE = pa.scalar('"', type=_TEXT)
 #: Strict JSON, UTF-8: one encoder for the whole file, not one per `json.dumps`.
 _ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 FORMAT = "vrfkit.parquet-jsonl"
@@ -122,135 +127,98 @@ def selected_fields(schema: pa.Schema, columns: list[str] | None) -> list[pa.Fie
     return fields
 
 
-def encoded_value(value, encoding: str, *, row: int, column: str):
-    """Keep null distinct from empty bytes and fail without printing values."""
-    if value is None:
-        return None
-    if encoding == "hex":
-        return value.hex()
-    if encoding == "json_number_finite" and not math.isfinite(value):
-        raise ValueError(f"non-finite number at row {row}, column {column}")
-    return value
+def check_finite(batch: pa.RecordBatch, names, encodings, first_row: int) -> None:
+    """Find the first bad value in row-major order, including on a tie."""
+    first = None
+    for index, encoding in enumerate(encodings):
+        if encoding != "json_number_finite":
+            continue
+        column = batch.column(index)
+        if pa.types.is_dictionary(column.type):
+            # An unreferenced non-finite dictionary entry is not a table value.
+            column = column.dictionary_decode()
+        try:
+            offset = pc.index(pc.is_finite(column), False).as_py()
+        except pa.ArrowNotImplementedError:
+            # Some Arrow versions have no half-float predicate.
+            offset = next((i for i, x in enumerate(column.to_pylist())
+                           if x is not None and not math.isfinite(x)), -1)
+        if offset >= 0 and (first is None or offset < first[0]):
+            first = offset, names[index]
+    if first is not None:
+        offset, name = first
+        raise ValueError(f"non-finite number at row {first_row + offset}, column {name}")
 
 
-def write_line(handle, document: dict) -> None:
-    """Always strict JSON, UTF-8, one logical record per line."""
-    handle.write((_ENCODER.encode(document) + "\n").encode("utf-8"))
+def _offsets(column: pa.Array) -> np.ndarray:
+    """The offsets for just this view of a variable-width byte array."""
+    dtype = np.int64 if column.type in (pa.large_binary(), _TEXT) else np.int32
+    return np.frombuffer(column.buffers()[1], dtype=dtype, count=len(column) + 1,
+                         offset=column.offset * np.dtype(dtype).itemsize)
 
 
-def all_finite(column: pa.Array) -> bool:
-    """True only when no value of a floating column is NaN or infinite. A type
-    Arrow cannot test answers False, which sends the batch to the per-cell check."""
-    try:
-        return bool(pc.all(pc.is_finite(column)).as_py() is not False)
-    except pa.ArrowNotImplementedError:
-        return False
+def _hex_tokens(column: pa.Array) -> pa.Array:
+    """Hex-encode the whole data span once. Every byte becomes two ASCII bytes."""
+    if pa.types.is_fixed_size_binary(column.type):
+        width = column.type.byte_width
+        start = column.offset * width
+        stop = start + len(column) * width
+        offsets = np.arange(len(column) + 1, dtype=np.int64) * (2 * width)
+    else:
+        offsets = _offsets(column).astype(np.int64)
+        start, stop = int(offsets[0]), int(offsets[-1])
+        offsets -= start
+        offsets *= 2
+    data = hexlify(memoryview(column.buffers()[-1])[start:stop])
+    # is_valid() also rebases the bitmap when the slice starts mid-byte.
+    validity = column.is_valid().buffers()[1] if column.null_count else None
+    digits = pa.Array.from_buffers(_TEXT, len(column),
+                                   [validity, pa.py_buffer(offsets), pa.py_buffer(data)])
+    return pc.binary_join_element_wise(_QUOTE, digits, _QUOTE, _EMPTY)
 
 
-def column_values(column: pa.Array) -> list:
-    """`column.to_pylist()`, a dictionary column's strings looked up once per
-    distinct value instead of materialised once per row (1.2 us a row)."""
-    if not pa.types.is_dictionary(column.type):
-        return column.to_pylist()
-    values = column.dictionary.to_pylist()
-    values.append(None)
-    indices = column.indices
-    if indices.null_count:
-        indices = pc.fill_null(pc.cast(indices, pa.int64()), len(values) - 1)
-    return list(map(values.__getitem__, indices.to_pylist()))
-
-
-def scalar_fragment(value, encoding: str) -> str:
-    """One cell's strict JSON text, matching `_ENCODER.encode(encoded_value(...))`."""
-    if value is None:
-        return "null"
-    if encoding == "json_string":
-        return _ENCODER.encode(value)
-    if encoding == "hex":
-        return '"' + value.hex() + '"'
+def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
+    """JSON scalar tokens. The final join supplies the literal null for missing cells."""
+    if pa.types.is_dictionary(column.type):
+        # A Parquet dictionary can span many batches. Only escape values
+        # actually used here, once per distinct index in this block.
+        used = column.indices.dictionary_encode()
+        tokens = column_fragments(column.dictionary.take(used.dictionary), encoding)
+        return tokens.take(used.indices)
+    if encoding in ("json_integer", "json_boolean"):
+        return pc.cast(column, _TEXT)
     if encoding == "json_number_finite":
-        return repr(value)
-    if encoding == "json_boolean":
-        return "true" if value else "false"
-    if encoding == "json_integer":
-        return str(value)
+        # Arrow's float spelling differs from Python's. Deduplicate quantized
+        # moves by bits, keeping -0.0 distinct, then widen as to_pylist does.
+        bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[column.type.bit_width]
+        used = column.view(bits).dictionary_encode()
+        values = used.dictionary.view(column.type).to_numpy(zero_copy_only=False)
+        return pa.array(list(map(repr, values.tolist())), type=_TEXT).take(used.indices)
+    if encoding == "hex":
+        return _hex_tokens(column)
+    if encoding == "json_string":
+        return pa.array([None if v is None else _ENCODER.encode(v)
+                         for v in column.to_pylist()], type=_TEXT)
     if encoding == "json_null":
-        return "null"
+        return pa.nulls(len(column), type=_TEXT)
     raise ValueError(f"unsupported encoding: {encoding}")
 
 
-def column_fragments(column: pa.Array, encoding: str) -> list[str]:
-    """One pre-encoded JSON value per row; dictionary entries are encoded once
-    per distinct value rather than once per row."""
-    if pa.types.is_dictionary(column.type):
-        values = column.dictionary.to_pylist()
-        fragments = [scalar_fragment(value, encoding) for value in values]
-        indices = column.indices
-        if indices.null_count:
-            fragments.append("null")
-            indices = pc.fill_null(pc.cast(indices, pa.int64()), len(fragments) - 1)
-        return list(map(fragments.__getitem__, indices.to_pylist()))
-    values = column.to_pylist()
-    if column.null_count == 0:
-        if encoding == "json_string":
-            return [_ENCODER.encode(value) for value in values]
-        if encoding == "hex":
-            return ['"' + value.hex() + '"' for value in values]
-        if encoding == "json_number_finite":
-            return [repr(value) for value in values]
-        if encoding == "json_boolean":
-            return ["true" if value else "false" for value in values]
-        if encoding == "json_integer":
-            return list(map(str, values))
-        if encoding == "json_null":
-            return ["null"] * len(values)
-    return [scalar_fragment(value, encoding) for value in values]
-
-
-def batch_fragments(batch: pa.RecordBatch, names, encodings, *, first_row: int):
-    """Per-column pre-encoded JSON fragments, or None when a floating column
-    needs the per-cell finite check."""
-    for index, encoding in enumerate(encodings):
-        if encoding == "json_number_finite" and not all_finite(batch.column(index)):
-            return None
-    return [
-        column_fragments(batch.column(index), encoding)
-        for index, encoding in enumerate(encodings)
-    ]
-
-
-def batch_columns(batch: pa.RecordBatch, names, encodings, *, first_row: int) -> list:
-    """One Python list per column, `encoded_value` applied. A batch whose
-    floating columns are all finite skips the per-cell test; any other batch is
-    checked cell by cell, so the first non-finite value in row-major order is
-    named exactly."""
-    columns = []
-    for index, (name, encoding) in enumerate(zip(names, encodings)):
-        column = batch.column(index)
-        if encoding == "json_number_finite" and not all_finite(column):
-            return slow_columns(batch, names, encodings, first_row)
-        values = column_values(column)
-        if encoding == "hex":
-            values = [None if value is None else value.hex() for value in values]
-        columns.append(values)
-    return columns
-
-
-def slow_columns(batch: pa.RecordBatch, names, encodings, first_row: int) -> list:
-    """`batch_columns` by `encoded_value` on every cell, row by row."""
-    raw = [column_values(batch.column(index)) for index in range(len(names))]
-    out = [[] for _ in names]
-    for offset in range(batch.num_rows):
-        for slot, (name, column, encoding) in enumerate(zip(names, raw, encodings)):
-            out[slot].append(encoded_value(column[offset], encoding,
-                                           row=first_row + offset, column=name))
-    return out
+def write_block(handle, batch, prefixes, encodings, suffix) -> None:
+    """Join rows directly in Arrow and write the contiguous UTF-8 data once."""
+    parts = []
+    for prefix, column, encoding in zip(prefixes, batch.columns, encodings, strict=True):
+        parts.extend((prefix, column_fragments(column, encoding)))
+    lines = pc.binary_join_element_wise(*parts, suffix, _EMPTY, null_handling="replace",
+                                        null_replacement="null")
+    offsets = _offsets(lines)
+    handle.write(memoryview(lines.buffers()[2])[offsets[0]:offsets[-1]])
 
 
 def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                  columns: list[str] | None = None,
                  batch_size: int = DEFAULT_BATCH_SIZE) -> dict:
-    """Publish selected rows atomically; retain only one Arrow batch and row.
+    """Publish selected rows atomically; retain one Arrow batch and encoded block.
 
     The batch size bounds row counts, not bytes or Parquet decoder metadata.
     Unsupported types or non-finite floating values fail without replacing a
@@ -278,43 +246,25 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         rows = 0
         encode = _ENCODER.encode
         prefixes = [
-            ('{"type":"row","values":{' if index == 0 else ",")
-            + encode(name) + ":"
+            pa.scalar(('{"type":"row","values":{' if index == 0 else ",")
+                      + encode(name) + ":", type=_TEXT)
             for index, name in enumerate(names)
         ]
-        suffix = "}}"
+        suffix = pa.scalar("}}\n", type=_TEXT)
 
         def write(handle):
             nonlocal rows
-            write_line(handle, header)
+            handle.write((encode(header) + "\n").encode("utf-8"))
             for batch in parquet.iter_batches(batch_size=batch_size, columns=names,
                                               use_threads=False):
                 # Arrow column projection can include a name prefix. Verify
                 # the exact selected flat schema rather than exporting extras.
                 if batch.schema.names != names:
                     raise ValueError("Parquet batch columns differ from the selected schema")
-                # One to_pylist() per column replaces a scalar object per cell;
-                # the batch is already bounded by batch_size rows.
-                fragments = batch_fragments(batch, names, encodings, first_row=rows)
-                buffered = []
-                if fragments is None:
-                    columns_py = batch_columns(batch, names, encodings, first_row=rows)
-                    for values in zip(*columns_py):
-                        buffered.append(encode({"type": "row", "values": dict(zip(names, values))}))
-                        if len(buffered) == WRITE_BLOCK_ROWS:
-                            handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
-                            buffered.clear()
-                    del columns_py
-                else:
-                    for values in zip(*fragments):
-                        buffered.append(
-                            "".join(chain.from_iterable(zip(prefixes, values))) + suffix)
-                        if len(buffered) == WRITE_BLOCK_ROWS:
-                            handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
-                            buffered.clear()
-                    del fragments
-                if buffered:
-                    handle.write(("\n".join(buffered) + "\n").encode("utf-8"))
+                check_finite(batch, names, encodings, rows)
+                for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
+                    write_block(handle, batch.slice(start, WRITE_BLOCK_ROWS),
+                                prefixes, encodings, suffix)
                 rows += batch.num_rows
                 del batch
             if rows != expected_rows:
