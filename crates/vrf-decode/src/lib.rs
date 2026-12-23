@@ -29,7 +29,8 @@
 //! | `structs` | The three named struct blobs, one module each |
 //! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
-//! | `fastarray` | FastArray custom-delta framing, with no in-tree caller |
+//! | `fastarray` | FastArray custom-delta framing |
+//! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //!
 //! # Feature flags
 //!
@@ -54,10 +55,10 @@ mod types;
 
 pub mod cnc;
 
-/// Numeric FastArray headers, item IDs and raw property windows. No in-tree
-/// caller: `tools/extract_fastarray_observations.py` reads the same grammar in
-/// Python, kept in step (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
+/// Numeric FastArray headers, item IDs and raw property windows.
 pub mod fastarray;
+
+pub mod gameplay_effects;
 
 #[cfg(feature = "array")]
 mod array;

@@ -111,7 +111,7 @@ class ArrayBits(Bits):
     PACKED_UNTERMINATED = "unterminated IntPacked"
 
 
-def fastarray_header(bits: Bits):
+def fastarray_header(bits: Bits, *, max_items: int | None = None):
     """(array key, base key, deleted item IDs, changed item count) after the
     FastArray support bit; the rest of `bits` holds the changed items."""
     if bits.read(1) != 1:
@@ -119,6 +119,8 @@ def fastarray_header(bits: Bits):
     array_key, base_key, deletes, changed = [bits.i32() for _ in range(4)]
     if min(deletes, changed) < 0:
         raise WireError("negative_count")
+    if max_items is not None and max(deletes, changed) > max_items:
+        raise WireError("item_count")
     # A deleted ID is 32 bits; a changed item at least 32 + 8.
     if deletes * 32 + changed * 40 > bits.remaining():
         raise WireError("count_bounds")

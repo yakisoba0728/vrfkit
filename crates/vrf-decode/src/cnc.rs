@@ -118,13 +118,10 @@ pub fn decode_cnc_payload(
     (!rpcs.is_empty()).then_some(rpcs)
 }
 
-/// The inner structure of an `AbilitiesAndBuffsComponent` ClassNetCache RPC
-/// payload (the framing is [`decode_cnc_payload`]'s): a flag bit (always 1),
-/// little-endian `u32` words and a sub-32-bit trailing residual. Bit slicing,
-/// not a semantic decoder: no word position has an established meaning
-/// (`docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md`), and
-/// `tools/extract_fastarray_observations.py` reads the same payload as
-/// custom-delta FastArray framing.
+/// Legacy bit slices of an `AbilitiesAndBuffsComponent` ClassNetCache body.
+/// This accepts arbitrary bit patterns. For a verified handle-1 body use
+/// [`crate::fastarray`] for numeric windows or [`crate::gameplay_effects`] for
+/// the complete measured item schema.
 #[derive(Debug, Clone)]
 pub struct AbilitiesActivation {
     /// The leading flag bit, `1` on every observed payload.
@@ -138,7 +135,8 @@ pub struct AbilitiesActivation {
 }
 
 impl AbilitiesActivation {
-    /// The first two raw words, when present; not a known key or identity.
+    /// First two raw words. In a verified handle-1 FastArray these hold the
+    /// signed array and base replication keys. This method checks only length.
     #[must_use]
     pub fn key_pair(&self) -> Option<(u32, u32)> {
         Some((*self.words.first()?, *self.words.get(1)?))

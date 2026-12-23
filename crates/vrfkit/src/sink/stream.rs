@@ -250,14 +250,12 @@ fn movement_record(mv: vrf_movement::MovementMove, time_ms: u32, packet_id: u32)
 /// manifest `players` array (see `PlayerIdentity`).
 pub(super) const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
 
-/// The ClassNetCache function count for `AbilitiesAndBuffsComponent`, whose
-/// `_ClassNetCache` group no VALORANT replay declares: the minimum fc that walks
-/// all 9,274 payloads of a reference replay as one handle-1 RPC (every fc in
-/// 34-65 gives handle 1 the same 6-bit width). One constant, not a per-payload
-/// search: smaller fc values also walk simple payloads, with garbage handles.
-/// A clean walk proves neither the width nor the group (the inner FastArray
-/// framing is the stronger evidence: `tools/extract_fastarray_observations.py`),
-/// so consumers keep the raw parent and validate the inner structure.
+/// Legacy framing for the unresolved instance name `AbilitiesAndBuffsComponent`.
+/// The minimum count that framed all 9,274 reference bodies as handle 1 was 34.
+/// Each count from 34 through 65 gives that handle the same six bits, including
+/// the 37 declared slots of AresAbilitySystemComponent_ClassNetCache. Keep
+/// the original parent and framing. The opt-in gameplay-effect decoder checks
+/// the inner FastArray independently (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
 const ABILITIES_AND_BUFFS_FC: u32 = 34;
 
 impl ExportSink<'_> {
