@@ -49,6 +49,23 @@ def earlier():
 
 
 class HistoryTests(unittest.TestCase):
+    def test_null_growth_preserves_prior_membership_but_cannot_fill_a_hole(self):
+        ledger = History(f.reader(f.TRANSITION))
+        ledger.observe(12, f.code(0, build=f.TRANSITION) | clock(12))
+        put(ledger, 13, f.STATE, 26, 20, f.guid(120))
+        put(ledger, 14, f.BASE, 14, 120, f.refs(15, [20] + [0] * 9))
+        put(ledger, 15, f.BASE, 14, 124, f.refs(15, [24] + [0] * 9))
+        put(ledger, 16, f.BASE, 17, 120, f.guid(300))
+        put(ledger, 17, f.BOMB, 52, 100, f.refs(53, [120, 124]))
+        for i in (18, 19):
+            row = put(ledger, i, f.BASE, 14, 120, f.refs(15, [0], start=10))
+            self.assertEqual(row["status"], "decoded")
+            player = ledger.player(20, clock(20), 20)
+            self.assertEqual(player["basis"], "roster")
+            self.assertEqual(player["membership_row_ordinal"], 14)
+        put(ledger, 21, f.BASE, 14, 120, f.refs(15, [0], start=12))
+        self.assertEqual(ledger.player(20, clock(22), 22)["basis"], "unresolved")
+
     def test_reciprocal_evidence_and_roles_across_a_switch(self):
         h = modern()
         put(h, 30, f.BASE, 20, 120, f.number(1))

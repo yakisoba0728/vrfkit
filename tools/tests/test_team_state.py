@@ -163,6 +163,26 @@ class TeamTests(unittest.TestCase):
                     with self.assertRaises(WireError):
                         eng.decode(row | {"bit_count": row["bit_count"] - 1})
 
+    def test_transition_has_null_writes_past_the_tenth_team_slot(self):
+        def team(payload, build=TRANSITION):
+            return reader(build).decode(cell(BASE, 14, 120, payload, build=build))
+
+        for i in (10, 11, 12):
+            payload = refs(15, [0], start=i)
+            self.assertEqual(team(payload), {"length": i + 1, "items": [{"index": i, "PlayerState": 0}]})
+            for bad in (refs(15, [20], start=i), refs(15, [0, 0], start=i-1), (payload[0]-1, payload[1])):
+                with self.assertRaises(WireError):
+                    team(bad)
+            with self.assertRaises(WireError):
+                team(payload, NEW)
+        with self.assertRaises(WireError):
+            team(refs(15, [0], start=13))
+        # An explicit earlier index at the same length is a different shape.
+        width, raw = refs(15, [0], start=11)
+        with self.assertRaises(WireError):
+            team((width, packed(13) + raw[1:]))
+        self.assertEqual(team(refs(15, [20], start=9))["length"], 10)
+
     def test_only_declared_canonical_windows(self):
         item = blob(60, [(1, [(1, guid(302)), (3, role(2))])])
         old = reader(OLD)

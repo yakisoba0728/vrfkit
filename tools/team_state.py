@@ -110,7 +110,13 @@ class Decoder:
             capacity, count, fields = parse_array(row["raw_bits"], row["bit_count"], set(known), canonical=True)
         except InputError as exc:
             raise WireError("team_array") from exc
-        valid_size = 1 <= capacity <= 10 if name == "TeamPlayerStates" else capacity == 2
+        if name == "TeamPlayerStates":
+            # In 13.02 the roster can grow past ten slots. Only the
+            # last slot was written in these updates, always a null GUID.
+            valid_size = 1 <= capacity <= 10 or (
+                self.build == TRANSITION and 11 <= capacity <= 13 and fields == [(capacity - 1, 15, 8, b"\0")])
+        else:
+            valid_size = capacity == 2
         if row["value_i64"] is not None or not valid_size or not count:
             raise WireError("team_size")
         items = {}
