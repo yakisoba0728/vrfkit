@@ -136,11 +136,11 @@ def _leaf(bits, handle):
     return bits.take_bytes(width), width
 
 
-def pairs(kind, raw, width, text, *, head, limit):
+def pairs(kind, raw, width, text, *, head, limit, allow_empty=False):
     """A complete list of (tag index, value) with adjacent tag and value slots."""
     bits = ExactBits(raw, width)
     n = bits.packed()
-    if not 1 <= n <= limit:
+    if n > limit or (not n and not allow_empty):
         raise WireError("effect_values_size")
     data_pairs = []
     for i in range(n):

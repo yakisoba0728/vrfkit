@@ -47,7 +47,7 @@ class Actors:
         return found
 
 
-def checkpoint_registries(export, scopes):
+def checkpoint_registries(export, scopes, *, include_static=False):
     """Load selected snapshots, retaining global actor row ordinals."""
     guids = {i: {} for i in scopes}
     if not scopes:
@@ -71,7 +71,7 @@ def checkpoint_registries(export, scopes):
         rows[pair[1]["checkpoint_index"]].append(pair)
     actors = {}
     for i, entries in rows.items():
-        actors[i] = Actors(r for _, r in entries)
+        actors[i] = Actors((r for _, r in entries), include_static=include_static)
         for opening in actors[i].opens.values():
             opening["physical_row_ordinal"] = entries[opening["physical_row_ordinal"]][0]
     return guids, actors
