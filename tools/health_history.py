@@ -129,3 +129,55 @@ class Sections:
     def sweeps(self):
         for group in sorted(self.groups, key=lambda s: s.rows[0]):
             yield group.describe()
+
+
+def _rate(change, elapsed):
+    return change / elapsed if elapsed is not None and elapsed > 0 else None
+
+
+def _source(call):
+    values = call["parameters"]
+    function = call["function"]
+    if function == CHANGE:
+        if values["Character"] == call["actor_net_guid"] and values["Character"]:
+            return function, values["Character"], values["RespawnNumber"]
+        return None
+    sender = (values.get("EventInstigator"), values.get("EventInstigatorPawn"),
+              values.get("HealCauser", values.get("DecayCauser")))
+    return (function, *sender) if all(sender) else None
+
+
+class Intervals:
+    """Compare adjacent observations of the same leading section and source.
+
+    The current delta and the difference of reported balances need not agree.
+    Keep the elapsed clocks even when a rate would entail division by zero.
+    """
+    def __init__(self):
+        self.latest = {}
+
+    def observe(self, call, transform_time, balances):
+        if not balances:
+            return None
+        first = balances[0]
+        section = first["section_net_guid"]
+        source = _source(call)
+        if not source or not section or first["repeated_reference"]:
+            return None
+        key = call["actor_net_guid"], call["object_net_guid"], section
+        i, net = call["first_row_ordinal"], call["parameters"].get("NetTimestamp")
+        prior = self.latest.get(key)
+        self.latest[key] = (i, source, transform_time, net)
+        prev = first["previous"]
+        if not prior or not prev or prior[:2] != (prev["first_row_ordinal"], source):
+            return None
+        _, _, before, prev_net = prior
+        elapsed = call["time_ms"] - prev["time_ms"]
+        world = transform_time - before if transform_time is not None and before is not None else None
+        ticks = net - prev_net if net is not None and prev_net is not None else None
+        change = first["change_for_comparison"]
+        return {"first_row_ordinal": i, "previous_row_ordinal": prior[0], "section_net_guid": section,
+                "change_for_comparison": change, "balance_difference": first["life_result"] - prev["life_result"],
+                "replay_ms": elapsed, "transform_seconds": world, "net_seconds": ticks,
+                "per_replay_second": _rate(change, elapsed / 1000), "per_transform_second": _rate(change, world),
+                "per_net_second": _rate(change, ticks)}
