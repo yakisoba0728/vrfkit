@@ -759,6 +759,107 @@ fn round_results_keep_each_element_and_its_team_entries() {
 }
 
 #[test]
+fn swiftplay_canonical_bomb_game_state_rows_are_matched() {
+    let swiftplay = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
+Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
+    let at = Where {
+        packet: 26_601,
+        channel: 43,
+        actor: 268,
+        object: None,
+    };
+    let rows: Vec<_> = round_result_rows(at)
+        .into_iter()
+        .map(|mut row| {
+            row.group_path = swiftplay.into();
+            row
+        })
+        .collect();
+    assert_eq!(round_result_events(&rows).items.len(), 2);
+    let economy: Vec<_> = [
+        ("TeamEconomy[0].LoadoutValue", 4_000),
+        ("TeamEconomy[0].AverageLoadoutValue", 800),
+    ]
+    .into_iter()
+    .map(|(name, value)| int_row(at, swiftplay, name, value))
+    .collect();
+    assert_eq!(team_economy_events(&economy).items.len(), 1);
+}
+
+#[test]
+fn a_parent_row_after_children_ends_the_invocation_even_with_disjoint_members() {
+    let at = Where {
+        packet: 28_377,
+        channel: 21,
+        actor: 150,
+        object: None,
+    };
+    let rows = vec![
+        int_row(at, OWNER_INFO, "RoundInfos[0].RoundNumber", 0),
+        row(at, OWNER_INFO, "RoundInfos", 0, FieldValue::None),
+        int_row(at, OWNER_INFO, "RoundInfos[0].StartOfRoundMoney", 800),
+        row(at, OWNER_INFO, "RoundInfos", 0, FieldValue::None),
+    ];
+    let found = round_info_events(&rows);
+    assert_eq!(found.items.len(), 2);
+    assert_eq!(found.items[0].round_number, Some(0));
+    assert_eq!(found.items[0].start_of_round_money, None);
+    assert_eq!(found.items[1].start_of_round_money, Some(800));
+    assert_eq!(found.items[1].round_number, None);
+}
+
+#[test]
+fn unknown_nested_members_do_not_create_empty_array_elements() {
+    let rows = vec![row(
+        DAMAGE_AT,
+        DAMAGE,
+        "MulticastNotifyDamage_Point.LifeChangeEvents[0].FutureMember",
+        8,
+        FieldValue::I64(1),
+    )];
+    let found = damage_events(&rows);
+    assert_eq!(found.items.len(), 1);
+    assert!(found.items[0].life_changes.is_empty());
+    let rows = vec![row(
+        DAMAGE_AT,
+        BOMB_STATE,
+        "RoundResults[0].TeamResults[0].FutureMember",
+        8,
+        FieldValue::I64(1),
+    )];
+    let found = round_result_events(&rows);
+    assert_eq!(found.items.len(), 1);
+    assert!(found.items[0].teams.is_empty());
+}
+
+#[test]
+fn an_unrelated_row_of_the_same_group_ends_the_frame() {
+    let rows = vec![
+        row(
+            DAMAGE_AT,
+            DAMAGE,
+            "MulticastNotifyDamage_Point.DamageTaken",
+            32,
+            FieldValue::F64(30.0),
+        ),
+        row(DAMAGE_AT, DAMAGE, "SomeOtherField", 8, FieldValue::I64(1)),
+        row(
+            DAMAGE_AT,
+            DAMAGE,
+            "MulticastNotifyDamage_Point.DamageDealt",
+            32,
+            FieldValue::F64(25.0),
+        ),
+    ];
+    let found = damage_events(&rows);
+    assert_eq!(found.items.len(), 2);
+    assert_eq!(found.items[0].damage_taken, Some(30.0));
+    assert_eq!(found.items[0].damage_dealt, None);
+    assert_eq!(found.items[1].damage_taken, None);
+    assert_eq!(found.items[1].damage_dealt, Some(25.0));
+}
+
+#[test]
 fn team_economy_round_infos_and_kills_read_their_own_members() {
     let team = Where {
         packet: 10,
