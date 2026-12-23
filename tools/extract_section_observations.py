@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections, functools, itertools, json, math, re, struct
 from contextlib import closing
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +46,7 @@ SHIFTED_DAMAGE_BUILDS = (
     "++Ares-Core+release-china-13.11",
 )
 COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
+_coordinate = itemgetter(*COORDINATE_COLUMNS)
 FIELDS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle", "field_name", "compatible_checksum", "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
 HEALTH_SECTION_PATH = "HealthDamageSection"
@@ -177,7 +179,13 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
     errors = []
     for ordinal, r in rows:
         name = r.get("field_name") or ""
-        if tuple(r.get(k) for k in COORDINATE_COLUMNS) != key:
+        try:
+            coordinate = _coordinate(r)
+        except KeyError:
+            # Direct callers may omit a nullable column. Missing still
+            # compares as None, and a disagreement still rejects the row.
+            coordinate = tuple(r.get(k) for k in COORDINATE_COLUMNS)
+        if coordinate != key:
             errors.append({"source_row": ordinal, "error": "row coordinate differs from group"})
         if r.get("group_path") != OUTER_GROUP or r.get("handle") != handle: errors.append({"source_row": ordinal, "error": "foreign route scope"})
         if not exact_outer:
@@ -350,7 +358,7 @@ def _grouped_rows(rows, ordered):
         segments = collections.Counter()
         for ordinal, row in window:
             route = route_name(row.get("field_name"))
-            key = tuple(row[name] for name in COORDINATE_COLUMNS)
+            key = _coordinate(row)
             group = groups.setdefault((route, key), [])
             if not group or group[-1][0] + 1 != ordinal:
                 segments[(route, key)] += 1

@@ -280,10 +280,21 @@ class SectionObservationTests(support.TempDirTestCase):
         self.assertEqual(result["section_state"]["error"], "children are not contiguous immediately before parent")
 
     def test_changed_coordinates_do_not_authorize_state(self):
+        for name in tool.COORDINATE_COLUMNS:
+            with self.subTest(name=name):
+                data = fixture()
+                data[1][2][1][name] = 999
+                result = parse_fixture(data)
+                self.assertIn({"source_row": 2, "error": "row coordinate differs from group"},
+                              result["schema_errors"])
+                self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
         data = fixture()
-        data[1][2][1]["object_net_guid"] = 999
-        result = parse_fixture(data)
-        self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+        del data[1][2][1]["object_net_guid"]
+        self.assertFalse(parse_fixture(data)["section_state"]["eligible_for_state_comparison"])
+        for _, row in data[1]:
+            if "object_net_guid" in row:
+                row["object_net_guid"] = None
+        self.assertTrue(parse_fixture(data)["section_state"]["eligible_for_state_comparison"])
 
     def test_unknown_and_known_nonhealth_and_ambiguous_health(self):
         data = fixture()
