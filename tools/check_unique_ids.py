@@ -2,6 +2,8 @@
 
 Read a vrfkit --checkpoints export. Report counts only, separately for the
 main stream and snapshots. Every selected UniqueId contributes one result.
+Observers must agree with their own Subject and be absent from the player
+list. Observer counts are a subset of the totals.
 Use checkpoint_index to distinguish snapshots with repeated checkpoint IDs.
 The source retains all raw windows. Keep the export and all decoded IDs private.
 """
@@ -29,6 +31,9 @@ BUILDS = frozenset(f"++Ares-Core+release-{suffix}" for suffix in (
     "13.08", "13.09", "13.10", "13.11", "china-13.11",
 ))
 FIELDS = {"UniqueId": (20, 1496955607), "Subject": (23, 739601100)}
+OBSERVER = "/Game/GameModes/Common/BaseObserverPlayerState.BaseObserverPlayerState_C"
+OBSERVER_BUILDS = frozenset({"++Ares-Core+release-13.04"})
+GROUPS = (*PLAYER_STATE_GROUPS, OBSERVER)
 SHAPE = re.compile(rb"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
@@ -83,7 +88,7 @@ def _check_stream(path, checkpoint, declarations, players, build):
                "compatible_checksum", "raw_bits", "bit_count", "value_str"]
     if checkpoint:
         columns.append("checkpoint_index")
-    groups, names = pa.array(PLAYER_STATE_GROUPS), pa.array(list(FIELDS))
+    groups, names = pa.array(GROUPS), pa.array(list(FIELDS))
 
     def mask(batch):
         match = pc.is_in(text(batch, "group_path"), value_set=groups)
@@ -105,12 +110,16 @@ def _check_stream(path, checkpoint, declarations, players, build):
                 value = None
             subjects[key].append(value)
     reasons = Counter()
-    decoded = other = 0
+    decoded = other = observer_checked = observer_verified = 0
+    listed = {value for subjects_ in players.values() for value in subjects_}
     for key, row in ids:
-        index, actor, _ = key
+        index, actor, group = key
+        observer_checked += group == OBSERVER
         try:
             if build not in BUILDS:
                 raise WireError("unvalidated_build")
+            if group == OBSERVER and build not in OBSERVER_BUILDS:
+                raise WireError("unvalidated_observer_build")
             if checkpoint and index is None:
                 raise WireError("missing_checkpoint_index")
             _identity(row, declarations)
@@ -121,17 +130,22 @@ def _check_stream(path, checkpoint, declarations, players, build):
                 raise WireError("missing_or_ambiguous_subject")
             if account != subjects[key][0]:
                 raise WireError("subject_mismatch")
-            if players.get(actor) != [account]:
+            if group == OBSERVER:
+                if actor in players or account in listed:
+                    raise WireError("observer_in_players")
+                observer_verified += 1
+            elif players.get(actor) != [account]:
                 raise WireError("manifest_mismatch")
         except WireError as error:
             reasons[str(error)] += 1
     return {"checked": len(ids), "decoded": decoded, "verified": len(ids) - sum(reasons.values()),
+            "observer_checked": observer_checked, "observer_verified": observer_verified,
             "other_state_matches": other, "reasons": reasons}
 
 
 def check(export):
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
-    declared = read_declarations(export, manifest, PLAYER_STATE_GROUPS)
+    declared = read_declarations(export, manifest, GROUPS)
     players = defaultdict(list)
     for row in manifest["players"]:
         players[row["actor_net_guid"]].append(row["subject"])

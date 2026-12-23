@@ -14,6 +14,7 @@ from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 
 BUILD = "++Ares-Core+release-11.06"
 GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+OBSERVER = "/Game/GameModes/Common/BaseObserverPlayerState.BaseObserverPlayerState_C"
 ONE, TWO = ["-".join(c * n for n in (8, 4, 4, 4, 12)) for c in ("a", "2")]
 
 
@@ -58,19 +59,25 @@ class WireTests(unittest.TestCase):
 
 
 class CheckTests(TempDirTestCase):
-    def fixture(self, main, snapshot, *, conflict=False):
+    def fixture(self, main, snapshot, *, conflict=False, observer=False):
         root = self.tmp()
         decl = [dict(handle=h, name=n, compatible_checksum=c)
                 for h, n, c in [(20, "UniqueId", 1496955607), (23, "Subject", 739601100)]]
         doc = dict(replay_build=BUILD, players=[dict(actor_net_guid=8, subject=ONE),
                                                dict(actor_net_guid=10, subject=TWO)],
                    net_field_export_groups=[dict(path=GROUP, fields=decl)])
+        if observer:
+            doc["net_field_export_groups"].append(dict(path=OBSERVER, fields=decl))
+            doc["replay_build"] = "++Ares-Core+release-13.04"
         (root / "manifest.json").write_text(json.dumps(doc))
         groups = [dict(checkpoint_index=i, ordinal=2, path_name_index=9, group_path=GROUP, declared_slots=220)
                   for i in (4, 5)]
         fields = [dict(checkpoint_index=i, group_ordinal=2, path_name_index=9, handle=f["handle"],
                        rendered_name=f["name"], compatible_checksum=f["compatible_checksum"])
                   for i in (4, 5) for f in decl]
+        if observer:
+            groups += [dict(g, ordinal=3, path_name_index=10, group_path=OBSERVER) for g in groups]
+            fields += [dict(f, group_ordinal=3, path_name_index=10) for f in fields]
         if conflict:
             fields[0]["compatible_checksum"] += 1
         for name, rows, schema in (("fields", main, FIELD_SCHEMA),
@@ -79,6 +86,27 @@ class CheckTests(TempDirTestCase):
                                    ("checkpoint_export_fields", fields, None)):
             pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / f"{name}.parquet")
         return root
+
+    def test_observers_match_their_own_subject_and_remain_outside_the_player_list(self):
+        other = ONE.replace("a", "c")
+        obs = [dict(r, group_path=OBSERVER) for r in pair(12, other, other)]
+        src = self.fixture(pair() + obs, obs, observer=True)
+        status, printed, error = run_cli(checker.main, "--export-dir", src)
+        self.assertEqual(status, 0)
+        self.assertNotIn(other, printed + error)
+        for stream, total in (("fields", 2), ("checkpoint_fields", 1)):
+            counts = json.loads(printed)[stream]
+            self.assertEqual((counts["checked"], counts["verified"]), (total, total))
+            self.assertEqual((counts["observer_checked"], counts["observer_verified"]), (1, 1))
+        for altered, reason in (([dict(r, actor_net_guid=8) for r in obs], "observer_in_players"),
+                                ([dict(r, group_path=OBSERVER) for r in pair(12)], "observer_in_players"),
+                                ([obs[0], dict(obs[1], group_path=GROUP)], "missing_or_ambiguous_subject"),
+                                ([obs[0], dict(obs[1], value_str=ONE)], "subject_mismatch")):
+            report = checker.check(self.fixture(altered, [], observer=True))["fields"]
+            self.assertEqual(report["reasons"], {reason: 1})
+            self.assertEqual(report["observer_verified"], 0)
+        report = checker.check(self.fixture(obs, []))["fields"]
+        self.assertEqual(report["reasons"], {"unvalidated_observer_build": 1})
 
     def test_counts_only_even_when_the_decoded_identities_disagree(self):
         for bad in (False, True):
