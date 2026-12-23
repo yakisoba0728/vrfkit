@@ -568,15 +568,29 @@ impl NetGuidCache {
         self.replaced_export_groups
     }
 
-    /// Release the GUID and lookup indexes once the schema is only read for
-    /// the manifest: keeps [`Self::groups`] and the declaration counters,
-    /// drops every path-to-group and NetGUID-to-path table. A cache whose
-    /// export rows are already written needs nothing else.
-    pub fn release_lookup_tables(&mut self) {
+    /// Drop the path-to-group lookup indexes while keeping the declared
+    /// groups, GUID map and counters. Bumps [`Self::schema_generation`], since
+    /// every group-path lookup now misses.
+    pub fn release_group_lookup_tables(&mut self) {
         self.by_path = FxHashMap::default();
         self.by_index = FxHashMap::default();
         self.by_leaf = FxHashMap::default();
+        self.schema_generation = self.schema_generation.wrapping_add(1);
+    }
+
+    /// Drop the NetGUID-to-path table while keeping groups and counters. Bumps
+    /// [`Self::guid_mutate_generation`], since every GUID lookup now misses.
+    pub fn release_guid_lookup_tables(&mut self) {
         self.guids = FxHashMap::default();
+        self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
+    }
+
+    /// Release every lookup index once the schema is only read for the
+    /// manifest: keeps [`Self::groups`] and the declaration counters, drops
+    /// every path-to-group and NetGUID-to-path table.
+    pub fn release_lookup_tables(&mut self) {
+        self.release_group_lookup_tables();
+        self.release_guid_lookup_tables();
     }
 
     /// Field exports that overwrote a populated handle with another name.
@@ -844,6 +858,28 @@ mod tests {
         assert_eq!(entries[1].net_guid, 17);
         assert_eq!(entries[1].path.as_ref(), "FiringState");
         assert_eq!(entries[1].outer_net_guid, Some(11));
+    }
+
+    #[test]
+    fn releasing_lookup_tables_bumps_the_matching_generations() {
+        let mut cache = NetGuidCache::new();
+        cache
+            .declare_export_group("/Game/Test.Test_C".into(), 1, 4)
+            .unwrap();
+        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        let schema = cache.schema_generation();
+        let mutate = cache.guid_mutate_generation();
+
+        cache.release_group_lookup_tables();
+        assert!(cache.get_group_by_path("/Game/Test.Test_C").is_none());
+        assert_eq!(cache.get_path_by_guid(17), Some("/Game/Test.Test_C"));
+        assert_ne!(cache.schema_generation(), schema);
+        assert_eq!(cache.guid_mutate_generation(), mutate);
+
+        cache.release_guid_lookup_tables();
+        assert!(cache.get_path_by_guid(17).is_none());
+        assert_eq!(cache.group_count(), 1);
+        assert_ne!(cache.guid_mutate_generation(), mutate);
     }
 
     #[test]

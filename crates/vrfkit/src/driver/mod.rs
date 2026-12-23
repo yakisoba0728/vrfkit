@@ -260,6 +260,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
                 &mut totals.partial_bits,
             )?;
             let mut summary = pass.into_summary();
+            summary.cache.release_group_lookup_tables();
 
             // Joined before the elapsed time is taken and any file size is read,
             // so both files are complete and both results are checked.
@@ -275,7 +276,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
             net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
             net_guid_writer.finish()?;
-            summary.cache.release_lookup_tables();
+            summary.cache.release_guid_lookup_tables();
             summary
         }};
     }
