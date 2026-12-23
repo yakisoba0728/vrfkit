@@ -267,7 +267,9 @@ impl ExportSink<'_> {
         let time_ms = self.time_ms;
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
-        let result = if self.records.capture_movement_provenance {
+        let result = if !self.retain_fields_and_movement {
+            vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
+        } else if self.records.capture_movement_provenance {
             // A negative wire packet ID has no u32 identity: the source is
             // absent, never a wrapped plausible packet number.
             let source = self.current_movement_context.and_then(|context| {
@@ -1510,6 +1512,36 @@ mod tests {
             .extend_bits(&array)
             .int_packed(0);
         rpc
+    }
+
+    #[test]
+    fn stats_only_movement_counts_partial_and_complete_rpcs_without_materializing_rows() {
+        let mut totals = Vec::new();
+        for retain in [true, false] {
+            let mut rig = movement_test_rig();
+            let mut sink = rig.sink();
+            sink.retain_fields_and_movement = retain;
+            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+            for (count, fail) in [(2, false), (3, true)] {
+                let bits = movement_rpc_fixture(count, fail);
+                sink.on_rpc(
+                    0,
+                    bits.len() as u32,
+                    BitReader::with_bit_len(&pack(&bits), bits.len() as u64).unwrap(),
+                );
+            }
+            assert_eq!(sink.stats.movement_rpc_errors, 1);
+            assert_eq!(sink.stats.fields_emitted, 2);
+            if retain {
+                assert_eq!(sink.records.movement.len(), 4);
+                assert_eq!(sink.records.fields.len(), 2);
+            } else {
+                assert_eq!(sink.records.movement.capacity(), 0);
+                assert_eq!(sink.records.fields.capacity(), 0);
+            }
+            totals.push(sink.stats.counters());
+        }
+        assert_eq!(totals[0], totals[1]);
     }
 
     #[test]
