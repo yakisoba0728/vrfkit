@@ -24,9 +24,9 @@ pub enum Window {
     /// `_cnc_h1`, `__vrfkit_chained_cnc_h1__` or the whole named
     /// `ActiveGameplayEffects` body. Do not feed it RPC parameter fragments.
     Body,
-    /// The component's `__vrfkit_unparsed_rep_layout_tail__`, including the
-    /// ClassNetCache handle and width prefix.
-    RepLayoutTail,
+    /// Includes the ClassNetCache handle and width prefix. Used for a
+    /// preserved RepLayout tail and the wall trap's whole unresolved block.
+    ClassNetCache,
 }
 
 /// One complete, ordered update. A checkpoint represents its own snapshot.
@@ -119,7 +119,7 @@ pub fn decode(payload: &[u8], bit_count: u32, window: Window) -> Result<Delta, E
         return Err(Error::Window);
     }
     let mut r = BitReader::with_bit_len(payload, bit_count.into())?;
-    if window == Window::RepLayoutTail {
+    if window == Window::ClassNetCache {
         if r.read_serialized_int(CNC_SLOTS)? != 1 {
             return Err(Error::Window);
         }

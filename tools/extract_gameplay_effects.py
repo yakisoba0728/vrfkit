@@ -24,14 +24,20 @@ from wire_bits import WireError, iter_selected, read_parquet, text
 
 BARE = "AbilitiesAndBuffsComponent"
 SYSTEM = "AresAbilitySystem"
+TRAP = "AbilitySystemComp"
+TRAP_CLASS = "/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C"
 ATTRIBUTES = "/Script/ShooterGame.AresAttributeSet"
 TAIL = "__vrfkit_unparsed_rep_layout_tail__"
+UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
 ROUTES = {
     (BARE, "_cnc_h1"): "cnc_h1",
     (COMPONENT, "__vrfkit_chained_cnc_h1__"): "chained_cnc_h1",
     (COMPONENT, TAIL): "rep_layout_tail",
     (CNC, ACTIVE[0]): "named",
+    (TRAP, UNRESOLVED): "trap_cnc",
+    (TRAP, TAIL): "trap_tail",
 }
+WRAPPED = {"rep_layout_tail": 0, "trap_cnc": 0xffffffff, "trap_tail": 0}
 STREAMS = ("fields", "checkpoint_fields")
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           *(f"{prefix}{table}.parquet" for prefix in ("", "checkpoint_")
@@ -54,6 +60,9 @@ ACCEPTED = {
     ("fields", "chained_cnc_h1"): _ALL,
     ("fields", "rep_layout_tail"): _COMMON,
     ("fields", "named"): _COMMON,
+    ("fields", "trap_cnc"): _builds("11.07", "11.09", "12.01", "12.04", "12.08", "13.01",
+                                   "13.02", "13.04", "13.05", "13.10", "13.11"),
+    ("fields", "trap_tail"): _builds("13.05"),
     ("checkpoint_fields", "chained_cnc_h1"): _ALL,
     ("checkpoint_fields", "rep_layout_tail"): _builds("12.05", "13.01", "13.02", "13.04",
                                                      "13.05", "13.10", "13.11", "china-13.11"),
@@ -163,14 +172,18 @@ def observation(row, ordinal, stream, build, schema, guids, actors):
             raise WireError("unvalidated_stream")
         if build not in accepted:
             raise WireError("unvalidated_build")
-        if row["handle"] != (0 if route == "rep_layout_tail" else 1) or row["compatible_checksum"] is not None:
+        if row["handle"] != WRAPPED.get(route, 1) or row["compatible_checksum"] is not None:
             raise WireError("route_identity")
         expected = BARE if route in ("cnc_h1", "chained_cnc_h1") else SYSTEM
+        if row["group_path"] == TRAP:
+            if record["target_class"] != TRAP_CLASS:
+                raise WireError("trap_actor")
+            expected = TRAP
         if guids.get(row["object_net_guid"]) != (expected, row["actor_net_guid"]):
             raise WireError("component_identity")
         if schema is None:
             raise WireError("missing_or_conflicting_schema")
-        delta = decode(raw, row["bit_count"], schema, tail=route == "rep_layout_tail")
+        delta = decode(raw, row["bit_count"], schema, wrapped=route in WRAPPED)
         for item in delta["changed_items"]:
             item["definition_path"] = guids.get(item["definition_net_guid"], (None,))[0]
             for attr in item["modified_attributes"]:

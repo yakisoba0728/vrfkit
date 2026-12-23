@@ -96,7 +96,7 @@ def tail(data, handle=1):
 
 
 def read(bits, *, wrapped=False, schema=SCHEMA):
-    return gas.decode(*bits.to_bytes(), schema, tail=wrapped)
+    return gas.decode(*bits.to_bytes(), schema, wrapped=wrapped)
 
 
 class DecoderTests(unittest.TestCase):
@@ -193,7 +193,7 @@ class DecoderTests(unittest.TestCase):
             raw, n = bits.to_bytes()
             for m in (0, 1, 128, n - 8, n - 1):
                 with self.assertRaises(WireError):
-                    gas.decode(raw[:(m + 7) // 8], m, SCHEMA, tail=wrapped)
+                    gas.decode(raw[:(m + 7) // 8], m, SCHEMA, wrapped=wrapped)
             with self.assertRaises(WireError):
                 read(bits.write(0, 1), wrapped=wrapped)
         with self.assertRaisesRegex(WireError, "cnc_handle"):
@@ -217,7 +217,8 @@ def chained(bits, time=10):
     return row(GROUP, "__vrfkit_chained_cnc_h1__", 1, bits, 30, time)
 
 
-def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpoint=False):
+def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpoint=False,
+             target="ExampleCharacter"):
     src = root / "source"
     src.mkdir()
     declared = [
@@ -250,9 +251,11 @@ def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_
             scope = {"checkpoint_index": i} if cp else {}
             for guid, name, outer in ((30, "AbilitiesAndBuffsComponent", 20),
                                       (32, "AresAbilitySystem", 22 if wrong_outer else 20),
+                                      (34, "AbilitySystemComp", 20),
                                       (321, f"Definition{i}", 333), (333, "ExampleClass", None)):
                 guids.append(dict(**scope, net_guid=guid, path=name, outer_net_guid=outer))
             actors.append(dict(**scope, event="open", actor_net_guid=80, class_path=f"Source{i}"))
+            actors.append(dict(**scope, event="open", actor_net_guid=20, class_path=target))
         prefix = "checkpoint_" if cp else ""
         table(prefix + "net_guids", guids)
         table(prefix + "actors", actors)
@@ -264,6 +267,30 @@ def records(out, name):
 
 
 class ExportTests(TempDirTestCase):
+    def test_wall_trap_whole_cnc_and_tail_require_the_specific_actor_and_envelope(self):
+        cls = "/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C"
+        for target in (cls, "Unrelated"):
+            root = self.tmp()
+            rows = [row("AbilitySystemComp", "__vrfkit_unresolved_class_net_cache_payload__",
+                        0xffffffff, tail(body()), 34, 10),
+                    row("AbilitySystemComp", "__vrfkit_unparsed_rep_layout_tail__",
+                        0, tail(body(3, 2, [], (7,))), 34, 11)]
+            rows.extend([dict(rows[0], object_net_guid=32), dict(rows[1], handle=1),
+                         row("AbilitySystemComp", "__vrfkit_unresolved_class_net_cache_payload__",
+                             0xffffffff, tail(body(), 2), 34, 13)])
+            source = generate(root, rows, build="++Ares-Core+release-13.05", target=target)
+            receipt = extract.extract(source, root / "out")
+            self.assertEqual(receipt["counts"]["windows"], 5)
+            result = records(root / "out", "windows")
+            for record, original in zip(result, rows):
+                self.assertEqual(bytes.fromhex(record["raw_bits_hex"]), original["raw_bits"])
+            if target == cls:
+                self.assertEqual([r["status"] for r in result],
+                                 ["decoded", "decoded", "component_identity", "route_identity", "cnc_handle"])
+                self.assertEqual(receipt["counts"]["deleted_histories"], 1)
+            else:
+                self.assertTrue(all(r["delta"] is None for r in result))
+
     def test_four_main_routes_one_history_per_component_and_two_independent_snapshots(self):
         root = self.tmp()
         first, refresh = body(), body(3, 2, [(7, fields(22.5).items())])

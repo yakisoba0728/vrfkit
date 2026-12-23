@@ -111,7 +111,7 @@ fn read(b: &BitWriter, window: Window) -> Result<Delta, Error> {
 fn both_framings_return_every_value_and_keep_signed_bookkeeping() {
     let b = body(&fields());
     let d = read(&b, Window::Body).unwrap();
-    assert_eq!(read(&tail(1, &b), Window::RepLayoutTail).unwrap(), d);
+    assert_eq!(read(&tail(1, &b), Window::ClassNetCache).unwrap(), d);
     assert_eq!(d.header.array_replication_key, 9);
     assert_eq!(d.header.base_replication_key, 7);
     assert_eq!(d.deleted_replication_ids, [55]);
@@ -280,7 +280,7 @@ fn one_id_cannot_be_updated_twice_or_also_deleted_in_a_window() {
 fn reject_every_truncation_trailer_wrong_handle_and_extra_frame() {
     let b = body(&fields());
     let t = tail(1, &b);
-    for (bits, window) in [(&b, Window::Body), (&t, Window::RepLayoutTail)] {
+    for (bits, window) in [(&b, Window::Body), (&t, Window::ClassNetCache)] {
         let (mut data, full) = bits.finish();
         for n in 0..full {
             let cut = &data[..(n as usize).div_ceil(8)];
@@ -292,10 +292,10 @@ fn reject_every_truncation_trailer_wrong_handle_and_extra_frame() {
         more.push(false);
         assert!(read(&more, window).is_err());
     }
-    assert!(read(&tail(0, &b), Window::RepLayoutTail).is_err());
+    assert!(read(&tail(0, &b), Window::ClassNetCache).is_err());
     let mut more = t.clone();
     more.extend_bits(&t);
-    assert!(read(&more, Window::RepLayoutTail).is_err());
+    assert!(read(&more, Window::ClassNetCache).is_err());
     let mut unsupported = b.clone();
     unsupported[0] = false;
     assert!(read(&unsupported, Window::Body).is_err());

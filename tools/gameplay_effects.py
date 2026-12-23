@@ -178,11 +178,11 @@ def _item(bits, schema):
     return result
 
 
-def decode(raw: bytes, bit_count: int, schema: Schema, *, tail: bool) -> dict:
+def decode(raw: bytes, bit_count: int, schema: Schema, *, wrapped: bool) -> dict:
     """One exact update or a WireError. No per-item checksum bit, no suffix."""
     schema.check()
     bits = _Reader(raw, bit_count)
-    if tail:
+    if wrapped:
         if bits.serialize_int(schema.slots) != 1:
             raise WireError("cnc_handle")
         if bits.packed() != bits.remaining():
