@@ -1731,6 +1731,59 @@ class RawSourcedFieldTests(unittest.TestCase):
         self.assertEqual(run(rows).tally["raw_blobs_unavailable"], 3)
 
 
+class RpcArrayChildTests(unittest.TestCase):
+    """Decoded RPC array child rows never become flat payload keys: the parent
+    parameter's blob carries them, for every expanded RPC array route."""
+
+    GROUP = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache"
+
+    def test_every_rpc_array_child_row_is_dropped(self):
+        for rpc, param in (
+            ("SoundTheAlarm", "SpottedCharactersOnDeath[0].SpottedCharacter"),
+            ("SoundTheAlarm", "SpottedCharactersOnDeath[0].CharacterPosition"),
+            ("MulticastRespondToValidMapClick", "WorldLocation[0].WorldLocation"),
+            ("MulticastSetPath", "NetworkedProjectilePath[0].Location"),
+        ):
+            with self.subTest(rpc=rpc, param=param):
+                self.assertIsNone(bundle._normalize_rpc_param(rpc, param, 7, False))
+
+    def test_sound_the_alarm_children_keep_only_the_parent_blob(self):
+        common = {"time_ms": 20, "packet_id": 2, "actor": 7,
+                  "channel_index": 1, "group_path": self.GROUP, "handle": 4}
+        raw = bytes.fromhex("0202162077241840")
+        rows = [
+            {**common,
+             "field_name": "SoundTheAlarm.SpottedCharactersOnDeath[0].SpottedCharacter",
+             "bit_count": 16, "value_i64": 700},
+            {**common,
+             "field_name": "SoundTheAlarm.SpottedCharactersOnDeath[0].CharacterPosition",
+             "bit_count": 192, "value_str": "(1,2,3)"},
+            {**common, "field_name": "SoundTheAlarm.SpottedCharactersOnDeath",
+             "bit_count": 64, "raw_bits": raw},
+        ]
+        result = run(rows)
+        (event,) = result.events("rpc_received")
+        self.assertEqual(event["payload"], {
+            "SpottedCharactersOnDeath": {
+                "BitCount": 64,
+                "Data": base64.b64encode(raw).decode("ascii"),
+            },
+        })
+        self.assertEqual(result.tally["raw_blobs_unavailable"], 0)
+
+    def test_children_without_the_parent_blob_are_counted(self):
+        row = {
+            "time_ms": 20, "packet_id": 2, "actor": 7, "channel_index": 1,
+            "group_path": self.GROUP, "handle": 4,
+            "field_name": "SoundTheAlarm.SpottedCharactersOnDeath[0].SpottedCharacter",
+            "bit_count": 16, "value_i64": 700,
+        }
+        result = run([row])
+        (event,) = result.events("rpc_received")
+        self.assertIsNone(event["payload"])
+        self.assertEqual(result.tally["raw_blobs_unavailable"], 1)
+
+
 class DamagedBoneTests(unittest.TestCase):
     """A decoded DamagedBone passes through; an undecoded one is null and
     counted, never rendered from the bytes."""

@@ -223,9 +223,9 @@ class _Tally(dict):
             "movement rows written with a non-finite value (spelled "
             "Infinity/NaN; strict JSON parsers reject the line)",
         "raw_blobs_unavailable":
-            "wire blobs a consumer decodes itself (RoundInfos, damage "
-            "LifeChangeEvents, shot effect arrays) that could not be built: "
-            "the row had no raw bits, or only its decoded members arrived",
+            "wire blobs a consumer decodes itself (RoundInfos, RPC array "
+            "parameters, shot effect arrays) that could not be built: the row "
+            "had no raw bits, or only its decoded members arrived",
         "damaged_bone_undecoded":
             "DamagedBone values the parser could not decode (published as "
             "null, never guessed from the raw bytes)",
@@ -1203,14 +1203,11 @@ def _rpc_param_pair(rpc_name: str, param: str, value, is_raw: bool,
     """Rename/reshape one RPC parameter to the reference format as
     ``(name, value)``; None drops it.
 
-    Only the damage RPCs are reshaped. Members of `LifeChangeEvents[]` and
-    `LifeChangeBySection[]` are dropped: the parent blob carries them, and a
-    member arriving without it is counted by `_build_rpc_events`.
+    Decoded array-child rows (`Name[...]`) are dropped for every RPC: the
+    parent parameter's blob carries them, and a child arriving without its blob
+    is counted by `_rpc_events`. Only the damage RPCs are reshaped.
     """
-    if "[" in param and param.split("[", 1)[0] in (
-        "LifeChangeEvents",
-        "LifeChangeBySection",
-    ):
+    if "[" in param:
         return None
     if rpc_name not in DAMAGE_RPC_NAMES:
         return param, value
@@ -2086,6 +2083,17 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
     payload = {}
     effect_blobs = None  # shot array parameter -> _EffectBlob
     blob_state = None  # {raw-sourced parameter: blob built?}
+    # Every decoded array child expects its parent parameter's blob. Pre-scan
+    # lazily (allocating blob_state only when a bracketed child is present) so
+    # a parent row before or after its children marks the same state.
+    for ri in row_indices:
+        fn = col_fn[ri]
+        if fn is not None and "[" in fn:
+            _, dot, param = fn.partition(".")
+            if dot and "[" in param:
+                if blob_state is None:
+                    blob_state = {}
+                blob_state.setdefault(param.split("[", 1)[0], False)
     for ri in row_indices:
         fn = col_fn[ri]
         if fn is None:
@@ -2140,11 +2148,12 @@ def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
                     # A decoded member, dropped by `_normalize_rpc_param`
                     # because the blob carries it: the blob is expected.
                     blob_state.setdefault(member_of, False)
+        if blob_state is not None and param in blob_state and is_raw and isinstance(value, dict):
+            blob_state[param] = True
         if value is None and not is_raw:
             continue
         if rpc_name not in DAMAGE_RPC_NAMES:
-            if "[" in param and param.split("[", 1)[0] in (
-                    "LifeChangeEvents", "LifeChangeBySection"):
+            if "[" in param:
                 param_out = None
             else:
                 param_out = (param, value)
