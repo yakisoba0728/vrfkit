@@ -20,6 +20,7 @@ import pyarrow.compute as pc
 from atomic_io import sha256_file as sha, staged_output
 from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import decode
+from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
 from wire_bits import Bits, WireError, iter_selected, read_parquet, text
 
@@ -233,8 +234,23 @@ def write(export, stage):
     tags = Counter(dict.fromkeys(("0", "1", "3", "4", "8", "10"), 0))
     reasons, state_errors, associations, slots, buttons = (Counter() for _ in range(5))
     out = stage / "actions.ndjson"
-    with out.open("w", encoding="utf-8", newline="\n") as handle:
-        for record in observations(export, manifest, counts, state_errors):
+    batches = stage / "release_batches.ndjson"
+    releases = Counter(dict.fromkeys(("batches", "compact", "extended", "calls", "timed", "slots",
+                                      "trailing_slot_zero", "jump", "interaction"), 0))
+    stream = observations(export, manifest, counts, state_errors)
+    with out.open("w", encoding="utf-8", newline="\n") as handle, \
+            batches.open("w", encoding="utf-8", newline="\n") as grouped:
+        for batch, record in annotate(stream, build):
+            if batch is not None:
+                grouped.write(json.dumps(batch, separators=(",", ":"), allow_nan=False) + "\n")
+                releases["batches"] += 1
+                releases[batch["family"]] += 1
+                releases["calls"] += batch["action_count"]
+                releases["timed"] += len(batch["timed_codes"])
+                releases["slots"] += len(batch["slots"])
+                releases["trailing_slot_zero"] += batch["trailing_slot_zero"]
+                releases["jump"] += batch["jump_release"]
+                releases["interaction"] += batch["interaction_release"]
             counts["calls"] += 1
             handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
             value = record["input"]
@@ -261,10 +277,10 @@ def write(export, stage):
         "counts": dict(counts), "tags": tags, "timed_button_code_state": buttons,
         "associations": associations, "slot_observations": slots,
         "rejection_reasons": reasons, "association_errors": state_errors,
-        "actions_sha256": sha(out),
+        "actions_sha256": sha(out), "release_batches_sha256": sha(batches), "release_counts": dict(releases),
         "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
             "extract_input_actions.py", "extract_input_events.py", "input_event.py",
-            "inventory_slots.py", "wire_bits.py")},
+            "inventory_slots.py", "input_releases.py", "wire_bits.py")},
         "scope": "Main-stream captures and preceding state observations. No completed-action counts.",
     }
 
@@ -283,7 +299,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
         print(f"input-actions: {error}", file=sys.stderr)
         return 1
-    for key in ("counts", "tags", "rejection_reasons", "association_errors"):
+    for key in ("counts", "tags", "release_counts", "rejection_reasons", "association_errors"):
         print(json.dumps(receipt[key], sort_keys=True))
     return int(bool(receipt["rejection_reasons"] or receipt["association_errors"]))
 

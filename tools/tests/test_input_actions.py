@@ -304,3 +304,117 @@ class ExtractionTests(TempDirTestCase):
         records = actions(root / "result")
         self.assertEqual(sum(r["player_parameter"] is not None for r in records), 5)
         self.assertEqual(sum(r["data_parameter"] is not None for r in records), 5)
+
+
+def release_list(extended, shifted, *, jump=True, code255=True):
+    # Only the repeated core is required in the timed portion.
+    entries = [timed(k, False, 8.75) for k in range(15) if k not in (2, 6)]
+    slots = list(range(16)) if extended else [0, 1, 4, 5, 8, 9, 10, 14 if shifted else 13]
+    if extended and shifted:
+        slots.append(0)
+    entries.extend(window(1, BitWriter().write(0, 1).write(s, 7).write(0, 3)) for s in slots)
+    if extended and jump:
+        entries.append(window(3, BitWriter().write(0, 2)))
+    if code255:
+        entries.append(window(10, BitWriter().write(255, 9)))
+    return entries
+
+
+def ordered_calls(entries):
+    return [dict(row, packet_id=100 + i) for i, raw in enumerate(entries) for row in call(raw)]
+
+
+class ReleaseTests(TempDirTestCase):
+    def report(self, events, *, shifted=True, edits=None):
+        rows = ordered_calls(events)
+        if edits:
+            edits(rows)
+        root = self.tmp()
+        build = BUILD if shifted else "++Ares-Core+release-13.08"
+        export = generate(root, rows, build)
+        directory = root / "report"
+        receipt = tool.extract(export, directory)
+        batches = [json.loads(s) for s in (directory / "release_batches.ndjson").read_text().splitlines()]
+        records = actions(directory)
+        self.assertEqual([r["data_parameter"]["raw_bits_hex"] for r in records],
+                         [v.hex() for v in events])
+        self.assertEqual(receipt["counts"]["calls"], len(events))
+        self.assertEqual(receipt["release_counts"]["batches"], len(batches))
+        return batches, records
+
+    def test_adjacent_batches_keep_every_window_and_mark_repeated_slot_zero(self):
+        for shifted in (False, True):
+            for jump in (False, True):
+                with self.subTest(shifted=shifted, jump=jump):
+                    a = release_list(False, shifted, code255=False)
+                    b = release_list(True, shifted, jump=jump)
+                    events = [timed(0, True, 8.0), *a, *b, select(3)]
+                    (compact, extended), records = self.report(events, shifted=shifted)
+                    self.assertEqual((compact["family"], compact["first_action_index"]), ("compact", 1))
+                    self.assertEqual(compact["action_count"], len(a))
+                    self.assertEqual(compact["slots"][-1], 14 if shifted else 13)
+                    self.assertEqual(compact["timed_codes"], [k for k in range(15) if k not in (2, 6)])
+                    self.assertFalse(compact["interaction_release"])
+                    self.assertEqual(extended["family"], "extended")
+                    self.assertEqual(extended["action_count"], len(b))
+                    self.assertEqual(extended["first_player_row_ordinal"], (len(a) + 1) * 2)
+                    self.assertEqual(extended["last_data_row_ordinal"], (len(events) - 1) * 2 - 1)
+                    self.assertEqual(extended["slots"], list(range(16)) + ([0] if shifted else []))
+                    self.assertEqual(extended["trailing_slot_zero"], shifted)
+                    self.assertEqual(extended["jump_release"], jump)
+                    self.assertTrue(extended["interaction_release"])
+                    self.assertEqual([r.get("release_batch_index") for r in records],
+                                     [None, *([0] * len(a)), *([1] * len(b)), None])
+                    self.assertEqual(sum(bool(r.get("trailing_slot_zero")) for r in records), int(shifted))
+
+    def test_wrong_branch_boundary_and_ambiguous_suffix_are_not_inferred(self):
+        entries = release_list(True, True)
+        short = release_list(False, True, code255=False)
+        for data, shifted in ((entries, False), (release_list(True, False), True),
+                              (entries[:-1], True), (short, False), (short[:-1], True),
+                              ([timed(k, False, 8.75) for k in range(15)], True)):
+            with self.subTest(size=len(data), shifted=shifted):
+                self.assertEqual(self.report(data, shifted=shifted)[0], [])
+        (compact,), _ = self.report(release_list(False, True))
+        self.assertTrue(compact["interaction_release"])
+
+    def test_mutating_a_mandatory_release_breaks_the_group(self):
+        entries = release_list(True, True)
+        for code in (4, 5, 7, 8, 9, 10, 11, 12, 13):
+            missing = entries.copy()
+            missing.remove(timed(code, False, 8.75))
+            self.assertEqual(self.report(missing)[0], [])
+        for raw in (timed(8, False, 8.5), timed(8, True, 8.75), timed(7, False, 8.75),
+                    select(0), window(1, BitWriter().write(0, 1).write(14, 7).write(1, 3))):
+            data = entries.copy()
+            data[data.index(timed(8, False, 8.75))] = raw
+            self.assertEqual(self.report(data)[0], [])
+
+    def test_coordinates_player_and_physical_gaps_are_checked(self):
+        entries = release_list(False, False)
+        k = entries.index(timed(9, False, 8.75)) * 2
+
+        def different_player(rows):
+            rows[k].update(raw_bits=struct.pack("<i", 300), value_i64=300)
+
+        def change(**values):
+            def apply(rows):
+                rows[k].update(values)
+                rows[k + 1].update(values)
+            return apply
+
+        def gap(rows):
+            rows.insert(k, {**rows[k], "field_name": "Unrelated"})
+
+        for edit in (different_player, gap, change(channel_index=9), change(actor_net_guid=2),
+                     change(packet_id=1000), change(time_ms=99)):
+            self.assertEqual(self.report(entries, shifted=False, edits=edit)[0], [])
+
+    def test_incomplete_capture_coordinates_cannot_confirm_a_batch(self):
+        events = release_list(False, True)
+        for field in ("time_ms", "packet_id", "actor_net_guid", "channel_index"):
+            def remove_coordinate(rows):
+                for row_ in rows:
+                    row_[field] = None
+            with self.subTest(field=field):
+                self.assertEqual(self.report(events, edits=remove_coordinate)[0], [])
