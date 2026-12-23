@@ -1,7 +1,7 @@
 """Decode complete main-stream damage calls and their parameter arrays.
 
 Every top-level name, checksum, slot and physical position is checked.
-Children of LifeChangeEvents precede the parent. A missing Base array is
+Children of LifeChangeEvents precede the parent. A missing array is
 different from a transmitted one containing a null ChangedComponent.
 """
 from __future__ import annotations
@@ -42,6 +42,7 @@ TAIL = (
     ("DeathMontageEffectOverrideContext", 2397897524), ("DeathMontageEffectOverrideIsQueued", 2973509700),
 )
 TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
+POST_DEATH = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
 
 
 def grouped(fields):
@@ -69,9 +70,7 @@ def _signature(fn, build, version, params):
     assisters = arrays.members(version)
     slots[start] = arrays.ASSISTS, 785905880
     slots.update(enumerate(TAIL, start + len(assisters) + 2))
-    needed = {name for name, _ in slots.values()} - {arrays.ASSISTS}
-    if fn == DIRECT:
-        needed.remove(arrays.LIFE)
+    needed = {name for name, _ in slots.values()} - {arrays.ASSISTS, arrays.LIFE}
     nested = {life: [(key, checksums[h]) for h, key in members.items()], start: assisters}
     valid = {fn + "." + key: (h, key, crc) for h, (key, crc) in slots.items()
              if params.get(h) == (key, crc)
@@ -149,13 +148,13 @@ class Decoder:
         if (not opening or opening["channel_index"] != first["channel_index"] or not obj
                 or actor % 2 != obj % 2 or owner != actor or label not in ("Damageable", "DamageHandlerComponent")):
             raise WireError("damage_source")
-        return fn
+        return fn, opening["class_path"]
 
     def decode(self, rows):
         if self.build not in BUILDS or self.version in {"12.10", "12.11", "13.00"} or not rows:
             raise WireError("damage_scope")
         start, first = rows[0]
-        fn = self._route(first)
+        fn, path = self._route(first)
         valid, needed, members = self.signatures[fn]
         last, out, children = -1, {}, []
         for offset, (index, r) in enumerate(rows):
@@ -180,4 +179,9 @@ class Decoder:
                 out[key] = _value(r, key)
         if children or not needed <= out.keys():
             raise WireError("damage_missing")
+        # The post-death actor sends both zero-damage Base calls and
+        # Point hits with positive DamageDealt but no damage taken.
+        if arrays.LIFE not in out and (path != POST_DEATH or out["DamageTaken"] != 0
+                                      or out["Character"] != first["actor_net_guid"]):
+            raise WireError("damage_missing_life")
         return out

@@ -21,6 +21,7 @@ OLD, INSTANCE, CLASS, TAGGED, BUILD, LATE = (PREFIX + v for v in (
 TAGS = "NetworkGameplayTagNodeIndex"
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
 PC = "/Game/Characters/Test/Test_PC.Test_PC_C"
+POST = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
 GUN = "/Game/Equippables/Guns/Test/Test.Test_C"
 ROOT = "/Game/Characters/Test/Smoke"
 REG = {82: ("DamageHandlerComponent", 80), 84: ("HealthDamageSection", 80),
@@ -231,18 +232,41 @@ class DamageTests(unittest.TestCase):
                          (-1., 0., 1 / 32767))
 
     def test_two_calls_can_share_all_coordinates_while_arrays_are_optional(self):
-        src = rows() + rows(players=()) + rows(fn=DIRECT, players=(), life=False)
+        src = rows() + rows(players=()) + rows(fn=DIRECT, players=())
         reader = wire.Decoder(BUILD, decl(), REG, Actors(actors()))
         groups = list(wire.grouped(list(enumerate(src))))
         self.assertEqual(len(groups), 3)
         a, b, c = [reader.decode(group) for group in groups]
         self.assertEqual(len(a["AssistsList"]), 2)
         self.assertNotIn("AssistsList", b)
-        self.assertNotIn("LifeChangeEvents", c)
+        self.assertIn("LifeChangeEvents", c)
         self.assertNotIn("AssistsList", c)
         self.assertEqual(c["DamageOrigin"], a["DamageOrigin"])
         with self.assertRaises(WireError):
             reader.decode(groups[0][:-1] + groups[1])
+
+    def test_post_death_actor_can_receive_zero_without_a_life_array(self):
+        events = actors()
+        events[3]["class_path"] = POST
+        for fn in (DIRECT, POINT):
+            src = rows(fn=fn, life=False, players=())
+            if fn == POINT:
+                put(src, "bDamageKilledTarget", (b"\0", 1))
+                put(src, "bAliveAfterDamage", (b"\1", 1))
+            else:
+                put(src, "DamageDealt", (bytes(4), 32))
+            with self.assertRaises(WireError):
+                decode(src, events=events)
+            put(src, "DamageTaken", (bytes(4), 32))
+            result = decode(src, events=events)
+            self.assertNotIn("LifeChangeEvents", result)
+            self.assertEqual(result["DamageTaken"], 0.)
+            self.assertEqual(result["DamageDealt"], 150. if fn == POINT else 0.)
+            with self.assertRaises(WireError):
+                decode(src)
+            put(src, "Character", (packed(0), 8))
+            with self.assertRaises(WireError):
+                decode(src, events=events)
 
     def test_typed_geometry_and_child_values_must_agree(self):
         for name, column, value in (
