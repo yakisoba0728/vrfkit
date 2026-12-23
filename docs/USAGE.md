@@ -325,26 +325,29 @@ The `export` summary (`=== Export complete ===` and below) goes to **stderr**
 `--json` is given. Redirect `2>` to capture an export summary.
 
 ```
-  Sink tally:       1298047 fields / 342990 RPCs / 2028 opens / 1799 closes / 608080 content blocks
+  Sink tally:       1298852 fields / 342990 RPCs / 2028 opens / 1799 closes / 608080 content blocks
   Malformed pkts:   0        <- nonzero means framing is broken
   Struct blobs:     207 decoded / 0 failed
-  Route children:   563 player info / 8527 rewards / 4100 selected / 1386 kills / 1364 active effects / 2670 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 215 visible overrides / 46 using characters / 167 spawned attributes / 232 spotted characters / 727 effect locations
+  Route children:   563 player info / 8527 rewards / 4100 selected / 1386 kills / 1364 active effects / 2670 ignore actors / 0 blinds / 0 projectile path / 176 focus projectiles / 215 visible overrides / 46 using characters / 167 spawned attributes / 232 spotted characters / 727 effect locations / 589 actor list actors / 40 playspace auth playspaces
   VisibleOverrides trailers: 5 empty deltas
+  FocusProjectiles trailers: 4 empty deltas
   EffectLocations trailers: 0 empty deltas
   FocusProjectiles refused: 0 parent updates with a mismatched declaration
+  ActorListActors trailers: 0 empty deltas
+  PlayspaceAuthPlayspaces trailers: 0 empty deltas
+  ActorListActors refused: 0 parent updates with a mismatched declaration
+  PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
   RPC param walks:  113215
   Decode errors:    0        <- nonzero means an overlay type is wrong
 ```
 
 (The lines appear in this order with others between them; `Decode errors`
 belongs to the overlay block printed after the counters. Values are
-`02d4d478`'s, a 13.01 replay, from `tools/baselines/export_02d4d478.json`; its
-FocusProjectiles counts are measured zeros: the route is admitted on 13.01, but
-this replay carries no Clay parent update.)
+`02d4d478`'s, a 13.01 replay, from `tools/baselines/export_02d4d478.json`.)
 
 `Sink tally` counts what the sink wrote (its `fields` equals the
 `fields.parquet` rows); `Route children` counts each measured array route's
-child rows (nine structured routes and the three 0.9.0 property arrays), and
+child rows (sixteen measured routes), and
 `RPC param walks` the walks that `Truncated RPCs` is a share of. `--checkpoints`
 prints the same lines as `Checkpoint route children:` and `Checkpoint RPC
 walks:`. `FocusProjectiles refused` (`Checkpoint FocusProjectiles refused`)
@@ -375,11 +378,11 @@ member and handle.
 #### Reading the `Typed` ratio
 
 ```
-  Typed:            84.1% (properties + RPC parameters)
+  Typed:            84.4% (properties + RPC parameters)
 ```
 
 That figure is `02d4d478`'s, `overlay_decoded_ok / overlay_rows_offered` =
-831,661 / 988,995 (`tools/baselines/export_02d4d478.json`); it moves as overlay
+834,439 / 988,995 (`tools/baselines/export_02d4d478.json`); it moves as overlay
 entries are added, so re-measure before quoting it. The denominator is **every
 row offered** to the overlay, replicated properties and RPC parameters alike,
 two populations with very different coverage (the descriptor set grew up
@@ -395,16 +398,16 @@ Measured on `02d4d478` (48,215,213 bytes):
 
 | File | Rows | Bytes | Notes |
 |---|---|---|---|
-| `fields.parquet` | 1,298,047 | 12,718,280 | |
+| `fields.parquet` | 1,298,852 | 12,735,971 | |
 | `movement.parquet` | 1,844,147 | 19,984,802 | |
 | `actors.parquet` | 3,827 | 76,830 | |
 | `net_guids.parquet` | 16,167 | 114,423 | |
 | `events.parquet` | 195 | 12,455 | |
 | `partials.parquet` | 0 | 2,505 | main-only; with checkpoints: 0 rows, 2,505 bytes |
-| `checkpoint_fields.parquet` | 352,762 | 1,240,582 | requires `--checkpoints` |
+| `checkpoint_fields.parquet` | 353,255 | 1,240,643 | requires `--checkpoints` |
 | `checkpoint_actors.parquet` | 3,014 | 25,848 | requires `--checkpoints` |
 | `checkpoint_net_guids.parquet` | 74,270 | 175,916 | requires `--checkpoints` |
-| `checkpoint_blocks.parquet` | 22,247 | 112,874 | requires `--checkpoints` |
+| `checkpoint_blocks.parquet` | 22,247 | 112,788 | requires `--checkpoints` |
 | `checkpoint_guid_entries.parquet` | 74,270 | 219,662 | requires `--checkpoints` |
 | `checkpoint_export_groups.parquet` | 8,307 | 16,481 | requires `--checkpoints` |
 | `checkpoint_export_fields.parquet` | 49,314 | 106,370 | requires `--checkpoints` |
@@ -723,10 +726,10 @@ Every loss and fallback counter for the run, including the checkpoint pass when
 | `movement_component_streams`, `movement_component_complete`, `movement_component_errors`, `movement_component_empty` | In each `sink` block: native component attempts, complete decodes, failures and complete empty arrays. Attempts must equal complete decodes plus failures; unsupported bodies count as failures and preserve the whole raw RPC alongside any decoded movement prefix. |
 | `movement_component_envelopes`, `movement_component_payload_bytes`, `movement_component_unused_bits` | Valid signed-32-bit native envelopes, their payload bytes and declared unused high bits (outside the logical payload). A valid envelope can still hold an unsupported or malformed body. |
 | `movement_component_input_headers`, `movement_component_discrepancy_headers` | Recognized A3 input headers and optional A4 discrepancy headers; only header-only bodies are decoded. They replace the former tail/trailer counters ([migration](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)). |
-| `route_children_*` | In each `sink` block, one required key per measured array route, present even at zero: `player_information`, `tracked_rewards`, `selected_v2`, `kill_data`, `server_active_effects`, `requested_ignore_actors`, `active_blinds`, `projectile_path`, `focus_projectiles` and, since 0.9.0, `visible_character_overrides`, `auth_using_characters`, `spawned_attributes` and, after 0.9.0, `spotted_characters`, `ability_effect_locations`. The original raw parent stays beside the child rows. |
-| `active_blinds_empty_trailers`, `visible_character_overrides_empty_trailers`, `focus_projectiles_empty_trailers` | In each `sink` block: empty deltas of that route whose one trailing zero byte the strict array walker was spared; the parent row keeps it. Printed as `ActiveBlinds trailers:`, `VisibleOverrides trailers:`, `FocusProjectiles trailers:` (and `Checkpoint ...`), required even at zero. |
+| `route_children_*` | In each `sink` block, one required key per measured array route, present even at zero: `player_information`, `tracked_rewards`, `selected_v2`, `kill_data`, `server_active_effects`, `requested_ignore_actors`, `active_blinds`, `projectile_path`, `focus_projectiles` and, since 0.9.0, `visible_character_overrides`, `auth_using_characters`, `spawned_attributes` and, after 0.9.0, `spotted_characters`, `ability_effect_locations`, `actor_list_actors`, `playspace_auth_playspaces`. The original raw parent stays beside the child rows. |
+| `active_blinds_empty_trailers`, `visible_character_overrides_empty_trailers`, `focus_projectiles_empty_trailers`, `actor_list_actors_empty_trailers`, `playspace_auth_playspaces_empty_trailers` | In each `sink` block: empty deltas of that route whose one trailing zero byte the strict array walker was spared; the parent row keeps it. Printed as `ActiveBlinds trailers:`, `VisibleOverrides trailers:`, `FocusProjectiles trailers:`, `ActorListActors trailers:`, `PlayspaceAuthPlayspaces trailers:` (and `Checkpoint ...`), required even at zero. |
 | `ability_effect_locations_empty_trailers` | In each `sink` block: empty `EffectLocations` deltas whose one trailing zero byte was spared (the parent row keeps it). Printed as `EffectLocations trailers:` (`Checkpoint EffectLocations trailers:`), required even at zero; absent from an older executable's output, never read as zero. |
-| `focus_projectiles_declaration_refusals` | In each `sink` block: parent updates routed on an admitted build by group, name and checksum but refused because the parent handle is not 45 or the handle-46 member's name or checksum differs; the raw parent remains, no child. Printed as `FocusProjectiles refused:`, required even at zero. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md). |
+| `focus_projectiles_declaration_refusals`, `actor_list_actors_declaration_refusals`, `playspace_auth_playspaces_declaration_refusals` | In each `sink` block: parent updates routed on an admitted build whose live declarations do not match the measured parent/member pair; the raw parent remains, no child. Printed as `FocusProjectiles refused:`, `ActorListActors refused:`, `PlayspaceAuthPlayspaces refused:` (and `Checkpoint ...`), required even at zero. See [the routes](archive/PHASE_C_FOCUS_PROJECTILES.md). |
 | `frame_non_finite_times` | DemoFrames whose time was NaN or infinite (their packets carry 0 ms); `checkpoints.checkpoint_frame_non_finite_times` counts the snapshot frames. Printed as `Frame times:` (`Checkpoint frame times:`), and by `validate`. |
 | `checkpoints.checkpoint_trailing_bytes` | Checkpoint bytes no reader consumed (bytes after an archive inside its chunk, archive bytes the Oodle codec never read): the twin of `replay_data_trailing_bytes`. Printed as `Trailing bytes:` under `=== Checkpoints ===` and in `diag --json` as `checkpoint_meta.trailing_bytes`. 0 in all 19,166 checkpoint archives of 1,014 replays, 11.06-13.06; `verify_build_corpus.py` fails a replay where it is not. |
 
@@ -791,7 +794,7 @@ metadata` ([`CONTRIBUTING.md`](../CONTRIBUTING.md#before-you-open-a-pr)).
 ### Generators
 
 **Never hand-edit the output.** The overlay table `crates/vrf-decode/src/table.rs`
-(1,135 + 96 handles) and `equippable_table.py` are not generated: they are
+(1,143 + 96 handles) and `equippable_table.py` are not generated: they are
 maintained in the repository.
 
 | Script | Produces |
@@ -806,13 +809,13 @@ applying would change `table.rs` at all (a type, a missing entry, the order or
 the declared length) and prints the difference. CI runs the `--check` line.
 
 ```bash
-python tools/apply_type_corrections.py           # apply (238 corrections)
+python tools/apply_type_corrections.py           # apply (246 corrections)
 python tools/apply_type_corrections.py --check   # fail unless applying changes nothing
 ```
 
-Those 238 corrections are the live expectation set the script re-verifies.
+Those 246 corrections are the live expectation set the script re-verifies.
 `ADDITIONS` pins types nothing else declares:
-currently 161 of them, each on complete wire evidence (one width on every row
+currently 169 of them, each on complete wire evidence (one width on every row
 and a value distribution a wrong type cannot produce) or a checksum or
 sibling that fixes the type, recorded at its entry under the bar stated above
 the list. `check_docs.py` checks both figures.
@@ -1150,7 +1153,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1024 Rust tests (Windows), 1023 Rust tests (non-Windows), and 1814 Python tests.
+1025 Rust tests (Windows), 1024 Rust tests (non-Windows), and 1815 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
@@ -1320,7 +1323,7 @@ Build acceptance and preservation are separate from semantic completeness; the
 historical corpus audits, current public checks, raw-window availability and
 the gameplay layer's deliberately unresolved identities.
 
-- **Untyped residual** -- the [`export`](#export) `Typed` is ~84.1% (denominator
+- **Untyped residual** -- the [`export`](#export) `Typed` is ~84.4% (denominator
   including RPC parameters). **Untyped != lost** (`raw_bits` preserved); each
   remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
   corrections are conservative").

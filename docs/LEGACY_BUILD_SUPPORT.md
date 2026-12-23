@@ -28,10 +28,11 @@ route is admitted on a build only when, on every available replay of it:
   there is unobserved, not verified, and stays off.
 
 In the table, "every route" means the eight structured routes other than
-`FocusProjectiles`. That ninth route, `Clay_PC_C.FocusProjectiles`, is admitted
-on 12.05, 12.06, 12.08, 12.09, 13.01, 13.02, 13.04-13.06, 13.08, 13.10, 13.11 and
-china-13.11 (see [Routes added after 0.9.0](#routes-added-after-090)) and was
-added after these measurements, so no row count below includes it; its evidence is in
+`FocusProjectiles`, `ActorListActors` and `PlayspaceAuthPlayspaces`.
+`FocusProjectiles` (all character PC groups, layouts 45/46 and 47/48),
+`ActorListActors` and `PlayspaceAuthPlayspaces` were added or widened after
+these measurements, so no row count below includes them; see
+[Routes added after 0.9.0](#routes-added-after-090) and
 [the FocusProjectiles route](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 Three property-array routes (`VisibleCharacterOverrides`, `AuthUsingCharacters`,
@@ -108,22 +109,26 @@ delta, counted as `VisibleOverrides trailers`; the parent row keeps it.
 
 ### Routes added after 0.9.0
 
-Two routes join the property arrays on the same all-or-nothing rule (exact
-walker, zero array counters, every child independently re-derived on every
-replay of every admitting build), and `FocusProjectiles` widens:
+These routes use the same all-or-nothing rule (exact walker, zero array
+counters, every child independently re-derived on every replay of every
+admitting build), and `FocusProjectiles` widens:
 
 | Route | Admitted on | Off where |
 |---|---|---|
-| `SoundTheAlarm.SpottedCharactersOnDeath` (RPC parameter array, `BombGameState_C_ClassNetCache` only) | 11.06-12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.09, 13.10, 13.11, china-13.11 | 12.10, 12.11, 13.00: the function is not declared |
+| `SoundTheAlarm.SpottedCharactersOnDeath` (RPC parameter array, `BombGameState_C_ClassNetCache` and `Swiftplay_EoRCredits_GameState_C_ClassNetCache`) | 11.06-12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.09, 13.10, 13.11, china-13.11 | 12.10, 12.11, 13.00: the function is not declared |
 | `AbilityCastsThisRound[i].EffectLocations_43_...[j]` (nested in the `AbilityCastsThisRound` route) | the same builds | 12.10, 12.11, 13.00: the component is not declared |
-| `Clay_PC_C.FocusProjectiles` | 12.05, 12.06, 12.08, 12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11, china-13.11 | 11.06-12.02 declare it at handles 47 and 48 (not admitted; parents stay raw with no route children or refusal count); 12.03, 12.04, 12.07, 12.10, 12.11, 13.00, 13.09 carry no parent update (unobserved, off) |
+| `FocusProjectiles` (every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C`; layouts 45/46 and 47/48) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 | 12.10, 12.11, 13.00: no character PC group carries a parent update |
+| `ActorListTransitionContext.Actors` (layouts 0/1 on 11.06, 1/2 on 11.07+) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 | 12.10, 12.11, 13.00: the group is not declared |
+| `PlayspaceComponent.AuthPlayspaces` (parent 2, member 3) | all 29 builds | -- |
 
-Per-build admission is the table in `measured_routes.rs` (`nested_routes` and
-`structured_routes`), pinned for every supported branch by its tests. The
-counters are `spotted characters` and `effect locations` in the `Route
-children:` line and `EffectLocations trailers:` (one 13.05 empty delta; the raw
-parent keeps its zero byte). Measurements are in
-[DATA.md](DATA.md#whats-new-after-090).
+Per-build admission is the table in `measured_routes.rs` (`nested_routes`,
+`structured_routes` and `property_routes`), pinned for every supported branch by
+its tests. The counters are `spotted characters`, `effect locations`, `actor
+list actors` and `playspace auth playspaces` in the `Route children:` line,
+`EffectLocations trailers:`, `ActorListActors trailers:` and
+`PlayspaceAuthPlayspaces trailers:`, and the declaration refusal lines.
+Measurements are in [DATA.md](DATA.md#whats-new-after-090) and
+[DATA.md](DATA.md#whats-new-in-this-branch).
 
 ### 13.08 and 13.09
 

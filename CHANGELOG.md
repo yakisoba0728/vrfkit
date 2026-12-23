@@ -28,6 +28,23 @@ Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090).
   `extract_input_events.py` (with `--include-events`).
 - `extract_ability_stats.py` reads the typed `EffectLocations` child rows.
 
+### Branch `feat/expand-parsed-data`
+
+- Type `bInPersistentData` (`Bool`, checksum 4104327948; 189 groups, 4,416,215
+  rows), `bShouldBeAttached` (`Bool`, 338,266 rows), `SpeedAlongSpline`
+  (`Float`, 267,110 rows), `Life` (`Float`, 224,044 rows),
+  `CachedAttributeSet` (`ObjectNetGuid`, 455,121 rows) and the three
+  `BombPlayerState` component references (`ObjectNetGuid`, 210,473 rows each).
+- Widen `FocusProjectiles` to every character PC group and both declaration
+  layouts (505,194 parents, 190,919 children, 2,365 trailers), admit Swiftplay's
+  `SoundTheAlarm` ClassNetCache group (2,664 parents, 6,100 children), and add
+  `ActorListTransitionContext.Actors` (1,023,889 parents, 1,037,606 children)
+  and `PlayspaceComponent.AuthPlayspaces` (940,823 parents and children)
+  single-object array routes with their own counters, trailers and refusals.
+- Regenerate `checksum_table.rs` from all 1,073 manifests while excluding
+  checksums carried by scoped identities (620 mappings; the eight scoped
+  `bInPersistentData` identities move to the global checksum mapping).
+
 ## [0.9.0] - 2026-12-18
 
 Minor release: the Rust API changed (`FieldRecord.value`, several wire types), the

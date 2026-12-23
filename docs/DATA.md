@@ -130,15 +130,14 @@ narrowed or dropped; the dropped ones are listed under each heading.
 
 | Array | Members | Column | Admitted |
 |---|---|---|---|
-| `BombGameState_C_ClassNetCache :: SoundTheAlarm.SpottedCharactersOnDeath[i]` | `SpottedCharacter`, `CharacterPosition` | `value_i64` (packed NetGUID), `value_str` (`VectorDouble`, 192 bits) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 (the function is not declared on 12.10, 12.11, 13.00) |
+| `{BombGameState_C,Swiftplay_EoRCredits_GameState_C}_ClassNetCache :: SoundTheAlarm.SpottedCharactersOnDeath[i]` | `SpottedCharacter`, `CharacterPosition` | `value_i64` (packed NetGUID), `value_str` (`VectorDouble`, 192 bits) | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 (the function is not declared on 12.10, 12.11, 13.00) |
 | `Comp_AbilityStatisticsReplicator_C` `AbilityCastsThisRound[i].EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2[j]` | one vector per element | `value_str` (`VectorDouble`, 192 bits) | the same builds |
 
 `SoundTheAlarm` is an RPC parameter array: 116,717 parents expand into 131,797
 elements, 263,594 child rows. It requires the function's two parameter
 declarations to be the `SpottedCharacter_*` and `CharacterPosition_*` struct
-members. 2,624 more parents of the same function on 13.01 sit in
-`Swiftplay_EoRCredits_GameState_C_ClassNetCache`; that group is not admitted and
-those parents stay raw. `EffectLocations` is a nested array of the
+members. The Swiftplay game state's ClassNetCache group is admitted in the
+branch expansion below (2,664 more parents, 3,050 elements, 6,100 children). `EffectLocations` is a nested array of the
 `AbilityCastsThisRound` route: 723,829 windows, 756,970 vectors. One 13.05 window
 is an empty delta followed by one zero byte; it is spared and counted
 (`ability_effect_locations_empty_trailers`, printed as `EffectLocations
@@ -148,15 +147,10 @@ trailers:`; the raw parent keeps the byte). Child counters are
 `extract_ability_stats.py` reads the new child rows when they are present and
 agrees with the raw window when they are not.
 
-`Clay_PC_C.FocusProjectiles` is now admitted on 12.05, 12.06, 12.08, 12.09,
-13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11 and china-13.11: 24,036
-handle-45 parents, all consumed exactly, 12,244 children (each equal to the raw
-IntPacked window) and 739 spared empty-delta trailers. 11.06-12.02 declare the
-array at handles 47 and 48; those builds are not admitted, so the parents stay
-raw with no route children and the refusal counter stays zero (it moves only on
-an admitted build whose parent declaration differs); 12.03, 12.04, 12.07, 12.10,
-12.11, 13.00 and 13.09 carry no `Clay_PC_C` parent update, so the route stays
-off there.
+`FocusProjectiles` is admitted on every build that declares the array (all but
+12.10, 12.11 and 13.00) across every character PC group, both the 45/46 and
+47/48 layouts; see [What's new in this branch](#whats-new-in-this-branch) for
+the full 505,194-parent measurement.
 
 ### Component remap
 
@@ -216,6 +210,72 @@ checks, tag-0 sequence tallies and `--include-events`); see
 [USAGE.md](USAGE.md#analysis-helpers).
 
 ---
+
+## What's new in this branch
+
+Every item below was measured on all 1,073 corpus replays (29 builds, main and
+checkpoint): zero decode errors, zero array errors, truncations, residual bits
+or array-leaf errors, and an independent Python reader of the raw windows
+agreed value-for-value with every emitted child and typed value. Each route
+emits its additive children before the retained raw parent.
+
+### Newly typed fields
+
+| Group | Field | Type | Evidence |
+|---|---|---|---|
+| many (`bInPersistentData`, checksum 4104327948) | `bInPersistentData` | `Bool` | 4,416,215 rows on 189 groups and all 29 builds, every one exactly 1 bit, values 0/1; checksum reproduces as `bool`. One table entry teaches the checksum; the eight scoped `bInPersistentData` entries are superseded and removed so the type is not a scoped-only identity |
+| `/Script/InputTooling.AimToolingSkeletalTargetComponent`, `/Script/InputTooling.AimToolingPointsTargetComponent`, `/Script/Engine.StaticMeshComponent`, `/Script/DynamicVolume.GroundVolumeComponent` | `bShouldBeAttached` | `Bool` | 338,266 rows on 4 groups and all 29 builds, every one exactly 1 bit (all true); checksum 78135473 reproduces as `uint8`, the storage type of a bitfield bool |
+| `/Script/ShooterGame.SplineMovementComponent` | `SpeedAlongSpline` | `Float` | 267,110 rows on 15 builds, every one 32 bits, finite 0.0..4500.97; checksum 785397847 reproduces only as `float` |
+| `/Script/ShooterGame.ChildDamageSectionComponent` and four checksum siblings (`ChildRegionDamageSectionComponent`, `BasicArmorAttachedDamageSection_C`, two damage-section classes) | `Life` | `Float` | 224,044 rows on 5 groups and 26 builds, every one 32 bits, finite 0.0..99999.0; checksum 962760191 reproduces only as `float` |
+| `/Script/ShooterGame.AresAbilitySystemComponent` | `CachedAttributeSet` | `ObjectNetGuid` | 455,121 rows on all 29 builds, 8/16/24 bits, every one an exact IntPacked NetGUID (all even); checksum 3597239476 reproduces as `UAresAttributeSet*` |
+| `BombPlayerState` (and Swiftplay's aliased player state) | `AFKDetectionComponent`, `PlayerScoreComponent`, `PlayerMatchStatsComponent` | `ObjectNetGuid` | 210,473 rows each on all 29 builds, 8/16 bits, every one an exact IntPacked NetGUID (all even); each checksum reproduces as its `U*Component*` pointer |
+
+`tools/extract_checksum_types.py` was regenerated against all 1,073 manifests
+with the checksums of scoped identities excluded, so a scoped type never
+becomes reachable by checksum alone (the scoped invariant test enforces this).
+That added 154 checksum mappings from existing table donors; the one
+conflicting `ReplicatedMovement` checksum was excluded; `checksum_table.rs` now holds
+620 mappings. The scoped evidence file keeps 260 scoped identities (the eight
+`bInPersistentData` identities moved to the global checksum mapping).
+
+### Structured-array routes
+
+| Array | Members | Column | Admitted |
+|---|---|---|---|
+| `FocusProjectiles` on every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C` (layouts 45/46 and 47/48) | `FocusProjectiles` | `value_i64` | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 (not 12.10, 12.11, 13.00) |
+| `SoundTheAlarm.SpottedCharactersOnDeath` on `Swiftplay_EoRCredits_GameState_C_ClassNetCache` | `SpottedCharacter`, `CharacterPosition` | `value_i64`, `value_str` | the builds that declare the function (11.06, 13.01, 13.02, 13.04, 13.05, 13.09, 13.10, china-13.11 carry Swiftplay parents) |
+| `ActorListTransitionContext.Actors` | `Actors` (`AActor*`, checksum 4246115841) | `value_i64` | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 (layout 0/1 on 11.06, 1/2 on 11.07+) |
+| `PlayspaceComponent.AuthPlayspaces` | `AuthPlayspaces` (parent 2, member 3) | `value_i64` | all 29 builds |
+
+- **`FocusProjectiles`** widens from the single `Clay_PC_C` group to every
+  character PC group (and the possessable camera pawn): 505,194 parents
+  (359,706 main, 145,488 checkpoint), 190,919 children (main only) and 2,365
+  spared empty-delta trailers. The 11.06-12.03 layout declares the parent at
+  handle 47 and member at 48; 12.04+ uses 45/46. Both must carry checksums
+  957945936 and 831657485; every row consumed exactly as one packed NetGUID.
+- **Swiftplay `SoundTheAlarm`** adds the Swiftplay game state's ClassNetCache
+  block to the existing Bomb route; the parameter group is the Bomb
+  `SoundTheAlarm` group. 2,664 parents expand into 3,050 elements and 6,100
+  children on the eight builds whose Swiftplay replays carry the function.
+- **`ActorListTransitionContext.Actors`** is a single-object-member array of
+  `AActor*` references: 1,023,889 parents (639,240 main, 384,649 checkpoint),
+  1,037,606 children (628,206 main, 409,400 checkpoint), 5 trailers (all main),
+  8/16/24-bit IntPacked values. Its parent checksum 898531397 reproduces as
+  `TArray` and its member checksum 4246115841 as `Actors: AActor*`.
+- **`PlayspaceComponent.AuthPlayspaces`** is a single-object-member array on
+  all 29 builds: 940,823 parents (614,992 main, 325,831 checkpoint) and
+  940,823 children, 8/16-bit IntPacked values, zero trailers. The values are
+  playspace references (for example `DefaultPlayspace`); the parent checksum
+  3019321445 reproduces as `TArray`, the member checksum 2423962200 is exact
+  identity only.
+
+### Investigated and not typed
+
+- `StopEffectType` (`EffectManagerComponent_ClassNetCache :: MulticastStopContinuousEffect.StopEffectType`, checksum 2591136279): 2 bits on all 961,215 rows of the 218-replay 13.01 export, every value 1; no scalar spelling reproduces the checksum and the enum meaning is unestablished.
+- `BombTeamComponent.241` (hardcoded FName `Team`, checksum 965928656): 8 bits, values 0/1, no scalar spelling reproduces the checksum.
+- `AimTooling*.TargetID` (checksum 2097128563): 8 bits, enum-like values 0..16, no scalar spelling reproduces the checksum.
+- `BombPlayerState.UniqueId` (checksum 1496955607): 408 bits, matching `FUniqueNetIdRepl` (one byte then two FStrings, e.g. `Riot` and a UUID), but no decoder is added.
+- `AresInventory.SlotModifiers`: the parent checksum reproduces as `TArray`, but its element member checksums do not reproduce as scalar types and the layout has three forms (11.06-12.03 one member, 12.04-13.08 two members at 26/27, 13.09+ shifted to 27/28).
 
 ## Player identity
 
@@ -402,7 +462,7 @@ with 100.
 | Cooldown / start time | `Comp_Ability_CooldownComponent` | ✅ Double |
 | Ability cast observations | `Comp_AbilityStatisticsReplicator.AbilityCastsThisRound[]` — `Player` (subject UUID), `Slot`, `Round`, `RoundPhase`, `CastTime`, `CastLocation` | ✅ cast records repeated in array snapshots; deduplicate by cast identity before counting. In the reference sample, `Player` matches a manifest subject 352/352. |
 | Ability state stream | `AbilitiesAndBuffsComponent` (`_cnc_h1`); bodies recovered from RepLayout tails: `/Script/ShooterGame.AresAbilitySystemComponent` (`__vrfkit_chained_cnc_h1__`) | ◐ FastArray numeric structure: replication keys, deleted/changed item IDs and raw field boundaries. On 1,018 exports all 3,999,493 `_cnc_h1` main windows (22 builds) and all 250,053 main and 181,108 checkpoint chained windows (24 builds) were consumed exactly. Available through `extract_fastarray_observations.py` on those routes, streams and builds. 12.10 and 12.11 have only chained rows; `_cnc_h1` checkpoint rows were never observed and remain unvalidated. Ability/effect names and field meanings remain unverified. |
-| GAS owner / avatar / attribute sets | `AresAbilitySystemComponent` (OwnerActor, AvatarActor, SpawnedAttributes, CachedAttributeSet) | ◐ Component remap exposes these names. OwnerActor/AvatarActor are typed `ObjectNetGuid` since 0.9.0, but all 629,578 measured packed values equal the enclosing actor GUID, so they are not a separately established player owner; `SpawnedAttributes` is a measured array route ([0.9.0](#structured-array-routes)). See [the reference audit](GAS_AND_PATCHVOLUME_INVESTIGATION.md). |
+| GAS owner / avatar / attribute sets | `AresAbilitySystemComponent` (OwnerActor, AvatarActor, SpawnedAttributes, CachedAttributeSet) | ◐ Component remap exposes these names. OwnerActor/AvatarActor are typed `ObjectNetGuid` since 0.9.0, but all 629,578 measured packed values equal the enclosing actor GUID, so they are not a separately established player owner; `SpawnedAttributes` is a measured array route ([0.9.0](#structured-array-routes)); `CachedAttributeSet` is typed `ObjectNetGuid` (455,121 rows, all 29 builds; [What's new in this branch](#whats-new-in-this-branch)). See [the reference audit](GAS_AND_PATCHVOLUME_INVESTIGATION.md). |
 | Status effects on a player (nearsight / slow / detain / ...) | `EffectManagerComponent:MulticastPlayContinuousEffect` + `MulticastStopContinuousEffect`, on the **affected** player's actor | ✅ named, with start and end — see below |
 | Active effects on a component | `EffectManagerComponent.ServerActiveEffects[i]` children (`FloatValues`, `ObjectValues`, `VectorValues`) | ✅ `FloatValues` / `ObjectValues` carry the effect decoder's JSON in `value_str`, raw bits kept; `VectorValues` stays raw |
 | Active gameplay effects (GAS array) | `AresAbilitySystemComponent.ActiveGameplayEffects` | ◐ No named rows in the ordinary property group in a 714-file audit (checkpoints included). Entries with that name and child handles occur under `AresAbilitySystemComponent_ClassNetCache` (49,076 rows). CNC framing can carry custom-delta properties as well as RPCs, so this location does not prove a function or an absent replicated array. This named array's item decoding remains unverified. |
@@ -411,7 +471,7 @@ with 100.
 | Ground-area volume footprint (molotov, slow, net and wire patches; one circular `X` patch) | GroundVolumeComponent `FragmentInfo` cells, raw in `fields.parquet` (`PatchVolume` and the declared class) | ◐ decoded by `extract_ground_volumes.py`, not typed in Parquet: 36,661 of 36,661 windows exact in 1,018 exports, 346,186 cell updates with world polygon, floor, ceiling and grid cell, checked against a second reader and the owner's spawn. `Status` and `bIsActive` meanings unestablished. See [GROUND_VOLUMES.md](GROUND_VOLUMES.md). |
 | Persistent effect lifetime | `actors.time_ms` paired across `event` `open`/`close` (non-fuel; a `dormant` event does not end the instance); `CurrentFuelLevel`+`WallActivated` (Viper) | ✅ |
 | Smoke live position | `ReplicatedMovement.location` (world units, [per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)) / `MulticastAddSmokeScreenPoint.Translation` | ✅ as a track: `extract_active_effects.py --tracks` |
-| Raze ability items (owner, persistence, attachment, seed) | `Ability_Clay_{4,E,Q,X}_*`: `CreatedByCharacter`, `bInPersistentData`, `AttachComponent`, `RelativeScale3D`, `CosmeticRandomSeed` | ✅ exact group/name/checksum; `CreatedByCharacter` resolves to the `Clay_PC_C` actor on every non-null main row |
+| Raze ability items (owner, persistence, attachment, seed) | `Ability_Clay_{4,E,Q,X}_*`: `CreatedByCharacter`, `bInPersistentData`, `AttachComponent`, `RelativeScale3D`, `CosmeticRandomSeed` | ✅ exact group/name/checksum; `CreatedByCharacter` resolves to the `Clay_PC_C` actor on every non-null main row. `bInPersistentData` is now typed globally by checksum 4104327948 (`Bool`, 189 groups; see [What's new in this branch](#whats-new-in-this-branch)) |
 | Hush (Paprika) ability owner and projectiles | `Ability_Paprika_*_C.CreatedByCharacter`; `ReplicatedMovement` on `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash,X_FullBendPop}_C`; `Selected Point` on the Flashbulb and Displacement projectiles, overhand and underhand | ✅ exact group/name/checksum, measured on one 13.09 replay: `CreatedByCharacter` resolves to the `Paprika_PC_C` actor on all 53 rows; movement in whole units with byte rotators ([per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)); `Selected Point` is VectorDouble (world units), at a median 75-560 units from its own projectile's path against 400-2,971 from the others'. What the point selects is not established. The underhand projectiles' movement stays raw |
 | Raze satchel attachment | `Projectile_Clay_Q_Satchel_Arming`: `AttachComponent`, `LocationOffset`, `RotationOffset`, `RelativeScale3D` | ✅ exact identity; offsets are relative to the attach component, which resolves to world geometry or a character capsule |
 | Raze Boom Bot position | `Pawn_Clay_E_Boomba.ReplicatedMovement` (short rotation) / `bAIControlled` | ✅ location in centimetres, checked against spawn; `bAIControlled` is true on every observed row |
@@ -888,13 +948,12 @@ an interval owned through an earlier pawn.
 A measured array route expands one exact (group, parent, checksum) identity
 into additive child rows emitted before the retained raw parent. A route
 runs only on the builds `MeasuredArrayRoutes::for_branch`
-(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are fourteen routes:
-nine structured ones, of which all nine run on 13.01--13.06, 13.10, 13.11 and
-china-13.11, eight on 13.08 (no projectile path) and 13.09 (no
-`FocusProjectiles`), and a measured subset on 11.06--13.00 (`FocusProjectiles`
-on 12.05, 12.06, 12.08 and 12.09 as well -- 13 builds total,
-[ten more than 0.9.0](#whats-new-after-090)); the three
-property arrays of [0.9.0](#structured-array-routes); and the two
+(`crates/vrfkit/src/sink/measured_routes.rs`) admits. There are sixteen routes:
+eleven structured ones, of which all eleven run on 13.01--13.06, 13.10, 13.11
+and china-13.11, ten on 13.08 (no projectile path) and 13.09, and a measured
+subset on 11.06--13.00 (`FocusProjectiles` on all builds that carry a character
+PC; `ActorListActors` on all but 12.10, 12.11 and 13.00); the three property
+arrays of [0.9.0](#structured-array-routes); and the two
 [`SoundTheAlarm` / `EffectLocations`](#whats-new-after-090) routes
 ([route table](LEGACY_BUILD_SUPPORT.md#measured-array-routes)).
 
@@ -912,7 +971,9 @@ property arrays of [0.9.0](#structured-array-routes); and the two
 | `KillData` | `WeaponTheme` | `value_str` | A true prefix, then a terminated FString (not an FName) |
 | `RequestedIgnoreActors` | its child | `value_i64` | Packed NetGUID |
 | `TrackedRewards` | `LocalizedRewardName` | `value_str` | The FText history tree as JSON, below |
-| `FocusProjectiles` (`Clay_PC_C` only; admitted builds [below](#whats-new-after-090)) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires the parent at handle 45 and the declarations `FocusProjectiles` at 45 (checksum 957945936) and 46 (checksum 831657485); a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. Other builds and other classes stay one raw parent row. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
+| `FocusProjectiles` (every character PC group and `Pawn_Gumshoe_E_PossessableCamera_C`; admitted builds [above](#whats-new-in-this-branch)) | `FocusProjectiles` | `value_i64` | IntPacked NetGUID; on the public fixture these matched actor opens of projectile archetypes, but the final GUID path map does not resolve them. Requires both declarations: parent/member handles 45/46 (12.04+) or 47/48 (11.06-12.03), name `FocusProjectiles`, checksums 957945936 and 831657485; a mismatch stays raw and moves `focus_projectiles_declaration_refusals`. See [the route](archive/PHASE_C_FOCUS_PROJECTILES.md) |
+| `ActorListTransitionContext.Actors` (admitted builds [above](#whats-new-in-this-branch)) | `Actors` | `value_i64` | IntPacked `AActor*` NetGUID; declarations at 0/1 (11.06) or 1/2 (11.07+), checksums 898531397 and 4246115841; one trailing zero byte on an empty delta is spared and counted (`actor_list_actors_empty_trailers`) |
+| `PlayspaceComponent.AuthPlayspaces` (all 29 builds) | `AuthPlayspaces` | `value_i64` | IntPacked playspace NetGUID; declarations at 2/3, checksums 3019321445 and 2423962200; empty-delta trailers spared and counted (`playspace_auth_playspaces_empty_trailers`) |
 
 The three 0.9.0 property arrays are tabled under
 [Structured-array routes](#structured-array-routes).
@@ -925,19 +986,21 @@ all its checkpoint observations are 0.
 
 ### `FocusProjectiles` route in brief
 
-- Group `Clay_PC_C`, admitted on 12.05, 12.06, 12.08, 12.09, 13.01, 13.02,
-  13.04-13.06, 13.08, 13.10, 13.11 and china-13.11 only; the parent
-  at handle 45 (checksum 957945936) and member at 46 (831657485) must both be
-  declared, or the parent stays raw and `focus_projectiles_declaration_refusals`
-  moves.
+- Every character PC group (and `Pawn_Gumshoe_E_PossessableCamera_C`), admitted
+  on every build that carries the array (all but 12.10, 12.11 and 13.00); the
+  parent/member declarations must be 45/46 (12.04+) or 47/48 (11.06-12.03) with
+  checksums 957945936 and 831657485, or the parent stays raw and
+  `focus_projectiles_declaration_refusals` moves.
 - Grammar: a capacity, then changed indices each carrying one IntPacked NetGUID
-  member at encoded handle 47; every element and the array end on an explicit
-  zero terminator, and one empty-delta zero byte is spared (counted).
+  member at encoded handle 47 (or 49 on the old layout); every element and the
+  array end on an explicit zero terminator, and one empty-delta zero byte is
+  spared (counted).
 - Output: additive `value_i64` children before the retained raw parent, counted
   in `route_children_focus_projectiles`; references are not resolved to paths
   and imply no gameplay credit.
-- Evidence is bounded (one public 12.05 fixture: 102 main parents, 53 populated):
-  [route, counters and evidence](archive/PHASE_C_FOCUS_PROJECTILES.md).
+- Full-corpus measurement: 505,194 parents, 190,919 children, 2,365 trailers,
+  zero failures ([What's new in this branch](#whats-new-in-this-branch));
+  historical evidence is [the route](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
 ### TrackedRewards: Rewards is derived, not typed
 
@@ -1261,9 +1324,9 @@ handle. `bAlive` is 1 bit on every row and is typed `Bool` through the checksum
 table (every damage-section class declares that checksum).
 `LastKnownDamageOwner` is a packed NetGUID that consumes its window exactly --
 0, or the `DamageHandlerComponent` whose outer is the armour item's
-`Instigator` -- and `Life`, read as a float, never exceeds the item's armour
-(50 / 25 / 25); both stay named but untyped. The leaf's ClassNetCache rows
-stay bare by design.
+`Instigator` -- and stays named but untyped. `Life` is now typed `Float`
+through its checksum 962760191 (224,044 rows on five groups and 26 builds,
+finite 0.0..99999.0). The leaf's ClassNetCache rows stay bare by design.
 
 It does not reach every armour block. In the 486 replays that also declare the
 native `/Script/ShooterGame.AttachedDamageSectionComponent` group (exactly those

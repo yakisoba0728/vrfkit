@@ -196,16 +196,18 @@ main and checkpoint array leaf errors ([details](docs/BUILD_VERIFICATION.md#1310
 A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
 exported 49 more replays; two failed the strict checkpoint GUID comparison.
 
-Structured-array child rows are admitted per build and per route. Fourteen routes
-are measured: nine structured ones, of which all nine run on 13.01--13.06,
-13.10, 13.11 and china-13.11, eight on 13.08 (no projectile path) and 13.09 (no
-`FocusProjectiles`), and a measured subset on 11.06--13.00 (`FocusProjectiles`
-on 12.05, 12.06, 12.08 and 12.09 as well -- 13 builds total,
-[ten more than 0.9.0](docs/LEGACY_BUILD_SUPPORT.md#routes-added-after-090));
-0.9.0 adds three property-array routes (`SpawnedAttributes`,
-`AuthUsingCharacters`, `VisibleCharacterOverrides`) and the unreleased tree two
-more (`SoundTheAlarm.SpottedCharactersOnDeath`, the nested `EffectLocations`),
-each admitted only on builds where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
+Structured-array child rows are admitted per build and per route. Sixteen routes
+are measured: eleven structured ones, of which all eleven run on 13.01--13.06,
+13.10, 13.11 and china-13.11, ten on 13.08 (no projectile path) and 13.09, and a
+measured subset on 11.06--13.00 (`FocusProjectiles` and
+`ActorListTransitionContext.Actors` where the builds carry them); 0.9.0 adds
+three property-array routes (`SpawnedAttributes`, `AuthUsingCharacters`,
+`VisibleCharacterOverrides`), and the unreleased tree adds
+`SoundTheAlarm.SpottedCharactersOnDeath` (including Swiftplay's game state),
+the nested `EffectLocations`, `ActorListTransitionContext.Actors` and
+`PlayspaceComponent.AuthPlayspaces`, while widening `FocusProjectiles` to every
+character PC group and both declaration layouts. Each is admitted only on builds
+where it was verified ([route tables](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes),
 [0.9.0 routes](docs/DATA.md#structured-array-routes)). Check
 `totals.blind_coverage_counts` in the player effects output for verified,
 empty, incomplete and unknown deltas; re-export if `missing_or_partial` or
@@ -248,7 +250,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   ([schema limits](docs/SCHEMA_LIMITS.md)).
 - **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
   the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1024 Rust tests (Windows)** / **1023 Rust tests (non-Windows)** plus
+- **1025 Rust tests (Windows)** / **1024 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode errors / semantics).
 
 ## Output
@@ -285,9 +287,9 @@ API changes: the [migration notes](docs/RUST_API.md#migrating-from-082-to-090);
 everything else: the [changelog](CHANGELOG.md).
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**1023 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **1024 Rust tests (Windows)**. The full Python suite has
-**1814 Python tests**. The documentation guard measures the executing platform's
+**1024 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **1025 Rust tests (Windows)**. The full Python suite has
+**1815 Python tests**. The documentation guard measures the executing platform's
 suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
 build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)
@@ -367,7 +369,7 @@ identified: it emits one preservation row (`handle` = `u32::MAX`, full payload
 in `raw_bits`) and an explicit unresolved/raw diagnostic rather than pretending
 the properties were decoded.
 
-The overlay table (`crates/vrf-decode/src/table.rs`) -- 226 groups, 1,135
+The overlay table (`crates/vrf-decode/src/table.rs`) -- 226 groups, 1,143
 entries, 96 handles -- is maintained in the repository, and
 `tools/apply_type_corrections.py --check` keeps every measured type in it.
 Four names resolve without a table entry: `Owner`, `Instigator`,
@@ -379,14 +381,14 @@ and the scoped types miss -- a claim about Unreal, not about one Blueprint.
 committed export baseline `tools/baselines/export_02d4d478.json`:
 
 ```
-Decoded OK:   831,661      Decode errors:      0
-Raw/Skip:      24,107      Not in table: 131,978
-No field name:  1,249      Typed:          84.1%
+Decoded OK:   834,439      Decode errors:      0
+Raw/Skip:      24,107      Not in table: 129,200
+No field name:  1,249      Typed:          84.4%
 Effect blobs:  61,617
 ```
 
 The five buckets (with `Decode errors: 0`) partition `Rows offered` exactly
-(831,661 + 0 + 24,107 + 131,978 + 1,249 = 988,995), and `Typed` is
+(834,439 + 0 + 24,107 + 129,200 + 1,249 = 988,995), and `Typed` is
 `Decoded OK / Rows offered`. `check_docs.py`
 compares these counters and USAGE's Parquet row/byte table with that baseline.
 
