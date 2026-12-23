@@ -216,8 +216,9 @@ impl RawPacketReader {
     ) -> Result<()> {
         let b_control = reader.read_bit()?;
         if b_control {
-            header.b_open = reader.read_bit()?;
-            header.b_close = reader.read_bit()?;
+            let flags = reader.read_bits(2)?;
+            header.b_open = flags & 1 != 0;
+            header.b_close = flags & 2 != 0;
         }
 
         if header.b_close {
@@ -228,12 +229,14 @@ impl RawPacketReader {
             header.b_dormant = header.close_reason == ChannelCloseReason::Dormancy;
         }
 
-        header.b_is_replication_paused = reader.read_bit()?;
-        header.b_reliable = reader.read_bit()?;
+        let flags = reader.read_bits(2)?;
+        header.b_is_replication_paused = flags & 1 != 0;
+        header.b_reliable = flags & 2 != 0;
         header.ch_index = reader.read_int_packed()?;
-        header.b_has_package_map_exports = reader.read_bit()?;
-        header.b_has_must_be_mapped_guids = reader.read_bit()?;
-        header.b_partial = reader.read_bit()?;
+        let flags = reader.read_bits(4)?;
+        header.b_has_package_map_exports = flags & 1 != 0;
+        header.b_has_must_be_mapped_guids = flags & 2 != 0;
+        header.b_partial = flags & 4 != 0;
 
         if !header.b_reliable && header.b_partial {
             header.ch_sequence = header.packet_id;
@@ -241,11 +244,12 @@ impl RawPacketReader {
 
         // Always present after bPartial: its position is corpus-verified,
         // its meaning is not.
-        let _valorant_bit = reader.read_bit()?;
+        let _valorant_bit = flags & 8;
 
         if header.b_partial {
-            header.b_partial_initial = reader.read_bit()?;
-            header.b_partial_final = reader.read_bit()?;
+            let flags = reader.read_bits(2)?;
+            header.b_partial_initial = flags & 1 != 0;
+            header.b_partial_final = flags & 2 != 0;
         }
 
         // Channel FName, present when reliable or opening: read to move past
