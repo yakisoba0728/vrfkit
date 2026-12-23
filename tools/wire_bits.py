@@ -309,7 +309,11 @@ def column_values(column, intern=None):
         # Fill before conversion to preserve 64-bit integers exactly, then
         # restore the validity mask in the Python object array.
         fill = False if pa.types.is_boolean(column.type) else 0
-        values = pc.fill_null(column, fill).to_numpy(zero_copy_only=False).astype(object)
+        dense = pc.fill_null(column, fill).to_numpy(zero_copy_only=False)
+        # Like to_pylist, widen a signaling float32 NaN to a Python NaN.
+        # Some NumPy versions signal invalid during this object conversion.
+        with np.errstate(invalid="ignore"):
+            values = dense.astype(object)
         values[column.is_null().to_numpy(zero_copy_only=False)] = None
         return values.tolist()
     return column.to_pylist()

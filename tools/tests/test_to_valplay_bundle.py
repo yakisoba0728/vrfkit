@@ -1604,6 +1604,16 @@ class TypedColumnTallyTests(unittest.TestCase):
         typed = bundle._typed_values(row, {})
         return bundle._get_value(typed.values[0], typed.multiple[0], raw, bits, tally)
 
+    def test_sparse_float32_signal_remains_a_value_even_with_strict_numpy(self):
+        column = pa.array([0x7F800001, None, 0xFF800001], pa.uint32()).view(pa.float32())
+        row = pa.record_batch([pa.nulls(3), column, pa.nulls(3), pa.nulls(3)],
+                              names=["value_i64", "value_f64", "value_bool", "value_str"])
+        with numpy.errstate(invalid="raise"):
+            typed = bundle._typed_values(row, {})
+        self.assertEqual(repr(typed.values), repr(column.to_pylist()))
+        self.assertEqual(typed.numeric.tolist(), [True, False, True])
+        self.assertEqual(typed.missing.tolist(), [False, True, False])
+
     def test_sparse_selection_preserves_types_priority_and_dictionary_validity(self):
         # Zero and False are populated. A dictionary null and a null index
         # are both absent values, but only the latter lacks a physical token.

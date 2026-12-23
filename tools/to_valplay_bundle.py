@@ -1422,7 +1422,9 @@ def _typed_values(batch, intern):
         masks[name] = valid
         if len(column) != column.null_count:
             dense = column.drop_null()
-            if name == "value_str":
+            if name == "value_str" or dense.type == pa.float32():
+                # Foreign float32 columns can carry signaling NaNs. Use
+                # tolist's widening before assigning into the object array.
                 values[valid] = column_values(dense, intern)
             else:
                 values[valid] = dense.to_numpy(zero_copy_only=False)

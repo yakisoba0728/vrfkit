@@ -6,6 +6,7 @@ test, so a reader that is wrong in the same way as its writer would still fail.
 import unittest
 import unittest.mock
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -552,6 +553,12 @@ class ParquetHelperTests(TempDirTestCase):
                 result = wire.column_values(column)
                 self.assertEqual(repr(result), repr(column.to_pylist()))
                 self.assertEqual(wire.column_values(pa.nulls(3, kind)), [None] * 3)
+
+    def test_nullable_signaling_nan_is_a_value_even_with_strict_numpy(self):
+        column = pa.array([0x7F800001, None, 0xFF800001], pa.uint32()).view(pa.float32())
+        with np.errstate(invalid="raise"):
+            result = wire.column_values(column)
+        self.assertEqual(repr(result), repr(column.to_pylist()))
 
 
 if __name__ == "__main__":
