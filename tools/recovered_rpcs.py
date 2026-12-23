@@ -234,11 +234,19 @@ def decode(leaf, raw, width, schema, registry):
         raise WireError("level_slots_missing")
     if observed is not None and observed != {slots}:
         raise WireError("slot_count_conflict")
+    if path == sig.GYM + sig.CNC:
+        schema.require(sig.GYM, 3, "216", 4109980037)
+        schema.require(sig.GYM, 12, "215", 1710918439)
+        schema.require(sig.USABLE, 1, "bIsActive", 2967469237)
+        if any(schema.checkpoint_slots.get(p) != {n} for p, n in sig.PANEL_SLOTS.items()):
+            raise WireError("slot_count_conflict")
     if leaf in sig.TRAPS:
         schema.require(sig.TRAP, 2, "AuthCurrentState", 419838340)
         if any(schema.checkpoint_slots.get(p) != {n} for p, n in sig.TRAP_SLOTS.items()):
             raise WireError("slot_count_conflict")
     bits = ExactBits(raw, width)
+    if width % 8 and raw[-1] >> (width % 8):
+        raise WireError("nonzero_padding")
     # ClassNetCache clamps a single declared slot to a two-value range.
     handle = bits.serialize_int(max(slots, 2))
     function = functions.get(handle)

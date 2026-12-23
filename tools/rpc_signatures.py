@@ -106,6 +106,12 @@ TRIAD = {"11.07", "11.09", "11.10", "12.00", "12.02", "12.04", "12.05", "13.01",
 JULIETT = {"11.11", "13.01", "13.02", "13.04", "13.05", "13.06", "13.10", "13.11"}
 SHOOTABLE = "RespawningPlummetShootable3"
 SHOOTABLE_PREFIX = SHOOTABLE + "_UAID_"
+PANEL = "MyButton_C"
+PANEL_PREFIX = PANEL + "_UAID_"
+PANEL_PLAYS = {"13.01", "13.02", "13.04", "13.05", "13.06"}
+GYM = "/Game/Environment/Plummet/Blueprints/GymControlPanel.GymControlPanel_C"
+USABLE = SHOOTER + "UsableComponent"
+PANEL_SLOTS = {GYM: 15, GYM + CNC: 2, USABLE: 9}
 # Static names select a declaration to check, never an inferred actor class.
 AUDIO_GROUPS = {
     "Bonsai_Audio": (
@@ -189,6 +195,7 @@ LEVELS = {
     "RespawningWallPlate2_2": ("Triad_Gameplay", TRIAD),
     "RespawningWallPlate2_7": ("Ascent_Gameplay_Dynamic", ASCENT),
     SHOOTABLE: ("Plummet_Gameplay", PLUMMET),
+    PANEL: ("Plummet_Art_PreroundSequences", PLUMMET),
     "Switch_BlackMarket_3": ("Foxtrot_Gameplay", {"11.06"}),
     "Switch_BlackMarket_5": ("Juliett_Gameplay", JULIETT),
     "B_Site_Door_Switch_0": ("Ascent_Gameplay_Dynamic", ASCENT),
@@ -202,12 +209,13 @@ DESTINATION = "/Game/GameModes/Bomb/BombDestination.BombDestination_C"
 
 
 def level_key(name):
-    if name.startswith(SHOOTABLE_PREFIX):
-        if not re.fullmatch(r"[A-F0-9]{18}_[0-9]{10}", name[len(SHOOTABLE_PREFIX):]):
+    for base, prefix in ((SHOOTABLE, SHOOTABLE_PREFIX), (PANEL, PANEL_PREFIX)):
+        if name.startswith(prefix):
+            if not re.fullmatch(r"[A-F0-9]{18}_[0-9]{10}", name[len(prefix):]):
+                raise WireError("level_instance")
+            return base
+        if name == base:
             raise WireError("level_instance")
-        return SHOOTABLE
-    if name == SHOOTABLE:
-        raise WireError("level_instance")
     return name if name in LEVELS else None
 
 
@@ -290,6 +298,11 @@ AUDIO_PARAM_SLOTS = {AMBIENT.path: 3, BREEZE.path: 2}
 def _level_layout(key, build):
     if build not in LEVELS[key][1]:
         raise WireError("unvalidated_build")
+    if key == PANEL:
+        commands = {1: Function("StopSequence", 527431051)}
+        if build in PANEL_PLAYS:
+            commands[0] = Function("PlaySequence", 3976706528)
+        return GYM + CNC, 2, commands
     if key in AUDIO_LEVELS:
         function = BREEZE if AUDIO_LEVELS[key][0] == "Foxtrot_Audio" else AMBIENT
         return function.declaring_class + CNC, 1, {0: function}
