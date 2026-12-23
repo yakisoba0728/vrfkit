@@ -261,7 +261,21 @@ class Decoder:
         return {"source": "item_call", "kind": kind, "function": name,
                 "declaration_group": path, "function_handle": h, "value": value}
 
-    def decode(self, rows):
+    def _plasma_reset(self, previous, i, flag):
+        # Two native bodies ended after bNewAlive, immediately following
+        # a full-pool call on the item. Never fill in NewLife from the pool.
+        if (self.version not in ("13.02", "13.05") or flag["group_path"] != NATIVE + CNC
+                or previous is None):
+            return False
+        j, row = previous
+        if (j + 1 != i or row["group_path"] != PLASMA + CNC or type(row["packet_id"]) is not int
+                or row["packet_id"] + 1 != flag["packet_id"]
+                or any(row[k] != flag[k] for k in ("actor_net_guid", "channel_index", "time_ms"))):
+            return False
+        before = self.decode([previous])
+        return before["kind"] == "force_pool" and before["value"] == 50.
+
+    def decode(self, rows, *, previous=None):
         if self.schema.build not in BUILDS:
             raise WireError("armor_build")
         if len(rows) not in (1, 2):
@@ -302,11 +316,12 @@ class Decoder:
                 raise WireError("armor_checkpoint_call")
             if event["kind"] in ("life", "set_life"):
                 value = event["value"]
-                if value is None:
-                    if item == PLASMA:
+                if value is None and item == PLASMA:
+                    if not self._plasma_reset(previous, i, first):
                         raise WireError("armor_missing_amount")
-                elif (not 0 <= value <= (50 if item == HEAVY else 25)
-                      or (value == 0 and event["kind"] == "set_life")):
+                    event["force_pool_row_ordinal"] = previous[0]
+                elif value is not None and (not 0 <= value <= (50 if item == HEAVY else 25)
+                                            or (value == 0 and event["kind"] == "set_life")):
                     raise WireError("armor_life_range")
         return {"item_class": item, "actor_open_ordinal": opened["physical_row_ordinal"],
                 "section_net_guid": obj, **event}

@@ -111,6 +111,7 @@ def _record(file, rows, event, status):
 
 
 def _observations(source, readers, history, file, counts, reasons):
+    previous = None
     for rows in wire.grouped(source):
         first = rows[0][1]
         index = first.get("checkpoint_index")
@@ -121,11 +122,12 @@ def _observations(source, readers, history, file, counts, reasons):
         counts["snapshot_rows" if index is not None else "main_rows"] += len(rows)
         counts["observations"] += 1
         try:
-            event, status = reader.decode(rows), "decoded"
+            event, status = reader.decode(rows, previous=previous), "decoded"
         except WireError as error:
             status, event = str(error), None
             counts["rejected"] += 1
             reasons[status] += 1
+        previous = rows[0] if event and event["kind"] == "force_pool" else None
         if event:
             counts["decoded"] += 1
             kind = event["kind"]

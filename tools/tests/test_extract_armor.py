@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 from support import TempDirTestCase, run_cli
 from test_armor_sections import LIVE, call, scope
 from test_armor_wire import (BASIC, BUILD, CNC, NATIVE, PLASMA, REGISTRY, body, command, direct,
-                             lives, opening, pool, preserved, source)
+                             full_pool, lives, opening, pool, preserved, source)
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 import extract_armor as tool
 
@@ -126,6 +126,23 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(read(out, "pool_steps")[-1]["increase"], .125)
         dmg, = read(out, "damage")
         self.assertEqual([s["physical_row_ordinal"] for s in dmg["parameters"]], [8, 9, 10])
+
+    def test_full_pool_then_flag_is_adjacent_even_across_row_groups(self):
+        _, flag = lives(25.)
+        out, doc = self.report(fields=[field_row(), pool(25.), full_pool(), flag, pool(50.)])
+        self.assertFalse(doc["rejection_reasons"])
+        self.assertEqual(doc["counts"]["omitted_life"], 1)
+        record = read(out, "observations")[2]
+        self.assertEqual(record["event"]["force_pool_row_ordinal"], 2)
+        self.assertIsNone(record["event"]["value"])
+        self.assertEqual(record["parameters"][0]["raw_bits_hex"], "01")
+        step = read(out, "pool_steps")[-1]
+        self.assertEqual(step["status"], "unknown_prior")
+        self.assertIsNone(step["increase"])
+        self.assertIsNone(step["residual"])
+        out, doc = self.report(fields=[full_pool(), field_row(), flag, flag])
+        self.assertEqual(doc["rejection_reasons"], {"armor_missing_amount": 2})
+        self.assertEqual(doc["counts"]["omitted_life"], 0)
 
     def test_broken_checkpoint_declaration_does_not_fall_back_to_main_or_same_id(self):
         def corrupt(groups, members, *_):

@@ -92,6 +92,11 @@ def pool(value, h=15):
     return source(PLASMA, h, "CurrentRegenPool", 2095197785, struct.pack("<d", value), value_f64=value)
 
 
+def full_pool():
+    return source(PLASMA + CNC, 1, "ForceRegenPoolUpdate.RegenPool", 3985044800,
+                  struct.pack("<d", 50.), packet_id=50)
+
+
 class WireTests(unittest.TestCase):
     def test_checksums_distinguish_section_float_from_double_pool(self):
         for name, kind, crc in [("Life", "float", 962760191), ("CurrentRegenPool", "double", 2095197785),
@@ -179,6 +184,33 @@ class WireTests(unittest.TestCase):
         self.assertEqual([[i for i, _ in group] for group in groups], [[11, 12], [13], [14], [16]])
         for change in (dict(checkpoint_index=2), dict(packet_id=55), dict(object_net_guid=48)):
             self.assertEqual(len(list(wire.grouped([(0, amount), (1, {**alive, **change})]))), 2)
+
+    def test_native_plasma_omission_after_full_pool_has_no_implicit_amount(self):
+        flag = lives(25.)[1]
+        for build in ("13.02", "13.05"):
+            reset = decoder(build=PREFIX + build).decode([(20, flag)], previous=(19, full_pool()))
+            self.assertEqual(reset["kind"], "set_life")
+            self.assertTrue(reset["alive"])
+            self.assertIsNone(reset["value"])
+            self.assertIsNone(reset["parameter_bit_offset"])
+            self.assertEqual(reset["force_pool_row_ordinal"], 19)
+        # A different item on the same channel must never supply the reset.
+        two = decoder(opens=[opening(PLASMA), opening(PLASMA, 46)])
+        for change in (dict(packet_id=49), dict(packet_id=51), dict(packet_id=None), dict(time_ms=101),
+                       dict(channel_index=9), dict(actor_net_guid=46), dict(group_path=NATIVE + CNC)):
+            with self.assertRaisesRegex(WireError, "armor_missing_amount"):
+                two.decode([(20, flag)], previous=(19, {**full_pool(), **change}))
+        for change in (dict(object_net_guid=44), dict(compatible_checksum=0), dict(raw_bits=struct.pack("<d", 49.)),
+                       dict(field_name="ForceRegenPoolUpdate", compatible_checksum=None,
+                            raw_bits=b"\0\0", bit_count=9)):
+            with self.assertRaises(WireError):
+                decoder().decode([(20, flag)], previous=(19, {**full_pool(), **change}))
+        whole = preserved(command(2, 2, body((1, BitWriter().write(1, 1)))))
+        for invalid, row, previous in [(decoder(), flag, (18, full_pool())), (decoder(), flag, (19, pool(50.))),
+                                       (decoder(), whole, (19, full_pool())),
+                                       (decoder(build=PREFIX + "13.01"), flag, (19, full_pool()))]:
+            with self.assertRaises(WireError):
+                invalid.decode([(20, row)], previous=previous)
 
     def test_snapshot_member_must_be_declared_by_the_concrete_class(self):
         zero = source(BASIC, 3, "Life", 962760191, struct.pack("<f", 0.), value_f64=0.)
