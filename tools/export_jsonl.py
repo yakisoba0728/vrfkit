@@ -180,21 +180,33 @@ def _hex_tokens(column: pa.Array) -> pa.Array:
     return pc.binary_join_element_wise(_QUOTE, digits, _QUOTE, _EMPTY)
 
 
+def _json_tokens(column: pa.Array) -> pa.Array:
+    """Encode distinct text and native half floats with Python's JSON rules."""
+    return pa.array([None if v is None else _ENCODER.encode(v)
+                     for v in column.to_pylist()], type=_TEXT)
+
+
 def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
     """JSON scalar tokens. The final join supplies the literal null for missing cells."""
     if pa.types.is_dictionary(column.type):
         # A Parquet dictionary can span many batches. Only escape values
         # actually used here, once per distinct index in this block.
         used = column.indices.dictionary_encode()
-        tokens = column_fragments(column.dictionary.take(used.dictionary), encoding)
+        words = column.dictionary.take(used.dictionary)
+        tokens = (_json_tokens(words) if encoding == "json_string"
+                  else column_fragments(words, encoding))
         return tokens.take(used.indices)
+    if encoding == "json_string":
+        # Plain UTF-8 in Arrow can still repeat for thousands of rows.
+        # Quote the distinct text once, as for dictionary columns.
+        words = column.dictionary_encode()
+        return _json_tokens(words.dictionary).take(words.indices)
     if encoding in ("json_integer", "json_boolean"):
         return pc.cast(column, _TEXT)
-    if encoding == "json_string" or column.type == pa.float16():
+    if column.type == pa.float16():
         # On older Arrow, half floats reach the strict JSON encoder as
         # NumPy scalars. Keep its refusal instead of silently widening them.
-        return pa.array([None if v is None else _ENCODER.encode(v)
-                         for v in column.to_pylist()], type=_TEXT)
+        return _json_tokens(column)
     if encoding == "json_number_finite":
         if column.type == pa.float32():
             tokens, indices = arrow_json.float32_tokens(column, repr, text_type=_TEXT)

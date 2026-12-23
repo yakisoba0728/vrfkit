@@ -127,9 +127,11 @@ assert counts["columns"] == 2
 
 The implementation reads `ParquetFile.iter_batches` with read-ahead buffering
 and threaded column reads disabled. It holds one Arrow batch and assembles
-blocks of up to 2,048 rows in Arrow. Each block encodes only the dictionary
-entries it uses, hex-encodes contiguous binary data and writes the joined
-UTF-8 bytes directly. Up to eight float32 columns share one dictionary of bit
+blocks of up to 2,048 rows in Arrow. Each block quotes only the dictionary
+entries it uses. For plain text such as checkpoint IDs, it builds a local
+dictionary so repeated values are quoted once. It hex-encodes contiguous
+binary data and writes the joined UTF-8 bytes directly.
+Up to eight float32 columns share one dictionary of bit
 patterns per block, including the eight movement coordinates, velocities and
 angles. These tokens retain Python's spelling, including the sign of zero.
 The reader never collects the batch iterator

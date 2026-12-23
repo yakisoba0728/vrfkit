@@ -373,6 +373,22 @@ class FastPathTests(TempDirTestCase):
                 self.assertEqual(tokens.to_pylist(), expected)
                 self.assertEqual(raw.to_pylist(), values)
 
+    def test_only_referenced_strings_are_quoted_once_per_block(self):
+        words = ['"quoted"\n', "", "null", None, "unused"]
+        indices = [4, None, 3, 0, 1, 0, 2, 1, None, 4]
+        for kind in (pa.string(), pa.large_string()):
+            dictionary = pa.DictionaryArray.from_arrays(
+                pa.array(indices, pa.int8()), pa.array(words, kind))
+            for source in (dictionary, dictionary.dictionary_decode()):
+                with self.subTest(kind=source.type):
+                    column = source.slice(1, 8)
+                    encoder = export_jsonl._ENCODER
+                    with mock.patch.object(encoder, "encode", wraps=encoder.encode) as encode:
+                        tokens = export_jsonl.column_fragments(column, "json_string")
+                    self.assertCountEqual([call.args[0] for call in encode.call_args_list], words[:3])
+                    expected = [None if v is None else json.dumps(v) for v in column.to_pylist()]
+                    self.assertEqual(tokens.to_pylist(), expected)
+
     def test_float_tokens_match_python_bytes_for_signed_zero_and_extreme_floats(self):
         table = pa.table({
             "f32": pa.array([-0., 0., None, 0.1, 2.**-149, -0., 2.**127], pa.float32()),
