@@ -60,6 +60,11 @@ def _signature(build, fn, declared):
             slots = {i + 1: arg for i, arg in slots.items() if i not in (6, 25)}
             slots[0] = ("EffectManagerComponent", 1051633025)
     params = declared.get(CLIENT_ARGS if fn == CLIENT else BASE + ":" + fn, {})
+    return signature(fn, slots, params)
+
+
+def signature(fn, slots, params):
+    """Only accept declared slots, including both members of each tagged array."""
     return {fn + "." + key: (i, key, crc) for i, (key, crc) in slots.items()
             if params.get(i) == (key, crc)
             and all(params.get(i + j) == entry for j, entry in enumerate(INNER.get(key, ()), 1))}
@@ -73,6 +78,10 @@ def grouped(fields, build):
     """Split consecutive RPCs even when identical commands share one packet."""
     heads = {PLAY + ".EffectContainer", CLIENT + ".EffectManagerComponent",
              STOP + (".SourceID" if build in SOURCE_FIRST else ".EffectID")}
+    return split_calls(fields, heads)
+
+
+def split_calls(fields, heads):
     call = []
     previous = None
     for index, row in fields:
@@ -87,6 +96,32 @@ def grouped(fields, build):
         yield call
 
 
+def parameters(rows, sig, needed):
+    start, first = rows[0]
+    last, members = -1, {}
+    for k, (ordinal, row) in enumerate(rows):
+        entry = sig.get(row["field_name"])
+        if (not entry or ordinal != start + k or any(row[c] != first[c] for c in COORDINATES)
+                or row["compatible_checksum"] != entry[2] or entry[0] <= last):
+            raise WireError("effect_parameter")
+        last, name, _ = entry
+        members[name] = row
+    if not needed <= members.keys():
+        raise WireError("effect_missing_parameter")
+    return members
+
+
+def container(registry, row):
+    guid = _ref(row)
+    name, parent = registry.get(guid, (None, None))
+    package, outer = registry.get(parent, (None, None))
+    if (not guid & 1 or not parent or not parent & 1 or not name or not name.endswith("_C")
+            or not package or not package.startswith("/Game/") or outer is not None
+            or package.rsplit("/", 1)[-1].lower() != name[:-2].lower()):
+        raise WireError("effect_container")
+    return {"container_net_guid": guid, "container_path": name, "container_package": package}
+
+
 class Decoder:
     def __init__(self, build, declared, registry, actors: Actors):
         self.build, self.declared, self.registry, self.actors = build, declared, registry, actors
@@ -96,7 +131,7 @@ class Decoder:
     def _members(self, rows):
         if self.build not in BUILDS or not rows:
             raise WireError("effect_build_or_call")
-        start, first = rows[0]
+        first = rows[0][1]
         group, slot = first["group_path"], first["handle"]
         fn = (first["field_name"] or "").partition(".")[0]
         if fn not in ROUTES:
@@ -105,17 +140,7 @@ class Decoder:
         if (slot not in handles or (fn != CLIENT and group != CNC)
                 or self.declared.get(group, {}).get(slot) != (fn, crc)):
             raise WireError("effect_function")
-        sig, last, members = self.signatures[fn], -1, {}
-        for k, (ordinal, row) in enumerate(rows):
-            entry = sig.get(row["field_name"])
-            if (not entry or ordinal != start + k or any(row[c] != first[c] for c in COORDINATES)
-                    or row["compatible_checksum"] != entry[2] or entry[0] <= last):
-                raise WireError("effect_parameter")
-            last, name, _ = entry
-            members[name] = row
-        if not NEEDED[fn] <= members.keys():
-            raise WireError("effect_missing_parameter")
-        return fn, members
+        return fn, parameters(rows, self.signatures[fn], NEEDED[fn])
 
     def _target(self, first, members, client):
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
@@ -136,16 +161,6 @@ class Decoder:
         return {"manager_net_guid": obj, "target_net_guid": target, "target_class": owner["class_path"],
                 "target_open_ordinal": owner["physical_row_ordinal"], "rpc_open_ordinal": opened["physical_row_ordinal"]}
 
-    def _container(self, row):
-        guid = _ref(row)
-        name, parent = self.registry.get(guid, (None, None))
-        package, outer = self.registry.get(parent, (None, None))
-        if (not guid & 1 or not parent or not parent & 1 or not name or not name.endswith("_C")
-                or not package or not package.startswith("/Game/") or outer is not None
-                or package.rsplit("/", 1)[-1].lower() != name[:-2].lower()):
-            raise WireError("effect_container")
-        return {"container_net_guid": guid, "container_path": name, "container_package": package}
-
     def _play(self, first, members, client):
         def array(key):
             if key not in members:
@@ -159,7 +174,7 @@ class Decoder:
         path, outer = self.registry.get(context, (None, None))
         if client and (not context or path != "ReadyingState" or outer != first["actor_net_guid"]):
             raise WireError("effect_gun_context")
-        return {**self._container(members["EffectContainer"]), "context_net_guid": context, "context_path": path,
+        return {**container(self.registry, members["EffectContainer"]), "context_net_guid": context, "context_path": path,
                 "context_outer_net_guid": outer, "objects": objects, "floats": array("FloatValues"),
                 "vectors": array("VectorValues"), "wait_on_actor_net_guid": _ref(members["WaitOnReplicationActor"]),
                 "controller_net_guid": _ref(members["ClientControllerThatTriggered"])

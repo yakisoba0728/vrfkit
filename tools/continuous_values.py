@@ -129,22 +129,17 @@ def _leaf(bits, handle):
     return bits.take_bytes(width), width
 
 
-def values(tags, kind, client, raw, width, text):
-    """The gun's leading manager parameter shifts even the nested handles."""
-    head = PAIR[kind] + int(client)
+def pairs(kind, raw, width, text, *, head, limit):
+    """A complete list of (tag index, value) with adjacent tag and value slots."""
     bits = ExactBits(raw, width)
     n = bits.packed()
-    if not 1 <= n <= 8:
+    if not 1 <= n <= limit:
         raise WireError("effect_values_size")
-    pairs, result = [], {}
+    data_pairs = []
     for i in range(n):
         if bits.packed() != i + 1:
             raise WireError("effect_values_index")
         tag = reference(*_leaf(bits, head))
-        key, crc = tags.get(tag, ("", None))
-        ammo = kind == "FloatValues" and key == "FiringState.AmmoRemaining"
-        if crc != 0 or not (ammo or key == "FXC" or key.startswith("FXC.")) or key in result:
-            raise WireError("effect_values_tag")
         data, size = _leaf(bits, head + 1)
         if kind == "ObjectValues":
             value = reference(data, size)
@@ -158,10 +153,21 @@ def values(tags, kind, client, raw, width, text):
                 raise WireError("effect_values_float")
         if bits.packed():
             raise WireError("effect_values_extra_member")
-        result[key] = value
-        pairs.append((tag, value))
+        data_pairs.append((tag, value))
     if bits.packed():
         raise WireError("effect_values_extra_item")
     bits.finish()
-    _check_values(text, kind, pairs)
+    _check_values(text, kind, data_pairs)
+    return data_pairs
+
+
+def values(tags, kind, client, raw, width, text):
+    """The gun's leading manager parameter shifts even the nested handles."""
+    result = {}
+    for tag, value in pairs(kind, raw, width, text, head=PAIR[kind] + int(client), limit=8):
+        key, crc = tags.get(tag, ("", None))
+        ammo = kind == "FloatValues" and key == "FiringState.AmmoRemaining"
+        if crc != 0 or not (ammo or key == "FXC" or key.startswith("FXC.")) or key in result:
+            raise WireError("effect_values_tag")
+        result[key] = value
     return result
