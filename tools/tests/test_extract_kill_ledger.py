@@ -10,7 +10,7 @@ import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from support import TempDirTestCase, read_parquet
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_kill_ledger as tool
 from test_extract_kill_observations import SCHEMA, array, row as field_row
 from wire_fixtures import write_empty_tables
@@ -74,6 +74,17 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(index.resolve(100,30)['status'],'lifecycle_time_regression')
 
 
+    def test_nullable_lifecycle_and_mapping_coordinates_do_not_break_ordering(self):
+        index = ActorIdentityIndex([actor(time=None)], [(0, prop())])
+        self.assertEqual(index.resolve(100, 40)['status'], 'lifecycle_time_regression')
+        index = ActorIdentityIndex([actor(packet=None)], [(0, prop())])
+        self.assertEqual(index.resolve(100, 40)['status'], 'lifecycle_time_regression')
+        index = ActorIdentityIndex([actor()], [(0, prop(time=None))])
+        self.assertEqual(index.resolve(100, 40)['status'], 'no_prior_player_state')
+        index = ActorIdentityIndex([actor()], [(0, prop(packet=None))])
+        self.assertEqual(index.resolve(100, 40)['status'], 'no_prior_player_state')
+
+
 class JoinTests(unittest.TestCase):
     @staticmethod
     def death(time=100):
@@ -121,6 +132,12 @@ class JoinTests(unittest.TestCase):
         self.assertEqual(tool.resolve_round([first,first],11)['status'],'ambiguous_round')
         later=dict(first,time1=20,payload_issue='payload_tag')
         self.assertEqual(tool.resolve_round([first,later],21)['status'],'unvalidated_round')
+
+
+    def test_an_observation_without_a_time_cannot_match(self):
+        observation = self.observation()
+        observation['time_ms'] = None
+        self.assertEqual(match_deaths([self.death()], [observation])[0], [])
 
 
 class PayloadTests(unittest.TestCase):
@@ -253,6 +270,45 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(got['counts']['unmatched_with_different_killer_context'],1)
         context=got['unmatched_main_observations'][0]['different_killer_same_victim_context']
         self.assertEqual(context,[{'event_row_ordinal':1,'event_killer_player_state_ref':21,'replication_lag_ms':9}])
+
+    def test_an_observation_without_a_time_is_retained_unmatched(self):
+        root = self.tmp(); export = make_export(root / 'export'); path = export / 'fields.parquet'
+        table = read_parquet(path); rows = table.to_pylist()
+        for row in rows:
+            if (row['field_name'] or '').startswith('KillData'):
+                row['time_ms'] = None
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+        got = tool.extract(export)
+        self.assertEqual(got['counts']['matched_pairs'], 0)
+        self.assertEqual(got['unmatched_main_observations'][0]['status'], 'no_candidate')
+        self.assertEqual(got['unmatched_main_observations'][0]['different_killer_same_victim_context'], [])
+
+    def test_non_finite_payload_seconds_is_retained_as_absence_and_json_writes(self):
+        root = self.tmp(); export = make_export(root / 'export'); path = export / 'events.parquet'
+        table = read_parquet(path); rows = table.to_pylist()
+        for row in rows:
+            row['payload_seconds'] = float('nan')
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+        out = root / 'ledger.json'
+        code, stdout, stderr = run_cli(tool.main, '--export', export, '--out', out)
+        self.assertEqual(code, 0, stderr)
+        result = json.loads(out.read_text(encoding='utf-8'))
+        self.assertIsNone(result['death_events'][0]['payload_seconds'])
+        self.assertEqual(result['death_events'][0]['payload_issue'], 'payload_seconds_column')
+        self.assertIsNone(result['round_start_events'][0]['payload_seconds'])
+        self.assertEqual(result['round_start_events'][0]['payload_issue'], 'payload_seconds_column')
+
+    def test_cli_prints_every_counter_with_its_zero(self):
+        root = self.tmp(); export = make_export(root / 'export'); out = root / 'ledger.json'
+        code, stdout, stderr = run_cli(tool.main, '--export', export, '--out', out)
+        self.assertEqual(code, 0, stderr)
+        result = json.loads(out.read_text(encoding='utf-8'))
+        for key, value in result['counts'].items():
+            if isinstance(value, dict):
+                for subkey in value:
+                    self.assertIn(f"  {key}.{subkey}: ", stdout)
+            else:
+                self.assertIn(f"  {key}: ", stdout)
 
     def test_cli_refuses_source_aliases_without_writing(self):
         root=self.tmp(); export=make_export(root/'export')

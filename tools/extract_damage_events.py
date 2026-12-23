@@ -28,6 +28,7 @@ anything unpaired fails the run.
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -118,7 +119,8 @@ SCHEMA = pa.schema([
     ("damage_type_name", pa.string()), ("weapon_source", pa.string()),
 ])
 COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
-              "untyped parameter rows", "unparsed vectors", "actor GUIDs with two classes",
+              "untyped parameter rows", "non-finite scalar values", "unparsed vectors",
+              "actor GUIDs with two classes",
               "weapon GUIDs without a class", "weapon classes from net_guids",
               "weapon classes from DamageCauser", "weapon classes without a display name",
               "damage types without a name", "killing blows on a player body",
@@ -160,6 +162,8 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
         counts["weapon GUIDs without a class"] += 1
         return None, None
     path = classes.get(causer) if causer else None
+    if not path:
+        path = net_paths.get(causer) if causer else None
     if path and ABILITY_CAUSER_MARK in path:
         counts["weapon classes from DamageCauser"] += 1
         return path, "damage_causer"
@@ -197,7 +201,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     identity = load_player_bodies(export, manifest)
     counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
     bodies = identity.subjects
-    subject_of_state = {p.get("actor_net_guid"): p.get("subject") for p in manifest.get("players", [])}
+    subject_of_state = {p.get("actor_net_guid"): p.get("subject")
+                        for p in manifest.get("players", []) if p.get("actor_net_guid") is not None}
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
     rows, blows, deaths = [], defaultdict(list), defaultdict(list)
@@ -219,6 +224,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             elif SENTINELS.get(column) == value:
                 counts["sentinels nulled"] += 1
                 value = None
+            elif value_column == "value_f64" and not math.isfinite(value):
+                counts["non-finite scalar values"] += 1
+                value = None
             out[column] = value
         for parameter, (column, value_column) in EXTRA_SCALARS.items():
             row = parameters.get(parameter)
@@ -230,17 +238,25 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         for parameter, prefix in _VECTOR_PREFIXES.items():
             if parameter in parameters:
                 try:
-                    out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = map(
-                        float, parameters[parameter]["value_str"].strip("()").split(","))
+                    vector = tuple(map(
+                        float, parameters[parameter]["value_str"].strip("()").split(",")))
+                    if len(vector) != 3:
+                        raise ValueError
+                    if not all(math.isfinite(v) for v in vector):
+                        counts["unparsed vectors"] += 1
+                        continue
+                    out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = vector
                 except (AttributeError, ValueError):
                     counts["unparsed vectors"] += 1
         for column in GUID_COLUMNS:
             out[column] = out[column] or None  # GUID 0 is the null reference
         out["damager_subject"] = subject_of_state.get(out["damager_player_state"])
         causer = parameters.get("DamageCauser")
+        causer_guid = causer["value_i64"] if causer else None
+        if causer is not None and causer_guid is None:
+            counts["untyped parameter rows"] += 1
         out["weapon_class_path"], out["weapon_source"] = resolve_weapon(
-            out["weapon_net_guid"], causer["value_i64"] if causer else None,
-            classes, net_paths, counts)
+            out["weapon_net_guid"], causer_guid, classes, net_paths, counts)
         if out["weapon_class_path"]:
             hit = EQUIPPABLE_BY_PATH.get(out["weapon_class_path"])
             out["weapon_name"] = ABILITY_NAMES.get(out["weapon_class_path"]) or (hit[0] if hit else None)
@@ -259,7 +275,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if group == "characterDeath":
             deaths[victim].append(time_ms)
     for victim in blows.keys() | deaths.keys():
-        blow_times, death_times = sorted(blows[victim]), sorted(deaths[victim])
+        blow_all, death_all = blows[victim], deaths[victim]
+        blow_times = sorted(t for t in blow_all if type(t) is int)
+        death_times = sorted(t for t in death_all if type(t) is int)
         # Skip expired deaths without shifting every later match by one.
         paired = cursor = 0
         for blow in blow_times:
@@ -268,11 +286,11 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             if cursor < len(death_times) and death_times[cursor] <= blow:
                 paired += 1
                 cursor += 1
-        counts["killing blows on a player body"] += len(blow_times)
-        counts["characterDeath events"] += len(death_times)
+        counts["killing blows on a player body"] += len(blow_all)
+        counts["characterDeath events"] += len(death_all)
         counts["kill feed pairs"] += paired
-        counts["killing blows without a death"] += len(blow_times) - paired
-        counts["deaths without a killing blow"] += len(death_times) - paired
+        counts["killing blows without a death"] += len(blow_all) - paired
+        counts["deaths without a killing blow"] += len(death_all) - paired
     if counts["killing blows without a death"] or counts["deaths without a killing blow"]:
         problems.append("the kill feed does not pair one to one with characterDeath")
     return rows, counts, problems

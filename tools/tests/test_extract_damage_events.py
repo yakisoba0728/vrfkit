@@ -138,6 +138,27 @@ class ExtractDamageEventsTests(TempDirTestCase):
             self.assertIn(f"  {key}: ", stdout)
 
 
+    def test_a_manifest_player_without_an_actor_guid_does_not_claim_a_null_damager(self):
+        rows = [(t, a, n, *((0,) + tuple(v[1:]) if n.endswith(".DamagerPlayerState") else v))
+                for t, a, n, *v in invocation(100, WALL)]
+        self.write(rows, [])
+        manifest = json.loads((self.export / "manifest.json").read_text(encoding="utf-8"))
+        manifest["players"].append({"subject": "ghost"})
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        built, _, _ = damage.build(self.export)
+        self.assertIsNone(built[0]["damager_player_state"])
+        self.assertIsNone(built[0]["damager_subject"])
+
+    def test_a_death_without_a_time_is_unpaired_and_fails_the_run(self):
+        self.write(invocation(108, PAWN, killed=True), [(None, PAWN)])
+        rows, counts, problems = damage.build(self.export)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((counts["characterDeath events"], counts["kill feed pairs"],
+                          counts["killing blows without a death"],
+                          counts["deaths without a killing blow"]), (1, 0, 1, 1))
+        self.assertTrue(problems)
+
+
 SALVO = "/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C"
 EXPLOSION = ("/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion."
              "GameObject_Cashew_E_Explosion_C")
@@ -251,6 +272,35 @@ class AppendedColumnsTests(TempDirTestCase):
         from equippable_table import EQUIPPABLE_BY_PATH
         self.assertEqual(set(damage.ABILITY_NAMES) & set(EQUIPPABLE_BY_PATH), set())
         self.assertTrue(all(damage.ABILITY_CAUSER_MARK in path for path in damage.ABILITY_NAMES))
+
+    def test_an_untyped_damage_causer_is_counted_not_silently_ignored(self):
+        rows = replace_params(extras(100, WALL), EquippableUsed=(0, None, None, None))
+        rows += [(100, WALL, f"{POINT}.DamageCauser", None, None, None, None)]
+        row, counts = self.only(rows)
+        self.assertEqual((row["weapon_class_path"], row["weapon_source"]), (None, None))
+        self.assertEqual(counts["untyped parameter rows"], 1)
+
+    def test_a_damage_causer_in_net_guids_resolves_the_ability(self):
+        rows = replace_params(extras(100, WALL), EquippableUsed=(0, None, None, None))
+        rows += [(100, WALL, f"{POINT}.DamageCauser", CAUSER, None, None, None)]
+        row, counts = self.only(
+            rows, net_guids={DMG_TYPE: "DmgType_Cashew_E_Missile_C", CAUSER: EXPLOSION},
+            actors={WALL: "/Game/X/Wall.Wall_C"})
+        self.assertEqual((row["weapon_class_path"], row["weapon_name"], row["weapon_source"]),
+                         (EXPLOSION, "Guided Salvo", "damage_causer"))
+        self.assertEqual(counts["weapon classes from DamageCauser"], 1)
+
+    def test_non_finite_scalars_become_null_and_are_counted(self):
+        rows = replace_params(extras(100, WALL), DamageDealt=(None, float("nan"), None, None))
+        row, counts = self.only(rows)
+        self.assertIsNone(row["damage_dealt"])
+        self.assertEqual(counts["non-finite scalar values"], 1)
+
+    def test_a_non_finite_vector_is_unparsed_and_left_null(self):
+        rows = replace_params(extras(100, WALL), DamageOrigin=(None, None, None, "(nan,1,2)"))
+        row, counts = self.only(rows)
+        self.assertEqual((row["origin_x"], row["origin_y"], row["origin_z"]), (None, None, None))
+        self.assertEqual(counts["unparsed vectors"], 1)
 
     def test_the_cli_schema_round_trips_the_new_columns(self):
         self.write_tables(extras(100, WALL))
