@@ -188,20 +188,21 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
         return tokens.take(used.indices)
     if encoding in ("json_integer", "json_boolean"):
         return pc.cast(column, _TEXT)
+    if encoding == "json_string" or column.type == pa.float16():
+        # On older Arrow, half floats reach the strict JSON encoder as
+        # NumPy scalars. Keep its refusal instead of silently widening them.
+        return pa.array([None if v is None else _ENCODER.encode(v)
+                         for v in column.to_pylist()], type=_TEXT)
     if encoding == "json_number_finite":
         if column.type == pa.float32():
             tokens, indices = arrow_json.float32_tokens(column, repr, text_type=_TEXT)
             return tokens.take(indices)
         # Keep -0.0 distinct, then widen as to_pylist does.
-        bits = {16: pa.uint16(), 64: pa.uint64()}[column.type.bit_width]
-        used = column.view(bits).dictionary_encode()
+        used = column.view(pa.uint64()).dictionary_encode()
         values = used.dictionary.view(column.type).to_numpy(zero_copy_only=False)
         return pa.array(list(map(repr, values.tolist())), type=_TEXT).take(used.indices)
     if encoding == "hex":
         return _hex_tokens(column)
-    if encoding == "json_string":
-        return pa.array([None if v is None else _ENCODER.encode(v)
-                         for v in column.to_pylist()], type=_TEXT)
     if encoding == "json_null":
         return pa.nulls(len(column), type=_TEXT)
     raise ValueError(f"unsupported encoding: {encoding}")

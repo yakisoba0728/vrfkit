@@ -387,6 +387,24 @@ class FastPathTests(TempDirTestCase):
                            for row in table.to_pylist())
         self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode("utf-8"))
 
+    def test_half_floats_follow_the_native_scalar_encoder_on_each_arrow_version(self):
+        half = pa.array([0x3266, None, 0x8000, 0x7bff], type=pa.uint16()).view(pa.float16())
+        table = pa.table({"half": half})
+        export, output = self.export(table)
+        try:
+            expected = "".join(json.dumps({"type": "row", "values": row},
+                                          separators=(",", ":"), allow_nan=False) + "\n"
+                               for row in table.to_pylist())
+        except TypeError:
+            # PyArrow 15 returns NumPy float16 scalars here.
+            output.write_bytes(b"previous")
+            with self.assertRaisesRegex(TypeError, "not JSON serializable"):
+                export_jsonl.export_jsonl(export, output)
+            self.assertEqual(output.read_bytes(), b"previous")
+        else:
+            export_jsonl.export_jsonl(export, output)
+            self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+
     def test_dictionary_finiteness_checks_only_referenced_values_in_projection_order(self):
         def batch(last):
             column = pa.DictionaryArray.from_arrays(
