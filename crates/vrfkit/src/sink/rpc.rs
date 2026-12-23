@@ -12,8 +12,7 @@ use vrf_decode::{
     ArrayFieldSchema, DecodeErrorKind, EffectArrayKind, EffectBlobError, FieldType,
     LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
     LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
-    apply_overlay_resolved, decode_effect_blob_json, decode_struct_array,
-    decode_struct_array_exact, resolve_overlay,
+    apply_overlay_resolved, decode_effect_blob_json, resolve_overlay,
 };
 use vrf_schema::NetGuidCache;
 
@@ -476,9 +475,9 @@ impl ExportSink<'_> {
         raw: &[u8],
         bit_count: u32,
     ) {
-        let flattened =
-            decode_struct_array(raw, bit_count, Some(schema), &[], &mut self.stats.array);
-        for field in &flattened {
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let flattened = decoder.decode(raw, bit_count, Some(schema), &[], &mut self.stats.array);
+        for field in flattened {
             let columns = match life_change_member_type(&field.path) {
                 Some(ft) => super::blobs::decode_leaf_with_stats(
                     ft,
@@ -496,6 +495,7 @@ impl ExportSink<'_> {
                 columns,
             );
         }
+        self.channel_state.recycle_fields(decoder);
     }
 
     /// Emit an RPC struct array's leaves when every element holds exactly
@@ -513,7 +513,8 @@ impl ExportSink<'_> {
         members: &[(u32, &[u32], &str, FieldType)],
     ) -> u64 {
         let mut isolated = vrf_decode::ArrayDecodeStats::default();
-        let flattened = decode_struct_array_exact(raw, bit_count, declared, &mut isolated);
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let flattened = decoder.decode_exact(raw, bit_count, declared, &mut isolated);
         self.stats.array.merge_from(&isolated);
         if !isolated.is_clean() {
             return 0;
@@ -530,7 +531,7 @@ impl ExportSink<'_> {
         let mut decoded = Vec::new();
         if !failed {
             decoded.reserve(flattened.len());
-            for field in &flattened {
+            for field in flattened {
                 let Some(&(.., kind)) = members.iter().find(|&&(handle, widths, suffix, _)| {
                     field.handle == handle
                         && widths.contains(&field.bit_count)
@@ -572,7 +573,7 @@ impl ExportSink<'_> {
             return 0;
         }
         let pushed = flattened.len() as u64;
-        for (field, columns) in flattened.into_iter().zip(decoded) {
+        for (field, columns) in flattened.iter().zip(decoded) {
             self.push_child(
                 rpc_handle,
                 &[prefix, &field.path],
@@ -581,6 +582,7 @@ impl ExportSink<'_> {
                 columns,
             );
         }
+        self.channel_state.recycle_fields(decoder);
         pushed
     }
 

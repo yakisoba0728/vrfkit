@@ -786,6 +786,7 @@ impl ExportSink<'_> {
             ArrayKind::Measured(route) => Some(route),
             ArrayKind::Rounds | ArrayKind::AbilityCasts => None,
         };
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
         let flattened = match route {
             None => {
                 let schema = match kind {
@@ -794,13 +795,7 @@ impl ExportSink<'_> {
                     ArrayKind::AbilityCasts => &ABILITY_CASTS_SCHEMA,
                     ArrayKind::Measured(_) => unreachable!("measured route handled separately"),
                 };
-                vrf_decode::decode_struct_array(
-                    raw,
-                    bit_count,
-                    Some(schema),
-                    &names,
-                    &mut self.stats.array,
-                )
+                decoder.decode(raw, bit_count, Some(schema), &names, &mut self.stats.array)
             }
             Some(route) => {
                 let blinds = route == MeasuredArrayRoute::ActiveBlinds;
@@ -845,8 +840,7 @@ impl ExportSink<'_> {
                     return;
                 }
                 let mut walk = ArrayDecodeStats::default();
-                let flattened =
-                    vrf_decode::decode_struct_array_exact(raw, array_bits, &names, &mut walk);
+                let flattened = decoder.decode_exact(raw, array_bits, &names, &mut walk);
                 self.stats.array.merge_from(&walk);
                 if !walk.is_clean() {
                     return;
@@ -967,6 +961,7 @@ impl ExportSink<'_> {
                 }
             }
         }
+        self.channel_state.recycle_fields(decoder);
         if let Some(route) = route {
             *self.stats.route_children(route) += self.stats.fields_emitted - rows_before;
         }
@@ -1011,13 +1006,14 @@ impl ExportSink<'_> {
             return;
         };
         let mut walk = ArrayDecodeStats::default();
-        let flattened = vrf_decode::decode_struct_array_exact(raw, array_bits, &names, &mut walk);
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let flattened = decoder.decode_exact(raw, array_bits, &names, &mut walk);
         self.stats.array.merge_from(&walk);
         if !walk.is_clean() {
             return;
         }
         let mut decoded = Vec::with_capacity(flattened.len());
-        for field in &flattened {
+        for field in flattened {
             let columns = decode_leaf_with_stats(
                 FieldType::ObjectNetGuid,
                 &field.raw_bits,
@@ -1052,6 +1048,7 @@ impl ExportSink<'_> {
                 columns,
             );
         }
+        self.channel_state.recycle_fields(decoder);
     }
 
     fn note_single_object_array_refusal(&mut self, route: MeasuredArrayRoute) {

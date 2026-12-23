@@ -43,7 +43,7 @@ pub const MAX_RECURSION_DEPTH: u32 = 12;
 pub const MAX_TOTAL_LEAVES: usize = 65_536;
 
 /// A single flattened field emitted from array decoding.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FlattenedField {
     /// Dotted path from the array root, e.g. `"[2].Reports[1].DamageDealt"`; the
     /// caller prepends the parent field name.
@@ -138,7 +138,9 @@ pub fn decode_struct_array(
     declared: &[Option<&str>],
     stats: &mut ArrayDecodeStats,
 ) -> Vec<FlattenedField> {
-    decode_struct_array_window(data, bit_count, schema, declared, stats, true)
+    let mut decoder = StructArrayDecoder::for_single_walk(bit_count);
+    decoder.decode(data, bit_count, schema, declared, stats);
+    decoder.fields
 }
 
 /// Walk a flat struct array without accepting the optional trailer. Remaining
@@ -150,32 +152,107 @@ pub fn decode_struct_array_exact(
     declared: &[Option<&str>],
     stats: &mut ArrayDecodeStats,
 ) -> Vec<FlattenedField> {
-    decode_struct_array_window(data, bit_count, None, declared, stats, false)
+    let mut decoder = StructArrayDecoder::for_single_walk(bit_count);
+    decoder.decode_exact(data, bit_count, declared, stats);
+    decoder.fields
 }
 
-fn decode_struct_array_window(
-    data: &[u8],
-    bit_count: u32,
-    schema: Option<&ArrayFieldSchema>,
-    declared: &[Option<&str>],
-    stats: &mut ArrayDecodeStats,
-    trailer: bool,
-) -> Vec<FlattenedField> {
-    // An empty window is no array and no anomaly.
-    if bit_count == 0 {
-        return Vec::new();
+/// Reusable backing storage for independent struct-array walks. Only the
+/// returned slice belongs to the current walk. Use [`Self::trim`] after
+/// consuming it to limit retained memory between inputs.
+#[derive(Default, Debug, Clone)]
+pub struct StructArrayDecoder {
+    fields: Vec<FlattenedField>,
+    path: String,
+    /// Longest prefix written since the last trim.
+    dirty_end: usize,
+}
+
+impl StructArrayDecoder {
+    fn for_single_walk(bit_count: u32) -> Self {
+        if bit_count == 0 {
+            return Self::default();
+        }
+        Self {
+            fields: Vec::with_capacity(32),
+            path: String::with_capacity(64),
+            dirty_end: 0,
+        }
     }
-    let mut sink = StructSink {
-        trailer,
-        declared,
-        schema,
-        depth: 0,
-        path: String::with_capacity(64),
-        output: Vec::with_capacity(32),
-        leaf_cap_hit: false,
-    };
-    walk_root(data, bit_count, &mut sink, stats);
-    sink.output
+
+    /// Like [`decode_struct_array`], borrowing the results until the next call.
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        bit_count: u32,
+        schema: Option<&ArrayFieldSchema>,
+        declared: &[Option<&str>],
+        stats: &mut ArrayDecodeStats,
+    ) -> &[FlattenedField] {
+        self.walk(data, bit_count, schema, declared, stats, true)
+    }
+
+    /// Like [`decode_struct_array_exact`], with the same counter requirements.
+    pub fn decode_exact(
+        &mut self,
+        data: &[u8],
+        bit_count: u32,
+        declared: &[Option<&str>],
+        stats: &mut ArrayDecodeStats,
+    ) -> &[FlattenedField] {
+        self.walk(data, bit_count, None, declared, stats, false)
+    }
+
+    fn walk(
+        &mut self,
+        data: &[u8],
+        bit_count: u32,
+        schema: Option<&ArrayFieldSchema>,
+        declared: &[Option<&str>],
+        stats: &mut ArrayDecodeStats,
+        trailer: bool,
+    ) -> &[FlattenedField] {
+        if bit_count == 0 {
+            return &[];
+        }
+        self.path.clear();
+        let mut sink = StructSink {
+            trailer,
+            declared,
+            schema,
+            depth: 0,
+            path: &mut self.path,
+            output: &mut self.fields,
+            used: 0,
+            leaf_cap_hit: false,
+        };
+        walk_root(data, bit_count, &mut sink, stats);
+        let used = sink.used;
+        self.dirty_end = self.dirty_end.max(used);
+        &self.fields[..used]
+    }
+
+    /// Release outliers before retaining this decoder between packets.
+    /// Keep at most 2,048 slots, with paths and payloads up to 256 bytes each.
+    pub fn trim(&mut self) {
+        const MAX_SLOTS: usize = 2048;
+        const MAX_BYTES: usize = 256;
+        if self.fields.capacity() > MAX_SLOTS || self.path.capacity() > MAX_BYTES {
+            *self = Self::default();
+            return;
+        }
+        // A short walk may have followed a long one without a trim in
+        // between. Check every touched slot, and leave older ones alone.
+        for field in &mut self.fields[..self.dirty_end] {
+            if field.path.capacity() > MAX_BYTES {
+                field.path = String::new();
+            }
+            if field.raw_bits.capacity() > MAX_BYTES {
+                field.raw_bits = SmallVec::new();
+            }
+        }
+        self.dirty_end = 0;
+    }
 }
 
 /// Decode a RepLayout dynamic array of object references (`TArray<UObject*>`)
@@ -368,8 +445,10 @@ struct StructSink<'a, 'd> {
     declared: &'a [Option<&'d str>],
     schema: Option<&'a ArrayFieldSchema>,
     depth: u32,
-    path: String,
-    output: Vec<FlattenedField>,
+    path: &'a mut String,
+    output: &'a mut Vec<FlattenedField>,
+    /// Previous calls may have left more rows in the vector.
+    used: usize,
     /// The leaf cap was reached and its truncation already counted.
     leaf_cap_hit: bool,
 }
@@ -383,7 +462,7 @@ impl StructSink<'_, '_> {
         mut sub: BitReader<'_>,
         label: impl FnOnce(&mut String),
     ) {
-        if self.output.len() >= MAX_TOTAL_LEAVES {
+        if self.used >= MAX_TOTAL_LEAVES {
             // One truncation however many leaves follow: the walk goes on
             // without allocating, so the rest of the stream is still tallied.
             stats.truncations += u64::from(!self.leaf_cap_hit);
@@ -391,17 +470,20 @@ impl StructSink<'_, '_> {
             return;
         }
         let bit_count = sub.bits_remaining();
-        let mut raw_bits = smallvec::smallvec![0u8; (bit_count as usize).div_ceil(8)];
-        let _ = sub.copy_bits_to(&mut raw_bits, bit_count);
         let prefix_len = self.path.len();
         self.path.push('.');
-        label(&mut self.path);
-        self.output.push(FlattenedField {
-            path: self.path.clone(),
-            handle,
-            bit_count: bit_count as u32,
-            raw_bits,
-        });
+        label(self.path);
+        if self.output.len() == self.used {
+            self.output.push(FlattenedField::default());
+        }
+        let field = &mut self.output[self.used];
+        field.path.clone_from(self.path);
+        field.handle = handle;
+        field.bit_count = bit_count as u32;
+        field.raw_bits.resize((bit_count as usize).div_ceil(8), 0);
+        // The copy also overwrites any padding in the last reused byte.
+        let _ = sub.copy_bits_to(&mut field.raw_bits, bit_count);
+        self.used += 1;
         stats.fields_emitted += 1;
         self.path.truncate(prefix_len);
     }
@@ -445,7 +527,7 @@ impl Sink for StructSink<'_, '_> {
         if nested.is_some() && self.depth + 1 < MAX_RECURSION_DEPTH {
             let prefix_len = self.path.len();
             self.path.push('.');
-            push_label(&mut self.path, &[], schema, handle);
+            push_label(self.path, &[], schema, handle);
             self.schema = nested;
             self.depth += 1;
             walk_array(&mut sub, self, stats);
@@ -577,6 +659,99 @@ mod tests {
         bits.int_packed(0); // end outer element
         bits.int_packed(0); // outer array terminator
         bits.finish()
+    }
+
+    #[test]
+    fn reused_leaves_replace_the_path_handle_width_and_every_payload_bit() {
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        let (data, bits) = nested(&one_element_with_handles(&[(7, 159), (8, 17)]), 0);
+        let first = decoder.decode(&data, bits, Some(&OUTER), &[], &mut stats);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].path, "[0].Reports[0]._h7");
+        let path = first[0].path.as_ptr();
+        let payload = first[0].raw_bits.as_ptr();
+        decoder.trim();
+
+        let (data, bits) = one_element_with_handles(&[(2, 139)]).finish();
+        let short = decoder.decode_exact(&data, bits, &[], &mut stats);
+        assert_eq!(short.len(), 1);
+        let field = &short[0];
+        assert_eq!(field.path, "[0]._h2");
+        assert_eq!((field.handle, field.bit_count), (2, 139));
+        assert_eq!(field.raw_bits.len(), 18);
+        assert_eq!(field.raw_bits[..17], [255; 17]);
+        assert_eq!(field.raw_bits[17], 7);
+        assert_eq!(field.path.as_ptr(), path);
+        assert_eq!(field.raw_bits.as_ptr(), payload);
+
+        let (data, bits) = one_element_with_handles(&[(0, 0)]).finish();
+        let empty = decoder.decode_exact(&data, bits, &[Some("Zero")], &mut stats);
+        assert_eq!(empty[0].path, "[0].Zero");
+        assert!(empty[0].raw_bits.is_empty());
+        assert_eq!(stats.fields_emitted, 4);
+        assert!(stats.is_clean());
+    }
+
+    #[test]
+    fn every_reused_walk_has_its_own_leaf_cap_diagnostics_and_trailer_policy() {
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        let (data, bits) = many_leaves(512, 128);
+        assert_eq!(
+            decoder.decode_exact(&data, bits, &[], &mut stats).len(),
+            MAX_TOTAL_LEAVES
+        );
+        assert!(stats.is_clean());
+        assert!(decoder.decode_exact(&[], 0, &[], &mut stats).is_empty());
+        let mut stats = ArrayDecodeStats::default();
+        assert!(
+            decoder
+                .decode_exact(&[2, 2, 2], 24, &[], &mut stats)
+                .is_empty()
+        );
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.fields_emitted, 0);
+
+        let (mut data, bits) = one_element_with_handles(&[(1, 8)]).finish();
+        data.push(0);
+        let mut exact = ArrayDecodeStats::default();
+        assert_eq!(
+            decoder.decode_exact(&data, bits + 8, &[], &mut exact).len(),
+            1
+        );
+        assert_eq!(exact.unconsumed_root_bits, 8);
+        let mut optional = ArrayDecodeStats::default();
+        assert_eq!(
+            decoder
+                .decode(&data, bits + 8, None, &[], &mut optional)
+                .len(),
+            1
+        );
+        assert!(optional.is_clean());
+        decoder.trim();
+        assert_eq!(decoder.fields.capacity(), 0);
+    }
+
+    #[test]
+    fn trim_drops_oversized_storage_even_after_a_shorter_walk() {
+        let mut decoder = StructArrayDecoder::default();
+        let mut stats = ArrayDecodeStats::default();
+        let (data, bits) = one_element_with_handles(&[(1, 1), (2, 2049)]).finish();
+        decoder.decode_exact(&data, bits, &[], &mut stats);
+        assert!(decoder.fields[1].raw_bits.capacity() > 256);
+        let (data, bits) = one_element_with_handles(&[(0, 1)]).finish();
+        decoder.decode_exact(&data, bits, &[], &mut stats);
+        decoder.trim();
+        assert!(decoder.fields[1].raw_bits.capacity() <= 256);
+
+        let name = "x".repeat(300);
+        decoder.decode_exact(&data, bits, &[Some(&name)], &mut stats);
+        assert!(decoder.path.capacity() > 256);
+        decoder.trim();
+        assert_eq!(decoder.path.capacity(), 0);
+        assert_eq!(decoder.fields.capacity(), 0);
+        assert!(stats.is_clean());
     }
 
     #[test]

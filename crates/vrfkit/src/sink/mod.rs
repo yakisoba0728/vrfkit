@@ -71,6 +71,9 @@ pub struct ChannelState {
     archetypes: FxHashMap<u32, ChannelArchetype>,
     block_paths: BlockPathMemo,
     field_names: FieldNameMemo,
+    /// Temporarily taken out while a caller pushes the decoded children.
+    /// An early refusal just drops the scratch and leaves an empty decoder.
+    array_fields: vrf_decode::StructArrayDecoder,
     names: NameInterner,
     /// One line per block whose inner stream did not walk, capped at
     /// [`MAX_STREAM_FAILURE_RECORDS`]: a wrong transform fails nearly every
@@ -83,6 +86,11 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
+    fn recycle_fields(&mut self, mut decoder: vrf_decode::StructArrayDecoder) {
+        decoder.trim();
+        self.array_fields = decoder;
+    }
+
     /// Record one stream failure, up to the cap.
     pub fn push_stream_failure(&mut self, line: String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
