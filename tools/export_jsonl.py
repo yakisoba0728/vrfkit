@@ -24,6 +24,8 @@ import atomic_io
 DEFAULT_BATCH_SIZE = 4_096
 #: Rows encoded into one Arrow buffer even on a larger user-selected batch.
 WRITE_BLOCK_ROWS = 2_048
+#: Share at most one movement row's eight floats per dictionary.
+FLOAT_GROUP_SIZE = 8
 #: A joined block can exceed a 32-bit offset even when each input fits.
 _TEXT = pa.large_string()
 _EMPTY = pa.scalar("", type=_TEXT)
@@ -208,11 +210,22 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
     raise ValueError(f"unsupported encoding: {encoding}")
 
 
-def write_block(handle, batch, prefixes, encodings, suffix) -> None:
+def write_block(handle, batch, prefixes, encodings, suffix, float_groups) -> None:
     """Join rows directly in Arrow and write the contiguous UTF-8 data once."""
+    columns = batch.columns
+    shared = {}
+    for group in float_groups:
+        # Coordinates and angles often repeat. Format each bit pattern
+        # once for the group, retaining just slices of the joined text.
+        values = pa.concat_arrays([columns[i] for i in group])
+        text = column_fragments(values, "json_number_finite")
+        for offset, i in enumerate(group):
+            shared[i] = text.slice(offset * batch.num_rows, batch.num_rows)
+
     parts = []
-    for prefix, column, encoding in zip(prefixes, batch.columns, encodings, strict=True):
-        parts.extend((prefix, column_fragments(column, encoding)))
+    for i, (prefix, column, encoding) in enumerate(zip(prefixes, columns, encodings, strict=True)):
+        token = shared[i] if i in shared else column_fragments(column, encoding)
+        parts.extend((prefix, token))
     lines = pc.binary_join_element_wise(*parts, suffix, _EMPTY, null_handling="replace",
                                         null_replacement="null")
     offsets = _offsets(lines)
@@ -237,6 +250,10 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         fields = selected_fields(parquet.schema_arrow, columns)
         names = [field.name for field in fields]
         encodings = [encoding_for(field.type) for field in fields]
+        # Leave a singleton on the ordinary per-column path.
+        floats = [i for i, field in enumerate(fields) if field.type == pa.float32()]
+        float_groups = [floats[i:i + FLOAT_GROUP_SIZE]
+                        for i in range(0, len(floats) - 1, FLOAT_GROUP_SIZE)]
         expected_rows = parquet.metadata.num_rows
         header = {
             "type": "schema", "format": FORMAT, "version": FORMAT_VERSION,
@@ -268,7 +285,7 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                 check_finite(batch, names, encodings, rows)
                 for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
                     write_block(handle, batch.slice(start, WRITE_BLOCK_ROWS),
-                                prefixes, encodings, suffix)
+                                prefixes, encodings, suffix, float_groups)
                 rows += batch.num_rows
                 del batch
             if rows != expected_rows:

@@ -387,6 +387,28 @@ class FastPathTests(TempDirTestCase):
                            for row in table.to_pylist())
         self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode("utf-8"))
 
+    def test_float_dictionary_groups_keep_nullable_slices_and_projection_order(self):
+        rows = export_jsonl.WRITE_BLOCK_ROWS + 13
+        data = {"id": pa.array(range(rows), type=pa.int64())}
+        for i in range(17):
+            data[f"f{i}"] = pa.array([
+                None if (j + i) % 7 == 0 else (-0., 0., 0.1, 2.**-149, i + 0.5)[(i + j) % 5]
+                for j in range(rows)], type=pa.float32())
+        data["d"] = pa.array([-1.25] * rows, type=pa.float64())
+        table = pa.table(data)
+        names = [*reversed(table.column_names[1:7]), "id", "d", *table.column_names[7:-1]]
+        export, output = self.export(table, row_group_size=511)
+        tokens = export_jsonl.arrow_json.float32_tokens
+        with mock.patch.object(export_jsonl.arrow_json, "float32_tokens", wraps=tokens) as encode:
+            export_jsonl.export_jsonl(export, output, columns=names, batch_size=rows)
+        widths = [len(call.args[0]) for call in encode.call_args_list]
+        self.assertEqual(max(widths), 8 * export_jsonl.WRITE_BLOCK_ROWS)
+        self.assertEqual(sum(widths), rows * 17)
+        expected = "".join(json.dumps({"type": "row", "values": row},
+                                      separators=(",", ":"), allow_nan=False) + "\n"
+                           for row in table.select(names).to_pylist())
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+
     def test_half_floats_follow_the_native_scalar_encoder_on_each_arrow_version(self):
         half = pa.array([0x3266, None, 0x8000, 0x7bff], type=pa.uint16()).view(pa.float16())
         table = pa.table({"half": half})
