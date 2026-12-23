@@ -108,17 +108,17 @@ pub fn decompress_checkpoint_with_trailing(
 }
 
 /// As [`decompress_checkpoint_with_trailing`], writing the plaintext into
-/// `out` so a caller can reuse one buffer across checkpoints. `out` is cleared
-/// first and holds exactly the plaintext on success and nothing on error; one
-/// that retained more than 16 MiB is shrunk to that before it is sized.
+/// `out` so a caller can reuse one buffer across checkpoints. `out` holds
+/// exactly the plaintext on success and nothing on error; one that retained
+/// more than 16 MiB is shrunk to that before it is sized.
 pub fn decompress_checkpoint_into(
     archive: &[u8],
     compressed: bool,
     encrypted: bool,
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerError> {
-    out.clear();
     if encrypted {
+        out.clear();
         return Err(ContainerError::EncryptedNotSupported);
     }
     if !compressed {
