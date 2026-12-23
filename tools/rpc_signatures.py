@@ -1,12 +1,13 @@
 """Measured main-stream ClassNetCache declarations for unresolved RPCs.
 
-These tables are local to the opt-in reader. A matching bare component name
+These tables are local to the opt-in reader. A matching bare instance name
 only selects a candidate. The selected function and every transmitted member
 must also exist in this replay's declarations. See docs/RECOVERED_RPCS.md.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from wire_bits import WireError
 
@@ -86,6 +87,40 @@ STOP_TIMERS = {"BeforePostRoundTransitionSyncTimer", "ContractTimer", "EndTelegr
 LEAVES = (DAMAGE_CLASSES.keys() | MAP_CLASSES.keys() | VOICE | RESETS | TIMERS
           | KILL_ASSIST | DAGGERS | HITSCAN)
 
+# Statically placed actors have no class path on their actor open. Require
+# their exact level, instance naming convention and measured branch set.
+ASCENT = {"11.06", "12.08", "12.10", "12.11", "13.01", "13.02", "13.04", "13.05", "13.10", "13.11"}
+PLUMMET = {"13.01", "13.02", "13.04", "13.05", "13.06", "13.10", "13.11", "china-13.11"}
+TRIAD = {"11.07", "11.09", "11.10", "12.00", "12.02", "12.04", "12.05", "13.01", "13.02", "13.04",
+         "13.05", "13.06", "13.08", "13.10", "13.11", "china-13.11"}
+JULIETT = {"11.11", "13.01", "13.02", "13.04", "13.05", "13.06", "13.10", "13.11"}
+SHOOTABLE = "RespawningPlummetShootable3"
+SHOOTABLE_PREFIX = SHOOTABLE + "_UAID_"
+LEVELS = {
+    "RespawningWallPlate2_2": ("Triad_Gameplay", TRIAD),
+    "RespawningWallPlate2_7": ("Ascent_Gameplay_Dynamic", ASCENT),
+    SHOOTABLE: ("Plummet_Gameplay", PLUMMET),
+    "Switch_BlackMarket_3": ("Foxtrot_Gameplay", {"11.06"}),
+    "Switch_BlackMarket_5": ("Juliett_Gameplay", JULIETT),
+    "B_Site_Door_Switch_0": ("Ascent_Gameplay_Dynamic", ASCENT),
+    "BombDestination2_1": ("Plummet_Mode_BombMode", PLUMMET),
+}
+WALL = "/Game/Interactable/WallPlates/RespawningWallPlate.RespawningWallPlate_C"
+PLUM = "/Game/Environment/Plummet/Blueprints/RespawningPlummetShootable.RespawningPlummetShootable_C"
+SWITCH = "/Game/Interactable/Switch_BlackMarket_2.Switch_BlackMarket_2_C"
+DESTRUCTIBLE = "/Game/Interactable/RespawningDestructible.RespawningDestructible_C"
+DESTINATION = "/Game/GameModes/Bomb/BombDestination.BombDestination_C"
+
+
+def level_key(name):
+    if name.startswith(SHOOTABLE_PREFIX):
+        if not re.fullmatch(r"[A-F0-9]{18}_[0-9]{10}", name[len(SHOOTABLE_PREFIX):]):
+            raise WireError("level_instance")
+        return SHOOTABLE
+    if name == SHOOTABLE:
+        raise WireError("level_instance")
+    return name if name in LEVELS else None
+
 
 @dataclass(frozen=True)
 class Function:
@@ -145,6 +180,46 @@ FIRED = Function("OnWeaponFired", 3429669685, WEAPON,
                   (3, "DamageResponseList", 3486549140)), ((4, "DamageResponseList", 3206886424),),
                  optional=(3,))
 
+ROUND = Function("RoundBeginBroadcast", 3486129426)
+PHASE = (0, "NewPhase", 3954716686)
+CAUSER = (0, "DamageCauser", 60302591)
+ANIMATE = Function(" MulticastPlayAnimation", 845264923)  # The leading space is on the wire.
+REWIND = Function("MulticastResetAnimation", 1810483604)
+LIGHT_OFF = Function("ToggleLightOff", 3995605328)
+LIGHT_ON = Function("ToggleLightOn", 3904026802)
+
+
+def _level_layout(key, build):
+    if build not in LEVELS[key][1]:
+        raise WireError("unvalidated_build")
+    if key == "BombDestination2_1":
+        return DESTINATION + CNC, 3, {
+            1: Function("MulticastActivateBombSiteEffects", 3193933256, DESTINATION,
+                        ((0, "BombLocation", 1543508200),)),
+            2: Function("MulticastCleanupActiveEffects", 3632722687),
+        }
+    if key == SHOOTABLE:
+        return PLUM + CNC, 4, {
+            0: Function("MulticastRoundBegin", 3153099415),
+            1: Function("OnPhaseChangeEvent", 314737066, PLUM, (PHASE,)),
+            2: Function("OnDie", 2178076575, DESTRUCTIBLE, (CAUSER,)),
+            3: ROUND,
+        }
+    if key.startswith("RespawningWallPlate"):
+        commands = {0: Function("OnPhaseChangeEvent", 314737066, WALL, (PHASE,)), 2: ROUND}
+        if build in {"11.07", "11.09", "11.10", "12.00"}:
+            commands[1] = Function("OnDie", 2178076575)
+        elif build in {"12.02", "12.05", "13.01", "13.02", "13.04", "13.05", "13.06",
+                       "13.08", "13.10", "13.11", "china-13.11"}:
+            commands[1] = Function("OnDie", 2178076575, DESTRUCTIBLE, (CAUSER,), optional=(0,))
+        return WALL + CNC, 3, commands
+    if build in {"11.06", "11.11"}:
+        return SWITCH + CNC, 6, {
+            0: ANIMATE, 1: Function("BroadcastUseSound", 2564343136), 2: Function("DeathSwitch", 2975780449),
+            3: REWIND, 4: LIGHT_OFF, 5: LIGHT_ON,
+        }
+    return SWITCH + CNC, 4, {0: ANIMATE, 1: REWIND, 2: LIGHT_OFF, 3: LIGHT_ON}
+
 
 def voice(build):
     """Three witnessed revisions. The two stable Blueprint member names
@@ -167,6 +242,8 @@ def layout(leaf, replay_build):
     build = replay_build.removeprefix(PREFIX)
     if not replay_build.startswith(PREFIX) or build not in BUILDS:
         raise WireError("unvalidated_build")
+    if key := level_key(leaf):
+        return _level_layout(key, build)
     if leaf in VOICE:
         return ANNOUNCER + CNC, 3, {1: voice(build)}
     if leaf in TIMERS:

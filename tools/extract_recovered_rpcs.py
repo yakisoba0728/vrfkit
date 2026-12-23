@@ -67,6 +67,18 @@ def _state_key(row):
     return (row["time_ms"], row["channel_index"], row["actor_net_guid"], row["object_net_guid"])
 
 
+def _level_identity(key, actor, obj, leaf, registry, actors):
+    if obj is not None or not actor or not actor & 1 or actor not in actors or actors[actor] is not None:
+        raise WireError("level_actor")
+    name, level = registry.get(actor, (None, None))
+    outer, world = registry.get(level, (None, None))
+    path = registry.get(world, (None, None))[0]
+    if (name != leaf or outer != "PersistentLevel" or path != sig.LEVELS[key][0]
+            or not level or not world or len({actor, level, world}) != 3):
+        raise WireError("level_path")
+    return {"persistent_level_net_guid": level, "world_net_guid": world, "path": path}
+
+
 def _reset_state(rows, source, ordinal, schema, registry):
     """The observation is later in file order, often in another packet.
     Report its own coordinates and never treat it as a call parameter."""
@@ -99,10 +111,13 @@ def observation(row, ordinal, schema, registry, actors, states=()):
         if (row["field_name"] != sig.UNRESOLVED or row["handle"] != 0xffffffff
                 or row["compatible_checksum"] is not None):
             raise WireError("route_identity")
-        if not actor or not obj or registry.get(obj) != (leaf, actor):
-            raise WireError("component_identity")
-        if not cls or (leaf in ACTOR_CLASSES and cls.rsplit(".", 1)[-1] not in ACTOR_CLASSES[leaf]):
-            raise WireError("actor_class")
+        if key := sig.level_key(leaf):
+            record["level"] = _level_identity(key, actor, obj, leaf, registry, actors)
+        else:
+            if not actor or not obj or registry.get(obj) != (leaf, actor):
+                raise WireError("component_identity")
+            if not cls or (leaf in ACTOR_CLASSES and cls.rsplit(".", 1)[-1] not in ACTOR_CLASSES[leaf]):
+                raise WireError("actor_class")
         call = decode(leaf, raw, row["bit_count"], schema, registry)
         if leaf in sig.RESETS:
             record["state_observation"] = _reset_state(states, row, ordinal, schema, registry)
@@ -113,11 +128,12 @@ def observation(row, ordinal, schema, registry, actors, states=()):
 
 
 def observations(export, schema, registry, actors):
-    leaves = pa.array(sorted(sig.LEAVES))
+    leaves = pa.array(sorted(sig.LEAVES | sig.LEVELS.keys()))
 
     def mask(batch):
         group, name = text(batch, "group_path"), text(batch, "field_name")
-        candidate = pc.and_(pc.equal(name, sig.UNRESOLVED), pc.is_in(group, value_set=leaves))
+        selected = pc.or_(pc.is_in(group, value_set=leaves), pc.starts_with(group, sig.SHOOTABLE_PREFIX))
+        candidate = pc.and_(pc.equal(name, sig.UNRESOLVED), selected)
         state = pc.and_(pc.equal(group, sig.STATE), pc.equal(name, "CurrentState"))
         return pc.or_(candidate, state)
 
@@ -139,14 +155,18 @@ def write(export, stage):
     registry, actors = registries(export, False)
     counts = Counter(dict.fromkeys(("windows", "decoded", "rejected", "raw_bits", "parameters",
                                     "empty_bodies", "empty_parameter_lists", "state_observations"), 0))
-    reasons, functions, leaves, slots = (Counter() for _ in range(4))
+    reasons, functions, leaves, levels, slots = (Counter() for _ in range(5))
     path = stage / "calls.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as output:
         for record in observations(export, schema, registry[None], actors[None]):
             output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
             counts["windows"] += 1
             counts["raw_bits"] += record["identity"]["bit_count"]
-            leaves[record["identity"]["group_path"]] += 1
+            group = record["identity"]["group_path"]
+            if group in sig.LEAVES:
+                leaves[group] += 1
+            else:
+                levels[group.split("_UAID_")[0]] += 1
             call = record["call"]
             if call is None:
                 counts["rejected"] += 1
@@ -161,7 +181,7 @@ def write(export, stage):
             slots[call["slot_evidence"]] += 1
     return {
         "schema_version": 1, "replay_build": schema.build, "counts": counts,
-        "rejection_reasons": reasons, "functions": functions, "components": leaves,
+        "rejection_reasons": reasons, "functions": functions, "components": leaves, "level_actors": levels,
         "slot_evidence": slots, "calls_sha256": sha(path),
         "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
             "extract_recovered_rpcs.py", "rpc_signatures.py", "recovered_rpcs.py",

@@ -1,6 +1,6 @@
 """Strict, opt-in reader for single-call ClassNetCache payloads.
 
-Only the outer instance identifies a candidate. Select a measured layout
+An actor or component name identifies a candidate. Select a measured layout
 before reading any bits. The call must exhaust the raw row and each leaf
 must exhaust its declared interval. Parameter offsets include the outer
 envelope and start at bit zero of the original raw row.
@@ -137,8 +137,17 @@ def _value(leaf, name, bits, nested, registry):
         if path != "DamageHandlerComponent" or not outer:
             raise WireError("damage_handler")
         return {"net_guid": ref, "outer_net_guid": outer}
+    if name == "DamageCauser":
+        if bits.remaining() not in (16, 24):
+            raise WireError("causer_width")
+        return _reference(bits, False)
     if name == "VictimCharacter":
         return _reference(bits, False)
+    if name == "NewPhase":
+        value = bits.read(8)
+        if value not in (2, 3, 4, 5, 6):
+            raise WireError("unmeasured_phase")
+        return value
     if name == "Response":
         value = bits.read(8)
         if value:
@@ -170,7 +179,8 @@ def _value(leaf, name, bits, nested, registry):
         return number
     if name == "RandomSeed":
         return bits.i32()
-    if name in ("ClickedLocation", "FiringLocation", "FiringDireciton", "249", "Translation", "Scale3D"):
+    if name in ("ClickedLocation", "BombLocation", "FiringLocation", "FiringDireciton",
+                "249", "Translation", "Scale3D"):
         return _vector(bits, name)
     if name in ("WorldLocation", "DamageResponseList", "AkSwitchArray"):
         return _array(bits, name, nested)
@@ -198,6 +208,9 @@ def _parameters(leaf, bits, function, schema, registry):
         if h not in fields:
             continue
         schema.require(function.path, h, name, checksum)
+        if name == "NewPhase":
+            for group in ("ShooterGameState:MulticastSetPhase", "AresPlayerController:ClientGamePhaseBegin"):
+                schema.require(sig.SHOOTER + group, *sig.PHASE)
         if name in ("WorldLocation", "DamageResponseList", "AkSwitchArray"):
             for entry in function.nested:
                 schema.require(function.path, *entry)
@@ -215,6 +228,8 @@ def decode(leaf, raw, width, schema, registry):
     object name, stream and any additional evidence required by the route."""
     path, slots, functions = sig.layout(leaf, schema.build)
     observed = schema.checkpoint_slots.get(path)
+    if observed is None and sig.level_key(leaf):
+        raise WireError("level_slots_missing")
     if observed is not None and observed != {slots}:
         raise WireError("slot_count_conflict")
     bits = ExactBits(raw, width)

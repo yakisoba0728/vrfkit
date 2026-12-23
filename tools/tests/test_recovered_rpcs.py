@@ -419,3 +419,123 @@ class ExtractionTests(TempDirTestCase):
 
         self.assertEqual(status("GameObject_Thorne_E_Wall_Segment_Fortifying_C"), "decoded")
         self.assertEqual(status("LightArmorItem_C"), "actor_class")
+
+
+WALL = "/Game/Interactable/WallPlates/RespawningWallPlate.RespawningWallPlate_C"
+PLUM = "/Game/Environment/Plummet/Blueprints/RespawningPlummetShootable.RespawningPlummetShootable_C"
+DIE = "/Game/Interactable/RespawningDestructible.RespawningDestructible_C:OnDie"
+PHASE = {0: ("NewPhase", 3954716686)}
+WALL_FIELDS = {
+    WALL + "_ClassNetCache": {0: ("OnPhaseChangeEvent", 314737066), 1: ("OnDie", 2178076575),
+                              2: ("RoundBeginBroadcast", 3486129426)},
+    PLUM + "_ClassNetCache": {0: ("MulticastRoundBegin", 3153099415), 1: ("OnPhaseChangeEvent", 314737066),
+                              2: ("OnDie", 2178076575), 3: ("RoundBeginBroadcast", 3486129426)},
+    WALL + ":OnPhaseChangeEvent": PHASE, PLUM + ":OnPhaseChangeEvent": PHASE,
+    SHOOTER + "ShooterGameState:MulticastSetPhase": PHASE,
+    SHOOTER + "AresPlayerController:ClientGamePhaseBegin": PHASE,
+    DIE: {0: ("DamageCauser", 60302591)},
+}
+
+
+class LevelTests(TempDirTestCase):
+    def test_static_actor_evidence_is_not_a_component_or_an_arbitrary_level(self):
+        name = "RespawningPlummetShootable3_UAID_" + "A" * 18 + "_" + "2" * 10
+        level = {101: (name, 103), 103: ("PersistentLevel", 105), 105: ("Plummet_Gameplay", 107)}
+        actor = {101: None}
+        schema = rpc.Schema(BUILD, WALL_FIELDS, {PLUM + "_ClassNetCache": {4}})
+        phase = command(1, 2, body((0, BitWriter().write(4, 8))))
+        row = unresolved(name, phase, None, actor_net_guid=101)
+        record = extractor.observation(row, 12, schema, level, actor)
+        self.assertEqual(record["status"], "decoded")
+        self.assertEqual(record["level"]["path"], "Plummet_Gameplay")
+        self.assertIsNone(record["actor_class"])
+        self.assertEqual(record["call"]["parameters"][0]["value"], 4)
+        for changes, reg, classes in [
+                ({"object_net_guid": 101}, level, actor), ({}, level, {}), ({}, level, {101: "SomeClass"}),
+                ({}, {**level, 103: ("SomethingElse", 105)}, actor),
+                ({}, {**level, 105: ("Triad_Gameplay", 107)}, actor),
+                ({}, {**level, 101: ("Unrelated", 103)}, actor),
+                ({"actor_net_guid": 100}, {**level, 100: (name, 103)}, {100: None}),
+                ({"group_path": name + "0"}, {**level, 101: (name + "0", 103)}, actor)]:
+            record = extractor.observation(dict(row, **changes), 12, schema, reg, classes)
+            self.assertIsNone(record["call"])
+            self.assertEqual(record["raw_bits_hex"], row["raw_bits"].hex())
+        for val in (0, 1, 7):
+            bad = command(1, 2, body((0, BitWriter().write(val, 8))))
+            with self.assertRaises(WireError):
+                read(name, bad, WALL_FIELDS, schema.checkpoint_slots)
+        for group in (SHOOTER + "ShooterGameState:MulticastSetPhase",
+                      SHOOTER + "AresPlayerController:ClientGamePhaseBegin"):
+            with self.assertRaisesRegex(WireError, "declaration_mismatch"):
+                read(name, phase, {**WALL_FIELDS, group: {}}, schema.checkpoint_slots)
+
+    def test_zero_bit_death_command_and_later_optional_causer(self):
+        name = "RespawningWallPlate2_2"
+        slots = {WALL + "_ClassNetCache": {3}}
+        old = "++Ares-Core+release-11.07"
+        empty = command(1, 1)
+        omitted = command(1, 1, body())
+        explicit = command(1, 1, body((0, BitWriter().packed(2468))))
+        early = read(name, empty, WALL_FIELDS, slots, build=old)
+        self.assertEqual((early["function"], early["parameter_group"], early["body_bit_count"]),
+                         ("OnDie", None, 0))
+        late = read(name, omitted, WALL_FIELDS, slots)
+        self.assertEqual((late["parameter_group"], late["body_bit_count"], late["parameters"]), (DIE, 9, []))
+        self.assertEqual(read(name, explicit, WALL_FIELDS, slots)["parameters"][0]["value"], 2468)
+        for call, build in ((empty, BUILD), (omitted, old), (explicit, old),
+                            (command(1, 1, body((0, BitWriter().packed(133)))), BUILD)):
+            with self.assertRaises(WireError):
+                read(name, call, WALL_FIELDS, slots, build=build)
+        with self.assertRaises(WireError):
+            read(name, explicit, WALL_FIELDS)
+
+    def test_switch_and_bomb_site_are_distinct_even_with_the_same_handle(self):
+        switch = "/Game/Interactable/Switch_BlackMarket_2.Switch_BlackMarket_2_C"
+        bomb = "/Game/GameModes/Bomb/BombDestination.BombDestination_C"
+        activate = "MulticastActivateBombSiteEffects"
+        cache = switch + "_ClassNetCache"
+        bomb_cache = bomb + "_ClassNetCache"
+        decl = {cache: {0: (" MulticastPlayAnimation", 845264923), 1: ("MulticastResetAnimation", 1810483604)},
+                bomb_cache: {1: (activate, 3193933256), 2: ("MulticastCleanupActiveEffects", 3632722687)},
+                bomb + ":" + activate: {0: ("BombLocation", 1543508200)}}
+        slots = {cache: {4}, bomb_cache: {3}}
+        click = command(1, 1, body((0, vec(321, -1, 44))))
+        for name, typ, value in (("BombLocation", "FVector", 1543508200),
+                                 ("DamageCauser", "AActor*", 60302591)):
+            self.assertEqual(compatible_checksum(name, typ), value)
+        self.assertEqual(read("BombDestination2_1", click, decl, slots)["parameters"][0]["value"],
+                         [321.0, -1.0, 44.0])
+        for h, name in ((0, " MulticastPlayAnimation"), (1, "MulticastResetAnimation")):
+            result = read("B_Site_Door_Switch_0", command(h, 2), decl, slots)
+            self.assertEqual(result["function"], name)
+        with self.assertRaises(WireError):
+            read("B_Site_Door_Switch_0", click, decl, slots)
+        old = {**decl, cache: {1: ("BroadcastUseSound", 2564343136)}}
+        self.assertEqual(read("B_Site_Door_Switch_0", command(1, 3), old, {cache: {6}},
+                              build=EARLY)["function"], "BroadcastUseSound")
+        with self.assertRaises(WireError):
+            read("B_Site_Door_Switch_0", command(1, 3), old, {cache: {6}})
+
+    def test_extractor_selects_both_level_routes_and_records_invalid_instance_name(self):
+        name = "RespawningPlummetShootable3_UAID_" + "F" * 18 + "_" + "1" * 10
+        records = [unresolved(g, command(2 if i == 0 else 3, 2), None, actor_net_guid=a)
+                   for i, (g, a) in enumerate((("RespawningWallPlate2_2", 101), (name, 109), (name + "_", 109)))]
+        root = self.tmp()
+        src = fixture(root, records, declarations=WALL_FIELDS)
+        pq.write_table(pa.table({"actor_net_guid": [101, 109], "event": ["open", "open"],
+                                 "class_path": pa.array([None, None], type=pa.string())}), src / "actors.parquet")
+        pq.write_table(pa.table({
+            "net_guid": [101, 103, 105, 109, 111, 113],
+            "path": ["RespawningWallPlate2_2", "PersistentLevel", "Triad_Gameplay",
+                     name, "PersistentLevel", "Plummet_Gameplay"],
+            "outer_net_guid": [103, 105, 107, 111, 113, 115]}), src / "net_guids.parquet")
+        pq.write_table(pa.table({"group_path": [WALL + "_ClassNetCache", PLUM + "_ClassNetCache"],
+                                 "declared_slots": [3, 4]}), src / "checkpoint_export_groups.parquet")
+        result = extractor.extract(src, root / "out")
+        self.assertEqual(result["functions"], {"RoundBeginBroadcast": 2})
+        self.assertEqual(result["counts"]["rejected"], 1)
+        self.assertEqual(len(calls(root / "out")), 3)
+        pq.write_table(pa.table({"actor_net_guid": [101, 109, 109, 109], "event": ["open"] * 4,
+                                 "class_path": [None, None, "Unexpected", None]}), src / "actors.parquet")
+        result = extractor.extract(src, root / "conflicting")
+        self.assertEqual(result["functions"], {"RoundBeginBroadcast": 1})

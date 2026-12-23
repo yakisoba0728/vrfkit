@@ -91,10 +91,16 @@ def registries(export, checkpoint):
         registry[guid] = (row["path"], row["outer_net_guid"])
     table = read_parquet(export / f"{prefix}actors.parquet",
                          columns=[*keys, "actor_net_guid", "event", "class_path"])
+    conflicts = set()
     for row in table.to_pylist():
         if row["event"] == "open":
-            classes = actors[row.get("checkpoint_index")]
+            index = row.get("checkpoint_index")
+            classes = actors[index]
             guid, name = row["actor_net_guid"], row["class_path"]
             if classes.setdefault(guid, name) != name:
-                classes[guid] = None
+                conflicts.add((index, guid))
+    # A statically placed actor can have an open with a null class path.
+    # Remove conflicts so they can never pass that test.
+    for index, guid in conflicts:
+        del actors[index][guid]
     return guids, actors
