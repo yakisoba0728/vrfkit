@@ -117,7 +117,7 @@ def _value(leaf, name, bits, nested, registry):
         if number <= 0 or (name == "NewLife" and leaf == sig.ARMOR and number > 50):
             raise WireError("number_range")
         return number
-    if name in ("bNewAlive", "bShouldPlayFXC", "ToSelf", "ToAllies", "ToEnemies"):
+    if name in ("bNewAlive", "bShouldPlayFXC", "ToSelf", "ToAllies", "ToEnemies", "NewGameplayActive"):
         if not bits.read(1):
             raise WireError("unmeasured_flag")
         return True
@@ -225,6 +225,22 @@ def _parameters(leaf, bits, function, schema, registry):
     return parameters
 
 
+def _object_layout(schema, path):
+    if schema.checkpoint_slots.get(path) != {sig.OBJECT_SLOTS[path]}:
+        raise WireError("slot_count_conflict")
+    schema.require(path, 3, "216", 4109980037)
+    schema.require(path, 12, "215", 1710918439)
+    if path == sig.SOUND:
+        if schema.checkpoint_slots.get(sig.GAMEPLAY.path) != {2}:
+            raise WireError("slot_count_conflict")
+        schema.require(sig.GAMEPLAY.path, *sig.GAMEPLAY.fields[0])
+    elif path == sig.EVAC:
+        schema.require(path, 17, "DoorState", 1168757683)
+        schema.require(path, 18, "Transition", 3431642597)
+    else:
+        schema.require(path, 1, "bHidden", 4123802426)
+
+
 def decode(leaf, raw, width, schema, registry):
     """Read a complete call or raise WireError. The caller checks the actor,
     object name, stream and any additional evidence required by the route."""
@@ -234,6 +250,8 @@ def decode(leaf, raw, width, schema, registry):
         raise WireError("level_slots_missing")
     if observed is not None and observed != {slots}:
         raise WireError("slot_count_conflict")
+    if leaf in sig.OBJECT_LEVELS:
+        _object_layout(schema, path.removesuffix(sig.CNC))
     if path == sig.GYM + sig.CNC:
         schema.require(sig.GYM, 3, "216", 4109980037)
         schema.require(sig.GYM, 12, "215", 1710918439)

@@ -24,6 +24,7 @@ class LevelEvidence:
         self.actors = defaultdict(list)
         self.rounds = defaultdict(list)
         self.panels = None
+        self.objects = None
         for ordinal, row in enumerate(actors):
             self.actors[row["actor_net_guid"]].append((ordinal, row))
         for ordinal, row in enumerate(events):
@@ -32,7 +33,7 @@ class LevelEvidence:
 
     @classmethod
     def read(cls, export, registry):
-        if not any(name in sig.AUDIO_LEVELS or (name or "").startswith(sig.PANEL_PREFIX)
+        if not any(name in sig.AUDIO_LEVELS or name in sig.OBJECT_LEVELS or (name or "").startswith(sig.PANEL_PREFIX)
                    for name, _ in registry.values()):
             return cls((), ())
         actors = read_parquet(export / "actors.parquet",

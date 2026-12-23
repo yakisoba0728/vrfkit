@@ -190,8 +190,26 @@ AUDIO_GROUPS = {
     ),
 }
 AUDIO_LEVELS = {name: (path, builds) for path, (builds, names) in AUDIO_GROUPS.items() for name in names}
+DOOR = "TimedDoorEvac5_0"
+BARRIER = "SoundBarrierMarker7"
+POT = "BP_Pot_29"
+OBJECT_LEVELS = {
+    DOOR: ("Foxtrot_Art_A_Tunnel", {"11.06"}),
+    BARRIER: ("Infinity_Barriers", {"12.03"}),
+    POT: ("Duality_Art_Mid", {"11.06", "11.09", "12.03", "12.07", "13.01", "13.05", "13.11"}),
+    "BP_Destructible_Snowman_B1": ("Port_Art_AtkSpawn", {"13.01", "13.02", "13.04", "13.05", "13.10"}),
+    "BP_Destructible_Snowman_A2": ("Port_Art_DefPathB", {"13.01", "13.05"}),
+    "BP_Destructible_Snowman_B2": ("Port_Art_VFX", {"13.05"}),
+    "BP_Destructible_BASE8_0": ("Canyon_BackPathToB", {"13.01"}),
+}
+EVAC = "/Game/Interactable/TimedDoorEvac.TimedDoorEvac_C"
+SOUND = "/Game/Blueprint/SoundBarrier.SoundBarrier_C"
+POT_CLASS = "/Game/VFX/Blueprint/BP_Pot_3.BP_Pot_3_C"
+BREAKABLE = "/Game/VFX/Blueprint/BP_Destructible_BASE.BP_Destructible_BASE_C"
+OBJECT_SLOTS = {EVAC: 22, SOUND: 16, POT_CLASS: 15, BREAKABLE: 15}
 LEVELS = {
     **AUDIO_LEVELS,
+    **OBJECT_LEVELS,
     "RespawningWallPlate2_2": ("Triad_Gameplay", TRIAD),
     "RespawningWallPlate2_7": ("Ascent_Gameplay_Dynamic", ASCENT),
     SHOOTABLE: ("Plummet_Gameplay", PLUMMET),
@@ -293,11 +311,21 @@ BREEZE = Function("PlayAmbientAudio", 3670618462,
                   "/Game/Audio/Aud_Blueprints/Aud_AmbientAudio/Breeze/"
                   "AmbientAudio_Breeze_Def_Pipe.AmbientAudio_Breeze_Def_Pipe_C", _RANDOM)
 AUDIO_PARAM_SLOTS = {AMBIENT.path: 3, BREEZE.path: 2}
+GAMEPLAY = Function("ClientOnGameplayActiveChanged", 1168330605, SOUND,
+                    ((0, "NewGameplayActive", 3205120279),), optional=(0,))
+BREAK = Function("Break", 814547396)
+DOOR_BEGIN = Function("MulticastRoundBegin", 3153099415)
 
 
 def _level_layout(key, build):
     if build not in LEVELS[key][1]:
         raise WireError("unvalidated_build")
+    if key in OBJECT_LEVELS:
+        if key == DOOR:
+            return EVAC + CNC, 1, {0: DOOR_BEGIN}
+        if key == BARRIER:
+            return SOUND + CNC, 1, {0: GAMEPLAY}
+        return (POT_CLASS if key == POT else BREAKABLE) + CNC, 1, {0: BREAK}
     if key == PANEL:
         commands = {1: Function("StopSequence", 527431051)}
         if build in PANEL_PLAYS:

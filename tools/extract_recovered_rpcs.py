@@ -19,6 +19,7 @@ import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output
 from level_evidence import LevelEvidence, level_identity
+from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
 from recovered_rpcs import Schema, decode
 from replication_schema import registries
@@ -61,7 +62,7 @@ def schema_for(export):
     slots = defaultdict(set)
     for path, count in zip(groups["group_path"].to_pylist(), groups["declared_slots"].to_pylist()):
         if (path.endswith(sig.CNC) or path in sig.TRAP_SLOTS or path in sig.AUDIO_PARAM_SLOTS
-                or path in sig.PANEL_SLOTS):
+                or path in sig.PANEL_SLOTS or path in sig.OBJECT_SLOTS or path == sig.GAMEPLAY.path):
             slots[path].add(count)
     return Schema.read(manifest, slots)
 
@@ -104,11 +105,11 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
             raise WireError("route_identity")
         if key := sig.level_key(leaf):
             record["level"] = level_identity(key, actor, obj, leaf, registry, actors)
-            if key in sig.AUDIO_LEVELS or key == sig.PANEL:
+            if key in sig.AUDIO_LEVELS or key in sig.OBJECT_LEVELS or key == sig.PANEL:
                 if evidence is None:
                     raise WireError("missing_level_evidence")
                 record["level"]["open"] = evidence.opening(row)
-            if key in sig.AUDIO_LEVELS:
+            if key in sig.AUDIO_LEVELS or key == sig.DOOR:
                 record["level"]["round_start"] = evidence.round_start(row)
         else:
             if not actor or not obj or registry.get(obj) != (leaf, actor):
@@ -116,6 +117,11 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
             if not cls or (leaf in ACTOR_CLASSES and cls.rsplit(".", 1)[-1] not in ACTOR_CLASSES[leaf]):
                 raise WireError("actor_class")
         call = decode(leaf, raw, row["bit_count"], schema, registry)
+        if key in sig.OBJECT_LEVELS:
+            if evidence.objects is None:
+                raise WireError("missing_level_evidence")
+            record["level"].update(evidence.objects.check(row, ordinal, call, record["level"],
+                                                          schema, registry, actors))
         if key == sig.PANEL:
             if evidence.panels is None:
                 raise WireError("missing_level_evidence")
@@ -137,6 +143,7 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
 def observations(export, schema, registry, actors):
     leaves = pa.array(sorted(sig.LEAVES | sig.LEVELS.keys()))
     evidence = LevelEvidence.read(export, registry)
+    evidence.objects = ObjectEvidence.read(export, registry, COLUMNS)
     if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
         evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors)
 
@@ -197,7 +204,8 @@ def write(export, stage):
         "slot_evidence": slots, "calls_sha256": sha(path),
         "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
             "extract_recovered_rpcs.py", "rpc_signatures.py", "recovered_rpcs.py",
-            "replication_schema.py", "level_evidence.py", "level_panels.py", "extract_input_actions.py",
+            "replication_schema.py", "level_evidence.py", "level_panels.py", "level_objects.py",
+            "extract_input_actions.py",
             "extract_input_events.py", "input_event.py", "inventory_slots.py", "hold_interactions.py",
             "wire_bits.py")},
         "scope": "Selected unresolved ClassNetCache rows in fields.parquet. No deduplication or kill credit.",
