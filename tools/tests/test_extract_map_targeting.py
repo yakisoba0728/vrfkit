@@ -243,6 +243,13 @@ class RecoveredClickTests(TargetingFixture):
 
 
 class ClickTests(TargetingFixture):
+    def test_opt_in_ordinals_index_the_first_source_row_before_sorting_by_time(self):
+        src = self.write([*self.base_rows(), *multi(2000, 5, [P1, P2]), single(2000, 5, P3)])
+        without = targeting.build(src)
+        with_rows = targeting.build(src, include_ordinals=True)
+        self.assertEqual([q.pop("source_row_ordinal") for q in with_rows["clicks"]], [3, 6])
+        self.assertEqual(without, with_rows)
+
     def test_a_single_click_is_one_location_for_the_caster(self):
         document = self.build(single(2000, 5, P1))
         click = document["clicks"][0]

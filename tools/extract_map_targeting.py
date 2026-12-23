@@ -155,7 +155,9 @@ def _recover(record, base, clicks, rpcs, counts):
                    "source_row_ordinal": record["physical_row_ordinal"]})
 
 
-def build(export: Path, *, recover_unresolved=False) -> dict:
+def build(export: Path, *, recover_unresolved=False, include_ordinals=False) -> dict:
+    """The cast join needs the first physical row even for native clicks.
+    Keep this opt-in so existing targeting reports remain byte-compatible."""
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
@@ -249,7 +251,9 @@ def build(export: Path, *, recover_unresolved=False) -> dict:
         record.update(round_number=round_numbers[index] if index >= 0 else None,
                       ability=path.rsplit("/", 1)[-1].rsplit(".", 1)[-1] if path else None,
                       actor_class_path=path, owner_net_guid=owner, subject=subject)
-        record.pop("_order")
+        ordinal = record.pop("_order")
+        if include_ordinals:
+            record["source_row_ordinal"] = ordinal
 
     for records in (cursor, clicks, rpcs):
         records.sort(key=lambda r: (r["time_ms"], r["packet_id"], r["actor_net_guid"], r["_order"]))

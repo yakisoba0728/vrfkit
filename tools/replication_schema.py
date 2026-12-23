@@ -21,6 +21,22 @@ class Declarations:
     slots: dict = field(default_factory=dict)
 
 
+def main_declarations(manifest):
+    """All main-stream groups. Both a path and a handle must be unique."""
+    groups = {}
+    for group in manifest["net_field_export_groups"]:
+        path = group["path"]
+        if path in groups:
+            raise ValueError("repeated group path in main declarations")
+        members = groups[path] = {}
+        for f in group["fields"]:
+            handle = f["handle"]
+            if handle in members:
+                raise ValueError("repeated member handle in main declarations")
+            members[handle] = (f["name"], f["compatible_checksum"])
+    return groups
+
+
 def read_declarations(export, manifest, paths):
     """Return declarations by checkpoint index, using None for the main stream."""
     scopes = {None: Declarations()}

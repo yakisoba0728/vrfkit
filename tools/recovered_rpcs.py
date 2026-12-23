@@ -12,6 +12,7 @@ import math
 import struct
 
 import rpc_signatures as sig
+from replication_schema import main_declarations
 from wire_bits import ExactBits, WireError
 
 
@@ -25,18 +26,7 @@ class Schema:
     def read(cls, manifest, checkpoint_slots):
         """Only the main manifest supplies member names and checksums.
         Checkpoint groups can corroborate or contradict a slot count."""
-        groups = {}
-        for group in manifest["net_field_export_groups"]:
-            path = group["path"]
-            if path in groups:
-                raise ValueError("repeated group path in main declarations")
-            members = groups[path] = {}
-            for field in group["fields"]:
-                h = field["handle"]
-                if h in members:
-                    raise ValueError("repeated member handle in main declarations")
-                members[h] = (field["name"], field["compatible_checksum"])
-        return cls(manifest["replay_build"], groups, checkpoint_slots)
+        return cls(manifest["replay_build"], main_declarations(manifest), checkpoint_slots)
 
     def require(self, path, handle, name, checksum):
         if self.declarations.get(path, {}).get(handle) != (name, checksum):

@@ -60,13 +60,13 @@ EFFECT_MEMBERS = {"Statistic": "statistic", "LocalizedStat": "localized_stat", "
 TARGET_MEMBERS = {"AffectedPlayer": "affected_player", "Value": "value"}
 IDENTITY = ("player", "slot", "round", "cast_time")
 VECTOR_WIDTH = 192
-_CAST_1301 = {
+CAST_SIGNATURE = {
     2: (ARRAY, 576266545), 3: ("Player", 1654862958), 4: ("Slot", 4228208913),
     5: ("Round", 2136933654), 6: ("RoundPhase", 2267879547), 7: ("CastTime", 3411988874),
     8: ("CastLocation", 2086392256), 9: ("EffectLocations", 4177120669),
     10: ("EffectLocations", 157437919), 12: ("DestroyedCount", 3570241064),
 }
-_EFFECT_1301 = {
+EFFECT_SIGNATURE = {
     13: ("Effects", 4212215710), 14: ("Statistic", 1046360960), 15: ("LocalizedStat", 1501442154),
     16: ("Value", 1381242086), 17: ("Time", 3277153980),
 }
@@ -126,7 +126,7 @@ def _short_declaration(manifest, members):
     if len(fields) != len(members) or {f["handle"] for f in fields} != set(members):
         return False
     actual = {f["handle"]: (members[f["handle"]], f["compatible_checksum"]) for f in fields}
-    return actual == _CAST_1301 or actual == _CAST_1301 | _EFFECT_1301
+    return actual == CAST_SIGNATURE or actual == CAST_SIGNATURE | EFFECT_SIGNATURE
 
 
 def _handles(export: Path, manifest: dict) -> dict:

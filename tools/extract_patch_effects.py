@@ -20,11 +20,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output
+from effect_links import REFERENCES, actor_ref, witness, write_line
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
-from replication_schema import registries
+from replication_schema import main_declarations, registries
 from wire_bits import WireError, iter_selected, read_parquet, text
 
 INPUTS = sorted(set(ground.INPUTS) | set(gas.INPUTS) | {"movement.parquet"})
@@ -34,25 +35,6 @@ COUNTERS = (
     "source_equals_instigator", "source_equals_associated_owner", "associated_equals_patch_owner",
     "with_position", "with_geometry", "tested_xy", "inside_xy", "rejected",
 )
-
-
-def write_line(output, value):
-    output.write(json.dumps(value, separators=(",", ":"), allow_nan=False) + "\n")
-
-
-def main_declarations(manifest):
-    groups = {}
-    for group in manifest["net_field_export_groups"]:
-        path = group["path"]
-        if path in groups:
-            raise WireError("duplicate_group")
-        groups[path] = {}
-        for f in group["fields"]:
-            h = f["handle"]
-            if h in groups[path]:
-                raise WireError("duplicate_field")
-            groups[path][h] = (f["name"], f["compatible_checksum"])
-    return groups
 
 
 def effects(directory, actors):
@@ -85,7 +67,7 @@ def fields(export, actors, items):
     wanted = pa.array(sorted(set(actors) | items), type=pa.uint32())
     damage = patches.DAMAGE
     volumes = pa.array(list(ground.ROUTE_BY_GROUP))
-    names = pa.array(list(patches.REFERENCES))
+    names = pa.array(list(REFERENCES))
 
     def mask(batch):
         actor = pc.is_in(batch.column("actor_net_guid"), value_set=wanted)
@@ -117,15 +99,15 @@ class Links:
             if causer in self.actors:
                 patches.damage_causer(row, self.declared, self.guids)
                 self.observations.append(self.actors[causer].observation(row, ordinal))
-        elif name in patches.REFERENCES:
+        elif name in REFERENCES:
             if name == "Owner":
                 self.owners.pop(actor, None)
             if patch:
                 patch.refs.pop(name, None)
                 if row["group_path"] != patch.path or not patch.live(row["time_ms"]):
                     raise WireError("patch_actor_reference")
-            value = patches.actor_ref(row, self.declared)
-            write = patches.witness(row, ordinal, value)
+            value = actor_ref(row, self.declared)
+            write = witness(row, ordinal, value)
             if name == "Owner":
                 self.owners[actor] = write
             if patch:
@@ -152,7 +134,7 @@ class Links:
             if identity != expected:
                 raise WireError("patch_prefix_declaration")
             value = patches.prefix_value(row, identity, self.guids)
-            write = patches.witness(row, ordinal, value)
+            write = witness(row, ordinal, value)
             write["declaration"] = identity
             patch.prefix[identity[0]] = write
             patch.writes.append(write)
@@ -215,7 +197,7 @@ def write(export, stage):
                 errors[str(exc)] += 1
                 error = {"physical_row_ordinal": ordinal, "origin": kind, "reason": str(exc)}
                 if kind == "field":
-                    error["write"] = patches.witness(row, ordinal, None)
+                    error["write"] = witness(row, ordinal, None)
                 write_line(out, error)
     counts["rejected"] = sum(errors.values()) + a["counts"]["rejected"] + b["counts"]["rejected"]
     with (stage / "patches.ndjson").open("w", encoding="utf-8", newline="\n") as out:
@@ -242,7 +224,7 @@ def write(export, stage):
             "effects/receipt.json", "ground/receipt.json", "patches.ndjson",
             "observations.ndjson", "rejections.ndjson")},
         "tools_sha256": {name: sha(Path(__file__).with_name(name)) for name in (
-            "extract_patch_effects.py", "patch_effects.py", "inventory_slots.py")},
+            "extract_patch_effects.py", "patch_effects.py", "effect_links.py", "inventory_slots.py")},
         "scope": ("Main-stream causer references with preceding cell and actor state. "
                   f"Last movement at or before the packet, age 0 to {patches.AGE_MS} ms. "
                   "XY containment only. No inferred hits, damage totals or player credit."),

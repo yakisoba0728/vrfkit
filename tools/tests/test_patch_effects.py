@@ -110,14 +110,14 @@ class SourcesTests(TempDirTestCase):
     def test_actor_reference_requires_the_proper_declaration_and_typed_agreement(self):
         for name in ("Owner", "Instigator"):
             r = ref(name, 600)
-            self.assertEqual(patches.actor_ref(r, DECL), 600)
+            self.assertEqual(report.actor_ref(r, DECL), 600)
             for bad in (dict(r, handle=2), dict(r, compatible_checksum=0), dict(r, object_net_guid=6),
                         dict(r, raw_bits=packed(602)), dict(r, raw_bits=packed(600, 1), bit_count=24)):
                 with self.assertRaises(WireError):
-                    patches.actor_ref(bad, DECL)
+                    report.actor_ref(bad, DECL)
             with self.assertRaises(WireError):
-                patches.actor_ref(r, {})
-        self.assertEqual(patches.actor_ref(ref("Owner", 0), DECL), 0)
+                report.actor_ref(r, {})
+        self.assertEqual(report.actor_ref(ref("Owner", 0), DECL), 0)
 
 
     def test_damage_causer_checks_both_declarations_component_and_outer(self):

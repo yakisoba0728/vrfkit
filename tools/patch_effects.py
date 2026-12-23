@@ -12,6 +12,7 @@ import math
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from effect_links import witness
 from inventory_slots import reference
 from wire_bits import WireError, iter_selected
 
@@ -30,18 +31,7 @@ CLASSES = {
         ("Thorne/S0/Ability_4", "Patch_Thorne_4_SlowField_Production"),
     )
 }
-REFERENCES = {"Owner": (11, 1022089157), "Instigator": (13, 220456479)}
 AGE_MS = 50
-
-
-def actor_ref(row, declared):
-    name = row["field_name"]
-    h, checksum = REFERENCES[name]
-    if (row["object_net_guid"] is not None or row["handle"] != h
-            or row["compatible_checksum"] != checksum
-            or declared.get(row["group_path"], {}).get(h) != (name, checksum)):
-        raise WireError("actor_reference_identity")
-    return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
 
 
 def contains(points, x, y):
@@ -239,15 +229,6 @@ class Patch:
                        definition_net_guid=effect["definition_net_guid"], context=effect["context"],
                        associated_owner=item_owner)
         return out, cells
-
-
-def witness(row, ordinal, value):
-    """Self-contained main-stream write. Preserve a literal null reference (0)."""
-    return {"physical_row_ordinal": ordinal, "value": value,
-            "raw_bits_hex": row["raw_bits"].hex() if row["raw_bits"] is not None else None,
-            **{k: row[k] for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid",
-                                  "object_net_guid", "group_path", "field_name", "handle",
-                                  "compatible_checksum", "bit_count")}}
 
 
 DAMAGE = "MulticastNotifyDamage_Base.DamageCauser"
