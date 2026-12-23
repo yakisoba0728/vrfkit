@@ -101,14 +101,16 @@ impl<'a> Dictionary<'a> {
     /// The key of `text`, adding it to the dictionary if it is new.
     #[inline]
     fn key_of(&mut self, text: &'a str) -> i32 {
-        if let Some(&key) = self.by_text.get(text) {
-            return key;
-        }
-        let key = i32::try_from(self.by_text.len())
+        let next = i32::try_from(self.by_text.len())
             .expect("a dictionary column cannot hold 2^31 distinct strings");
-        self.values.append_value(text);
-        self.by_text.insert(text, key);
-        key
+        match self.by_text.entry(text) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.values.append_value(text);
+                entry.insert(next);
+                next
+            }
+        }
     }
 
     fn finish(mut self) -> DictionaryArray<Int32Type> {
@@ -156,7 +158,8 @@ pub(crate) fn dict_interned_opt<'a>(
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
     // Every allocation seen so far and its key. The column holds each `Arc`
     // for the whole build, so an address names one allocation throughout.
-    let mut by_address: FxMap<usize> = FxMap::default();
+    let mut by_address: FxMap<usize> =
+        FxMap::with_capacity_and_hasher(distinct.min(values.len()), BuildHasherDefault::default());
     // Rows repeat the previous row's group often enough to skip even that.
     let mut previous: Option<(usize, i32)> = None;
     for value in values {

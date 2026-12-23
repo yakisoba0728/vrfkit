@@ -164,10 +164,15 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         records: impl IntoIterator<Item = T::Row>,
     ) -> Result<(), ExportError> {
         for record in records {
-            self.flush_for_byte_budget(&record)?;
-            self.pending_bytes = self
-                .pending_bytes
-                .saturating_add(T::retained_bytes(&record));
+            let incoming = if T::MAX_BUFFERED_BYTES != 0 {
+                T::retained_bytes(&record)
+            } else {
+                0
+            };
+            self.flush_for_byte_budget(incoming)?;
+            if T::MAX_BUFFERED_BYTES != 0 {
+                self.pending_bytes = self.pending_bytes.saturating_add(incoming);
+            }
             self.buffer.push(record);
             self.flush_if_full_or_oversized()?;
         }
@@ -181,6 +186,9 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         if !self.buffer.is_empty() {
             self.flush_buffer()?;
         }
+        // The buffer is cleared but still owns its rows' capacity; release it
+        // before the final row group is encoded.
+        self.buffer = Vec::new();
         self.writer.close()?;
         Ok(())
     }
@@ -193,8 +201,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
     /// Close the open row group before `record` if adding it would pass the
     /// budget. "Open" includes rows the `ArrowWriter` already holds: straight
     /// after a batch flush the buffer is empty but the row group is not.
-    fn flush_for_byte_budget(&mut self, record: &T::Row) -> Result<(), ExportError> {
-        let incoming = T::retained_bytes(record);
+    fn flush_for_byte_budget(&mut self, incoming: usize) -> Result<(), ExportError> {
         if T::MAX_BUFFERED_BYTES != 0
             && (!self.buffer.is_empty() || self.writer.in_progress_rows() != 0)
             && self.pending_bytes.saturating_add(incoming) > T::MAX_BUFFERED_BYTES
