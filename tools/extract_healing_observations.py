@@ -73,7 +73,11 @@ def iter_selected_fields(path, include_references, columns=FIELD_COLS):
         heal = pc.starts_with(names, pattern="MulticastNotifyHeal.")
         if not include_references:
             return heal
-        return pc.or_(heal, pc.is_in(names, value_set=pa.array(["Owner", "Instigator"])))
+        refs = pc.and_(
+            pc.is_in(names, value_set=pa.array(["Owner", "Instigator"])),
+            pc.is_null(batch.column("object_net_guid")),
+        )
+        return pc.or_(heal, refs)
     return iter_selected(path, columns, mask)
 
 
@@ -88,14 +92,20 @@ def declarations(manifest):
     groups = collections.defaultdict(list)
     for g in manifest.get("net_field_export_groups", []):
         groups[g.get("path")].append(g)
-    if len(groups[OUTER_GROUP]) != 1 or len(groups[PARAM_GROUP]) != 1:
+    if len(groups[OUTER_GROUP]) > 1 or len(groups[PARAM_GROUP]) > 1:
         raise InputError("heal declaration group missing or duplicate")
     outer = [
         (x.get("handle"), x.get("name"), x.get("compatible_checksum"))
-        for x in groups[OUTER_GROUP][0].get("fields", [])
+        for x in (groups[OUTER_GROUP][0].get("fields", []) if groups[OUTER_GROUP] else [])
     ]
-    if OUTER not in outer:
+    matches = [h for h, name, crc in outer if (name, crc) == OUTER[1:]]
+    if not groups[PARAM_GROUP] and not matches:
+        return None, None
+    if len(groups[OUTER_GROUP]) != 1 or len(groups[PARAM_GROUP]) != 1:
+        raise InputError("heal declaration group missing or duplicate")
+    if len(matches) != 1:
         raise InputError("outer heal declaration differs")
+    outer_handle = matches[0]
     got = {}
     for x in groups[PARAM_GROUP][0].get("fields", []):
         h = x.get("handle")
@@ -107,12 +117,12 @@ def declarations(manifest):
             raise InputError("required heal parameter declarations differ")
         if h >= 7 and h in got and got[h] != identity:
             raise InputError("optional heal parameter declaration differs")
-    return got
+    return got, outer_handle
 
 
-def validate_row_schema(r):
+def validate_row_schema(r, outer_handle):
     name = r["field_name"]
-    if r["group_path"] != OUTER_GROUP or r["handle"] != 6:
+    if r["group_path"] != OUTER_GROUP or r["handle"] != outer_handle:
         raise InputError("foreign heal row scope")
     if name in TOP and r["compatible_checksum"] != TOP[name][1]:
         raise InputError("heal parameter checksum differs")
@@ -139,19 +149,29 @@ class _Lifecycle(list):
                 error = "ambiguous_actor_lifecycle"
             else:
                 error = None
-            states, replay_at, replay_error, active = [None], None, None, None
+            states, replay_at, replay_error, active, dormant = [None], None, None, None, False
             if error is None:
                 for i, boundary in enumerate(self):
                     if boundary["event"] == "open":
                         if active is not None:
-                            replay_at, replay_error = i, "actor_reopened_without_unique_active_instance"
-                            break
-                        active = boundary
+                            if not dormant:
+                                replay_at, replay_error = i, "actor_reopened_without_unique_active_instance"
+                                break
+                            if boundary["channel_index"] != active["channel_index"]:
+                                active = boundary
+                            dormant = False
+                        else:
+                            active = boundary
+                            dormant = False
                     elif boundary["event"] == "close":
                         if active is None:
                             replay_at, replay_error = i, "actor_close_without_open"
                             break
                         active = None
+                        dormant = False
+                    elif boundary["event"] == "dormant":
+                        if active is not None:
+                            dormant = True
                     states.append(active)
             self._built = (len(self), error, clocks, {c[0] for c in clocks},
                            states, replay_at, replay_error)
@@ -299,7 +319,12 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
             source["reference_history"] = [
                 sections.raw(row, o, "main_reference_evidence") for o, row in scoped
             ]
-            if any(x[1]["time_ms"] == event[0] for x in refs.get(causer["value"], [])):
+            relevant_refs = [
+                x for x in refs.get(causer["value"], [])
+                if x[1]["channel_index"] == inst["channel_index"]
+                and x[1]["group_path"] == inst["class_path"]
+            ]
+            if any(x[1]["time_ms"] == event[0] for x in relevant_refs):
                 source["status"] = "reference_update_same_time"
             else:
                 for field in ("Owner", "Instigator"):
@@ -314,9 +339,11 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                     p = max((x[1]["time_ms"], x[1]["packet_id"]) for x in q)
                     q = [x for x in q if (x[1]["time_ms"], x[1]["packet_id"]) == p]
                     vals = {typed_ref(row) for _, row in q}
+                    value = next(iter(vals)) if len(vals) == 1 else None
                     source[field.lower()] = {
-                        "status": "present" if len(vals) == 1 else "conflict",
-                        "value": next(iter(vals)) if len(vals) == 1 else None,
+                        "status": ("conflict" if len(vals) != 1 else
+                                   "null" if value == 0 else "present"),
+                        "value": value,
                         "source_rows": [
                             sections.raw(row, o, "main_reference_evidence")
                             for o, row in q
@@ -374,7 +401,7 @@ def extract(export):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
-    declared = declarations(manifest)
+    declared, outer_handle = declarations(manifest)
     section_declarations = sections.declarations(manifest, (ROUTE,))
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects
@@ -383,7 +410,7 @@ def extract(export):
     with closing(iter_selected(
         export / "actors.parquet",
         ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        lambda b: pc.is_in(text(b, "event"), value_set=pa.array(["open", "close"])),
+        lambda b: pc.is_in(text(b, "event"), value_set=pa.array(["open", "close", "dormant"])),
     )) as lifecycle_rows:
         for o, r in lifecycle_rows:
             r["_ordinal"] = o
@@ -399,10 +426,12 @@ def extract(export):
         if n in ("Owner", "Instigator"):
             refs[r["actor_net_guid"]].append((o, r))
         if n.startswith("MulticastNotifyHeal."):
+            if outer_handle is None:
+                raise IntegrityError("observed heal row lacks its declaration")
             if (
                 n in OPTIONAL
                 and r["group_path"] == OUTER_GROUP
-                and r["handle"] == 6
+                and r["handle"] == outer_handle
                 and OPTIONAL[n] not in declared
             ):
                 raise IntegrityError("observed optional heal row lacks its declaration")
@@ -426,7 +455,7 @@ def extract(export):
     ):
         record = sections.raw(r, o, "checkpoint")
         try:
-            validate_row_schema(r)
+            validate_row_schema(r, outer_handle)
             record["schema_status"] = "matches_main_route"
         except InputError as e:
             record["schema_status"] = "foreign_or_invalid"

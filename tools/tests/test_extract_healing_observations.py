@@ -107,7 +107,7 @@ class Tests(TempDirTestCase):
         p = self.tmp()
         (p / "manifest.json").write_text(json.dumps(manifest()), encoding="utf-8")
         pq.write_table(
-            pa.Table.from_pylist(rows or fixture(), schema=SCHEMA), p / "fields.parquet"
+            pa.Table.from_pylist(fixture() if rows is None else rows, schema=SCHEMA), p / "fields.parquet"
         )
         checkpoint_rows = [
             {"checkpoint_index": 0, "checkpoint_id": "cp-0", **item}
@@ -292,6 +292,43 @@ class Tests(TempDirTestCase):
         (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(tool.extract(p)["counts"]["amount_validated"], 1)
 
+    def test_a_replay_with_no_heal_declaration_and_no_rows_has_zero_observations(self):
+        p = self.make(rows=[])
+        data = manifest()
+        data["net_field_export_groups"] = [
+            g for g in data["net_field_export_groups"] if g["path"] != tool.PARAM_GROUP]
+        data["net_field_export_groups"][0]["fields"] = [
+            f for f in data["net_field_export_groups"][0]["fields"] if f["name"] != tool.ROUTE]
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        document = tool.extract(p)
+        self.assertEqual(document["observations"], [])
+        self.assertEqual(document["counts"]["amount_validated"], 0)
+        self.assertEqual(document["counts"]["checkpoint_selected_rows"], 0)
+
+    def test_an_observed_heal_row_without_a_declaration_still_fails(self):
+        p = self.make()
+        data = manifest()
+        data["net_field_export_groups"] = [
+            g for g in data["net_field_export_groups"] if g["path"] != tool.PARAM_GROUP]
+        data["net_field_export_groups"][0]["fields"] = [
+            f for f in data["net_field_export_groups"][0]["fields"] if f["name"] != tool.ROUTE]
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(tool.IntegrityError, "lacks its declaration"):
+            tool.extract(p)
+
+    def test_the_legacy_outer_heal_handle_three_is_accepted(self):
+        rows = fixture()
+        for r in rows:
+            if r["group_path"] == tool.OUTER_GROUP:
+                r["handle"] = 3
+        p = self.make(rows=rows)
+        data = manifest()
+        data["net_field_export_groups"][0]["fields"][0]["handle"] = 3
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        document = tool.extract(p)
+        self.assertEqual(document["counts"]["amount_validated"], 1)
+        self.assertEqual(document["observations"][0]["amount"]["status"], "validated")
+
     def test_foreign_schema_is_preserved_but_not_validated(self):
         rows = fixture()
         rows[0]["group_path"] = "/Script/Foreign"
@@ -344,6 +381,53 @@ class Tests(TempDirTestCase):
         p2 = self.make(fixture() + [bad], actors[:1])
         with self.assertRaises(tool.IntegrityError):
             tool.extract(p2)
+
+    def test_a_dormant_wake_in_the_actor_table_keeps_the_source_active(self):
+        cls = "/Game/Characters/X/Abilities/A.A_C"
+        actors = [
+            {"time_ms": t, "packet_id": p, "channel_index": 9, "actor_net_guid": 70,
+             "event": event, "class_path": cls}
+            for t, p, event in ((100, 1, "open"), (200, 2, "dormant"), (300, 3, "open"))
+        ]
+        p = self.make(actors=actors)
+        s = tool.extract(p)["observations"][0]["source_corroboration"]
+        self.assertNotEqual(s["status"], "actor_reopened_without_unique_active_instance")
+        self.assertIsNotNone(s["actor"])
+
+    def test_a_nested_owner_row_is_not_the_actor_reference(self):
+        cls = "/Game/Characters/X/Abilities/A.A_C"
+        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                   "event": "open", "class_path": cls}]
+        z, w = ref(50)
+        nested = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
+                     actor_net_guid=70, object_net_guid=99, group_path=cls, handle=0, value_i64=50)
+        s = tool.extract(self.make(fixture() + [nested], actors))["observations"][0]["source_corroboration"]
+        self.assertEqual(s["status"], "no_manifest_character_reference")
+        self.assertEqual(s["owner"]["status"], "absent")
+
+    def test_an_unrelated_same_time_reference_does_not_suppress_corroboration(self):
+        cls = "/Game/Characters/X/Abilities/A.A_C"
+        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                   "event": "open", "class_path": cls}]
+        z, w = ref(50)
+        scoped = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
+                     actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+        unrelated = row("Owner", None, z, w, time_ms=1000, packet_id=4, channel_index=5,
+                        actor_net_guid=70, object_net_guid=None, group_path="/Game/Other.O_C",
+                        handle=0, value_i64=40)
+        s = tool.extract(self.make(fixture() + [scoped, unrelated], actors))[
+            "observations"][0]["source_corroboration"]
+        self.assertEqual(s["status"], "corroborated_static_manifest_character")
+
+    def test_a_zero_owner_reference_is_null_not_present(self):
+        cls = "/Game/Characters/X/Abilities/A.A_C"
+        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                   "event": "open", "class_path": cls}]
+        z, w = ref(0)
+        cleared = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
+                      actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=0)
+        s = tool.extract(self.make(fixture() + [cleared], actors))["observations"][0]["source_corroboration"]
+        self.assertEqual((s["owner"]["status"], s["owner"]["value"]), ("null", 0))
 
     def test_output_may_not_alias_an_input(self):
         p = self.make()
@@ -464,16 +548,26 @@ def linear_active_instance(rows, guid, event):
     prior = [x for x in seq if (x["time_ms"], x["packet_id"]) < event]
     if not prior:
         return None, "no_prior_actor_open"
-    active = None
+    active, dormant = None, False
     for boundary in prior:
         if boundary["event"] == "open":
             if active is not None:
-                return None, "actor_reopened_without_unique_active_instance"
-            active = boundary
+                if not dormant:
+                    return None, "actor_reopened_without_unique_active_instance"
+                if boundary["channel_index"] != active["channel_index"]:
+                    active = boundary
+                dormant = False
+            else:
+                active = boundary
+                dormant = False
         elif boundary["event"] == "close":
             if active is None:
                 return None, "actor_close_without_open"
             active = None
+            dormant = False
+        elif boundary["event"] == "dormant":
+            if active is not None:
+                dormant = True
     return (active, "active") if active is not None else (None, "actor_closed")
 
 
@@ -488,7 +582,8 @@ class IndexedLifecycleTests(unittest.TestCase):
                 time += rng.choice((1, 1, 2, 0, -1))
                 packet += rng.choice((1, 1, 0, -1, 2))
                 seq.append({"time_ms": time, "packet_id": packet, "_ordinal": ordinal,
-                            "event": rng.choice(("open", "close", "open", "close"))})
+                            "channel_index": rng.choice((9, 9, 10)),
+                            "event": rng.choice(("open", "close", "open", "close", "dormant"))})
             plain, indexed = {7: seq}, collections.defaultdict(tool._Lifecycle, {7: tool._Lifecycle(seq)})
             for t in range(-1, 9):
                 for p in range(-1, 9):
@@ -502,3 +597,22 @@ class IndexedLifecycleTests(unittest.TestCase):
                     seen.add(expected[1])
         self.assertEqual(seen, set(tool.LIFECYCLE_STATUSES) - {"actor_closed"} | {"actor_closed"})
         self.assertEqual(tool.active_instance({}, 1, (0, 0)), (None, "no_prior_actor_open"))
+
+    def test_a_wake_after_dormancy_is_active_and_keeps_the_lifetime(self):
+        opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                  "event": "open", "class_path": "/Game/X.X_C", "_ordinal": 0}
+        dormant = {**opened, "time_ms": 20, "packet_id": 2, "event": "dormant", "_ordinal": 1}
+        woken = {**opened, "time_ms": 30, "packet_id": 3, "_ordinal": 2}
+        rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened, dormant, woken])})
+        active, status = tool.active_instance(rows, 70, (40, 4))
+        self.assertEqual(status, "active")
+        self.assertEqual(active["_ordinal"], 0)
+
+    def test_a_wake_on_another_channel_becomes_the_active_open(self):
+        opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                  "event": "open", "class_path": "/Game/X.X_C", "_ordinal": 0}
+        dormant = {**opened, "time_ms": 20, "packet_id": 2, "event": "dormant", "_ordinal": 1}
+        woken = {**opened, "time_ms": 30, "packet_id": 3, "channel_index": 10, "_ordinal": 2}
+        rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened, dormant, woken])})
+        active, status = tool.active_instance(rows, 70, (40, 4))
+        self.assertEqual((status, active["channel_index"], active["_ordinal"]), ("active", 10, 2))

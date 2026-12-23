@@ -31,8 +31,10 @@ For the Point and Base damage RPCs, the exact manifest builds
 `++Ares-Core+release-china-13.11` use
 `LifeChangeEvents` at handle 10 and members 11 through 14. Other builds
 use the legacy parent 9 and members 10 through 13. Both layouts keep
-`DamageTaken` at 0 and require the same checksums. A conflicting declaration
-or wire layout breaks timeline continuity.
+`DamageTaken` at 0 and require the same checksums. The heal, overheal-decay
+and reset outer RPC handles are 3, 4 and 5 on 11.06-12.00 and 6, 7 and 8 from
+12.01 on; the exact outer name and checksum identify the handle. A conflicting
+declaration or wire layout breaks timeline continuity.
 
 `LifeResult` is reported section state. The amount comparison sums section
 deltas in f64, rounds once to f32 and compares exact f32 bits, signed zero
@@ -73,8 +75,10 @@ and preserves the decoder's `array_error` on each affected barrier.
 `extract_healing_observations.py` reads `MulticastNotifyHeal` through the
 section parser and adds the declaration and heal-name gates, source and
 recipient corroboration, and summaries of validated, unambiguous main
-observations only (check `amount.status` and `ambiguity_reasons`). A missing
-`HealCauser` does not invalidate a verified amount. `EventInstigatorPawn` names
+observations only (check `amount.status` and `ambiguity_reasons`). A replay
+that never declares `MulticastNotifyHeal` has no observations; an observed heal
+row without its declaration still fails loudly. A missing `HealCauser` does not
+invalidate a verified amount. `EventInstigatorPawn` names
 an open character pawn; `EventInstigator` is that pawn's PlayerController and
 never joins to `actors.parquet` -- join through the pawn's `Controller` or
 `Owner`. Each of `HealCauser`, `EventInstigator` and `EventInstigatorPawn`

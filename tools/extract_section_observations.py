@@ -124,8 +124,13 @@ def declarations(manifest, routes=ROUTES):
     for route in routes:
         # A route, or its parameter group, can be absent from an export: an
         # error only if a selected row claims it or a different outer entry.
-        handle = ROUTES[route][0]
-        outer_entry = outer.get(handle)
+        # The outer handle moved between builds (heal 3->6, overheal 4->7,
+        # reset 5->8 at 12.01); exact name and checksum identify it.
+        crc = ROUTES[route][1]
+        matches = [(h, entry) for h, entry in outer.items() if entry == (route, crc)]
+        if len(matches) > 1:
+            raise InputError("duplicate outer declaration for route: " + route)
+        handle, outer_entry = matches[0] if matches else (None, None)
         path = "/Script/ShooterGame.DamageableComponent:" + route
         if len(groups[path]) > 1: raise InputError("duplicate route declaration group: " + route)
         fields = None if not groups[path] else {}
@@ -146,7 +151,9 @@ def _child_pattern(expected_parent):
 
 
 def parse_group(route, key, rows, paths, segments, declared):
-    handle, crc, parent_name, _, scalar_name, scalar_handle, _, relation = ROUTES[route]
+    route_handle, crc, parent_name, _, scalar_name, scalar_handle, _, relation = ROUTES[route]
+    declared_outer = declared[route].get("outer")
+    handle = declared_outer.get("handle", route_handle) if declared_outer is not None else route_handle
     parent_handle, members, checksums = declared[route].get("_layout") or array_layout(route, None)
     expected_parent = route + "." + parent_name
     child_rx = _child_pattern(expected_parent)
@@ -255,9 +262,12 @@ def parse_group(route, key, rows, paths, segments, declared):
             values = [s["delta_life"] for s in sections]
             f64_sum = values[0] if values else 0.0
             for value in values[1:]: f64_sum += value
-            rounded_once = struct.unpack("<f", struct.pack("<f", f64_sum))[0]
-            iterative = values[0] if values else 0.0
-            for value in values[1:]: iterative = struct.unpack("<f", struct.pack("<f", iterative + value))[0]
+            try:
+                rounded_once = struct.unpack("<f", struct.pack("<f", f64_sum))[0]
+                iterative = values[0] if values else 0.0
+                for value in values[1:]: iterative = struct.unpack("<f", struct.pack("<f", iterative + value))[0]
+            except OverflowError:
+                raise InputError("delta sum overflows f32")
             expected = -rounded_once if relation == "damage" else rounded_once
             report["scalar"] = scalar
             report["relation"] = {"kind": "damage scalar equals negative rounded-once f64 delta sum" if relation == "damage" else "scalar equals rounded-once f64 delta sum", "f64_delta_sum": f64_sum, "f32_rounded_once_delta_sum": rounded_once, "iterative_f32_delta_sum": iterative, "expected_scalar": expected, "matches": struct.pack("<f", scalar) == struct.pack("<f", expected)}

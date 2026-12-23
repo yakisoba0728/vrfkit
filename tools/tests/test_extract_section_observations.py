@@ -23,7 +23,7 @@ RULES = {
 }
 
 
-def fixture(route="MulticastNotifyHeal", sections=None, *, build=None, shifted=False):
+def fixture(route="MulticastNotifyHeal", sections=None, *, build=None, shifted=False, scalar_override=None):
     """Independent bit writer for a complete parent and its emitted children."""
     if sections is None:
         sections = [(1, 50.0, -10.0 if "Damage_" in route else 10.0, True)]
@@ -35,9 +35,11 @@ def fixture(route="MulticastNotifyHeal", sections=None, *, build=None, shifted=F
     manifest_fields += [(parent_handle + i + 1, n, checksums[i + 2]) for i, n in enumerate(member_names)]
     rows = []
     if scalar:
-        amount = sum(s[2] for s in sections)
-        if "Damage_" in route:
-            amount = -amount
+        amount = scalar_override
+        if amount is None:
+            amount = sum(s[2] for s in sections)
+            if "Damage_" in route:
+                amount = -amount
         amount = struct.unpack("<f", struct.pack("<f", amount))[0]
         manifest_fields.append((0, scalar, checksums[0]))
         rows.append(row(route + "." + scalar, struct.pack("<f", amount), 32,
@@ -74,6 +76,27 @@ def parse_fixture(data, paths=None, segments=1):
 
 
 class SectionObservationTests(support.TempDirTestCase):
+    def test_a_delta_sum_that_overflows_f32_is_invalid_not_a_crash(self):
+        data = fixture("MulticastNotifyHeal",
+                       sections=[(1, 50.0, 3e38, True), (2, 50.0, 3e38, True)],
+                       scalar_override=0.0)
+        result = parse_fixture(data)
+        self.assertEqual(result["section_state"]["status"], "invalid")
+        self.assertIn("delta sum overflows f32", result["section_state"]["error"])
+        self.assertIn("array_validation_failed", result["ambiguity_reasons"])
+
+    def test_legacy_outer_handles_are_matched_by_exact_name_and_checksum(self):
+        for route, legacy in (("MulticastNotifyHeal", 3), ("MulticastNotifyOverhealDecay", 4),
+                              ("MulticastSectionLifeChange", 5)):
+            with self.subTest(route=route):
+                route, rows, manifest = fixture(route)
+                for _, r in rows:
+                    r["handle"] = legacy
+                manifest["net_field_export_groups"][0]["fields"][0]["handle"] = legacy
+                result = parse_fixture((route, rows, manifest))
+                self.assertEqual(result["schema_errors"], [])
+                self.assertTrue(result["section_state"]["eligible_for_state_comparison"])
+
     def test_damage_shift_is_scoped_to_build_and_rpc(self):
         for build in (
             "++Ares-Core+release-13.10",

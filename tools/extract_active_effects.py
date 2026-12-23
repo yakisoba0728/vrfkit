@@ -171,10 +171,15 @@ def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
         pending_went_dormant = False
         for t, ev, x, y, z, cp in evs:
             if ev == "open":
-                if pending is not None:  # reopened before closing: keep it open-ended
+                if pending is not None and not pending_went_dormant:
+                    # Reopened before closing: keep the earlier instance open-ended.
                     rows.append(_row(g, pending, None))
-                pending = (t, x, y, z, cp)
-                pending_went_dormant = False
+                    pending = (t, x, y, z, cp)
+                    pending_went_dormant = False
+                elif pending is None:
+                    pending = (t, x, y, z, cp)
+                    pending_went_dormant = False
+                # A wake after dormancy keeps the same instance.
             elif ev == "close":
                 if pending is not None:
                     rows.append(_row(g, pending, t))
