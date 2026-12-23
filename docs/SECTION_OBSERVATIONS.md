@@ -132,3 +132,12 @@ view adds two more of the same shape. The values stay as sent. The heal edge
 typing came later: on three fresh exports (13.01, 13.05, 13.06) all 7,711
 heal observations validated, with zero `invalid`, `null` or `duplicate`
 edges.
+
+A full 1,073-replay (29-build) recheck produced 4,295,405 validated arrays,
+zero invalid arrays and zero schema errors (including the legacy heal,
+overheal-decay and reset outer handles 3/4/5 on 11.06-12.00). It found 69
+scalar warnings, all Damage Point and all matching iterative f32 accumulation,
+and 19 packet-eligible route-arithmetic disagreements, all OverhealDecay
+ending at `LifeResult` 0 with a positive one-step residual (9.5e-7 to 7.6e-5);
+17 were also time-order eligible. These are wire clamping/accumulation
+semantics, not parser or ordering defects; values remain as sent.

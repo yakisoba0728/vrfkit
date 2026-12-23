@@ -25,9 +25,10 @@ private-corpus limits) and the
   pilot with an exact raw/value comparison and malformed controls, then a
   full-corpus comparison that keeps every previous value and prints zero and
   nonzero failures.
-- Resolve the 15 packet-eligible section arithmetic disagreements and the 46
-  scalar warnings ([section observations](SECTION_OBSERVATIONS.md)) before
-  claiming effective HP or healing totals.
+- Do not claim effective HP or healing totals from the section views: the
+  packet-eligible arithmetic disagreements and scalar warnings are wire
+  clamping/accumulation semantics, and the full-corpus recheck is recorded in
+  [section observations](SECTION_OBSERVATIONS.md).
 - Associate healing, ability and GAS `OwnerActor`/`AvatarActor` references
   with their role conflicts, missing references and lifecycle uncertainty
   kept; an association is not player credit.
