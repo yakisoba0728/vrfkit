@@ -5,7 +5,8 @@ interpreted.
 
 Each invocation has two parameters, `PlayerID` (a 32-bit integer) and
 `InputEventData` (an opaque window). They are paired by invocation (the rows of
-one actor, packet and time; a parameter that repeats opens a new invocation).
+one actor, object, channel, packet and time; a parameter that repeats opens a
+new invocation).
 `PlayerID` is a small player index (256..265 on the three
 ten-player exports measured, 256 on the one-player 12.10 export), not a
 net GUID, so it is reported as the integer on the wire and never joined to a
@@ -164,6 +165,7 @@ def build(export: Path, include_events: bool = False) -> dict:
                 counts["input event calls sharing a packet"] += 1
             finish(open_call)
             open_call = {"key": key, "time_ms": row["time_ms"], "packet_id": packet,
+                         "channel_index": row["channel_index"],
                          "player_id": None, "has_player_id": False, "data": None}
         if slot == "player_id":
             open_call["player_id"], open_call["has_player_id"] = _player_id(row, counts), True
@@ -189,7 +191,8 @@ def _event(call, data, pid, counts, subtypes, players, events):
     entry["events"] += 1
     entry["first_time_ms"] = call["time_ms"] if entry["first_time_ms"] is None else entry["first_time_ms"]
     entry["last_time_ms"] = call["time_ms"]
-    event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"], "player_id": pid,
+    event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"],
+             "channel_index": call["channel_index"], "player_id": pid,
              "bit_length": None, "tag": None, "flag": None, "payload_bits": None, "payload": None,
              "sequence": None, "framing_error": None}
     if isinstance(framed, str):

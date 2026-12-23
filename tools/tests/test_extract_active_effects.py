@@ -83,6 +83,14 @@ class DormantCloseTests(TempDirTestCase):
         self.assertEqual((rows[0]["open_ms"], rows[0]["close_ms"]), (100, 900))
         self.assertEqual(tally["went_dormant"], 1)
 
+    def test_a_second_open_without_dormancy_after_a_wake_splits_the_instance(self):
+        out = _export(self.root, [(7, "open", 100), (7, "dormant", 200), (7, "open", 300),
+                                  (7, "open", 400), (7, "close", 500)])
+        rows, tally = effects.build_with_tally(out)
+        self.assertEqual([(r["open_ms"], r["close_ms"]) for r in rows],
+                         [(100, None), (400, 500)])
+        self.assertEqual(tally["went_dormant"], 1)
+
 
 GIANTSLAYER = ("/Game/Characters/Deadeye/S0/Ability_X/Gun_Giantslayer/"
                "Gun_Deadeye_X_Giantslayer_Prototype_FIreRatePrototype."

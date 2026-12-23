@@ -75,7 +75,7 @@ SCHEMA = pa.schema([
     ("round_ordinal", pa.int32()), ("round_number", pa.int32()),
     *((column, pa.int64()) for column in PHASE_COLUMNS.values()),
     *((column, pa.string()) for column in (*RESULT_COLUMNS.values(), "attacker_team")),
-    # plant_site: 0 = A, 1 = B, 2 = C, from the BombDestination actor that played the plant.
+    # plant_site: 0 = A, 1 = B, 2 = C, from the replicated site values (omitted default A).
     ("plant_ms", pa.int64()), ("plant_site", pa.int32()),
     ("defuse_ms", pa.int64()), ("explode_ms", pa.int64()),
     *((axis, pa.float64()) for axis in ("plant_x", "plant_y", "plant_z")),
@@ -262,6 +262,12 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         else:
             placed.setdefault((index, what), []).append((t, value))
     for (index, what), values in placed.items():
+        if what in ("plant_site", "rpc_site"):
+            if any(value is None for _, value in values):
+                rounds[index]["_site_unusable"] = True
+            values = [(t, value) for t, value in values if value is not None]
+            if not values:
+                continue
         if len(values) > 1:  # never pick one
             counts[f"{what} repeated in a round (left null)"] += 1
             if what in ("plant_site", "rpc_site"):
@@ -355,6 +361,7 @@ def _finish_plant(r: dict, counts: Counter, problems: list) -> None:
     and never names the site or fails the run."""
     destination = r.pop("_site_effects", None)
     ambiguous = r.pop("_site_ambiguous", False)
+    unusable = r.pop("_site_unusable", False)
     named = {"PlantedAtSite": r["plant_site"],
              "BombPlantedRPC.PlantSite": r.pop("_rpc_site", None)}
     seen = {source: site for source, site in named.items() if site is not None}
@@ -364,11 +371,13 @@ def _finish_plant(r: dict, counts: Counter, problems: list) -> None:
         counts["plant site sources disagree"] += 1
         problems.append(f"plant site sources disagree in round {r['round_number']}: {seen}")
         r["plant_site"] = None
+    elif ambiguous:
+        r["plant_site"] = None
     elif seen:
         source = next(iter(seen))
         r["plant_site"] = seen[source]
         counts[f"plant_site from {source}"] += 1
-    elif planted and not ambiguous:
+    elif planted and not unusable:
         r["plant_site"] = 0
         counts["plant_site from default A"] += 1
     else:

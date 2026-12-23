@@ -46,7 +46,8 @@ EDGE_STATUSES = ("present", "null", "absent", "duplicate", "invalid")
 LIFECYCLE_STATUSES = (
     "active", "lifecycle_time_regression", "ambiguous_actor_lifecycle",
     "lifecycle_boundary_same_time", "no_prior_actor_open",
-    "actor_reopened_without_unique_active_instance", "actor_close_without_open", "actor_closed",
+    "actor_reopened_without_unique_active_instance", "actor_close_without_open",
+    "actor_close_identity_mismatch", "actor_closed",
 )
 #: Every final source status: a non-present causer edge, a non-active causer
 #: lifecycle, or the reference outcome of an active one.
@@ -99,7 +100,10 @@ def declarations(manifest):
         for x in (groups[OUTER_GROUP][0].get("fields", []) if groups[OUTER_GROUP] else [])
     ]
     matches = [h for h, name, crc in outer if (name, crc) == OUTER[1:]]
-    if not groups[PARAM_GROUP] and not matches:
+    near = [h for h, name, crc in outer if name == OUTER[1] or crc == OUTER[2]]
+    if near and len(matches) != 1:
+        raise InputError("outer heal declaration differs")
+    if not groups[PARAM_GROUP] and not matches and not near:
         return None, None
     if len(groups[OUTER_GROUP]) != 1 or len(groups[PARAM_GROUP]) != 1:
         raise InputError("heal declaration group missing or duplicate")
@@ -166,6 +170,10 @@ class _Lifecycle(list):
                     elif boundary["event"] == "close":
                         if active is None:
                             replay_at, replay_error = i, "actor_close_without_open"
+                            break
+                        if (boundary["channel_index"] != active["channel_index"]
+                                or boundary.get("actor_net_guid") != active.get("actor_net_guid")):
+                            replay_at, replay_error = i, "actor_close_identity_mismatch"
                             break
                         active = None
                         dormant = False
@@ -323,6 +331,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                 x for x in refs.get(causer["value"], [])
                 if x[1]["channel_index"] == inst["channel_index"]
                 and x[1]["group_path"] == inst["class_path"]
+                and (x[1]["time_ms"], x[1]["packet_id"]) <= event
             ]
             if any(x[1]["time_ms"] == event[0] for x in relevant_refs):
                 source["status"] = "reference_update_same_time"
@@ -402,7 +411,7 @@ def extract(export):
     before = {p.name: sha(p) for p in inputs}
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     declared, outer_handle = declarations(manifest)
-    section_declarations = sections.declarations(manifest, (ROUTE,))
+    section_declarations = None
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects
     paths = load_net_guids(export, "path")
@@ -453,6 +462,8 @@ def extract(export):
     for o, r in iter_selected_fields(
         export / "checkpoint_fields.parquet", False, CHECKPOINT_FIELD_COLS
     ):
+        if outer_handle is None:
+            raise IntegrityError("observed heal row lacks its declaration")
         record = sections.raw(r, o, "checkpoint")
         try:
             validate_row_schema(r, outer_handle)
@@ -461,10 +472,14 @@ def extract(export):
             record["schema_status"] = "foreign_or_invalid"
             record["schema_error"] = str(e)
         cp.append(record)
-    observations = [
-        parse_observation(k, v, paths, actors, refs, players, segments[k], section_declarations)
-        for k, v in sorted(groups.items())
-    ]
+    if groups:
+        section_declarations = sections.declarations(manifest, (ROUTE,))
+        observations = [
+            parse_observation(k, v, paths, actors, refs, players, segments[k], section_declarations)
+            for k, v in sorted(groups.items())
+        ]
+    else:
+        observations = []
     valid = [
         x
         for x in observations

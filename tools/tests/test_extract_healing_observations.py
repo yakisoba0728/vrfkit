@@ -305,6 +305,37 @@ class Tests(TempDirTestCase):
         self.assertEqual(document["counts"]["amount_validated"], 0)
         self.assertEqual(document["counts"]["checkpoint_selected_rows"], 0)
 
+    def test_no_declaration_at_all_also_yields_zero_observations(self):
+        p = self.make(rows=[])
+        data = manifest()
+        data["net_field_export_groups"] = []
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        document = tool.extract(p)
+        self.assertEqual(document["observations"], [])
+        self.assertEqual(document["counts"]["amount_validated"], 0)
+
+    def test_a_changed_outer_heal_checksum_is_not_an_absent_declaration(self):
+        p = self.make(rows=[])
+        data = manifest()
+        data["net_field_export_groups"] = [
+            g for g in data["net_field_export_groups"] if g["path"] != tool.PARAM_GROUP]
+        data["net_field_export_groups"][0]["fields"][0]["compatible_checksum"] = 1
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(tool.InputError, "outer heal declaration differs"):
+            tool.extract(p)
+
+    def test_a_checkpoint_heal_row_without_a_declaration_still_fails(self):
+        p = self.make(rows=[])
+        data = manifest()
+        data["net_field_export_groups"] = []
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        checkpoint = [{"checkpoint_index": 0, "checkpoint_id": "cp-0", **fixture()[0]}]
+        pq.write_table(
+            pa.Table.from_pylist(checkpoint, schema=CHECKPOINT_SCHEMA),
+            p / "checkpoint_fields.parquet")
+        with self.assertRaisesRegex(tool.IntegrityError, "lacks its declaration"):
+            tool.extract(p)
+
     def test_an_observed_heal_row_without_a_declaration_still_fails(self):
         p = self.make()
         data = manifest()
@@ -416,6 +447,19 @@ class Tests(TempDirTestCase):
                         actor_net_guid=70, object_net_guid=None, group_path="/Game/Other.O_C",
                         handle=0, value_i64=40)
         s = tool.extract(self.make(fixture() + [scoped, unrelated], actors))[
+            "observations"][0]["source_corroboration"]
+        self.assertEqual(s["status"], "corroborated_static_manifest_character")
+
+    def test_a_later_same_time_reference_in_the_same_instance_does_not_suppress(self):
+        cls = "/Game/Characters/X/Abilities/A.A_C"
+        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                   "event": "open", "class_path": cls}]
+        z, w = ref(50)
+        scoped = row("Owner", None, z, w, time_ms=900, packet_id=3, channel_index=9,
+                     actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=50)
+        later = row("Owner", None, z, w, time_ms=1000, packet_id=4, channel_index=9,
+                    actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=40)
+        s = tool.extract(self.make(fixture() + [scoped, later], actors))[
             "observations"][0]["source_corroboration"]
         self.assertEqual(s["status"], "corroborated_static_manifest_character")
 
@@ -563,6 +607,9 @@ def linear_active_instance(rows, guid, event):
         elif boundary["event"] == "close":
             if active is None:
                 return None, "actor_close_without_open"
+            if (boundary["channel_index"] != active["channel_index"]
+                    or boundary.get("actor_net_guid") != active.get("actor_net_guid")):
+                return None, "actor_close_identity_mismatch"
             active = None
             dormant = False
         elif boundary["event"] == "dormant":
@@ -616,3 +663,14 @@ class IndexedLifecycleTests(unittest.TestCase):
         rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened, dormant, woken])})
         active, status = tool.active_instance(rows, 70, (40, 4))
         self.assertEqual((status, active["channel_index"], active["_ordinal"]), ("active", 10, 2))
+
+    def test_a_close_on_another_channel_is_an_identity_mismatch(self):
+        opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                  "event": "open", "class_path": "/Game/X.X_C", "_ordinal": 0}
+        dormant = {**opened, "time_ms": 20, "packet_id": 2, "event": "dormant", "_ordinal": 1}
+        woken = {**opened, "time_ms": 30, "packet_id": 3, "channel_index": 10, "_ordinal": 2}
+        closed = {**opened, "time_ms": 40, "packet_id": 4, "channel_index": 9,
+                  "event": "close", "_ordinal": 3}
+        rows = collections.defaultdict(tool._Lifecycle, {70: tool._Lifecycle([opened, dormant, woken, closed])})
+        active, status = tool.active_instance(rows, 70, (50, 5))
+        self.assertEqual((active, status), (None, "actor_close_identity_mismatch"))

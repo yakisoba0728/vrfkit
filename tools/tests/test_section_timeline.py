@@ -110,9 +110,12 @@ class TimelineTests(TempDirTestCase):
 
     def test_a_different_actor_after_dormancy_starts_a_new_channel_occupancy(self):
         rows = [event(0, 0), event(1, 2, "dormant"), event(2, 4, actor=4)]
-        result = run([observation(1, 1)], rows)
+        after = observation(2, 5)
+        after["identity"]["actor_net_guid"] = 4
+        result = run([observation(1, 1), after], rows)
         self.assertNotEqual(result["nodes"][0]["packet_view"]["actor_lifecycle"]["actor_status"],
                             "reopen_without_close")
+        self.assertEqual(result["nodes"][-1]["actor_lifecycle"]["status"], "active")
 
     def test_actor_object_return_even_with_other_section(self):
         node = run([observation(1, 1), observation(2, 2, obj=3, ref=10),

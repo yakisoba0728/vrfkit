@@ -255,9 +255,10 @@ class PairingTests(EventsFixture):
         for channel, pid in ((1, 256), (2, 257)):
             for part in call(1000, 1, pid, window(41, 1, 0, 1)):
                 rows.append({**part, "channel_index": channel})
-        document = self.build(rows)
+        document = self.build(rows, include_events=True)
         self.assertEqual(sorted(p["player_id"] for p in document["players"]), [256, 257])
         self.assertEqual(document["counts"]["input event calls sharing a packet"], 0)
+        self.assertEqual(sorted(e["channel_index"] for e in document["events"]), [1, 2])
 
     def test_a_negative_player_id_is_read_as_signed(self):
         document = self.build(pid_row(1000, 1, -3, typed=False), data_row(1000, 1, window(41, 1, 0, 1)))
@@ -368,8 +369,8 @@ class IncludeEventsTests(EventsFixture):
         self.assertEqual([(e["time_ms"], e["packet_id"], e["payload"]) for e in document["events"]],
                          [(1000, 1, 0), (1100, 2, 1), (1200, 3, 2)])
         self.assertEqual(set(document["events"][0]), {
-            "time_ms", "packet_id", "player_id", "bit_length", "tag", "flag", "payload_bits", "payload",
-            "sequence", "framing_error"})
+            "time_ms", "packet_id", "channel_index", "player_id", "bit_length", "tag", "flag",
+            "payload_bits", "payload", "sequence", "framing_error"})
 
     def test_the_events_do_not_change_the_counts(self):
         rows = [call(1000 + 100 * i, i + 1, 256, seq_event(i)) for i in range(4)]

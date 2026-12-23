@@ -8,11 +8,14 @@
 //! # Grouping
 //!
 //! A projection keeps one frame per replicated invocation: the rows of its
-//! group and name prefix that share packet, channel, actor and subobject and
-//! arrive one after another (rows of other groups between them are skipped). A
-//! frame ends where any of those change, where the prefix changes, or where a
-//! member repeats, which is the second invocation in one packet. Array
-//! projections cut each frame into its `Name[i]` elements.
+//! canonical group and name prefix that share packet, channel, actor and
+//! subobject and arrive one after another (rows of other groups between them
+//! are skipped). A frame ends where any of those change, where the prefix
+//! changes, where an unrelated row of the same group appears, where a member
+//! repeats, or after a parent row that follows its child rows (the second
+//! invocation in one packet). Swiftplay's canonical bomb game state group is
+//! matched as `BombGameState`. Array projections cut each frame into its
+//! `Name[i]` elements; unknown nested members create no element.
 //!
 //! # Refusals
 //!

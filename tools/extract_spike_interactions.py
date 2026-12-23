@@ -349,6 +349,8 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
                                     "last_defuser": None, "orphan_completed": None})
     value = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
     if value is None:
+        if name == "PlantedAtSite":
+            planted_at_site.setdefault(actor, []).append(None)
         return
     attempt = bomb["open"]
     if name == "BombDefuseState":
@@ -409,7 +411,7 @@ def _bomb_row(row, bombs, defuses, planted_at_site, counts):
         else:
             counts["BombHasBeenDefused outside an attempt"] += 1
     else:  # PlantedAtSite
-        planted_at_site[actor] = value
+        planted_at_site.setdefault(actor, []).append(value)
 
 
 def _plants(calls, effects, sites, spawns, planted_at_site, counts):
@@ -491,18 +493,28 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
         else:
             counts["plants without a site effect"] += 1
         spawned = bomb_by_time.get(plant["end_time_ms"], [])
+        prop_values = planted_at_site.get(spawned[0], []) if len(spawned) == 1 else []
+        prop_unusable = any(v is None for v in prop_values)
+        usable_props = [v for v in prop_values if v is not None]
         if len(spawned) == 1:
             plant["bomb_net_guid"] = spawned[0]
-            plant["planted_at_site_property"] = planted_at_site.get(spawned[0])
+            plant["planted_at_site_property"] = (
+                usable_props[0] if len(usable_props) == 1 else None)
         else:
             counts["plants without a bomb actor"] += 1
+        if len(usable_props) > 1:
+            counts["plant site sources disagree"] += 1
         replicated = [v for v in (plant["planted_at_site_property"], plant["plant_site_param"])
                       if v is not None]
         if len(set(replicated)) > 1:
             counts["plant site sources disagree"] += 1
             plant["site_index"] = None
+        elif len(usable_props) > 1:
+            plant["site_index"] = None
         elif replicated:
             plant["site_index"] = replicated[0]
+        elif prop_unusable:
+            plant["site_index"] = None
         else:
             plant["site_index"] = 0
             counts["plant sites from default A"] += 1

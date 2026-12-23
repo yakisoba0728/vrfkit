@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -323,6 +324,18 @@ class StateMachineTests(GunfightFixture):
                               actors={GUN: [VANDAL], GUN + 50: [VANDAL]})
         self.assertEqual(document["counts"]["records without an owner write"], 1)
         self.assertEqual(document["players"][-1]["state_machine_resets"], 1)
+
+    def test_a_counter_added_by_players_is_checked_against_count_keys(self):
+        original = gunfight._players
+
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            args[-1]["sentinel"] = 1
+            return result
+
+        with mock.patch.object(gunfight, "_players", side_effect=wrapped):
+            with self.assertRaisesRegex(ValueError, "sentinel"):
+                self.build([ammo(1100, 5, MAG, 25)])
 
 
 class CliTests(GunfightFixture):

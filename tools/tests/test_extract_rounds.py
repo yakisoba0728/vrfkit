@@ -266,7 +266,7 @@ class BombColumnsTests(TempDirTestCase):
     EVENTS = [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeDefused", 1700, None),
               ("roundStarted", 2010, 1), ("spikePlanted", 2300, None)]
 
-    def test_site_a_is_named_by_its_actor_though_no_site_value_is_sent(self):
+    def test_site_a_is_the_omitted_enum_default(self):
         """Site A is enum 0, which delta compression never replicates."""
         self.write([*self.plant(1300, self.SITE_A, (1.5, -2.5, 3.0)),
                     *self.plant(2300, self.SITE_B, (4.0, 5.0, 6.0), rpc_site=1, packet=300),
@@ -330,6 +330,33 @@ class BombColumnsTests(TempDirTestCase):
         self.assertEqual(counts["site_effects repeated in a round (left null)"], 1)
         self.assertEqual(counts["plant_site from default A"], 1)
 
+    def test_repeated_planted_at_site_stays_null_even_with_the_rpc_site(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0), rpc_site=0),
+                    (1300, 110, 77, "PlantedAtSite", 1, None),
+                    (1300, 111, 77, "PlantedAtSite", 2, None)], self.EVENTS[:2])
+        rows, counts, problems = rounds.build(self.export)
+        self.assertEqual(problems, [])
+        self.assertIsNone(rows[0]["plant_site"])
+        self.assertEqual(counts["plant_site repeated in a round (left null)"], 1)
+        self.assertEqual(counts["plant_site from default A"], 0)
+
+    def test_an_unusable_planted_at_site_does_not_default_to_a(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1300, 110, 77, "PlantedAtSite", None, None)], self.EVENTS[:2])
+        rows, counts, _ = rounds.build(self.export)
+        self.assertIsNone(rows[0]["plant_site"])
+        self.assertEqual(counts["plant_site from default A"], 0)
+        self.assertEqual(counts["plants without a plant_site"], 1)
+
+    def test_a_null_planted_at_site_does_not_discard_a_real_value(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1300, 110, 77, "PlantedAtSite", None, None),
+                    (1300, 111, 77, "PlantedAtSite", 1, None)], self.EVENTS[:2])
+        rows, counts, _ = rounds.build(self.export)
+        self.assertEqual(rows[0]["plant_site"], 1)
+        self.assertEqual(counts["plant_site from PlantedAtSite"], 1)
+        self.assertEqual(counts["plant_site repeated in a round (left null)"], 0)
+
     def test_attempts_taps_half_and_defuser_come_from_their_rpc_and_state(self):
         fields = [
             *self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
@@ -364,8 +391,8 @@ class BombColumnsTests(TempDirTestCase):
     def test_same_time_defuser_writes_keep_file_order_even_when_guid_decreases(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     (1400, 30, 88, "BombDefuseState", 1, None),
-                    (1400, 31, 88, "CurrentDefuser", 900, None),
-                    (1400, 32, 88, "CurrentDefuser", 100, None),
+                    (1400, 32, 88, "CurrentDefuser", 900, None),
+                    (1400, 31, 88, "CurrentDefuser", 100, None),
                     (1700, 34, 88, "BombDefuseState", 2, None)],
                    [("roundStarted", 1010, 0), ("spikePlanted", 1300, None), ("spikeDefused", 1700, None)])
         rows, _, problems = rounds.build(self.export)

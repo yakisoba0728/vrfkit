@@ -229,14 +229,17 @@ call them, and no row is changed.
 | Function | Item | Source rows |
 | --- | --- | --- |
 | `damage_events(&[FieldRecord])` | `DamageEvent` (kind `Point` or `Base`, damage taken and dealt, the instigator, damager, kill-credit, causer and equippable references, `killed_target`, `alive_after_damage`, bone, wall penetration, and each `LifeChange`) | `DamageableComponent_ClassNetCache` `MulticastNotifyDamage_{Point,Base}` |
-| `round_result_events(&[FieldRecord])` | `RoundResultEvent` (round number, result, winning team, role and mode, and each `TeamResult`) | `BombGameState_C` `RoundResults` |
-| `team_economy_events(&[FieldRecord])` | `TeamEconomyEvent` (index, replication id, loadout value, average loadout value) | the legacy `BombGameState_C.TeamEconomy[]`, which 13.02 and later no longer replicate |
+| `round_result_events(&[FieldRecord])` | `RoundResultEvent` (round number, result, winning team, role and mode, and each `TeamResult`) | `BombGameState_C` (including its Swiftplay canonical alias) `RoundResults` |
+| `team_economy_events(&[FieldRecord])` | `TeamEconomyEvent` (index, replication id, loadout value, average loadout value) | the legacy `BombGameState_C` (including its Swiftplay canonical alias) `TeamEconomy[]`, which 13.02 and later no longer replicate |
 | `kill_events(&[FieldRecord])` | `KillEvent` (victim, killing equippable, damage type, region, damage taken, timestamps, round, weapon theme, finisher flag, assisting players) | `PlayerMatchStatsComponent` `KillData[]` |
 | `round_info_events(&[FieldRecord])` | `RoundInfoEvent` (round number, start and end money, start and end loadout value) | `OwnerExclusivePlayerInfo` `RoundInfos[]` |
 
-A frame is the run of rows of one group and name prefix that share packet,
-channel, actor and subobject and arrive one after another; it ends where any of
-those changes or where a member repeats (the second invocation in a packet).
+A frame is the run of rows of one canonical group and name prefix that share
+packet, channel, actor and subobject and arrive one after another; it ends
+where any of those changes, where an unrelated row of the same group appears,
+where a member repeats (the second invocation in a packet), or after a parent
+row that follows its child rows. Swiftplay's canonical bomb game state alias is
+read as `BombGameState`, and unknown nested members create no array element.
 A member the wire did not send is `None`, never zero. A frame or element that
 carries a member this module reads with the wrong value type is refused whole
 and counted in `refused`: a partly read record would pass as a complete one. A

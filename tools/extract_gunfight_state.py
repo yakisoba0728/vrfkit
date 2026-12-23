@@ -279,10 +279,10 @@ def build(export: Path) -> dict:
         for record in records:
             place(record, record["packet_id"], record["time_ms"])
 
+    players = _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts)
     stray = sorted(set(counts) - set(COUNT_KEYS))
     if stray:  # a counter the summary would never print
         raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
-    players = _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts)
     summary = {"players": len(subjects), "ammo_writes": len(ammo), "zoom_records": len(zoom),
                "state_records": len(state),
                "ammo_resources": _tally(r["resource"] for r in ammo),

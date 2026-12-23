@@ -775,7 +775,16 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
             row
         })
         .collect();
-    assert_eq!(round_result_events(&rows).items.len(), 2);
+    let found = round_result_events(&rows);
+    assert_eq!(found.items.len(), 2);
+    let first = &found.items[0];
+    assert_eq!(first.round_number, Some(0));
+    assert_eq!(first.winning_team.as_deref(), Some("Red"));
+    assert_eq!(first.result.as_deref(), Some("elimination"));
+    assert_eq!(first.teams[0].team_number, Some(2));
+    assert_eq!(first.teams[1].team_name.as_deref(), Some("Other"));
+    assert_eq!(found.items[1].round_number, Some(1));
+    assert_eq!(found.items[1].result.as_deref(), Some("defuse"));
     let economy: Vec<_> = [
         ("TeamEconomy[0].LoadoutValue", 4_000),
         ("TeamEconomy[0].AverageLoadoutValue", 800),
@@ -783,7 +792,10 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
     .into_iter()
     .map(|(name, value)| int_row(at, swiftplay, name, value))
     .collect();
-    assert_eq!(team_economy_events(&economy).items.len(), 1);
+    let found = team_economy_events(&economy);
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items[0].loadout_value, Some(4_000));
+    assert_eq!(found.items[0].average_loadout_value, Some(800));
 }
 
 #[test]

@@ -234,6 +234,23 @@ class ClickTests(TargetingFixture):
         self.assertEqual((click["locations"], click["locations_source"]), ([], "unreadable"))
         self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
 
+    def test_a_rejected_window_does_not_keep_earlier_vector_counters(self):
+        raw, count = array([(0, [(1, 192, struct.pack("<3d", *P1))]),
+                            (1, [(2, 192, struct.pack("<3d", *P2))])])
+        bad = row(2000, 5, ABILITY, targeting.RPC_GROUP, targeting.MULTI, bit_count=count, raw_bits=raw)
+        document = self.build(bad)
+        self.assertEqual(document["counts"]["multi click windows that did not decode"], 1)
+        self.assertEqual(document["counts"]["vector rows read from raw bits"], 0)
+
+    def test_single_clicks_on_two_channels_in_one_packet_are_not_shared(self):
+        rows = []
+        for channel in (1, 2):
+            r = single(2000, 5, P1)
+            r["channel_index"] = channel
+            rows.append(r)
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["single click rows sharing a packet"], 0)
+
     def test_child_rows_and_a_window_in_another_packet_do_not_merge(self):
         document = self.build(multi(2000, 5, [P1], window=False),
                               multi(3000, 9, [P2], children=False))

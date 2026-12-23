@@ -294,6 +294,25 @@ class PlantTests(SpikeFixture):
         self.assertEqual(document["counts"]["plant site sources disagree"], 0)
         self.assertEqual(document["counts"]["BombDestination name disagrees with plant_site"], 1)
 
+    def test_an_unusable_planted_at_site_property_does_not_default_to_a(self):
+        document = self.build(start(2000, 10, A["pawn"]), planted(6000, 31, A["pawn"]),
+                              bomb(6000, 32, BOMB_1, "PlantedAtSite", bit_count=0, raw_bits=b""))
+        plant = document["plant_attempts"][0]
+        self.assertIsNone(plant["planted_at_site_property"])
+        self.assertIsNone(plant["site"])
+        self.assertEqual(document["counts"]["plant sites from default A"], 0)
+        self.assertEqual(document["counts"]["TimedBomb rows without a usable value"], 1)
+
+    def test_repeated_planted_at_site_values_leave_the_site_null(self):
+        document = self.build(start(2000, 10, A["pawn"]), planted(6000, 31, A["pawn"]),
+                              bomb(6000, 32, BOMB_1, "PlantedAtSite", value_i64=1, bit_count=2),
+                              bomb(6000, 33, BOMB_1, "PlantedAtSite", value_i64=2, bit_count=2))
+        plant = document["plant_attempts"][0]
+        self.assertIsNone(plant["planted_at_site_property"])
+        self.assertIsNone(plant["site"])
+        self.assertEqual(document["counts"]["plant site sources disagree"], 1)
+        self.assertEqual(document["counts"]["plant sites from default A"], 0)
+
 
 class DefuseTests(SpikeFixture):
     def test_a_cancelled_attempt_keeps_its_duration_progress_and_time_remaining(self):

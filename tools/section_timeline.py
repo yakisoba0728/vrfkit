@@ -399,7 +399,7 @@ def build(raw, actor_rows):
 
 
 def actor_rows(path):
-    """(physical row ordinal, row) for each open/close row of actors.parquet."""
+    """(physical row ordinal, row) for each open/close/dormant row of actors.parquet."""
     columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
     with closing(iter_selected(path, columns, lambda b: pc.is_in(
             text(b, "event"), value_set=pa.array(["open", "close", "dormant"])))) as selected:

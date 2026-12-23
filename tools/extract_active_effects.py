@@ -169,29 +169,37 @@ def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
         evs.sort(key=lambda e: e[0])
         pending = None  # (open_ms, sx, sy, sz, class_path)
         pending_went_dormant = False
+        pending_dormant = False
         for t, ev, x, y, z, cp in evs:
             if ev == "open":
-                if pending is not None and not pending_went_dormant:
+                if pending is None:
+                    pending = (t, x, y, z, cp)
+                    pending_went_dormant = False
+                    pending_dormant = False
+                elif pending_dormant:
+                    # A wake after dormancy keeps the same instance.
+                    pending_dormant = False
+                else:
                     # Reopened before closing: keep the earlier instance open-ended.
                     rows.append(_row(g, pending, None))
                     pending = (t, x, y, z, cp)
                     pending_went_dormant = False
-                elif pending is None:
-                    pending = (t, x, y, z, cp)
-                    pending_went_dormant = False
-                # A wake after dormancy keeps the same instance.
+                    pending_dormant = False
             elif ev == "close":
                 if pending is not None:
                     rows.append(_row(g, pending, t))
                     pending = None
                     pending_went_dormant = False
+                    pending_dormant = False
                 # A close with no open (opened before the export) is dropped.
             elif ev == "dormant":
                 # Dormancy is not destruction: the instance stays open, and
                 # the tally tells it from one the export cut off.
-                if pending is not None and not pending_went_dormant:
-                    pending_went_dormant = True
-                    tally["went_dormant"] += 1
+                if pending is not None:
+                    pending_dormant = True
+                    if not pending_went_dormant:
+                        pending_went_dormant = True
+                        tally["went_dormant"] += 1
         if pending is not None:
             rows.append(_row(g, pending, None))
 
