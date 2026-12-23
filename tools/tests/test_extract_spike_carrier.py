@@ -317,6 +317,51 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 self.assertEqual(read_parquet(target)["owner_net_guid"].to_pylist(),
                                  [1510, 950, 45530])
 
+    def test_by_kind_prints_every_holder_kind_even_when_zero(self):
+        root = self.export()
+        out = root / "custody.parquet"
+        code, stdout, err = run_cli(spike.main, "--export", root, "--out", out,
+                                    prog="extract_spike_carrier.py")
+        self.assertEqual(code, 0, err)
+        counts = {}
+        for line in stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in spike.HOLDER_KINDS:
+                counts[parts[0]] = int(parts[1])
+        self.assertEqual(counts, {"player": 2, "loose": 1, "proxy": 0, "unknown": 0})
+
+    def test_an_untyped_owner_row_is_refused_not_silently_dropped(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows.append(dict(rows[1], time_ms=150, packet_id=150, value_i64=None))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+        with self.assertRaisesRegex(ValueError, "no typed value"):
+            spike.build(root)
+
+    def test_an_untyped_instigator_row_is_refused_not_read_as_a_clear(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows.append(dict(rows[1], actor_net_guid=950, group_path=WINGMAN, field_name="Instigator",
+                         time_ms=350, packet_id=350, value_i64=None))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+        with self.assertRaisesRegex(ValueError, "no typed value"):
+            spike.build(root)
+
+    def test_malformed_round_metadata_does_not_add_a_null_round(self):
+        root = self.export()
+        events = read_parquet(root / "events.parquet")
+        pq.write_table(pa.concat_tables([events, pa.table({
+            "group": ["roundStarted"], "time1": [200], "metadata": ["bad"]})]),
+            root / "events.parquet")
+        out = root / "custody.parquet"
+        code, stdout, err = run_cli(spike.main, "--export", root, "--out", out,
+                                    prog="extract_spike_carrier.py")
+        self.assertEqual(code, 0, err)
+        self.assertIn("malformed roundStarted metadata: 1", stdout)
+        self.assertIn("  rounds 1,", stdout)
+
     def test_equal_time_writes_keep_packet_then_physical_row_order(self):
         for packets in ((10, 20, 30), (10, 20, 20), (10, 30, 20)):
             with self.subTest(packets=packets):

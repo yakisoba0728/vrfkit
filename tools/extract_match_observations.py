@@ -13,6 +13,7 @@ from __future__ import annotations
 import bisect
 import itertools
 import json
+import math
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -113,9 +114,12 @@ def _round_context(round_starts: list[int], time_ms: int) -> int | None:
     return index if index >= 0 else None
 
 
-def _timeline(samples):
-    """Return replication-collapsed `(time, packet)` keys and values."""
-    compact, _ = _collapse(samples)
+def _timeline(samples, ambiguous=None, key=None):
+    """Return replication-collapsed `(time, packet)` keys and values, adding
+    same-packet conflicts to `ambiguous[key]` when supplied."""
+    compact, conflicts = _collapse(samples)
+    if ambiguous is not None:
+        ambiguous[key] += conflicts
     return [(sample[0], sample[1]) for sample in compact], [sample[2] for sample in compact]
 
 
@@ -210,6 +214,7 @@ def build(export_dir: Path) -> dict:
     state_groups = {}
     shot_times = []
     weapon_rpc_times = defaultdict(list)
+    nonfinite_defuse = 0
 
     for row, (time_ms, packet_id, actor, obj, group, name, integer, floating) in enumerate(zip(
         fields["time_ms"], fields["packet_id"], fields["actor_net_guid"],
@@ -235,6 +240,9 @@ def build(export_dir: Path) -> dict:
         elif group.endswith("TimedBomb_C") and name == "DefuseProgress":
             value = floating if floating is not None else integer
             if value is not None:
+                if isinstance(value, float) and not math.isfinite(value):
+                    nonfinite_defuse += 1
+                    value = None
                 defuse_progress[actor].append((time_ms, packet_id, row, value))
         elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
             slot, value_kind = match.groups()
@@ -268,11 +276,14 @@ def build(export_dir: Path) -> dict:
     shot_times.sort()
     for times in weapon_rpc_times.values():
         times.sort()
+    owner_ambiguities = {"owner_info": 0, "player_owner": 0}
     owner_info_controller_timelines = {
-        info: _timeline(samples) for info, samples in owner_info_controllers.items()
+        info: _timeline(samples, owner_ambiguities, "owner_info")
+        for info, samples in owner_info_controllers.items()
     }
     player_controller_timelines = {
-        player: _timeline(samples) for player, samples in player_controllers.items()
+        player: _timeline(samples, owner_ambiguities, "player_owner")
+        for player, samples in player_controllers.items()
     }
     team_values = defaultdict(lambda: defaultdict(dict))
     ambiguous_team_loadout_packets = 0
@@ -640,6 +651,7 @@ def build(export_dir: Path) -> dict:
             },
         },
         "ammo_decrease_weapon_rpc_within_300ms": weapon_rpc_tally,
+        "nonfinite_value_counts": {"defuse_progress": nonfinite_defuse},
         "ambiguous_same_packet_counts": {
             "ammo": ambiguous_ammo_packets,
             "inventory": ambiguous_inventory_packets,
@@ -649,6 +661,7 @@ def build(export_dir: Path) -> dict:
             "team_loadout": ambiguous_team_loadout_packets,
             "money": ambiguous_money_packets,
             "purchased_item": ambiguous_purchase_packets,
+            **owner_ambiguities,
         },
     }
     observations["quality_gaps"] = [gap for missing, gap in (
@@ -663,10 +676,15 @@ def build(export_dir: Path) -> dict:
 def summary(result, out):
     yield f"wrote {out}"
     for name in ("ammo_changes", "equip_intervals", "reload_intervals",
+                 "reload_magazine_increases",
                  "defuse_progress_transitions", "defuse_completions",
                  "round_balances", "team_loadouts", "money_decreases",
                  "money_decreases_in_team_switch_window", "transaction_snapshots"):
         yield f"  {name}: {len(result[name])}"
+    for key, value in result["ambiguous_same_packet_counts"].items():
+        yield f"  ambiguous same-packet {key}: {value}"
+    for key, value in result["nonfinite_value_counts"].items():
+        yield f"  non-finite {key}: {value}"
     yield (f"  ammo decreases by weapon RPCs within 300 ms: "
            f"{json.dumps(result['ammo_decrease_weapon_rpc_within_300ms'])}")
     windows = result["team_switch_windows"]
@@ -677,7 +695,8 @@ def summary(result, out):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], indent=2)
+    return run_json_cli(__doc__, build, summary, argv, sources=[Path(__file__)], indent=2,
+                        allow_nan=False)
 
 
 if __name__ == "__main__":

@@ -649,6 +649,15 @@ class CliTests(TempDirTestCase):
         self.assertEqual((item["complete"], item["owner_class_path"], item["hull"]["floor"]),
                          (False, None, None))
 
+    def test_an_open_without_a_class_path_is_missing_not_resolved(self):
+        root = self.tmp()
+        actors = [{"actor_net_guid": 100, "event": "open", "class_path": ""}]
+        source = make_export(root, [window_row()], actors=actors)
+        counts = gv.extract(source, root / "result")["counts"]
+        self.assertEqual((counts["owner_class_missing"], counts["owner_class_resolved"]), (1, 0))
+        item = json.loads((root / "result" / "items.ndjson").read_text(encoding="utf-8"))
+        self.assertEqual((item["owner_class_path"], item["owner_class_status"]), (None, "missing"))
+
     def test_object_outer_is_checked_against_the_actor(self):
         cases = (([{"net_guid": 104, "path": "PatchVolume", "outer_net_guid": 7}], (0, 1, 0), ("PatchVolume", 7)),
                  ([], (0, 0, 1), (None, None)))
