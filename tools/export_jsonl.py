@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 import arrow_json
 import atomic_io
 
-DEFAULT_BATCH_SIZE = 8_192
+DEFAULT_BATCH_SIZE = 4_096
 #: Rows encoded into one Arrow buffer even on a larger user-selected batch.
 WRITE_BLOCK_ROWS = 2_048
 #: A joined block can exceed a 32-bit offset even when each input fits.

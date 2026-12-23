@@ -128,7 +128,7 @@ blocks of up to 2,048 rows in Arrow. Each block encodes only the dictionary
 entries it uses, hex-encodes contiguous binary data and writes the joined
 UTF-8 bytes directly. Floating-point tokens retain Python's spelling,
 including the sign of zero. The reader never collects the batch iterator
-or calls `read_table`. The default batch limit is 8,192 rows.
+or calls `read_table`. The default batch limit is 4,096 rows.
 `--batch-size` must be a positive integer representable on the platform.
 
 This is a row-count bound, not a fixed byte or RSS limit. A single large binary
