@@ -142,12 +142,15 @@ def fastarray_header(bits: Bits, *, max_items: int | None = None):
     return array_key, base_key, [bits.i32() for _ in range(deletes)], changed
 
 
-def parse_array(raw, bit_count, allowed=None):
+def parse_array(raw, bit_count, allowed=None, *, canonical=False):
     """A replicated array window as (capacity, elements, [(index, handle,
-    width, payload)]); every bit must be consumed."""
+    width, payload)]). Every bit must be consumed. Canonical mode also
+    requires minimal packed integers and zero high padding bits."""
     if raw is None or type(bit_count) is not int or bit_count <= 0 or len(raw) != (bit_count + 7) // 8:
         raise InputError("invalid raw array window")
-    bits = ArrayBits(raw, bit_count)
+    bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
+    if canonical and bit_count % 8 and raw[-1] >> (bit_count % 8):
+        raise WireError("array_padding")
     capacity = bits.packed()
     if capacity > MAX_ELEMENTS:
         raise InputError("array capacity exceeds limit")
