@@ -178,6 +178,15 @@ class ExtractionTests(TempDirTestCase):
             root, "fields", decl, refs or {None: ({4}, set())}
         )
 
+    def test_reference_sets_keep_checkpoint_and_column_scope(self):
+        root = self.tmp()
+        actors = pa.table({"checkpoint_index": [1, 2, 1], "actor_net_guid": [50, 70, 50]})
+        guids = pa.table({"checkpoint_index": [2, 1, 3], "net_guid": [50, 0, 90]})
+        pq.write_table(actors, root / "checkpoint_actors.parquet", row_group_size=1)
+        pq.write_table(guids, root / "checkpoint_net_guids.parquet", row_group_size=1)
+        self.assertEqual(tool.scoped_refs(root, "checkpoint_fields"),
+                         {1: ({50}, {0}), 2: ({70}, {50}), 3: (set(), {90})})
+
     def test_partial_stays_null_and_repeated_parents_keep_ordinals(self):
         got, counts = self.run_rows(fixture(True))
         self.assertEqual([x["physical_parent_row_ordinal"] for x in got], [1, 3])

@@ -11,8 +11,7 @@ use vrf_decode::{
     ArrayFieldSchema, DecodeErrorKind, EffectArrayKind, EffectBlobError, FieldType,
     LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
     LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
-    apply_overlay_resolved, decode_effect_blob_json, decode_struct_array,
-    decode_struct_array_exact,
+    apply_overlay_resolved, decode_effect_blob_json,
 };
 use vrf_schema::{FxHashSet, NetGuidCache};
 
@@ -21,6 +20,58 @@ use vrf_export::FieldValue;
 use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute};
 
 type DecodedLeafColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
+
+/// Replay-local memo of successful small effect arrays. The wire bytes repeat
+/// for float and object parameters. Vectors are almost always distinct. A
+/// short sparse array can still produce a long JSON string, so cap the
+/// payload and result independently (68 KiB of key and value bytes total).
+#[derive(Default, Debug, Clone)]
+pub(super) struct EffectMemo(vrf_schema::FxHashMap<Box<[u8]>, CachedEffect>);
+
+#[derive(Debug, Clone)]
+struct CachedEffect {
+    kind: EffectArrayKind,
+    bits: u32,
+    json: String,
+}
+
+impl EffectMemo {
+    const MAX_ENTRIES: usize = 256;
+    const MAX_PAYLOAD_BYTES: usize = 80;
+    const MAX_JSON_BYTES: usize = 192;
+
+    fn decode(
+        &mut self,
+        kind: EffectArrayKind,
+        raw: &[u8],
+        bits: u32,
+    ) -> Result<String, EffectBlobError> {
+        if kind == EffectArrayKind::Vector || raw.len() > Self::MAX_PAYLOAD_BYTES {
+            return decode_effect_blob_json(kind, raw, bits);
+        }
+        if let Some(hit) = self.0.get(raw) {
+            // A byte comparison alone would treat padding as payload.
+            if hit.kind == kind && hit.bits == bits {
+                return Ok(hit.json.clone());
+            }
+        }
+        let json = decode_effect_blob_json(kind, raw, bits)?;
+        if json.len() <= Self::MAX_JSON_BYTES {
+            if self.0.len() >= Self::MAX_ENTRIES {
+                self.0.clear();
+            }
+            self.0.insert(
+                raw.into(),
+                CachedEffect {
+                    kind,
+                    bits,
+                    json: json.clone(),
+                },
+            );
+        }
+        Ok(json)
+    }
+}
 
 /// The map-click and projectile-path RPCs whose array parameters are expanded.
 const MAP_CLICK_FUNCTION: &str = "MulticastRespondToValidMapClick";
@@ -71,7 +122,7 @@ impl LifeChangeKind {
 /// function, the parameter's name, handle and declared checksum and the
 /// parameter group, so the memo computes it once per parameter. Checks that read
 /// live cache state or the block's group stay at the use site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ParamRoute {
     life_change: Option<LifeChangeKind>,
     effect: Option<EffectArrayKind>,
@@ -181,7 +232,7 @@ impl ExportSink<'_> {
         self.stats.rpc_param_walks += 1;
 
         let mut emitted_any = false;
-        // Set only on the three malformed-read breaks below, never on the
+        // Set only on a malformed header or payload below, never on the
         // normal exits (end of stream, alignment bit, zero-handle terminator).
         let mut truncated = false;
         let mut unexplained_suffix = false;
@@ -197,11 +248,11 @@ impl ExportSink<'_> {
                 break;
             }
 
-            let Ok(encoded_handle) = rpc_reader.read_int_packed() else {
+            let Ok(header) = rpc_reader.read_packed_field_header() else {
                 truncated = true;
                 break;
             };
-            if encoded_handle == 0 {
+            let Some((param_handle, payload_bits)) = header else {
                 // "No more parameters": one trailing alignment bit is grammar,
                 // anything more is a suffix this walk cannot explain, counted
                 // (not rejected; see `ExportStats::rpc_suffix_bits_dropped`).
@@ -211,12 +262,6 @@ impl ExportSink<'_> {
                         self.stats.rpc_suffix_bits_dropped.saturating_add(leftover);
                     unexplained_suffix = true;
                 }
-                break;
-            }
-
-            let param_handle = encoded_handle - 1;
-            let Ok(payload_bits) = rpc_reader.read_int_packed() else {
-                truncated = true;
                 break;
             };
 
@@ -263,11 +308,21 @@ impl ExportSink<'_> {
                 }
             };
 
-            let raw_bits = copy_raw_bits(sub, payload_bits);
-
-            // The overlay keys on the parameter group; only the
-            // `current_group_path` fallback has a cached hash.
+            // A parameter with an additive route still needs its copied
+            // payload, even on a stats-only walk.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
+            if !self.retain_fields_and_movement && route == ParamRoute::default() {
+                self.stats.check_plain_field(
+                    resolution,
+                    overlay_group,
+                    param_name,
+                    sub,
+                    payload_bits,
+                );
+                emitted_any = true;
+                continue;
+            }
+            let raw_bits = copy_raw_bits(sub, payload_bits);
             let (value_i64, value_f64, value_bool, mut value_str) = apply_overlay_resolved(
                 resolution,
                 overlay_group,
@@ -290,7 +345,7 @@ impl ExportSink<'_> {
             {
                 if let (Some(kind), Some(raw)) = (route.effect, raw_bits.as_deref()) {
                     // `payload_bits`, not `raw.len() * 8`: the padding is not data.
-                    match decode_effect_blob_json(kind, raw, payload_bits) {
+                    match self.channel_state.effects.decode(kind, raw, payload_bits) {
                         Ok(json) => {
                             value_str = Some(json);
                             self.stats.effect_blobs_decoded += 1;
@@ -475,9 +530,9 @@ impl ExportSink<'_> {
         raw: &[u8],
         bit_count: u32,
     ) {
-        let flattened =
-            decode_struct_array(raw, bit_count, Some(schema), &[], &mut self.stats.array);
-        for field in &flattened {
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let flattened = decoder.decode(raw, bit_count, Some(schema), &[], &mut self.stats.array);
+        for field in flattened {
             let columns = match life_change_member_type(&field.path) {
                 Some(ft) => super::blobs::decode_leaf_with_stats(
                     ft,
@@ -495,6 +550,7 @@ impl ExportSink<'_> {
                 columns,
             );
         }
+        self.channel_state.recycle_fields(decoder);
     }
 
     /// Emit an RPC struct array's leaves when every element holds exactly
@@ -512,7 +568,8 @@ impl ExportSink<'_> {
         members: &[(u32, &[u32], &str, FieldType)],
     ) -> u64 {
         let mut isolated = vrf_decode::ArrayDecodeStats::default();
-        let flattened = decode_struct_array_exact(raw, bit_count, declared, &mut isolated);
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let flattened = decoder.decode_exact(raw, bit_count, declared, &mut isolated);
         self.stats.array.merge_from(&isolated);
         if !isolated.is_clean() {
             return 0;
@@ -528,7 +585,8 @@ impl ExportSink<'_> {
         let mut failed = !complete;
         let mut decoded: SmallVec<[DecodedLeafColumns; 8]> = SmallVec::new();
         if !failed {
-            for field in &flattened {
+            decoded.reserve(flattened.len());
+            for field in flattened {
                 let Some(&(.., kind)) = members.iter().find(|&&(handle, widths, suffix, _)| {
                     field.handle == handle
                         && widths.contains(&field.bit_count)
@@ -570,7 +628,7 @@ impl ExportSink<'_> {
             return 0;
         }
         let pushed = flattened.len() as u64;
-        for (field, columns) in flattened.into_iter().zip(decoded) {
+        for (field, columns) in flattened.iter().zip(decoded) {
             self.push_child(
                 rpc_handle,
                 &[prefix, &field.path],
@@ -579,6 +637,7 @@ impl ExportSink<'_> {
                 columns,
             );
         }
+        self.channel_state.recycle_fields(decoder);
         pushed
     }
 
@@ -750,8 +809,8 @@ mod tests {
     use vrf_testkit::{BitWrite, BitWriter};
 
     use super::{
-        EffectBlobError, LifeChangeKind, copy_raw_bits, effect_error_kind,
-        life_change_kind_for_param,
+        EffectArrayKind, EffectBlobError, EffectMemo, LifeChangeKind, copy_raw_bits,
+        effect_error_kind, life_change_kind_for_param,
     };
     use vrf_decode::{
         LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
@@ -1057,6 +1116,69 @@ mod tests {
             assert_eq!(parent.bit_count, array.bit_len());
             assert!(!stats.array.is_clean() || stats.array_leaf_decode_errors > 0);
         }
+    }
+
+    fn float_effect(value: f32) -> (Vec<u8>, u32) {
+        BitWriter::new()
+            .int_packed(1)
+            .int_packed(1)
+            .int_packed(8)
+            .int_packed(8)
+            .int_packed(1)
+            .int_packed(9)
+            .int_packed(32)
+            .f32(value)
+            .int_packed(0)
+            .int_packed(0)
+            .finish()
+    }
+
+    #[test]
+    fn an_effect_hit_requires_the_same_kind_bits_and_bytes() {
+        use EffectArrayKind::{Float, Object};
+        let (raw, bits) = float_effect(1.5);
+        let mut memo = EffectMemo::default();
+        let expected = r#"[{"tag":1,"value":1.5}]"#;
+        assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+        assert_eq!(memo.0.len(), 1);
+        // The same four bytes under the object grammar leave payload bits.
+        assert!(matches!(
+            memo.decode(Object, &raw, bits),
+            Err(EffectBlobError::PayloadUnderread { .. })
+        ));
+        assert!(memo.decode(Float, &raw, bits - 1).is_err());
+        let (nan, _) = float_effect(f32::NAN);
+        assert!(matches!(
+            memo.decode(Float, &nan, bits),
+            Err(EffectBlobError::NonFiniteFloat { .. })
+        ));
+        assert_eq!(memo.0.len(), 1);
+        assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_effect_memo_bounds_payload_result_and_entry_count() {
+        use EffectArrayKind::{Float, Object, Vector};
+        let mut memo = EffectMemo::default();
+        let (mut raw, bits) = float_effect(2.0);
+        raw.resize(EffectMemo::MAX_PAYLOAD_BYTES + 1, 0);
+        assert_eq!(
+            memo.decode(Float, &raw, bits).unwrap(),
+            r#"[{"tag":1,"value":2}]"#
+        );
+        let (sparse, bits) = BitWriter::new().int_packed(8).int_packed(0).finish();
+        assert!(memo.decode(Object, &sparse, bits).unwrap().len() > EffectMemo::MAX_JSON_BYTES);
+        let (empty, bits) = BitWriter::new().int_packed(0).int_packed(0).finish();
+        assert_eq!(memo.decode(Vector, &empty, bits).unwrap(), "[]");
+        assert!(memo.0.is_empty());
+        for n in 0..=EffectMemo::MAX_ENTRIES {
+            let (raw, bits) = float_effect(n as f32);
+            let json = memo.decode(Float, &raw, bits).unwrap();
+            assert_eq!(json, format!(r#"[{{"tag":1,"value":{n}}}]"#));
+            assert!(memo.0.len() <= EffectMemo::MAX_ENTRIES);
+        }
+        assert_eq!(memo.decode(Object, &empty, bits).unwrap(), "[]");
+        assert!(memo.0.contains_key(empty.as_slice()));
     }
 
     /// Effect-blob failures share the overlay's error report, so each cause

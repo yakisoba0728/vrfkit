@@ -76,7 +76,10 @@ JSON parser when columns can exceed the exact range of `Number`. Python's
 standard JSON decoder retains these integer values. Finite floats preserve the
 numeric values, including signed zero; NaN payload bits are outside this format.
 `NaN`, positive infinity and negative infinity fail the whole conversion rather
-than becoming a null or a non-standard JSON token.
+than becoming a null or a non-standard JSON token. For external tables with
+half-precision floats, older Arrow versions such as PyArrow 15 supply NumPy
+half scalars that Python's JSON encoder cannot serialize. Such a value still
+fails the conversion. The vrfkit tables use single or double precision.
 
 The file describes selected logical values. It does not retain Parquet physical
 encodings, dictionary index assignments, row-group boundaries, compression or
@@ -122,11 +125,17 @@ assert counts["columns"] == 2
 
 ## Resource and failure behavior
 
-The implementation reads `ParquetFile.iter_batches`, with read-ahead buffering
-and threaded column reads disabled. It holds one Arrow batch, pre-encodes its
-distinct dictionary values once, and assembles one row at a time. It never
-calls `read_table`, materializes a complete table or collects the batch
-iterator. The default batch limit is 8,192 rows;
+The implementation reads `ParquetFile.iter_batches` with read-ahead buffering
+and threaded column reads disabled. It holds one Arrow batch and assembles
+blocks of up to 2,048 rows in Arrow. Each block quotes only the dictionary
+entries it uses. For plain text such as checkpoint IDs, it builds a local
+dictionary so repeated values are quoted once. It hex-encodes contiguous
+binary data and writes the joined UTF-8 bytes directly.
+Up to eight float32 columns share one dictionary of bit
+patterns per block, including the eight movement coordinates, velocities and
+angles. These tokens retain Python's spelling, including the sign of zero.
+The reader never collects the batch iterator
+or calls `read_table`. The default batch limit is 4,096 rows.
 `--batch-size` must be a positive integer representable on the platform.
 
 This is a row-count bound, not a fixed byte or RSS limit. A single large binary

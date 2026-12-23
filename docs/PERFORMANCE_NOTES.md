@@ -110,8 +110,9 @@ Code: `for_each_replay_path_key` in `crates/vrf-schema/src/path.rs`.
 
 The sink calls it once per content block (608,080 times per replay). A visitor
 handing out `&str` makes the common no-alias case allocation-free; returning a
-`Vec<String>` cost two heap allocations per call. An alias still costs one
-`String`, because it is new text.
+`Vec<String>` cost two heap allocations per call. Stripping a prefix or
+suffix borrows a slice of the original key. Joined aliases up to 256 bytes
+use a stack buffer for the callback, with a sized `String` for longer keys.
 
 ### Registering a new export group
 
@@ -238,10 +239,16 @@ machine before relying on the size of the gain.
 
 Code: the module doc of `crates/vrfkit/src/sink/mod.rs`.
 
-`vrfkit validate` runs the whole sink and writes no file, so it times the sink
-alone. Five interleaved runs on 02d4d478 against the binary before the memo
-and the name pool: median 1.395 s -> 1.062 s, and peak working set 64.5 MB ->
-65.0 MB (the two together hold under a megabyte).
+At the time of this measurement, `vrfkit validate` built every sink record and
+wrote no files. Five interleaved runs on 02d4d478 against the binary before the
+memo and the name pool gave a median 1.395 s -> 1.062 s, and peak working set
+64.5 MB -> 65.0 MB (the two together held under a megabyte).
+
+Today validation walks the same payloads and counts the rows without retaining
+the field and movement records. Plain fields use their bounded bit reader and
+the same exact-consumption and geometry checks as an export. Display text that
+would be discarded is skipped. Use an actual export to measure record
+construction.
 
 ### RecordBuffers are lent, not owned
 
@@ -261,6 +268,13 @@ walked, reuses the writer batches, and runs the checkpoint pass on its own
 thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 `--checkpoints` -499 ms, `validate` -149 ms, at +7 to +16 MiB peak working set
 (one chunk held ahead, plus the concurrent checkpoint pass).
+
+The current worker splits packets at the 8,192-row Arrow batch boundary
+and queues at most one full buffer per table. Its consumer builds a batch
+directly from a matching buffer and offers it back for reuse. A short batch,
+a byte budget or pending rows use the ordinary push path, so Parquet still
+sees the same writes and row-group cuts. The snapshot pass adds the identity
+as it appends each field, avoiding a second packet-sized vector.
 
 ## Columnar output (vrf-export)
 
@@ -445,7 +459,8 @@ What changed (all kept; details in the code's doc comments):
 - **Release the main pass before the snapshot pass.** `--low-resource --checkpoints`
   closes the main tables and drops the main pass's decode state before it opens
   the snapshot writers, so the two never coexist (the -24.8% row above).
-  Writer batches are 8,192 rows and two deep: `export` -3.0% and
+  This release used a two-batch queue with 8,192 rows per batch. It measured
+  `export` -3.0% and
   `export --checkpoints` -5.4% peak RSS for +0.7% to +1.6% wall (15 pairs).
 - **Dense channel tables and one-lookup reliable sequence**, untracked packet
   reads, pointer-keyed dictionary columns built inline (Fx-hashed, string and
@@ -529,3 +544,219 @@ Additive routes and typing add work on checkpoint passes (`02d4d478` `export
 MiB RSS), while `02d4d478` `validate`/`export` and `13.11` `export
 --checkpoints` measured faster. Percentage deltas are computed from unrounded
 medians (so displayed 0.1-MiB columns can differ by 0.1 percentage point).
+
+## Shared Linux measurements after PR 104
+
+These runs kept the routes and overlay from `b851b1aa` on both sides.
+The Rust sources measured in `38dd8613` were built on 2026-12-23 with
+`cargo +1.86.0 build --release --locked -p vrfkit`, using a new, separate
+Cargo target directory for each revision. The Linux host reported 24 CPUs
+(Xeon Gold 6146) and 30 GiB RAM. Other jobs shared the host. CPU time
+includes all threads. Treat wall time as a measurement under that load.
+
+The [resource harness](RESOURCE_BENCHMARKS.md) ran one warmup pair and
+nine measured pairs on `02d4d478` (13.01), alternating order. Each export
+passed the byte, normalized manifest and summary gates, including warmups.
+Validation used the same measurement worker and order, checking the CLI
+output except the elapsed-time line. Entries show baseline and candidate
+medians. Each percentage is the median change within pairs, calculated
+before rounding. Serial rows use `--low-resource`.
+
+| Command | CPU seconds | CPU change | Peak RSS MiB | RSS change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `validate` | 1.574 -> 1.205 | -22.9% | 38.6 -> 34.4 | -11.0% | -32.4% |
+| `export` | 3.239 -> 3.138 | -3.0% | 78.0 -> 69.7 | -10.6% | -9.9% |
+| `export --checkpoints` | 4.222 -> 3.885 | -7.9% | 115.4 -> 104.8 | -8.4% | -10.5% |
+| Serial `export` | 3.133 -> 2.953 | -5.0% | 56.6 -> 52.3 | -7.7% | -5.1% |
+| Serial `export --checkpoints` | 3.841 -> 3.591 | -5.6% | 56.6 -> 52.4 | -7.3% | -5.6% |
+
+With one warmup and seven measured pairs on the largest local replay in
+each build, `export --checkpoints` also passed every output gate.
+
+| Build | CPU seconds | CPU change | Peak RSS MiB | RSS change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 11.06 | 5.615 -> 5.262 | -6.4% | 119.4 -> 106.7 | -11.3% | -10.7% |
+| 13.11 | 7.635 -> 7.158 | -5.8% | 134.4 -> 121.9 | -9.0% | -13.0% |
+| china-13.11 | 5.548 -> 5.083 | -9.7% | 124.8 -> 112.7 | -10.1% | -10.7% |
+
+### Where the CPU and allocations went
+
+On `02d4d478`, five additional alternating pairs with
+`perf stat -e instructions:u,cycles:u,branches:u,branch-misses:u`
+measured retired user instructions. One Valgrind DHAT run per binary and
+mode counted allocated blocks and cumulative bytes requested. A growing
+allocation can contribute more than once. The heap instrumentation alters
+thread scheduling, so the peak RSS results above use native runs.
+
+| Command | Instruction change | Allocated blocks | Requested MB |
+| --- | ---: | ---: | ---: |
+| `validate` | -26.8% | 1,224,876 -> 384,079 | 384 -> 328 |
+| `export` | -7.7% | 1,376,667 -> 889,409 | 2,396 -> 2,079 |
+| `export --checkpoints` | -7.4% | 2,516,515 -> 1,509,199 | 3,095 -> 2,604 |
+| Serial `export` | -7.1% | 1,376,290 -> 889,325 | 2,093 -> 2,053 |
+| Serial `export --checkpoints` | -6.8% | 2,516,015 -> 1,509,082 | 2,660 -> 2,568 |
+
+Separate `perf record -e cycles:u -F 1601 --call-graph dwarf,8192`
+profiles counted stacks containing each symbol across all threads.
+Inclusive shares overlap. In baseline validation, 36% of 2,965 symbolized
+stacks included the RPC sink and 27% included the Mermaid decompressor.
+In the baseline checkpoint export, 44% of 7,893 stacks included the
+table writer's batch flush and 34% included the Parquet Arrow writer.
+The latter appeared in 36% of the 6,644 candidate checkpoint stacks.
+
+- Validation checks ordinary field windows with the same exact-consumption
+  and finite-value rules as a full decode. It skips staging raw bytes,
+  rendering discarded geometry and retaining completed field and movement
+  rows. The record callbacks and Parquet writers still receive full rows.
+- A packed field header, a short quantized vector or a known movement
+  envelope can be read together when all required bits are present.
+  Longer or incomplete forms keep the original cursor and error rules.
+- Array walks reuse leaf paths and payloads. Between walks the sink trims
+  storage above 2,048 slots or 256 bytes per path or payload. A separate
+  cache holds at most 256 successful small float and object effect arrays.
+  A cache hit requires identical bytes, bit count and kind. Group paths
+  are borrowed through lookup and interned before the next block.
+- File-backed ReplayData streams directly into the codec. The writer
+  passes aligned 8,192-row buffers to Arrow and recycles them. These
+  changes reduce overlap between large allocations while preserving
+  the exact Parquet writes.
+
+The output gate rejected a 4,096-row Rust batch even though it still
+aligned to Parquet mini-batches. Field and checkpoint table hashes moved.
+Staging rendered values inline reduced allocation counts but increased
+validation CPU by 2.6% in five pairs. A separate trial bypassed some dense
+column gathers inside parquet-rs. Its instruction reduction came without
+a clear CPU gain and required a dependency fork. The shipped code keeps
+the existing dependency and wire format.
+
+### Python conversion on the same export
+
+The input for each pair was the same `02d4d478` checkpoint export from
+`b851b1aa`. Each tool ran in a fresh process using Python 3.13, PyArrow 27
+and NumPy 2.5 on the shared Linux host. One warmup and five measured pairs
+alternated the order of the baseline and the scripts at `ab7fcd37`.
+CPU includes startup and all writes. Peak RSS comes from Linux `wait4`.
+Output hashing ran after process exit.
+
+| Workload | CPU seconds | CPU change | Peak RSS MiB | RSS change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `to_valplay_bundle` | 21.852 -> 12.307 | -43.6% | 445.9 -> 199.7 | -55.5% | -43.6% |
+| `export_jsonl` fields | 13.058 -> 4.992 | -62.0% | 131.3 -> 130.7 | -0.5% | -61.1% |
+| `export_jsonl` movement | 22.076 -> 7.963 | -63.9% | 113.7 -> 120.2 | +5.7% | -63.4% |
+| `export_jsonl` checkpoint fields | 4.134 -> 1.739 | -57.4% | 127.2 -> 122.7 | -3.5% | -56.8% |
+| `extract_rounds` | 0.509 -> 0.431 | -15.3% | 152.0 -> 144.1 | -5.2% | -15.0% |
+| `extract_match_observations` | 1.553 -> 0.826 | -46.8% | 190.1 -> 177.6 | -6.6% | -46.5% |
+| `section_timeline` | 4.487 -> 3.083 | -31.2% | 282.8 -> 171.9 | -39.2% | -31.9% |
+| `extract_section_observations` | 4.046 -> 3.025 | -25.1% | 282.9 -> 162.1 | -42.7% | -25.1% |
+| `extract_healing_observations` | 2.856 -> 2.362 | -17.2% | 320.1 -> 172.2 | -46.2% | -16.9% |
+| `extract_player_effects` | 4.484 -> 1.894 | -57.9% | 221.8 -> 154.5 | -30.1% | -57.7% |
+
+All three bundle files and JSONL for every table matched byte for byte.
+Some extractors record hashes of the scripts that generated the output.
+For those, each digest was checked against the corresponding source and
+only its quoted value was masked for the byte comparison. The final bundle
+summary matched. Verbose progress messages changed with the grouping pass.
+
+- The bundle scans packet keys first, keeping each packet together across
+  batch boundaries. Out-of-order input retains the full grouping fallback.
+  A single large packet can still exceed the normal working set.
+- The section, healing, input and effect CLIs can spill encoded arrays to
+  temporary files. This reduces retained Python objects but needs space
+  for the staged arrays alongside the atomic output. Library callers that
+  request a full document still receive the complete lists in memory.
+- [JSONL](JSONL.md) trades extra Arrow buffers for fewer Python calls.
+  On small tables startup can dominate. Events took 0.310 -> 0.316 CPU
+  seconds. The largest relative RSS increase was on `checkpoint_net_guids`
+  (100.9 -> 118.9 MiB). In five additional pairs, setting
+  `--batch-size 1024` on the new writer lowered that peak from 118.8 to
+  104.8 MiB for 3.1% more CPU. The same setting lowered the peak for
+  `checkpoint_guid_entries` from 116.8 to 100.8 MiB for 1.9% more CPU.
+
+Running 25 Python commands on the largest replay in each of the 29
+builds gave 725 more pairs. The output checks passed on 722 pairs.
+On 12.10, 12.11 and 13.00 the kill extractor returned the same refusal
+and diagnostics. Bundle, fields JSONL and movement JSONL used less CPU
+on all 29 inputs, with paired median changes of -42.2%, -62.1% and
+-63.8%. Movement JSONL used more peak RSS in every pair (+10.0% median).
+Events and partials JSONL took 1.7% and 0.9% more CPU respectively.
+
+### Sequential export and conversion
+
+Each run on `02d4d478` started with `export --checkpoints`, then wrote
+a full bundle and separate fields and movement JSONL files in sequence.
+CPU and wall time are the totals for the four commands. Peak RSS is the
+largest child peak. Verification of all files ran outside the timing.
+One warmup preceded six measured runs per configuration, covering all six
+orders of the three configurations.
+
+| Configuration | CPU seconds | Peak RSS MiB | Wall seconds |
+| --- | ---: | ---: | ---: |
+| `b851b1aa` | 61.809 | 440.3 | 59.223 |
+| Updated Rust and Python | 29.980 | 200.0 | 27.379 |
+| Updated tools with the Arrow system pool | 30.023 | 147.6 | 27.509 |
+
+With the default allocator, the paired reductions were 51.5% CPU, 54.5%
+peak RSS and 53.7% wall time. Switching the updated Python commands from
+this Linux wheel's default mimalloc to the system pool cut another 26.3%
+off the peak at a 0.6% CPU cost. A POSIX shell can select the system
+pool for a single command.
+
+```sh
+ARROW_DEFAULT_MEMORY_POOL=system python tools/export_jsonl.py \
+  --export "$EXPORT" --table movement --out "$OUTPUT"
+```
+
+On the largest replay in each build, the same setting reduced peak RSS
+in all 145 pairs across five workloads. These were bundle, timeline and
+JSONL for fields, movement and checkpoint net GUIDs. Per-command median
+RSS fell by 24.0% to 27.6%. Paired CPU changes ranged from -1.0% to
++1.6%. The tools leave the allocator to the caller. Wheels and platforms
+can differ. The PyArrow 15 environment used for compatibility tests
+already selected jemalloc.
+
+Allow space for temporary files when using the streaming extractors.
+At the atomic rename, the reference `section_timeline` run still had a
+42.6 MiB temporary file open alongside its 45.6 MiB JSON output. With
+`extract_input_events --include-events` both were about 10.2 MiB. These
+are logical file sizes before replacing any previous result. The Python
+temporary directory and the output can live on different filesystems.
+
+### Corpus checks and the cost of PR 104's extra rows
+
+Across 1,073 replays on 29 builds, `validate` matched after removing
+the elapsed-time line. One checkpoint pair per replay matched all
+13 Parquet files by length and SHA-256, the normalized manifest and
+191 counters. Each side wrote 38,535,312,048 Parquet bytes in total.
+A separate serial checkpoint export matched each pair.
+The baseline always ran first in this single-pair check. Across the
+1,073 pairs, median CPU fell by 7.0% and peak RSS by 8.9%. Use the
+repeated, alternating measurements above for timing comparisons.
+
+The coverage check distinguished rows carrying a checksum from rows
+that gained a typed value. Comparing `9f6083ac` (PR 104's parent) with
+`b851b1aa` gave the following counts across main and checkpoint fields.
+
+| Coverage | Rows |
+| --- | ---: |
+| Carry one of 154 added checksum mappings | 62,238,425 |
+| Already typed in the parent | 56,079,183 |
+| Gained a typed value | 6,159,242 |
+| Children in the four expanded array families | 2,439,042 |
+| Children added across those families | 2,163,204 |
+
+Independent decoders checked every mapped value and route child.
+The type generator recovered all 154 mappings from export declarations.
+Emitted field rows carried 142 of them. The remaining 12 had no values
+to compare. Substituting only the earlier checksum table in
+`b851b1aa` left 4,056,588 cells raw. Name, alias, handle and scoped
+lookups remained in effect. Restoring those mappings added 3.3 MiB
+across the two field tables for the whole corpus.
+
+An isolated build of `b851b1aa` also let us disable those four route
+families (including previously supported children) and select either
+checksum table in the same binary. With one warmup and four balanced
+measurement rounds, restoring both features on `02d4d478` added 0.078%
+to retired user instructions in `validate` and 0.090% in serial
+checkpoint export. These differences isolate the two features within
+one build. The comparison with PR 104's parent includes other code
+changes. The shipping CLI has no such switches.

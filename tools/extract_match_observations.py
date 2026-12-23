@@ -20,11 +20,10 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from atomic_io import run_json_cli
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import load_net_guids, read_parquet
+from wire_bits import column_values, load_net_guids, read_parquet, read_selected, text_mask
 
 
 MAGAZINE_PATH = "MagazineAmmo"
@@ -132,23 +131,21 @@ def _value_at(timeline, time_ms: int, packet_id: int):
 
 def _read_columns(path: Path, columns: list[str], *, observation_fields=False) -> dict[str, list]:
     if not observation_fields:
-        return read_parquet(path, columns=columns).to_pydict()
+        table = read_parquet(path, columns=columns)
+        return {name: column_values(table.column(name)) for name in table.column_names}
     # Keep selected rows in physical order without retaining all field columns.
-    result = {name: [] for name in columns}
     scalar_names = pa.array(sorted(PURCHASE_FIELDS | {
         "AuthResourceAmount", "CurrentEquippable", "NewCurrentEquippable",
         "CurrentState", "Money", "DefuseProgress", "LoadoutValue",
         "AverageLoadoutValue", "Owner", SHOT_EFFECT_ID, WEAPON_RPC,
     }))
     pattern = "^(?:" + ROUND_MONEY_RE.pattern + "|" + TEAM_ECONOMY_RE.pattern + ")"
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        for batch in source.iter_batches(columns=columns, batch_size=65536, use_threads=False):
-            names = pc.cast(batch["field_name"], pa.string())
-            selected = batch.filter(pc.fill_null(pc.or_kleene(
-                pc.is_in(names, value_set=scalar_names), pc.match_substring_regex(names, pattern)), False))
-            for name in columns:
-                result[name].extend(selected[name].to_pylist())
-    return result
+
+    def observed(names):
+        return pc.or_kleene(pc.is_in(names, value_set=scalar_names),
+                            pc.match_substring_regex(names, pattern))
+
+    return read_selected(path, columns, lambda batch: text_mask(batch, "field_name", observed))
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:

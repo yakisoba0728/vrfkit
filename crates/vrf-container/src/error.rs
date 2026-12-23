@@ -7,6 +7,15 @@ use vrf_bitio::BitError;
 
 use crate::chunk::ChunkType;
 
+/// An I/O failure or the unchanged structural error from parsing a container.
+#[derive(Debug, Error)]
+pub enum ContainerReadError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Container(#[from] ContainerError),
+}
+
 /// Whole even where no path constructs a variant: removing one breaks
 /// downstream matches. Non-exhaustive, so a new failure is not a breaking change.
 #[derive(Debug, Error)]

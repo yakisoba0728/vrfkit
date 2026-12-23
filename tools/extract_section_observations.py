@@ -7,13 +7,17 @@ pools, death, or player credit.
 """
 from __future__ import annotations
 
-import collections, functools, json, math, re, struct
+import collections, functools, itertools, json, math, re, struct
+from contextlib import closing
+from operator import itemgetter
 from pathlib import Path
 
+import numpy as np
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from atomic_io import run_json_cli, sha256_file as sha
-from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text
+from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text_mask
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -42,6 +46,7 @@ SHIFTED_DAMAGE_BUILDS = (
     "++Ares-Core+release-china-13.11",
 )
 COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
+_coordinate = itemgetter(*COORDINATE_COLUMNS)
 FIELDS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle", "field_name", "compatible_checksum", "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
 HEALTH_SECTION_PATH = "HealthDamageSection"
@@ -98,7 +103,13 @@ def route_name(field):
 def selected_rows(path, columns):
     """Rows whose field name is `<route>.` for any route."""
     pattern = "^(?:" + "|".join(ROUTES) + r")\."
-    return iter_selected(path, columns, lambda b: pc.match_substring_regex(text(b, "field_name"), pattern))
+
+    def wanted(batch):
+        return text_mask(batch, "field_name", lambda names: pc.match_substring_regex(names, pattern))
+
+    # These are wide projections. Checkpoint groups rarely contain a match.
+    probe = ["field_name"] if "checkpoint_index" in columns else None
+    return iter_selected(path, columns, wanted, probe_columns=probe, batch_size=16384)
 
 
 def array_layout(route, replay_build):
@@ -150,29 +161,42 @@ def _child_pattern(expected_parent):
     return re.compile("^" + re.escape(expected_parent) + r"\[(\d+)\]\.([A-Za-z0-9_]+)$")
 
 
-def parse_group(route, key, rows, paths, segments, declared):
+def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=False):
     route_handle, crc, parent_name, _, scalar_name, scalar_handle, _, relation = ROUTES[route]
     declared_outer = declared[route].get("outer")
     handle = declared_outer.get("handle", route_handle) if declared_outer is not None else route_handle
     parent_handle, members, checksums = declared[route].get("_layout") or array_layout(route, None)
-    expected_parent = route + "." + parent_name
+    prefix = route + "."
+    expected_parent = prefix + parent_name
+    expected_scalar = prefix + (scalar_name or "")
+    fields = declared[route]["_fields"]
+    exact_outer = (declared_outer is not None
+                   and (declared_outer["name"], declared_outer["compatible_checksum"]) == (route, crc))
     child_rx = _child_pattern(expected_parent)
     name_to_handle = {v: h for h, v in members.items()}
-    by = collections.defaultdict(list); errors = []
+    by = collections.defaultdict(list)
+    children = {}
+    errors = []
     for ordinal, r in rows:
         name = r.get("field_name") or ""
-        if tuple(r.get(k) for k in COORDINATE_COLUMNS) != key:
+        try:
+            coordinate = _coordinate(r)
+        except KeyError:
+            # Direct callers may omit a nullable column. Missing still
+            # compares as None, and a disagreement still rejects the row.
+            coordinate = tuple(r.get(k) for k in COORDINATE_COLUMNS)
+        if coordinate != key:
             errors.append({"source_row": ordinal, "error": "row coordinate differs from group"})
         if r.get("group_path") != OUTER_GROUP or r.get("handle") != handle: errors.append({"source_row": ordinal, "error": "foreign route scope"})
-        outer = declared[route]["outer"]
-        if outer is None or (outer["name"], outer["compatible_checksum"]) != (route, crc):
+        if not exact_outer:
             errors.append({"source_row": ordinal, "error": "observed route has no exact outer declaration"})
-        fields = declared[route]["_fields"]
+        child = child_rx.match(name)
+        if child:
+            children[name] = child.groups()
         if fields is None:
             errors.append({"source_row": ordinal, "error": "observed route has no scoped parameter declaration"})
         else:
-            top_name = name[len(route) + 1:] if name.startswith(route + ".") else None
-            child = child_rx.match(name)
+            top_name = name[len(prefix):] if name.startswith(prefix) else None
             if child:
                 child_name = child.group(2)
                 member_handle = name_to_handle.get(child_name)
@@ -188,11 +212,11 @@ def parse_group(route, key, rows, paths, segments, declared):
                     errors.append({"source_row": ordinal, "error": "unsupported damage array layout for replay build"})
                 elif fields.get(expected_handle) != expected or r.get("compatible_checksum") != expected[1]:
                     errors.append({"source_row": ordinal, "error": "interpreted parameter declaration differs"})
-            elif top_name is None or not any(identity == (top_name, r.get("compatible_checksum")) for identity in fields.values()):
+            elif top_name is None or (top_name, r.get("compatible_checksum")) not in fields.values():
                 errors.append({"source_row": ordinal, "error": "top-level declaration/checksum differs"})
-        if name == expected_parent or name == route + "." + (scalar_name or ""):
+        if name == expected_parent or name == expected_scalar:
             if r.get("compatible_checksum") is None: errors.append({"source_row": ordinal, "error": "top-level checksum absent"})
-        elif child_rx.match(name):
+        elif child:
             if r.get("compatible_checksum") is not None: errors.append({"source_row": ordinal, "error": "flattened child has checksum"})
         # Other declared parameters and nested arrays are kept raw, not errors.
         by[name].append((ordinal, r))
@@ -213,32 +237,32 @@ def parse_group(route, key, rows, paths, segments, declared):
                 raise InputError("duplicate scalar")
         parent = by.get(expected_parent, [])
         if len(parent) == 0:
-            orphan = [name for name in by if child_rx.match(name)]
-            if orphan:
+            if children:
                 report.update(status="invalid", error="orphan section children without parent")
                 reasons.append("array_validation_failed")
             else:
                 report.update(status="parentless_rpc", relation="no array parent; state uninterpreted")
-            return result(route, key, rows, errors, reasons, report)
+            return _result(route, key, rows, by, errors, reasons, report, timeline_only)
         if len(parent) != 1: raise InputError("missing or duplicate array parent")
         if any(parent[0][1].get(x) is not None for x in ("value_i64", "value_f64", "value_bool", "value_str")): raise IntegrityError("array parent has typed value")
         capacity, elements, leaves = parse_array(parent[0][1]["raw_bits"], parent[0][1]["bit_count"], set(members))
         emitted = {}
-        for name, q in by.items():
-            m = child_rx.match(name)
-            if m:
-                if len(q) != 1: raise InputError("duplicate emitted child")
-                if m.group(2) not in name_to_handle:
-                    raise InputError("unknown section child name")
-                emitted[(int(m.group(1)), name_to_handle[m.group(2)])] = q[0]
+        for name, (index, member) in children.items():
+            if len(by[name]) != 1:
+                raise InputError("duplicate emitted child")
+            if member not in name_to_handle:
+                raise InputError("unknown section child name")
+            emitted[(int(index), name_to_handle[member])] = by[name][0]
         parsed = {(i,h):(w,b) for i,h,w,b in leaves}
         if len(parsed) != len(leaves) or set(parsed) != set(emitted): raise InputError("parent/child leaf set mismatch")
         child_ordinals = sorted(x[0] for x in emitted.values())
         if child_ordinals and (child_ordinals != list(range(child_ordinals[0], child_ordinals[0]+len(child_ordinals))) or parent[0][0] != child_ordinals[-1]+1): raise InputError("children are not contiguous immediately before parent")
         order = []
         for _, r in sorted(rows):
-            m = child_rx.match(r.get("field_name") or "")
-            if m: order.append((int(m.group(1)), name_to_handle[m.group(2)]))
+            identity = children.get(r.get("field_name"))
+            if identity:
+                index, member = identity
+                order.append((int(index), name_to_handle[member]))
         if order != [(i,h) for i,h,_,_ in leaves]: raise InputError("child physical order differs from parent wire order")
         grouped = collections.defaultdict(dict)
         for (index, h), (width, payload) in parsed.items():
@@ -280,60 +304,143 @@ def parse_group(route, key, rows, paths, segments, declared):
         report.update(status="invalid", error=str(e))
         reasons.append("array_validation_failed")
     report["eligible_for_state_comparison"] = report["status"] == "validated_array" and not reasons
-    return result(route, key, rows, errors, reasons, report)
+    return _result(route, key, rows, by, errors, reasons, report, timeline_only)
 
 
-def result(route, key, rows, errors, reasons, report):
+def _result(route, key, rows, by, errors, reasons, report, timeline_only):
     report.setdefault("eligible_for_state_comparison", report["status"] == "validated_array" and not reasons)
     tokens = {}
     for suffix in ("RespawnNumber", "LifeChangeEventIndex", "VictimRespawnNumber"):
-        found = [(o, r) for o, r in rows if r.get("field_name") == route + "." + suffix]
+        found = by.get(route + "." + suffix)
         if found:
             tokens[suffix] = [raw(r, o, "main") for o, r in found]
-    return {"population": "main", "route": route, "identity": dict(zip(("time_ms","packet_id","channel_index","actor_net_guid","object_net_guid","group_path","outer_handle"), key)), "identity_semantics": "coordinate-grouped serialized observation; physical row order retained; not a proven gameplay event", "source_rows": [raw(r,o,"main") for o,r in rows], "raw_lifecycle_tokens": tokens, "schema_errors": errors, "ambiguity_reasons": sorted(set(reasons)), "section_state": report}
+    # The timeline publishes physical ordinals and the full lifecycle tokens.
+    # Keep the full source evidence for the standalone observation document.
+    if timeline_only:
+        source = {"physical_row_ordinals": [ordinal for ordinal, _ in rows]}
+    else:
+        source = {"source_rows": [raw(row, ordinal, "main") for ordinal, row in rows]}
+    identity = dict(zip((*COORDINATE_COLUMNS[:-1], "outer_handle"), key))
+    return {
+        "population": "main", "route": route, "identity": identity,
+        "identity_semantics": "coordinate-grouped serialized observation; physical row order retained; not a proven gameplay event",
+        **source, "raw_lifecycle_tokens": tokens, "schema_errors": errors,
+        "ambiguity_reasons": sorted(set(reasons)), "section_state": report,
+    }
 
 
-def extract(export, *, hash_inputs=True):
+def _packets_in_order(path):
+    """Only drop a packet if none of its coordinates can recur later."""
+    previous = None
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        for batch in source.iter_batches(columns=["packet_id"], use_threads=False):
+            if not batch.num_rows:
+                continue
+            ids = batch.column("packet_id")
+            if ids.null_count:
+                return False
+            numbers = ids.to_numpy()
+            if ((previous is not None and numbers[0] < previous)
+                    or np.any(numbers[1:] < numbers[:-1])):
+                return False
+            previous = numbers[-1]
+    return True
+
+
+def _grouped_rows(rows, ordered):
+    """Group even physically disjoint rows of a coordinate, in first-seen order."""
+    if ordered:
+        windows = (items for _, items in itertools.groupby(rows, lambda item: item[1]["packet_id"]))
+    else:
+        windows = [rows]
+    for window in windows:
+        groups = {}
+        segments = collections.Counter()
+        for ordinal, row in window:
+            route = route_name(row.get("field_name"))
+            key = _coordinate(row)
+            group = groups.setdefault((route, key), [])
+            if not group or group[-1][0] + 1 != ordinal:
+                segments[(route, key)] += 1
+            group.append((ordinal, row))
+        for route, key in list(groups):
+            yield route, key, groups.pop((route, key)), segments[(route, key)]
+
+
+def _counters(ambiguity):
+    return {"validated_arrays": 0, "invalid_arrays": 0, "parentless_rpcs": 0,
+            "schema_invalid": 0, ambiguity: 0, "relation_mismatch": 0}
+
+
+def _count(observation, counts, ambiguity):
+    state = observation["section_state"]
+    reasons = observation["ambiguity_reasons"]
+    counts["validated_arrays"] += state["status"] == "validated_array"
+    counts["invalid_arrays"] += state["status"] == "invalid"
+    counts["parentless_rpcs"] += state["status"] == "parentless_rpc"
+    counts["schema_invalid"] += bool(observation["schema_errors"])
+    counts[ambiguity] += bool(reasons)
+    counts["relation_mismatch"] += "scalar_delta_relation_mismatch" in reasons
+
+
+def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
     """`hash_inputs=False` skips the before/after input hashing (and the
     changed-input check) for a caller that already brackets the call with its
-    own; the provenance fields are then None."""
+    own. The provenance fields are then None. The internal timeline projection
+    keeps ordinals, lifecycle evidence and counts after the same validation.
+    It has no document kind or schema version and is never published as raw
+    observations. Library callers get lists. The CLI encodes them in batches
+    as their counts become known.
+    """
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs} if hash_inputs else None
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     decl = declarations(manifest)
     paths = load_net_guids(export, "path")
-    groups = {}; segments = collections.Counter(); selected = 0; last = None; last_o = None
-    for o, r in selected_rows(export / "fields.parquet", FIELDS):
-        route = route_name(r.get("field_name"))
-        key = (r["time_ms"],r["packet_id"],r["channel_index"],r["actor_net_guid"],r["object_net_guid"],r["group_path"],r["handle"])
-        groups.setdefault((route,key), []).append((o,r)); selected += 1
-        if (route,key) != last or last_o is None or o != last_o + 1: segments[(route,key)] += 1
-        last=(route,key); last_o=o
-    checkpoint=[]
-    for o,r in selected_rows(export / "checkpoint_fields.parquet", CP_FIELDS):
-        x=raw(r,o,"checkpoint"); x["state_interpretation"]="checkpoint state-only row; not a main event"; checkpoint.append(x)
-    observations=[parse_group(route,key,rows,paths,segments[(route,key)],decl) for (route,key),rows in groups.items()]
+    by_route = {name: {"coordinate_groups": 0, "selected_rows": 0, **_counters("ambiguous")}
+                for name in ROUTES}
+    totals = _counters("ambiguous_groups")
+    iterative_only_matches = 0
+    invalid_reasons = collections.Counter()
+    observations = array()
+    main = export / "fields.parquet"
+    ordered = _packets_in_order(main)
+    with closing(selected_rows(main, FIELDS)) as selected_rows_iter:
+        for route, key, rows, segments in _grouped_rows(selected_rows_iter, ordered):
+            obs = parse_group(route, key, rows, paths, segments, decl, timeline_only=timeline_only)
+            local = by_route[route]
+            local["coordinate_groups"] += 1
+            local["selected_rows"] += len(rows)
+            _count(obs, local, "ambiguous")
+            _count(obs, totals, "ambiguous_groups")
+            state = obs["section_state"]
+            if "scalar_delta_relation_mismatch" in obs["ambiguity_reasons"]:
+                iterative_only_matches += state["relation"]["matches_iterative_f32"]
+            reasons = {e["error"] for e in obs["schema_errors"]}
+            if state["status"] == "invalid":
+                reasons.add(state["error"])
+            invalid_reasons.update(reasons)
+            observations.append(obs)
+    checkpoint = array()
+    checkpoint_count = 0
+    with closing(selected_rows(export / "checkpoint_fields.parquet", CP_FIELDS)) as snapshots:
+        for ordinal, record in snapshots:
+            checkpoint_count += 1
+            if not timeline_only:
+                row = raw(record, ordinal, "checkpoint")
+                row["state_interpretation"] = "checkpoint state-only row; not a main event"
+                checkpoint.append(row)
     after = {p.name: sha(p) for p in inputs} if hash_inputs else None
     if before != after: raise IntegrityError("input changed during extraction")
+
+    counts = {"main_coordinate_groups": len(observations),
+              "main_selected_rows": sum(route["selected_rows"] for route in by_route.values()),
+              "checkpoint_selected_rows": checkpoint_count, **totals, "by_route": by_route,
+              "iterative_only_matches": iterative_only_matches, "invalid_reasons": dict(invalid_reasons)}
+    if timeline_only:
+        return {"observations": observations, "counts": counts,
+                "provenance": {"replay_build": manifest.get("replay_build")}}
     public_decl={k:{n:v for n,v in x.items() if not n.startswith("_")} for k,x in decl.items()}
-    def tally(obs, ambiguous_key):
-        status = collections.Counter(x["section_state"]["status"] for x in obs)
-        return {"validated_arrays": status["validated_array"], "invalid_arrays": status["invalid"], "parentless_rpcs": status["parentless_rpc"], "schema_invalid": sum(bool(x["schema_errors"]) for x in obs), ambiguous_key: sum(bool(x["ambiguity_reasons"]) for x in obs), "relation_mismatch": sum("scalar_delta_relation_mismatch" in x["ambiguity_reasons"] for x in obs)}
-    by_route = {}
-    for route in ROUTES:
-        route_rows = [x for x in observations if x["route"] == route]
-        by_route[route] = {"coordinate_groups": len(route_rows), "selected_rows": sum(len(x["source_rows"]) for x in route_rows), **tally(route_rows, "ambiguous")}
-    counts = {"main_coordinate_groups": len(observations), "main_selected_rows": selected, "checkpoint_selected_rows": len(checkpoint), **tally(observations, "ambiguous_groups"), "by_route": by_route}
-    counts["iterative_only_matches"] = sum(
-        "scalar_delta_relation_mismatch" in obs["ambiguity_reasons"]
-        and obs["section_state"]["relation"]["matches_iterative_f32"] for obs in observations)
-    invalid_reasons = collections.Counter()
-    for obs in observations:
-        reasons = {e["error"] for e in obs["schema_errors"]}
-        if obs["section_state"]["status"] == "invalid":
-            reasons.add(obs["section_state"]["error"])
-        invalid_reasons.update(reasons)
-    counts["invalid_reasons"] = dict(invalid_reasons)
     return {"schema_version":SCHEMA_VERSION,"kind":"vrfkit_section_observations","export_id":export.name,"source":str(export.resolve()),"route_declarations":public_decl,"provenance":{"replay_build":manifest.get("replay_build"),"input_sha256_before":before,"input_sha256_after":after,"implementation_sha256":{p.name:sha(p) for p in SOURCES}},"observations":observations,"checkpoint_observations":checkpoint,"counts":counts}
 
 
@@ -346,7 +453,7 @@ def diagnostics(counts):
 
 def main(argv=None):
     return run_json_cli(__doc__, extract, lambda d, out: [f"wrote {out}", *diagnostics(d["counts"])],
-                        argv, sources=SOURCES, indent=2, sort_keys=True, allow_nan=False)
+                        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True, allow_nan=False)
 
 
 if __name__ == "__main__": raise SystemExit(main())

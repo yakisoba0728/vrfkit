@@ -48,7 +48,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, WireError, iter_selected, string_flags
+from wire_bits import Bits, InputError, WireError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -96,17 +96,21 @@ def decode_window(raw, bit_count):
     remaining = bits.remaining()
     if remaining != -(-(n + 8) // 8) * 8:
         return "framing: remaining bits differ from ceil((n + 8) / 8) * 8"
-    tag, flag = bits.read(TAG_BITS), bits.read(FLAG_BITS)
-    width = bits.remaining()
-    return n, tag, flag, width, bits.take_int(width)
+    # A one-byte length bounds this byte-aligned body to 17 bytes.
+    # Read it once, including every padding bit counted in the payload.
+    body = int.from_bytes(raw[1:], "little")
+    tag = body & ((1 << TAG_BITS) - 1)
+    flag = (body >> TAG_BITS) & ((1 << FLAG_BITS) - 1)
+    shift = TAG_BITS + FLAG_BITS
+    return n, tag, flag, remaining - shift, body >> shift
 
 
-def _player_id(row, counts):
-    if row["value_i64"] is not None:
-        return row["value_i64"]
-    if row["bit_count"] == 32 and row["raw_bits"] is not None:
+def _player_id(typed, width, raw, counts):
+    if typed is not None:
+        return typed
+    if width == 32 and raw is not None:
         try:
-            value = Bits(row["raw_bits"], 32).i32()
+            value = Bits(raw, 32).i32()
         except InputError:
             counts["PlayerID rows without a usable value"] += 1
             return None
@@ -117,23 +121,22 @@ def _player_id(row, counts):
 
 
 def _mask(batch):
-    return string_flags(
-        batch.column("field_name"),
-        lambda name: name is not None and name.startswith(RPC))
+    return text_mask(batch, "field_name", lambda names: pc.starts_with(names, RPC))
 
 
-def build(export: Path, include_events: bool = False) -> dict:
+def build(export: Path, include_events: bool = False, *, array=list) -> dict:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
 
-    subtypes = {}                      # (n, tag, flag) -> stats
+    subtypes = defaultdict(lambda: {"events": 0, "players": set(), "payloads": Counter(),
+                                    "min": None, "max": None})
     players = defaultdict(lambda: {"events": 0, "tags": Counter(), "flags": Counter(),
                                    "bit_lengths": Counter(), "first_time_ms": None,
                                    "last_time_ms": None, "unframed": 0,
                                    "sequence": {"events": 0, "first": None, "last": None, "min": None,
                                                 "max": None, "repeats": 0, "steps_of_one": 0,
                                                 "jumps_up": 0, "decreases": 0}})
-    events = []
+    events = array() if include_events else None
     open_call, last_packet = None, -1
 
     def finish(call):
@@ -146,10 +149,11 @@ def build(export: Path, include_events: bool = False) -> dict:
             return
         if not call["has_player_id"]:
             counts["input events without a PlayerID"] += 1
-        _event(call, data, pid, counts, subtypes, players, events if include_events else None)
+        _event(call, data, pid, counts, subtypes, players, events)
 
-    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
-        packet, name = row["packet_id"], row["field_name"]
+    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
+                                batch_size=16384, as_tuple=True):
+        time_ms, packet, channel, actor, obj, name, width, raw, typed = row
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         last_packet = max(last_packet, packet)
@@ -157,8 +161,7 @@ def build(export: Path, include_events: bool = False) -> dict:
         if name not in (PLAYER_ID, EVENT_DATA):
             counts["input event unrecognised members"] += 1
             continue
-        key = (row["actor_net_guid"], row["object_net_guid"], row["channel_index"], packet,
-               row["time_ms"])
+        key = (actor, obj, channel, packet, time_ms)
         slot = "player_id" if name == PLAYER_ID else "data"
         taken = open_call is not None and open_call["key"] == key and (
             open_call["has_player_id"] if slot == "player_id" else open_call["data"] is not None)
@@ -166,13 +169,14 @@ def build(export: Path, include_events: bool = False) -> dict:
             if taken:
                 counts["input event calls sharing a packet"] += 1
             finish(open_call)
-            open_call = {"key": key, "time_ms": row["time_ms"], "packet_id": packet,
-                         "channel_index": row["channel_index"],
+            open_call = {"key": key, "time_ms": time_ms, "packet_id": packet,
+                         "channel_index": channel,
                          "player_id": None, "has_player_id": False, "data": None}
         if slot == "player_id":
-            open_call["player_id"], open_call["has_player_id"] = _player_id(row, counts), True
+            open_call["player_id"] = _player_id(typed, width, raw, counts)
+            open_call["has_player_id"] = True
         else:
-            open_call["data"] = (row["raw_bits"], row["bit_count"])
+            open_call["data"] = (raw, width)
     finish(open_call)
 
     stray = sorted(set(counts) - set(COUNT_KEYS))
@@ -201,27 +205,19 @@ def _event(call, data, pid, counts, subtypes, players, events):
     entry["events"] += 1
     entry["first_time_ms"] = call["time_ms"] if entry["first_time_ms"] is None else entry["first_time_ms"]
     entry["last_time_ms"] = call["time_ms"]
-    event = None
-    if events is not None:
-        event = {"time_ms": call["time_ms"], "packet_id": call["packet_id"],
-                 "channel_index": call["channel_index"], "player_id": pid,
-                 "bit_length": None, "tag": None, "flag": None, "payload_bits": None, "payload": None,
-                 "sequence": None, "framing_error": None}
+    sequence = error = None
     if isinstance(framed, str):
         counts["input events whose framing did not decode"] += 1
         counts[framed] += 1
         entry["unframed"] += 1
-        if event is not None:
-            event["framing_error"] = framed
+        error = framed
+        n = tag = flag = width = payload = None
     else:
         n, tag, flag, width, payload = framed
-        if event is not None:
-            event.update(bit_length=n, tag=tag, flag=flag, payload_bits=width, payload=payload)
         entry["tags"][tag] += 1
         entry["flags"][flag] += 1
         entry["bit_lengths"][n] += 1
-        stats = subtypes.setdefault((n, tag, flag), {"events": 0, "players": set(), "payloads": Counter(),
-                                                     "min": None, "max": None})
+        stats = subtypes[n, tag, flag]
         stats["events"] += 1
         stats["players"].add(pid)
         stats["min"] = payload if stats["min"] is None else min(stats["min"], payload)
@@ -232,8 +228,7 @@ def _event(call, data, pid, counts, subtypes, players, events):
             else:
                 value = payload & ((1 << SEQUENCE_WIDTH) - 1)
                 counts["tag 0 payloads with bits above the 36-bit sequence"] += payload >> SEQUENCE_WIDTH != 0
-                if event is not None:
-                    event["sequence"] = value
+                sequence = value
                 _sequence(entry["sequence"], value, counts)
         else:
             payloads = stats["payloads"]
@@ -241,8 +236,11 @@ def _event(call, data, pid, counts, subtypes, players, events):
                 payloads[payload] += 1
             else:
                 counts["payloads past the distinct cap"] += 1
-    if event is not None:
-        events.append(event)
+    if events is not None:
+        events.append({"time_ms": call["time_ms"], "packet_id": call["packet_id"],
+                       "channel_index": call["channel_index"], "player_id": pid,
+                       "bit_length": n, "tag": tag, "flag": flag, "payload_bits": width,
+                       "payload": payload, "sequence": sequence, "framing_error": error})
 
 
 def _sequence(stats, value, counts):
@@ -319,7 +317,7 @@ def main(argv=None) -> int:
     extra.add_argument("--include-events", action="store_true")
     options, rest = extra.parse_known_args(sys.argv[1:] if argv is None else argv)
     return run_json_cli(__doc__, functools.partial(build, include_events=options.include_events),
-                        summarize, rest, sources=[Path(__file__)])
+                        summarize, rest, sources=[Path(__file__)], spool_arrays=options.include_events)
 
 
 if __name__ == "__main__":

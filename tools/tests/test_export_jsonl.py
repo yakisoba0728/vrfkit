@@ -285,6 +285,15 @@ class ExportJsonlTests(TempDirTestCase):
             export_jsonl.export_jsonl(export, output)
         self.assertEqual(output.read_bytes(), original)
 
+    def test_shared_float_encoder_cannot_be_overwritten(self):
+        root, export, _ = self.fixture()
+        module = root / "arrow_json.py"
+        module.write_bytes(b"implementation")
+        with mock.patch.object(export_jsonl.arrow_json, "__file__", str(module)):
+            with self.assertRaisesRegex(ValueError, "protected input"):
+                export_jsonl.export_jsonl(export, module)
+        self.assertEqual(module.read_bytes(), b"implementation")
+
     def test_cli_protection_failure_does_not_print_the_manifests_replay_path(self):
         root, export, _ = self.fixture()
         replay = root / "distinctive-private-source.data"
@@ -352,6 +361,98 @@ class FastPathTests(TempDirTestCase):
         export_jsonl.export_jsonl(export, output)
         rows = [json.loads(line)["values"] for line in output.read_text(encoding="utf-8").splitlines()[1:]]
         self.assertEqual(rows, [{"x": None, "y": 1.5}, {"x": None, "y": 2.5}])
+
+    def test_block_slices_preserve_binary_offsets_and_unaligned_validity(self):
+        values = [b"\xf0\x02", None, b"\x00\xff", b"\xab\xcd", None, b"\x12\x80"] * 3
+        for kind in [pa.binary(), pa.large_binary(), pa.binary(2)]:
+            with self.subTest(kind=kind):
+                raw = pa.array(values, type=kind)
+                # Starts inside both buffers, ends before the final data byte.
+                tokens = export_jsonl.column_fragments(raw.slice(5, 11), "hex")
+                expected = [None if b is None else json.dumps(b.hex()) for b in values[5:16]]
+                self.assertEqual(tokens.to_pylist(), expected)
+                self.assertEqual(raw.to_pylist(), values)
+
+    def test_only_referenced_strings_are_quoted_once_per_block(self):
+        words = ['"quoted"\n', "", "null", None, "unused"]
+        indices = [4, None, 3, 0, 1, 0, 2, 1, None, 4]
+        for kind in (pa.string(), pa.large_string()):
+            dictionary = pa.DictionaryArray.from_arrays(
+                pa.array(indices, pa.int8()), pa.array(words, kind))
+            for source in (dictionary, dictionary.dictionary_decode()):
+                with self.subTest(kind=source.type):
+                    column = source.slice(1, 8)
+                    encoder = export_jsonl._ENCODER
+                    with mock.patch.object(encoder, "encode", wraps=encoder.encode) as encode:
+                        tokens = export_jsonl.column_fragments(column, "json_string")
+                    self.assertCountEqual([call.args[0] for call in encode.call_args_list], words[:3])
+                    expected = [None if v is None else json.dumps(v) for v in column.to_pylist()]
+                    self.assertEqual(tokens.to_pylist(), expected)
+
+    def test_float_tokens_match_python_bytes_for_signed_zero_and_extreme_floats(self):
+        table = pa.table({
+            "f32": pa.array([-0., 0., None, 0.1, 2.**-149, -0., 2.**127], pa.float32()),
+            "f64": pa.array([0., -0., None, 0.1, 2.**-1074, 0., sys.float_info.max]),
+            'name\n"': pa.array(["\x00\\", None, "", "\n", "\u00e9", "\t", "\U0001f600"],
+                                type=pa.large_string()),
+        })
+        export, output = self.export(table, row_group_size=3)
+        export_jsonl.export_jsonl(export, output, batch_size=6)
+        expected = "".join(json.dumps({"type": "row", "values": row}, ensure_ascii=False,
+                                      separators=(",", ":"), allow_nan=False) + "\n"
+                           for row in table.to_pylist())
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode("utf-8"))
+
+    def test_float_dictionary_groups_keep_nullable_slices_and_projection_order(self):
+        rows = export_jsonl.WRITE_BLOCK_ROWS + 13
+        data = {"id": pa.array(range(rows), type=pa.int64())}
+        for i in range(17):
+            data[f"f{i}"] = pa.array([
+                None if (j + i) % 7 == 0 else (-0., 0., 0.1, 2.**-149, i + 0.5)[(i + j) % 5]
+                for j in range(rows)], type=pa.float32())
+        data["d"] = pa.array([-1.25] * rows, type=pa.float64())
+        table = pa.table(data)
+        names = [*reversed(table.column_names[1:7]), "id", "d", *table.column_names[7:-1]]
+        export, output = self.export(table, row_group_size=511)
+        tokens = export_jsonl.arrow_json.float32_tokens
+        with mock.patch.object(export_jsonl.arrow_json, "float32_tokens", wraps=tokens) as encode:
+            export_jsonl.export_jsonl(export, output, columns=names, batch_size=rows)
+        widths = [len(call.args[0]) for call in encode.call_args_list]
+        self.assertEqual(max(widths), 8 * export_jsonl.WRITE_BLOCK_ROWS)
+        self.assertEqual(sum(widths), rows * 17)
+        expected = "".join(json.dumps({"type": "row", "values": row},
+                                      separators=(",", ":"), allow_nan=False) + "\n"
+                           for row in table.select(names).to_pylist())
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+
+    def test_half_floats_follow_the_native_scalar_encoder_on_each_arrow_version(self):
+        half = pa.array([0x3266, None, 0x8000, 0x7bff], type=pa.uint16()).view(pa.float16())
+        table = pa.table({"half": half})
+        export, output = self.export(table)
+        try:
+            expected = "".join(json.dumps({"type": "row", "values": row},
+                                          separators=(",", ":"), allow_nan=False) + "\n"
+                               for row in table.to_pylist())
+        except TypeError:
+            # PyArrow 15 returns NumPy float16 scalars here.
+            output.write_bytes(b"previous")
+            with self.assertRaisesRegex(TypeError, "not JSON serializable"):
+                export_jsonl.export_jsonl(export, output)
+            self.assertEqual(output.read_bytes(), b"previous")
+        else:
+            export_jsonl.export_jsonl(export, output)
+            self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+
+    def test_dictionary_finiteness_checks_only_referenced_values_in_projection_order(self):
+        def batch(last):
+            column = pa.DictionaryArray.from_arrays(
+                pa.array([1, None, last], type=pa.int8()), pa.array([math.inf, 1.25]))
+            return pa.record_batch([column, column], names=["z", "a"])
+
+        encodings = ["json_number_finite"] * 2
+        export_jsonl.check_finite(batch(1), ["z", "a"], encodings, 21)
+        with self.assertRaisesRegex(ValueError, "row 23, column z"):
+            export_jsonl.check_finite(batch(0), ["z", "a"], encodings, 21)
 
     def test_rows_across_write_blocks_and_batches_keep_their_order_and_bytes(self):
         count = export_jsonl.WRITE_BLOCK_ROWS * 2 + 7

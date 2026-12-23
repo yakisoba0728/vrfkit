@@ -942,8 +942,9 @@ classify the RPC as a shot.
 
 | Script | What it does |
 |---|---|
-| `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Streams `fields.parquet` in batches without the unused `compatible_checksum` column and keeps `raw_bits` only on rows a blob can be built from (peak RSS 1,325 -> 473 MB on a 61 MB 13.11 export) |
+| `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Checks packet order from the sort keys, then processes complete packets in windows. Shuffled inputs use one window so later rows can still join earlier groups. Only rows that can supply a blob retain `raw_bits`. |
 | `equippable_table.py` | Weapon class path -> display name and category, maintained in the repository (`CompactPistol_C` stays "Compact Pistol", though the 13.06 game calls it "Bandit") |
+| `arrow_json.py` | Internal JSON number formatting shared by the bundle and JSONL writers. Float32 values are grouped by their bit patterns so positive and negative zero remain distinct. |
 | `export_jsonl.py` | Streams a selected main/checkpoint Parquet table to atomic, schema-described JSONL: exact integers, raw bytes as hex, explicit nulls, projected columns, bounded row batches. See [JSONL](JSONL.md) |
 
 #### What the bundle manifest carries
@@ -1029,6 +1030,13 @@ python tools/minimap.py --export <export-directory> --maps maps.json
 | `extract_round_rewards.py` | `round_rewards.parquet`, one row per `TrackedRewards` element life per player: reward name, grant strategy, source, instances and the nine `Rewards` windows read as little-endian int32 from the parent array window (index 1 is `credits`). Each `EndOfRoundBeforeRewardsMoney` write is checked against the player's next `Money`; every round end lands in one printed category. More than 1% unexplained, or a child `Rewards` row that differs from its parent leaf, exits 1 and writes nothing |
 
 **JSON observation documents.**
+
+The section observations, section timeline, healing, player effects and
+`extract_input_events.py --include-events` commands stage large JSON arrays as
+they go. Each array spills beyond 1 MiB to Python's temporary directory.
+Allow room there for the encoded arrays as well as room beside the destination
+for the complete new file. An extraction or write error leaves the old file in
+place. Calls to the Python library functions still return lists in memory.
 
 | Script | What it retains |
 |---|---|
@@ -1155,7 +1163,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1043 Rust tests (Windows), 1042 Rust tests (non-Windows), and 1897 Python tests.
+1066 Rust tests (Windows), 1065 Rust tests (non-Windows), and 1940 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

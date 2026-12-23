@@ -19,18 +19,13 @@ use vrf_export::{ExportError, Table, TableWriter};
 
 use crate::error::CliError;
 
-/// Rows per message to a writer: one message per packet would cost more in
-/// channel traffic than the encoding it hides (2.44 `fields` and 3.48
-/// `movement` rows per packet). Measured against 16,384 with the queue depth
-/// below: peak RSS of `export` -3.0% and `export --checkpoints` -5.4%, wall
-/// +0.7% to +1.6%. A full batch ships at exactly this many rows so the
-/// buffer's capacity never doubles past it; message boundaries do not move
-/// Parquet batches because `TableWriter` buffers to `MAX_BUFFERED_ROWS`.
-const WRITER_BATCH_ROWS: usize = 8_192;
+/// One message per full Arrow batch. Even packets with many fields are split
+/// at that boundary, so the writer can use the received buffer in place.
+const WRITER_BATCH_ROWS: usize = vrf_export::writer::MAX_BUFFERED_ROWS;
 
-/// Batches in flight per writer, bounding memory: two field batches are about
-/// 2.5 MB.
-const WRITER_QUEUE_DEPTH: usize = 2;
+/// The producer can fill one batch while the writer converts another. One
+/// queued batch absorbs brief stalls without piling up multi-MB messages.
+const WRITER_QUEUE_DEPTH: usize = 1;
 
 /// Use the same table encoder in both modes. Inline writing needs neither
 /// the worker nor a queue of pending record batches.
@@ -57,21 +52,23 @@ impl<T: Table, W: Write + Send> TableSink<T, W> {
     where
         T::Row: Send + 'static,
     {
+        if rows.is_empty() {
+            return Ok(());
+        }
         match self {
             Self::Inline(writer) => Ok(writer.push_batch(rows.drain(..))?),
             Self::Worker(worker) => worker.append(rows),
         }
     }
 
-    /// Push every record in `rows` without a staging vector.
-    pub(super) fn append_iter<I>(&mut self, rows: I) -> Result<(), CliError>
+    /// Write a stream of derived rows without first collecting a staging buffer.
+    pub(super) fn extend(&mut self, rows: impl Iterator<Item = T::Row>) -> Result<(), CliError>
     where
-        I: IntoIterator<Item = T::Row>,
         T::Row: Send + 'static,
     {
         match self {
             Self::Inline(writer) => Ok(writer.push_batch(rows)?),
-            Self::Worker(worker) => worker.append_iter(rows),
+            Self::Worker(worker) => worker.extend(rows),
         }
     }
 
@@ -131,7 +128,7 @@ impl<T: Send + 'static> WriterThread<T> {
     {
         Self::spawn(table, move |batches, give_back| {
             for mut batch in batches {
-                writer.push_batch(batch.drain(..))?;
+                writer.push_buffer(&mut batch)?;
                 let _ = give_back.try_send(batch);
             }
             writer.finish()
@@ -141,52 +138,34 @@ impl<T: Send + 'static> WriterThread<T> {
     /// Move `records` into the pending batch, shipping it once it is full.
     /// Never grows the batch past [`WRITER_BATCH_ROWS`].
     pub(super) fn append(&mut self, records: &mut Vec<T>) -> Result<(), CliError> {
-        // Bulk-copy when the whole input fits without growing the batch; the
-        // buffer stays at WRITER_BATCH_ROWS capacity for the whole run.
-        if records.len() <= WRITER_BATCH_ROWS.saturating_sub(self.batch.len()) {
+        if records.len() < WRITER_BATCH_ROWS - self.batch.len() {
             self.batch.append(records);
-            if self.batch.len() >= WRITER_BATCH_ROWS {
-                self.ship()?;
-            }
             return Ok(());
         }
-        let mut pending = records.drain(..);
-        loop {
-            while self.batch.len() < WRITER_BATCH_ROWS {
-                match pending.next() {
-                    Some(record) => self.batch.push(record),
-                    None => return Ok(()),
-                }
-            }
-            self.ship()?;
-        }
+        // Split only packets crossing a boundary. A single extra row would
+        // otherwise double the allocation of a nearly full message.
+        self.extend(records.drain(..))
     }
 
-    /// Move every record in `records` into the pending batch, shipping each
-    /// full batch. Never grows the batch past [`WRITER_BATCH_ROWS`].
-    pub(super) fn append_iter<I>(&mut self, records: I) -> Result<(), CliError>
-    where
-        I: IntoIterator<Item = T>,
-    {
-        let mut pending = records.into_iter();
+    fn extend(&mut self, mut rows: impl Iterator<Item = T>) -> Result<(), CliError> {
         loop {
-            while self.batch.len() < WRITER_BATCH_ROWS {
-                match pending.next() {
-                    Some(record) => self.batch.push(record),
-                    None => return Ok(()),
-                }
+            let space = WRITER_BATCH_ROWS - self.batch.len();
+            self.batch.extend(rows.by_ref().take(space));
+            if self.batch.len() < WRITER_BATCH_ROWS {
+                return Ok(());
             }
             self.ship()?;
+            // A blocked send gives the worker time to return a buffer.
+            self.batch = self
+                .recycled
+                .as_ref()
+                .and_then(|recycled| recycled.try_recv().ok())
+                .unwrap_or_else(|| Vec::with_capacity(WRITER_BATCH_ROWS));
         }
     }
 
     fn ship(&mut self) -> Result<(), CliError> {
-        let next = self
-            .recycled
-            .as_ref()
-            .and_then(|recycled| recycled.try_recv().ok())
-            .unwrap_or_else(|| Vec::with_capacity(WRITER_BATCH_ROWS));
-        let full = std::mem::replace(&mut self.batch, next);
+        let full = std::mem::take(&mut self.batch);
         let tx = self
             .tx
             .as_ref()
@@ -265,32 +244,33 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn writer_batches_ship_at_the_batch_limit_without_growing() {
-        let (sizes_tx, sizes_rx) = mpsc::channel();
-        let mut writer = WriterThread::<u8>::spawn("test", move |rx, _| {
-            for batch in rx {
-                sizes_tx.send(batch.len()).unwrap();
+    fn large_packets_and_derived_rows_are_split_in_order_with_one_partial_tail() {
+        let (tx, rx) = mpsc::channel();
+        let mut writer = WriterThread::spawn("test", move |batches, recycle| {
+            let mut sizes = Vec::new();
+            let mut rows = Vec::new();
+            for mut batch in batches {
+                sizes.push(batch.len());
+                rows.append(&mut batch);
+                let _ = recycle.try_send(batch);
             }
+            tx.send((sizes, rows)).unwrap();
             Ok(())
         });
-        let mut records: Vec<u8> = vec![0; 2 * WRITER_BATCH_ROWS + 5];
-        writer.append(&mut records).unwrap();
-        assert!(records.is_empty());
-        assert!(
-            writer.batch.capacity() <= WRITER_BATCH_ROWS,
-            "batch capacity grew past the row limit: {}",
-            writer.batch.capacity()
-        );
-        writer
-            .append_iter((0..WRITER_BATCH_ROWS + 7).map(|i| i as u8))
-            .unwrap();
-        assert!(writer.batch.capacity() <= WRITER_BATCH_ROWS);
+        let n = WRITER_BATCH_ROWS;
+        let mut head: Vec<_> = (0..n - 1).collect();
+        writer.append(&mut head).unwrap();
+        assert!(head.is_empty());
+        let mut packet: Vec<_> = (n - 1..3 * n + 4).collect();
+        let capacity = packet.capacity();
+        writer.append(&mut packet).unwrap();
+        assert!(packet.is_empty());
+        assert_eq!(packet.capacity(), capacity);
+        writer.extend((4..n + 5).map(|i| 3 * n + i)).unwrap();
         writer.finish().unwrap();
-        let sizes: Vec<usize> = sizes_rx.try_iter().collect();
-        assert_eq!(
-            sizes,
-            vec![WRITER_BATCH_ROWS, WRITER_BATCH_ROWS, WRITER_BATCH_ROWS, 12]
-        );
+        let (sizes, rows) = rx.recv().unwrap();
+        assert_eq!(sizes, [n, n, n, n, 5]);
+        assert!(rows.into_iter().eq(0..4 * n + 5));
     }
 
     #[test]

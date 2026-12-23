@@ -21,6 +21,15 @@ independent cursor reads and decompresses ReplayData bodies with the existing
 one-chunk lookahead. Each body has one reader; the cursors duplicate only the
 small container-header scan.
 
+`vrf_container::read_replay_data` gives the codec a reader bounded by the
+archive inside the chunk. It checks the prologue, both length declarations
+and first block header before sizing the output. A separate count at the
+codec boundary preserves unread bytes even when buffering has already
+fetched them. The cursor then reads any remaining payload, including a
+trailer, so an I/O error there still fails the walk. An uncompressed
+ReplayData body goes straight into its output. `export --low-resource`
+uses this same reader on the main thread without prefetch.
+
 For `export --checkpoints`, a third independent cursor reads only checkpoint
 bodies. The checkpoint decode pass still runs beside the main pass, starts a
 fresh parser state for each snapshot and writes separate checkpoint tables.
@@ -39,10 +48,10 @@ chunk-buffered paths from finite whole-input buffering with a required cap.
 
 ## Memory and errors
 
-Input memory depends on the largest buffered metadata, native Event,
-ReplayData and checkpoint payloads, rather than the total input length.
-Decoded chunks, parser state and Parquet writer buffers are additional costs;
-this is not a fixed process-memory limit. An individual large chunk can still
+Input memory depends on the largest buffered metadata, native Event and
+checkpoint payloads. The encoded ReplayData body no longer occupies a
+chunk-sized input buffer. Decoded chunks, parser state and Parquet writer
+buffers are additional costs. An individual large chunk can still
 require substantial memory. Skipped payloads are checked against the file
 extent before seeking, so sparse or malformed chunk lengths cannot bypass
 container validation.

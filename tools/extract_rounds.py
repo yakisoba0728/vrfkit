@@ -36,7 +36,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli  # also imported from here by the other Parquet views
-from wire_bits import iter_selected, read_selected, string_flags
+from wire_bits import iter_selected, read_selected, text, text_mask
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -65,9 +65,9 @@ DEFUSING = 1
 HALF_SECTION = 1
 #: The defuser is written when the defuse starts, 8 ms before the defuse event at the latest.
 DEFUSE_SLACK_MS = 100
-_NAME_SET = frozenset([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
-                       RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
-                       *PHASE_RPCS.values()])
+_NAMES = pa.array([SET_PHASE, PLANTED_AT_SITE, SITE_EFFECTS, PLANT_LOCATION, PLANTER,
+                   RPC_PLANT_SITE, DEFUSE_STATE, DEFUSER, DEFUSE_SECTION, CEREMONY,
+                   *PHASE_RPCS.values()])
 _SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
 _FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "field_name", "value_i64", "value_str")
 
@@ -111,11 +111,11 @@ COUNT_KEYS = (*(f"phase {p}" for p in PHASE_COLUMNS), "phase other",
 
 
 def _mask(batch):
-    return string_flags(
-        batch.column("field_name"),
-        lambda name: name is not None and (
-            name in _NAME_SET or name.startswith(PLANT_START)
-            or name.startswith("RoundResults[")))
+    def selected(names):
+        return pc.or_(pc.or_(pc.is_in(names, value_set=_NAMES), pc.starts_with(names, PLANT_START)),
+                      pc.starts_with(names, "RoundResults["))
+
+    return text_mask(batch, "field_name", selected)
 
 
 def _vector(value):
@@ -157,9 +157,7 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
 def _site_actors(export: Path, counts: Counter) -> dict:
     """{net GUID: site number} of every `BombDestination_<letter>` in net_guids.parquet."""
     names = _named(export, "net_guids", "path",
-                   lambda batch: string_flags(
-                       batch.column("path"),
-                       lambda path: path is not None and path.startswith("BombDestination_")),
+                   lambda batch: text_mask(batch, "path", lambda p: pc.starts_with(p, "BombDestination_")),
                    counts, "BombDestination GUIDs named two sites")
     out = {}
     for guid, path in names.items():
@@ -173,9 +171,7 @@ def _site_actors(export: Path, counts: Counter) -> dict:
 def _ceremony_classes(export: Path, counts: Counter) -> dict:
     """{actor GUID: class name} of the ceremony actors in actors.parquet."""
     paths = _named(export, "actors", "class_path",
-                   lambda batch: string_flags(
-                       batch.column("class_path"),
-                       lambda path: path is not None and path.endswith("Ceremony_C")),
+                   lambda batch: text_mask(batch, "class_path", lambda p: pc.ends_with(p, "Ceremony_C")),
                    counts, "ceremony GUIDs named two classes")
     return {g: path.rsplit(".", 1)[-1] for g, path in paths.items() if path}
 

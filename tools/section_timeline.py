@@ -216,36 +216,89 @@ def _arithmetic(prior, section, route):
     return result
 
 
-def _arithmetic_counts(nodes, key):
-    out = {f"{key}_{scope}arithmetic_{suffix}": 0
-           for scope in ("", "eligible_") for suffix in ("true", "false", "unknown")}
-    for node in nodes:
-        value = node["route_arithmetic"]["matches"]
-        suffix = "true" if value is True else "false" if value is False else "unknown"
-        out[f"{key}_arithmetic_{suffix}"] += 1
-        if node[key]["eligible"]:
-            out[f"{key}_eligible_arithmetic_{suffix}"] += 1
-    return out
+def _view_counts(key):
+    return {"eligible": 0, "ineligible": 0,
+            **{f"{key}_{scope}arithmetic_{suffix}": 0
+               for scope in ("", "eligible_") for suffix in ("true", "false", "unknown")}}
 
 
-def build(raw, actor_rows):
-    """Strict nodes and barriers from section observations, then each node's
-    packet-ordered `packet_view`."""
+def _count_node(out, node, key):
+    value = node["route_arithmetic"]["matches"]
+    suffix = "true" if value is True else "false" if value is False else "unknown"
+    out[f"{key}_arithmetic_{suffix}"] += 1
+    if node[key]["eligible"]:
+        out["eligible"] += 1
+        out[f"{key}_eligible_arithmetic_{suffix}"] += 1
+    else:
+        out["ineligible"] += 1
+
+
+def _packet_view(node, prior, life, packet_count, packets):
+    strict = node["continuity"]["reasons"]
+    reasons = [x for x in strict if x not in REMOVED_STRICT_REASONS]
+    tied = packet_count > 1
+    if tied:
+        reasons.append("same_packet_tie")
+    if prior and prior.get("packet_view", {}).get("same_packet_tie"):
+        reasons.append("prior_packet_tie_censor")
+    if life["status"] != "active":
+        reasons.append("packet_lifecycle_unresolved")
+    if prior:
+        prior_life = prior["packet_view"]["actor_lifecycle"]
+        if prior_life["status"] != "active":
+            reasons.append("prior_packet_lifecycle_unresolved")
+        elif life["status"] == "active" and prior_life != life:
+            reasons.append("packet_actor_channel_instance_changed")
+        if node["origin"]["coordinate"]["packet_id"] <= prior["origin"]["coordinate"]["packet_id"]:
+            reasons.append("nonincreasing_packet")
+    reasons = sorted(set(reasons))
+    return {
+        "eligible": not reasons, "reasons": reasons,
+        "removed_strict_reasons": sorted(x for x in strict if x in REMOVED_STRICT_REASONS),
+        "scope": "main_packet_ordered_observation_comparison_only",
+        "game_life": "unproved", "component_life": "unproved", "same_packet_tie": tied,
+        "actor_lifecycle": life, "actor_channel_lifecycle": life,
+        "predecessor_lifecycle": prior["packet_view"]["actor_channel_lifecycle"] if prior else None,
+        "same_time_group": {"group_size": len(packets), "same_packet": len(set(packets)) < len(packets),
+                            "packets": sorted(packets)},
+        "predecessor_same_time_group": prior["packet_view"]["same_time_group"] if prior else None,
+        "strict_previous_node_id": node["previous_node_id"],
+        "arithmetic_matches": node["route_arithmetic"]["matches"]}
+
+
+def build(raw, actor_rows, *, array=list):
+    """Build each strict node and its packet view together. With the CLI's
+    append-only arrays, only the last node of each state key must stay live."""
     actors, channels = _traces(actor_rows)
-    observations = sorted(raw["observations"], key=lambda o: min(
-        r["physical_row_ordinal"] for r in o["source_rows"]))
+    # Accept both the standalone raw document and the private projection.
+    observations = []
+    for obs in raw["observations"]:
+        if "source_rows" in obs:
+            ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
+        else:
+            ordinals = obs["physical_row_ordinals"]
+        observations.append((ordinals, obs))
+    observations.sort(key=lambda item: min(item[0]))
     scope_epochs, actor_epochs = collections.Counter(), collections.Counter()
     last_objects, last_clocks, previous = {}, {}, {}
     barrier_ends = {}
-    time_counts = collections.Counter()
-    for obs in observations:
+    # Every section admitted below contributes to both tie domains. Know
+    # those before emitting a node, so the packet comparison can use its
+    # actual predecessor while it is still in previous.
+    packet_ties = collections.Counter()
+    time_groups = collections.defaultdict(list)
+    for _, obs in observations:
         ident = obs["identity"]
         if obs["section_state"]["status"] == "validated_array" and not obs.get("schema_errors"):
             for section in obs["section_state"]["sections"]:
-                time_counts[(ident["actor_net_guid"], ident["object_net_guid"],
-                             section["changed_component_ref"], ident["time_ms"])] += 1
-    nodes, barriers, warnings = [], [], []
-    for obs in observations:
+                key = ident["actor_net_guid"], ident["object_net_guid"], section["changed_component_ref"]
+                packet_ties[(*key, ident["packet_id"])] += 1
+                time_groups[(*key, ident["time_ms"])].append(ident["packet_id"])
+    nodes, barriers, warnings = array(), array(), array()
+    strict_counts = _view_counts("continuity")
+    packet_counts = _view_counts("packet_view")
+    packet_counts["resolved_from_strict_ineligible"] = 0
+    for ordinals, obs in observations:
         ident, state = obs["identity"], obs["section_state"]
         actor_id, object_id = ident["actor_net_guid"], ident["object_net_guid"]
         scope = actor_id, object_id
@@ -256,7 +309,6 @@ def build(raw, actor_rows):
         if object_changed or clock_regressed:
             actor_epochs[actor_id] += 1
         last_objects[actor_id], last_clocks[actor_id] = object_id, clock
-        ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
         # An invalid group can straddle a valid one. Break adjacency again
         # after its final row, so a node inside it cannot seed the next link.
         if scope in barrier_ends:
@@ -283,11 +335,15 @@ def build(raw, actor_rows):
         if isinstance(relation, dict) and relation.get("matches") is False:
             warnings.append({"kind": "scalar_relation_mismatch", "origin": origin, "relation": relation})
         lifetime = _lifetime(actors, channels, ident)
+        if not state["sections"]:
+            continue
+        packet_life = _lifetime(actors, channels, ident, active_at_packet)
         for section in state["sections"]:
             key = (*scope, section["changed_component_ref"])
             prior = previous.get(key)
             reasons = []
-            tied = time_counts[(*key, ident["time_ms"])] > 1
+            packets = time_groups[(*key, ident["time_ms"])]
+            tied = len(packets) > 1
             if tied:
                 reasons.append("same_time_tie")
             if reset:
@@ -341,67 +397,17 @@ def build(raw, actor_rows):
                 "actor_lifecycle": lifetime, "raw_lifecycle_tokens": obs.get("raw_lifecycle_tokens", {}),
                 "raw_token_comparisons": comparisons, "scalar_relation": relation,
                 "route_arithmetic": _arithmetic(prior, section, obs["route"])}
+            node["packet_view"] = _packet_view(
+                node, prior, packet_life, packet_ties[(*key, ident["packet_id"])], packets)
+            _count_node(strict_counts, node, "continuity")
+            _count_node(packet_counts, node, "packet_view")
+            if node["packet_view"]["eligible"] and not node["continuity"]["eligible"]:
+                packet_counts["resolved_from_strict_ineligible"] += 1
             nodes.append(node)
             previous[key] = node
     counts = {"nodes": len(nodes), "barriers": len(barriers), "scalar_warnings": len(warnings),
-              "continuity_eligible": sum(n["continuity"]["eligible"] for n in nodes),
-              "continuity_ineligible": sum(not n["continuity"]["eligible"] for n in nodes)}
-    packet_ties = collections.Counter()
-    time_groups = collections.defaultdict(list)
-    for n in nodes:
-        c, k = n["origin"]["coordinate"], n["state_key"]
-        state = k["actor_net_guid"], k["object_net_guid"], k["changed_component_ref"]
-        packet_ties[(*state, c["packet_id"])] += 1
-        time_groups[(*state, c["time_ms"])].append(c["packet_id"])
-    by_id = {tuple(n["node_id"]): n for n in nodes}
-    packet_lives = {}
-    for node in nodes:
-        c, k = node["origin"]["coordinate"], node["state_key"]
-        state = k["actor_net_guid"], k["object_net_guid"], k["changed_component_ref"]
-        life_key = id(c)
-        life = packet_lives.get(life_key)
-        if life is None:
-            life = _lifetime(actors, channels, c, active_at_packet)
-            packet_lives[life_key] = life
-        prior = by_id.get(tuple(node["previous_node_id"])) if node["previous_node_id"] else None
-        strict = node["continuity"]["reasons"]
-        reasons = [x for x in strict if x not in REMOVED_STRICT_REASONS]
-        tied = packet_ties[(*state, c["packet_id"])] > 1
-        if tied:
-            reasons.append("same_packet_tie")
-        if prior and prior.get("packet_view", {}).get("same_packet_tie"):
-            reasons.append("prior_packet_tie_censor")
-        if life["status"] != "active":
-            reasons.append("packet_lifecycle_unresolved")
-        if prior:
-            prior_life = prior["packet_view"]["actor_lifecycle"]
-            if prior_life["status"] != "active":
-                reasons.append("prior_packet_lifecycle_unresolved")
-            elif life["status"] == "active" and prior_life != life:
-                reasons.append("packet_actor_channel_instance_changed")
-            if c["packet_id"] <= prior["origin"]["coordinate"]["packet_id"]:
-                reasons.append("nonincreasing_packet")
-        reasons = sorted(set(reasons))
-        packets = time_groups[(*state, c["time_ms"])]
-        node["packet_view"] = {
-            "eligible": not reasons, "reasons": reasons,
-            "removed_strict_reasons": sorted(x for x in strict if x in REMOVED_STRICT_REASONS),
-            "scope": "main_packet_ordered_observation_comparison_only",
-            "game_life": "unproved", "component_life": "unproved", "same_packet_tie": tied,
-            "actor_lifecycle": life, "actor_channel_lifecycle": life,
-            "predecessor_lifecycle": prior["packet_view"]["actor_channel_lifecycle"] if prior else None,
-            "same_time_group": {"group_size": len(packets), "same_packet": len(set(packets)) < len(packets),
-                                "packets": sorted(packets)},
-            "predecessor_same_time_group": prior["packet_view"]["same_time_group"] if prior else None,
-            "strict_previous_node_id": node["previous_node_id"],
-            "arithmetic_matches": node["route_arithmetic"]["matches"]}
-    strict_counts = {"eligible": counts["continuity_eligible"], "ineligible": counts["continuity_ineligible"],
-                     **_arithmetic_counts(nodes, "continuity")}
-    packet_counts = {"eligible": sum(n["packet_view"]["eligible"] for n in nodes),
-                     "ineligible": sum(not n["packet_view"]["eligible"] for n in nodes),
-                     "resolved_from_strict_ineligible": sum(
-                         n["packet_view"]["eligible"] and not n["continuity"]["eligible"] for n in nodes),
-                     **_arithmetic_counts(nodes, "packet_view")}
+              "continuity_eligible": strict_counts["eligible"],
+              "continuity_ineligible": strict_counts["ineligible"]}
     return {"nodes": nodes, "barriers": barriers, "scalar_warnings": warnings, "counts": counts,
             "strict_counts_retained": {**counts, **strict_counts}, "packet_counts": packet_counts}
 
@@ -416,11 +422,11 @@ def actor_rows(path):
             yield ordinal, row
 
 
-def extract(export):
+def extract(export, *, array=list):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
-    raw = extract_section_observations.extract(export, hash_inputs=False)
-    timeline = build(raw, list(actor_rows(export / "actors.parquet")))
+    raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
+    timeline = build(raw, list(actor_rows(export / "actors.parquet")), array=array)
     after = {p.name: sha(p) for p in inputs}
     if before != after:
         raise ValueError("input changed during extraction")
@@ -439,7 +445,7 @@ def main(argv=None):
         f"wrote {out} ({d['packet_counts']['eligible']} packet-eligible, "
         f"{d['packet_counts']['resolved_from_strict_ineligible']} resolved)",
         *extract_section_observations.diagnostics(d["provenance"]["raw_observation_counts"])],
-        argv, sources=SOURCES, indent=2, sort_keys=True, allow_nan=False)
+        argv, sources=SOURCES, spool_arrays=True, indent=2, sort_keys=True, allow_nan=False)
 
 
 if __name__ == "__main__":

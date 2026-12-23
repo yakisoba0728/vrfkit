@@ -8,8 +8,9 @@
 //! emitted whole as one marked preservation row, never as fabricated fields, so
 //! the Parquet output stays a **lossless** representation of the stream.
 //!
-//! `vrfkit validate` runs this whole path and writes no file, so it times the
-//! sink alone: docs/PERFORMANCE_NOTES.md#what-the-whole-sink-costs.
+//! Validation performs the same walks and counts the same rows. Where no
+//! other pass consumes a field, it checks the original bits in place and
+//! omits the row and its display text.
 
 mod blobs;
 mod failure_stats;
@@ -26,8 +27,8 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use vrf_decode::{
-    ArrayDecodeStats, GroupHashState, OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayStats,
-    OverlayTable, group_hash_state,
+    ArrayDecodeStats, GroupHashState, OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayResolution,
+    OverlayStats, OverlayTable, group_hash_state, validate_overlay_resolved,
 };
 use vrf_export::{
     ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, FieldValue,
@@ -63,15 +64,19 @@ pub struct PlayerIdentity {
 }
 
 /// State that must outlive a packet. `ExportSink` is rebuilt for every packet
-/// (it borrows the `NetGuidCache` mutably), so the channel archetypes, the two
-/// memos and the name pool live here, or they would never warm up.
+/// (it borrows the `NetGuidCache` mutably), so persistent state and warm caches
+/// live here.
 #[derive(Debug, Clone, Default)]
 pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
     archetypes: FxHashMap<u32, ChannelArchetype>,
     block_paths: BlockPathMemo,
     field_names: FieldNameMemo,
+    /// Temporarily taken out while a caller pushes the decoded children.
+    /// An early refusal just drops the scratch and leaves an empty decoder.
+    array_fields: vrf_decode::StructArrayDecoder,
     names: NameInterner,
+    effects: rpc::EffectMemo,
     /// One line per block whose inner stream did not walk, capped at
     /// [`MAX_STREAM_FAILURE_RECORDS`]: a wrong transform fails nearly every
     /// block and the first few dozen say it all; the population is in `failures`.
@@ -83,6 +88,11 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
+    fn recycle_fields(&mut self, mut decoder: vrf_decode::StructArrayDecoder) {
+        decoder.trim();
+        self.array_fields = decoder;
+    }
+
     /// Record one stream failure, up to the cap.
     pub fn push_stream_failure(&mut self, line: String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
@@ -376,6 +386,27 @@ export_counters! {
 }
 
 impl ExportStats {
+    /// Count a plain field during validation or diagnostics. There is no
+    /// additive pass, identity lookup or output row that needs its value.
+    fn check_plain_field(
+        &mut self,
+        resolution: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        reader: vrf_bitio::BitReader<'_>,
+        bit_count: u32,
+    ) {
+        validate_overlay_resolved(
+            resolution,
+            group,
+            name,
+            reader,
+            bit_count,
+            &mut self.overlay,
+        );
+        self.fields_emitted += 1;
+    }
+
     /// `route`'s child-row counter; no wildcard, so a new route does not
     /// compile until it has one.
     fn route_children(&mut self, route: MeasuredArrayRoute) -> &mut u64 {
@@ -641,6 +672,9 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
+    /// Only the validation and diagnostic main passes turn this off.
+    /// Both still run every decoder, including overlay error reporting.
+    pub(crate) retain_fields_and_movement: bool,
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
@@ -697,6 +731,7 @@ impl<'a> ExportSink<'a> {
             packet_id: 0,
             records,
             stats,
+            retain_fields_and_movement: true,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -764,9 +799,13 @@ impl<'a> ExportSink<'a> {
 
     /// Push one field row, stamped with the current block context. Every
     /// `FieldRecord` this crate produces is built and counted here, so no call
-    /// site can get the six block-context columns or `fields_emitted` wrong.
+    /// site can get the six block-context columns wrong. A stats-only walk
+    /// counts plain fields directly in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, row: FieldValues) {
         self.stats.fields_emitted += 1;
+        if !self.retain_fields_and_movement {
+            return;
+        }
         self.records.fields.push(FieldRecord {
             time_ms: self.time_ms,
             packet_id: self.packet_id,

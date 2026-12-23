@@ -45,7 +45,7 @@ import pyarrow.compute as pc
 from atomic_io import run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, string_flags
+from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, text_mask
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -130,15 +130,14 @@ def _scalar(row, kind, counts, prefix):
     return value
 
 
-_GROUPS = frozenset((AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP))
+_GROUPS = pa.array([AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP])
 
 
 def _mask(batch):
     # A null field name (an unnamed handle) must not turn a test null and drop the row.
-    owner = pc.and_(
-        string_flags(batch.column("field_name"), lambda name: name == "Owner"),
-        pc.is_null(batch.column("object_net_guid")))
-    groups = string_flags(batch.column("group_path"), lambda group: group in _GROUPS)
+    is_owner = text_mask(batch, "field_name", lambda field: pc.equal(field, "Owner"))
+    owner = pc.and_(pc.fill_null(is_owner, False), pc.is_null(batch.column("object_net_guid")))
+    groups = text_mask(batch, "group_path", lambda group: pc.is_in(group, value_set=_GROUPS))
     return pc.or_(owner, groups)
 
 
@@ -167,7 +166,7 @@ def build(export: Path) -> dict:
     open_zoom, open_state, resets = {}, {}, []
     ammo_packets = set()
     last_packet = -1
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask, batch_size=16384):
         packet, name, group = row["packet_id"], row["field_name"], row["group_path"]
         if packet < last_packet:
             counts["rows out of packet order"] += 1
@@ -231,6 +230,7 @@ def build(export: Path) -> dict:
                 if record[field] is _UNSET:
                     record[field] = None
     counts["zoom records"], counts["state machine records"] = len(zoom), len(state)
+    del open_state, open_zoom, ammo_packets, last_amount
 
     guids = {r["equippable_net_guid"] for r in ammo}
     guids.update(r["equippable_net_guid"] for r in zoom)
@@ -358,9 +358,9 @@ def _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts) -> l
                 "state_records": 0, "states": Counter(), "state_machine_resets": 0,
                 "equippables": Counter()}
 
-    table = {subject: blank() for subject in [*subjects, None]}
+    table = defaultdict(blank, {subject: blank() for subject in [*subjects, None]})
     for record in ammo:
-        entry = table.setdefault(record["subject"], blank())
+        entry = table[record["subject"]]
         entry["ammo_writes"] += 1
         entry["equippables"][_label(record["equippable_name"], record["equippable_class_path"])] += 1
         resource = entry["ammo"].setdefault(record["resource"] or "unresolved", {
@@ -372,12 +372,12 @@ def _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts) -> l
             resource[side] += 1
             resource["decreased_by" if delta < 0 else "increased_by"] += abs(delta)
     for record in zoom:
-        entry = table.setdefault(record["subject"], blank())
+        entry = table[record["subject"]]
         entry["zoom_records"] += 1
         for key in ("transition_state", "cooldown_option", "target_zoom_level"):
             entry[f"zoom_{key}s"][record[key]] += 1
     for record in state:
-        entry = table.setdefault(record["subject"], blank())
+        entry = table[record["subject"]]
         entry["state_records"] += 1
         entry["states"][record["state"]] += 1
     for packet, actor in resets:
@@ -392,7 +392,7 @@ def _players(subjects, ammo, zoom, state, resets, owner_of, bodies, counts) -> l
         else:
             subject = bodies.get(owner)
             counts["records whose owner is not a player body"] += int(subject is None)
-        table.setdefault(subject, blank())["state_machine_resets"] += 1
+        table[subject]["state_machine_resets"] += 1
     rows = []
     for subject, entry in table.items():
         if subject is None and not any((entry["ammo_writes"], entry["zoom_records"],

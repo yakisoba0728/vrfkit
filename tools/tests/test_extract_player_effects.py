@@ -1,4 +1,5 @@
 import json
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -77,6 +78,15 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual([r["values"] for r in doc["records"]],
                          [{"EffectID": -1, "CausingActor": 0}, {"EffectID": -1}])
 
+    def test_cli_preserves_the_record_indices_and_document_across_batches(self):
+        rows = [dict(row, packet_id=packet) for packet in range(1, 74) for row in self.wire_blind()]
+        expected = self.export(rows)
+        self.assertEqual([r["observation_index"] for r in expected["records"]], list(range(73)))
+        out = self.root / "effects.json"
+        code, _, err = run_cli(effects.main, "--export", self.root, "--out", out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.read_bytes(), (json.dumps(expected, indent=2) + "\n").encode())
+
     def test_legacy_or_unavailable_wire_evidence_is_unknown(self):
         effect, actor, parent = self.wire_blind()
         for doc in (self.export([effect, actor, parent], legacy=True),
@@ -141,6 +151,30 @@ class PlayerEffectTests(TempDirTestCase):
         doc = self.export(fields)
         self.assertEqual([r["values"]["EffectID"] for r in doc["records"]], [1, 2, 3, 4])
         self.assertEqual(doc["totals"]["same_packet_parameter_restarts"], 1)
+
+    def test_invocations_and_blind_evidence_span_batches_but_not_unrelated_effects(self):
+        prefix = "MulticastPlayContinuousEffect"
+        first = self.row(20, prefix + ".EffectID", 0, rpc=True)
+        other = dict(first, group_path="Unrelated")
+        active = dict(self.row(20, prefix + ".Active", rpc=True), value_bool=False)
+        rows = [first, other, active, self.row(20, prefix, rpc=True),
+                self.row(20, prefix + ".EffectContainer", 99, rpc=True), *self.wire_blind()]
+        original = effects.iter_selected
+
+        def small(*args, **kwargs):
+            return original(*args, **{**kwargs, "batch_size": 1})
+
+        with patch.object(effects, "iter_selected", small):
+            doc = self.export(rows)
+        self.assertEqual([r["values"] for r in doc["records"]],
+                         [{"EffectID": 0, "Active": False}, {"EffectContainer": 99},
+                          {"EffectID": -1, "CausingActor": 0}])
+        self.assertIs(doc["records"][0]["values"]["Active"], False)
+        self.assertEqual(doc["totals"]["other_effect_rows"], 1)
+        self.assertEqual(doc["totals"]["blind_coverage_counts"]["verified"], 1)
+        self.assertEqual(doc["totals"]["untyped_members"], 0)
+        with self.assertRaisesRegex(ValueError, "multiple typed values"):
+            self.export([dict(first, value_bool=False)])
 
     def test_missing_and_conflicting_identities_are_not_players(self):
         for players in ([], [{"character_net_guid": 20, "subject": "a"},
