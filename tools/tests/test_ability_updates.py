@@ -1,15 +1,19 @@
 """One synthetic cast, a location, one outcome and a target update."""
 from __future__ import annotations
 
+import json
 import struct
 import unittest
 from types import SimpleNamespace
 
 import support  # Puts tools/ on sys.path.
+import pyarrow as pa
+import pyarrow.parquet as pq
 import ability_updates as casts
+import extract_ability_stats as stats
 from movement_evidence import Actors
-from wire_bits import WireError
-from wire_fixtures import BitWriter, array, field_row, packed
+from wire_bits import WireError, parse_array
+from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, packed
 
 GROUP = "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C"
 COMPONENT = "Comp_AbilityStatisticsReplicator"
@@ -64,7 +68,7 @@ def nest(handle, members, index=0):
 
 def fixture(*, target=True, effects=True, text=None, key=KEY, stat=9, stat_bits=7, subject=SUBJECT,
             where=0, player=82, raw_player=None, amount=12.5, loc_empty=False, slot=3, phase=4,
-            reverse=False, target_empty=False, xyz=(9., -2., 0.), cast_time=2.25):
+            reverse=False, target_empty=False, xyz=(9., -2., 0.), cast_time=2.25, round_number=2):
     out = []
     ids = dict(time_ms=200, packet_id=15, actor_net_guid=40, channel_index=7, object_net_guid=46, group_path=GROUP)
     first = f"{NAME}[{where}]."
@@ -80,7 +84,7 @@ def fixture(*, target=True, effects=True, text=None, key=KEY, stat=9, stat_bits=
 
     player_text = struct.pack("<i", len(subject) + 1) + subject.encode() + b"\0"
     head = [add(3, player_text, "value_str", subject), add(4, bytes([slot]), "value_i64", slot),
-            add(5, struct.pack("<i", 2), "value_i64", 2), add(6, bytes([phase]), "value_i64", phase),
+            add(5, struct.pack("<i", round_number), "value_i64", round_number), add(6, bytes([phase]), "value_i64", phase),
             add(7, struct.pack("<f", cast_time), "value_f64", cast_time),
             add(8, struct.pack("<ddd", *xyz), "value_str", str(xyz))]
     path = first + casts.DECLARED[9][0]
@@ -271,3 +275,63 @@ class CastArrayTests(unittest.TestCase):
         for key in ("A\0B", "", "u" * 256):
             with self.assertRaises(WireError):
                 decode(fixture(key=key))
+
+
+def subset(rows, selected):
+    # A partial update still has a complete root window with matching rows.
+    last = rows[-1]
+    _, _, leaves = parse_array(last["raw_bits"], last["bit_count"])
+    chosen = [(h, w, data) for _, h, w, data in leaves if h in selected]
+    keep = {**{10: 9}, **dict.fromkeys(range(14, 21), 13)}
+    children = [r for r in rows[:-1] if keep.get(r["handle"], r["handle"]) in selected]
+    return children + parent(rows, *array([(0, chosen)]))
+
+
+class CastReplacementTests(support.TempDirTestCase):
+    def utility(self, following, first=None, crc_changed=False):
+        root = self.tmp()
+        fields = [{"handle": h, "name": name, "compatible_checksum": crc + (crc_changed and h == 7)}
+                  for h, (name, crc) in declaration()[GROUP].items()]
+        manifest = {"replay_build": BUILD, "net_field_export_groups": [{"path": GROUP, "fields": fields}],
+                    "players": [{"actor_net_guid": 82, "subject": SUBJECT}]}
+        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        rows = list(first or fixture())
+        rows.extend(dict(row, time_ms=40000, packet_id=80) for row in following)
+        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root / "fields.parquet")
+        return stats.build(root)["casts"]
+
+    def test_full_write_in_a_reused_index_starts_with_no_effects(self):
+        old, new = self.utility(fixture(round_number=3, slot=9, effects=False))
+        self.assertEqual((2, 3), (old["round"], new["round"]))
+        self.assertEqual(12.5, old["effects"][0]["affected_targets"][0]["value"])
+        self.assertEqual([], new["effects"])
+        self.assertEqual([{"x": 2., "y": 3., "z": 4.}], new["effect_locations"])
+
+    def test_sparse_replacements_still_rely_on_the_unwritten_fields(self):
+        update = fixture(round_number=3, slot=9, effects=False)
+        for omit in (3, 4, 5, 6, 7, 8, 12):
+            selected = {3, 4, 5, 6, 7, 8, 9, 12} - {omit}
+            old, new = self.utility(subset(update, selected))
+            self.assertEqual(old["effects"], new["effects"])
+        _, new = self.utility(update, crc_changed=True)
+        self.assertEqual(new["effects"][0]["statistic"], 9)
+
+    def test_new_item_after_an_old_item_does_not_clear_it(self):
+        old, new = self.utility(fixture(round_number=3, slot=9, effects=False, where=1))
+        self.assertEqual(old["effects"][0]["value"], 12.5)
+        self.assertEqual(new["effects"], [])
+
+    def test_one_short_window_cannot_trigger_the_reset(self):
+        rows = fixture(round_number=3, slot=9, effects=False)
+        raw = rows[-1]
+        _, _, leaves = parse_array(raw["raw_bits"], raw["bit_count"])
+        for handle in (3, 4, 5, 6, 7, 8, 12):
+            changed = [(h, w - int(h == handle), data) for _, h, w, data in leaves]
+            _, new = self.utility(rows[:-1] + parent(rows, *array([(0, changed)])))
+            self.assertEqual(new["effects"][0]["value"], 12.5)
+
+    def test_the_new_initializer_can_supply_its_own_effects(self):
+        old, new = self.utility(fixture(round_number=3, amount=7.25))
+        self.assertEqual(old["effects"][0]["value"], 12.5)
+        self.assertEqual(new["effects"][0]["value"], 7.25)
+        self.assertEqual(new["effects"][0]["affected_targets"][0]["value"], 7.25)

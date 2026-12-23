@@ -13,6 +13,8 @@ reads the nested array lengths (so a shrinking array drops its stale
 elements) from each raw window with the member handles the export declares.
 An empty AffectedTargetsArray update can carry a second zero byte after
 the capacity. Its length still bounds the previously observed targets.
+On a complete first-cast write the previous round's effects can still be
+in the same array index. A missing Effects array then starts empty.
 `EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
 decoded from its window. Newer exports also type each element as a child row
 `...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
@@ -70,6 +72,7 @@ EFFECT_SIGNATURE = {
     13: ("Effects", 4212215710), 14: ("Statistic", 1046360960), 15: ("LocalizedStat", 1501442154),
     16: ("Value", 1381242086), 17: ("Time", 3277153980),
 }
+INITIAL_WIDTHS = {3: 328, 4: 8, 5: 32, 6: 8, 7: 32, 8: 192, 12: 32}
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "field_name", "bit_count", "raw_bits",
             "value_i64", "value_f64", "value_str"]
 COUNT_KEYS = (
@@ -145,7 +148,10 @@ def _handles(export: Path, manifest: dict) -> dict:
             raise ValueError(f"the export declares {len(by_name[name])} {name} handles, not 1")
     if len(by_name["EffectLocations"]) != 2:
         raise ValueError("the export does not declare EffectLocations as an array and its element")
-    return {"effects": by_name["Effects"][0], "targets": by_name["AffectedTargetsArray"][0],
+    main = {f["handle"]: (members.get(f["handle"]), f["compatible_checksum"])
+            for group in manifest["net_field_export_groups"] if group["path"] == GROUP for f in group["fields"]}
+    initial = all(main.get(h) == pair for h, pair in (CAST_SIGNATURE | {13: EFFECT_SIGNATURE[13]}).items())
+    return {"effects": by_name["Effects"][0], "targets": by_name["AffectedTargetsArray"][0], "initial": initial,
             "locations": by_name["EffectLocations"][0],
             "location": by_name["EffectLocations"][1]}
 
@@ -176,6 +182,13 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
                     target_count = parse_array(effect_payload, effect_width)[0]
                 targets.append((effect_index, target_count))
         nested.append((index, effects, targets))
+    # A fresh singleton can replace a nonempty array without an intervening
+    # zero-length update. Only the full scalar initializer distinguishes this
+    # from a sparse shift. Validate all windows before changing the state.
+    if capacity == 1 and handles.get("initial") and state.casts and not nested:
+        widths = {h: n for _, h, n, _ in leaves}
+        if all(widths.get(h) == n for h, n in INITIAL_WIDTHS.items()):
+            state.casts[0]["effects"].clear()
     del state.casts[capacity:]
     for index, effects, targets in nested:
         if index < len(state.casts):
