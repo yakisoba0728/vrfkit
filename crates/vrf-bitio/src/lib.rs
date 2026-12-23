@@ -164,6 +164,32 @@ pub struct BitReader<'a> {
     len: u64,
 }
 
+#[cfg(feature = "alloc")]
+fn decode_fstring_bytes(bytes: &[u8], utf16: bool, bad: BitError) -> Result<String> {
+    if utf16 {
+        let bytes = if bytes.ends_with(&[0, 0]) {
+            &bytes[..bytes.len() - 2]
+        } else {
+            bytes
+        };
+        let units = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]));
+        char::decode_utf16(units)
+            .collect::<core::result::Result<_, _>>()
+            .map_err(|_| bad)
+    } else {
+        let bytes = if bytes.last() == Some(&0) {
+            &bytes[..bytes.len() - 1]
+        } else {
+            bytes
+        };
+        core::str::from_utf8(bytes)
+            .map(String::from)
+            .map_err(|_| bad)
+    }
+}
+
 impl<'a> BitReader<'a> {
     /// Create a reader over every bit of `data`.
     #[must_use]
@@ -462,8 +488,12 @@ impl<'a> BitReader<'a> {
 
         if component_bits > 0 {
             let [x, y, z] = self.read_quantized_components(component_bits)?;
-            let divisor = f64::from(if extra_info > 0 { scale } else { 1 });
-            Ok([x as f64 / divisor, y as f64 / divisor, z as f64 / divisor])
+            if extra_info > 0 {
+                let divisor = f64::from(scale);
+                Ok([x as f64 / divisor, y as f64 / divisor, z as f64 / divisor])
+            } else {
+                Ok([x as f64, y as f64, z as f64])
+            }
         } else if extra_info == 0 {
             let mut f32_component = || self.read_f32().map(f64::from);
             Ok([f32_component()?, f32_component()?, f32_component()?])
@@ -544,10 +574,19 @@ impl<'a> BitReader<'a> {
         if byte_len > max_bytes as u64 || byte_len * 8 > self.bits_remaining() {
             return Err(invalid());
         }
+        let bad = BitError::InvalidString { position: start };
+        // Byte-aligned strings (every checkpoint FString) decode straight from
+        // the borrowed bytes: no temporary buffer, no copy.
+        let abs = self.start_bit + self.pos;
+        if abs & 7 == 0 {
+            let byte_index = (abs >> 3) as usize;
+            let bytes = &self.data[byte_index..byte_index + byte_len as usize];
+            self.pos += byte_len * 8;
+            return decode_fstring_bytes(bytes, utf16, bad);
+        }
         // Fits `usize`: the bytes lie inside the remaining window, in `data`.
         let mut bytes = alloc::vec![0; byte_len as usize];
         self.copy_bits_to(&mut bytes, byte_len * 8)?;
-        let bad = BitError::InvalidString { position: start };
         if utf16 {
             if bytes.ends_with(&[0, 0]) {
                 bytes.truncate(bytes.len() - 2);
