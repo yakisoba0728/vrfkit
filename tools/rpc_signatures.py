@@ -1,0 +1,199 @@
+"""Measured main-stream ClassNetCache declarations for unresolved RPCs.
+
+These tables are local to the opt-in reader. A matching bare component name
+only selects a candidate. The selected function and every transmitted member
+must also exist in this replay's declarations. See docs/RECOVERED_RPCS.md.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from wire_bits import WireError
+
+UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
+SHOOTER = "/Script/ShooterGame."
+STATES = "/Game/Characters/States/"
+CNC = "_ClassNetCache"
+PREFIX = "++Ares-Core+release-"
+BUILDS = frozenset((
+    "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
+    "12.02", "12.03", "12.04", "12.05", "12.06", "12.07", "12.08", "12.09",
+    "12.10", "12.11", "13.00", "13.01", "13.02", "13.04", "13.05", "13.06",
+    "13.08", "13.09", "13.10", "13.11", "china-13.11",
+))
+
+
+def _state(name):
+    return f"{STATES}{name}.{name}_C"
+
+
+ARMOR = "AttachedDamageSection"
+BLOOD = "DamageSection_Vampire_Q_BloodArmor"
+PREVENT = "PreventDeathDamageSection"
+HEALTH = "HealthDamageSection"
+DAMAGE_CLASSES = {
+    ARMOR: "/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C",
+    BLOOD: ("/Game/Characters/Vampire/S0/Ability_Q/DamageSection_Vampire_Q_Heal_BloodArmor."
+            "DamageSection_Vampire_Q_Heal_BloodArmor_C"),
+    PREVENT: SHOOTER + "AttachedDamageSectionComponent",
+    HEALTH: SHOOTER + "ChildDamageSectionComponent",
+}
+MAP = "MapTargetingState"
+TELEPORT = "ChooseTeleportSpot_StateComponent"
+MAP_CLASSES = {
+    MAP: _state("StateComponent_RangeLimited_MultiMapTargeting"),
+    TELEPORT: _state("ChooseMapLocationOnNavMesh_StateComponent"),
+}
+VOICE = {"AttackerAnnouncer", "DefenderAnnouncer"}
+ANNOUNCER = ("/Game/Audio/VOComponent/CharacterVOComponents/"
+             "AnnouncerVOComponent.AnnouncerVOComponent_C")
+BASE_VOICE = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C"
+KILL_ASSIST = {"WaitForInitialKillOrAssistState", "TimedWaitForKillOrAssistState",
+               "FightingState_WaitForKillOrAssist"}
+WAIT_KILL = _state("StateComponent_WaitForKillOrAssist")
+KILL_CHILD = _state("StateComponent_WaitForKillOrAssist_Smonk_Child")
+DAGGERS = {"ProjectileFireState", "BurstProjectileFireState"}
+FIRE_CLASS = _state("FireProjectileMulticastWithManualError_StateComponent")
+FIRE_BASE = _state("FireProjectileMulticast_StateComponent")
+HITSCAN = {"Suppression_WaitUntilHitscanEquippableFiredState", "SlowRound_WaitUntilHitscanEquippableFiredState"}
+WEAPON = _state("StateComponent_WaitUntilHitscanEquippableFired")
+STATE = SHOOTER + "EquippableStateMachineComponent"
+CURRENT = ("CurrentState", 4056670932)
+RESETS = {
+    "Ability State Machine (EquippableStateMachine)", "BoostStateMachine", "CloakStateMachine",
+    "EquipStateMachine", "FizzleTimerStateMachine", "Gun_StateMachine", "LaserStateMachine",
+    "ProjectileStateMachine", "Resume_StateMachine", "RewindStateMachine", "SelectBounceStateMachine",
+    "SelfResStateMachine", "Slide_StateMachine", "SpontaneousEquip_StateMachine", "Sprint_StateMachine",
+    "StateMachine_Priming", "SuppressionRoundsStateMachine", "TargetingToggle_StateMachine",
+    "TimerStateMachine", "UseAbilityStateMachine", "ZoomStateMachine",
+}
+TIMER = SHOOTER + "SyncedTimerComponent"
+TIMERS = {
+    "ActiveTimer", "BeforePostRoundTransitionSyncTimer", "BlindWindup", "BounceExplosionTimer",
+    "Bubble Timer", "BubbleTimer", "ChaseSelfDestructTimer", "ContractTimer", "Dagger Explosion Timer",
+    "DestroyTimer", "DetonationSyncedTimer", "DropGunsTimer", "EndJamTimer", "EndTelegraph", "ExpandTimer",
+    "Explosion Timer", "Explosion Windup", "Explosion Windup Timer", "ExplosionDelayTimer", "FirstFlashTimer",
+    "Flash Duration Increase Timer", "FlashWindup", "FuseTimer", "HatTravelDelay", "InitialFuseTimer",
+    "PostSeekSelfDestructTimer", "PreExplosionSyncedTimer", "ReactivationTimer", "RedirectFuseTimer",
+    "RestealthTimer", "SeekExplosionWindupTimer", "SeekSelfDestructTimer", "Self Destruct Timer",
+    "SelfDestructSyncedTimer", "StartDelay", "SyncedTimerInitial", "Telegraph Timer",
+    "WallSpawnSyncedTimerComp", "WindupDelayTimer", "WindupTimer",
+}
+DURATION_TIMERS = {"ActiveTimer", "ContractTimer", "DestroyTimer", "DropGunsTimer",
+                   "EndTelegraph", "ExpandTimer", "ReactivationTimer"}
+STOP_TIMERS = {"BeforePostRoundTransitionSyncTimer", "ContractTimer", "EndTelegraph",
+               "Explosion Timer", "InitialFuseTimer", "RestealthTimer"}
+LEAVES = (DAMAGE_CLASSES.keys() | MAP_CLASSES.keys() | VOICE | RESETS | TIMERS
+          | KILL_ASSIST | DAGGERS | HITSCAN)
+
+
+@dataclass(frozen=True)
+class Function:
+    name: str
+    checksum: int
+    # None denotes a true zero-bit command. A parameterized call still
+    # carries a checksum flag and root terminator when it sends no members.
+    declaring_class: str | None = None
+    fields: tuple = ()
+    nested: tuple = ()
+    optional: tuple = ()
+
+    @property
+    def path(self):
+        if self.declaring_class:
+            return f"{self.declaring_class}:{self.name}"
+        return None
+
+    def handles(self):
+        return tuple(i for i, _, _ in self.fields)
+
+
+LIFE = Function("MulticastNotifySetLife", 34054743, SHOOTER + "DamageSectionComponent",
+                ((0, "NewLife", 483411744), (1, "bNewAlive", 3653658445)), optional=(0,))
+DAMAGE = {
+    0: Function("MulticastClearDamageOwner", 3028079814),
+    1: Function("MulticastSetNewDamageOwner", 3554924304, SHOOTER + "AttachedDamageSectionComponent",
+                ((0, "NewDamageOwner", 860202361),)),
+    2: LIFE,
+}
+MAP_COMPONENT = SHOOTER + "MapTargetingStateComponent"
+CLOSE = Function("ClientMapClosed", 1788383080)
+POINTS = Function("MulticastRespondToValidMapClick", 963423239, MAP_COMPONENT,
+                  ((0, "WorldLocation", 2052180909),), ((1, "WorldLocation", 3965480401),))
+MAP_OLD = {0: CLOSE, 2: POINTS}
+MAP_NEW = {
+    0: CLOSE,
+    1: Function("MulticastClearClickedLocations", 3019433521, MAP_COMPONENT,
+                ((0, "bShouldPlayFXC", 3845285),), optional=(0,)),
+    3: POINTS,
+    4: Function("MulticastRespondToValidSingleMapClick", 3690958569, MAP_COMPONENT,
+                ((0, "ClickedLocation", 975869058),)),
+    5: Function("MulticastStopClickedLocationsFXCs", 1508343430),
+}
+RESET = Function("ClientResetStateMachine", 248682106)
+EXPIRE = Function("MulticastSetNetExpireTime", 3142790753, TIMER, ((0, "NewNetExpireTime", 1476346269),))
+DURATION = Function("MulticastSetTimerDuration", 223095281, TIMER,
+                    ((0, "NewDuration", 4069010149),), optional=(0,))
+STOP = Function("MulticastStopTimer", 3257744030)
+KILL = Function("MulticastKillOrAssist", 2951381711, WAIT_KILL,
+                ((0, "VictimCharacter", 2912315680), (1, "Response", 1483554659)), optional=(1,))
+PROJECTILE = Function("Multicast Fire Projectiles", 2592751992, FIRE_BASE,
+                      ((0, "ProjectileFired", 70747543), (1, "FiringLocation", 3359985314),
+                       (2, "FiringDireciton", 1978525106)))
+FIRED = Function("OnWeaponFired", 3429669685, WEAPON,
+                 ((0, "249", 3835149061), (1, "Translation", 936101465), (2, "Scale3D", 3465372300),
+                  (3, "DamageResponseList", 3486549140)), ((4, "DamageResponseList", 3206886424),),
+                 optional=(3,))
+
+
+def voice(build):
+    """Three witnessed revisions. The two stable Blueprint member names
+    include asset editor identifiers supplied by the declaration."""
+    timeout = 5 if build <= "11.09" else 6
+    priority = 3577416193 if build <= "12.07" else 2146801015
+    seed = 12 if timeout == 5 else 13 if build <= "12.07" else 14
+    return Function("TriggerVOLineToAll", 1677810941, BASE_VOICE, (
+        (0, "Event", 2578340958), (1, "Priority", priority), (2, "ToSelf", 733345932),
+        (3, "ToAllies", 1572189330), (4, "ToEnemies", 58381699), (timeout, "QueueTimeout", 2140361407),
+        (timeout + 2, "AkSwitchArray", 529631908), (seed, "RandomSeed", 421145256),
+    ), (
+        (timeout + 3, "Group_4_2284C73E48C4CFE92376BB9EBCB23D16", 4015796765),
+        (timeout + 4, "State_5_0CB1F7E342A29E59B5B9D880FA5BEB5A", 90970890),
+    ))
+
+
+def layout(leaf, replay_build):
+    """Return the measured lookup group, declared slot count and functions."""
+    build = replay_build.removeprefix(PREFIX)
+    if not replay_build.startswith(PREFIX) or build not in BUILDS:
+        raise WireError("unvalidated_build")
+    if leaf in VOICE:
+        return ANNOUNCER + CNC, 3, {1: voice(build)}
+    if leaf in TIMERS:
+        functions = {0: EXPIRE}
+        if leaf in DURATION_TIMERS:
+            functions[1] = DURATION
+        if leaf in STOP_TIMERS:
+            functions[2] = STOP
+        return TIMER + CNC, 3, functions
+    if leaf in RESETS:
+        return STATE + CNC, 1, {0: RESET}
+    if build in ("12.10", "12.11", "13.00"):
+        raise WireError("unvalidated_build")
+    if leaf in DAMAGE_CLASSES:
+        path = DAMAGE_CLASSES[leaf] + CNC
+        if leaf == HEALTH:
+            return path, 1, {0: LIFE}
+        return path, 3, {2: LIFE} if leaf == PREVENT else DAMAGE
+    if leaf in MAP_CLASSES:
+        if leaf == MAP and build == "12.05":
+            raise WireError("unvalidated_build")
+        path = MAP_CLASSES[leaf] + CNC
+        return (path, 6, MAP_OLD) if build <= "12.04" else (path, 12, MAP_NEW)
+    if leaf in KILL_ASSIST:
+        return KILL_CHILD + CNC, 4, {0: KILL}
+    if leaf in DAGGERS:
+        return FIRE_CLASS + CNC, 1, {0: PROJECTILE}
+    if leaf in HITSCAN:
+        return WEAPON + CNC, 2, {0: FIRED}
+    raise WireError("unvalidated_component")

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import math
 import struct
 
-from wire_bits import Bits, MAX_ELEMENTS, WireError, fastarray_header
+from wire_bits import ExactBits, MAX_ELEMENTS, WireError, fastarray_header
 
 COMPONENT = "/Script/ShooterGame.AresAbilitySystemComponent"
 CNC = COMPONENT + "_ClassNetCache"
@@ -57,18 +57,7 @@ class Schema:
             raise WireError("cnc_slots")
 
 
-class _Reader(Bits):
-    def packed(self):
-        start = self.pos
-        value = super().packed()
-        if self.pos - start != max(1, (value.bit_length() + 6) // 7) * 8:
-            raise WireError("nonminimal_packed")
-        return value
-
-    def finish(self):
-        if self.remaining():
-            raise WireError("residual_bits")
-
+class _Reader(ExactBits):
     def constant(self, width, value):
         if self.read(width) != value:
             raise WireError("unmeasured_value")

@@ -19,8 +19,8 @@ import pyarrow.compute as pc
 from atomic_io import sha256_file as sha, staged_output
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
-from replication_schema import read_declarations
-from wire_bits import WireError, iter_selected, read_parquet, text
+from replication_schema import read_declarations, registries
+from wire_bits import WireError, iter_selected, text
 
 BARE = "AbilitiesAndBuffsComponent"
 SYSTEM = "AresAbilitySystem"
@@ -119,32 +119,6 @@ def attribute_bindings(declared, observed):
                 yield {"population": "fields" if scope is None else "checkpoint_fields",
                        "checkpoint_index": scope, "group_path": ATTRIBUTES,
                        "attribute_name": name, "leaves": leaves}
-
-
-def registries(export, checkpoint):
-    """Final NetGUID paths and unique open classes per stream or snapshot.
-    A missing or ambiguous class never manufactures an actor association."""
-    prefix = "checkpoint_" if checkpoint else ""
-    keys = ["checkpoint_index"] if checkpoint else []
-    guids = defaultdict(dict)
-    actors = defaultdict(dict)
-    table = read_parquet(export / f"{prefix}net_guids.parquet",
-                         columns=[*keys, "net_guid", "path", "outer_net_guid"])
-    for row in table.to_pylist():
-        registry = guids[row.get("checkpoint_index")]
-        guid = row["net_guid"]
-        if guid in registry:
-            raise ValueError("NetGUID repeated in one registry")
-        registry[guid] = (row["path"], row["outer_net_guid"])
-    table = read_parquet(export / f"{prefix}actors.parquet",
-                         columns=[*keys, "actor_net_guid", "event", "class_path"])
-    for row in table.to_pylist():
-        if row["event"] == "open":
-            classes = actors[row.get("checkpoint_index")]
-            guid, name = row["actor_net_guid"], row["class_path"]
-            if classes.setdefault(guid, name) != name:
-                classes[guid] = None
-    return guids, actors
 
 
 def selected_rows(export, stream):

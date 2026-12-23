@@ -6,6 +6,7 @@ Reject an ambiguous scope without borrowing a declaration from another one.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 import pyarrow as pa
@@ -71,3 +72,29 @@ def read_declarations(export, manifest, paths):
                 conflicts.add(i)
             add(i, path, row["handle"], row["rendered_name"], row["compatible_checksum"])
     return {scope: declarations for scope, declarations in scopes.items() if scope not in conflicts}
+
+
+def registries(export, checkpoint):
+    """Final NetGUID paths and unique open classes per stream or snapshot.
+    A missing or ambiguous class never manufactures an actor association."""
+    prefix = "checkpoint_" if checkpoint else ""
+    keys = ["checkpoint_index"] if checkpoint else []
+    guids = defaultdict(dict)
+    actors = defaultdict(dict)
+    table = read_parquet(export / f"{prefix}net_guids.parquet",
+                         columns=[*keys, "net_guid", "path", "outer_net_guid"])
+    for row in table.to_pylist():
+        registry = guids[row.get("checkpoint_index")]
+        guid = row["net_guid"]
+        if guid in registry:
+            raise ValueError("NetGUID repeated in one registry")
+        registry[guid] = (row["path"], row["outer_net_guid"])
+    table = read_parquet(export / f"{prefix}actors.parquet",
+                         columns=[*keys, "actor_net_guid", "event", "class_path"])
+    for row in table.to_pylist():
+        if row["event"] == "open":
+            classes = actors[row.get("checkpoint_index")]
+            guid, name = row["actor_net_guid"], row["class_path"]
+            if classes.setdefault(guid, name) != name:
+                classes[guid] = None
+    return guids, actors

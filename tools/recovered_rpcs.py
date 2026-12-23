@@ -1,0 +1,238 @@
+"""Strict, opt-in reader for single-call ClassNetCache payloads.
+
+Only the outer instance identifies a candidate. Select a measured layout
+before reading any bits. The call must exhaust the raw row and each leaf
+must exhaust its declared interval. Parameter offsets include the outer
+envelope and start at bit zero of the original raw row.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import struct
+
+import rpc_signatures as sig
+from wire_bits import ExactBits, WireError
+
+
+@dataclass(frozen=True)
+class Schema:
+    build: str
+    declarations: dict
+    checkpoint_slots: dict
+
+    @classmethod
+    def read(cls, manifest, checkpoint_slots):
+        """Only the main manifest supplies member names and checksums.
+        Checkpoint groups can corroborate or contradict a slot count."""
+        groups = {}
+        for group in manifest["net_field_export_groups"]:
+            path = group["path"]
+            if path in groups:
+                raise ValueError("repeated group path in main declarations")
+            members = groups[path] = {}
+            for field in group["fields"]:
+                h = field["handle"]
+                if h in members:
+                    raise ValueError("repeated member handle in main declarations")
+                members[h] = (field["name"], field["compatible_checksum"])
+        return cls(manifest["replay_build"], groups, checkpoint_slots)
+
+    def require(self, path, handle, name, checksum):
+        if self.declarations.get(path, {}).get(handle) != (name, checksum):
+            raise WireError("declaration_mismatch")
+
+
+def _members(bits):
+    """One-based increasing handles and a mandatory zero terminator."""
+    fields = {}
+    previous = -1
+    while encoded := bits.packed():
+        handle = encoded - 1
+        if handle <= previous or len(fields) == 8:
+            raise WireError("member_order")
+        previous = handle
+        width = bits.packed()
+        if not width:
+            raise WireError("empty_member")
+        fields[handle] = bits.take(width)
+    return fields
+
+
+def _finite(bits, fmt, width):
+    values = struct.unpack(fmt, bits.take_bytes(width))
+    if not all(math.isfinite(v) for v in values):
+        raise WireError("nonfinite_number")
+    return values
+
+
+def _vector(bits, name):
+    xyz = _finite(bits, "<ddd", 192)
+    length2 = sum(v * v for v in xyz)
+    if name == "249" and length2 > 1.000001:
+        raise WireError("quaternion_norm")
+    if name == "Scale3D" and xyz != (1.0, 1.0, 1.0):
+        raise WireError("unmeasured_scale")
+    if name == "FiringDireciton" and abs(length2 - 1.0) > 0.00001:
+        raise WireError("direction_norm")
+    return list(xyz)
+
+
+def _reference(bits, static):
+    ref = bits.packed()
+    if not ref or ref % 2 != int(static):
+        raise WireError("reference_kind")
+    return ref
+
+
+def _array(bits, name, nested):
+    size = bits.packed()
+    limit = {"WorldLocation": 2, "DamageResponseList": 3, "AkSwitchArray": 1}[name]
+    if not 1 <= size <= limit:
+        raise WireError("array_count")
+    expected = tuple(h for h, _, _ in nested)
+    result = []
+    for i in range(size):
+        if bits.packed() != i + 1:
+            raise WireError("array_index")
+        members = _members(bits)
+        if tuple(members) != expected:
+            raise WireError("array_members")
+        if name == "WorldLocation":
+            value = _vector(members[1], name)
+        elif name == "DamageResponseList":
+            # Explicit null pointers are transmitted. Their count alone
+            # cannot identify a victim or establish the number of hits.
+            value = members[4].packed()
+            if value:
+                raise WireError("unmeasured_damage_response")
+        else:
+            # The two Blueprint switch members are always zero here. Keep
+            # their 32-bit words without assigning a C++ type or an enum.
+            first, second = expected
+            value = {"group_word": members[first].read(32), "state_word": members[second].read(32)}
+            if any(value.values()):
+                raise WireError("unmeasured_switch")
+        for member in members.values():
+            member.finish()
+        result.append(value)
+    if bits.packed():
+        raise WireError("array_terminator")
+    return result
+
+
+def _value(leaf, name, bits, nested, registry):
+    if name in ("NewLife", "NewNetExpireTime", "NewDuration"):
+        number, = _finite(bits, "<f", 32)
+        if number <= 0 or (name == "NewLife" and leaf == sig.ARMOR and number > 50):
+            raise WireError("number_range")
+        return number
+    if name in ("bNewAlive", "bShouldPlayFXC", "ToSelf", "ToAllies", "ToEnemies"):
+        if not bits.read(1):
+            raise WireError("unmeasured_flag")
+        return True
+    if name == "NewDamageOwner":
+        ref = _reference(bits, False)
+        path, outer = registry.get(ref, (None, None))
+        if path != "DamageHandlerComponent" or not outer:
+            raise WireError("damage_handler")
+        return {"net_guid": ref, "outer_net_guid": outer}
+    if name == "VictimCharacter":
+        return _reference(bits, False)
+    if name == "Response":
+        value = bits.read(8)
+        if value:
+            raise WireError("unmeasured_response")
+        return value
+    if name in ("Event", "ProjectileFired"):
+        ref = _reference(bits, True)
+        path, outer = registry.get(ref, (None, None))
+        if name == "Event":
+            if not path or not path.startswith("Play_VO_Announcer_"):
+                raise WireError("static_reference")
+            package = registry.get(outer, (None, None))[0]
+            if not package or package.rsplit("/", 1)[-1] != path:
+                raise WireError("event_package")
+        else:
+            suffix = "_BurstFalloff_C" if leaf == "BurstProjectileFireState" else "_C"
+            if path not in {f"Projectile_Wushu_X_Dagger{i}{suffix}" for i in range(1, 6)}:
+                raise WireError("static_reference")
+        return {"net_guid": ref, "path": path}
+    if name == "Priority":
+        value = bits.read(3)
+        if value != 3:
+            raise WireError("unmeasured_priority")
+        return value
+    if name == "QueueTimeout":
+        number, = _finite(bits, "<d", 64)
+        if number not in (1.0, 5.0):
+            raise WireError("unmeasured_timeout")
+        return number
+    if name == "RandomSeed":
+        return bits.i32()
+    if name in ("ClickedLocation", "FiringLocation", "FiringDireciton", "249", "Translation", "Scale3D"):
+        return _vector(bits, name)
+    if name in ("WorldLocation", "DamageResponseList", "AkSwitchArray"):
+        return _array(bits, name, nested)
+    raise WireError("unsupported_parameter")
+
+
+def _parameters(leaf, bits, function, schema, registry):
+    if function.path is None:
+        bits.finish()
+        return []
+    if bits.read(1):
+        raise WireError("parameter_checksums")
+    fields = _members(bits)
+    bits.finish()
+    expected = function.handles()
+    required = tuple(h for h in expected if h not in function.optional)
+    if tuple(fields) not in (expected, required):
+        raise WireError("parameter_handles")
+    if function == sig.DURATION and not fields and leaf != "ExpandTimer":
+        raise WireError("missing_duration")
+    if function == sig.LIFE and 0 in fields and leaf in (sig.BLOOD, sig.PREVENT):
+        raise WireError("unmeasured_life")
+    parameters = []
+    for h, name, checksum in function.fields:
+        if h not in fields:
+            continue
+        schema.require(function.path, h, name, checksum)
+        if name in ("WorldLocation", "DamageResponseList", "AkSwitchArray"):
+            for entry in function.nested:
+                schema.require(function.path, *entry)
+        field = fields[h]
+        offset, width = field.pos, field.remaining()
+        value = _value(leaf, name, field, function.nested, registry)
+        field.finish()
+        parameters.append({"handle": h, "name": name, "compatible_checksum": checksum,
+                           "bit_offset": offset, "bit_count": width, "value": value})
+    return parameters
+
+
+def decode(leaf, raw, width, schema, registry):
+    """Read a complete call or raise WireError. The caller checks the actor,
+    object name, stream and any additional evidence required by the route."""
+    path, slots, functions = sig.layout(leaf, schema.build)
+    observed = schema.checkpoint_slots.get(path)
+    if observed is not None and observed != {slots}:
+        raise WireError("slot_count_conflict")
+    bits = ExactBits(raw, width)
+    # ClassNetCache clamps a single declared slot to a two-value range.
+    handle = bits.serialize_int(max(slots, 2))
+    function = functions.get(handle)
+    if function is None:
+        raise WireError("unsupported_function")
+    schema.require(path, handle, function.name, function.checksum)
+    body = bits.packed()
+    if body != bits.remaining():
+        raise WireError("call_length")
+    offset = bits.pos
+    parameters = _parameters(leaf, bits, function, schema, registry)
+    return {
+        "declaration_group": path, "slots": slots,
+        "slot_evidence": "checkpoints" if observed else "measured_build",
+        "function_handle": handle, "function": function.name, "function_checksum": function.checksum,
+        "body_bit_offset": offset, "body_bit_count": body, "parameter_group": function.path,
+        "parameters": parameters,
+    }

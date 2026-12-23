@@ -102,6 +102,21 @@ class Bits:
         return value
 
 
+class ExactBits(Bits):
+    """Require minimal IntPacked widths and let callers assert full consumption."""
+
+    def packed(self):
+        start = self.pos
+        value = super().packed()
+        if self.pos - start != max(1, (value.bit_length() + 6) // 7) * 8:
+            raise WireError("nonminimal_packed")
+        return value
+
+    def finish(self):
+        if self.remaining():
+            raise WireError("residual_bits")
+
+
 class ArrayBits(Bits):
     """The reasons the replicated-array readers report."""
 
