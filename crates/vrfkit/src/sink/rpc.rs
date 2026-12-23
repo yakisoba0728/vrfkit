@@ -218,7 +218,7 @@ impl ExportSink<'_> {
         self.stats.rpc_param_walks += 1;
 
         let mut emitted_any = false;
-        // Set only on the three malformed-read breaks below, never on the
+        // Set only on a malformed header or payload below, never on the
         // normal exits (end of stream, alignment bit, zero-handle terminator).
         let mut truncated = false;
         let mut unexplained_suffix = false;
@@ -234,11 +234,11 @@ impl ExportSink<'_> {
                 break;
             }
 
-            let Ok(encoded_handle) = rpc_reader.read_int_packed() else {
+            let Ok(header) = rpc_reader.read_packed_field_header() else {
                 truncated = true;
                 break;
             };
-            if encoded_handle == 0 {
+            let Some((param_handle, payload_bits)) = header else {
                 // "No more parameters": one trailing alignment bit is grammar,
                 // anything more is a suffix this walk cannot explain, counted
                 // (not rejected; see `ExportStats::rpc_suffix_bits_dropped`).
@@ -248,12 +248,6 @@ impl ExportSink<'_> {
                         self.stats.rpc_suffix_bits_dropped.saturating_add(leftover);
                     unexplained_suffix = true;
                 }
-                break;
-            }
-
-            let param_handle = encoded_handle - 1;
-            let Ok(payload_bits) = rpc_reader.read_int_packed() else {
-                truncated = true;
                 break;
             };
 
