@@ -196,6 +196,26 @@ class CallTests(unittest.TestCase):
             with self.assertRaisesRegex(WireError, "unvalidated_build"):
                 read(leaf, call, DAMAGE, build=build)
 
+    def test_timed_response_uses_base_cache_although_the_child_has_the_same_function(self):
+        base = "/Game/Characters/States/StateComponent_WaitForKillOrAssist"
+        parent = base + ".StateComponent_WaitForKillOrAssist_C"
+        child = base + "_Smonk_Child.StateComponent_WaitForKillOrAssist_Smonk_Child_C"
+        name = "MulticastKillOrAssist"
+        decl = {0: (name, 2951381711)}
+        params = parent + ":" + name
+        cache = "_ClassNetCache"
+        groups = {parent + cache: decl, child + cache: decl, params: {0: ("VictimCharacter", 2912315680)}}
+        payload = command(0, 2, body((0, BitWriter().packed(21000))))
+        for leaf, group in [("TimedWaitForKillOrAssistState", parent),
+                            ("WaitForInitialKillOrAssistState", child),
+                            ("FightingState_WaitForKillOrAssist", child)]:
+            z = read(leaf, payload, groups)
+            self.assertEqual((z["declaration_group"], z["parameter_group"]), (group + cache, params))
+            with self.assertRaises(WireError):
+                read(leaf, payload, {k: v for k, v in groups.items() if k != group + cache})
+            with self.assertRaises(WireError):
+                read(leaf, payload, groups, {group + cache: {2}})
+
     def test_kill_response_zero_and_omission_and_projectile_direction(self):
         root = "/Game/Characters/States/"
         state = "StateComponent_WaitForKillOrAssist"

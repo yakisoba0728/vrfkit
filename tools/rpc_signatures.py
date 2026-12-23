@@ -308,6 +308,7 @@ LIGHT_ON = Function("ToggleLightOn", 3904026802)
 _RANDOM = ((0, "RandomInt", 1312762680),)
 AMBIENT = Function("MulticastPlayAmbientAudio", 3961977633,
                    "/Game/Audio/Core/AmbientAudio.AmbientAudio_C", _RANDOM)
+MULTI_POSITION = "/Game/Audio/Core/AmbientAudio_MultiPosition.AmbientAudio_MultiPosition_C"
 BREEZE = Function("PlayAmbientAudio", 3670618462,
                   "/Game/Audio/Aud_Blueprints/Aud_AmbientAudio/Breeze/"
                   "AmbientAudio_Breeze_Def_Pipe.AmbientAudio_Breeze_Def_Pipe_C", _RANDOM)
@@ -334,7 +335,10 @@ def _level_layout(key, build):
         return GYM + CNC, 2, commands
     if key in AUDIO_LEVELS:
         function = BREEZE if AUDIO_LEVELS[key][0] == "Foxtrot_Audio" else AMBIENT
-        return function.declaring_class + CNC, 1, {0: function}
+        # Five allowlisted Bonsai/Canyon instances share the base parameter
+        # group. Their level also declares the MultiPosition ClassNetCache.
+        cache = MULTI_POSITION if key.startswith(("AmbAud_MP_", "AmbAud_MultiP_")) else function.declaring_class
+        return cache + CNC, 1, {0: function}
     if key == "BombDestination2_1":
         return DESTINATION + CNC, 3, {
             1: Function("MulticastActivateBombSiteEffects", 3193933256, DESTINATION,
@@ -419,7 +423,10 @@ def layout(leaf, replay_build):
         path = MAP_CLASSES[leaf] + CNC
         return (path, 6, MAP_OLD) if build <= "12.04" else (path, 12, MAP_NEW)
     if leaf in KILL_ASSIST:
-        return KILL_CHILD + CNC, 4, {0: KILL}
+        # Every first timed call coincides with introduction of the base
+        # cache. Both groups have the same function name, checksum and width.
+        cache = WAIT_KILL if leaf == "TimedWaitForKillOrAssistState" else KILL_CHILD
+        return cache + CNC, 4, {0: KILL}
     if leaf in DAGGERS:
         return FIRE_CLASS + CNC, 1, {0: PROJECTILE}
     if leaf in HITSCAN:

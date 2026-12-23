@@ -38,6 +38,23 @@ def decode(leaf=ACTOR, payload=None, decl=DECL, slots=SLOTS, build=BUILD):
 
 
 class LayoutTests(unittest.TestCase):
+    def test_multiposition_cache_inherits_parameter_declaration_from_core(self):
+        group = "/Game/Audio/Core/AmbientAudio_MultiPosition.AmbientAudio_MultiPosition_C" + CNC
+        decl, slots = {**DECL, group: DECL[CORE + CNC]}, {**SLOTS, group: {1}}
+        for name in ("AmbAud_MP_Bonsai_ASewer_Pipes", "AmbAud_MP_Bonsai_ASewer_Pipes_Rnd1",
+                     "AmbAud_MP_Bonsai_ASewer_Pipes_LNG", "AmbAud_MultiP_Canyon_AtkSideBridge_SplitWorld_Gust",
+                     "AmbAud_MultiP_Canyon_AtkSpawn_SplitWorld_Gusts"):
+            result = decode(name, decl=decl, slots=slots)
+            self.assertEqual(result["declaration_group"], group)
+            self.assertEqual(result["parameter_group"], CORE + ":" + MULTI)
+            with self.assertRaises(WireError):
+                decode(name, decl=DECL, slots=slots)
+            with self.assertRaises(WireError):
+                decode(name, decl=decl, slots={**slots, group: {2}})
+            with self.assertRaises(WireError):
+                decode(name, decl={k: v for k, v in decl.items() if k != CORE + ":" + MULTI}, slots=slots)
+        self.assertEqual(decode(ACTOR, decl=decl, slots=slots)["declaration_group"], CORE + CNC)
+
     def test_static_declarations_and_one_bit_selector(self):
         self.assertEqual(compatible_checksum("RandomInt", "int32"), 1312762680)
         envelope = audio()
