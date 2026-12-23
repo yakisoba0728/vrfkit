@@ -204,6 +204,7 @@ CPP_TYPES = {
     "RotationByte": FieldTypeSpec(("FRotator",), NOT_REPRODUCED),
     "Transform": FieldTypeSpec(("FTransform",), NOT_REPRODUCED),
     "RepMovement": FieldTypeSpec(("FRepMovement",), NOT_REPRODUCED),
+    "StationaryRepMovement": FieldTypeSpec(("FRepMovement",), NOT_REPRODUCED),
     # Parametrised: see `spec_for`.
     "SerializedInt": FieldTypeSpec((), ENUM_CAPABLE),
     "VectorNetQuantize": FieldTypeSpec((), NOT_REPRODUCED),

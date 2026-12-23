@@ -59,6 +59,11 @@ pub enum FieldType {
         rotation: crate::types::RotatorQuantization,
         location: crate::types::VectorQuantization,
     },
+    /// The stationary subset of `FRepMovement` with three absent rotation
+    /// components. Reject even a present zero. Its width is unmeasured.
+    StationaryRepMovement {
+        location: crate::types::VectorQuantization,
+    },
     /// Dynamic arrays and custom decoders -- not decoded, raw_bits suffices.
     Raw,
     /// Explicitly skipped fields (`.Ignore()` in descriptors).
@@ -106,6 +111,8 @@ pub enum DecodeError {
     NonFiniteComponent { context: &'static str },
     #[error("quantized vector scale must be non-zero, got {scale}")]
     InvalidQuantizationScale { scale: u32 },
+    #[error("FRepMovement is outside the measured stationary layout")]
+    UnsupportedStationaryMovement,
     /// Unreal defines no display spelling for a negative instance number.
     #[error("FName instance number must be non-negative, got {number}")]
     InvalidFNameNumber { number: i32 },
@@ -179,6 +186,9 @@ fn dispatch_decode(ft: FieldType, r: &mut BitReader<'_>) -> Result<DecodedValue,
         FieldType::Transform => render(geometry::read_transform(r)?),
         FieldType::RepMovement { rotation, location } => {
             render(geometry::read_rep_movement(r, rotation, location)?)
+        }
+        FieldType::StationaryRepMovement { location } => {
+            render(geometry::read_stationary_rep_movement(r, location)?)
         }
         FieldType::Raw | FieldType::Skip => return Err(DecodeError::RawOrSkip),
     })

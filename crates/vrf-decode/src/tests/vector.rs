@@ -207,6 +207,57 @@ fn rep_movement_location_is_divided_by_the_declared_quantization() {
     assert!(wrong.is_empty(), "{}", wrong.join("; "));
 }
 
+#[test]
+fn stationary_rep_movement_checks_the_whole_window_and_location_divisor() {
+    let mut bits = vec![false; 4];
+    packed_vector(&mut bits, [1540, -821, 320], 12);
+    bits.repeat(false, 3);
+    packed_vector(&mut bits, [0; 3], 1);
+    let ft = FieldType::StationaryRepMovement {
+        location: VectorQuantization::RoundOneDecimal,
+    };
+    let expected = concat!(
+        r#"{"linear_velocity":{"x":0,"y":0,"z":0},"angular_velocity":null,"#,
+        r#""location":{"x":154,"y":-82.1,"z":32},"rotation":{"pitch":0,"yaw":0,"roll":0},"#,
+        r#""simulated_physics_sleep":false,"rep_physics":false,"#,
+        r#""server_frame":null,"server_physics_handle":null}"#
+    );
+    assert_eq!(decode_bits(ft, &bits).unwrap(), str_value(expected));
+    let (raw, n) = bits.finish();
+    for width in 0..n {
+        assert!(decode_field(ft, &raw, width).is_err(), "width {width}");
+    }
+    // Any header flag, the scaled bit, a rotation flag, or any bit of
+    // the ten-bit encoded velocity. Each must change the outcome.
+    for index in (0..4).chain([10]).chain(bits.len() - 13..bits.len()) {
+        let mut changed = bits.clone();
+        changed[index] = !changed[index];
+        assert!(
+            matches!(
+                decode_bits(ft, &changed),
+                Err(DecodeError::UnsupportedStationaryMovement)
+            ),
+            "bit {index}"
+        );
+    }
+    let mut wider = bits[..bits.len() - 10].to_vec();
+    packed_vector(&mut wider, [0; 3], 2);
+    let mut doubles = vec![false; 4];
+    doubles.serialized_int(64, 128).repeat(false, 192 + 3);
+    packed_vector(&mut doubles, [0; 3], 1);
+    for changed in [wider, doubles] {
+        assert!(matches!(
+            decode_bits(ft, &changed),
+            Err(DecodeError::UnsupportedStationaryMovement)
+        ));
+    }
+    bits.bit(false);
+    assert!(matches!(
+        decode_bits(ft, &bits),
+        Err(DecodeError::NotFullyConsumed { remaining: 1 })
+    ));
+}
+
 /// The raw-`f32` fallback (`componentBitCount == 0`, `extraInfo == 0`) can
 /// carry a NaN, which is not a JSON literal: rejected, not rendered. See
 /// docs/OVERLAY_RESOLUTION.md "FRepMovement finiteness is enforced".

@@ -466,6 +466,15 @@
       "evidence": "Declared handle 54 bAIControlled Bool for Pawn_Clay_E_Boomba_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 2,296 rows (2,296 main, 0 checkpoint), exactly 1 bit; true on every row (2,296); the Boom Bot is AI-driven."
     },
     {
+      "group": "/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_AirStrikeMortar.GameObject_Cashew_E_AirStrikeMortar_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementStationary",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11"],
+      "evidence": "Across the 1,073-replay corpus, 1,911 main rows on 5 builds. A separate integer reader and both rotator widths agree on every field. Four clear flags, a scaled integer position, three absent rotation components, scaled one-bit zero velocities and no residue. tools/check_rep_movement_levels.py measures whole units on 1,911 actor spawn joins. The stationary reader refuses a present angle, even an encoded zero. No rotation width or velocity level is inferred."
+    },
+    {
       "group": "/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C",
       "field": "ReplicatedMovement",
       "checksum": 2749104612,
@@ -1316,6 +1325,24 @@
       "location_quantization": "RoundTwoDecimals",
       "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.08", "++Ares-Core+release-11.09", "++Ares-Core+release-11.11", "++Ares-Core+release-12.01", "++Ares-Core+release-12.02", "++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06"],
       "evidence": "tools/check_rep_movement_levels.py over a 123-replay sample: 307 spawn joins on 15 builds, ratio p1-p99 99.9983-100.0021, every join within 0.0504 of its spawn at /100; ShortComponents consumes all 307 rows, ByteComponents fails 167."
+    },
+    {
+      "group": "/Game/Characters/Gumshoe/S0/Ability_4/Zone_Gumshoe_4_Cage.Zone_Gumshoe_4_Cage_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementStationary",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.02", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08"],
+      "evidence": "Across the 1,073-replay corpus, 146 main rows on 7 builds. A separate integer reader and both rotator widths agree on every field. Four clear flags, a scaled integer position, three absent rotation components, scaled one-bit zero velocities and no residue. tools/check_rep_movement_levels.py measures whole units on 146 actor spawn joins. The stationary reader refuses a present angle, even an encoded zero. No rotation width or velocity level is inferred."
+    },
+    {
+      "group": "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementStationary",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Across the 1,073-replay corpus, 8,702 main rows on 13 builds. A separate integer reader and both rotator widths agree on every field. Four clear flags, a scaled integer position, three absent rotation components, scaled one-bit zero velocities and no residue. tools/check_rep_movement_levels.py measures whole units on 8,702 actor spawn joins. The stationary reader refuses a present angle, even an encoded zero. No rotation width or velocity level is inferred."
     },
     {
       "group": "/Game/Characters/Killjoy/S0/Ability_E/Pawn_Killjoy_E_Turret.Pawn_Killjoy_E_Turret_C",

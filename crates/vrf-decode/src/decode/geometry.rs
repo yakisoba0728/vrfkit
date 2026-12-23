@@ -88,6 +88,44 @@ pub(super) fn read_transform(r: &mut BitReader<'_>) -> Result<FTransform, BitErr
     })
 }
 
+/// Iris smoke, Cashew mortar and the older Gumshoe cage have one measured
+/// form. The location level comes from independent spawns. No axis or velocity
+/// sample supplies a rotator width or a velocity level (docs/DATA.md).
+pub(super) fn read_stationary_rep_movement(
+    r: &mut BitReader<'_>,
+    location_quant: VectorQuantization,
+) -> Result<FRepMovement, DecodeError> {
+    // Four clear flags, then a scaled integer vector (header 64 would
+    // select the double fallback). Let the shared reader consume the header.
+    if r.read_bits(4)? != 0 || r.clone().read_serialized_int(128)? <= 64 {
+        return Err(DecodeError::UnsupportedStationaryMovement);
+    }
+    let location = read_quantized_vector(r, location_quant.scale())?;
+    // Check the three rotation *presence* bits, then the scaled one-bit
+    // velocity header and three zero components. No divisor affects a zero.
+    if r.read_bits(3)? != 0 || r.read_serialized_int(128)? != 65 || r.read_bits(3)? != 0 {
+        return Err(DecodeError::UnsupportedStationaryMovement);
+    }
+    Ok(FRepMovement {
+        location,
+        rotation: FRotator {
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
+        },
+        linear_velocity: FVector {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        angular_velocity: None,
+        simulated_physics_sleep: false,
+        rep_physics: false,
+        server_frame: None,
+        server_physics_handle: None,
+    })
+}
+
 pub(super) fn read_rep_movement(
     r: &mut BitReader<'_>,
     rotation_quant: RotatorQuantization,

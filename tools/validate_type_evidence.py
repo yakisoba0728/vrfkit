@@ -265,6 +265,27 @@ def _rep_movement(reader: Bits, rotation_bits: int) -> dict:
     }
 
 
+def _stationary_movement(reader: Bits) -> dict:
+    """The observed width-independent subset, including the exact velocity form."""
+    if reader.bits(4):
+        raise ValueError("stationary movement flags")
+    location = _packed_vector(reader)
+    if not location.get("scaled"):
+        raise ValueError("unmeasured stationary location")
+    if reader.bits(3):
+        raise ValueError("stationary rotation component present")
+    start = reader.remaining()
+    velocity = _packed_vector(reader)
+    if start - reader.remaining() != 10 or velocity != {"scaled": True, "packed": (0, 0, 0)}:
+        raise ValueError("unmeasured stationary velocity")
+    return {
+        "linear_velocity": _unit_scale(velocity), "angular_velocity": None,
+        "location": location, "rotation": (0., 0., 0.),
+        "simulated_physics_sleep": False, "rep_physics": False,
+        "server_frame": None, "server_physics_handle": None,
+    }
+
+
 def _f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
@@ -318,6 +339,7 @@ BIT_LEVEL_TYPES = {
     "VectorNetQuantize100": (_vector_net_quantize100, "value_str"),
     "RepMovementByte": (lambda reader: _rep_movement(reader, 8), "value_str"),
     "RepMovementShort": (lambda reader: _rep_movement(reader, 16), "value_str"),
+    "RepMovementStationary": (_stationary_movement, "value_str"),
 }
 #: Every supported evidence type, and the column its exported value lives in.
 TYPED_COLUMNS = {name: spec[-1] for table in (FIXED, BIT_LEVEL_TYPES) for name, spec in table.items()}

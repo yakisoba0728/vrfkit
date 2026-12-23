@@ -95,6 +95,7 @@ impl DecodeErrorKind {
             DecodeError::UnsignedOverflow { .. }
             | DecodeError::UnsupportedTextHistory { .. }
             | DecodeError::NonFiniteComponent { .. }
+            | DecodeError::UnsupportedStationaryMovement
             | DecodeError::InvalidQuantizationScale { .. }
             | DecodeError::InvalidFNameNumber { .. }
             | DecodeError::ByteArrayLengthCapExceeded { .. } => Self::Rejected,

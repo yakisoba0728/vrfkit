@@ -14,6 +14,8 @@ validate_type_evidence's reader:
 - speed: consecutive rows of one actor, 0 < dt <= 0.2 s, |velocity| >= 200:
   median of (|step| / dt) / |velocity| at the measured level.
 - rotator: rows consumed exactly as byte only / short only / either / neither.
+  A stationary class must also pass its stricter presence-bit and zero-velocity
+  checks. Two successful reads alone do not rule out conflicting angles.
 
 A class the overlay types (`table.rs`, `scoped_types.rs`) must measure clean
 at its declared level, with no row only the other rotator width consumes and
@@ -62,13 +64,18 @@ def declared_types(src: Path = SRC) -> dict[str, tuple[str, str] | str]:
             (g, t) for n, g, _c, t in scoped if n == FIELD]:
         m = re.search(r"RotatorQuantization::(\w+), location: VectorQuantization::(\w+)",
                       field_type)
-        declared[group] = m.group(1, 2) if m else field_type.removeprefix("FieldType::")
+        stationary = re.search(r"StationaryRepMovement \{ location: VectorQuantization::(\w+) \}", field_type)
+        if stationary:
+            declared[group] = ("Stationary", stationary.group(1))
+        else:
+            declared[group] = m.group(1, 2) if m else field_type.removeprefix("FieldType::")
     return declared
 
 
 class ClassStats:
     def __init__(self):
         self.rows = self.typed = 0
+        self.stationary = 0
         self.rotator = Counter()
         self.checksums, self.builds, self.join_builds = Counter(), set(), set()
         self.joins = []  # (packed, spawn) on scaled rows
@@ -92,7 +99,7 @@ def decode(raw: bytes | None, bits: int):
     return value["location"], value["linear_velocity"], width
 
 
-def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter) -> int:
+def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, stationary: set[str]) -> int:
     build = json.loads((export / "manifest.json").read_text(encoding="utf-8")).get(
         "replay_build", "?")
     actors = read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)
@@ -113,6 +120,13 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter) -
         s.builds.add(build)
         decoded = decode(raw, bits)
         s.rotator[decoded[2] if decoded else "neither"] += 1
+        if group in stationary:
+            try:
+                decode_exact(raw, bits, "RepMovementStationary")
+            except ValueError:
+                pass  # verdict requires a successful read for every row
+            else:
+                s.stationary += 1
         if decoded is None:
             continue
         location, velocity, _width = decoded
@@ -170,8 +184,10 @@ def verdict(declared, m: dict, s: ClassStats) -> tuple[str, bool]:
         level = m["level"] if m["clean"] else "not clean"
         return f"{state}, {level}, rotator {m['width'] or 'inconsistent'}", False
     rotator, level = declared
-    other = next(n for k, n in WIDTHS.items() if k != rotator)
-    if s.rotator[other] or s.rotator["neither"]:
+    if rotator == "Stationary":
+        if s.stationary != s.rows or s.rotator["either"] != s.rows:
+            return "FAILED: not every row matches the stationary layout", True
+    elif s.rotator[WIDTHS[rotator]] + s.rotator["either"] != s.rows:
         return f"FAILED: {rotator} does not consume every row", True
     if s.typed < s.rows:
         return f"FAILED: {s.rows - s.typed} of {s.rows} rows have no typed value", True
@@ -201,9 +217,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
     declared = declared_types()
+    stationary = {g for g, t in declared.items() if isinstance(t, tuple) and t[0] == "Stationary"}
     stats: dict[str, ClassStats] = {}
     unjoined = Counter()
-    rows = sum(read_export(export, stats, unjoined) for export in exports)
+    rows = sum(read_export(export, stats, unjoined, stationary) for export in exports)
     builds = set().union(*(s.builds for s in stats.values())) if stats else set()
     print(f"exports {len(exports)}, builds {len(builds)}, {FIELD} rows {rows:,}, "
           f"classes {len(stats)}")
