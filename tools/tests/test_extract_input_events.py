@@ -419,6 +419,15 @@ class CliTests(EventsFixture):
         self.assertEqual(len(document["events"]), 3)
         self.assertIs(document["include_events"], True)
 
+    def test_cli_preserves_the_all_events_document_across_batches(self):
+        self.write([row for i in range(127) for row in call(1000 + i, i + 1, 256, seq_event(i))])
+        expected = events.build(self.export, include_events=True)
+        self.assertEqual([row["sequence"] for row in expected["events"]], list(range(127)))
+        out = self.root / "input_events.json"
+        code, _, err = run_cli(events.main, "--export", self.export, "--out", out, "--include-events")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.read_bytes(), (json.dumps(expected) + "\n").encode())
+
     def test_a_missing_manifest_fails_loudly(self):
         self.write(self.rows())
         (self.export / "manifest.json").unlink()

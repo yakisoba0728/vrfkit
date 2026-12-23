@@ -78,6 +78,15 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual([r["values"] for r in doc["records"]],
                          [{"EffectID": -1, "CausingActor": 0}, {"EffectID": -1}])
 
+    def test_cli_preserves_the_record_indices_and_document_across_batches(self):
+        rows = [dict(row, packet_id=packet) for packet in range(1, 74) for row in self.wire_blind()]
+        expected = self.export(rows)
+        self.assertEqual([r["observation_index"] for r in expected["records"]], list(range(73)))
+        out = self.root / "effects.json"
+        code, _, err = run_cli(effects.main, "--export", self.root, "--out", out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.read_bytes(), (json.dumps(expected, indent=2) + "\n").encode())
+
     def test_legacy_or_unavailable_wire_evidence_is_unknown(self):
         effect, actor, parent = self.wire_blind()
         for doc in (self.export([effect, actor, parent], legacy=True),

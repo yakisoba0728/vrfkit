@@ -1153,7 +1153,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1049 Rust tests (Windows), 1048 Rust tests (non-Windows), and 1865 Python tests.
+1049 Rust tests (Windows), 1048 Rust tests (non-Windows), and 1868 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

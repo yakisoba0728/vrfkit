@@ -1,7 +1,7 @@
 import collections, contextlib, copy, io, json, struct, unittest
 import pyarrow as pa, pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, run_cli
 import extract_healing_observations as tool
 from wire_fixtures import (
     CHECKPOINT_FIELD_SCHEMA as CHECKPOINT_SCHEMA,
@@ -139,6 +139,23 @@ class Tests(TempDirTestCase):
             p / "net_guids.parquet",
         )
         return p
+
+    def test_cli_orders_and_counts_main_and_checkpoint_rows_across_batches(self):
+        rows = [dict(row, packet_id=packet) for packet in range(40, 0, -1) for row in fixture(1.5)]
+        p = self.make(rows, checkpoint=rows[:27])
+        expected = tool.extract(p)
+        self.assertEqual(expected["counts"]["amount_validated"], 40)
+        self.assertEqual(expected["counts"]["amount_invalid"], 0)
+        self.assertEqual(expected["counts"]["checkpoint_selected_rows"], 27)
+        self.assertEqual(expected["summaries"]["validated_observations"], 40)
+        self.assertEqual(expected["summaries"]["serialized_heal_amount_sum_by_section_path"],
+                         {"HealthDamageSection": 60.0})
+        self.assertEqual([x["identity"]["packet_id"] for x in expected["observations"]],
+                         list(range(1, 41)))
+        path = p / "result.json"
+        code, _, err = run_cli(tool.main, "--export", p, "--out", path)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(path.read_bytes(), (json.dumps(expected, sort_keys=True, indent=2) + "\n").encode())
 
     def test_signed_zero_missing_causer_keeps_valid_amount_and_edges(self):
         p = self.make(fixture(causer=False))

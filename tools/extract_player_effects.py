@@ -65,7 +65,7 @@ def blind_coverage(parent: dict, children: list[dict]) -> str:
     return "verified"
 
 
-def build(export_dir: Path) -> dict:
+def build(export_dir: Path, *, array=list) -> dict:
     manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
     bodies = load_player_bodies(export_dir, manifest)
     players = bodies.subjects
@@ -91,7 +91,7 @@ def build(export_dir: Path) -> dict:
         source, separator, member = name.partition(".")
         return RPC_KINDS.get(source) if separator else None, source, member
 
-    records = []
+    records = array()
     pending = pending_key = None
     tally = Counter()
     coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown"), 0)
@@ -198,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         return [json.dumps(totals, sort_keys=True)]
 
     return run_json_cli(__doc__, build, summary,
-                        argv, sources=[Path(__file__)], indent=2, allow_nan=False)
+                        argv, sources=[Path(__file__)], spool_arrays=True,
+                        indent=2, allow_nan=False)
 
 
 if __name__ == "__main__":

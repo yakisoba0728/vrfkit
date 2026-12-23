@@ -124,7 +124,7 @@ def _mask(batch):
     return text_mask(batch, "field_name", lambda names: pc.starts_with(names, RPC))
 
 
-def build(export: Path, include_events: bool = False) -> dict:
+def build(export: Path, include_events: bool = False, *, array=list) -> dict:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
 
@@ -136,7 +136,7 @@ def build(export: Path, include_events: bool = False) -> dict:
                                    "sequence": {"events": 0, "first": None, "last": None, "min": None,
                                                 "max": None, "repeats": 0, "steps_of_one": 0,
                                                 "jumps_up": 0, "decreases": 0}})
-    events = []
+    events = array() if include_events else None
     open_call, last_packet = None, -1
 
     def finish(call):
@@ -149,7 +149,7 @@ def build(export: Path, include_events: bool = False) -> dict:
             return
         if not call["has_player_id"]:
             counts["input events without a PlayerID"] += 1
-        _event(call, data, pid, counts, subtypes, players, events if include_events else None)
+        _event(call, data, pid, counts, subtypes, players, events)
 
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
                                 batch_size=16384, as_tuple=True):
@@ -308,7 +308,7 @@ def main(argv=None) -> int:
     extra.add_argument("--include-events", action="store_true")
     options, rest = extra.parse_known_args(sys.argv[1:] if argv is None else argv)
     return run_json_cli(__doc__, functools.partial(build, include_events=options.include_events),
-                        summarize, rest, sources=[Path(__file__)])
+                        summarize, rest, sources=[Path(__file__)], spool_arrays=options.include_events)
 
 
 if __name__ == "__main__":

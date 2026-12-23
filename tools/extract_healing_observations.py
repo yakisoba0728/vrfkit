@@ -408,12 +408,11 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
     }
 
 
-def extract(export):
+def extract(export, *, array=list):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     declared, outer_handle = declarations(manifest)
-    section_declarations = None
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects
     paths = load_net_guids(export, "path")
@@ -463,7 +462,7 @@ def extract(export):
         else:
             last_key = None
             last_selected_ordinal = o
-    cp = []
+    cp = array()
     for o, r in iter_selected_fields(
         export / "checkpoint_fields.parquet", False, CHECKPOINT_FIELD_COLS
     ):
@@ -477,29 +476,18 @@ def extract(export):
             record["schema_status"] = "foreign_or_invalid"
             record["schema_error"] = str(e)
         cp.append(record)
-    if groups:
-        section_declarations = sections.declarations(manifest, (ROUTE,))
-        # Each ordinal identifies one main-stream row. Many heals repeat
-        # the same evidence in their histories and current reference edges.
-        reference_cache = {}
+    section_declarations = sections.declarations(manifest, (ROUTE,)) if groups else None
+    # Each ordinal identifies one main-stream row. Many heals repeat
+    # the same evidence in their histories and current reference edges.
+    reference_cache = {}
 
-        def evidence(ordinal, row):
-            if ordinal not in reference_cache:
-                reference_cache[ordinal] = _reference_row(ordinal, row)
-            return reference_cache[ordinal]
+    def evidence(ordinal, row):
+        if ordinal not in reference_cache:
+            reference_cache[ordinal] = _reference_row(ordinal, row)
+        return reference_cache[ordinal]
 
-        observations = [
-            parse_observation(k, groups.pop(k), paths, actors, refs, players, segments[k],
-                              section_declarations, evidence=evidence)
-            for k in sorted(groups)
-        ]
-    else:
-        observations = []
-    valid = [
-        x
-        for x in observations
-        if x["amount"]["status"] == "validated" and not x["ambiguity_reasons"]
-    ]
+    observations = array()
+    valid_count = amount_validated = ambiguous_groups = 0
     # Zeros included: an "invalid" edge leaves the amount validated, so only
     # this tally brings it to the summary.
     edge_status = {
@@ -508,14 +496,22 @@ def extract(export):
     }
     source_status = dict.fromkeys(SOURCE_STATUSES, 0)
     recipient_status = dict.fromkeys(LIFECYCLE_STATUSES, 0)
-    for x in observations:
+    by_section = collections.Counter()
+    by_recipient = collections.Counter()
+    for key in sorted(groups):
+        x = parse_observation(key, groups.pop(key), paths, actors, refs, players, segments[key],
+                              section_declarations, evidence=evidence)
+        observations.append(x)
         for k, tally in edge_status.items():
             tally[x["source_corroboration"][k]["status"]] += 1
         source_status[x["source_corroboration"]["status"]] += 1
         recipient_status[x["recipient_corroboration"]["lifecycle_status"]] += 1
-    by_section = collections.Counter()
-    by_recipient = collections.Counter()
-    for x in valid:
+        validated = x["amount"]["status"] == "validated"
+        amount_validated += validated
+        ambiguous_groups += bool(x["ambiguity_reasons"])
+        if not validated or x["ambiguity_reasons"]:
+            continue
+        valid_count += 1
         for s in x["amount"]["sections"]:
             by_section[s["changed_component_path"] or "<unresolved>"] += s["delta_life"]
             by_recipient[str(x["identity"]["actor_net_guid"])] += s["delta_life"]
@@ -539,7 +535,7 @@ def extract(export):
         "checkpoint_observations": cp,
         "summaries": {
             "population": "main validated unambiguous serialized HealTaken/DeltaLife observations; no effective-HP or player-credit semantics",
-            "validated_observations": len(valid),
+            "validated_observations": valid_count,
             "serialized_heal_amount_sum_by_recipient_actor_net_guid": dict(
                 by_recipient
             ),
@@ -549,13 +545,9 @@ def extract(export):
             "main_coordinate_groups": len(observations),
             "main_selected_rows": selected,
             "checkpoint_selected_rows": len(cp),
-            "amount_validated": sum(
-                x["amount"]["status"] == "validated" for x in observations
-            ),
-            "amount_invalid": sum(
-                x["amount"]["status"] != "validated" for x in observations
-            ),
-            "ambiguous_groups": sum(bool(x["ambiguity_reasons"]) for x in observations),
+            "amount_validated": amount_validated,
+            "amount_invalid": len(observations) - amount_validated,
+            "ambiguous_groups": ambiguous_groups,
             "source_edge_status": edge_status,
             "source_status": source_status,
             "recipient_lifecycle_status": recipient_status,
@@ -570,7 +562,7 @@ def summary(d, out):
 
 
 def main(argv=None):
-    return run_json_cli(__doc__, extract, summary, argv, sources=SOURCES,
+    return run_json_cli(__doc__, extract, summary, argv, sources=SOURCES, spool_arrays=True,
                         indent=2, sort_keys=True, allow_nan=False)
 
 
