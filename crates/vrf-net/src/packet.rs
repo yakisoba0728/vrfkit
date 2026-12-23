@@ -154,18 +154,14 @@ impl RawPacketReader {
                 result.channel_limit_count += 1;
             }
 
-            if header.payload_bit_count as u64 > reader.bits_remaining() {
+            let Ok(payload) = reader.sub_reader(header.payload_bit_count as u64) else {
                 result.is_malformed = true;
                 return result;
-            }
+            };
 
             if TRACK_PARTIALS && !header.has_channel_limit_error {
                 self.track_partial_bunch(&mut header, &mut result.partial_error_count);
             }
-
-            let payload = reader
-                .sub_reader(header.payload_bit_count as u64)
-                .expect("bounds already checked");
 
             callback(&mut header, payload);
             result.bunch_count += 1;

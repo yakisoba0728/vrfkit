@@ -286,6 +286,7 @@ fn decode_component_data_stream<const RAW: bool>(
     Ok(())
 }
 
+#[inline]
 fn read_component_header(
     reader: &mut BitReader<'_>,
     expected: u8,
@@ -298,6 +299,7 @@ fn read_component_header(
     Ok(())
 }
 
+#[inline]
 fn require_component_end(
     reader: &BitReader<'_>,
     component: &'static str,

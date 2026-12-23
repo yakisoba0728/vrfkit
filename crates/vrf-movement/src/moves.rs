@@ -91,9 +91,10 @@ fn parse_single_move<const RAW: bool>(
 
     let has_optional = reader.read_bit()?;
     if has_optional {
-        let optional_byte = reader.read_u8()?;
         if RAW {
-            wire.optional_byte = Some(optional_byte);
+            wire.optional_byte = Some(reader.read_u8()?);
+        } else {
+            reader.skip_bits(8)?;
         }
     }
 
@@ -109,9 +110,10 @@ fn parse_single_move<const RAW: bool>(
     let pitch = f64::from(raw_pitch) * ANGLE_SCALE;
 
     let [vel_x, vel_y, vel_z] = if move_type_flag {
-        let variant1_flag = reader.read_bit()?;
         if RAW {
-            wire.variant1_flag = Some(variant1_flag);
+            wire.variant1_flag = Some(reader.read_bit()?);
+        } else {
+            reader.skip_bits(1)?;
         }
         reader.read_quantized_vector(10)?
     } else {

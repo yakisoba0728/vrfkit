@@ -49,6 +49,7 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+mod format;
 mod ftext;
 mod types;
 

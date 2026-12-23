@@ -22,9 +22,80 @@ pub fn for_each_replay_path_key(path: &str, mut visit: impl FnMut(&str)) {
 /// [`for_each_replay_path_key`] until `probe` accepts a key, returning what it
 /// gave back; aliases past the hit are never built.
 pub fn find_replay_path_key<T>(path: &str, mut probe: impl FnMut(&str) -> Option<T>) -> Option<T> {
-    probe(path)
-        .or_else(|| default_object_alias(path).and_then(|alias| probe(&alias)))
-        .or_else(|| core_alias(path).and_then(|alias| probe(&alias)))
+    if let Some(hit) = probe(path) {
+        return Some(hit);
+    }
+    if let Some(hit) = probe_default_object_alias(path, &mut probe) {
+        return Some(hit);
+    }
+    probe_core_alias(path, &mut probe)
+}
+
+/// Probe the `Default__` alias without allocating when it is already a slice of
+/// `path` or fits in a stack buffer.
+fn probe_default_object_alias<T>(
+    path: &str,
+    probe: &mut impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    if let Some(rest) = path.strip_prefix(DEFAULT_OBJECT_PREFIX) {
+        return probe(rest);
+    }
+    if has_path_separator(path) {
+        return None;
+    }
+    let total = DEFAULT_OBJECT_PREFIX.len() + path.len();
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        buf[..DEFAULT_OBJECT_PREFIX.len()].copy_from_slice(DEFAULT_OBJECT_PREFIX.as_bytes());
+        buf[DEFAULT_OBJECT_PREFIX.len()..total].copy_from_slice(path.as_bytes());
+        if let Ok(alias) = core::str::from_utf8(&buf[..total]) {
+            return probe(alias);
+        }
+    }
+    let mut prefixed = String::with_capacity(total);
+    prefixed.push_str(DEFAULT_OBJECT_PREFIX);
+    prefixed.push_str(path);
+    probe(&prefixed)
+}
+
+/// Probe the `/_Core/` alias without allocating when it fits in a stack buffer.
+fn probe_core_alias<T>(path: &str, probe: &mut impl FnMut(&str) -> Option<T>) -> Option<T> {
+    if let Some(idx) = path.find(CORE_SEGMENT) {
+        let total = path.len() - CORE_SEGMENT.len() + 1;
+        if total <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..idx].copy_from_slice(&path.as_bytes()[..idx]);
+            buf[idx] = b'/';
+            let tail = &path.as_bytes()[idx + CORE_SEGMENT.len()..];
+            buf[idx + 1..total].copy_from_slice(tail);
+            if let Ok(alias) = core::str::from_utf8(&buf[..total]) {
+                return probe(alias);
+            }
+        }
+        let mut alias = String::with_capacity(total);
+        alias.push_str(&path[..idx]);
+        alias.push('/');
+        alias.push_str(&path[idx + CORE_SEGMENT.len()..]);
+        return probe(&alias);
+    }
+    if let Some(rest) = path.strip_prefix(CHARACTERS_ROOT) {
+        let total = CHARACTERS_ROOT.len() + 6 + rest.len();
+        if total <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..CHARACTERS_ROOT.len()].copy_from_slice(CHARACTERS_ROOT.as_bytes());
+            buf[CHARACTERS_ROOT.len()..CHARACTERS_ROOT.len() + 6].copy_from_slice(b"_Core/");
+            buf[CHARACTERS_ROOT.len() + 6..total].copy_from_slice(rest.as_bytes());
+            if let Ok(alias) = core::str::from_utf8(&buf[..total]) {
+                return probe(alias);
+            }
+        }
+        let mut alias = String::with_capacity(total);
+        alias.push_str(CHARACTERS_ROOT);
+        alias.push_str("_Core/");
+        alias.push_str(rest);
+        return probe(&alias);
+    }
+    None
 }
 
 /// Like [`find_replay_path_key`], but each base key is followed by its
@@ -67,40 +138,6 @@ pub fn find_class_net_cache_key<T>(
 #[inline]
 pub fn has_path_separator(name: &str) -> bool {
     name.bytes().any(|b| matches!(b, b'/' | b'.' | b':'))
-}
-
-/// Toggle the `Default__` prefix: strip it, or add it to a bare leaf.
-fn default_object_alias(path: &str) -> Option<String> {
-    if let Some(rest) = path.strip_prefix(DEFAULT_OBJECT_PREFIX) {
-        return Some(rest.to_owned());
-    }
-    if !has_path_separator(path) {
-        let mut prefixed = String::with_capacity(DEFAULT_OBJECT_PREFIX.len() + path.len());
-        prefixed.push_str(DEFAULT_OBJECT_PREFIX);
-        prefixed.push_str(path);
-        return Some(prefixed);
-    }
-    None
-}
-
-/// Replace the first `/_Core/` with `/`, or insert `_Core/` after
-/// `/Game/Characters/`.
-fn core_alias(path: &str) -> Option<String> {
-    if let Some(idx) = path.find(CORE_SEGMENT) {
-        let mut alias = String::with_capacity(path.len());
-        alias.push_str(&path[..idx]);
-        alias.push('/');
-        alias.push_str(&path[idx + CORE_SEGMENT.len()..]);
-        return Some(alias);
-    }
-    if let Some(rest) = path.strip_prefix(CHARACTERS_ROOT) {
-        let mut alias = String::with_capacity(CHARACTERS_ROOT.len() + 6 + rest.len());
-        alias.push_str(CHARACTERS_ROOT);
-        alias.push_str("_Core/");
-        alias.push_str(rest);
-        return Some(alias);
-    }
-    None
 }
 
 #[cfg(test)]

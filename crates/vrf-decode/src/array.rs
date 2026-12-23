@@ -19,8 +19,6 @@
 
 mod schema;
 
-use std::fmt::Write as _;
-
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 
@@ -432,7 +430,9 @@ impl Sink for StructSink<'_, '_> {
         stats: &mut ArrayDecodeStats,
     ) -> bool {
         let prefix_len = self.path.len();
-        let _ = write!(self.path, "[{index}]");
+        self.path.push('[');
+        crate::format::push_u32(&mut self.path, index);
+        self.path.push(']');
         let closed = walk_fields(reader, self, stats);
         self.path.truncate(prefix_len);
         closed
@@ -530,7 +530,8 @@ fn push_label(
     match declared.or_else(|| schema.and_then(|s| s.field_name(handle))) {
         Some(name) => path.push_str(name),
         None => {
-            let _ = write!(path, "_h{handle}");
+            path.push_str("_h");
+            crate::format::push_u32(path, handle);
         }
     }
 }

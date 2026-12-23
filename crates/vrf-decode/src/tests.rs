@@ -4,6 +4,7 @@
 
 #[cfg(feature = "overlay")]
 mod blueprint_fields;
+mod format;
 #[cfg(feature = "overlay")]
 mod overlay;
 mod scalar;
