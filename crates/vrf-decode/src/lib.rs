@@ -31,6 +31,7 @@
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
+//! | `input_event` | Opt-in input capture variant decoder |
 //!
 //! # Feature flags
 //!
@@ -59,6 +60,8 @@ pub mod cnc;
 pub mod fastarray;
 
 pub mod gameplay_effects;
+
+pub mod input_event;
 
 #[cfg(feature = "array")]
 mod array;

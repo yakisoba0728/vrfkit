@@ -1,0 +1,239 @@
+"""Independently written input and inventory fixtures. All IDs are synthetic."""
+import json
+import struct
+import unittest
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+import extract_input_actions as tool
+import extract_input_events as legacy
+from input_event import decode
+import inventory_slots as slots
+from wire_bits import WireError
+from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row, packed
+
+BUILD = "++Ares-Core+release-13.11"
+STATE = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+
+
+def window(tag, bits, trailer=0):
+    body = BitWriter().write(tag, 4).extend(bits)
+    data, n = body.to_bytes()
+    return packed(n) + data + bytes([trailer])
+
+
+def timed(code, pressed, seconds):
+    f = struct.pack("<f", seconds)
+    return window(0, BitWriter().write(pressed, 1).write(code, 4).raw(f, 32))
+
+
+def select(slot, index=0):
+    return window(1, BitWriter().write(1, 1).write(slot, 7).write(index, 3))
+
+
+def item(tag, guid, trailer=0):
+    return window(tag, BitWriter().packed(guid), trailer)
+
+
+def read(raw):
+    return decode(raw, len(raw) * 8)
+
+
+class PayloadTests(unittest.TestCase):
+    def test_sequence_steps_are_button_changes_at_the_same_time(self):
+        words = []
+        for code in range(15):
+            raw = timed(code, False, 12.75)
+            n, tag, flag, _, combined = legacy.decode_window(raw, 64)
+            self.assertEqual((n, tag, flag), (41, 0, 0))
+            words.append(combined)
+            result = read(raw)
+            self.assertEqual(result["code"], code)
+            self.assertEqual(result["movement_time_seconds"], 12.75)
+            self.assertFalse(result["pressed"])
+        self.assertEqual(words, list(range(words[0], words[0] + 15)))
+        self.assertEqual(result["button_hint"], "crouch")
+        self.assertEqual(read(timed(0, True, -1.0))["movement_time_seconds"], -1.0)
+        self.assertIsNone(read(timed(4, False, 1.5))["button_hint"])
+
+    def test_item_reference_consumes_the_legacy_fifth_bit(self):
+        for tag, guid in ((4, 0), (4, 666), (4, 24000), (8, 666), (8, 24000)):
+            raw = item(tag, guid)
+            self.assertEqual(legacy.decode_window(raw, len(raw) * 8)[2], int(guid > 127))
+            self.assertEqual(read(raw)["item_net_guid"], guid)
+        self.assertTrue(read(item(4, 0, 1))["trailer"])
+        self.assertFalse(read(item(4, 666))["trailer"])
+
+    def test_slot_jump_and_interaction(self):
+        self.assertEqual(read(select(13, 3)), dict(kind="slot_button", tag=1, bit_length=15,
+                                                  pressed=True, slot=13, item_index=3))
+        for state in (0, 1):
+            self.assertEqual(read(window(3, BitWriter().write(state, 2)))["pressed"], bool(state))
+            for code in (1, 254):
+                result = read(window(10, BitWriter().write(code, 8).write(state, 1)))
+                self.assertEqual((result["code"], result["pressed"]), (code, bool(state)))
+        self.assertFalse(read(window(10, BitWriter().write(255, 9)))["pressed"])
+
+    def test_bad_length_tag_timing_reference_and_variant_fail_closed(self):
+        for raw in (b"", b"\x83\0\0", window(2, BitWriter().write(0, 2)),
+                    window(3, BitWriter().write(2, 2)), window(3, BitWriter().write(1, 1)),
+                    window(10, BitWriter().write(511, 9)), window(10, BitWriter().write(0, 9)),
+                    timed(0, True, -0.5), timed(0, True, float("nan")), timed(15, False, 3.0),
+                    item(4, 667), item(4, 200, 2), item(8, 0), item(8, 666, 1),
+                    window(4, BitWriter().write(1, 8).write(0, 8)),
+                    window(4, BitWriter().packed(666).write(0, 8)),
+                    select(16), select(13, 5), select(0, 1)):
+            with self.subTest(length=len(raw)), self.assertRaises(WireError):
+                read(raw)
+
+    def test_prefix_padding_and_short_windows_are_rejected(self):
+        for raw in (timed(0, True, 22.75), select(0), window(3, BitWriter().write(1, 2)),
+                    item(4, 888, 1), item(8, 34000), window(10, BitWriter().write(510, 9))):
+            width = len(raw) * 8
+            read(raw)
+            for n in range(width):
+                with self.assertRaises(WireError):
+                    decode(raw[:(n + 7) // 8], n)
+            for bit in [0, *range(8 + (raw[0] >> 1), width - 8)]:
+                bad = bytearray(raw)
+                bad[bit // 8] ^= 1 << (bit % 8)
+                with self.assertRaises(WireError):
+                    read(bytes(bad))
+            with self.assertRaises(WireError):
+                read(raw + b"\0")
+
+
+def row(group, name, handle, checksum, raw, actor=20, obj=None, typed=None):
+    return field_row(time_ms=100, packet_id=10, channel_index=3, actor_net_guid=actor,
+                     object_net_guid=obj, group_path=group, field_name=name, handle=handle,
+                     compatible_checksum=checksum, bit_count=len(raw) * 8, raw_bits=raw, value_i64=typed)
+
+
+def call(raw, pid=256):
+    return [
+        row(tool.CONTROLLER, legacy.PLAYER_ID, 0, 2396673102, struct.pack("<i", pid), typed=pid),
+        row(tool.CONTROLLER, legacy.EVENT_DATA, 0, 2690731358, raw),
+    ]
+
+
+def state(actor=72, pawn=802):
+    return [row(STATE, "PlayerId", 14, 2396673102, struct.pack("<i", 256), actor),
+            row(STATE, "SpawnedCharacter", 198, 1413303948, packed(pawn), actor, typed=pawn)]
+
+
+def generate(root, rows, build=BUILD, checksum=2690731358):
+    export = root / "source"
+    export.mkdir()
+    args = [dict(handle=0, name="PlayerID", compatible_checksum=2396673102),
+            dict(handle=1, name="InputEventData", compatible_checksum=checksum)]
+    rpc = [dict(handle=0, name=legacy.RPC, compatible_checksum=1158893449)]
+    groups = [dict(path=tool.CONTROLLER, fields=rpc), dict(path=tool.ARGUMENTS, fields=args)]
+    (export / "manifest.json").write_text(json.dumps(dict(replay_build=build, net_field_export_groups=groups)),
+                                          encoding="utf-8")
+    pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), export / "fields.parquet")
+    actors = [dict(event="open", actor_net_guid=666, class_path="ExampleItem"),
+              dict(event="open", actor_net_guid=256, class_path="Unrelated")]
+    pq.write_table(pa.Table.from_pylist(actors), export / "actors.parquet")
+    return export
+
+
+def actions(out):
+    return [json.loads(line) for line in (out / "actions.ndjson").read_text().splitlines()]
+
+
+class ExtractionTests(TempDirTestCase):
+    def test_same_packet_and_repeated_item_references_stay_distinct(self):
+        root = self.tmp()
+        pair = call(item(8, 666))
+        rows = [*state(), *pair, *pair, *call(timed(6, True, 1.0))]
+        src = generate(root, rows)
+        out = root / "result"
+        doc = tool.extract(src, out)
+        self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
+        self.assertEqual(doc["counts"]["resolved_characters"], 3)
+        self.assertEqual(doc["tags"]["8"], 2)
+        first, second, third = actions(out)
+        self.assertEqual(first["input"]["item_class"], "ExampleItem")
+        self.assertEqual(first["input"], second["input"])
+        self.assertEqual([r["data_parameter"]["physical_row_ordinal"] for r in actions(out)], [3, 5, 7])
+        self.assertEqual(third["input"]["button_hint"], "drop")
+        self.assertEqual(third["association"], dict(status="mapped", state_net_guid=72,
+                         character_net_guid=802, state_id_row_ordinal=0, spawn_row_ordinal=1))
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            tool.extract(src, out)
+
+    def test_associations_use_only_preceding_unambiguous_states(self):
+        root = self.tmp()
+        pair = call(select(0))
+        rows = [*pair, *state(), *pair, state(pawn=0)[1], *pair, state(pawn=804)[1], *pair,
+                *state(actor=74), *pair]
+        doc = tool.extract(generate(root, rows), root / "result")
+        self.assertEqual(doc["counts"]["unresolved_characters"], 3)
+        self.assertEqual([r["association"]["status"] for r in actions(root / "result")],
+                         ["unknown_player_id", "mapped", "cleared", "mapped", "ambiguous_player_id"])
+        self.assertEqual(actions(root / "result")[3]["association"]["character_net_guid"], 804)
+
+    def test_damaged_state_and_inventory_do_not_reuse_previous_values(self):
+        root = self.tmp()
+        binding = row(slots.INVENTORY, "ItemSlots", 2, 3092365079, packed(900), 802, 810)
+        value = row(slots.SINGLE, "Contents", 0, 914122246, packed(666), 802, 900)
+        pair = call(select(0))
+        rows = [*state(), binding, value, *pair, dict(value, value_i64=668), *pair,
+                value, dict(binding, compatible_checksum=1), *pair,
+                dict(state()[1], raw_bits=None), *pair]
+        result = tool.extract(generate(root, rows), root / "result")
+        self.assertEqual(result["counts"]["invalid_state_rows"], 1)
+        self.assertEqual(result["counts"]["invalid_inventory_rows"], 2)
+        r = actions(root / "result")
+        self.assertEqual(r[0]["slot_observation"]["item_class"], "ExampleItem")
+        self.assertEqual(r[1]["slot_observation"]["status"], "unknown_contents")
+        self.assertEqual(r[2]["slot_observation"]["status"], "unknown_slot")
+        self.assertIsNone(r[3]["slot_observation"])
+
+    def test_multi_item_selection_uses_the_observed_slot_and_index(self):
+        root = self.tmp()
+        binding = row(slots.INVENTORY, "ItemSlots", 15, 1245407178, packed(900), 802, 810)
+        raw = packed(2, 1, 3, 16, 660, 0, 2, 3, 16, 666, 0, 0)
+        value = row(slots.MULTI, "MultiContents", 1, 3216223256, raw, 802, 900)
+        rows = [*state(), binding, value, *call(select(13, 1)), *call(select(13, 2))]
+        tool.extract(generate(root, rows), root / "result")
+        first, second = actions(root / "result")
+        self.assertEqual(first["slot_observation"]["item_net_guid"], 666)
+        self.assertEqual(second["slot_observation"]["status"], "index_unavailable")
+
+    def test_invalid_build_declaration_and_metadata_keep_raw_windows(self):
+        raw = item(8, 666)
+        for change, options, reason in [
+                ({}, {"build": "++Ares-Core+release-99.99"}, "unvalidated_build"),
+                ({}, {"build": "++Ares-Core+release-12.10"}, "unvalidated_variant"),
+                ({}, {"checksum": 0}, "rpc_declaration"),
+                ({"handle": 2}, {}, "route_identity"),
+                ({"compatible_checksum": 0}, {}, "route_identity"),
+                ({"bit_count": len(raw) * 8 - 1}, {}, "input_width")]:
+            root = self.tmp()
+            p, d = call(raw)
+            src = generate(root, [p, dict(d, **change)], **options)
+            out = root / "result"
+            status, stdout, _ = run_cli(tool.main, "--export-dir", src, "--out-dir", out, prog="actions")
+            self.assertEqual((status, json.loads(stdout.splitlines()[0])["rejected"]), (1, 1))
+            (record,) = actions(out)
+            self.assertEqual(record["status"], reason)
+            self.assertIsNone(record["input"])
+            self.assertEqual(bytes.fromhex(record["data_parameter"]["raw_bits_hex"]), raw)
+
+    def test_intervening_rows_and_coordinate_changes_break_pairs(self):
+        root = self.tmp()
+        p, d = call(timed(1, False, 2.0))
+        gap = dict(p, field_name="Unrelated")
+        rows = [p, gap, d, p, dict(d, packet_id=11), dict(p, object_net_guid=99), d,
+                dict(p, value_i64=99), d, *call(select(1))]
+        doc = tool.extract(generate(root, rows), root / "result")
+        self.assertEqual(doc["rejection_reasons"], {"missing_player_id": 3, "missing_data": 3,
+                                                   "player_id_disagreement": 1})
+        self.assertEqual(doc["counts"]["parameter_rows"], 10)
+        self.assertEqual(doc["counts"]["decoded"], 1)
+        records = actions(root / "result")
+        self.assertEqual(sum(r["player_parameter"] is not None for r in records), 5)
+        self.assertEqual(sum(r["data_parameter"] is not None for r in records), 5)

@@ -1,0 +1,287 @@
+"""Read measured replay input variants and their preceding state observations.
+
+Write one actions.ndjson record per controller call with the original
+parameter windows, source coordinates and decode status. Only consecutive
+PlayerID and InputEventData rows from the same call are paired. A state
+association never establishes that an action succeeded or a player earned
+credit. See docs/INPUT_EVENTS.md for the measured scope.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import sys
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from atomic_io import sha256_file as sha, staged_output
+from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
+from input_event import decode
+from inventory_slots import InventoryState, SLOT_FIELDS, reference
+from wire_bits import Bits, WireError, iter_selected, read_parquet, text
+
+CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
+ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
+ID_CHECKSUM, DATA_CHECKSUM = 2396673102, 2690731358
+DECLARATIONS = {
+    (CONTROLLER, 0): (RPC, 1158893449),
+    (ARGUMENTS, 0): ("PlayerID", ID_CHECKSUM),
+    (ARGUMENTS, 1): ("InputEventData", DATA_CHECKSUM),
+}
+STATES = {
+    "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
+    "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
+    "Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C",
+}
+BUILDS = frozenset(f"++Ares-Core+release-{s}" for s in (
+    "12.08", "12.09", "12.10", "12.11", "13.00", "13.01", "13.02", "13.04",
+    "13.05", "13.06", "13.08", "13.09", "13.10", "13.11", "china-13.11"))
+NO_RELINQUISH = frozenset(f"++Ares-Core+release-{s}" for s in ("12.10", "12.11", "13.00"))
+INPUTS = ("manifest.json", "fields.parquet", "actors.parquet")
+COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
+COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
+COUNTERS = ("parameter_rows", "calls", "decoded", "rejected", "state_rows", "invalid_state_rows",
+            "inventory_rows", "invalid_inventory_rows", "resolved_characters", "unresolved_characters",
+            "item_references", "unresolved_item_classes", "negative_one_times", "slot_lookups")
+
+
+def _declared(manifest):
+    seen = set()
+    for group in manifest["net_field_export_groups"]:
+        if group["path"] not in (CONTROLLER, ARGUMENTS):
+            continue
+        for field in group["fields"]:
+            key = (group["path"], field["handle"])
+            if key in DECLARATIONS:
+                if (field["name"], field["compatible_checksum"]) != DECLARATIONS[key]:
+                    return False
+                seen.add(key)
+    return seen == DECLARATIONS.keys()
+
+
+def _classes(export):
+    classes = {}
+    actors = read_parquet(export / "actors.parquet", columns=["event", "actor_net_guid", "class_path"])
+    for row in actors.to_pylist():
+        if row["event"] == "open":
+            guid, path = row["actor_net_guid"], row["class_path"]
+            if classes.setdefault(guid, path) != path:
+                classes[guid] = None
+    return classes
+
+
+def _id(row):
+    bits = Bits(row["raw_bits"], row["bit_count"])
+    if bits.remaining() != 32 or row["compatible_checksum"] != ID_CHECKSUM:
+        raise WireError("player_id_identity")
+    value = bits.i32()
+    if row["value_i64"] is not None and value != row["value_i64"]:
+        raise WireError("player_id_disagreement")
+    return value
+
+
+class Characters:
+    """PlayerId on the state actor, then its preceding SpawnedCharacter.
+    Ambiguous state IDs and missing/cleared references remain unresolved."""
+
+    def __init__(self):
+        self.states = defaultdict(dict)
+        self.ids = {}
+        self.characters = {}
+
+    def observe(self, ordinal, row):
+        actor = row["actor_net_guid"]
+        if row["field_name"] == "PlayerId":
+            if actor in self.ids:
+                del self.states[self.ids.pop(actor)][actor]
+            if row["handle"] != 14:
+                raise WireError("state_id_handle")
+            pid = _id(row)
+            self.ids[actor] = pid
+            self.states[pid][actor] = ordinal
+        else:
+            self.characters.pop(actor, None)
+            if row["handle"] != 198 or row["compatible_checksum"] != 1413303948:
+                raise WireError("spawn_identity")
+            pawn = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            self.characters[actor] = (ordinal, pawn)
+
+    def lookup(self, pid):
+        states = self.states.get(pid)
+        if not states:
+            return {"status": "unknown_player_id"}
+        if len(states) != 1:
+            return {"status": "ambiguous_player_id"}
+        (actor, ordinal), = states.items()
+        entry = {"state_net_guid": actor, "state_id_row_ordinal": ordinal}
+        spawn = self.characters.get(actor)
+        if spawn is None:
+            return {**entry, "status": "no_character_observed"}
+        ordinal, pawn = spawn
+        return {**entry, "status": "mapped" if pawn else "cleared", "character_net_guid": pawn,
+                "spawn_row_ordinal": ordinal}
+
+
+def _window(pair):
+    if pair is None:
+        return None
+    ordinal, row = pair
+    raw = row["raw_bits"]
+    return {"physical_row_ordinal": ordinal, "handle": row["handle"],
+            "compatible_checksum": row["compatible_checksum"], "bit_count": row["bit_count"],
+            "raw_bits_hex": raw.hex() if raw is not None else None}
+
+
+def _record(player, data, build, declared, characters, inventory, classes):
+    first = (player or data)[1]
+    event = {"identity": {key: first[key] for key in COORDINATES},
+             "player_parameter": _window(player), "data_parameter": _window(data),
+             "player_id": None, "association": None, "input": None, "slot_observation": None}
+    try:
+        if player is None or data is None:
+            raise WireError("missing_player_id" if player is None else "missing_data")
+        if build not in BUILDS:
+            raise WireError("unvalidated_build")
+        if not declared:
+            raise WireError("rpc_declaration")
+        p, d = player[1], data[1]
+        if (p["group_path"] != CONTROLLER or p["handle"] != 0 or d["handle"] != 0
+                or d["compatible_checksum"] != DATA_CHECKSUM):
+            raise WireError("route_identity")
+        pid = _id(p)
+        value = decode(d["raw_bits"], d["bit_count"])
+        if value["tag"] == 8 and build in NO_RELINQUISH:
+            raise WireError("unvalidated_variant")
+        association = characters.lookup(pid)
+        if value["tag"] in (4, 8):
+            ref = value["item_net_guid"]
+            value["item_class"] = classes.get(ref) if ref else None
+        if value["tag"] == 1 and association["status"] == "mapped":
+            slot = inventory.lookup(association["character_net_guid"], value["slot"], value["item_index"])
+            slot["item_class"] = classes.get(slot.get("item_net_guid")) if slot.get("item_net_guid") else None
+            event["slot_observation"] = slot
+        event.update(status="decoded", player_id=pid, association=association, input=value)
+    except WireError as error:
+        event["status"] = str(error)
+    return event
+
+
+def _observations(export, build, declared, counts, reasons):
+    names = pa.array([PLAYER_ID, EVENT_DATA, "PlayerId", "SpawnedCharacter", *sorted(n for _, n in SLOT_FIELDS)])
+
+    def mask(batch):
+        return pc.is_in(text(batch, "field_name"), value_set=names)
+
+    characters = Characters()
+    inventory = InventoryState()
+    classes = _classes(export)
+
+    def record(player, data):
+        return _record(player, data, build, declared, characters, inventory, classes)
+
+    pending = None
+    for ordinal, row in iter_selected(export / "fields.parquet", COLUMNS, mask):
+        group, name = row["group_path"], row["field_name"]
+        if pending is not None:
+            number, previous = pending
+            if (name == EVENT_DATA and number + 1 == ordinal
+                    and all(previous[k] == row[k] for k in COORDINATES)):
+                counts["parameter_rows"] += 1
+                yield record(pending, (ordinal, row))
+                pending = None
+                continue
+            yield record(pending, None)
+            pending = None
+        if name in (PLAYER_ID, EVENT_DATA):
+            counts["parameter_rows"] += 1
+            if name == PLAYER_ID:
+                pending = (ordinal, row)
+            else:
+                yield record(None, (ordinal, row))
+        elif build in BUILDS:
+            if group in STATES and name in ("PlayerId", "SpawnedCharacter"):
+                target, kind = characters, "state"
+            elif (group, name) in SLOT_FIELDS:
+                target, kind = inventory, "inventory"
+            else:
+                continue
+            counts[f"{kind}_rows"] += 1
+            try:
+                if kind == "state":
+                    target.observe(ordinal, row)
+                else:
+                    target.observe(ordinal, row, build)
+            except WireError as error:
+                counts[f"invalid_{kind}_rows"] += 1
+                reasons[str(error)] += 1
+    if pending is not None:
+        yield record(pending, None)
+
+
+def write(export, stage):
+    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    build, declared = manifest["replay_build"], _declared(manifest)
+    counts = Counter(dict.fromkeys(COUNTERS, 0))
+    tags = Counter(dict.fromkeys(("0", "1", "3", "4", "8", "10"), 0))
+    reasons, state_errors, associations, slots, buttons = (Counter() for _ in range(5))
+    out = stage / "actions.ndjson"
+    with out.open("w", encoding="utf-8", newline="\n") as handle:
+        for record in _observations(export, build, declared, counts, state_errors):
+            counts["calls"] += 1
+            handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            value = record["input"]
+            if value is None:
+                counts["rejected"] += 1
+                reasons[record["status"]] += 1
+                continue
+            counts["decoded"] += 1
+            tags[str(value["tag"])] += 1
+            status = record["association"]["status"]
+            associations[status] += 1
+            counts["resolved_characters" if status == "mapped" else "unresolved_characters"] += 1
+            if value["tag"] == 0:
+                buttons[f"{value['code']}:{int(value['pressed'])}"] += 1
+                counts["negative_one_times"] += value["movement_time_seconds"] == -1.0
+            if value.get("item_net_guid"):
+                counts["item_references"] += 1
+                counts["unresolved_item_classes"] += value["item_class"] is None
+            if record["slot_observation"] is not None:
+                slots[record["slot_observation"]["status"]] += 1
+                counts["slot_lookups"] += 1
+    return {
+        "schema_version": 1, "replay_build": build, "rpc_declared": declared,
+        "counts": dict(counts), "tags": tags, "timed_button_code_state": buttons,
+        "associations": associations, "slot_observations": slots,
+        "rejection_reasons": reasons, "association_errors": state_errors,
+        "actions_sha256": sha(out),
+        "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
+            "extract_input_actions.py", "extract_input_events.py", "input_event.py",
+            "inventory_slots.py", "wire_bits.py")},
+        "scope": "Main-stream captures and preceding state observations. No completed-action counts.",
+    }
+
+
+def extract(export: Path, out: Path):
+    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".input-actions-")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        receipt = extract(args.export_dir, args.out_dir)
+    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
+        print(f"input-actions: {error}", file=sys.stderr)
+        return 1
+    for key in ("counts", "tags", "rejection_reasons", "association_errors"):
+        print(json.dumps(receipt[key], sort_keys=True))
+    return int(bool(receipt["rejection_reasons"] or receipt["association_errors"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

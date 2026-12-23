@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Derive input_events.json from an export: what the replay controller's
-`ClientReplayReceiveInputEventProcessingCapture` RPC carries, measured and not
-interpreted.
+"""Derive the original input_events.json framing report from an export.
+
+For input variants, timestamps, item references and state associations see
+extract_input_actions.py. This tool keeps the version-one bit slices, names
+and counters for reproducibility. In particular its fifth-bit "flag" is a
+packed-reference continuation bit on tags 4 and 8, and part of an interaction
+code on tag 10.
 
 Each invocation has two parameters, `PlayerID` (a 32-bit integer) and
-`InputEventData` (an opaque window). They are paired by invocation (the rows of
+`InputEventData` (a bit window). They are paired by invocation (the rows of
 one actor, object, channel, packet and time; a parameter that repeats opens a
 new invocation).
 `PlayerID` is a small player index (256..265 on the three
@@ -20,16 +24,9 @@ of which are a subtype tag and the fifth a flag; every bit after that is
 `payload`, kept as the integer it spells (LSB first). A window that breaks this
 is counted by reason and kept with null framing, never decoded on a guess.
 
-Only one subtype has a known shape. Tag 0 always has `n == 41`, so its payload
-starts with a 36-bit field, reported as `sequence`; the bits above it are zero
-on every measured row, and a row where they are not is counted. The field is not
-a strict counter: between consecutive tag 0 events of one PlayerID it steps by
-one in 13,176 of 26,122 cases on a 13.11 export, and otherwise repeats (39),
-jumps up (12,634) or falls (263). Those four tallies are in `counts` and per
-player, so a consumer can see what the field does without trusting a name. For
-every other tag nothing but the numbers is reported: the tag, the flag, the bit
-length and the payload values. No tag is named after a key or an action,
-because nothing on the wire says which it is.
+For tag 0 the old 36-bit `sequence` slice combines a four-bit button code
+and an f32 movement clock. Its historical step, jump, repeat and decrease
+tallies describe that concatenation. See docs/INPUT_EVENTS.md.
 
 By default the document holds distributions and per-player counts only.
 `--include-events` adds every event (a 13.11 export has 71,628).
@@ -53,7 +50,7 @@ from wire_bits import Bits, InputError, WireError, iter_selected, text
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
 PLAYER_ID, EVENT_DATA = f"{RPC}.PlayerID", f"{RPC}.InputEventData"
-#: The subtype whose payload holds a counter, and the bit length it always has.
+#: The legacy tag-0 slice combines the code and movement clock.
 SEQUENCE_TAG, SEQUENCE_BITS, SEQUENCE_WIDTH = 0, 41, 36
 TAG_BITS, FLAG_BITS = 4, 1
 #: Distinct payload values kept per subtype before new ones are only counted.
