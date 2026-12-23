@@ -201,7 +201,10 @@ impl<T> Drop for WriterThread<T> {
     fn drop(&mut self) {
         // Close the producer side and join: a detached thread could still be
         // writing into a staging directory the caller removes or publishes.
+        // Release pending buffers first, as `finish` does.
         self.tx = None;
+        self.batch = Vec::new();
+        self.recycled = None;
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

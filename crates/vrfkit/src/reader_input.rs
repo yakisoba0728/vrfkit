@@ -331,7 +331,8 @@ impl FileChunks {
     }
 
     /// Read the `size`-byte body the last header declared into `buf`, which
-    /// is emptied first and reused. Only bodies that are buffered are bounded:
+    /// is resized and reused without zeroing initialized bytes. Only bodies
+    /// that are buffered are bounded:
     /// a skipped one is seeked over and costs no memory, which keeps the
     /// errors of a walk identical to the slice path's. The bound and the
     /// reservation are checked before any byte is read, so a crafted header

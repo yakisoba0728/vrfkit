@@ -2422,7 +2422,7 @@ mod tests {
         ] {
             let mut rig = Rig::default();
             let mut sink = rig.sink();
-            sink.current_group_path = Arc::from(path);
+            sink.set_current_group_path(Arc::from(path));
             sink.current_actor_guid = 42;
             sink.record_player_identity(Some("Subject"), Some("uuid-here"), None);
             for &(name, guid) in &writes {

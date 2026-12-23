@@ -521,9 +521,10 @@ impl ExportSink<'_> {
                 == len;
         let prior_errors = self.stats.array_leaf_decode_errors;
         let mut paths: HashSet<&str> = HashSet::new();
-        let mut decoded = Vec::with_capacity(flattened.len());
         let mut failed = !complete;
+        let mut decoded = Vec::new();
         if !failed {
+            decoded.reserve(flattened.len());
             for field in &flattened {
                 let Some(&(.., kind)) = members.iter().find(|&&(handle, widths, suffix, _)| {
                     field.handle == handle
