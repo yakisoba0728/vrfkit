@@ -248,7 +248,7 @@ All branches are `++Ares-Core+release-<build>`. Adding a build is one
   ([schema limits](docs/SCHEMA_LIMITS.md)).
 - **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
   the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1019 Rust tests (Windows)** / **1018 Rust tests (non-Windows)** plus
+- **1020 Rust tests (Windows)** / **1019 Rust tests (non-Windows)** plus
   a layered validation suite (framing / bytes / decode errors / semantics).
 
 ## Output
@@ -285,8 +285,8 @@ API changes: the [migration notes](docs/RUST_API.md#migrating-from-082-to-090);
 everything else: the [changelog](CHANGELOG.md).
 
 **Test suites.** Fresh local `cargo +1.86.0 test --workspace --locked` passes all
-**1018 Rust tests (non-Windows)**, with zero failures or ignored tests. The
-Windows suite contains **1019 Rust tests (Windows)**. The full Python suite has
+**1019 Rust tests (non-Windows)**, with zero failures or ignored tests. The
+Windows suite contains **1020 Rust tests (Windows)**. The full Python suite has
 **1779 Python tests**. The documentation guard measures the executing platform's
 suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
 validation, checkpoint export and independent value checks for each supported
