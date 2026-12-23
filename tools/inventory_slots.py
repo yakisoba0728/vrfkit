@@ -44,24 +44,29 @@ def reference(raw, width, typed=None):
     return guid
 
 
-def _array(raw, width, handles):
+def _array(raw, width, handles, previous_count=0):
     try:
         count, elements, leaves = parse_array(raw, width, set(handles))
     except InputError as exc:
         raise WireError("inventory_array") from exc
-    if count > 127 or count != elements or [(i, h) for i, h, _, _ in leaves] != [
-            (i, h) for i in range(count) for h in handles]:
+    # A MultiContents update may send a contiguous suffix after the
+    # previous array. Never invent missing elements or fill a gap.
+    prefix = count - elements
+    if (count > 127 or (prefix and (not elements or prefix != previous_count))
+            or [(i, h) for i, h, _, _ in leaves] != [
+                (i, h) for i in range(prefix, count) for h in handles]):
         raise WireError("inventory_members")
     # Each observed array count, index, handle, width and terminator takes
     # exactly one IntPacked byte. An overlong header must not be accepted.
     if width != 16 + 16 * elements + sum(16 + w for _, _, w, _ in leaves):
         raise WireError("inventory_framing")
-    return [(data, w) for _, _, w, data in leaves]
+    return prefix, [(data, w) for _, _, w, data in leaves]
 
 
-def multi_contents(raw, width):
-    """A complete MultiContents array, with the zero-length form preserved."""
-    return [reference(data, n) for data, n in _array(raw, width, (2,))]
+def multi_contents(raw, width, previous_count=0):
+    """Count of preceding entries to retain and newly observed references."""
+    prefix, leaves = _array(raw, width, (2,), previous_count)
+    return prefix, [reference(data, n) for data, n in leaves]
 
 
 def slot_modifiers(row, build):
@@ -75,7 +80,7 @@ def slot_modifiers(row, build):
         raise WireError("modifier_identity")
     legacy = build in LEGACY
     handles = (h + 1,) if legacy else (h + 1, h + 2)
-    leaves = _array(row["raw_bits"], row["bit_count"], handles)
+    _, leaves = _array(row["raw_bits"], row["bit_count"], handles)
     if len(leaves) != 2 * len(handles):
         raise WireError("modifier_count")
     if legacy:
@@ -92,8 +97,8 @@ def slot_modifiers(row, build):
     return [{"target_slot": target, "added_compatibility": added} for target, added in pairs]
 
 
-def slot_value(row, build):
-    """Return (index, slot object) for ItemSlots, or the item list for contents."""
+def slot_value(row, build, previous_count=0):
+    """Return (index, slot object) or (retained prefix length, new items)."""
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     h, checksum = row["handle"], row["compatible_checksum"]
@@ -105,9 +110,9 @@ def slot_value(row, build):
             raise WireError("slot_identity")
         return index, reference(raw, width, row["value_i64"])
     if (group, name, h, checksum) == (SINGLE, "Contents", 0, 914122246):
-        return [reference(raw, width, row["value_i64"])]
+        return 0, [reference(raw, width, row["value_i64"])]
     if (group, name, h, checksum) == (MULTI, "MultiContents", 1, 3216223256):
-        return multi_contents(raw, width)
+        return multi_contents(raw, width, previous_count)
     raise WireError("contents_identity")
 
 
@@ -128,8 +133,10 @@ class InventoryState:
             self.slots[key] = (ordinal, obj, slot)
         else:
             key = actor, obj
-            self.items.pop(key, None)
-            self.items[key] = (ordinal, slot_value(row, build))
+            _, group, previous = self.items.pop(key, (None, None, []))
+            prefix, values = slot_value(row, build, len(previous) if group == MULTI else 0)
+            items = previous[:prefix] + [(ordinal, value) for value in values]
+            self.items[key] = (ordinal, row["group_path"], items)
 
     def lookup(self, actor, index, item_index):
         slot = self.slots.get((actor, index))
@@ -141,9 +148,9 @@ class InventoryState:
         contents = self.items.get((actor, slot_guid)) if slot_guid else None
         if contents is None:
             return {**entry, "status": "unknown_contents"}
-        ordinal, items = contents
+        ordinal, _, items = contents
         entry["contents_row_ordinal"] = ordinal
         if item_index >= len(items):
             return {**entry, "status": "index_unavailable"}
-        guid = items[item_index]
+        entry["contents_row_ordinal"], guid = items[item_index]
         return {**entry, "status": "observed" if guid else "empty", "item_net_guid": guid}

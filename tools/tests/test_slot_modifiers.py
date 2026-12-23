@@ -176,4 +176,4 @@ class SlotTests(TempDirTestCase):
                     packed(1, 1, 3, 16, 8, 0, 0, 0), packed(1, 0), b"\x01\0\0"):
             with self.assertRaises(WireError):
                 slots.multi_contents(raw, len(raw) * 8)
-        self.assertEqual(slots.multi_contents(packed(0, 0), 16), [])
+        self.assertEqual(slots.multi_contents(packed(0, 0), 16), (0, []))

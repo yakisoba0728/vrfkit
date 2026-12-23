@@ -203,6 +203,30 @@ class ExtractionTests(TempDirTestCase):
         self.assertEqual(first["slot_observation"]["item_net_guid"], 666)
         self.assertEqual(second["slot_observation"]["status"], "index_unavailable")
 
+    def test_sparse_appends_preserve_item_origins_and_require_a_complete_prefix(self):
+        root = self.tmp()
+        binding = row(slots.INVENTORY, "ItemSlots", 15, 1245407178, packed(900), 802, 810)
+
+        def change(n, *refs):
+            raw = packed(n)
+            for i, guid in enumerate(refs, n - len(refs)):
+                raw += packed(i + 1, 3, 16, guid, 0)
+            return row(slots.MULTI, "MultiContents", 1, 3216223256, raw + packed(0), 802, 900)
+
+        primary, secondary = call(select(13)), call(select(13, 1))
+        rows = [*state(), binding, change(1, 660), change(2, 666), *primary, *secondary,
+                change(0), *primary, change(2, 666), *secondary, change(1, 668), *primary,
+                change(3, 670), *primary]
+        result = tool.extract(generate(root, rows), root / "out")
+        a, b, empty, missing, reset, gap = [r["slot_observation"] for r in actions(root / "out")]
+        self.assertEqual(result["association_errors"], {"inventory_members": 2})
+        self.assertEqual((a["item_net_guid"], a["contents_row_ordinal"]), (660, 3))
+        self.assertEqual((b["item_net_guid"], b["contents_row_ordinal"]), (666, 4))
+        self.assertEqual(empty["status"], "index_unavailable")
+        self.assertEqual(missing["status"], "unknown_contents")
+        self.assertEqual(reset["item_net_guid"], 668)
+        self.assertEqual(gap["status"], "unknown_contents")
+
     def test_invalid_build_declaration_and_metadata_keep_raw_windows(self):
         raw = item(8, 666)
         for change, options, reason in [
