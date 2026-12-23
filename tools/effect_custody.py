@@ -13,6 +13,7 @@ from reload_evidence import Equipment, ORDER, _prior
 
 BOMB = "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C"
 GUNS = "/Game/Equippables/Guns/"
+MELEE = "/Game/Equippables/Melee/"
 HALO = "Gameplay.HasBomb"
 
 
@@ -23,7 +24,7 @@ class Custody:
         self.bombs = {i for i, row in self.actors.opens.items() if row["class_path"] == BOMB}
         self.gear.items.update(self.bombs)
         self.gear.items.update(i for i, row in self.actors.opens.items()
-                               if (row["class_path"] or "").startswith(GUNS))
+                               if (row["class_path"] or "").startswith((GUNS, MELEE)))
         self.haloes = defaultdict(list)
 
     def observe(self, i, row):
@@ -48,7 +49,7 @@ class Custody:
                 role + "_equipment_row_ordinal": ORDER(held) if held and held["value"] == item else None}
 
     def transfer(self, link, timeline):
-        """Look for the same gun under a later owner. Never relabel the stop."""
+        """Look for the same weapon under a later owner. Never relabel the stop."""
         stop = link["observation"]
         if (link["basis"] != "different_manager" or stop["function"] != STOP
                 or stop["checkpoint_index"] is not None):
@@ -59,10 +60,16 @@ class Custody:
             return None
         context = play["context_net_guid"]
         label, item = self.gear.decoder.registry.get(context, (None, None))
-        if not context or context & 1 or label != "IdleState" or not item or item & 1:
+        if not context or context & 1 or not item or item & 1:
             return None
         opened = self.actors.at(item, play)
-        if not opened or not opened["class_path"].startswith(GUNS):
+        if not opened:
+            return None
+        weapon = opened["class_path"]
+        gun = label == "IdleState" and weapon.startswith(GUNS)
+        melee = (label == "FirstAttackIdle" and weapon.startswith(MELEE)
+                 and play["container_path"].startswith("FXC_Melee_"))
+        if not (gun or melee):
             return None
         before = self._endpoint(play, item, "play")
         after = self._endpoint(stop, item, "stop")

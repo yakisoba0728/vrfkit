@@ -62,6 +62,22 @@ def link(h, *, context=66, path=INSPECT, ident=87, stop=24, broken=False, hold=T
 
 
 class InspectionTests(unittest.TestCase):
+    def test_melee_has_its_own_idle_state_and_two_explicit_owner_writes(self):
+        item = "/Game/Equippables/Melee/Test/Test.Test_C"
+        path = "FXC_Melee_Test_InspectState_C"
+        reg = {k: v for k, v in REG.items() if k != 68} | {66: ("FirstAttackIdle", 60)}
+        h = history(weapon=item, registry=reg)
+        record = link(h, weapon=item, path=path)
+        self.assertEqual(record["item_class"], item)
+        self.assertEqual(record["stop_owner_row_ordinal"], 60)
+        self.assertEqual(record["play_equipment_row_ordinal"], 21)
+        self.assertEqual(record["stop_equipment_row_ordinal"], 70)
+        self.assertIsNone(link(history(weapon=item, registry=reg), weapon=item, path=path, holder=0))
+        self.assertIsNone(link(history(weapon=item), weapon=item, path=path))
+        self.assertIsNone(link(history(registry=reg), path=path))
+        self.assertIsNone(link(history(weapon=item, registry=reg), weapon=item))
+        self.assertIsNone(link(history(weapon=item, registry=reg), weapon=item, path=path, context=64))
+
     def test_one_item_two_owners_no_inferred_lifetime(self):
         item = link(history())
         self.assertEqual(item["item_net_guid"], 60)
