@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from test_combat_actors import BUILD, declarations, records, read, row
 from test_combat_compare import report
 from wire_bits import WireError

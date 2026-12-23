@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from test_combat_history import observe
 import combat_history as history
 import combat_compare as compare

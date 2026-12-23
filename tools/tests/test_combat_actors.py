@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from movement_evidence import Actors
 from test_check_unique_ids import ONE, TWO, account
 from test_combat_reports import actor

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from test_combat_reports import decode, fixture
 from combat_reports import Patch, Write
 import combat_history as history

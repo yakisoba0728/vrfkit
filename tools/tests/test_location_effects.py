@@ -7,6 +7,7 @@ import math
 import struct
 import unittest
 
+import support  # Puts tools/ on sys.path.
 import location_effects as loc
 from movement_evidence import Actors
 from wire_bits import WireError
