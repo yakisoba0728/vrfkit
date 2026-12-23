@@ -181,6 +181,30 @@ class CastTests(AbilityFixture):
         self.assertEqual(len(cast["effects"][0]["affected_targets"]), 1)
         self.assertEqual(cast["last_seen_ms"], 900)
 
+    def test_empty_target_delta_with_a_zero_trailer_still_truncates_both_arrays(self):
+        for size in (1, 2, 3):
+            bits, width = array([(0, [(18, 24, bytes([2 * size, 0, 0]))])])
+            rows = [*self.full_cast(), *target_rows(100, 1, COMP_1, 0, 0, 2, 10, 3.0),
+                    *effect_rows(100, 1, COMP_1, 0, effect=1),
+                    window(500, 2, COMP_1, [(0, [(13, width, bits)])])]
+            result = self.build(rows)
+            self.assertEqual(result["counts"]["array windows that did not parse"], 0)
+            self.assertEqual(result["counts"]["AffectedTargetsArray windows with a zero trailer"], 1)
+            (effect,) = result["casts"][0]["effects"]
+            self.assertEqual([t["value"] for t in effect["affected_targets"]], [1.0, 1.0, 3.0][:size])
+
+    def test_zero_trailer_requires_the_nested_empty_shape_and_exact_width(self):
+        for malformed in (bytes([2, 0, 2]), bytes([2, 0, 1]), bytes([2, 0, 0, 0]),
+                          bytes([2, 2, 0, 0, 0]), bytes([3, 0, 0, 0])):
+            bits, width = array([(0, [(18, len(malformed) * 8, malformed)])])
+            rows = [*self.full_cast(), window(500, 2, COMP_1, [(0, [(13, width, bits)])])]
+            result = self.build(rows)
+            self.assertEqual(result["counts"]["array windows that did not parse"], 1)
+            self.assertEqual(result["counts"]["AffectedTargetsArray windows with a zero trailer"], 0)
+            self.assertEqual(len(result["casts"][0]["effects"][0]["affected_targets"]), 2)
+        rows = [*self.full_cast(), window(500, 2, COMP_1, [(0, [(13, 24, bytes([2, 0, 0]))])])]
+        self.assertEqual(self.build(rows)["counts"]["array windows that did not parse"], 1)
+
     def test_a_cleared_array_does_not_erase_casts_already_seen(self):
         rows = [*self.full_cast(100, 1), window(900, 2, COMP_1, [])]
         document = self.build(rows)

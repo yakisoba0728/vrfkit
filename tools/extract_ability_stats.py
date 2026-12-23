@@ -11,6 +11,8 @@ windows raw, and an element's index is not an identity (the array
 shifts when casts are removed). This tool replays the writes into per-actor array state and
 reads the nested array lengths (so a shrinking array drops its stale
 elements) from each raw window with the member handles the export declares.
+An empty AffectedTargetsArray update can carry a second zero byte after
+the capacity. Its length still bounds the previously observed targets.
 `EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
 decoded from its window. Newer exports also type each element as a child row
 `...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
@@ -72,6 +74,7 @@ _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "field_name", "bit_count",
             "value_i64", "value_f64", "value_str"]
 COUNT_KEYS = (
     "child rows", "array windows", "array windows that did not parse",
+    "AffectedTargetsArray windows with a zero trailer",
     "array windows with no child rows", "EffectLocations windows",
     "EffectLocations windows with a spared empty trailer",
     "EffectLocations windows that did not decode", "EffectLocations element rows",
@@ -147,10 +150,11 @@ def _handles(export: Path, manifest: dict) -> dict:
             "location": by_name["EffectLocations"][1]}
 
 
-def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) -> None:
-    """Truncate the replayed array to the lengths the raw window declares."""
+def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) -> int:
+    """Apply declared lengths atomically. Return the number of target trailers."""
     capacity, _, leaves = parse_array(raw, bit_count)
     nested = []
+    trailers = 0
     for index, handle, width, payload in leaves:
         if handles["targets"] is None and handle not in (3, 4, 5, 6, 7, 8, 9, 12, handles["effects"]):
             raise ValueError("undeclared cast member in short 13.01 layout")
@@ -162,7 +166,15 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
             if handles["targets"] is None and effect_handle not in (14, 15, 16, 17):
                 raise ValueError("undeclared effect member in short 13.01 layout")
             if effect_handle == handles["targets"]:
-                targets.append((effect_index, parse_array(effect_payload, effect_width)[0]))
+                # The depth-two form accepted by vrf-decode/src/array.rs.
+                # All measured windows have a one-byte capacity and no
+                # changed indices. Keep the generic array reader strict.
+                if effect_width == 24 and _spared_empty_delta(effect_payload, effect_width):
+                    target_count = effect_payload[0] >> 1
+                    trailers += 1
+                else:
+                    target_count = parse_array(effect_payload, effect_width)[0]
+                targets.append((effect_index, target_count))
         nested.append((index, effects, targets))
     del state.casts[capacity:]
     for index, effects, targets in nested:
@@ -172,11 +184,11 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
             for effect_index, count in targets:
                 if effect_index < len(cast["effects"]):
                     del cast["effects"][effect_index]["targets"][count:]
+    return trailers
 
 
 def _spared_empty_delta(raw, bit_count: int) -> bool:
-    """The measured empty EffectLocations delta with one trailing zero byte,
-    spared by the Rust route (blobs.rs `active_blind_array_bits`)."""
+    """An empty delta with one exact zero byte after the index terminator."""
     if raw is None or bit_count <= 8 or len(raw) != (bit_count + 7) // 8:
         return False
     try:
@@ -307,7 +319,8 @@ def build(export: Path) -> dict:
         if name == ARRAY:
             counts["array windows"] += 1
             try:
-                _apply_counts(state, row["raw_bits"], row["bit_count"], handles)
+                trailers = _apply_counts(state, row["raw_bits"], row["bit_count"], handles)
+                counts["AffectedTargetsArray windows with a zero trailer"] += trailers
             except InputError:
                 if handles["targets"] is None:
                     raise ValueError("cannot verify the short 13.01 layout against its raw window") from None
