@@ -101,16 +101,14 @@ impl<'a> Dictionary<'a> {
     /// The key of `text`, adding it to the dictionary if it is new.
     #[inline]
     fn key_of(&mut self, text: &'a str) -> i32 {
-        let next = i32::try_from(self.by_text.len())
-            .expect("a dictionary column cannot hold 2^31 distinct strings");
-        match self.by_text.entry(text) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                self.values.append_value(text);
-                entry.insert(next);
-                next
-            }
+        if let Some(&key) = self.by_text.get(text) {
+            return key;
         }
+        let key = i32::try_from(self.by_text.len())
+            .expect("a dictionary column cannot hold 2^31 distinct strings");
+        self.values.append_value(text);
+        self.by_text.insert(text, key);
+        key
     }
 
     fn finish(mut self) -> DictionaryArray<Int32Type> {
