@@ -67,6 +67,14 @@ class EventsFixture(TempDirTestCase):
 
 
 class FramingTests(EventsFixture):
+    def test_every_one_byte_length_keeps_the_highest_bit_of_its_padded_payload(self):
+        for n in range(5, 128):
+            width = ((n + 15) // 8) * 8 - 5
+            tag, flag = n % 16, n % 2
+            payload = (1 << (width - 1)) | 5
+            self.assertEqual(events.decode_window(*window(n, tag, flag, payload)),
+                             (n, tag, flag, width, payload))
+
     def test_a_window_is_n_then_exactly_the_rounded_up_bit_count(self):
         for n, remaining in ((41, 56), (8, 16), (9, 24), (40, 48), (5, 16)):
             with self.subTest(n=n):

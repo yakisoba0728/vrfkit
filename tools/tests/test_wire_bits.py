@@ -407,6 +407,18 @@ class ParquetHelperTests(TempDirTestCase):
                                        lambda batch: wire.pa.nulls(batch.num_rows, wire.pa.bool_())))
         self.assertEqual(none, [])
 
+    def test_tuple_projection_keeps_order_and_nulls_across_skipped_groups(self):
+        path = self.tmp() / "ordered.parquet"
+        pq.write_table(pa.table({"i": [0, 1, 2, 3, 4],
+                                "v": pa.array(["a", "b", "c", None, "a"]).dictionary_encode()}),
+                       path, row_group_size=2)
+        mask = lambda b: wire.pc.greater(b["i"], 1)
+        options = dict(probe_columns=["i"], batch_size=1, as_tuple=True)
+        rows = list(wire.iter_selected(path, ["v", "i"], mask, **options))
+        self.assertEqual(rows, [(2, ("c", 2)), (3, (None, 3)), (4, ("a", 4))])
+        with self.assertRaises(KeyError):
+            list(wire.iter_selected(path, ["v", "missing", "i"], mask, **options))
+
     def test_iter_selected_probe_columns_keeps_ordinals_and_skips_unmatched_groups(self):
         path = self.window_file(self.tmp())
         mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))

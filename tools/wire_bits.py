@@ -337,7 +337,8 @@ def _row_group_outside(group, index, low, high):
     return (high is not None and stats.min >= high) or (low is not None and stats.max < low)
 
 
-def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
+def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
+                  as_tuple=False):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -350,7 +351,9 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     group whose `mask` matches no row there; `mask` must only read those
     columns in that pass. It halves work for a selective predicate on a large
     table with one column dictionary. Smaller `batch_size` limits the live
-    projected columns for wide rows."""
+    projected columns for wide rows. `as_tuple` yields each row as a tuple in
+    the requested column order. A missing column on a selected batch is an
+    error in this mode because it would shift every following value."""
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if window is None and probe_columns is None:
@@ -384,8 +387,12 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
                 if len(positions):
                     hits = batch.take(positions)
                     names = hits.schema.names
+                    if as_tuple and columns is not None and names != list(columns):
+                        hits = hits.select(columns)
                     values = [column_values(column) for column in hits.columns]
                     rows = zip(*values, strict=True)
                     for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
-                        yield ordinal + at, dict(zip(names, row, strict=True))
+                        if not as_tuple:
+                            row = dict(zip(names, row, strict=True))
+                        yield ordinal + at, row
                 ordinal += batch.num_rows

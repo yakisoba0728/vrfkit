@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from functools import lru_cache
+from operator import itemgetter
 from pathlib import Path
 
 import pyarrow as pa
@@ -24,7 +26,7 @@ import pyarrow.parquet as pq
 from atomic_io import run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 import validate_ability_array_evidence as arrays
-from wire_bits import iter_selected, load_net_guids, text
+from wire_bits import iter_selected, load_net_guids, text_mask
 
 
 BLIND_GROUP, BLIND_PARENT, BLIND_CHECKSUM = arrays.BLINDS
@@ -33,9 +35,9 @@ RPC_KINDS = {
     "MulticastPlayContinuousEffect": "continuous_start",
     "MulticastStopContinuousEffect": "continuous_stop",
 }
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
-           "object_net_guid", "group_path", "field_name", "value_i64",
-           "value_f64", "value_bool", "value_str"]
+CONTEXT = ["time_ms", "packet_id", "channel_index", "actor_net_guid",
+           "object_net_guid", "group_path"]
+COLUMNS = [*CONTEXT, "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
 EVIDENCE_COLUMNS = ["handle", "compatible_checksum", "bit_count", "raw_bits"]
 
 
@@ -74,22 +76,33 @@ def build(export_dir: Path) -> dict:
     with pq.ParquetFile(path, pre_buffer=False) as source:
         available = source.schema_arrow.names
     columns = COLUMNS + EVIDENCE_COLUMNS if set(EVIDENCE_COLUMNS) <= set(available) else COLUMNS
-    # Streamed: only the two groups' rows are ever turned into dicts.
+    # The continuous-effect rows only need a dict per invocation. Blinds
+    # still need each complete row for wire evidence and coverage checks.
     groups = pa.array([BLIND_GROUP, EFFECT_GROUP])
-    fields = (row for _, row in iter_selected(
-        path, columns, lambda batch: pc.is_in(text(batch, "group_path"), value_set=groups)))
+
+    def selected(batch):
+        return text_mask(batch, "group_path", lambda g: pc.is_in(g, value_set=groups))
+
+    fields = iter_selected(path, columns, selected, batch_size=16384, as_tuple=True)
+    context_of = itemgetter(*CONTEXT)
+
+    @lru_cache(maxsize=256)
+    def effect(name):
+        source, separator, member = name.partition(".")
+        return RPC_KINDS.get(source) if separator else None, source, member
+
     records = []
-    pending = None
+    pending = pending_key = None
     tally = Counter()
     coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown"), 0)
     children = []
 
     def finish() -> None:
-        nonlocal pending
+        nonlocal pending, pending_key
         if pending is None:
             return
         record = pending
-        pending = None
+        pending = pending_key = None
         actor = record["actor_net_guid"]
         record["target_identity"] = ("player_body" if actor in players else
                                      "conflicting_manifest_identity" if actor in conflicts
@@ -110,17 +123,18 @@ def build(export_dir: Path) -> dict:
 
     # Keep wire order. Repeated parameter names delimit consecutive invocations
     # in one packet; a parent ActiveBlinds row ends its already-emitted leaves.
-    for row in fields:
-        name = row["field_name"] or ""
-        context = {key: row[key] for key in COLUMNS[:6]}
-        blind_child = name.startswith("ActiveBlinds[") and "]." in name
+    for _, values in fields:
+        context = values[:len(CONTEXT)]
+        group, name = context[-1], values[len(CONTEXT)] or ""
+        blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[") and "]." in name
         # Orphan rows remain observations for their original target. Never
         # borrow them to satisfy a parent in another packet or on another actor.
-        if children and (any(children[0][k] != v for k, v in context.items())
+        if children and (context_of(children[0]) != context
                          or (name != BLIND_PARENT and not blind_child)):
             tally["blind_orphan_child_rows"] += len(children)
             children.clear()
-        if row["group_path"] == BLIND_GROUP:
+        if group == BLIND_GROUP:
+            row = dict(zip(columns, values, strict=True))
             if not blind_child:
                 finish()
                 if name == BLIND_PARENT:
@@ -132,23 +146,21 @@ def build(export_dir: Path) -> dict:
             prefix, member = name.split("].", 1)
             kind, source = "blind_update", prefix + "]"
         else:
-            source, separator, member = name.partition(".")
-            kind = RPC_KINDS.get(source)
-            if kind is None or not separator:
+            kind, source, member = effect(name)
+            if kind is None:
                 finish()
                 tally["other_effect_rows"] += 1
                 continue
         key = (context, kind, source)
-        if pending is not None:
-            old_key = ({k: pending[k] for k in context}, pending["kind"], pending["source"])
-            if old_key != key or member in pending["values"]:
-                if old_key == key:
-                    tally["same_packet_parameter_restarts"] += 1
-                finish()
+        if pending is not None and (pending_key != key or member in pending["values"]):
+            if pending_key == key:
+                tally["same_packet_parameter_restarts"] += 1
+            finish()
         if pending is None:
-            pending = {**context, "kind": kind, "source": source,
-                       "values": {}, "untyped_members": []}
-        typed = [row[k] for k in COLUMNS[7:] if row[k] is not None]
+            pending_key = key
+            pending = dict(zip(CONTEXT, context, strict=True))
+            pending.update(kind=kind, source=source, values={}, untyped_members=[])
+        typed = [v for v in values[len(CONTEXT) + 1:len(COLUMNS)] if v is not None]
         if len(typed) > 1:
             raise ValueError(f"multiple typed values for {name}")
         pending["values"][member] = typed[0] if typed else None
