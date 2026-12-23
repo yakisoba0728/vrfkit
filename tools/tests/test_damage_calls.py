@@ -186,10 +186,10 @@ def smoke_registry(package):
     return {**REG, 115: (package.rsplit("/", 1)[-1] + "_C", 117), 117: (package, None)}
 
 
-def smoke_hit(x=-900):
+def smoke_hit(x=-900, y=-1170):
     src = rows(players=())
-    put(src, "DamageOrigin", qvec(x, -1170, 305))
-    put(src, "DamageDirection", (normal(32767 if x > 0 else -32768, -32768, 32767), 48))
+    put(src, "DamageOrigin", qvec(x, y, 305))
+    put(src, "DamageDirection", (normal(32767 if x > 0 else -32768, 32767 if y > 0 else -32768, 32767), 48))
     for key in ("DamageImpactLocation", "DamageImpactBoneRelativeLocation"):
         put(src, key, qvec(0, 0, 0))
     put(src, "DamageImpactNormal", (normal(0, 0, 0), 48))
@@ -202,6 +202,29 @@ def smoke_hit(x=-900):
 
 
 class DamageTests(unittest.TestCase):
+    def test_all_positive_saturation_requires_matching_origin_and_call(self):
+        def read(src, package=STICKY, path=SMOKE):
+            opens = [dict(z, class_path=path) if z["actor_net_guid"] == 80 else z for z in actors()]
+            return decode(src, PREFIX + "13.02", registry=smoke_registry(package), declarations=decl(), events=opens)
+
+        self.assertEqual(read(smoke_hit(750, 950))["DamageDirection"], (1., 1., 1.))
+        for key, value in (("DamageOrigin", qvec(750, -950, 305)),
+                           ("DamageOrigin", qvec(750, 0, 305)),
+                           ("DamageOrigin", qvec(75, 95, 305)),
+                           ("DamageImpactLocation", qvec(1, 1, 1)),
+                           ("DamageImpactNormal", (normal(32767, 32767, 32767), 48))):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                read(put(smoke_hit(750, 950), key, value))
+        for kw in (dict(path=PC), dict(package=GRENADE)):
+            with self.assertRaises(WireError):
+                read(smoke_hit(750, 950), **kw)
+        with self.assertRaises(WireError):
+            read(put(smoke_hit(750, 950), "DamageDirection", (normal(32767, 32767, -32768), 48)))
+        # A rounded unit diagonal in the same octant is a regular ray.
+        diagonal = normal(18918, 18918, 18918)
+        self.assertEqual(decode(put(rows(), "DamageDirection", (diagonal, 48)))["DamageDirection"],
+                         (18918 / 32767,) * 3)
+
     def test_saturated_smoke_direction_is_distinct_from_missing_or_unit_direction(self):
         def read(src, package=MORTAR, version="13.01", path=SMOKE):
             opens = [dict(z, class_path=path) if z["actor_net_guid"] == 80 else z for z in actors()]
@@ -209,7 +232,7 @@ class DamageTests(unittest.TestCase):
 
         low = -32768 / 32767
         for x, package, version in ((-900, MORTAR, "13.01"), (-800, GRENADE, "13.01"),
-                                    (200, STICKY, "13.02")):
+                                    (200, STICKY, "13.02"), (340, MORTAR, "13.02")):
             src = smoke_hit(x)
             expected = (1. if x > 0 else low, low, 1.)
             get(src, "DamageDirection")["value_str"] = "(" + ",".join(map(str, expected)) + ")"

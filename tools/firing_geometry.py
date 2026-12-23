@@ -132,9 +132,9 @@ class Trajectories:
                     self.direct[i, index].append({"damage_row_ordinal": ordinal, "unique": direct == 1})
             if (air := candidate["airburst"]) and air["origin_agrees"]:
                 self.air[i].append({"damage_row_ordinal": ordinal, "unique": bursts == 1})
-        # The low fixed-point endpoint is outside the unit sphere.
-        # Its magnitude cannot convert a ray parameter to a distance.
-        saturated = min(data["DamageDirection"]) < -1
+        # A verified corner of the fixed-point grid has magnitude near
+        # sqrt(3), even when all three components are positive.
+        saturated = all(x in (1., -32768 / 32767) for x in data["DamageDirection"])
         distance = None if saturated else interval(data["DamageOrigin"], data["DamageDirection"],
                                                    data["DamageImpactLocation"], quantized=True)
         return {"damage_row_ordinal": ordinal, "time_ms": t, "candidates": candidates,

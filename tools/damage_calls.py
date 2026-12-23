@@ -47,7 +47,8 @@ WORLD_SMOKE = "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.G
 SMOKE_DAMAGE = {
     "13.01": {"/Game/Characters/Cashew/S0/Ability_E/DmgType_Cashew_E_Missile",
               "/Game/Characters/Cashew/S0/Ability_Q/DmgType_Cashew_Q_ShellShockGrenade"},
-    "13.02": {"/Game/Characters/Grenadier/S0/Ability_Q/DmgType_Grenadier_StickyGrenade"},
+    "13.02": {"/Game/Characters/Grenadier/S0/Ability_Q/DmgType_Grenadier_StickyGrenade",
+              "/Game/Characters/Cashew/S0/Ability_E/DmgType_Cashew_E_Missile"},
 }
 
 
@@ -113,7 +114,7 @@ def _vector(row, key):
 
 
 def _smoke_direction(version, path, params, registry):
-    """A zero uint16 is below -1 on this grid. Retain the exact quotient."""
+    """All three components saturate, including the all-positive corner."""
     if (path != WORLD_SMOKE or params["Character"] or params["DamagedComponent"]
             or params["DamagedBone"] != "0" or params["RegionalDamage"] != 5 or params["bIsWallPenetration"]
             or any(params["DamageImpactLocation"]) or any(params["DamageImpactNormal"])
@@ -202,9 +203,12 @@ class Decoder:
                 out[key] = read_value(r, key)
         if children or not needed <= out.keys():
             raise WireError("damage_missing")
-        if (fn == POINT and min(out["DamageDirection"]) < -1
-                and not _smoke_direction(self.version, path, out, self.registry)):
-            raise WireError("damage_normal_range")
+        if fn == POINT:
+            # A single 65535 is ordinary for an axis-aligned ray. Three
+            # together require the same evidence as the low endpoint.
+            low = min(out["DamageDirection"])
+            if (low < -1 or low == 1) and not _smoke_direction(self.version, path, out, self.registry):
+                raise WireError("damage_normal_range")
         # The post-death actor sends both zero-damage Base calls and
         # Point hits with positive DamageDealt but no damage taken.
         if arrays.LIFE not in out and (path != POST_DEATH or out["DamageTaken"] != 0

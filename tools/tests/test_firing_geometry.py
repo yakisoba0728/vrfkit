@@ -36,14 +36,15 @@ def compare(shot=None, damage=None, registry=REGISTRY):
 class VectorTests(unittest.TestCase):
     def test_saturated_direction_is_not_a_metric_ray(self):
         lower = -32768 / 32767
-        observed = (lower, lower, 1.)
-        point = tuple(20 * x for x in observed)
-        record = compare(damage=hit(direction=observed, point=point))
-        self.assertTrue(record["saturated_direction"])
-        self.assertFalse(record["zero_direction"])
-        self.assertIsNone(record["damage_distance_cm"])
+        for observed in ((lower, lower, 1.), (1., lower, 1.), (1., 1., 1.)):
+            point = tuple(20 * x for x in observed)
+            record = compare(damage=hit(direction=observed, point=point))
+            self.assertTrue(record["saturated_direction"])
+            self.assertFalse(record["zero_direction"])
+            self.assertIsNone(record["damage_distance_cm"])
         self.assertFalse(compare()["saturated_direction"])
         self.assertFalse(compare(damage=hit(direction=(0., -1., 0.)))["saturated_direction"])
+        self.assertFalse(compare(damage=hit(direction=(0., 0., 1.)))["saturated_direction"])
 
     def test_forward_cell_parallel_negative_boundary_and_behind(self):
         ray = geometry.interval
