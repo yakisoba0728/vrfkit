@@ -44,7 +44,8 @@ def grouped(rows):
     first = None
     for i, row in rows:
         if first:
-            if i == first[0] + 1 and row["group_path"] == NATIVE + CNC and row["field_name"] == ALIVE:
+            if (i == first[0] + 1 and row["field_name"] == ALIVE
+                    and all(first[1].get(k) == row.get(k) for k in SAME_CALL)):
                 yield [first, (i, row)]
                 first = None
                 continue
@@ -63,7 +64,7 @@ def _identity(row, name, checksum=None):
         raise WireError("armor_member_identity")
 
 
-def _typed(row, kind):
+def typed(row, kind):
     """Only the named leaf may also carry a matching scalar projection."""
     if row.get("value_str") is not None:
         raise WireError("armor_typed_value")
@@ -74,7 +75,7 @@ def _typed(row, kind):
 
 
 def _marker(row, name, *, terminated=False):
-    _typed(row, None)
+    typed(row, None)
     _identity(row, name)
     expected = (9, b"\0\0") if terminated else (0, None)
     if (row["bit_count"], row["raw_bits"]) != expected:
@@ -82,7 +83,7 @@ def _marker(row, name, *, terminated=False):
 
 
 def _pool(row):
-    _typed(row, float)
+    typed(row, float)
     value = scalar(row, "<d", "value_f64")
     if not 0 <= value <= 50:
         raise WireError("armor_pool_range")
@@ -90,7 +91,7 @@ def _pool(row):
 
 
 def _owner_body(row):
-    _typed(row, None)
+    typed(row, None)
     bits = ExactBits(row["raw_bits"], row["bit_count"])
     if bits.end not in (41, 49) or bits.raw[-1] >> 1:
         raise WireError("armor_owner_body")
@@ -113,7 +114,7 @@ class Decoder:
         self.version = schema.build.removeprefix(sig.PREFIX)
         self.shift = int(self.version >= "12.06")
 
-    def _slots(self, group, count):
+    def slots(self, group, count):
         observed = self.schema.checkpoint_slots.get(group)
         if (observed is not None or self.checkpoint) and observed != {count}:
             raise WireError("armor_slots")
@@ -128,10 +129,10 @@ class Decoder:
         path, h = row["group_path"], row["handle"]
         if h not in MEMBERS or (h == 3 and not self.checkpoint):
             raise WireError("armor_section_handle")
-        self._slots(BASIC, 7)
+        self.slots(BASIC, 7)
         self.schema.require(BASIC, h, *MEMBERS[h])
         if path == NATIVE:
-            self._slots(path, 7)
+            self.slots(path, 7)
             self.schema.require(path, 2, *MEMBERS[2])
         hidden = path == NATIVE and h != 2
         if hidden:
@@ -143,14 +144,14 @@ class Decoder:
         result = {"declaration_group": BASIC, "member": MEMBERS[h][0],
                   "source": "native_property" if hidden else "property"}
         if h == 2:
-            _typed(row, bool)
+            typed(row, bool)
             if not small(row, 1, "value_bool"):
                 raise WireError("armor_alive")
             return {**result, "kind": "alive", "value": True}
         if h == 3:
-            _typed(row, None if hidden else float)
+            typed(row, None if hidden else float)
             return {**result, "kind": "life", "value": scalar(row, "<f", "value_f64")}
-        _typed(row, None if hidden else int)
+        typed(row, None if hidden else int)
         value = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
         return {**result, "kind": "last_owner", "value": value,
                 "character_net_guid": self._handler(value) if value else 0}
@@ -158,8 +159,8 @@ class Decoder:
     def _native(self, rows):
         row = rows[0][1]
         path, h = row["group_path"], row["handle"]
-        self._slots(path, 3)
-        self._slots(BASIC + CNC, 3)
+        self.slots(path, 3)
+        self.slots(BASIC + CNC, 3)
         self.schema.require(path, 2, sig.LIFE.name, sig.LIFE.checksum)
         if h not in sig.DAMAGE or (h != 2 and h in self.schema.declarations[path]):
             raise WireError("armor_native_function")
@@ -169,22 +170,22 @@ class Decoder:
             _marker(row, None)
             return h, 0, None
         if h == 1:
-            self._slots(fn.path, 2)
+            self.slots(fn.path, 2)
             self.schema.require(fn.path, *fn.fields[0])
             _identity(row, None)
             ref, offset = _owner_body(row)
             return h, ref, offset
-        self._slots(fn.path, 3)
+        self.slots(fn.path, 3)
         value = None
         if len(rows) == 2:
             self.schema.require(fn.path, *fn.fields[0])
             _identity(row, LIFE, fn.fields[0][2])
-            _typed(row, float)
+            typed(row, float)
             value = scalar(row, "<f", "value_f64")
         self.schema.require(fn.path, *fn.fields[1])
         flag = rows[-1][1]
         _identity(flag, ALIVE, fn.fields[1][2])
-        _typed(flag, bool)
+        typed(flag, bool)
         if not small(flag, 1, "value_bool"):
             raise WireError("armor_alive")
         return h, value, 0 if value is not None else None
@@ -196,14 +197,14 @@ class Decoder:
             source = "native_parameters" if h == 2 else "native_body"
         else:
             _identity(row, sig.UNRESOLVED)
-            _typed(row, None)
+            typed(row, None)
             if row["group_path"] != sig.ARMOR or row["handle"] != 0xffffffff:
                 raise WireError("armor_envelope_identity")
             call = recovered_rpcs.decode(sig.ARMOR, row["raw_bits"], row["bit_count"], self.schema, self.registry)
             h, params = call["function_handle"], call["parameters"]
             source, offset, value = "preserved", None, 0
             if h:
-                self._slots(call["parameter_group"], h + 1)
+                self.slots(call["parameter_group"], h + 1)
                 offset = params[0]["bit_offset"] if params[0]["handle"] == 0 else None
                 if h == 1:
                     if params[0]["bit_count"] not in (16, 24):
@@ -222,10 +223,10 @@ class Decoder:
 
     def _item(self, row, item):
         h = row["handle"]
-        self._slots(item, 20 + self.shift if item == PLASMA else 15)
+        self.slots(item, 20 + self.shift if item == PLASMA else 15)
         result = {"declaration_group": item, "source": "property", "member": row["field_name"]}
         if h in (11, 13) and row["field_name"] in ("Owner", "Instigator"):
-            _typed(row, int)
+            typed(row, int)
             value = actor_ref(row, self.schema.declarations)
             if value & 1:
                 raise WireError("armor_actor_reference")
@@ -238,7 +239,7 @@ class Decoder:
 
     def _item_call(self, row, item):
         path, h = row["group_path"], row["handle"]
-        self._slots(path, 7 + self.shift if item == PLASMA else 2)
+        self.slots(path, 7 + self.shift if item == PLASMA else 2)
         if item != PLASMA and h == 0:
             kind, name, checksum = "break", "OnArmorBreak", 2036006895
         elif item == PLASMA and self.shift <= h < self.shift + len(PLASMA_CALLS):
@@ -251,7 +252,7 @@ class Decoder:
         self.schema.require(path, h, name, checksum)
         value = None
         if kind == "force_pool" and row["field_name"] == name + ".RegenPool":
-            self._slots(REGEN, 2)
+            self.slots(REGEN, 2)
             self.schema.require(REGEN, 0, "RegenPool", 3985044800)
             _identity(row, name + ".RegenPool", 3985044800)
             value = _pool(row)

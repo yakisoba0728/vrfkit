@@ -177,6 +177,8 @@ class WireTests(unittest.TestCase):
         self.assertEqual(event(decoder(HEAVY), *lives(50.0))["value"], 50)
         groups = list(wire.grouped([(11, amount), (12, alive), (13, alive), (14, amount), (16, alive)]))
         self.assertEqual([[i for i, _ in group] for group in groups], [[11, 12], [13], [14], [16]])
+        for change in (dict(checkpoint_index=2), dict(packet_id=55), dict(object_net_guid=48)):
+            self.assertEqual(len(list(wire.grouped([(0, amount), (1, {**alive, **change})]))), 2)
 
     def test_snapshot_member_must_be_declared_by_the_concrete_class(self):
         zero = source(BASIC, 3, "Life", 962760191, struct.pack("<f", 0.), value_f64=0.)
