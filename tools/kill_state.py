@@ -419,7 +419,7 @@ def project_kill_state(document: Any) -> dict[str, Any]:
             versions = [(0, entity["base"])] + [
                 (revision["revision_index"], revision) for revision in entity["revisions"]
             ]
-            token = token_of(snapshot)
+            token = _state_token(snapshot)
             matched = [revision_index for revision_index, state in versions if token_of(state) == token]
             if matched:
                 snapshot_matches.append({**common, "matched_revision_indices": matched})

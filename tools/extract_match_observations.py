@@ -214,7 +214,7 @@ def build(export_dir: Path) -> dict:
     for row, (time_ms, packet_id, actor, obj, group, name, integer, floating) in enumerate(zip(
         fields["time_ms"], fields["packet_id"], fields["actor_net_guid"],
         fields["object_net_guid"], fields["group_path"], fields["field_name"],
-        fields["value_i64"], fields["value_f64"],
+        fields["value_i64"], fields["value_f64"], strict=True,
     )):
         group = group or ""
 

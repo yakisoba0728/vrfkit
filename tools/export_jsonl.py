@@ -156,7 +156,7 @@ def column_values(column: pa.Array) -> list:
     values.append(None)
     indices = column.indices
     if indices.null_count:
-        indices = pc.fill_null(indices, len(values) - 1)
+        indices = pc.fill_null(pc.cast(indices, pa.int64()), len(values) - 1)
     return list(map(values.__getitem__, indices.to_pylist()))
 
 
@@ -188,7 +188,7 @@ def column_fragments(column: pa.Array, encoding: str) -> list[str]:
         indices = column.indices
         if indices.null_count:
             fragments.append("null")
-            indices = pc.fill_null(indices, len(fragments) - 1)
+            indices = pc.fill_null(pc.cast(indices, pa.int64()), len(fragments) - 1)
         return list(map(fragments.__getitem__, indices.to_pylist()))
     values = column.to_pylist()
     if column.null_count == 0:
