@@ -86,6 +86,22 @@ class PawnTests(unittest.TestCase):
             self.assertEqual(find(classes=classes | {40: pc})["pawn_class"], cls)
             self.assertFalse(wire.relevant(row(60, OWNER, 12, 44, group_path=cls + "X")))
 
+    def test_post_death_and_targeting_forms_have_character_suffixes(self):
+        for agent, form in (("Smonk", "Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"),
+                            ("Rift", "S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C")):
+            root = "/Game/Characters/" + agent + "/"
+            body = root + agent + "_PC." + agent + "_PC_C"
+            classes = CLASSES | {40: body, 60: root + form}
+            self.assertTrue(wire.relevant(row(60, PS, 20, 32, classes=classes)))
+            self.assertFalse(wire.relevant(row(40, PS, 20, 12, classes=classes)))
+            record = find(classes=classes)
+            self.assertEqual(record["source_body"]["character_net_guid"], 40)
+            self.assertEqual(record["pawn_net_guid"], 60)
+            self.assertIsNone(find(classes=classes | {40: PC}))
+            self.assertIsNone(find(classes=classes, omit=[31]))
+            self.assertIsNone(find(classes=classes, delta={11: {"raw_bits": packed(60)}}))
+            self.assertIsNone(find(classes=classes | {60: body}))
+
     def test_all_three_owners_and_both_directions(self):
         for i in (9, 10, 11, 12, 30, 31, 32):
             with self.subTest(omitted=i):

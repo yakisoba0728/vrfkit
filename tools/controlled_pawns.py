@@ -26,6 +26,13 @@ PAWNS = {
         ("AggroBot", "X", "Pawn_Aggrobot_RollyPolly"),
     )
 }
+# Both forms replicate PlayerState like a character. SpawnedCharacter
+# still points at the separate body named by their Instigator.
+PAWNS.update({
+    ROOT + "Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C": ROOT + "Smonk/Smonk_PC.Smonk_PC_C",
+    ROOT + "Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C":
+        ROOT + "Rift/Rift_PC.Rift_PC_C",
+})
 OWNERS = set(PAWNS.values()).union(PLAYER_STATE_GROUPS)
 STATE = "PlayerState", 3964024390
 
