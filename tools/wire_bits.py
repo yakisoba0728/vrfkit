@@ -337,6 +337,26 @@ def _row_group_outside(group, index, low, high):
     return (high is not None and stats.min >= high) or (low is not None and stats.max < low)
 
 
+def rows_at(batch, positions, ordinal, *, tuple_columns=None):
+    """Materialize only selected rows, numbered relative to the file start.
+
+    `positions` are indices in this batch. `ordinal` counts all preceding
+    physical rows, including batches and row groups that did not match.
+    Supply `tuple_columns` to return tuples in that order instead of dicts.
+    """
+    if not len(positions):
+        return
+    hits = batch.take(positions)
+    names = hits.schema.names
+    if tuple_columns is not None and names != tuple_columns:
+        hits = hits.select(tuple_columns)
+    rows = zip(*(column_values(column) for column in hits.columns), strict=True)
+    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
+        if tuple_columns is None:
+            row = dict(zip(names, row, strict=True))
+        yield ordinal + at, row
+
+
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
                   as_tuple=False):
     """(physical row ordinal, row) for each row of a Parquet file where
@@ -356,6 +376,9 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     error in this mode because it would shift every following value."""
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        order = None
+        if as_tuple:
+            order = list(columns) if columns is not None else source.schema_arrow.names
         if window is None and probe_columns is None:
             plan = [None]  # one stream over every row group
         else:
@@ -384,15 +407,5 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
             for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                              use_threads=False, **options):
                 positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
-                if len(positions):
-                    hits = batch.take(positions)
-                    names = hits.schema.names
-                    if as_tuple and columns is not None and names != list(columns):
-                        hits = hits.select(columns)
-                    values = [column_values(column) for column in hits.columns]
-                    rows = zip(*values, strict=True)
-                    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
-                        if not as_tuple:
-                            row = dict(zip(names, row, strict=True))
-                        yield ordinal + at, row
+                yield from rows_at(batch, positions, ordinal, tuple_columns=order)
                 ordinal += batch.num_rows

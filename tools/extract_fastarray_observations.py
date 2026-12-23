@@ -21,7 +21,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import sha256_file as sha, staged_output
-from wire_bits import Bits as _Bits, WireError, fastarray_header, iter_selected, text
+from wire_bits import Bits as _Bits, WireError, fastarray_header, rows_at, text, text_mask
 
 SCHEMA_VERSION = 2
 #: Every route's rows carry handle 1; another handle rejects as `route_identity`.
@@ -115,11 +115,19 @@ def route_mask(groups: pa.Array, names: pa.Array) -> pa.Array:
 _ROUTE_NAMES = pa.array(sorted({name for _, name in ROUTES.values()}))
 
 
-def _unselected_count(groups: pa.Array, names: pa.Array) -> int:
-    """Rows named like a route's field under a group no route pairs it with."""
-    named = pc.fill_null(pc.is_in(names, value_set=_ROUTE_NAMES), False)
-    unselected = pc.and_(named, pc.invert(route_mask(groups, names)))
-    return pc.sum(pc.cast(unselected, pa.int64())).as_py() or 0
+def _route_positions(batch, unselected):
+    """Resolve exact pairs only at field-name hits, preserving physical order."""
+    pairs = batch.select(["group_path", "field_name"])
+    named = pc.indices_nonzero(text_mask(
+        batch, "field_name", lambda names: pc.is_in(names, value_set=_ROUTE_NAMES)))
+    if not len(named):
+        return named
+    candidates = pairs.take(named)
+    exact = route_mask(text(candidates, "group_path"), text(candidates, "field_name"))
+    positions = named.filter(exact)
+    if unselected is not None:
+        unselected[0] += len(named) - len(positions)
+    return positions
 
 
 def selected_rows(path: Path, checkpoint: bool, unselected: list | None = None):
@@ -129,26 +137,21 @@ def selected_rows(path: Path, checkpoint: bool, unselected: list | None = None):
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
-            groups, names = text(batch, "group_path"), text(batch, "field_name")
-            if unselected is not None:
-                unselected[0] += _unselected_count(groups, names)
-            positions = pc.indices_nonzero(pc.fill_null(route_mask(groups, names), False))
-            for index, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
-                yield ordinal + index, row
+        for batch in source.iter_batches(batch_size=32768, columns=columns, use_threads=False):
+            positions = _route_positions(batch, unselected)
+            yield from rows_at(batch, positions, ordinal)
             ordinal += batch.num_rows
 
 
 def unselected_route_name_rows(path: Path) -> int:
     """Rows carrying a route's field name under a group no route pairs it
     with: counted, neither selected nor decoded (0 on every measured export)."""
-    total = 0
+    total = [0]
     with pq.ParquetFile(path, pre_buffer=False) as source:
         for batch in source.iter_batches(columns=["group_path", "field_name"],
                                          batch_size=65536, use_threads=False):
-            total += _unselected_count(pc.cast(batch.column("group_path"), pa.string()),
-                                       pc.cast(batch.column("field_name"), pa.string()))
-    return total
+            _route_positions(batch, total)
+    return total[0]
 
 
 def observation(row: dict, ordinal: int, population: str, build: str) -> dict:

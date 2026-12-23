@@ -425,6 +425,27 @@ class Tests(TempDirTestCase):
         self.assertNotEqual(s["status"], "actor_reopened_without_unique_active_instance")
         self.assertIsNotNone(s["actor"])
 
+    def test_heal_histories_share_only_the_same_physical_reference(self):
+        cls = "/Game/Characters/X/Abilities/A.A_C"
+        actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
+                   "event": "open", "class_path": cls}]
+
+        def owner(t, value):
+            raw, width = ref(value)
+            return row("Owner", None, raw, width, time_ms=t, packet_id=t, channel_index=9,
+                       actor_net_guid=70, object_net_guid=None, group_path=cls, handle=0, value_i64=value)
+
+        later = [dict(r, time_ms=1200, packet_id=1200) for r in fixture()]
+        rows = [owner(900, 50), *fixture(), owner(1100, 40), *later]
+        observations = tool.extract(self.make(rows, actors))["observations"]
+        first, second = [o["source_corroboration"] for o in observations]
+        self.assertEqual([o["value_i64"] for o in second["reference_history"]], [50, 40])
+        self.assertEqual((first["owner"]["value"], second["owner"]["value"]), (50, 40))
+        self.assertIs(first["reference_history"][0], second["reference_history"][0])
+        self.assertIs(second["reference_history"][1], second["owner"]["source_rows"][0])
+        other = tool.extract(self.make([owner(900, 40), *fixture()], actors))["observations"][0]
+        self.assertEqual(other["source_corroboration"]["reference_history"][0]["value_i64"], 40)
+
     def test_a_nested_owner_row_is_not_the_actor_reference(self):
         cls = "/Game/Characters/X/Abilities/A.A_C"
         actors = [{"time_ms": 100, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,

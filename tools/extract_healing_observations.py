@@ -7,6 +7,7 @@ heal-name gates, the heal source and recipient corroboration and the summaries."
 from __future__ import annotations
 import bisect, collections, json, re
 from contextlib import closing
+from operator import itemgetter
 from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -14,7 +15,7 @@ import pyarrow.compute as pc
 import extract_section_observations as sections
 from atomic_io import run_json_cli, sha256_file as sha
 from player_identity import load_player_bodies
-from wire_bits import InputError, iter_selected, load_net_guids, text
+from wire_bits import InputError, iter_selected, load_net_guids, text_mask
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
 ROUTE = "MulticastNotifyHeal"
@@ -70,16 +71,17 @@ SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
     def mask(batch):
-        names = text(batch, "field_name")
-        heal = pc.starts_with(names, pattern="MulticastNotifyHeal.")
+        heal = text_mask(batch, "field_name", lambda names: pc.starts_with(names, ROUTE + "."))
         if not include_references:
             return heal
         refs = pc.and_(
-            pc.is_in(names, value_set=pa.array(["Owner", "Instigator"])),
+            text_mask(batch, "field_name",
+                      lambda names: pc.is_in(names, value_set=pa.array(["Owner", "Instigator"]))),
             pc.is_null(batch.column("object_net_guid")),
         )
         return pc.or_(heal, refs)
-    return iter_selected(path, columns, mask)
+    return iter_selected(path, columns, mask, batch_size=16384,
+                         probe_columns=None if include_references else ["field_name"])
 
 
 def typed_ref(r):
@@ -261,7 +263,12 @@ def amount_of(group):
     return {"status": "invalid", "error": error, "heal_taken": None, "sections": []}
 
 
-def parse_observation(key, items, guid_paths, actors, refs, players, segments, declared):
+def _reference_row(ordinal, row):
+    return sections.raw(row, ordinal, "main_reference_evidence")
+
+
+def parse_observation(key, items, guid_paths, actors, refs, players, segments, declared,
+                      *, evidence=_reference_row):
     group = sections.parse_group(ROUTE, key, items, guid_paths, segments, declared)
     # The section parser keeps a declared extra parameter raw; here it is a changed schema.
     reported = {e["source_row"] for e in group["schema_errors"]}
@@ -324,9 +331,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                 <= (x[1]["time_ms"], x[1]["packet_id"])
                 < event
             ]
-            source["reference_history"] = [
-                sections.raw(row, o, "main_reference_evidence") for o, row in scoped
-            ]
+            source["reference_history"] = [evidence(o, row) for o, row in scoped]
             relevant_refs = [
                 x for x in refs.get(causer["value"], [])
                 if x[1]["channel_index"] == inst["channel_index"]
@@ -353,10 +358,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                         "status": ("conflict" if len(vals) != 1 else
                                    "null" if value == 0 else "present"),
                         "value": value,
-                        "source_rows": [
-                            sections.raw(row, o, "main_reference_evidence")
-                            for o, row in q
-                        ],
+                        "source_rows": [evidence(o, row) for o, row in q],
                     }
                 candidates = {
                     e["value"]
@@ -416,10 +418,12 @@ def extract(export):
     players = bodies.subjects
     paths = load_net_guids(export, "path")
     actors = collections.defaultdict(_Lifecycle)
+    events = pa.array(["open", "close", "dormant"])
     with closing(iter_selected(
         export / "actors.parquet",
         ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        lambda b: pc.is_in(text(b, "event"), value_set=pa.array(["open", "close", "dormant"])),
+        lambda b: text_mask(b, "event", lambda e: pc.is_in(e, value_set=events)),
+        batch_size=16384,
     )) as lifecycle_rows:
         for o, r in lifecycle_rows:
             r["_ordinal"] = o
@@ -430,6 +434,7 @@ def extract(export):
     segments = collections.Counter()
     last_key = None
     last_selected_ordinal = None
+    coordinate = itemgetter(*sections.COORDINATE_COLUMNS)
     for o, r in iter_selected_fields(export / "fields.parquet", True):
         n = r["field_name"] or ""
         if n in ("Owner", "Instigator"):
@@ -445,7 +450,7 @@ def extract(export):
             ):
                 raise IntegrityError("observed optional heal row lacks its declaration")
             selected += 1
-            k = tuple(r[c] for c in sections.COORDINATE_COLUMNS)
+            k = coordinate(r)
             groups[k].append((o, r))
             if (
                 k != last_key
@@ -474,9 +479,19 @@ def extract(export):
         cp.append(record)
     if groups:
         section_declarations = sections.declarations(manifest, (ROUTE,))
+        # Each ordinal identifies one main-stream row. Many heals repeat
+        # the same evidence in their histories and current reference edges.
+        reference_cache = {}
+
+        def evidence(ordinal, row):
+            if ordinal not in reference_cache:
+                reference_cache[ordinal] = _reference_row(ordinal, row)
+            return reference_cache[ordinal]
+
         observations = [
-            parse_observation(k, v, paths, actors, refs, players, segments[k], section_declarations)
-            for k, v in sorted(groups.items())
+            parse_observation(k, groups.pop(k), paths, actors, refs, players, segments[k],
+                              section_declarations, evidence=evidence)
+            for k in sorted(groups)
         ]
     else:
         observations = []

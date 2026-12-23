@@ -260,6 +260,25 @@ class FastArrayTests(TempDirTestCase):
         self.assertEqual(unselected[0], fast.unselected_route_name_rows(path))
         self.assertEqual([o for o, _ in fast.selected_rows(path, False)], [0])
 
+    def test_route_projection_keeps_physical_ordinals_through_empty_batches(self):
+        raw, count = payload([1, 3])
+        keys = [(None, None), ("g", "unrelated"), (None, CNC_H1[1]), CHAINED,
+                (CHAINED[0], CNC_H1[1]), ("unknown", None), ("g", "other"), CNC_H1]
+        rows = [field_row(key, raw, count) for key in keys]
+        path = self.tmp() / "entries.parquet"
+        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), path, row_group_size=2)
+        original = pq.ParquetFile.iter_batches
+
+        def small(source, **kwargs):
+            return original(source, **{**kwargs, "batch_size": 2})
+
+        misses = [0]
+        with patch.object(pq.ParquetFile, "iter_batches", small):
+            found = list(fast.selected_rows(path, False, misses))
+        self.assertEqual(found, [(3, rows[3]), (7, rows[7])])
+        self.assertEqual(misses, [2])
+        self.assertEqual(fast.unselected_route_name_rows(path), 2)
+
     def test_route_rows_with_another_handle_are_rejected_not_dropped(self):
         raw, count = payload([1, 3])
         wrong = field_row(CHAINED, raw, count, handle=2)
