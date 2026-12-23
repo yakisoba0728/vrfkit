@@ -469,9 +469,15 @@ consumers. For output differences, read the [changelog](../CHANGELOG.md).
 
 ## Additions after 0.9.0
 
-Additive only; nothing above moves.
+Existing callers can keep using the owning decoders and the row-at-a-time
+writer. The lower-level alternatives below allow a caller to lend storage
+or check values it has no reason to retain.
 
 | Crate | Addition |
 |---|---|
+| `vrf-bitio` | `BitReader::read_packed_field_header` returns a zero-based handle and payload width, or `None` at the terminator. The caller still checks the payload bounds. |
+| `vrf-container` | `read_replay_data` reads a size-checked chunk from a reader and returns plaintext and the unused byte count. The caller checks the file extent first. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
+| `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
+| `vrf-export` | `TableWriter::push_buffer` consumes the rows of a mutable vector in order, leaving its allocation available to the caller on success. It preserves the batch and byte limits of `push_batch`. |
 | `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
 | `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

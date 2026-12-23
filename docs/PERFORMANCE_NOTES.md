@@ -544,3 +544,87 @@ Additive routes and typing add work on checkpoint passes (`02d4d478` `export
 MiB RSS), while `02d4d478` `validate`/`export` and `13.11` `export
 --checkpoints` measured faster. Percentage deltas are computed from unrounded
 medians (so displayed 0.1-MiB columns can differ by 0.1 percentage point).
+
+## Shared Linux measurements after PR 104
+
+These runs kept the routes and overlay from `b851b1aa` on both sides.
+The Rust sources measured in `38dd8613` were built on 2026-12-23 with
+`cargo +1.86.0 build --release --locked -p vrfkit`, using a new, separate
+Cargo target directory for each revision. The Linux host reported 24 CPUs
+(Xeon Gold 6146) and 30 GiB RAM. Other jobs shared the host. CPU time
+includes all threads. Treat wall time as a measurement under that load.
+
+The [resource harness](RESOURCE_BENCHMARKS.md) ran one warmup pair and
+nine measured pairs on `02d4d478` (13.01), alternating order. Each export
+passed the byte, normalized manifest and summary gates, including warmups.
+Validation used the same measurement worker and order, checking the CLI
+output except the elapsed-time line. Entries show baseline and candidate
+medians. Each percentage is the median change within pairs, calculated
+before rounding. Serial rows use `--low-resource`.
+
+| Command | CPU seconds | CPU change | Peak RSS MiB | RSS change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `validate` | 1.574 -> 1.205 | -22.9% | 38.6 -> 34.4 | -11.0% | -32.4% |
+| `export` | 3.239 -> 3.138 | -3.0% | 78.0 -> 69.7 | -10.6% | -9.9% |
+| `export --checkpoints` | 4.222 -> 3.885 | -7.9% | 115.4 -> 104.8 | -8.4% | -10.5% |
+| Serial `export` | 3.133 -> 2.953 | -5.0% | 56.6 -> 52.3 | -7.7% | -5.1% |
+| Serial `export --checkpoints` | 3.841 -> 3.591 | -5.6% | 56.6 -> 52.4 | -7.3% | -5.6% |
+
+With one warmup and seven measured pairs on the largest local replay in
+each build, `export --checkpoints` also passed every output gate.
+
+| Build | CPU seconds | CPU change | Peak RSS MiB | RSS change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 11.06 | 5.615 -> 5.262 | -6.4% | 119.4 -> 106.7 | -11.3% | -10.7% |
+| 13.11 | 7.635 -> 7.158 | -5.8% | 134.4 -> 121.9 | -9.0% | -13.0% |
+| china-13.11 | 5.548 -> 5.083 | -9.7% | 124.8 -> 112.7 | -10.1% | -10.7% |
+
+### Where the CPU and allocations went
+
+On `02d4d478`, five additional alternating pairs with
+`perf stat -e instructions:u,cycles:u,branches:u,branch-misses:u`
+measured retired user instructions. One Valgrind DHAT run per binary and
+mode counted allocated blocks and cumulative bytes requested. A growing
+allocation can contribute more than once. The heap instrumentation alters
+thread scheduling, so the peak RSS results above use native runs.
+
+| Command | Instruction change | Allocated blocks | Requested MB |
+| --- | ---: | ---: | ---: |
+| `validate` | -26.8% | 1,224,876 -> 384,079 | 384 -> 328 |
+| `export` | -7.7% | 1,376,667 -> 889,409 | 2,396 -> 2,079 |
+| `export --checkpoints` | -7.4% | 2,516,515 -> 1,509,199 | 3,095 -> 2,604 |
+| Serial `export` | -7.1% | 1,376,290 -> 889,325 | 2,093 -> 2,053 |
+| Serial `export --checkpoints` | -6.8% | 2,516,015 -> 1,509,082 | 2,660 -> 2,568 |
+
+Separate `perf record -e cycles:u -F 1601 --call-graph dwarf,8192`
+profiles counted stacks containing each symbol across all threads.
+Inclusive shares overlap. In baseline validation, 36% of 2,965 symbolized
+stacks included the RPC sink and 27% included the Mermaid decompressor.
+In the baseline checkpoint export, 44% of 7,893 stacks included the
+table writer's batch flush and 34% included the Parquet Arrow writer.
+The latter appeared in 36% of the 6,644 candidate checkpoint stacks.
+
+- Validation checks ordinary field windows with the same exact-consumption
+  and finite-value rules as a full decode. It skips staging raw bytes,
+  rendering discarded geometry and retaining completed field and movement
+  rows. The record callbacks and Parquet writers still receive full rows.
+- A packed field header, a short quantized vector or a known movement
+  envelope can be read together when all required bits are present.
+  Longer or incomplete forms keep the original cursor and error rules.
+- Array walks reuse leaf paths and payloads. Between walks the sink trims
+  storage above 2,048 slots or 256 bytes per path or payload. A separate
+  cache holds at most 256 successful small float and object effect arrays.
+  A cache hit requires identical bytes, bit count and kind. Group paths
+  are borrowed through lookup and interned before the next block.
+- File-backed ReplayData streams directly into the codec. The writer
+  passes aligned 8,192-row buffers to Arrow and recycles them. These
+  changes reduce overlap between large allocations while preserving
+  the exact Parquet writes.
+
+The output gate rejected a 4,096-row Rust batch even though it still
+aligned to Parquet mini-batches. Field and checkpoint table hashes moved.
+Staging rendered values inline reduced allocation counts but increased
+validation CPU by 2.6% in five pairs. A separate trial bypassed some dense
+column gathers inside parquet-rs. Its instruction reduction came without
+a clear CPU gain and required a dependency fork. The shipped code keeps
+the existing dependency and wire format.
