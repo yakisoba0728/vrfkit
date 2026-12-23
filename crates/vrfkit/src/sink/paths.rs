@@ -24,6 +24,7 @@
 //! hash state, so a hit hashes nothing. Hit rate:
 //! docs/PERFORMANCE_NOTES.md#group-path-resolution-memo.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use vrf_decode::GroupHashState;
@@ -259,10 +260,18 @@ impl ExportSink<'_> {
         }
 
         let mut missed = false;
+        let lookup = BlockLookup {
+            cache: self.cache,
+            kind: GroupKind::for_block(header),
+        };
         let (path, group_source) = if header.is_actor {
-            self.resolve_actor_group_path(channel_index, actor_net_guid.0, header, &mut missed)
+            lookup.resolve_actor_group_path(
+                key.archetype_net_guid.map(NetworkGuid),
+                actor_net_guid.0,
+                &mut missed,
+            )
         } else {
-            self.resolve_subobject_group_path(header, &mut missed)
+            lookup.resolve_subobject_group_path(header, &mut missed)
         };
         let interned = self.channel_state.names.intern(&path);
         self.set_current_group_path(interned);
@@ -292,38 +301,56 @@ impl ExportSink<'_> {
             .insert(key, resolution, missed);
         function_count
     }
+}
 
+fn traced_archetype_paths<'a>(
+    cache: &'a NetGuidCache,
+    archetype: Option<NetworkGuid>,
+    missed: &mut bool,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let Some(guid) = archetype.filter(|guid| guid.is_valid()) else {
+        return (None, None);
+    };
+    (
+        traced_outer_path(cache, guid.0, missed),
+        traced_path(cache, guid.0, missed),
+    )
+}
+
+/// A resolution miss can borrow a declared path until the sink interns
+/// it. Only a composed path or an unknown GUID needs owned text.
+struct BlockLookup<'a> {
+    cache: &'a NetGuidCache,
+    kind: GroupKind,
+}
+
+impl<'a> BlockLookup<'a> {
     /// Actor blocks: the first group of the wanted kind matched by the combined
     /// archetype candidate, the archetype's outer (package) path, the archetype
     /// path unless it is a CDO, then the actor GUID's own path.
     fn resolve_actor_group_path(
         &self,
-        channel_index: u32,
+        archetype: Option<NetworkGuid>,
         actor_guid: u32,
-        header: &ContentBlockHeader,
         missed: &mut bool,
-    ) -> (String, &'static str) {
-        let archetype =
-            channel_archetype(self.channel_state, channel_index, NetworkGuid(actor_guid));
-        let (package_path, archetype_path) = self.archetype_paths_traced(archetype, missed);
-        let combined = combined_candidate(package_path.as_deref(), archetype_path.as_deref());
+    ) -> (Cow<'a, str>, &'static str) {
+        let (package_path, archetype_path) = traced_archetype_paths(self.cache, archetype, missed);
+        let combined = combined_candidate(package_path, archetype_path);
 
         // A ClassNetCache block accepts only a `_ClassNetCache` group: the key
         // `AggroBot_PC.AggroBot_PC_C` would otherwise bind the 14-field
         // RepLayout group, not the 4-field ClassNetCache one, and
         // ReadSerializedInt would consume the wrong number of bits.
-        let want = GroupKind::for_block(header);
-
-        if let Some(hit) = self.match_group(combined.as_deref(), want) {
-            return (hit, "actor_archetype_combined");
+        if let Some(hit) = self.match_group(combined.as_deref()) {
+            return (hit.into(), "actor_archetype_combined");
         }
-        if let Some(hit) = self.match_group(package_path.as_deref(), want) {
-            return (hit, "actor_archetype_outer");
+        if let Some(hit) = self.match_group(package_path) {
+            return (hit.into(), "actor_archetype_outer");
         }
-        if let Some(arch) = archetype_path.as_deref() {
+        if let Some(arch) = archetype_path {
             if !leaf(arch).starts_with("Default__") {
-                if let Some(hit) = self.match_group(Some(arch), want) {
-                    return (hit, "actor_archetype_path");
+                if let Some(hit) = self.match_group(Some(arch)) {
+                    return (hit.into(), "actor_archetype_path");
                 }
             }
         }
@@ -331,7 +358,6 @@ impl ExportSink<'_> {
             // A static actor arrives as a bare instance name (`AresWorldSettings`).
             return self.resolve_named_path(
                 actor_path,
-                want,
                 [
                     "actor_guid_path",
                     "actor_guid_unique_leaf",
@@ -344,11 +370,17 @@ impl ExportSink<'_> {
         // The best candidate even unmatched: the export needs a path, and the
         // raw bits still ship.
         if let Some(combined) = combined {
-            (combined, "actor_archetype_combined_unresolved_fallback")
+            (
+                combined.into(),
+                "actor_archetype_combined_unresolved_fallback",
+            )
         } else if let Some(package_path) = package_path {
-            (package_path, "actor_archetype_outer_unresolved_fallback")
+            (
+                package_path.into(),
+                "actor_archetype_outer_unresolved_fallback",
+            )
         } else {
-            (format!("<unknown:{actor_guid}>"), "actor_unknown")
+            (format!("<unknown:{actor_guid}>").into(), "actor_unknown")
         }
     }
 
@@ -358,15 +390,13 @@ impl ExportSink<'_> {
         &self,
         header: &ContentBlockHeader,
         missed: &mut bool,
-    ) -> (String, &'static str) {
-        let want = GroupKind::for_block(header);
+    ) -> (Cow<'a, str>, &'static str) {
         let (class_guid, object_guid) = (header.class_net_guid.0, header.object_net_guid.0);
 
         if class_guid != 0 {
             if let Some(class_path) = traced_path(self.cache, class_guid, missed) {
                 return self.resolve_named_path(
                     class_path,
-                    want,
                     [
                         "subobject_class_guid_path",
                         "subobject_class_guid_unique_leaf",
@@ -379,12 +409,11 @@ impl ExportSink<'_> {
         if object_guid != 0 {
             if let Some(obj_path) = traced_path(self.cache, object_guid, missed) {
                 let outer = traced_outer_path(self.cache, object_guid, missed);
-                if let Some(hit) = self.match_group(outer, want) {
-                    return (hit, "subobject_object_outer_path");
+                if let Some(hit) = self.match_group(outer) {
+                    return (hit.into(), "subobject_object_outer_path");
                 }
                 return self.resolve_named_path(
                     obj_path,
-                    want,
                     [
                         "subobject_object_guid_path",
                         "subobject_object_guid_unique_leaf",
@@ -399,69 +428,58 @@ impl ExportSink<'_> {
         } else {
             object_guid
         };
-        (format!("<unknown:{fallback_guid}>"), "subobject_unknown")
+        (
+            format!("<unknown:{fallback_guid}>").into(),
+            "subobject_unknown",
+        )
     }
 
-    /// `path` as a declared group of kind `want`, then as a unique leaf (an
+    /// `path` as a declared group of the wanted kind, then as a unique leaf (an
     /// ambiguous leaf binds nothing), then through the remap table (bare
     /// `InventoryComponent` never leaf-matches `AresInventory`), else `path`
     /// itself; `labels` name the four outcomes in that order. The kind guard on
     /// the leaf match keeps a RepLayout group from a ClassNetCache block.
     fn resolve_named_path(
         &self,
-        path: &str,
-        want: GroupKind,
+        path: &'a str,
         labels: [&'static str; 4],
-    ) -> (String, &'static str) {
-        if let Some(hit) = self.match_group(Some(path), want) {
-            return (hit, labels[0]);
+    ) -> (Cow<'a, str>, &'static str) {
+        if let Some(hit) = self.match_group(Some(path)) {
+            return (hit.into(), labels[0]);
         }
         if let Some(group) = self.cache.unique_leaf_match(path) {
-            if want.accepts(group) {
-                return (group.path.clone(), labels[1]);
+            if self.kind.accepts(group) {
+                return (group.path.as_str().into(), labels[1]);
             }
         }
-        let known = resolve_known_subobject_class_path(path, want);
-        if let Some(hit) = self.match_group(known, want) {
-            return (hit, labels[2]);
+        let known = resolve_known_subobject_class_path(path, self.kind);
+        if let Some(hit) = self.match_group(known) {
+            return (hit.into(), labels[2]);
         }
-        (path.to_owned(), labels[3])
+        (path.into(), labels[3])
     }
 
-    /// The canonical path of the first declared group of kind `want` that a
+    /// The canonical path of the first declared group of the requested kind that a
     /// lookup key of `candidate` finds. One function, so no caller can pick the
     /// wrong key generator or skip the `_ClassNetCache` guard.
-    fn match_group(&self, candidate: Option<&str>, want: GroupKind) -> Option<String> {
+    fn match_group(&self, candidate: Option<&str>) -> Option<&'a str> {
         let candidate = candidate?;
-        want.find(candidate, |key| {
+        self.kind.find(candidate, |key| {
             let group = self.cache.get_group_by_path(key)?;
-            want.accepts(group).then(|| group.path.clone())
+            self.kind.accepts(group).then_some(group.path.as_str())
         })
     }
+}
 
+impl ExportSink<'_> {
     /// `(outer path, path)` of a valid archetype GUID; either is `None` while
-    /// the cache lacks it. Owned: borrowing them measured no gain.
+    /// the cache lacks it. Actor records own both strings.
     pub(super) fn archetype_paths(
         &self,
         archetype: Option<NetworkGuid>,
     ) -> (Option<String>, Option<String>) {
-        self.archetype_paths_traced(archetype, &mut false)
-    }
-
-    /// [`Self::archetype_paths`], noting in `missed` a lookup a new GUID could
-    /// fill (see [`BlockPathMemo`]).
-    fn archetype_paths_traced(
-        &self,
-        archetype: Option<NetworkGuid>,
-        missed: &mut bool,
-    ) -> (Option<String>, Option<String>) {
-        let Some(guid) = archetype.filter(|guid| guid.is_valid()) else {
-            return (None, None);
-        };
-        (
-            traced_outer_path(self.cache, guid.0, missed).map(str::to_owned),
-            traced_path(self.cache, guid.0, missed).map(str::to_owned),
-        )
+        let (outer, path) = traced_archetype_paths(self.cache, archetype, &mut false);
+        (outer.map(str::to_owned), path.map(str::to_owned))
     }
 
     /// A ClassNetCache block's function count: its group's declared slot count,
@@ -566,7 +584,11 @@ pub(super) fn combined_candidate(
     {
         return Some(pkg.to_owned());
     }
-    Some(format!("{pkg}.{class_name}"))
+    let mut combined = String::with_capacity(pkg.len() + 1 + class_name.len());
+    combined.push_str(pkg);
+    combined.push('.');
+    combined.push_str(class_name);
+    Some(combined)
 }
 
 /// The [`KNOWN_SUBOBJECT_CLASS_PATHS`] target for `object_path`'s leaf and kind.
@@ -781,6 +803,39 @@ mod tests {
             .set_net_guid_path(8, "Default__Smoke_C", Some(NetworkGuid(9)));
         rig.cache.set_net_guid_path(9, "/Game/Effects/Smoke", None);
         rig
+    }
+
+    #[test]
+    fn a_block_miss_borrows_the_path_until_it_is_interned() {
+        let mut rig = smoke_rig();
+        rig.cache.set_net_guid_path(10, "Smoke_C", None);
+        rig.cache.set_net_guid_path(11, "Unmapped", None);
+        let lookup = BlockLookup {
+            cache: &rig.cache,
+            kind: GroupKind::RepLayout,
+        };
+        let declared = "/Game/Effects/Smoke.Smoke_C";
+        for (archetype, actor, path, source) in [
+            (
+                Some(NetworkGuid(8)),
+                0,
+                declared,
+                "actor_archetype_combined",
+            ),
+            (None, 10, declared, "actor_guid_unique_leaf"),
+            (None, 11, "Unmapped", "actor_guid_unresolved_fallback"),
+        ] {
+            let mut missed = false;
+            let (resolved, label) = lookup.resolve_actor_group_path(archetype, actor, &mut missed);
+            assert!(matches!(resolved, Cow::Borrowed(hit) if hit == path));
+            assert_eq!(label, source);
+            assert!(!missed);
+        }
+        let mut missed = false;
+        let (unknown, label) = lookup.resolve_actor_group_path(None, 12, &mut missed);
+        assert_eq!(unknown, "<unknown:12>");
+        assert_eq!(label, "actor_unknown");
+        assert!(missed);
     }
 
     /// A static actor on a recycled channel is not decoded under the previous
