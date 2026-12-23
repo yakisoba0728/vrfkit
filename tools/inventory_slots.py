@@ -49,12 +49,12 @@ def _array(raw, width, handles, previous_count=0):
         count, elements, leaves = parse_array(raw, width, set(handles))
     except InputError as exc:
         raise WireError("inventory_array") from exc
-    # The two observed sparse shapes only apply to MultiContents. A
-    # three-entry list can replace its first two items without re-sending
-    # the third. Otherwise an incomplete write must append to known data.
+    # Only MultiContents sent sparse writes. A two- or three-item list
+    # can replace a nonempty prefix, preserving the rest at the same
+    # indices. Otherwise an incomplete write must append to known data.
     if count == elements:
         start = 0
-    elif handles == (2,) and count == previous_count == 3 and elements == 2:
+    elif handles == (2,) and count == previous_count and count in (2, 3) and 0 < elements < count:
         start = 0
     elif handles == (2,) and elements and previous_count + elements == count:
         start = previous_count
