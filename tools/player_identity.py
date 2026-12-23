@@ -78,7 +78,8 @@ def spawned_character_rows(fields_path: Path) -> list[dict]:
     # every column (146 MB for the 10 rows a 61 MB replay has).
     return [row for _, row in iter_selected(
         fields_path, _COLUMNS,
-        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"))]
+        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"),
+        probe_columns=["field_name"])]
 
 
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:

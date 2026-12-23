@@ -237,28 +237,45 @@ def _row_group_outside(group, index, low, high):
     return (high is not None and stats.min >= high) or (low is not None and stats.max < low)
 
 
-def iter_selected(path, columns, mask, window=None):
+def iter_selected(path, columns, mask, window=None, probe_columns=None):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
     `window=(column, low, high)` skips every row group whose statistics prove
     the column has no value in [low, high) (either bound may be None). The
     caller's `mask` must already reject rows outside the window: the skip only
-    saves reading them, and ordinals still count the skipped rows."""
+    saves reading them, and ordinals still count the skipped rows.
+
+    `probe_columns` first reads only those columns per row group and skips a
+    group whose `mask` matches no row there; `mask` must only read those
+    columns in that pass. It halves work for a selective predicate on a large
+    table with one column dictionary."""
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
-        if window is None:
+        if window is None and probe_columns is None:
             plan = [None]  # one stream over every row group
         else:
-            index = source.schema_arrow.names.index(window[0])
+            index = (source.schema_arrow.names.index(window[0])
+                     if window is not None else None)
             plan = range(source.num_row_groups)
         for group in plan:
             options = {}
             if group is not None:
                 meta = source.metadata.row_group(group)
-                if _row_group_outside(meta, index, window[1], window[2]):
+                if index is not None and _row_group_outside(meta, index, window[1], window[2]):
                     ordinal += meta.num_rows
                     continue
+                if probe_columns is not None:
+                    hit = False
+                    for probe in source.iter_batches(
+                            batch_size=65536, columns=probe_columns, use_threads=False,
+                            row_groups=[group]):
+                        if pc.any(pc.fill_null(mask(probe), False)).as_py():
+                            hit = True
+                            break
+                    if not hit:
+                        ordinal += meta.num_rows
+                        continue
                 options["row_groups"] = [group]
             for batch in source.iter_batches(batch_size=65536, columns=columns,
                                              use_threads=False, **options):

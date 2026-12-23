@@ -318,6 +318,15 @@ def project_kill_state(document: Any) -> dict[str, Any]:
     main_coordinates: set[tuple[int, int]] = set()
     counts = Counter({key: 0 for key in _COUNT_KEYS})
     counts["input_observations"] = len(indexed)
+    state_tokens: dict[int, Any] = {}
+
+    def token_of(state: dict[str, Any]) -> Any:
+        key = id(state)
+        token = state_tokens.get(key)
+        if token is None:
+            token = _state_token(state)
+            state_tokens[key] = token
+        return token
 
     def check_owner(item: dict[str, Any], index: int) -> None:
         component = (export_id, item["object_net_guid"])
@@ -410,8 +419,8 @@ def project_kill_state(document: Any) -> dict[str, Any]:
             versions = [(0, entity["base"])] + [
                 (revision["revision_index"], revision) for revision in entity["revisions"]
             ]
-            token = _state_token(snapshot)
-            matched = [revision_index for revision_index, state in versions if _state_token(state) == token]
+            token = token_of(snapshot)
+            matched = [revision_index for revision_index, state in versions if token_of(state) == token]
             if matched:
                 snapshot_matches.append({**common, "matched_revision_indices": matched})
                 counts["checkpoint_matches"] += 1

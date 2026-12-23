@@ -98,13 +98,14 @@ class ActorState:
 
 
 def _handles(export: Path, manifest: dict) -> dict:
-    if not declared_members(export, manifest, "Comp_AbilityStatisticsReplicator_C"):
+    members = declared_members(export, manifest, "Comp_AbilityStatisticsReplicator_C")
+    if not members:
         return None  # the build has no such component: no casts, counted
-    members = declared_members(export, manifest, "Comp_AbilityStatisticsReplicator_C",
-                               names={"Effects", "AffectedTargetsArray", "EffectLocations"})
+    wanted = {"Effects", "AffectedTargetsArray", "EffectLocations"}
     by_name = defaultdict(list)
     for handle, name in sorted(members.items()):
-        by_name[name].append(handle)
+        if name in wanted:
+            by_name[name].append(handle)
     for name in ("Effects", "AffectedTargetsArray"):
         if len(by_name[name]) != 1:
             raise ValueError(f"the export declares {len(by_name[name])} {name} handles, not 1")
