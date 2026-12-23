@@ -24,7 +24,7 @@ import force_damage as damage
 import force_modules as force
 from force_motion import ForceMotion
 from force_tracks import History
-from movement_evidence import Actors
+from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations
 from rope_evidence import Evidence
 from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
@@ -50,44 +50,13 @@ def _source(export, stream):
     return iter_selected(export / (stream + ".parquet"), columns, mask, probe_columns=["group_path"])
 
 
-def _registries(export, snapshots):
-    """Only open registries with force snapshots. Keep global actor ordinals."""
-    scopes = {row["checkpoint_index"] for _, row in snapshots}
-    guids = {i: {} for i in scopes}
-    if not scopes:
-        return {}, {}
-
-    def mask(batch):
-        return pc.is_in(batch.column("checkpoint_index"), pa.array(sorted(scopes)))
-
-    def selected(name, columns):
-        return iter_selected(export / ("checkpoint_" + name + ".parquet"), ["checkpoint_index", *columns],
-                             mask, probe_columns=["checkpoint_index"])
-
-    for _, row in selected("net_guids", ["net_guid", "path", "outer_net_guid"]):
-        registry = guids[row["checkpoint_index"]]
-        if row["net_guid"] in registry:
-            raise ValueError("Checkpoint NetGUID repeated in one registry")
-        registry[row["net_guid"]] = row["path"], row["outer_net_guid"]
-    rows = {i: [] for i in scopes}
-    cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-    for pair in selected("actors", cols):
-        rows[pair[1]["checkpoint_index"]].append(pair)
-    actors = {}
-    for i, entries in rows.items():
-        actors[i] = Actors(r for _, r in entries)
-        for opening in actors[i].opens.values():
-            opening["physical_row_ordinal"] = entries[opening["physical_row_ordinal"]][0]
-    return guids, actors
-
-
 def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons):
     for stream in ("fields", "checkpoint_fields"):
         source = _source(export, stream)
         checkpoint = stream == "checkpoint_fields"
         if checkpoint:
             source = list(source)
-            guids, actors = _registries(export, source)
+            guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
         for rows in force.grouped(source):
             index, first = rows[0]
             scope = first.get("checkpoint_index")

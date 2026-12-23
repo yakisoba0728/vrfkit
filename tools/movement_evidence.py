@@ -1,12 +1,14 @@
-"""Physical actor and movement rows shared by main-stream movement reports."""
+"""Physical actor rows by population and movement rows from the main stream."""
 from __future__ import annotations
 
 from bisect import bisect_left
 import math
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
-from wire_bits import read_parquet
+from wire_bits import iter_selected, read_parquet
 
 
 class Actors:
@@ -43,6 +45,36 @@ class Actors:
                     or end["channel_index"] != found["channel_index"]):
             return None
         return found
+
+
+def checkpoint_registries(export, scopes):
+    """Load selected snapshots, retaining global actor row ordinals."""
+    guids = {i: {} for i in scopes}
+    if not scopes:
+        return {}, {}
+
+    def mask(batch):
+        return pc.is_in(batch.column("checkpoint_index"), pa.array(sorted(scopes)))
+
+    def selected(name, columns):
+        return iter_selected(export / ("checkpoint_" + name + ".parquet"), ["checkpoint_index", *columns],
+                             mask, probe_columns=["checkpoint_index"])
+
+    for _, row in selected("net_guids", ["net_guid", "path", "outer_net_guid"]):
+        registry = guids[row["checkpoint_index"]]
+        if row["net_guid"] in registry:
+            raise ValueError("Checkpoint NetGUID repeated in one registry")
+        registry[row["net_guid"]] = row["path"], row["outer_net_guid"]
+    rows = {i: [] for i in scopes}
+    cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
+    for pair in selected("actors", cols):
+        rows[pair[1]["checkpoint_index"]].append(pair)
+    actors = {}
+    for i, entries in rows.items():
+        actors[i] = Actors(r for _, r in entries)
+        for opening in actors[i].opens.values():
+            opening["physical_row_ordinal"] = entries[opening["physical_row_ordinal"]][0]
+    return guids, actors
 
 
 class Movement:
