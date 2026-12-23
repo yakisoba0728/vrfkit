@@ -110,7 +110,7 @@ pub use overlay::{
     OverlayTable, apply_overlay, apply_overlay_resolved, apply_overlay_with_checksum,
     apply_overlay_with_handle, canonical_group, group_hash_state, lookup_checksum,
     resolve_field_type, resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed,
-    resolve_overlay,
+    resolve_overlay, validate_overlay_resolved,
 };
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};

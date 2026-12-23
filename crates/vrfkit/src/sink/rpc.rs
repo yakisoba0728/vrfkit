@@ -122,7 +122,7 @@ impl LifeChangeKind {
 /// function, the parameter's name, handle and declared checksum and the
 /// parameter group, so the memo computes it once per parameter. Checks that read
 /// live cache state or the block's group stay at the use site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ParamRoute {
     life_change: Option<LifeChangeKind>,
     effect: Option<EffectArrayKind>,
@@ -319,11 +319,21 @@ impl ExportSink<'_> {
                 }
             };
 
-            let raw_bits = copy_raw_bits(sub, payload_bits);
-
-            // The overlay keys on the parameter group; only the
-            // `current_group_path` fallback has a cached hash.
+            // A parameter with an additive route still needs its copied
+            // payload, even on a stats-only walk.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
+            if !self.retain_fields_and_movement && route == ParamRoute::default() {
+                self.stats.check_plain_field(
+                    resolution,
+                    overlay_group,
+                    param_name,
+                    sub,
+                    payload_bits,
+                );
+                emitted_any = true;
+                continue;
+            }
+            let raw_bits = copy_raw_bits(sub, payload_bits);
             let (value_i64, value_f64, value_bool, mut value_str) = apply_overlay_resolved(
                 resolution,
                 overlay_group,

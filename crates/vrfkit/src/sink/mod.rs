@@ -8,8 +8,9 @@
 //! emitted whole as one marked preservation row, never as fabricated fields, so
 //! the Parquet output stays a **lossless** representation of the stream.
 //!
-//! `vrfkit validate` runs this whole path and writes no file, so it times the
-//! sink alone: docs/PERFORMANCE_NOTES.md#what-the-whole-sink-costs.
+//! Validation performs the same walks and counts the same rows. Where no
+//! other pass consumes a field, it checks the original bits in place and
+//! omits the row and its display text.
 
 mod blobs;
 mod failure_stats;
@@ -26,8 +27,8 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use vrf_decode::{
-    ArrayDecodeStats, GroupHashState, OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayStats,
-    OverlayTable, group_hash_state,
+    ArrayDecodeStats, GroupHashState, OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayResolution,
+    OverlayStats, OverlayTable, group_hash_state, validate_overlay_resolved,
 };
 use vrf_export::{
     ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, FieldValue,
@@ -368,6 +369,27 @@ export_counters! {
 }
 
 impl ExportStats {
+    /// Count a plain field during validation or diagnostics. There is no
+    /// additive pass, identity lookup or output row that needs its value.
+    fn check_plain_field(
+        &mut self,
+        resolution: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        reader: vrf_bitio::BitReader<'_>,
+        bit_count: u32,
+    ) {
+        validate_overlay_resolved(
+            resolution,
+            group,
+            name,
+            reader,
+            bit_count,
+            &mut self.overlay,
+        );
+        self.fields_emitted += 1;
+    }
+
     /// `route`'s child-row counter; no wildcard, so a new route does not
     /// compile until it has one.
     fn route_children(&mut self, route: MeasuredArrayRoute) -> &mut u64 {
@@ -757,7 +779,8 @@ impl<'a> ExportSink<'a> {
 
     /// Push one field row, stamped with the current block context. Every
     /// `FieldRecord` this crate produces is built and counted here, so no call
-    /// site can get the six block-context columns or `fields_emitted` wrong.
+    /// site can get the six block-context columns wrong. A stats-only walk
+    /// counts plain fields directly in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, row: FieldValues) {
         self.stats.fields_emitted += 1;
         if !self.retain_fields_and_movement {
