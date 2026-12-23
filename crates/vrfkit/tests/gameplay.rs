@@ -375,6 +375,31 @@ fn phase_raw_window_must_equal_the_overlay_exactly() {
     }
 }
 
+#[test]
+fn swiftplay_phase_rows_use_the_same_measured_identity() {
+    let mut field = phase_field();
+    field.group_path = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
+Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache"
+        .into();
+    field.value = FieldValue::I64(4);
+    field.raw_bits = Some(smallvec![4]);
+    let projected = round_phase_event(&field).unwrap().unwrap();
+    assert_eq!(
+        projected.kind,
+        GameplayKind::RoundPhaseObserved(RoundPhase::BuyPhaseEnd)
+    );
+    let GameplaySource::MainField(source) = projected.source else {
+        panic!()
+    };
+    assert!(std::ptr::eq(source, &field));
+    let mut changed = field;
+    changed.compatible_checksum = Some(1);
+    assert_eq!(
+        round_phase_event(&changed).unwrap_err(),
+        GameplayError::PhaseIdentity
+    );
+}
+
 fn native_chunk(group: &str, bytes: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
     add_fstring(&mut body, "synthetic-native-event");
