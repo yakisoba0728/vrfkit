@@ -15,6 +15,7 @@ PREFIX = "/Script/InputTooling.AimTooling"
 SKELETAL = PREFIX + "SkeletalTargetComponent"
 POINTS = PREFIX + "PointsTargetComponent"
 COMPONENTS = {SKELETAL: "PMAimToolingTarget", POINTS: "PMAimToolingPointsTarget"}
+POINT_BUILDS = BUILDS - {"++Ares-Core+release-" + v for v in ("12.10", "12.11", "13.00")}
 PARENTS = {SKELETAL: {"CollisionCylinder"},
            POINTS: {"TheScene", "CollisionCylinder", "Collision", "SageWallCollision"}}
 MEMBERS = {2: ("AttachParent", 4168371630), 4: ("AttachChildren", 810359350), 5: ("AttachChildren", 204961225),
@@ -70,6 +71,8 @@ class Decoder:
         if (self.build not in BUILDS or path not in COMPONENTS or first.get("checkpoint_index") != self.scope
                 or (self.scope is None) != (first.get("checkpoint_id") is None)):
             raise WireError("aim_scope")
+        if path == POINTS and (self.scope is not None or self.build not in POINT_BUILDS):
+            raise WireError("aim_point_scope")
         if tuple(r["handle"] for _, r in rows) != ORDER[path]:
             raise WireError("aim_order")
         declaration = self.declared.get(path, {})

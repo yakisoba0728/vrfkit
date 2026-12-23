@@ -61,6 +61,16 @@ def modify(j, **kw):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_points_require_a_measured_build_and_population(self):
+        for version in ("12.10", "12.11", "13.00"):
+            build = "++Ares-Core+release-" + version
+            self.assertEqual(decode(fields(BODY), build=build)["target_id"], 0)
+            with self.assertRaisesRegex(WireError, "aim_point_scope"):
+                decode(fields(), build=build)
+        for cp in (0, 1):
+            with self.assertRaisesRegex(WireError, "aim_point_scope"):
+                decode(fields(scope=cp), scope=cp)
+
     def test_two_opening_layouts_preserve_zero_and_largest_measured_byte(self):
         pairs = fields(BODY) + fields(code=254, first=23)
         groups = list(grouped(iter(pairs)))
