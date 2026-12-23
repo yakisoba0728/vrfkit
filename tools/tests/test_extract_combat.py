@@ -40,7 +40,7 @@ def records():
             a.row(90, "AggregateDeaths", 1, 120, 18)]
 
 
-def fixture(root, fields=None, event=None, *, extra=(), declarations=None):
+def fixture(root, fields=None, event=None, *, extra=(), declarations=None, registry=None):
     src = root / "export"
     src.mkdir()
 
@@ -52,8 +52,8 @@ def fixture(root, fields=None, event=None, *, extra=(), declarations=None):
                                         for h, (n, c) in slots.items()]} for group, slots in profiles.items()]
     doc = {"replay_build": a.BUILD, "net_field_export_groups": groups}
     (src / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
-    registry = a.REGISTRY | REGISTRY | d.REG
-    table("net_guids", [dict(net_guid=i, path=n, outer_net_guid=o) for i, (n, o) in registry.items()])
+    references = a.REGISTRY | REGISTRY | d.REG | (registry or {})
+    table("net_guids", [dict(net_guid=i, path=n, outer_net_guid=o) for i, (n, o) in references.items()])
     table("actors", [*a.ACTORS, r.actor(50, 12), r.actor(52, 13), *extra])
     table("fields", records() if fields is None else fields, FIELD_SCHEMA)
     table("events", [dict(death(), group="other"), event if event is not None else death(seconds=.09375)])
