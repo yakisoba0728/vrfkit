@@ -313,9 +313,9 @@ ADDITIONS = pins([
     # and 1 with 20.6 on every same-packet pair.
     ("/Script/ShooterGame.ZoomMultiplierComponent", "Int32",
      ("SourceZoomLevel", "TargetZoomLevel")),
-    # Hold-to-interact objects (plant/defuse, orbs, doors): HighestProgress
-    # advances 1/128 per tick as a 0..1 float (a u32 read is not monotonic);
-    # bIsActive is the 1-bit interacting flag.
+    # HighestProgress tracks elapsed seconds plus the starting offset on
+    # reciprocal user/target holds. It can exceed one (docs/INPUT_EVENTS.md).
+    # bIsActive occupies one bit. The user array identifies the interaction.
     ("/Script/ShooterGame.UsableComponent", "Float", "HighestProgress"),
     ("/Script/ShooterGame.UsableComponent", "Bool", "bIsActive"),
     # The user side of a hold-to-interact (plant, defuse, orb), one struct per

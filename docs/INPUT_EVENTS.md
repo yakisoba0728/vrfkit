@@ -1,0 +1,303 @@
+# Controller captures, inventory and hold interactions
+
+Use these reports together to distinguish an input from the state the game
+subsequently replicated. For example, an equip input contains a NetGUID. A
+slot press contains a slot selection. To find out which item the character
+actually equipped, check `NewCurrentEquippable` too.
+
+Start with a [CLI export](USAGE.md) made with `--checkpoints`. Choose three
+new output directories outside the export. Only the modifiers and the optional
+effect join need the checkpoint tables.
+
+```bash
+python tools/extract_input_actions.py --export-dir export --out-dir actions
+python tools/extract_slot_modifiers.py --export-dir export --out-dir modifiers
+python tools/extract_hold_interactions.py --export-dir export --out-dir holds --with-effects
+```
+
+Each report includes a receipt. Physical row ordinals count from zero in
+the corresponding Parquet file before filtering. Keep the report private.
+It includes raw field windows, times and in-replay identifiers.
+
+## Find the character
+
+In 1,073 replays across 29 builds, 1,030 replays on 15 builds carry
+`ClientReplayReceiveInputEventProcessingCapture`. Each call in those exports
+has two consecutive rows, `PlayerID` then `InputEventData`. The two rows
+share a controller actor, object, channel, packet, time and ClassNetCache
+group. The exported handle on both rows is the function handle 0. In the
+`ReplayPlayerController` parameter declaration the handles are 0 and 1,
+with checksums 2396673102 and 2690731358. The function checksum is 1158893449.
+
+`actions.ndjson` keeps the wire windows and both physical row ordinals, even
+on rejection. Its `player_id` is the first parameter read as a little-endian
+i32. Look up the unique preceding `PlayerId` on a Bomb or Swiftplay
+end-of-round-credits PlayerState, then the last preceding `SpawnedCharacter`
+on that state. Use physical row order even within a packet. Keep cleared,
+missing or ambiguous observations unresolved. All 58,595,804 measured calls
+resolve this way. Equating the ID to the state actor NetGUID happens to
+work on 385,401 calls and equating it to the character NetGUID on zero.
+
+## Read the second parameter
+
+An independent reader using integer shifts, the Rust
+`vrf_decode::input_event::decode` reader and `tools/input_event.py` read
+the entire parameter LSB first. Pass the full `replay_build`, including the
+`++Ares-Core+release-` prefix. A one-byte IntPacked integer gives a body
+length in bits. The low four body bits are the tag. Zero pad the body to
+the next byte boundary, then read one more byte. Only tag 4 admits a
+nonzero final byte, and only the value 1.
+
+| Tag | Calls | Body bits including tag | Remaining body in wire order |
+|---:|---:|---:|---|
+| 0 | 21,822,372 | 41 | pressed bit, four-bit code, f32 movement time in seconds |
+| 1 | 18,943,664 | 15 | pressed bit, ten-bit selection word |
+| 3 | 6,627,093 | 6 | jump pressed bit, zero bit |
+| 4 | 10,349,209 | 12, 20 or 28 | packed item NetGUID, including null |
+| 8 | 97,578 | 20 or 28 | packed non-null item NetGUID |
+| 10 | 755,888 | 13 | eight-bit interaction code, pressed bit |
+
+The older `extract_input_events.py` still reproduces its version-one
+statistics. In that report the fifth body bit is a continuation bit for
+tags 4 and 8 and part of the code for tag 10. Its 36-bit tag-0 `sequence`
+is the code concatenated with the clock. In all 10,427,302 same-player
+successive tag-0 pairs with a step of one, the clock bits were unchanged.
+In 10,420,801 of those pairs both edges were releases.
+
+### Timed buttons and jumps
+
+Tag 0 carried 113,744 copies of `-1.0` and 21,708,628 positive times.
+Keep the sentinel and allow clock resets. Of the positive times, 21,451,243
+had a same-character `movement.parquet` sample within 30 ms of the input.
+In 19,658,218 cases the clock differed from `timestamp / 128` of the
+nearest sample by less than 100 ms. Moving the query forward by two seconds
+gave 20,848,822 nearby samples, none with a clock match even at 100 ms.
+
+`button_hint` describes associations. A held fire input can produce many
+rounds and an input can be ignored. The table counts presses with at least
+one observation within 50 ms on the same character. The last column applies
+the same window two seconds later. Item observations use the preceding
+`Owner` of the item. Reload and firing states use the path of the reference
+in `EquippableStateMachineComponent.CurrentState`.
+
+| Code | Hint | Presses | Observation | Nearby | Shifted |
+|---:|---|---:|---|---:|---:|
+| 0 | primary | 2,440,127 | magazine ammo decrease | 1,242,634 | 108,677 |
+| 0 | primary | 2,440,127 | `FiringState` | 714,360 | 34,899 |
+| 1 | secondary | 1,047,049 | `TargetZoomLevel` write | 302,321 | 14,674 |
+| 2 | reload | 227,577 | `ReloadState` | 143,439 | 784 |
+| 6 | drop | 52,476 | an item loses this owner | 47,694 | 1,045 |
+| 14 | crouch | 1,531,138 | `bCrouchHeld` write | 1,489,660 | 132,023 |
+
+Of the nearby crouch writes, 1,487,706 nearest ones held true. Codes 4,
+5 and 7 through 13 appear only as releases.
+
+Code 3 has 11,243 presses in 354 recordings. Take the character's last
+`NewCurrentEquippable` from a strictly earlier tick. On that item 974
+presses have a `ZoomStateLevel2` write within 50 ms, 788 on `BoltSniper_C`
+and 186 on `Gun_Deadeye_X_Giantslayer_Prototype_FireRatePrototype_C`.
+Including `BufferedZoomLevel2` raises this to 1,158 distinct presses
+versus 35 two seconds later. However, the preceding item was melee in
+4,070 cases. On 7,304 presses the same player's next input is an
+immediate release of code 3 on the same tick. Of these, 4,159 have a
+nearby equipment write. The observations do not establish a single
+action or physical key for code 3.
+
+For tag 3, use an independent upward transition in the movement stream.
+For successive same-character samples less than 25 ms apart, require
+`abs(previous.vel_z) < 10` and `vel_z > 250`. Among 1,653,845 transitions
+in exports with jump presses, 1,643,127 had a press within 20 ms, compared
+with 40,451 after shifting the query two seconds. There were 3,215,052
+presses, so counting them would substantially overcount those transitions.
+
+### Slots and item references
+
+The low four bits of the tag-1 selection word give a slot between 0 and
+15. The unused middle bits are zero. In 2,306 captures the high bits
+also select a nonzero `MultiContents` index. Exact length alone cannot
+distinguish the two layouts. The same word 269 selects slot 13 index 2
+on 13.05 and slot 13 index 1 on 13.11.
+
+| Builds with input captures | Measured selection words |
+|---|---|
+| 12.08, 12.09, 13.01, 13.02, 13.04, 13.05, 13.06 | `slot + 128 * index`. Nonzero indices 1 and 2 for slot 12, 1 through 3 for slot 13 |
+| 13.10, 13.11 | `slot + 256 * index`. Nonzero indices 1 and 2 for slots 13 and 14 |
+| 12.10, 12.11, 13.00, 13.08, 13.09, china-13.11 | Only a zero index was observed |
+
+To check this, take the next capture by the same player after a press,
+requiring the same replay time and a non-null tag-4 item. Resolve the
+preceding `AresInventory.ItemSlots` write at handle `slot + 2`, then the
+indexed item on that slot object. Of 1,069 such pairs with a nonzero
+index, all picked the same item. Applying the earlier layout throughout
+would pick the wrong index on all 76 later pairs. The reference match tests
+the interpretation independently of which bit widths consume the window.
+
+For any slot, `slot_observation` gives the previous binding and item write
+ordinals when available. A clear differs from a missing write and a known
+list can be shorter than the requested index. A malformed replacement
+invalidates the old observation. `MultiContents` can append or replace only
+a prefix. The measured main-stream sparse changes comprise 725 appends,
+seven replacements of item zero and three replacements of items zero and
+one. Unwritten items retain their own source ordinals.
+
+Tags 4 and 8 begin with an IntPacked at body offset 4, with minimal width
+and a nonzero even reference except for the one-byte null on tag 4.
+All 6,290,852 nonzero references resolved to an actor class. Of the
+6,193,274 nonzero tag-4 calls, 5,237,678 matched the nearest same-character
+`NewCurrentEquippable` within 50 ms by **item**, and 4,523,349 matched at
+the exact time. The separate trailer byte was 1 on 3,997,995 null and
+452,667 non-null calls. Its meaning remains open.
+
+For tag 8 the nearest loss of ownership within 50 ms was for the same
+item on 97,572 of 97,578 calls. Looking for any loss of ownership at the
+shifted time gave 1,690 hits. There were 48,789 adjacent same-player
+pairs of tag-8 calls identical in time and item. Keep both. Tag 8 was
+absent on 12.10, 12.11 and 13.00.
+
+### Contiguous release batches
+
+Treating every release as a deliberate player action can make the
+analysis misleading. `release_batches.ndjson` groups two measured run
+shapes. Every call remains in `actions.ndjson`. Join on
+`release_batch_index` or slice from `first_action_index` for `action_count`
+records. A missing batch index leaves the individual edge unclassified.
+
+A run requires consecutive parameter pairs, packet IDs advancing by one,
+a single player, controller, channel and replay timestamp, and bit-identical
+tag-0 clocks. It starts with increasing timed releases containing the nine
+release-only codes listed above. Next come increasing slot releases with
+item index zero. The two observed suffixes differ.
+
+- Compact runs end at slot 13 (14 from 13.09 onward) and may include an
+  interaction clear. They can omit slots. No compact form was seen in
+  12.10 or 13.00.
+- Extended runs include slots 6, 11, 12 and 15. From 13.09 onward the
+  wire then sends an extra slot zero, marked `trailing_slot_zero`. Keep
+  that literal zero. There is no measured slot 16 input. A jump release
+  can follow, then a required interaction clear.
+
+Across the 29 builds, the reader found 556,157 compact and 197,110
+extended batches. Together they account for 20,760,537 input calls.
+An independent check started at each of the 753,674 code-4 releases
+and walked both ways, looking for the same sequences in the raw bits.
+It recovered the same 753,267 ranges. The remaining 407 anchors lacked
+a complete range. Of the accepted batches, 16,635 had a trailing slot
+zero, 193,320 included a jump release and 243,692 included a clear.
+
+### Interaction codes
+
+Tag 10 carried codes 1 and 254 on both edges and 255 only on release.
+A code-255 release can end a release batch. For the other two, compare
+`InteractableUserComponent.CurrentUsingComponent` on the mapped character.
+These are same-character observations within 50 ms, with the same
+two-second shift as above.
+
+| Code | Edge | Calls | Component write | Nearby | Shifted |
+|---:|---|---:|---|---:|---:|
+| 1 | press | 51,385 | non-null | 22,174 | 893 |
+| 1 | release | 52,303 | clear | 9,215 | 796 |
+| 254 | press | 188,912 | non-null | 14,701 | 703 |
+| 254 | release | 185,974 | clear | 4,682 | 641 |
+| 255 | release | 277,314 | clear | 86 | 1 |
+
+No specific key binding follows from these observations. For example,
+the same interaction code may be near a plant attempt or a different use.
+Use the target component to distinguish them.
+
+## Slot modifiers across three layouts
+
+`modifiers.ndjson` covers 69,737 main and 188,386 checkpoint
+`AresInventory.SlotModifiers` windows. The checksum 94312920 survives
+both changes below. The checkpoints use their own declarations, binding
+rows and `checkpoint_index`. An index is zero-based. Handles in the table
+are the exported handles after removing the wire bias.
+
+| Builds | Parent | Two array elements | Main | Checkpoint |
+|---|---:|---|---:|---:|
+| 11.06 through 12.03 | 25 | handle 26, packed component reference | 2,425 | 5,973 |
+| 12.04 through 13.08 | 25 | handles 26 and 27, byte pairs (14, 0) and (15, 1) | 62,427 | 169,231 |
+| 13.09 through 13.11 including china-13.11 | 26 | handles 27 and 28, byte pairs (15, 0) and (16, 1) | 4,885 | 13,182 |
+
+The first form points to two distinct `SlotModifierComponent` objects.
+Their `Inventory` fields independently point back to the parent inventory
+on all 16,796 objects. The first element reports `TargetSlot` 14 and
+omits `AddedCompatibility`. Leave that compatibility null. The second
+reports 15 and 1. The inline forms declare `TargetSlot` checksum 117149320
+and `AddedCompatibility` checksum 615017706. Each value occupies eight bits.
+These are measured pairs, with no assumption about an underlying enum
+name or a default for the omitted legacy value.
+
+All 516,246 target indices and all 507,848 explicit compatibility indices
+resolve through `ItemSlots` on the same inventory, character, packet and
+snapshot. This also confirms that the later target 16 is a real inventory
+slot. It does not supply any missing bits in a controller capture.
+
+## Reconstruct a hold
+
+`users.ndjson` records contiguous updates on each character's
+`InteractableUser` component. A start points to a non-null `Usable` on
+another actor and sets `Character` to the user actor. `holds.ndjson`
+links those starts to clears and records the target actor, the NetGUID
+paths or actor class where available, and the original field coordinates.
+Check the following evidence separately.
+
+1. The target's `UsableComponent.AuthUsingCharacters` array must point
+   back to the user component at the original start. Its nonempty parent
+   is read independently of the emitted `User` child and compared bit
+   for bit. A reference to the pawn instead of the component fails.
+2. A clear advances `ChangeId` by one, clears both references, resets
+   `RespawnNumber` and `CurrentUsingStartTime` to -1 and sends the negative
+   maximum finite f32 in `NetTimestamp`. The clear carries `UseFinishType`
+   1 or 2. A sparse two-clock rewrite advances `ChangeId` by two. It ends
+   a segment as `clock_replaced` and starts another with the original target.
+   It supplies no finish code. Gaps, interruptions and an open end are
+   kept distinct.
+3. At the start, compare `ReplayLastTransformUpdateTimeStamp` on the
+   character to `CurrentUsingStartTime`. Their difference can be a head
+   start, notably 3.5 seconds in a resumed defuse. Positive
+   `HighestProgress` samples on the confirmed target track this offset
+   plus elapsed seconds. A value above one is valid. A zero reset on the
+   clear tick is kept out of the peak and error calculation.
+4. `start_inputs` and `end_inputs` retain same-character tag-10 captures
+   at the boundary times. With `--with-effects`, the nested effects report
+   supplies observed `BombInteractionBuff` and `Buff_InteractionFreeze`
+   histories on that character starting at the same time. The signed
+   `delete_minus_end_ms` can be negative. A missing deletion or end
+   leaves the difference null.
+5. For a closed hold with a continuous, unique character mapping,
+   `ultimate_points` gives earlier and same-time PlayerState writes for
+   `NumUltimatePoints` and `TotalAcquiredUltimatePoints`. A difference
+   requires one end-time write and a valid earlier value. Other game
+   events can alter points at the same time. Do not assign credit from
+   this difference alone.
+
+### Evidence for interpreting a hold
+
+The corpus contained 45,651 starts and 164 clock replacements. Of the
+resulting 45,815 segments, 45,569 closed, 164 ended on a replacement,
+72 stayed open at the end and 10 were interrupted. For 45,813 segments,
+the target confirmed the original user component. Replacing that reference
+with the user's character gave zero matches. Moving the lookup two seconds
+later gave 102. The two unconfirmed starts were on ultimate point orbs.
+
+The clock offset matters for defuses. In 2,087 segments on `TimedBomb_C`,
+the character clock was about 3.5 seconds ahead of the supplied start.
+Across all targets, 14,107,586 positive progress observations fell within
+10 ms of elapsed seconds plus the measured offset. Ignoring the offset
+matched 13,631,925. Adding two seconds matched none. In the complete
+progress stream, 9,725,028 of 14,164,764 samples were above one.
+
+For finishes, compare the clear tick with the bomb event RPCs. Plant and
+defuse completion RPCs name a character. Cancel and stop commands are
+compared by tick alone.
+
+| Target and `UseFinishType` | Clears | Evidence on the same tick |
+|---|---:|---|
+| Plant site, 1 | 12,146 | All named the same planter in `BombPlantedRPC` |
+| Plant site, 2 | 5,364 | All had `BombPlantCancelRPC` |
+| `TimedBomb_C`, 1 | 3,492 | 3,490 named the same defuser in `BombDefusedRPC`. All had `BombDefuseStopRPC` |
+| `TimedBomb_C`, 2 | 5,190 | 5,100 had `BombDefuseStopRPC`. None had a matching defuse completion |
+
+In particular, a defuse stop can accompany a successful defuse. Use the
+separate completion RPC when counting successful defuses. Leave other
+uses of these byte values scoped to their own targets.
