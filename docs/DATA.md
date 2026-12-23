@@ -89,12 +89,12 @@ does. An unobserved route is off, not verified.
 
 ### Derived views
 
-- `extract_rounds.py` names the plant site from the `BombDestination` actor that
-  plays the site effects (UE delta compression never replicates site A through
-  `PlantedAtSite`; 8 of 12 plants on one 13.11 export carried no site), with
-  `PlantedAtSite` and `BombPlantedRPC.PlantSite` as cross-checked fallbacks, and
-  adds `plant_x/y/z`, `planter_guid`, `defuser_guid`, `defuse_reached_half`,
-  `plant_attempts`, `defuse_taps`, `ceremony` and `ultimates_used`.
+- `extract_rounds.py` names the plant site from the replicated
+  `TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` values, with an
+  omitted enum defaulting to site A; a `BombDestination` actor name is
+  diagnostic only (see "Spike sites" below). It adds `plant_x/y/z`,
+  `planter_guid`, `defuser_guid`, `defuse_reached_half`, `plant_attempts`,
+  `defuse_taps`, `ceremony` and `ultimates_used`.
 - `extract_damage_events.py` resolves ability weapons through `net_guids` and
   `DamageCauser` (`weapon_source`), and appends `damage_type`, `damage_type_name`,
   `kill_credit_player_state`, `is_zoomed`, `is_focus_mode` and `impact_normal_{x,y,z}`.
@@ -152,10 +152,11 @@ agrees with the raw window when they are not.
 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11 and china-13.11: 24,036
 handle-45 parents, all consumed exactly, 12,244 children (each equal to the raw
 IntPacked window) and 739 spared empty-delta trailers. 11.06-12.02 declare the
-array at handles 47 and 48, so the strict declaration check refuses it there
-(they stay raw, counted in `focus_projectiles_declaration_refusals`); 12.03,
-12.04, 12.07, 12.10, 12.11, 13.00 and 13.09 carry no `Clay_PC_C` parent update,
-so the route stays off there.
+array at handles 47 and 48; those builds are not admitted, so the parents stay
+raw with no route children and the refusal counter stays zero (it moves only on
+an admitted build whose parent declaration differs); 12.03, 12.04, 12.07, 12.10,
+12.11, 13.00 and 13.09 carry no `Clay_PC_C` parent update, so the route stays
+off there.
 
 ### Component remap
 
@@ -1282,22 +1283,31 @@ unresolved `AbilitiesAndBuffs` payload). The largest remaining item does not
 yield to a `FieldType` at all:
 
 `ClientReplayReceiveInputEventProcessingCapture.InputEventData` (53,605 rows,
-one per `PlayerID` row) is a **tagged union**, not a scalar. The leading byte's
-top 7 bits are a tag, and the tag fixes the width exactly -- seven tags, five
-widths, no exceptions across all 53,605 rows:
+one per `PlayerID` row) is a **tagged union**, not a scalar. The leading byte is
+a one-byte `IntPacked` length `n`, followed by exactly
+`ceil((n + 8) / 8) * 8` bits whose first four bits are a subtype tag and fifth
+bit is a flag; `n` fixes the total width. The framing was revalidated on the
+full 1,073-replay corpus (29 builds): **58,595,804 InputEventData windows**
+(117,191,608 selected rows), zero framing failures, zero unrecognised members,
+zero unpaired rows. The seven measured `n` values, five widths, six subtype
+tags and two flags had no exception:
 
-| tag | width | rows | | tag | width | rows |
+| n | total width | windows | | n | total width | windows |
 |---|---|---|---|---|---|---|
-| 41 | 64 | 18,288 | | 12 | 32 | 3,093 |
-| 15 | 32 | 14,724 | | 20 | 40 | 2,961 |
-| 6 | 24 | 11,486 | | 28 | 48 | 2,522 |
-| | | | | 13 | 32 | 531 |
+| 41 | 64 | 21,822,372 | | 12 | 32 | 4,155,935 |
+| 15 | 32 | 18,943,664 | | 20 | 40 | 2,892,407 |
+| 6 | 24 | 6,627,093 | | 28 | 48 | 3,398,445 |
+| | | | | 13 | 32 | 755,888 |
 
-The framing is settled; **what is missing is what any of it means.** Nothing
-names the tags -- the RPC carries only `PlayerID` beside it, no declaration or
-checksum donor exists, and this is engine-side input capture, not a Blueprint
-property -- so a decoder now would produce seven anonymous payloads, which is
-what `raw_bits` already gives.
+Tag 0 always has `n == 41` and a 36-bit value with the bits above it zero; the
+tool reports it as `sequence` without naming a game action. The subtype tags
+observed are 0, 1, 3, 4, 8 and 10; flags are 0 and 1. The framing is settled;
+**what is missing is what any of it means.** Nothing names the tags -- the RPC
+carries only `PlayerID` beside it, no declaration or checksum donor exists, and
+this is engine-side input capture, not a Blueprint property -- so a decoder now
+would produce anonymous payloads, which is what `raw_bits` already gives.
+`extract_input_events.py` reports the framing, subtype/flag distributions and
+per-player sequence tallies; no tag is given a game meaning.
 
 Two time fields are `Float`, in `value_f64` with their raw payloads kept:
 

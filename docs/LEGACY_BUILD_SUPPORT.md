@@ -116,7 +116,7 @@ replay of every admitting build), and `FocusProjectiles` widens:
 |---|---|---|
 | `SoundTheAlarm.SpottedCharactersOnDeath` (RPC parameter array, `BombGameState_C_ClassNetCache` only) | 11.06-12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.09, 13.10, 13.11, china-13.11 | 12.10, 12.11, 13.00: the function is not declared |
 | `AbilityCastsThisRound[i].EffectLocations_43_...[j]` (nested in the `AbilityCastsThisRound` route) | the same builds | 12.10, 12.11, 13.00: the component is not declared |
-| `Clay_PC_C.FocusProjectiles` | 12.05, 12.06, 12.08, 12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11, china-13.11 | 11.06-12.02 declare it at handles 47 and 48 (refused, counted); 12.03, 12.04, 12.07, 12.10, 12.11, 13.00, 13.09 carry no parent update (unobserved, off) |
+| `Clay_PC_C.FocusProjectiles` | 12.05, 12.06, 12.08, 12.09, 13.01, 13.02, 13.04, 13.05, 13.06, 13.08, 13.10, 13.11, china-13.11 | 11.06-12.02 declare it at handles 47 and 48 (not admitted; parents stay raw with no route children or refusal count); 12.03, 12.04, 12.07, 12.10, 12.11, 13.00, 13.09 carry no parent update (unobserved, off) |
 
 Per-build admission is the table in `measured_routes.rs` (`nested_routes` and
 `structured_routes`), pinned for every supported branch by its tests. The

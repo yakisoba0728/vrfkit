@@ -17,12 +17,14 @@ private-corpus limits) and the
 - Establish meanings before adding typed fields or game-action labels: the
   AbilitiesAndBuffs FastArray item/property schema
   ([GAS observations](GAS_AND_PATCHVOLUME_INVESTIGATION.md)), the
-  `InputEventData` tags (DATA's seven tags come from a 53,605-row sample and
-  are not revalidated on the 42,545,425-row population), whole raw
-  post-RepLayout tails, unresolved RPC payloads, and `StopEffectType`'s width
-  and domain. A bit walk that closes is not evidence: pilot with an exact
-  raw/value comparison and malformed controls, then a full-corpus comparison
-  that keeps every previous value and prints zero and nonzero failures.
+  `InputEventData` tags (framing revalidated on all 58,595,804 windows /
+  117,191,608 selected rows of the 1,073-replay corpus with zero failures; the
+  meanings are still unnamed), whole raw post-RepLayout tails, unresolved RPC
+  payloads, and `StopEffectType`'s width and domain. A bit walk that closes is
+  not evidence:
+  pilot with an exact raw/value comparison and malformed controls, then a
+  full-corpus comparison that keeps every previous value and prints zero and
+  nonzero failures.
 - Resolve the 15 packet-eligible section arithmetic disagreements and the 46
   scalar warnings ([section observations](SECTION_OBSERVATIONS.md)) before
   claiming effective HP or healing totals.
