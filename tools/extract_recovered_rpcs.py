@@ -18,13 +18,14 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output
+from level_evidence import LevelEvidence
 from recovered_rpcs import Schema, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from wire_bits import ExactBits, WireError, iter_selected, read_parquet, text
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
-          "checkpoint_export_groups.parquet")
+          "checkpoint_export_groups.parquet", "events.parquet")
 COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
            "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits"]
 ACTOR_CLASSES = {
@@ -58,7 +59,7 @@ def schema_for(export):
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
     for path, count in zip(groups["group_path"].to_pylist(), groups["declared_slots"].to_pylist()):
-        if path.endswith(sig.CNC) or path in sig.TRAP_SLOTS:
+        if path.endswith(sig.CNC) or path in sig.TRAP_SLOTS or path in sig.AUDIO_PARAM_SLOTS:
             slots[path].add(count)
     return Schema.read(manifest, slots)
 
@@ -100,7 +101,7 @@ def _reset_state(rows, source, ordinal, schema, registry):
             "state_net_guid": ref, "state_path": path}
 
 
-def observation(row, ordinal, schema, registry, actors, states=()):
+def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=None):
     raw = row["raw_bits"]
     actor, obj, leaf = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
     cls = actors.get(actor)
@@ -113,6 +114,11 @@ def observation(row, ordinal, schema, registry, actors, states=()):
             raise WireError("route_identity")
         if key := sig.level_key(leaf):
             record["level"] = _level_identity(key, actor, obj, leaf, registry, actors)
+            if key in sig.AUDIO_LEVELS:
+                if evidence is None:
+                    raise WireError("missing_level_evidence")
+                record["level"]["open"] = evidence.opening(row)
+                record["level"]["round_start"] = evidence.round_start(row)
         else:
             if not actor or not obj or registry.get(obj) != (leaf, actor):
                 raise WireError("component_identity")
@@ -135,6 +141,7 @@ def observation(row, ordinal, schema, registry, actors, states=()):
 
 def observations(export, schema, registry, actors):
     leaves = pa.array(sorted(sig.LEAVES | sig.LEVELS.keys()))
+    evidence = LevelEvidence.read(export, registry)
 
     def mask(batch):
         group, name = text(batch, "group_path"), text(batch, "field_name")
@@ -153,7 +160,8 @@ def observations(export, schema, registry, actors):
             else:
                 calls.append((ordinal, row))
         for ordinal, row in calls:
-            yield observation(row, ordinal, schema, registry, actors, states.get(_state_key(row), ()))
+            yield observation(row, ordinal, schema, registry, actors, states.get(_state_key(row), ()),
+                              evidence=evidence)
 
 
 def write(export, stage):
@@ -191,7 +199,7 @@ def write(export, stage):
         "slot_evidence": slots, "calls_sha256": sha(path),
         "source_sha256": {f: sha(Path(__file__).with_name(f)) for f in (
             "extract_recovered_rpcs.py", "rpc_signatures.py", "recovered_rpcs.py",
-            "replication_schema.py", "wire_bits.py")},
+            "replication_schema.py", "level_evidence.py", "wire_bits.py")},
         "scope": "Selected unresolved ClassNetCache rows in fields.parquet. No deduplication or kill credit.",
     }
 

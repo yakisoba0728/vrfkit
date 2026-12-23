@@ -106,7 +106,86 @@ TRIAD = {"11.07", "11.09", "11.10", "12.00", "12.02", "12.04", "12.05", "13.01",
 JULIETT = {"11.11", "13.01", "13.02", "13.04", "13.05", "13.06", "13.10", "13.11"}
 SHOOTABLE = "RespawningPlummetShootable3"
 SHOOTABLE_PREFIX = SHOOTABLE + "_UAID_"
+# Static names select a declaration to check, never an inferred actor class.
+AUDIO_GROUPS = {
+    "Bonsai_Audio": (
+        {"11.08", "11.10", "12.01", "12.05", "12.08", "13.01", "13.02"},
+        (
+            "AmbAud_Bonsai_ASewer_Drips", "AmbAud_Bonsai_BSite_RadGenerator",
+            "AmbAud_Bonsai_BSite_RadGenerator_Rnd1", "AmbAud_Bonsai_DefBPath_Gusts",
+            "AmbAud_Bonsai_MidVent_Vent", "AmbAud_Bonsai_defBPath_Birds", "AmbAud_MP_Bonsai_ASewer_Pipes",
+            "AmbAud_MP_Bonsai_ASewer_Pipes_LNG", "AmbAud_MP_Bonsai_ASewer_Pipes_Rnd1",
+        ),
+    ),
+    "Bonsai_Audio_Spatial": (
+        {"11.08", "11.10", "12.01", "12.05", "12.08", "13.01", "13.02"},
+        (
+            "TrainAnnouncer_AmbientAudio_1",
+        ),
+    ),
+    "Canyon_Audio": (
+        {"12.05", "12.08", "12.09", "13.00", "13.01", "13.02"},
+        (
+            "AmbAud_Canyon_AHall_BrokenTeleport", "AmbAud_Canyon_ASite_Industrial",
+            "AmbAud_Canyon_AtkSpawn_SecurityBooth", "AmbAud_Canyon_BSite_HydroTank",
+            "AmbAud_Canyon_BSite_HydroTank_Rnd1", "AmbAud_Canyon_DefSideSpawn_RadPump",
+            "AmbAud_Canyon_DefSpawn_RadReactor", "AmbAud_Canyon_DefSpawn_RadReactor_Rnd1",
+            "AmbAud_Canyon_OS_Birds", "AmbAud_Canyon_OS_Birds_02",
+            "AmbAud_MultiP_Canyon_AtkSideBridge_SplitWorld_Gust",
+            "AmbAud_MultiP_Canyon_AtkSpawn_SplitWorld_Gusts", "AmbAud_canyon_ARope_RadPipe",
+        ),
+    ),
+    "Foxtrot_Audio": (
+        {"11.06", "12.00", "12.06", "12.07", "13.01", "13.02", "13.04", "13.05", "13.10"},
+        (
+            "AmbientAudio_Breeze_Def_Pipe2_5",
+        ),
+    ),
+    "Infinity_Audio": (
+        {"11.09", "11.11", "12.01", "12.03", "13.01", "13.02"},
+        (
+            "AmbAud_Infinity_DHall_OldTech", "AmbAud_Infinity_OS_Birds_Single_12",
+            "AmbAud_Infinity_OS_Cave_Air", "AmbAud_Infinity_OS_Cave_Air2_7",
+            "AmbAud_Infinity_OS_Cave_Rolling2", "AmbAud_Infinity_OS_Cave_Steam",
+            "AmbAud_Infinity_OS_Cave_Steam2", "AmbAud_Infinity_OS_Cave_rolling",
+            "AmbAud_Infinity_OS_Cave_wind", "AmbAud_Infinity_OS_Cave_wind_Rnd1",
+        ),
+    ),
+    "Pitt_Audio": (
+        {"11.10", "12.00", "12.04", "12.09", "13.01", "13.02"},
+        (
+            "Pitt_AmbientAudio_Amphitheatre_VO_1", "Pitt_AmbientAudio_Bells_Distant_A1_1",
+            "Pitt_AmbientAudio_Bells_Distant_A2_1", "Pitt_AmbientAudio_Bells_Distant_B1_1",
+            "Pitt_AmbientAudio_Bells_Distant_B2_1", "Pitt_AmbientAudio_Bells_Local_1",
+            "Pitt_AmbientAudio_Cathedral_VO_1", "Pitt_AmbientAudio_Garden_VO_1",
+            "Pitt_AmbientAudio_HiTide_1", "Pitt_AmbientAudio_Museum_VO_1",
+            "Pitt_AmbientAudio_Portal_Break_1", "Pitt_AmbientAudio_Shop_Music_1",
+            "Pitt_AmbientAudio_TrainVO_1", "Pitt_AmbientAudio_WhalesA_1", "Pitt_AmbientAudio_WhalesB_1",
+        ),
+    ),
+    "Rook_Art_VFX": (
+        {"11.08", "12.02", "12.04", "13.01", "13.02"},
+        (
+            "ChildActor_GEN_VARIABLE_AmbientAudio_C_CAT_2",
+            "ChildActor_GEN_VARIABLE_AmbientAudio_C_CAT_3",
+        ),
+    ),
+    "Rook_Audio": (
+        {"11.08", "12.02", "12.04", "13.01", "13.02"},
+        (
+            "AmbientAudio2-_Rook_Server",
+        ),
+    ),
+    "Triad_Audio": (
+        {"11.07", "11.09", "11.10", "12.00", "12.02", "12.04", "12.05", "13.01", "13.02"},
+        (
+            "AmbientAudioTriad_C_Horn_Gusts_1",
+        ),
+    ),
+}
+AUDIO_LEVELS = {name: (path, builds) for path, (builds, names) in AUDIO_GROUPS.items() for name in names}
 LEVELS = {
+    **AUDIO_LEVELS,
     "RespawningWallPlate2_2": ("Triad_Gameplay", TRIAD),
     "RespawningWallPlate2_7": ("Ascent_Gameplay_Dynamic", ASCENT),
     SHOOTABLE: ("Plummet_Gameplay", PLUMMET),
@@ -199,11 +278,21 @@ ANIMATE = Function(" MulticastPlayAnimation", 845264923)  # The leading space is
 REWIND = Function("MulticastResetAnimation", 1810483604)
 LIGHT_OFF = Function("ToggleLightOff", 3995605328)
 LIGHT_ON = Function("ToggleLightOn", 3904026802)
+_RANDOM = ((0, "RandomInt", 1312762680),)
+AMBIENT = Function("MulticastPlayAmbientAudio", 3961977633,
+                   "/Game/Audio/Core/AmbientAudio.AmbientAudio_C", _RANDOM)
+BREEZE = Function("PlayAmbientAudio", 3670618462,
+                  "/Game/Audio/Aud_Blueprints/Aud_AmbientAudio/Breeze/"
+                  "AmbientAudio_Breeze_Def_Pipe.AmbientAudio_Breeze_Def_Pipe_C", _RANDOM)
+AUDIO_PARAM_SLOTS = {AMBIENT.path: 3, BREEZE.path: 2}
 
 
 def _level_layout(key, build):
     if build not in LEVELS[key][1]:
         raise WireError("unvalidated_build")
+    if key in AUDIO_LEVELS:
+        function = BREEZE if AUDIO_LEVELS[key][0] == "Foxtrot_Audio" else AMBIENT
+        return function.declaring_class + CNC, 1, {0: function}
     if key == "BombDestination2_1":
         return DESTINATION + CNC, 3, {
             1: Function("MulticastActivateBombSiteEffects", 3193933256, DESTINATION,

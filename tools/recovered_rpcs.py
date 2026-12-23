@@ -174,6 +174,13 @@ def _value(leaf, name, bits, nested, registry):
         return number
     if name == "RandomSeed":
         return bits.i32()
+    if name == "RandomInt":
+        value = bits.i32()
+        # This is a signed integer on the wire. Every observed value was
+        # positive and exactly representable at binary32 precision.
+        if value <= 0 or struct.unpack("<f", struct.pack("<f", value))[0] != value:
+            raise WireError("ambient_integer")
+        return value
     if name in ("ClickedLocation", "BombLocation", "FiringLocation", "FiringDireciton",
                 "249", "Translation", "Scale3D"):
         return _vector(bits, name)
@@ -238,6 +245,9 @@ def decode(leaf, raw, width, schema, registry):
     if function is None:
         raise WireError("unsupported_function")
     schema.require(path, handle, function.name, function.checksum)
+    if function.path in sig.AUDIO_PARAM_SLOTS:
+        if schema.checkpoint_slots.get(function.path) != {sig.AUDIO_PARAM_SLOTS[function.path]}:
+            raise WireError("slot_count_conflict")
     body = bits.packed()
     if body != bits.remaining():
         raise WireError("call_length")

@@ -328,6 +328,7 @@ def fixture(root, rows, *, slot_count=3, outer=22, declarations=None):
         pq.write_table(pa.Table.from_pylist(records, schema=schema), export / f"{name}.parquet")
 
     write("fields", rows, FIELD_SCHEMA)
+    write("events", [dict(group="roundStarted", time1=10)])
     write("actors", [dict(actor_net_guid=22, event="open", class_path="Example.HeavyArmorItem_C")])
     write("net_guids", [dict(net_guid=n, path=p, outer_net_guid=o) for n, p, o in (
         (40, "ZoomStateMachine", 22), (904, "ZoomStateExample", outer), (42, "AttachedDamageSection", outer))])
