@@ -539,6 +539,15 @@ class InspectFailureCliTests(TempDirTestCase):
                 self.assertNotIn("private", err)
                 self.assertNotIn("Traceback", err)
 
+    def test_a_replay_vanishing_after_inspect_is_redacted(self):
+        def inspect_then_remove(cmd, **_kwargs):
+            Path(cmd[2]).unlink()
+            return subprocess.CompletedProcess(cmd, 0, stdout="Branch: release-13.04", stderr="")
+        code, out, err = self._cli(inspect_then_remove)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("source identifier redacted", err)
+        self.assertNotRegex(err, "private-name|Traceback")
+
     def test_invalid_utf8_inspect_output_is_loud_without_a_traceback_or_path(self):
         failure = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
         code, out, err = self._cli(failure)

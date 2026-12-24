@@ -586,6 +586,19 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn(expected, output)
 
+    def test_absent_executable_redacts_its_path_and_keeps_exit_status(self):
+        exe = self.root / "private-user-dir" / "vrfkit.exe"
+        for redact in (False, True):
+            args = ("--redact-identifiers",) if redact else ()
+            code, out, err = run_cli(guard.main, exe, self.corpus, *args,
+                                     prog="check_decode_errors_corpus.py")
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("executable not found", err)
+            if redact:
+                self.assertNotIn("private-user-dir", err)
+            else:
+                self.assertIn(str(exe), err)
+
     def test_redaction_keeps_a_complete_counter_name_and_drops_the_exporter_tail(self):
         text = LIVE_EXPORT.replace("No field name:", "Other:") + "\nprivate-replay.vrf"
         with mock.patch.object(guard.sc, "vrfkit", return_value=(0, text)):

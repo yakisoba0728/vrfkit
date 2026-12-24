@@ -694,9 +694,13 @@ def main(argv: list[str] | None = None) -> int:
             unreadable += 1
             continue
         if build in requested or not requested:
-            candidates[build].append(
-                ReplayCandidate(replay, build, replay.stat().st_size)
-            )
+            try:
+                size = replay.stat().st_size
+            except OSError as error:
+                print(f"ERROR: {type(error).__name__} reading replay size, source identifier redacted",
+                      file=sys.stderr)
+                return 1
+            candidates[build].append(ReplayCandidate(replay, build, size))
 
     builds = tuple(dict.fromkeys(args.builds)) if requested else newest_builds(candidates)
     eligible = Counter({build: len(candidates[build]) for build in builds})

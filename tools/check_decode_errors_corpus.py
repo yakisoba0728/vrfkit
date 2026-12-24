@@ -41,6 +41,7 @@ from pathlib import Path
 
 import corpus_scan
 import summary_counters as sc
+from atomic_io import console
 
 #: Counters that must be zero on every replay: verify_build_corpus.py's
 #: SINK_ZERO read off the summary (the test pins the correspondence).
@@ -231,7 +232,8 @@ def main() -> int:
     args = parse_args()
 
     if not args.exe.is_file():
-        print(f"executable not found: {args.exe}", file=sys.stderr)
+        exe = "<vrfkit>" if args.redact_identifiers else args.exe
+        console(f"executable not found: {exe}", file=sys.stderr)
         return 2
 
     scan = corpus_scan.discover(args.corpus, args.recursive)
