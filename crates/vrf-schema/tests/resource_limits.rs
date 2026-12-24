@@ -198,6 +198,34 @@ fn preallocated_groups_use_the_same_budget() {
 }
 
 #[test]
+fn owned_group_merge_overwrites_only_populated_slots() {
+    let field = |handle: u32, name: &str| NetFieldExport {
+        handle,
+        compatible_checksum: handle + 10,
+        name: name.into(),
+    };
+    let mut cache = cache(1, 5);
+    cache.declare_export_group("Same".into(), 1, 3).unwrap();
+    assert!(cache.set_field_on_group(1, field(0, "Old")));
+    assert!(cache.set_field_on_group(1, field(1, "Kept")));
+    let mut incoming = NetFieldExportGroup::new("Same".into(), 1, 5);
+    assert!(incoming.set_field(field(0, "New")));
+    assert!(incoming.set_field(field(4, "Grown")));
+
+    let mut expected = cache.groups()[0].clone();
+    expected.merge_from(&incoming);
+    assert_eq!(expected.get_field(0), Some(&field(0, "New")));
+    assert_eq!(expected.get_field(1), Some(&field(1, "Kept")));
+    assert_eq!(expected.get_field(4), Some(&field(4, "Grown")));
+    let generation = cache.schema_generation();
+    assert_eq!(cache.add_export_group(incoming), Ok(0));
+    let actual = cache.get_group_by_index(1).unwrap();
+    assert_eq!(actual.fields, expected.fields);
+    assert_eq!(cache.field_slot_count(), 5);
+    assert_eq!(cache.schema_generation(), generation + 1);
+}
+
+#[test]
 fn public_mutable_fields_do_not_leave_stale_budget_accounting() {
     let mut cache = cache(2, 7);
     cache.declare_export_group("A".into(), 1, 2).unwrap();

@@ -306,7 +306,7 @@ impl NetGuidCache {
             // slots stay valid and are kept.
             let identity_changed = self.groups[idx].path != group.path
                 || self.groups[idx].path_name_index != group.path_name_index;
-            self.groups[idx].merge_from(&group);
+            self.groups[idx].merge_slots(group.fields.into_iter());
             self.groups[idx].path = group.path;
             self.groups[idx].path_name_index = group.path_name_index;
             // Only a changed spelling or index retires lookup keys. Field
