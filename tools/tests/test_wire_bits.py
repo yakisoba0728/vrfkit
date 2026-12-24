@@ -578,6 +578,39 @@ class ParquetHelperTests(TempDirTestCase):
             self.assertIs(result[0], result[-2])
             self.assertIs(result[2], result[-1])
 
+    def test_string_helpers_do_not_unify_narrow_dictionaries_across_chunks(self):
+        # Each dictionary fits int8, but the combined dictionary needs int16.
+        chunks = [pa.DictionaryArray.from_arrays(
+            pa.array([0, 1, 99, None, 2, 1], pa.int8()),
+            pa.array(["s99", *(f"{prefix}{n}" for n in range(99))])).slice(1, 4)
+                  for prefix in ("a", "b")]
+        values = pa.chunked_array(chunks)
+        expected = ["a0", "a98", None, "a1", "b0", "b98", None, "b1"]
+        with self.subTest(helper="values"):
+            self.assertEqual(wire.dictionary_column_to_pylist(values), expected)
+        with self.subTest(helper="flags"):
+            flags = wire.string_flags(values, lambda s: s is None or s.startswith("b"))
+            self.assertEqual(flags.to_pylist(), [False, False, True, False, True, True, True, True])
+        with self.subTest(helper="codes"):
+            codes = wire.string_codes(values, lambda s: int(s[1:]) if s else -1, pa.int16())
+            self.assertEqual(codes.to_pylist(), [0, 98, -1, 1] * 2)
+            self.assertEqual(codes.type, pa.int16())
+        with self.subTest(helper="predicate"):
+            mask = wire.text_mask(pa.table({"n": values}), "n", lambda s: wire.pc.starts_with(s, "a"))
+            self.assertEqual(mask.to_pylist(), [True, True, None, True, False, False, None, False])
+
+    def test_null_dictionary_values_and_empty_chunks_have_the_same_codes_as_plain_text(self):
+        words = [pa.array([None, "x"]), pa.array(["x", None])]
+        chunks = [pa.DictionaryArray.from_arrays(pa.array([0, None, 1], pa.int8()), d) for d in words]
+        column = pa.chunked_array(chunks)
+        for part in (column, column.slice(1, 4), pa.chunked_array([], type=column.type)):
+            with self.subTest(values=part.to_pylist()):
+                expected = [v is None for v in part.to_pylist()]
+                self.assertEqual(wire.dictionary_column_to_pylist(part), part.to_pylist())
+                self.assertEqual(wire.string_flags(part, lambda v: v is None).to_pylist(), expected)
+                self.assertEqual(wire.string_codes(part, lambda v: int(v is None)).to_pylist(),
+                                 list(map(int, expected)))
+
     def test_selected_nullable_numbers_keep_width_sign_and_validity(self):
         for kind, values in (
             (pa.int64(), [-(2**63), None, 2**63 - 1]),

@@ -260,17 +260,9 @@ def weapon_theme(raw, width):
     return payload[:-1].decode("utf-8")
 
 
-def _flat_array(column):
-    return column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
-
-
 def dictionary_column_to_pylist(column):
     """A column as a Python list, sharing a dictionary column's string objects."""
-    if not pa.types.is_dictionary(column.type):
-        return column.to_pylist()
-    arr = _flat_array(column)
-    values = arr.dictionary.to_pylist()
-    return [values[i] if i is not None else None for i in arr.indices.to_pylist()]
+    return column_values(column, intern={})
 
 
 def string_flags(column, predicate):
@@ -279,31 +271,22 @@ def string_flags(column, predicate):
     A dictionary-encoded column evaluates the predicate once per dictionary
     entry and maps rows through the indices, avoiding a full string decode;
     null rows pass None to the predicate."""
-    if not pa.types.is_dictionary(column.type):
-        return pa.array([bool(predicate(v)) for v in column.to_pylist()],
-                        type=pa.bool_())
-    arr = _flat_array(column)
-    values = arr.dictionary.to_pylist()
-    if not values:
-        return pa.array([bool(predicate(None))] * len(arr), type=pa.bool_())
-    flags = pa.array([bool(predicate(v)) for v in values], type=pa.bool_())
-    taken = pc.take(flags, arr.indices)
-    return pc.fill_null(taken, bool(predicate(None)))
+    return string_codes(column, lambda value: bool(predicate(value)), pa.bool_())
 
 
 def string_codes(column, encode, code_type=pa.int32()):
     """An integer code per row: `encode(value)` on a dictionary once per entry
     and mapped through its indices; null rows use `encode(None)`."""
-    null_code = encode(None)
     if not pa.types.is_dictionary(column.type):
         return pa.array([encode(v) for v in column.to_pylist()], type=code_type)
-    arr = _flat_array(column)
-    values = arr.dictionary.to_pylist()
-    if not values:
-        return pa.array([null_code] * len(arr), type=code_type)
-    codes = pa.array([encode(v) for v in values], type=code_type)
-    taken = pc.take(codes, arr.indices)
-    return pc.fill_null(taken, null_code)
+    if isinstance(column, pa.ChunkedArray):
+        # Local dictionaries may contain nulls or have more distinct values
+        # between them than fit the index type. Combine only the mapped codes.
+        chunks = [string_codes(chunk, encode, code_type) for chunk in column.chunks]
+        return pa.concat_arrays(chunks) if chunks else pa.array([], type=code_type)
+    codes = pa.array([encode(v) for v in column.dictionary.to_pylist()], type=code_type)
+    mapped = codes.take(column.indices)
+    return pc.fill_null(mapped, encode(None)) if column.indices.null_count else mapped
 
 
 def read_net_guids(export, *columns):
@@ -345,6 +328,13 @@ def text_mask(batch, name, predicate):
     column = batch.column(name)
     if not _string_dictionary(column):
         return predicate(text(batch, name))
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array([_dictionary_mask(chunk, predicate) for chunk in column.chunks],
+                                type=pa.bool_())
+    return _dictionary_mask(column, predicate)
+
+
+def _dictionary_mask(column, predicate):
     matches = predicate(pc.cast(column.dictionary, pa.string()))
     mask = matches.take(column.indices)
     if column.indices.null_count:
