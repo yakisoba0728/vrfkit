@@ -458,6 +458,17 @@ class MovementLineAssemblyTests(TempDirTestCase):
 
 
 class TransactionalConversionTests(TempDirTestCase):
+    def test_event_lines_stay_lf_with_windows_text_translation(self):
+        def windows_open(path, mode, *, encoding=None, newline=None):
+            if "b" not in mode and newline is None:
+                newline = "\r\n"
+            return open(path, mode, encoding=encoding, newline=newline)
+
+        with mock.patch.object(bundle, "open", windows_open, create=True):
+            events = run().files["events.ndjson"]
+        self.assertTrue(events.endswith(b"\n"))
+        self.assertNotIn(b"\r", events)
+
     @staticmethod
     def snapshot(path: Path) -> dict[str, bytes]:
         return {

@@ -2389,7 +2389,7 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
     if verbose:
         print("Grouping fields and writing events.ndjson...")
     with (pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source,
-          open(output_dir / "events.ndjson", "w", encoding="utf-8") as handle):
+          open(output_dir / "events.ndjson", "w", encoding="utf-8", newline="\n") as handle):
         # Future frames can regress in time or in packet order. Read the two
         # sort keys first to place every server event and check whether it is
         # safe to release groups at packet boundaries.
