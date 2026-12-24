@@ -9,6 +9,7 @@
 //! evidence, never from whichever fits. Field offsets address the caller's
 //! bytes. See [`crate::gameplay_effects`] for the measured handle-1 schema.
 
+use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,17 +103,19 @@ pub fn decode_fast_array_delta(
     }
     let mut r = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
     let header = read_header(&mut r, checksum_mode)?;
-    let mut deleted_replication_ids = Vec::new();
+    let mut deleted_replication_ids = Vec::with_capacity(header.num_deletes as usize);
     for _ in 0..header.num_deletes {
         deleted_replication_ids.push(r.read_i32().ok()?);
     }
-    let mut changed_items = Vec::new();
+    let mut changed_items = Vec::with_capacity(header.num_changed.min(8) as usize);
     for _ in 0..header.num_changed {
         let replication_id = r.read_i32().ok()?;
         if checksum_mode == ChecksumMode::Present {
             r.read_bit().ok()?;
         }
-        let mut fields = Vec::new();
+        // The measured effect stream has 15 fields. Stage common items on
+        // the stack so short or empty items only retain their actual fields.
+        let mut fields = SmallVec::<[RawField; 16]>::new();
         while let Some((handle, payload_bit_count)) = r.read_packed_field_header().ok()? {
             let payload_bit_offset = u32::try_from(r.position()).ok()?;
             r.skip_bits(u64::from(payload_bit_count)).ok()?;
@@ -124,7 +127,7 @@ pub fn decode_fast_array_delta(
         }
         changed_items.push(ChangedItem {
             replication_id,
-            fields,
+            fields: fields.into_vec(),
         });
     }
     if !r.at_end() {
@@ -244,5 +247,41 @@ mod tests {
         let mut padded = data.clone();
         padded.push(0);
         assert!(decode_fast_array_delta(&padded, full, ChecksumMode::Absent).is_none());
+    }
+
+    #[test]
+    fn multi_item_windows_cover_field_capacity_boundaries() {
+        for mode in [ChecksumMode::Absent, ChecksumMode::Present] {
+            let counts = [0u32, 15, 16, 17];
+            let mut b = header(0, counts.len() as u32);
+            let mut expected = Vec::new();
+            for (item, &count) in counts.iter().enumerate() {
+                let id = 10 + item as i32;
+                b.i32(id);
+                if mode == ChecksumMode::Present {
+                    b.bits(1, 1);
+                }
+                let mut fields = Vec::new();
+                for i in 0..count {
+                    let width = i % 7 + 1;
+                    b.int_packed(i + 1).int_packed(width);
+                    fields.push(RawField {
+                        handle: i,
+                        payload_bit_offset: b.bit_len(),
+                        payload_bit_count: width,
+                    });
+                    b.bits(1, width);
+                }
+                b.int_packed(0);
+                expected.push(ChangedItem {
+                    replication_id: id,
+                    fields,
+                });
+            }
+            let d = decode(&b, mode).unwrap();
+            assert_eq!(d.header.num_changed, counts.len() as u32);
+            assert_eq!(d.changed_items, expected);
+            assert_eq!(d.consumed_bits, b.bit_len());
+        }
     }
 }
