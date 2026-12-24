@@ -73,14 +73,7 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
         data.extend(chunk(2, &checkpoint(index, &snapshot, 0)));
     }
     fs::write(&compact, &data).unwrap();
-    let mut file = fs::File::create(&padded).unwrap();
-    file.write_all(&data).unwrap();
-    file.write_all(&99_u32.to_le_bytes()).unwrap();
-    file.write_all(&(128_i32 * 1024 * 1024).to_le_bytes())
-        .unwrap();
-    file.seek(SeekFrom::Current(128 * 1024 * 1024)).unwrap();
-    file.write_all(&chunk(0, &header_payload())).unwrap();
-    drop(file);
+    write_padded_replay(&padded, &data);
 
     let mut outputs = Vec::new();
     for (index, path) in [&compact, &padded].into_iter().enumerate() {
@@ -256,16 +249,17 @@ fn compact_replay() -> Vec<u8> {
     data
 }
 
-/// `compact_replay`, then an unknown chunk declaring 128 MiB that is never
-/// written (a sparse hole), then a repeated Header chunk so the declared size
-/// fits the file. Whole-file input would hold all of it in memory.
-fn write_padded_replay(path: &std::path::Path) {
+/// The supplied replay, then an unknown chunk declaring 128 MiB that is never
+/// written (a sparse hole), an empty unknown chunk, then a repeated Header.
+/// Whole-file input would hold all of it in memory.
+fn write_padded_replay(path: &std::path::Path, data: &[u8]) {
     let mut file = fs::File::create(path).unwrap();
-    file.write_all(&compact_replay()).unwrap();
+    file.write_all(data).unwrap();
     file.write_all(&99_u32.to_le_bytes()).unwrap();
     file.write_all(&(128_i32 * 1024 * 1024).to_le_bytes())
         .unwrap();
     file.seek(SeekFrom::Current(128 * 1024 * 1024)).unwrap();
+    file.write_all(&chunk(99, &[])).unwrap();
     file.write_all(&chunk(0, &header_payload())).unwrap();
 }
 
@@ -280,16 +274,16 @@ fn without_lines(text: &str, labels: &[&str]) -> String {
         .join("\n")
 }
 
-/// `inspect` and `diag` read the preamble and chunk headers from the file, and
-/// seek over every payload: a sparse unknown chunk changes only the counts that
-/// describe it, and the reported size is the file's real length.
+/// Both commands skip sparse and empty unknown chunks. Only the counts
+/// describing them and the reported file size change.
 #[test]
 fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     let dir = scratch("cli-input", "inspect-diag-sparse");
     let compact = dir.join("compact.vrf");
     let padded = dir.join("padded.vrf");
-    fs::write(&compact, compact_replay()).unwrap();
-    write_padded_replay(&padded);
+    let data = compact_replay();
+    fs::write(&compact, &data).unwrap();
+    write_padded_replay(&padded, &data);
     let compact_len = fs::metadata(&compact).unwrap().len();
     let padded_len = fs::metadata(&padded).unwrap().len();
     assert!(padded_len > 128 * 1024 * 1024);
@@ -300,7 +294,7 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     );
     for (run, len, unknown, header) in [
         (&control, compact_len, "0 chunks", "0 chunks"),
-        (&run, padded_len, "1 chunks", "1 chunks"),
+        (&run, padded_len, "2 chunks", "1 chunks"),
     ] {
         assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
         assert_eq!(
@@ -319,7 +313,7 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     );
 
     let mut reports = Vec::new();
-    for (path, len, unknown) in [(&compact, compact_len, 0), (&padded, padded_len, 1)] {
+    for (path, len, unknown) in [(&compact, compact_len, 0), (&padded, padded_len, 2)] {
         let json_path = dir.join("diag.json");
         let run = vrfkit(&["diag", path_arg(path), "--json", path_arg(&json_path)]);
         assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);

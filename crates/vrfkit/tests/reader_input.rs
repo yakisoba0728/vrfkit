@@ -29,6 +29,8 @@ fn mixed_replay() -> Vec<u8> {
         let frames = frame(time, &[], 0, &[&packet]);
         data.extend(chunk(1, &replay_data(&frames, frames.len())));
         data.extend(chunk(99, &[7; 123]));
+        data.extend(chunk(0, &[]));
+        data.extend(chunk(99, &[]));
         data.extend(chunk(2, &[8; 17]));
         data.extend(chunk(0, &header_payload()));
         data.extend(event());
@@ -61,7 +63,7 @@ fn file_callbacks_and_summary_equal_slice_input_in_wire_order() {
     assert_eq!(file.event_chunks, 3);
     assert_eq!(file.event_trailing_bytes, 3);
     assert_eq!(file.skipped_checkpoint_chunks, 2);
-    assert_eq!(file.unknown_chunks, 2);
+    assert_eq!(file.unknown_chunks, 4);
     assert!(file.partial_rows > 0);
     assert_eq!(fs::read(path).unwrap(), data);
 }

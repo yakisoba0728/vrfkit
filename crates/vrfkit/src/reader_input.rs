@@ -43,8 +43,7 @@ fn read_error(error: ContainerReadError) -> CliError {
 
 impl FileInput {
     pub fn open(path: &Path) -> Result<(Preamble, Self), CliError> {
-        let mut file = open_input(path)?;
-        let len = file.metadata().map_err(|error| io_at(path, error))?.len();
+        let (mut file, len) = open_input(path)?;
         let preamble = read_preamble(&mut file).map_err(read_error)?;
         let position = preamble.remaining_offset as u64;
         Ok((
@@ -90,7 +89,7 @@ impl FileInput {
         let Self { mut main, .. } = self;
         while let Some((kind, size)) = main.next_header()? {
             on_header(kind, size);
-            main.skip_payload()?;
+            main.skip_payload(size)?;
         }
         Ok(())
     }
@@ -176,7 +175,7 @@ fn prefetch(
                         .map(Some)
                         .map_err(read_error);
                 }
-                ahead.skip_payload()?;
+                ahead.skip_payload(size)?;
             }
             Ok::<_, CliError>(None)
         })();
@@ -224,7 +223,7 @@ fn walk_chunks(
                     on_chunk(Chunk::ReplayData(&payload, unread))?;
                 }
                 Prefetched::Helper { chunks } => {
-                    main.skip_payload()?;
+                    main.skip_payload(size)?;
                     let (plain, unread) = chunks.recv().map_err(|_| {
                         CliError::Usage("the decompression thread stopped".to_owned())
                     })??;
@@ -241,14 +240,14 @@ fn walk_chunks(
             }
             ChunkType::Checkpoint => {
                 // Main-only callers count snapshots without buffering.
-                main.skip_payload()?;
+                main.skip_payload(size)?;
                 on_chunk(Chunk::Checkpoint(&[]))?;
             }
             ChunkType::Unknown(_) => {
-                main.skip_payload()?;
+                main.skip_payload(size)?;
                 unknown += 1;
             }
-            ChunkType::Header => main.skip_payload()?,
+            ChunkType::Header => main.skip_payload(size)?,
         }
         progress(main.position, main.len)?;
     }
@@ -268,7 +267,7 @@ impl CheckpointInput {
                 chunks.read_payload(size, &mut payload)?;
                 on_checkpoint(&payload)?;
             } else {
-                chunks.skip_payload()?;
+                chunks.skip_payload(size)?;
             }
         }
         Ok(())
@@ -338,8 +337,11 @@ impl FileChunks {
         Ok(())
     }
 
-    fn skip_payload(&mut self) -> Result<(), CliError> {
-        self.file.seek(SeekFrom::Start(self.position))?;
+    fn skip_payload(&mut self, size: usize) -> Result<(), CliError> {
+        // For an empty body the header read already reached the next header.
+        if size != 0 {
+            self.file.seek(SeekFrom::Start(self.position))?;
+        }
         Ok(())
     }
 }

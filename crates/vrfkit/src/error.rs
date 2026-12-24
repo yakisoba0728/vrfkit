@@ -92,10 +92,10 @@ pub(crate) fn io_at(path: &Path, error: io::Error) -> io::Error {
     )
 }
 
-/// Open a replay for reading, naming the path on failure. A directory is
+/// Open a replay and return its length, naming the path on failure. A directory is
 /// refused by name: Windows reports it only as "access denied", and elsewhere
 /// the open succeeds and the first read fails.
-pub(crate) fn open_input(path: &Path) -> io::Result<File> {
+pub(crate) fn open_input(path: &Path) -> io::Result<(File, u64)> {
     let is_directory = || {
         io::Error::new(
             io::ErrorKind::IsADirectory,
@@ -105,7 +105,7 @@ pub(crate) fn open_input(path: &Path) -> io::Result<File> {
     match File::open(path) {
         Ok(file) => match file.metadata() {
             Ok(metadata) if metadata.is_dir() => Err(is_directory()),
-            Ok(_) => Ok(file),
+            Ok(metadata) => Ok((file, metadata.len())),
             Err(error) => Err(io_at(path, error)),
         },
         Err(_) if path.is_dir() => Err(is_directory()),
