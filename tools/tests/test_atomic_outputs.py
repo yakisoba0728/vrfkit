@@ -10,8 +10,8 @@ import sys
 import unittest
 from unittest import mock
 
-from support import (TempDirTestCase, link_denied, linked_output, read_parquet, run_cli,
-                     refused_symlink)
+from support import (CONSOLE_CASES, TempDirTestCase, link_denied, linked_output, read_parquet,
+                     refused_symlink, run_cli)
 import atomic_io
 import bench_export
 import check_metrics_baseline
@@ -555,6 +555,16 @@ class ReportTests(TempDirTestCase):
             "--export-dir", "from", "--out-dir", "to")
         self.assertEqual((code, out, err),
                          (1, '{"z": 0}\n{"rejected": 1}\n', '{"bad": 2}\n'))
+
+    def test_report_cli_error_detail_escapes_unencodable_text_on_strict_console(self):
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                run = mock.Mock(side_effect=ValueError(name))
+                code, out, err = run_cli(
+                    lambda argv: atomic_io.run_report_cli(
+                        "", run, "sample", argv, error_detail=True),
+                    "--export-dir", "from", "--out-dir", "to", encoding=encoding)
+                self.assertEqual((code, out, err), (1, "", f"sample: {escaped}\n"))
 
 
 class JsonStreamingTests(TempDirTestCase):

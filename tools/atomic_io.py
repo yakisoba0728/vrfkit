@@ -447,7 +447,7 @@ def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
         receipt = extract(args.export_dir, args.out_dir, **options)
     except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
         if error_detail:
-            print(f"{label}: {error}", file=sys.stderr)
+            console(f"{label}: {error}", file=sys.stderr)
         else:
             print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
         return 1
