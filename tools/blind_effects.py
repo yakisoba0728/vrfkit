@@ -58,6 +58,11 @@ def selected(export, roster, entries):
     def mask(batch):
         return pc.or_kleene(asset(batch), effect(batch))
 
+    yield from _packets(export, mask, lambda rows: fx.grouped(rows, roster.build))
+
+
+def _packets(export, mask, split):
+    """Resolve selector hits to whole RPC windows without reading unrelated packets."""
     path = export / "fields.parquet"
     columns = ["field_name", "compatible_checksum", "value_i64", "raw_bits", "packet_id"]
     markers = {i: r["packet_id"] for i, r in iter_selected(path, columns, mask)}
@@ -69,7 +74,7 @@ def selected(export, roster, entries):
         return pc.is_in(batch.column("packet_id"), packets)
 
     rows = iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])
-    for group in fx.grouped(rows, roster.build):
+    for group in split(rows):
         found = [i for i, _ in group if i in markers]
         if found:
             for i in found:
