@@ -335,6 +335,16 @@ class JsonStreamingTests(TempDirTestCase):
 
 
 class StrictJsonTests(unittest.TestCase):
+    def test_finite_syntax_cannot_smuggle_an_infinity_through_the_decoder(self):
+        class Overflow(ValueError):
+            pass
+
+        for number in ("1e309", "-9.5E+5000"):
+            with self.subTest(number=number), self.assertRaisesRegex(Overflow, "not finite"):
+                atomic_io.strict_json_loads('{"x": [' + number + ']}', Overflow, constant="not finite")
+        result = atomic_io.strict_json_loads('[-0.0,1.7976931348623157e308,9007199254740993]')
+        self.assertEqual(repr(result), "[-0.0, 1.7976931348623157e+308, 9007199254740993]")
+
     def test_duplicate_member_and_nonfinite_constant_raise_the_given_error(self):
         class Boom(ValueError):
             pass

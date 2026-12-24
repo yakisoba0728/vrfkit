@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -373,8 +374,7 @@ def atomic_write_file(path: Path, write) -> None:
 
 def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
                       constant="nonfinite JSON value"):
-    """`json.loads` that raises `error(message)` for a repeated object member or a
-    NaN/Infinity constant instead of keeping the last value / a non-JSON float."""
+    """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -386,4 +386,11 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
     def refuse(_):
         raise error(constant)
 
-    return json.loads(data, object_pairs_hook=unique, parse_constant=refuse)
+    def finite(token):
+        # parse_constant sees Infinity but a numeric token like 1e309 bypasses it.
+        value = float(token)
+        if not math.isfinite(value):
+            raise error(constant)
+        return value
+
+    return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite)
