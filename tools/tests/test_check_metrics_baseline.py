@@ -430,6 +430,30 @@ print("metrics ok")
 '''
 
 
+class RunOneScratchTests(TempDirTestCase):
+    """The scratch prefix is fixed, so a custom baseline build key is data,
+    never a path component."""
+
+    def setUp(self):
+        self.replay = self.tmp() / "match.vrf"
+        self.replay.write_bytes(b"fixture")
+
+    def test_a_build_name_with_a_path_separator_does_not_change_the_scratch_path(self):
+        with mock.patch.object(guard.tempfile, "tempdir", str(self.tmp())), \
+                mock.patch.object(guard, "run_pipeline",
+                                  return_value=(copy.deepcopy(RAW_METRICS), "ok", "")):
+            build, values, err = guard.run_one("a/b", self.replay, Path("exe"))
+        self.assertEqual((build, err), ("a/b", ""))
+        self.assertEqual(values, guard.extract(RAW_METRICS))
+
+    def test_a_scratch_directory_failure_is_a_per_build_failure(self):
+        with mock.patch.object(guard.tempfile, "mkdtemp",
+                               side_effect=OSError("no space")):
+            build, values, err = guard.run_one("13.02", self.replay, Path("exe"))
+        self.assertEqual((build, values), ("13.02", None))
+        self.assertIn("no space", err)
+
+
 class MainWiringTests(TempDirTestCase):
     """`main()` must call the pure functions above and act on them before
     deciding an exit code."""
@@ -603,6 +627,16 @@ class MainWiringTests(TempDirTestCase):
 
         self.assertEqual(code, 2, output)
         self.assertIn("baseline not found", output)
+
+    def test_a_missing_baseline_fails_before_running_pipelines(self):
+        with mock.patch.object(guard, "run_pipeline",
+                               return_value=(None, "export", "should not run")) as run:
+            code, output = self.run_main(
+                ["--baseline", str(self.root / "absent.json")])
+
+        self.assertEqual(code, 2, output)
+        self.assertIn("baseline not found", output)
+        run.assert_not_called()
 
     def test_malformed_baseline_metrics_shape_is_refused_not_rewritten(self):
         self.stage_metrics(RAW_METRICS)

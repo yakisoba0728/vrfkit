@@ -242,7 +242,10 @@ def run_one(build: str, replay: Path, exe: Path) -> tuple[str, dict | None, str]
         return build, None, "no replay path is configured for this build"
     if not replay.is_file():
         return build, None, f"replay not found: {replay}"
-    out = Path(tempfile.mkdtemp(prefix=f"vrfkit-metrics-{build.replace('.', '_')}-"))
+    try:
+        out = Path(tempfile.mkdtemp(prefix="vrfkit-metrics-"))
+    except OSError as exc:
+        return build, None, f"scratch directory: {exc}"
     try:
         metrics, stage, why = run_pipeline(exe, replay, out / "export", out / "bundle",
                                            out / "metrics.json")
@@ -308,6 +311,10 @@ def main() -> int:
     if not builds:
         print(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
         return 2
+    if not args.update and not args.baseline.is_file():
+        print(f"\nbaseline not found: {args.baseline}\n"
+              f"create it with --update", file=sys.stderr)
+        return 2
 
     print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
           f"{args.jobs}-wide")
@@ -368,10 +375,6 @@ def main() -> int:
                  if kept else ""))
         return 0
 
-    if not args.baseline.is_file():
-        print(f"\nbaseline not found: {args.baseline}\n"
-              f"create it with --update", file=sys.stderr)
-        return 2
     want = stored
 
     drift = []
