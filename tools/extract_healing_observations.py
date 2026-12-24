@@ -210,6 +210,7 @@ class _Lifecycle(list):
         _, error, clocks = self._index()[:3]
         if error == "missing_lifecycle_clock":
             return []
+        event = tuple(event)
         if error is not None and error != "ambiguous_actor_lifecycle":
             return [x for x in self if (x["time_ms"], x["packet_id"]) <= event]
         # Non-decreasing clocks: the rows at or before an event are a prefix.
@@ -227,7 +228,7 @@ def active_instance(rows, guid, event):
     _, error, clocks, states, replay_at, replay_error = seq._index()
     if error is not None:
         return None, error
-    prior = bisect.bisect_left(clocks, event)
+    prior = bisect.bisect_left(clocks, tuple(event))
     # A boundary at this millisecond can fall on either side of the packet.
     if ((prior and clocks[prior - 1][0] == event[0])
             or (prior < len(clocks) and clocks[prior][0] == event[0])):

@@ -732,6 +732,25 @@ class IndexedLifecycleTests(unittest.TestCase):
         self.assertEqual(seen, set(tool.LIFECYCLE_STATUSES))
         self.assertEqual(tool.active_instance({}, 1, (0, 0)), (None, "no_prior_actor_open"))
 
+    def test_list_events_match_tuple_events_including_same_time_ties(self):
+        opened = {"time_ms": 1000, "packet_id": 1, "channel_index": 9,
+                  "actor_net_guid": 70, "event": "open",
+                  "class_path": "/Game/X.X_C", "_ordinal": 0}
+        tied = {**opened, "_ordinal": 1}
+        for seq in ([opened], [opened, tied]):
+            for history in (list(seq), tool._Lifecycle(seq)):
+                rows = {70: history}
+                for event in ([1000, 0], [1000, 1], [1000, 2], [999, 1], [1001, 0]):
+                    with self.subTest(seq=len(seq), event=event, history=type(history)):
+                        for lookup in (tool.active_instance, tool._evidence):
+                            self.assertEqual(lookup(rows, 70, event), lookup(rows, 70, tuple(event)))
+                self.assertEqual(history, seq)
+        self.assertEqual(tool.active_instance({70: [opened]}, 70, [1000, 0]),
+                         (None, "lifecycle_boundary_same_time"))
+        self.assertEqual(tool._evidence({70: [opened]}, 70, [1000, 2]), [opened])
+        self.assertEqual(tool.active_instance({70: [opened, tied]}, 70, [1000, 1]),
+                         (None, "ambiguous_actor_lifecycle"))
+
     def test_a_wake_after_dormancy_is_active_and_keeps_the_lifetime(self):
         opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,
                   "event": "open", "class_path": "/Game/X.X_C", "_ordinal": 0}
