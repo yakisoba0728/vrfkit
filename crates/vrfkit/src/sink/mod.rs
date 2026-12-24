@@ -290,8 +290,9 @@ pub struct ExportStats {
     /// docs/DATA.md); a suffix on any other handle would be new.
     pub rpc_suffix_bits_dropped: u64,
 
-    /// Flattened array leaves whose resolved type failed to decode; the raw leaf
-    /// rows are still emitted, this counts the typed values lost.
+    /// Failed typed leaves and clean array walks refused during projection,
+    /// including one refusal per walk with duplicate indices or handles.
+    /// Refused arrays keep their raw parent.
     pub array_leaf_decode_errors: u64,
 
     /// Typed world-location children emitted from the guarded map-click array.
@@ -391,6 +392,19 @@ export_counters! {
 }
 
 impl ExportStats {
+    // Charge all attempted leaves, including the prefix of a broken walk.
+    // A duplicate is a projection failure only if the framing was clean.
+    fn accept_array<T>(&mut self, walk: &ArrayDecodeStats, rows: Option<T>) -> Option<T> {
+        self.array.merge_from(walk);
+        if !walk.is_clean() {
+            return None;
+        }
+        if rows.is_none() {
+            self.array_leaf_decode_errors += 1;
+        }
+        rows
+    }
+
     /// Count a plain field during validation or diagnostics. There is no
     /// additive pass, identity lookup or output row that needs its value.
     fn check_plain_field(

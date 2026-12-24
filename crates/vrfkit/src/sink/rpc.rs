@@ -14,7 +14,7 @@ use vrf_decode::{
     LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, apply_overlay_resolved, decode_effect_blob_json,
     validate_effect_blob_reader,
 };
-use vrf_schema::{FxHashSet, NetGuidCache};
+use vrf_schema::NetGuidCache;
 
 use vrf_export::FieldValue;
 
@@ -610,13 +610,13 @@ impl ExportSink<'_> {
     ) {
         self.with_array_decoders(|sink, arrays| {
             let mut walk = ArrayDecodeStats::default();
-            let flattened = arrays
-                .outer
-                .decode(raw, bit_count, Some(schema), &[], &mut walk);
-            sink.stats.array.merge_from(&walk);
-            if !walk.is_clean() {
+            let flattened =
+                arrays
+                    .outer
+                    .decode_unique(raw, bit_count, Some(schema), &[], &mut walk);
+            let Some(flattened) = sink.stats.accept_array(&walk, flattened) else {
                 return;
-            }
+            };
             for field in flattened {
                 let value = match life_change_member_type(&field.path) {
                     Some(ft) => super::blobs::decode_leaf_with_stats(
@@ -648,13 +648,13 @@ impl ExportSink<'_> {
     ) -> u64 {
         self.with_array_decoders(|sink, arrays| {
             let mut isolated = ArrayDecodeStats::default();
-            let flattened = arrays
-                .outer
-                .decode_exact(raw, bit_count, declared, &mut isolated);
-            sink.stats.array.merge_from(&isolated);
-            if !isolated.is_clean() {
+            let flattened =
+                arrays
+                    .outer
+                    .decode_unique(raw, bit_count, None, declared, &mut isolated);
+            let Some(flattened) = sink.stats.accept_array(&isolated, flattened) else {
                 return 0;
-            }
+            };
             let Some(values) = exact_array_values(flattened, &isolated, members, sink.retain_rows)
             else {
                 let errors = &mut sink.stats.array_leaf_decode_errors;
@@ -756,26 +756,14 @@ fn exact_array_values(
     if retain {
         values.reserve(fields.len());
     }
-    // For small walks the previous paths are already at hand. Use a set
-    // above the inline capacity to bound the number of comparisons.
-    let mut paths = FxHashSet::default();
-    if fields.len() > values.inline_size() {
-        paths.reserve(fields.len());
-    }
-    for (index, field) in fields.iter().enumerate() {
+    // The walker already checked uniqueness at the element and handle
+    // boundaries. Each admitted handle has a distinct, fixed suffix.
+    for field in fields {
         let &(.., kind) = members.iter().find(|&&(handle, widths, suffix, _)| {
             field.handle == handle
                 && widths.contains(&field.bit_count)
                 && field.path.ends_with(suffix)
         })?;
-        let duplicate = if fields.len() <= values.inline_size() {
-            fields[..index].iter().any(|prior| prior.path == field.path)
-        } else {
-            !paths.insert(field.path.as_str())
-        };
-        if duplicate {
-            return None;
-        }
         let value = if kind == FieldType::VectorDouble {
             super::blobs::finite_vector(field, retain)?
         } else {
@@ -1327,6 +1315,41 @@ mod tests {
         assert!(failed.value_f64().is_none());
         assert_eq!(failed.bit_count, 31);
         assert!(failed.raw_bits.is_some());
+    }
+
+    #[test]
+    fn temporary_death_repeated_index_zero_withholds_children() {
+        let one = temporary_death_array(32);
+        let body = &one[8..one.len() - 8];
+        let mut array = BitWriter::new();
+        array
+            .int_packed(2)
+            .extend_bits(body)
+            .extend_bits(body)
+            .int_packed(0);
+        let parse = |retain| {
+            parse_array_parameter(
+                "++Ares-Core+release-13.10",
+                "MulticastReceivePlayerTemporaryDeathEvent_Point",
+                "LifeChangeEvents",
+                &array,
+                retain,
+            )
+        };
+        let (rows, retained) = parse(true);
+        let (empty, checked) = parse(false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        assert_eq!(rows.fields.len(), 1, "only the raw parent");
+        let parent = &rows.fields[0];
+        assert_eq!(
+            parent.raw_bits.as_deref(),
+            Some(array.finish().0.as_slice())
+        );
+        assert_eq!(parent.bit_count, array.bit_len());
+        assert!(retained.array.is_clean());
+        assert_eq!(retained.array.fields_emitted, 8, "attempted leaves");
+        assert_eq!(retained.array_leaf_decode_errors, 1);
     }
 
     fn float_effect(value: f32) -> (Vec<u8>, u32) {

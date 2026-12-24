@@ -560,6 +560,18 @@ and `LifeChangeBySection` only after a clean walk. A framing error
 leaves the raw parent intact. Walk counters include attempted leaves even
 when no children are published. Sparse updates keep their wire indices.
 
+For unique array keys, use `StructArrayDecoder::decode_unique` or
+`decode_unique_object_ref_array` with the `array` feature. Both return
+`None` for a repeated index within one array or a repeated handle within
+one element. Check `is_clean()` separately for framing errors and limits.
+The struct method uses exact framing with `None` for the schema and
+accepts the optional zero trailer with a schema. Out-of-order updates
+with distinct indices are valid. The exporter withholds ambiguous
+children and counts one `array_leaf_decode_errors` refusal for a duplicate
+in an otherwise clean walk. The single-object routes still reject a
+repeated index before the walk and record it in `array.errors`. The
+existing low-level walks continue to return repeated entries.
+
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
 or check values it has no reason to retain.

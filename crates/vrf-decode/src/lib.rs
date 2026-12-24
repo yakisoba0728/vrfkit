@@ -123,7 +123,7 @@ pub use array::{
     LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, MAX_ELEMENTS, MAX_FIELDS_PER_ELEMENT,
     MAX_RECURSION_DEPTH, MAX_TOTAL_LEAVES, MAX_TOTAL_PATH_BYTES, StructArrayDecoder,
     decode_object_ref_array, decode_object_ref_array_with_stats, decode_struct_array,
-    decode_struct_array_exact,
+    decode_struct_array_exact, decode_unique_object_ref_array,
 };
 #[cfg(feature = "overlay")]
 pub use checksum_table::CHECKSUM_TYPES;

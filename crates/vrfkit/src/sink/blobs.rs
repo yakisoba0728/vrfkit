@@ -19,7 +19,7 @@ use vrf_schema::NetFieldExportGroup;
 use vrf_export::FieldValue;
 
 use super::intern::push_u32;
-use super::{ArrayDecoders, ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
+use super::{ArrayDecoders, ExportSink, ExportStats, FieldValues, MeasuredArrayRoute, TABLE};
 use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
 // Stage just one container. Only a fully typed set can follow its raw row.
@@ -200,9 +200,8 @@ fn rule_handles(rules: &[LeafRule], route: MeasuredArrayRoute) -> SmallVec<[u32;
 }
 
 pub(super) fn strict_nested_array_preflight(raw: &[u8], bit_count: u32, allowed: &[u32]) -> bool {
-    // The generic walker tolerates EOF terminators and skips zero-width members;
-    // these routes demand explicit terminators and check every handle before a
-    // zero-width member could vanish.
+    // These routes require explicit terminators, known handles and nonempty
+    // windows. Reject framing errors before the walker counts any leaves.
     if bit_count == 0 {
         return false;
     }
@@ -266,29 +265,27 @@ fn nested_fields<'a>(
     container: &FlattenedField,
     handles: &[u32],
     names: &[Option<&str>],
-    array: &mut ArrayDecodeStats,
+    stats: &mut ExportStats,
 ) -> Option<&'a [FlattenedField]> {
     let (raw, bits) = (&container.raw_bits, container.bit_count);
     if !strict_nested_array_preflight(raw, bits, handles) {
-        array.errors += 1;
+        stats.array.errors += 1;
         return None;
     }
     let mut walk = ArrayDecodeStats::default();
-    let fields = decoder.decode_exact(raw, bits, names, &mut walk);
-    array.merge_from(&walk);
-    walk.is_clean().then_some(fields)
+    let fields = decoder.decode_unique(raw, bits, None, names, &mut walk);
+    stats.accept_array(&walk, fields)
 }
 
 /// Nested fields require the same name, checksum and overlay checks as
-/// their raw container. A refused member counts once in failures.
+/// their raw container. A refused member counts as one leaf error.
 fn decode_nested<'a>(
     decoder: &'a mut StructArrayDecoder,
     route: MeasuredArrayRoute,
     container: &FlattenedField,
     group: Option<&NetFieldExportGroup>,
     (group_path, group_hash): (&str, GroupHashState),
-    array: &mut ArrayDecodeStats,
-    failures: &mut u64,
+    stats: &mut ExportStats,
 ) -> Option<NestedMembers<'a>> {
     let handles = rule_handles(NESTED_RULES, route);
     // Only these handles can reach the walk. Avoid rebuilding the entire
@@ -303,7 +300,8 @@ fn decode_nested<'a>(
             .and_then(|g| g.get_field(handle))
             .map(|f| f.name.as_str());
     }
-    let flattened = nested_fields(decoder, container, &handles, &names, array)?;
+    let flattened = nested_fields(decoder, container, &handles, &names, stats)?;
+    let failures = &mut stats.array_leaf_decode_errors;
     let mut members = NestedMembers::with_capacity(flattened.len());
     for leaf in flattened {
         let name = declared_at(&names, leaf.handle);
@@ -391,22 +389,18 @@ pub(super) fn finite_vector(field: &FlattenedField, retain: bool) -> Option<Fiel
 
 /// The `FVector` elements of one cast's `EffectLocations` container, all or
 /// nothing: the strict preflight, a clean exact walk, and every element a
-/// finite 192-bit window at the element handle with a unique index. A window
-/// refused after a clean walk counts once in `failures`; each member's path is
-/// shortened to `[index]`. An empty delta carrying one extra zero IntPacked
-/// after its index terminator is spared as in `active_blind_array_bits`,
-/// counted in `trailers`, and yields no members.
+/// finite 192-bit window at the element handle with a unique index. Each
+/// member's path is shortened to `[index]`. An empty delta carrying one extra
+/// zero IntPacked after its index terminator counts one empty trailer.
 fn decode_effect_locations<'a>(
     decoder: &'a mut StructArrayDecoder,
     container: &FlattenedField,
-    array: &mut ArrayDecodeStats,
-    failures: &mut u64,
-    trailers: &mut u64,
+    stats: &mut ExportStats,
     retain: bool,
 ) -> Option<NestedMembers<'a>> {
     let (raw, bit_count) = (&container.raw_bits, container.bit_count);
     if active_blind_array_bits(raw, bit_count) != bit_count {
-        *trailers += 1;
+        stats.ability_effect_locations_empty_trailers += 1;
         return Some(NestedMembers::new());
     }
     // The child's suffix is just the canonical [index] prefix. No member
@@ -416,29 +410,14 @@ fn decode_effect_locations<'a>(
         container,
         &[EFFECT_LOCATIONS_ELEMENT.0],
         &[],
-        array,
+        stats,
     )?;
-    let mut seen = [0u64; (vrf_decode::MAX_ELEMENTS as usize).div_ceil(64)];
     let mut members = NestedMembers::with_capacity(flattened.len());
     for member in flattened {
-        let path = member.path.split_once('.').map(|(index, _)| index);
-        let index = path
-            .and_then(|s| s.strip_prefix('[')?.strip_suffix(']'))
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&i| i < vrf_decode::MAX_ELEMENTS as usize);
-        let (Some(path), Some(index)) = (path, index) else {
-            *failures += 1;
-            return None;
-        };
-        let word = &mut seen[index / 64];
-        let bit = 1u64 << (index % 64);
-        if member.handle != EFFECT_LOCATIONS_ELEMENT.0 || *word & bit != 0 {
-            *failures += 1;
-            return None;
-        }
-        *word |= bit;
-        let Some(value) = finite_vector(member, retain) else {
-            *failures += 1;
+        let (Some((path, _)), Some(value)) =
+            (member.path.split_once('.'), finite_vector(member, retain))
+        else {
+            stats.array_leaf_decode_errors += 1;
             return None;
         };
         members.push((member, path, value));
@@ -534,7 +513,7 @@ fn single_object_array_bits(raw: &[u8], bit_count: u32, member_encoded: u32) -> 
     }
     // Indices are 1..=capacity <= MAX_ELEMENTS, so a 4096-bit stack set
     // replaces a heap hash table for every routed parent.
-    let mut seen = [0u64; 64];
+    let mut seen = [0u64; (vrf_decode::MAX_ELEMENTS as usize).div_ceil(64)];
     let mut elements = 0u32;
     loop {
         let encoded_index = reader.read_int_packed().ok()?;
@@ -873,7 +852,7 @@ impl ExportSink<'_> {
                     ArrayKind::AbilityCasts => &ABILITY_CASTS_SCHEMA,
                     ArrayKind::Measured(_) => unreachable!("measured route handled separately"),
                 };
-                decoder.decode(raw, bit_count, Some(schema), &names, &mut walk)
+                decoder.decode_unique(raw, bit_count, Some(schema), &names, &mut walk)
             }
             Some(route) => {
                 let blinds = route == MeasuredArrayRoute::ActiveBlinds;
@@ -910,15 +889,12 @@ impl ExportSink<'_> {
                     self.stats.tracked_rewards_opaque_empty_variants += 1;
                     return;
                 }
-                decoder.decode_exact(raw, array_bits, &names, &mut walk)
+                decoder.decode_unique(raw, array_bits, None, &names, &mut walk)
             }
         };
-        // A nested walk can yield complete leaves before a later framing
-        // error. Count the work, but publish children only for a clean array.
-        self.stats.array.merge_from(&walk);
-        if !walk.is_clean() {
+        let Some(flattened) = self.stats.accept_array(&walk, flattened) else {
             return;
-        }
+        };
 
         // Every leaf is typed before any row is pushed, by the overlay keyed on
         // the declared name: an ordinary field's resolution order minus the
@@ -1007,14 +983,7 @@ impl ExportSink<'_> {
             // Validate one container at a time. A refusal preserves this
             // raw row and cannot suppress the next container's children.
             let members = if effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY {
-                decode_effect_locations(
-                    nested,
-                    f,
-                    &mut self.stats.array,
-                    &mut self.stats.array_leaf_decode_errors,
-                    &mut self.stats.ability_effect_locations_empty_trailers,
-                    self.retain_rows,
-                )
+                decode_effect_locations(nested, f, self.stats, self.retain_rows)
             } else if let (Some(Leaf::Nested), Some(route)) = (leaf, route) {
                 decode_nested(
                     nested,
@@ -1022,8 +991,7 @@ impl ExportSink<'_> {
                     f,
                     self.cache.get_group_by_path(&self.current_group_path),
                     (&self.current_group_path, self.current_group_hash),
-                    &mut self.stats.array,
-                    &mut self.stats.array_leaf_decode_errors,
+                    self.stats,
                 )
             } else {
                 continue;
@@ -1185,11 +1153,10 @@ impl ExportSink<'_> {
     /// carry only the changed slot, which arrival order would put in slot 0.
     fn emit_multi_contents(&mut self, raw: &[u8], bit_count: u32) {
         let mut walk = ArrayDecodeStats::default();
-        let guids = vrf_decode::decode_object_ref_array_with_stats(raw, bit_count, &mut walk);
-        self.stats.array.merge_from(&walk);
-        if !walk.is_clean() {
+        let guids = vrf_decode::decode_unique_object_ref_array(raw, bit_count, &mut walk);
+        let Some(guids) = self.stats.accept_array(&walk, guids) else {
             return;
-        }
+        };
         for (index, guid) in &guids {
             self.emit_struct_sub_field(
                 |out| {
@@ -2899,6 +2866,46 @@ mod tests {
     }
 
     #[test]
+    fn selected_v2_nested_repeated_indices_and_handles_stay_raw() {
+        let cases = [
+            (
+                "repeated_index",
+                elements(2, &[(0, 14, packed(128)), (0, 15, packed(9))]),
+            ),
+            (
+                "repeated_handle",
+                one_element(&[(14, packed(128)), (14, packed(9))]),
+            ),
+        ];
+        let leaves = [
+            (13, "EquippableAttachments", 3_137_596_882),
+            (14, "SocketAsset", 3_666_994_016),
+            (15, "AttachmentAsset", 856_446_005),
+        ];
+        for (case, inner) in cases {
+            let outer = one_leaf(13, &inner);
+            let (records, stats) = export_array(
+                (SELECTED_GROUP, SELECTED_PARENT, SELECTED_CHECKSUM),
+                &leaves,
+                &outer,
+                Some(MEASURED_BUILD),
+            );
+            let expected = [
+                ("SelectedV2[0].EquippableAttachments", pack(&inner)),
+                (SELECTED_PARENT, pack(&outer)),
+            ];
+            assert_eq!(records.fields.len(), expected.len(), "{case}");
+            for (row, (name, raw)) in records.fields.iter().zip(expected) {
+                assert_eq!(row.field_name.as_deref(), Some(name), "{case}");
+                assert_eq!(row.raw_bits.as_deref(), Some(raw.as_slice()), "{case}");
+            }
+            assert!(stats.array.is_clean(), "{case}");
+            assert_eq!(stats.array.fields_emitted, 3, "{case}");
+            assert_eq!(stats.array_leaf_decode_errors, 1, "{case}");
+        }
+    }
+
+    #[test]
     fn nested_array_preflight_requires_bounds_nonzero_windows_and_terminators() {
         let valid = one_element(&[(7, unpack(&[2]))]);
         assert!(strict_nested_array_preflight(
@@ -3004,6 +3011,26 @@ mod tests {
                 Some(pack(&bits).as_slice())
             );
         }
+    }
+
+    #[test]
+    fn active_blinds_repeated_handle_refuses_the_entire_delta() {
+        let bits = one_element(&[(11, packed(257)), (11, packed(0))]);
+        let (records, stats) = export_array(
+            BLINDS,
+            &[(11, "CausingActor", 2_370_661_694)],
+            &bits,
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(
+            records.fields[0].raw_bits.as_deref(),
+            Some(pack(&bits).as_slice())
+        );
+        assert!(stats.array.is_clean());
+        assert_eq!(stats.array.fields_emitted, 2);
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+        assert_eq!(stats.route_children_active_blinds, 0);
     }
 
     #[test]
@@ -4385,6 +4412,53 @@ mod tests {
             }
         }
         assert!(unexpected.is_empty(), "{unexpected:?}");
+    }
+
+    #[test]
+    fn multi_contents_duplicate_wire_index_keeps_only_raw_parent() {
+        let identity = ("/Script/ShooterGame.MultiItemSlot", "MultiContents", 0);
+        let duplicate = elements(
+            3,
+            &[(0, 2, packed(128)), (1, 2, packed(9)), (0, 2, packed(10))],
+        );
+        let (records, stats) = export_array(identity, &[], &duplicate, None);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("MultiContents")
+        );
+        assert_eq!(
+            records.fields[0].raw_bits.as_deref(),
+            Some(pack(&duplicate).as_slice())
+        );
+        assert_eq!(stats.multi_contents_items_emitted, 0);
+        assert_eq!(stats.array.fields_emitted, 3, "attempted leaves");
+        assert_eq!(stats.array_leaf_decode_errors, 1);
+
+        // A truncated terminator after the repeat is a framing refusal.
+        let cut = &duplicate[..duplicate.len() - 1];
+        let (records, stats) = export_array(identity, &[], cut, None);
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(
+            records.fields[0].raw_bits.as_deref(),
+            Some(pack(cut).as_slice())
+        );
+        assert_eq!(stats.array.fields_emitted, 3);
+        assert_eq!(stats.array.errors, 1);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+
+        let reordered = elements(
+            3,
+            &[(2, 2, packed(128)), (0, 2, packed(9)), (1, 2, packed(10))],
+        );
+        let (records, stats) = export_array(identity, &[], &reordered, None);
+        assert_eq!(records.fields.len(), 4);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("MultiContents[2]")
+        );
+        assert_eq!(stats.multi_contents_items_emitted, 3);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
     }
 
     #[test]
