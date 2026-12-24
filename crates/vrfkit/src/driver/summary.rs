@@ -19,7 +19,7 @@ use crate::sink::ExportStats;
 /// the same struct, so it and this summary cannot report different values.
 #[derive(Default)]
 pub(crate) struct RunTotals {
-    pub chunks_processed: u32,
+    pub chunks_processed: u64,
     /// Chunks of a type no reader knows, skipped whole.
     pub unknown_chunks: u64,
     /// DemoFrames walked in the ReplayData stream. Packets are counted inside
@@ -60,6 +60,14 @@ pub(crate) struct RunTotals {
     pub sink: ExportStats,
     /// [`stale_checkpoint_note`] of the destination before publication.
     pub stale_checkpoint_note: Option<String>,
+}
+
+impl RunTotals {
+    /// Count a completed ReplayData chunk even if it held no frames.
+    pub(crate) fn record_replay_data(&mut self, unread: usize) {
+        self.chunks_processed += 1;
+        self.replay_data_trailing_bytes += unread as u64;
+    }
 }
 
 /// Print the whole `=== Export complete ===` report.

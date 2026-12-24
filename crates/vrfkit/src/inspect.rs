@@ -19,30 +19,36 @@ fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
     }
 }
 
-/// Chunk counts from the chunk headers alone: no payload is read.
+/// Header counts fit in the file length (at least eight bytes per chunk).
 #[derive(Default)]
 struct ChunkCounts {
-    replay_data: u32,
+    replay_data: u64,
     replay_data_bytes: u64,
-    checkpoint: u32,
-    event: u32,
-    unknown: u32,
-    header: u32,
+    checkpoint: u64,
+    event: u64,
+    unknown: u64,
+    header: u64,
+}
+
+impl ChunkCounts {
+    fn record(&mut self, kind: ChunkType, size: usize) {
+        match kind {
+            ChunkType::ReplayData => {
+                self.replay_data += 1;
+                self.replay_data_bytes += size as u64;
+            }
+            ChunkType::Checkpoint => self.checkpoint += 1,
+            ChunkType::Event => self.event += 1,
+            ChunkType::Unknown(_) => self.unknown += 1,
+            // After the one preamble read: no reader reads these.
+            ChunkType::Header => self.header += 1,
+        }
+    }
 }
 
 fn count_chunks(input: FileInput) -> Result<ChunkCounts, CliError> {
     let mut counts = ChunkCounts::default();
-    input.for_each_header(&mut |kind, size| match kind {
-        ChunkType::ReplayData => {
-            counts.replay_data += 1;
-            counts.replay_data_bytes += size as u64;
-        }
-        ChunkType::Checkpoint => counts.checkpoint += 1,
-        ChunkType::Event => counts.event += 1,
-        ChunkType::Unknown(_) => counts.unknown += 1,
-        // After the one preamble read: no reader reads these.
-        ChunkType::Header => counts.header += 1,
-    })?;
+    input.for_each_header(&mut |kind, size| counts.record(kind, size))?;
     Ok(counts)
 }
 
@@ -276,7 +282,34 @@ fn inspect_json(
 
 #[cfg(test)]
 mod tests {
-    use super::friendly_name;
+    use super::{ChunkCounts, ChunkType, friendly_name};
+
+    #[test]
+    fn file_chunk_counts_can_cross_the_u32_boundary() {
+        // A file can hold more than u32::MAX eight-byte headers. Seed
+        // the counters just before the boundary to avoid a 32 GiB fixture.
+        let mut counts = ChunkCounts {
+            replay_data: u32::MAX.into(),
+            replay_data_bytes: 0,
+            checkpoint: u32::MAX.into(),
+            event: u32::MAX.into(),
+            unknown: u32::MAX.into(),
+            header: u32::MAX.into(),
+        };
+        for kind in 0..=4 {
+            counts.record(ChunkType::from_raw(kind), 0);
+        }
+        assert_eq!(counts.replay_data_bytes, 0);
+        for count in [
+            counts.replay_data,
+            counts.checkpoint,
+            counts.event,
+            counts.unknown,
+            counts.header,
+        ] {
+            assert_eq!(count, 1 << 32);
+        }
+    }
 
     #[test]
     fn redaction_never_returns_the_replay_value() {

@@ -401,6 +401,23 @@ mod tests {
         text
     }
 
+    #[test]
+    fn replay_data_counts_can_outgrow_the_frame_counter() {
+        let mut run = RunTotals {
+            chunks_processed: u32::MAX.into(),
+            ..Default::default()
+        };
+        run.record_replay_data(7);
+        let json = quality_json(&ManifestQuality {
+            run: &run,
+            net: &NetStats::default(),
+            error_report: &OverlayErrorReport::default(),
+            checkpoints: None,
+        });
+        assert!(json.contains("\"chunks_processed\": 4294967296,"));
+        assert!(json.contains("\"replay_data_trailing_bytes\": 7,"));
+    }
+
     /// Every scalar member of `quality`, both passes included, against the
     /// values the test put in: each counter of both passes' `NetStats` and
     /// `ExportStats` (named by their own lists) and each `RunTotals` and
@@ -438,7 +455,7 @@ mod tests {
             }
         }
         let mut run = RunTotals {
-            chunks_processed: next("chunks_processed") as u32,
+            chunks_processed: next("chunks_processed"),
             unknown_chunks: next("unknown_chunks"),
             // Not in `quality`: printed by the summary only.
             frames: next("") as u32,

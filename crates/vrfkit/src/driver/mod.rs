@@ -217,7 +217,6 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
                 match chunk {
                     Chunk::Event(payload) => write_event(payload, &mut event_writer, &mut totals)?,
                     Chunk::ReplayData(frames, unread) => {
-                        totals.replay_data_trailing_bytes += unread as u64;
                         pass.walk(frames, &mut totals.sink, |buffers| {
                             fields.append(&mut buffers.fields)?;
                             totals.movement_rows += buffers.movement.len() as u64;
@@ -235,7 +234,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
                             }
                             Ok(())
                         })?;
-                        totals.chunks_processed += 1;
+                        totals.record_replay_data(unread);
                     }
                     Chunk::Checkpoint(_) => {}
                 }
