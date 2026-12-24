@@ -1184,13 +1184,13 @@ impl ExportSink<'_> {
         raw: &[u8],
         (value_i64, value_f64, value_bool, value_str): DecodedColumns,
     ) {
-        let field_name = self
-            .channel_state
-            .names
-            .intern_fmt(|out| name.iter().for_each(|part| out.push_str(part)));
-        self.push_field(FieldValues {
+        self.push_field(|names| FieldValues {
             handle,
-            field_name: Some(field_name),
+            field_name: Some(names.intern_fmt(|out| {
+                for part in name {
+                    out.push_str(part);
+                }
+            })),
             compatible_checksum: None,
             bit_count,
             raw_bits: Some(SmallVec::from_slice(raw)),
@@ -1432,10 +1432,9 @@ impl ExportSink<'_> {
         value_i64: Option<i64>,
         value_str: Option<String>,
     ) {
-        let field_name = self.channel_state.names.intern_fmt(name);
-        self.push_field(FieldValues {
+        self.push_field(|names| FieldValues {
             handle: 0,
-            field_name: Some(field_name),
+            field_name: Some(names.intern_fmt(name)),
             bit_count: 0,
             raw_bits: None,
             value: FieldValue::from_columns((value_i64, None, None, value_str)),
@@ -1667,13 +1666,11 @@ mod tests {
         export_array_at(parent_handle, identity, leaves, bits, branch)
     }
 
-    fn export_array_at(
+    fn array_rig(
         parent_handle: u32,
         identity: (&str, &str, u32),
         leaves: &[(u32, &str, u32)],
-        bits: &[bool],
-        branch: Option<&str>,
-    ) -> (RecordBuffers, ExportStats) {
+    ) -> Rig {
         let (group, parent, checksum) = identity;
         let mut rig = Rig::default();
         rig.cache
@@ -1691,8 +1688,19 @@ mod tests {
                 }
             ));
         }
+        rig
+    }
+
+    fn export_array_at(
+        parent_handle: u32,
+        identity: (&str, &str, u32),
+        leaves: &[(u32, &str, u32)],
+        bits: &[bool],
+        branch: Option<&str>,
+    ) -> (RecordBuffers, ExportStats) {
+        let mut rig = array_rig(parent_handle, identity, leaves);
         let mut sink = rig.sink();
-        sink.set_current_group_path(Arc::from(group));
+        sink.set_current_group_path(Arc::from(identity.0));
         if let Some(branch) = branch {
             sink.enable_measured_array_routes(branch);
         }
@@ -1702,8 +1710,7 @@ mod tests {
             bits.len() as u32,
             BitReader::with_bit_len(&raw, bits.len() as u64).unwrap(),
         );
-        let stats = sink.stats.clone();
-        (rig.records, stats)
+        (rig.records, rig.stats)
     }
 
     #[test]
@@ -2386,6 +2393,37 @@ mod tests {
         assert_eq!(records.fields[0].raw_bits.as_deref(), Some([0].as_slice()));
         assert_eq!(records.fields[0].value_i64(), None);
         assert_eq!(stats.array_leaf_decode_errors, 1);
+    }
+
+    #[test]
+    fn stats_only_children_preserve_counts_without_interning_their_paths() {
+        let run = |retain| {
+            let mut rig = array_rig(
+                0,
+                (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM),
+                &[(30, "InstancesOfReward", 2_922_243_316)],
+            );
+            let mut sink = rig.sink();
+            sink.retain_rows = retain;
+            sink.set_current_group_path(Arc::from(OWNER));
+            sink.enable_measured_array_routes(MEASURED_BUILD);
+            for width in [32, 8] {
+                let bits = one_leaf(30, &vec![false; width]);
+                let raw = pack(&bits);
+                let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
+                sink.on_field(0, bits.len() as u32, reader);
+            }
+            sink.emit_struct_sub_field(|s| s.push_str("A[0].Count"), Some(7), None);
+            rig
+        };
+        let (rows, stats) = (run(true), run(false));
+        assert_eq!(rows.stats.counters(), stats.stats.counters());
+        assert_eq!(rows.records.fields.len(), 5);
+        assert_eq!(stats.stats.array_leaf_decode_errors, 1);
+        assert_eq!(stats.stats.route_children_tracked_rewards, 2);
+        assert_eq!(stats.records.fields.capacity(), 0);
+        assert_eq!(stats.state.names.len(), 1, "only the declared parent");
+        assert_eq!(rows.state.names.len(), 3);
     }
 
     #[test]

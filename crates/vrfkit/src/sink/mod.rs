@@ -813,13 +813,15 @@ impl<'a> ExportSink<'a> {
 
     /// Push one field row, stamped with the current block context. Every
     /// `FieldRecord` this crate produces is built and counted here, so no call
-    /// site can get the six block-context columns wrong. A stats-only walk
-    /// counts plain fields directly in [`ExportStats::check_plain_field`].
-    fn push_field(&mut self, row: FieldValues) {
+    /// site can get the six block-context columns wrong. Keep decoding and
+    /// accounting outside `build`. Stats-only walks skip just the row's name,
+    /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
+    fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
         if !self.retain_rows {
             return;
         }
+        let row = build(&mut self.channel_state.names);
         self.records.fields.push(FieldRecord {
             time_ms: self.time_ms,
             packet_id: self.packet_id,

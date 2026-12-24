@@ -560,7 +560,7 @@ impl ExportSink<'_> {
                 }
             }
 
-            self.push_field(FieldValues {
+            self.push_field(|_| FieldValues {
                 handle: rpc_handle,
                 field_name: Some(full_field_name),
                 compatible_checksum: param_checksum,
@@ -584,10 +584,9 @@ impl ExportSink<'_> {
         // explain, and they suppress the caller's raw fallback, so add the
         // whole payload as one more row; the typed rows stay.
         if truncated || unexplained_suffix {
-            let field_name = self.channel_state.names.intern(func_name);
-            self.push_field(FieldValues {
+            self.push_field(|names| FieldValues {
                 handle: rpc_handle,
-                field_name: Some(field_name),
+                field_name: Some(names.intern(func_name)),
                 bit_count: whole_bit_count,
                 raw_bits: copy_raw_bits(whole_reader, whole_bit_count),
                 ..FieldValues::default()

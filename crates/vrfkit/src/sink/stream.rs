@@ -180,7 +180,7 @@ impl FieldSink for ExportSink<'_> {
 
         self.record_player_field(route.player, value_str.as_deref(), value_i64);
 
-        self.push_field(FieldValues {
+        self.push_field(|_| FieldValues {
             handle,
             field_name,
             compatible_checksum: field_checksum,
@@ -203,11 +203,11 @@ impl FieldSink for ExportSink<'_> {
             // A clean batch is movement.parquet row for row; a failed or partial
             // one cannot reproduce its input, so the whole payload is kept.
             // Unknown component headers or bodies follow the same failure path.
-            self.push_field(FieldValues {
+            self.push_field(|_| FieldValues {
                 handle,
                 field_name,
                 bit_count,
-                raw_bits: (failed && self.retain_rows)
+                raw_bits: failed
                     .then(|| copy_raw_bits(fallback_reader, bit_count))
                     .flatten(),
                 ..FieldValues::default()
@@ -218,20 +218,17 @@ impl FieldSink for ExportSink<'_> {
             {
                 // Nothing walked (no function name, or no parameter before the
                 // stream ended): one raw row for the whole payload.
-                self.push_field(FieldValues {
+                self.push_field(|_| FieldValues {
                     handle,
                     field_name,
                     bit_count,
-                    raw_bits: self
-                        .retain_rows
-                        .then(|| copy_raw_bits(reader, bit_count))
-                        .flatten(),
+                    raw_bits: copy_raw_bits(reader, bit_count),
                     ..FieldValues::default()
                 });
             }
         } else {
             // A zero-bit RPC: one marker row.
-            self.push_field(FieldValues {
+            self.push_field(|_| FieldValues {
                 handle,
                 field_name,
                 ..FieldValues::default()
@@ -420,25 +417,21 @@ impl ExportSink<'_> {
         };
 
         for rpc in &rpcs {
-            // A zero-bit RPC keeps an empty blob here, where `copy_raw_bits`
-            // gives null; none has been observed, and switching changes output.
-            let raw_bits = cnc_body(payload, bit_count, rpc).and_then(|body| {
-                if rpc.payload_bits == 0 {
-                    return Some(SmallVec::new());
-                }
-                copy_raw_bits(body, rpc.payload_bits)
-            });
-
-            let field_name = self.channel_state.names.intern_fmt(|out| {
-                out.push_str("_cnc_h");
-                push_u32(out, rpc.handle);
-            });
-
-            self.push_field(FieldValues {
+            self.push_field(|names| FieldValues {
                 handle: rpc.handle,
-                field_name: Some(field_name),
+                field_name: Some(names.intern_fmt(|out| {
+                    out.push_str("_cnc_h");
+                    push_u32(out, rpc.handle);
+                })),
                 bit_count: rpc.payload_bits,
-                raw_bits,
+                // A zero-bit RPC keeps an empty blob here, where
+                // `copy_raw_bits` would give null.
+                raw_bits: cnc_body(payload, bit_count, rpc).and_then(|body| {
+                    if rpc.payload_bits == 0 {
+                        return Some(SmallVec::new());
+                    }
+                    copy_raw_bits(body, rpc.payload_bits)
+                }),
                 ..FieldValues::default()
             });
             self.stats.cnc_rpcs_emitted += 1;
@@ -645,10 +638,9 @@ impl ReplicationSink for ExportSink<'_> {
                     .filter(|body| rpc.handle == 1 && body.clone().read_bit().is_ok_and(|bit| bit));
                 if let Some(raw_body) = body.and_then(|body| copy_raw_bits(body, rpc.payload_bits))
                 {
-                    let field_name = self.channel_state.names.intern(CHAINED_CNC_H1_FIELD_NAME);
-                    self.push_field(FieldValues {
+                    self.push_field(|names| FieldValues {
                         handle: rpc.handle,
-                        field_name: Some(field_name),
+                        field_name: Some(names.intern(CHAINED_CNC_H1_FIELD_NAME)),
                         bit_count: rpc.payload_bits,
                         raw_bits: Some(raw_body),
                         ..FieldValues::default()
@@ -661,12 +653,8 @@ impl ReplicationSink for ExportSink<'_> {
             }
         }
 
-        let field_name = self
-            .channel_state
-            .names
-            .intern(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME);
-        self.push_field(FieldValues {
-            field_name: Some(field_name),
+        self.push_field(|names| FieldValues {
+            field_name: Some(names.intern(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)),
             bit_count,
             raw_bits: Some(raw_tail),
             ..FieldValues::default()
@@ -682,10 +670,10 @@ impl ReplicationSink for ExportSink<'_> {
         failure: StreamFailure,
         reader: BitReader<'_>,
     ) {
-        let Some(raw) = copy_raw_bits(reader, failure.bit_count) else {
-            return;
-        };
         if let Some(failures) = self.channel_state.failures.as_mut() {
+            let Some(raw) = copy_raw_bits(reader, failure.bit_count) else {
+                return;
+            };
             failures.note_payload(&failure, Arc::clone(&self.current_group_path), &raw);
         }
     }
@@ -705,13 +693,9 @@ impl ReplicationSink for ExportSink<'_> {
             failures.note_payload(&failure, Arc::clone(&self.current_group_path), payload);
         }
 
-        let field_name = self
-            .channel_state
-            .names
-            .intern(UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME);
-        self.push_field(FieldValues {
+        self.push_field(|names| FieldValues {
             handle: u32::MAX,
-            field_name: Some(field_name),
+            field_name: Some(names.intern(UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME)),
             bit_count: failure.bit_count,
             raw_bits: Some(SmallVec::from_slice(payload)),
             ..FieldValues::default()
@@ -2703,13 +2687,13 @@ mod tests {
         sink.packet_id = 3;
         let header = actor_block(true);
         sink.on_content_block(4, NetworkGuid(9), &header);
-        sink.push_field(FieldValues {
+        sink.push_field(|_| FieldValues {
             field_name: Some(Arc::from("raw-parent")),
             bit_count: 8,
             raw_bits: Some(SmallVec::from_slice(&[0xaa])),
             ..Default::default()
         });
-        sink.push_field(FieldValues {
+        sink.push_field(|_| FieldValues {
             field_name: Some(Arc::from("typed-child")),
             value: FieldValue::I64(5),
             ..Default::default()
