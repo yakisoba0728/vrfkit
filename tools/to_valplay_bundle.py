@@ -2290,8 +2290,17 @@ def _write_movement_window(handle, table):
     # the millisecond, which also merges two packets landing in one ms. The
     # first index of each (packet << 32 | char) key in the reversed array is
     # its last in the original; both are uint32, so the pack cannot collide.
-    character = load("character_net_guid")
-    key64 = ((load("packet_id").astype(numpy.uint64) << numpy.uint64(32))
+    def key(name):
+        values = load(name)
+        # Inferred integer columns are also usable if every value fits.
+        if values.dtype != numpy.uint32 and (
+                values.dtype.kind not in "ui" or
+                (values.size and (int(values.min()) < 0 or int(values.max()) > 0xffffffff))):
+            raise ValueError(f"movement.parquet column {name!r} must contain uint32 values")
+        return values
+
+    character = key("character_net_guid")
+    key64 = ((key("packet_id").astype(numpy.uint64) << numpy.uint64(32))
              | character.astype(numpy.uint64))
     first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]
     keep = numpy.sort((n_mv - 1) - first_in_rev)
@@ -2666,14 +2675,15 @@ def main():
                         help="Print progress messages")
     args = parser.parse_args()
 
-    export_dir = args.export_dir.resolve()
-    if args.output:
+    try:
+        export_dir = args.export_dir.resolve()
         output_dir = args.output
-    else:
-        manifest = json.loads((export_dir / "manifest.json").read_text(encoding='utf-8'))
-        output_dir = _default_output(export_dir, manifest)
-
-    convert(export_dir, output_dir, verbose=args.verbose)
+        if output_dir is None:
+            manifest = json.loads((export_dir / "manifest.json").read_text(encoding='utf-8'))
+            output_dir = _default_output(export_dir, manifest)
+        convert(export_dir, output_dir, verbose=args.verbose)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        sys.exit(f"FAILED: {exc}")
 
 
 if __name__ == "__main__":

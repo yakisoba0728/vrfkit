@@ -228,6 +228,41 @@ class MovementCollapseTests(unittest.TestCase):
         self.assertIn('"x":2', lines[0])
         self.assertIn('"x":3', lines[1])
 
+    def test_out_of_range_and_negative_movement_keys_fail_the_cli(self):
+        for column, values in (
+            ("character_net_guid", [2**32, 0]),
+            ("character_net_guid", [-1, 0]),
+            ("packet_id", [2**32 + 1, 1]),
+            ("packet_id", [-1, 1]),
+        ):
+            with self.subTest(column=column, values=values), \
+                    tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                export = write_export(root / "export", movement=[
+                    {"time_ms": 1, "packet_id": 1, "char": 0, "pos_x": 1.0},
+                    {"time_ms": 2, "packet_id": 1, "char": 0, "pos_x": 2.0},
+                ])
+                path = export / "movement.parquet"
+                table = read_parquet(path)
+                index = table.schema.get_field_index(column)
+                table = table.set_column(
+                    index, column, pa.array(values, type=pa.int64()))
+                pq.write_table(table, path)
+                output = root / "bundle"
+                stderr = io.StringIO()
+                with (mock.patch.object(
+                        sys, "argv",
+                        ["to_valplay_bundle.py", str(export), "-o", str(output)]),
+                      mock.patch.object(bundle.gc, "disable"),
+                      contextlib.redirect_stdout(io.StringIO()),
+                      contextlib.redirect_stderr(stderr),
+                      self.assertRaises(SystemExit) as raised):
+                    bundle.main()
+                self.assertNotIn(raised.exception.code, (0, None))
+                self.assertIn(column, f"{raised.exception} {stderr.getvalue()}")
+                self.assertFalse(output.exists())
+
+
 #: float32 values where a vectorised shortcut and the per-value encoder can
 #: disagree, compared with the per-value rule, never with a literal, so the
 #: test pins the contract and not today's spelling of it.
