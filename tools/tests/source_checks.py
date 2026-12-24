@@ -82,6 +82,24 @@ def _references_handle(call: ast.Call, handles: set[str]) -> bool:
     return isinstance(source, ast.Name) and source.id in handles
 
 
+def _eager_calls(node: ast.AST):
+    """Only expressions evaluated within this scope inherit its open handles."""
+    if isinstance(node, ast.Call):
+        yield node
+    if isinstance(node, ast.GeneratorExp):
+        yield from _eager_calls(node.generators[0].iter)
+        return
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        for child in getattr(node, "decorator_list", ()):
+            yield from _eager_calls(child)
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            if default is not None:
+                yield from _eager_calls(default)
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _eager_calls(child)
+
+
 def _uses_text(keywords: dict[str, ast.expr]) -> bool:
     """Text mode can be implicit in encoding/errors, or a non-literal flag."""
     return "encoding" in keywords or "errors" in keywords or any(
@@ -122,7 +140,7 @@ def _scan(source: str, filename: str) -> dict:
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             handles: set[str] = set()
             for item in node.items:
-                owned.update(n for n in ast.walk(item.context_expr) if isinstance(n, ast.Call))
+                owned.update(_eager_calls(item.context_expr))
                 opens_handle = (
                     isinstance(item.context_expr, ast.Call)
                     and (_dotted(item.context_expr.func) or "").rpartition(".")[2] in HANDLE_OPENERS)
@@ -130,9 +148,7 @@ def _scan(source: str, filename: str) -> dict:
                     handles.add(item.optional_vars.id)
             if handles:
                 for statement in node.body:
-                    owned.update(
-                        n for n in ast.walk(statement)
-                        if isinstance(n, ast.Call) and _references_handle(n, handles))
+                    owned.update(n for n in _eager_calls(statement) if _references_handle(n, handles))
         elif isinstance(node, ast.Call):
             calls.append(node)
 

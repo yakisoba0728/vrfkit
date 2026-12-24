@@ -98,6 +98,29 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
                 flagged, _ = unowned_parquet_readers(source)
                 self.assertEqual(len(flagged), expected)
 
+    def test_a_reader_in_a_deferred_scope_is_not_owned_by_an_open_handle(self):
+        pq = "import pyarrow.parquet as pq\n"
+        body = pq + "with open(p, 'rb') as s:\n    "
+        cases = {
+            # Deferred bodies may run after the handle closes.
+            body + "def later():\n        return pq.read_table(s)": 1,
+            body + "async def later():\n        return pq.read_table(s)": 1,
+            body + "def later():\n        yield pq.read_table(s)": 1,
+            body + "rows = (pq.read_table(s) for _ in range(1))": 1,
+            body + "later = lambda: pq.read_table(s)": 1,
+            pq + "with defer(lambda: pq.read_table(p)):\n    pass": 1,
+            # These expressions run while the handle is open.
+            body + "pq.read_table(s)": 0,
+            body + "rows = [pq.read_table(s) for _ in range(1)]": 0,
+            body + "@wrap(pq.read_table(s))\n    def later(): pass": 0,
+            body + "def later(reader=pq.read_table(s)):\n        return reader": 0,
+            body + "rows = (x for x in pq.read_table(s))": 0,
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                flagged, checked = unowned_parquet_readers(source)
+                self.assertEqual((len(flagged), checked), (expected, 1))
+
     def test_a_reader_after_the_with_is_not_owned_by_it(self):
         source = ("import pyarrow.parquet as pq\n"
                   "with pq.ParquetFile(a) as f:\n    pass\n"
