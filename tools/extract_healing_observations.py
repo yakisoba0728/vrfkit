@@ -140,7 +140,8 @@ def validate_row_schema(r, outer_handle):
 
 class _Lifecycle(list):
     """One actor's open/close rows, validated and replayed once, not per
-    observation."""
+    observation. Rows are appended during ingest and read-only afterwards, so
+    the length-keyed cache assumes no same-length edits."""
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -148,12 +149,26 @@ class _Lifecycle(list):
 
     def _index(self):
         if self._built is None or self._built[0] != len(self):
-            clocks = [(x["time_ms"], x["packet_id"]) for x in self]
-            if any(t is None or p is None for t, p in clocks):
+            clocks = []
+            missing = regression = duplicate = False
+            previous = None
+            for row in self:
+                clock = (row["time_ms"], row["packet_id"])
+                clocks.append(clock)
+                if clock[0] is None or clock[1] is None:
+                    missing = True
+                elif not missing and previous is not None:
+                    # In a monotone sequence, duplicate clocks are adjacent.
+                    if clock < previous:
+                        regression = True
+                    elif clock == previous:
+                        duplicate = True
+                previous = clock
+            if missing:
                 error = "missing_lifecycle_clock"
-            elif any(b < a for a, b in zip(clocks, clocks[1:])):
+            elif regression:
                 error = "lifecycle_time_regression"
-            elif len(set(clocks)) != len(clocks):
+            elif duplicate:
                 error = "ambiguous_actor_lifecycle"
             else:
                 error = None
@@ -185,8 +200,7 @@ class _Lifecycle(list):
                         if active is not None:
                             dormant = True
                     states.append(active)
-            self._built = (len(self), error, clocks, {c[0] for c in clocks},
-                           states, replay_at, replay_error)
+            self._built = (len(self), error, clocks, states, replay_at, replay_error)
         return self._built
 
     def upto(self, event):
@@ -205,15 +219,19 @@ class _Lifecycle(list):
 def active_instance(rows, guid, event):
     if event[0] is None or event[1] is None:
         return None, "missing_lifecycle_clock"
-    seq = rows.get(guid, [])
+    seq = rows.get(guid)
+    if not seq:
+        return None, "no_prior_actor_open"
     if not isinstance(seq, _Lifecycle):
         seq = _Lifecycle(seq)
-    _, error, clocks, times, states, replay_at, replay_error = seq._index()
+    _, error, clocks, states, replay_at, replay_error = seq._index()
     if error is not None:
         return None, error
-    if event[0] in times:
-        return None, "lifecycle_boundary_same_time"
     prior = bisect.bisect_left(clocks, event)
+    # A boundary at this millisecond can fall on either side of the packet.
+    if ((prior and clocks[prior - 1][0] == event[0])
+            or (prior < len(clocks) and clocks[prior][0] == event[0])):
+        return None, "lifecycle_boundary_same_time"
     if not prior:
         return None, "no_prior_actor_open"
     if replay_at is not None and replay_at < prior:
@@ -223,7 +241,9 @@ def active_instance(rows, guid, event):
 
 
 def _evidence(rows, guid, event):
-    seq = rows.get(guid, [])
+    seq = rows.get(guid)
+    if not seq:
+        return []
     if not isinstance(seq, _Lifecycle):
         seq = _Lifecycle(seq)
     return seq.upto(event)
