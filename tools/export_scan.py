@@ -120,7 +120,17 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     `CHECKPOINT_KEYS`. `path_index` also reads each side's `path_name_index`
     (the group's as `group_path_index`). Each checker keeps its own join and
     its own reading of what an unmatched field means."""
+    import pyarrow as pa
     from wire_bits import read_parquet
+
+    def plain(table):
+        # A join cannot unify differing row-group dictionaries. Decode each
+        # column first so missing words also contribute to null_count.
+        for index, field in enumerate(table.schema):
+            if pa.types.is_dictionary(field.type):
+                values = table.column(index).cast(field.type.value_type)
+                table = table.set_column(index, field.with_type(values.type), values)
+        return table
 
     group_columns = ["checkpoint_index", "ordinal", *(["path_name_index"] if path_index else []),
                      "group_path"]
@@ -129,7 +139,7 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     fields = read_parquet(fields_pq, columns=[
         *CHECKPOINT_KEYS, *(["path_name_index"] if path_index else []),
         "handle", "compatible_checksum", "rendered_name"])
-    return groups, fields
+    return plain(groups), plain(fields)
 
 
 def manifest_groups(manifest: dict) -> list:

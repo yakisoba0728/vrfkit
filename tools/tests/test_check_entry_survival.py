@@ -12,7 +12,7 @@ import re
 import unittest
 from pathlib import Path
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 import check_entry_survival as guard
 
 REFS = ["Owner", "Instigator", "AttachParent", "Controller"]
@@ -593,6 +593,21 @@ class RegionTests(TempDirTestCase):
 
 
 class LoadTests(TempDirTestCase):
+    def test_join_uses_values_across_checkpoint_row_group_dictionaries(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        directory = self.tmp() / "export"
+        write_export(directory, "13.01", {}, checkpoint=(
+            [(0, 0, 5, STATE), (0, 1, 6, OLD)],
+            [(0, 0, 5, 1, 10, "One"), (0, 1, 6, 2, 20, "Two")]))
+        for table, name in (("groups", "group_path"), ("fields", "rendered_name")):
+            path = directory / f"checkpoint_export_{table}.parquet"
+            rows = read_parquet(path)
+            chunks = [dictionary_columns(rows.slice(i, 1), name) for i in range(2)]
+            pq.write_table(pa.concat_tables(chunks), path, row_group_size=1)
+        result = guard.load_export(directory, guard.LoadStats())
+        self.assertEqual(result.fields, {(STATE, "One", 10, 1), (OLD, "Two", 20, 2)})
+
     def test_a_checkpoint_only_declaration_counts_and_joins_on_the_ordinal(self):
         new = "/Game/New.New_C"
         tmp = self.tmp()

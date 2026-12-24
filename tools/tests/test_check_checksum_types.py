@@ -616,21 +616,23 @@ CORRECTION_INDEX = 3198546915
 OWNER = cct.compatible_checksum("Owner", "AActor*")
 
 
-def write_checkpoint(d: Path, groups=((0, INVENTORY),), **fields):
+def write_checkpoint(d: Path, groups=((0, INVENTORY),), *, row_group_size=None, **fields):
     """Checkpoint 0's declaration tables: `groups` are (ordinal, path), and
-    `fields` the field table's other columns; `group_checkpoint_index` and
-    `field_checkpoint_index` replace the default zero indices."""
+    `fields` the field table's other columns; `group_checkpoint_index`,
+    `field_checkpoint_index` and `group_path` replace their defaults, and
+    `row_group_size` splits the files into row groups."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     group_indices = fields.pop("group_checkpoint_index", [0] * len(groups))
+    group_path = fields.pop("group_path", [path for _, path in groups])
     pq.write_table(pa.table({"checkpoint_index": pa.array(group_indices, pa.uint32()),
                              "ordinal": pa.array([o for o, _ in groups], pa.uint32()),
-                             "group_path": [path for _, path in groups]}),
-                   d / "checkpoint_export_groups.parquet")
+                             "group_path": group_path}),
+                   d / "checkpoint_export_groups.parquet", row_group_size=row_group_size)
     rows = len(fields["handle"])
     field_indices = fields.pop("field_checkpoint_index", [0] * rows)
     pq.write_table(pa.table({"checkpoint_index": pa.array(field_indices, pa.uint32()), **fields}),
-                   d / "checkpoint_export_fields.parquet")
+                   d / "checkpoint_export_fields.parquet", row_group_size=row_group_size)
 
 
 class MainTests(TempDirTestCase):
@@ -817,6 +819,48 @@ class MainTests(TempDirTestCase):
                                  {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
                 write_checkpoint(d, **group_kwargs, **fields)
                 self.assert_unreadable(d, expected)
+
+    def test_chunked_dictionary_checkpoint_columns_are_read_across_row_groups(self):
+        """Dictionary columns read across row groups carry chunk-local
+        dictionaries; join and group_by must not refuse them."""
+        import pyarrow as pa
+        d = write_export(self.root, "e", {})
+        paths = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array([INVENTORY])),
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array(["/G.Other"]))])
+        names = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array(["CorrectionIndex"])),
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array(["Owner"]))])
+        write_checkpoint(d, groups=((0, INVENTORY), (1, "/G.Other")), group_path=paths,
+                         row_group_size=1,
+                         group_ordinal=pa.array([0, 1], pa.uint32()),
+                         handle=pa.array([30, 2], pa.uint32()),
+                         compatible_checksum=pa.array([CORRECTION_INDEX, OWNER], pa.uint32()),
+                         rendered_name=names)
+        code, out, err = run_main("--export", str(d))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("2 checkpoint declarations (1 exports carry them, 0 without a group)", out)
+        self.assertIn("      2  match", out)
+
+    def test_dictionary_null_words_in_group_path_count_as_orphans(self):
+        """A referenced null dictionary word is a null path, not a valid group."""
+        import pyarrow as pa
+        groups = pa.table({
+            "checkpoint_index": pa.array([0, 0], pa.uint32()),
+            "group_ordinal": pa.array([0, 1], pa.uint32()),
+            "group_path": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], pa.int8()), pa.array([INVENTORY, None]))})
+        fields = pa.table({
+            "checkpoint_index": pa.array([0, 0, 0], pa.uint32()),
+            "group_ordinal": pa.array([0, 1, 2], pa.uint32()),
+            "handle": pa.array([30, 31, 32], pa.uint32()),
+            "compatible_checksum": pa.array([CORRECTION_INDEX] * 3, pa.uint32()),
+            "rendered_name": pa.array(["CorrectionIndex"] * 3)})
+        with mock.patch("wire_bits.read_parquet", side_effect=(groups, fields)):
+            declared, orphans, unique = cct.checkpoint_declarations(
+                self.root / "g.parquet", self.root / "f.parquet")
+        self.assertEqual((declared, orphans), (3, 2))
+        self.assertEqual(unique, [(INVENTORY, "CorrectionIndex", 30, CORRECTION_INDEX)])
 
     def test_json_lists_every_classified_identity(self):
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
