@@ -879,45 +879,55 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
         collect = tuple(pending for pending in collect if pending._mask is not None)
     if collect and (window is not None or probe_columns is not None or as_tuple):
         raise ValueError("collect requires a full scan yielding dicts")
-    ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
             require_projection(source, columns)
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
-        if window is None and probe_columns is None:
-            plan = [None]  # one stream over every row group
-        else:
-            index = (source.schema_arrow.names.index(window[0])
-                     if window is not None else None)
-            plan = range(source.num_row_groups)
-        for group in plan:
-            options = {}
-            if group is not None:
-                meta = source.metadata.row_group(group)
-                if index is not None and _row_group_outside(meta, index, window[1], window[2]):
+        for ordinal, batch, selected in selected_batches(
+                source, columns, mask, window, probe_columns, batch_size=batch_size):
+            if collect:
+                yield from _collect_rows(batch, ordinal, selected, collect)
+            else:
+                # indices_nonzero ignores nulls, like filter's default drop.
+                positions = pc.indices_nonzero(selected)
+                yield from rows_at(batch, positions, ordinal, tuple_columns=order)
+
+
+def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
+    """Yield physical base ordinal, projected batch and mask from an open ParquetFile.
+
+    As in iter_selected, time windows and probes can skip whole row groups.
+    The caller owns the reader and applies the final selection.
+    """
+    ordinal = 0
+    if window is None and probe_columns is None:
+        plan = [None]  # one stream over every row group
+    else:
+        index = (source.schema_arrow.names.index(window[0])
+                 if window is not None else None)
+        plan = range(source.num_row_groups)
+    for group in plan:
+        options = {}
+        if group is not None:
+            meta = source.metadata.row_group(group)
+            if index is not None and _row_group_outside(meta, index, window[1], window[2]):
+                ordinal += meta.num_rows
+                continue
+            if probe_columns is not None:
+                hit = False
+                for probe in source.iter_batches(
+                        batch_size=65536, columns=probe_columns, use_threads=False,
+                        row_groups=[group]):
+                    if pc.any(mask(probe)).as_py():
+                        hit = True
+                        break
+                if not hit:
                     ordinal += meta.num_rows
                     continue
-                if probe_columns is not None:
-                    hit = False
-                    for probe in source.iter_batches(
-                            batch_size=65536, columns=probe_columns, use_threads=False,
-                            row_groups=[group]):
-                        if pc.any(mask(probe)).as_py():
-                            hit = True
-                            break
-                    if not hit:
-                        ordinal += meta.num_rows
-                        continue
-                options["row_groups"] = [group]
-            for batch in source.iter_batches(batch_size=batch_size, columns=columns,
-                                             use_threads=False, **options):
-                selected = mask(batch)
-                if collect:
-                    yield from _collect_rows(batch, ordinal, selected, collect)
-                else:
-                    # indices_nonzero ignores nulls, like filter's default drop.
-                    positions = pc.indices_nonzero(selected)
-                    yield from rows_at(batch, positions, ordinal, tuple_columns=order)
-                ordinal += batch.num_rows
+            options["row_groups"] = [group]
+        for batch in source.iter_batches(batch_size=batch_size, columns=columns,
+                                         use_threads=False, **options):
+            yield ordinal, batch, mask(batch)
+            ordinal += batch.num_rows

@@ -259,6 +259,20 @@ class _Spool:
         yield self.close
 
 
+class JsonRows:
+    """A JSON array in the document or one of its top-level object fields.
+
+    Each call to batches() produces lists of plain JSON values. Keep only one
+    batch in Python when the source already holds the rows in a compact form.
+    """
+    def __init__(self, length, batches):
+        self._length = length
+        self.batches = batches
+
+    def __len__(self):
+        return self._length
+
+
 def _heavy(value) -> bool:
     """Whether `value` is split rather than encoded whole: a list or str-keyed
     dict past JSON_CHUNK_ELEMENTS, or a dict holding one (so a small record
@@ -271,8 +285,8 @@ def _heavy(value) -> bool:
     if len(value) <= JSON_CHUNK_ELEMENTS:
         for child in value.values():
             child_kind = type(child)
-            if child_kind is _Spool or ((child_kind is dict or child_kind is list)
-                                       and len(child) > JSON_CHUNK_ELEMENTS):
+            if (child_kind is _Spool or child_kind is JsonRows
+                    or ((child_kind is dict or child_kind is list) and len(child) > JSON_CHUNK_ELEMENTS)):
                 return all(type(key) is str for key in value)
         return False
     return all(type(key) is str for key in value)
@@ -298,6 +312,10 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
     def reindent(text, depth):
         return text.replace("\n", "\n" + unit * depth) if newline and depth else text
 
+    def batch_body(text, depth):
+        # Strip "[" + newline + unit and newline + "]", then indent the rows.
+        return reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1], depth)
+
     def pieces(value, depth):
         inner = newline + unit * (depth + 1)
         close = newline + unit * depth
@@ -313,6 +331,16 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
         elif isinstance(value, _Spool):
             for chunk in value.pieces():
                 yield reindent(chunk, depth)
+        elif isinstance(value, JsonRows):
+            count = 0
+            for batch in value.batches():
+                if batch:
+                    yield (item_sep if count else "[") + inner
+                    yield batch_body(json.dumps(batch, **options), depth)
+                    count += len(batch)
+            if count != len(value):
+                raise ValueError("unexpected JSON row count")
+            yield close + "]" if count else "[]"
         elif isinstance(value, list) and _heavy(value):
             yield "[" + inner
             first, batch, step = True, [], 64
@@ -322,12 +350,9 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
                 text = json.dumps(batch, **options)
                 batch = []
                 step = _batch_step(step, len(text))
-                # Strip "[" + newline + unit and newline + "]", then indent to `depth`.
-                body = reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1],
-                                depth)
                 lead = "" if first else item_sep + inner
                 first = False
-                return lead + body
+                return lead + batch_body(text, depth)
 
             for child in value:
                 if _heavy(child):

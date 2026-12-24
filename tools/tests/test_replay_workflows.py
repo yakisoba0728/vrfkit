@@ -450,3 +450,126 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         self.assertEqual([m["time_ms"] for m in windowed["movement"]], list(range(22, 31)))
         open_ended = timeline.build(root, 35, None, pawn=1)
         self.assertEqual([m["source_index"] for m in open_ended["movement"]], list(range(35, 40)))
+
+    def test_event_window_preserves_ordinals_order_and_nulls_across_other_rows(self):
+        root = self.tmp()
+        events = pa.table({"time1": [10, 20, 20, 15, 20, 20, 20, 25], "word0": [4, 5, 1, 9, 9, 9, 2, 6],
+                           "word1": [None, None, None, None, None, None, 7, None],
+                           "group": ["roundStarted", "roundStarted", "spikePlanted", "somethingElse",
+                                     "somethingElse", None, "switchTeams", "spikePlanted"]})
+        pq.write_table(events, root / "events.parquet")
+        doc = timeline.build(root, 20, 25)
+        self.assertEqual([(e["kind"], e["round_number"], e["source_index"], e["word1"]) for e in doc["timeline"]],
+                         [("roundStarted", 5, 1, None), ("spikePlanted", 5, 2, None), ("switchTeams", 5, 6, 7)])
+
+    def test_empty_or_binary_event_groups_do_not_create_bookmarks(self):
+        root = self.tmp()
+        for groups in ([], [b"roundStarted"]):
+            values = {"group": groups, "time1": [10] * len(groups),
+                      "word0": [1] * len(groups), "word1": [0] * len(groups)}
+            pq.write_table(pa.table(values), root / "events.parquet")
+            self.assertEqual(timeline.build(root)["timeline"], [])
+
+    def test_movement_nonfinite_check_skips_unselected_and_keeps_signed_zero(self):
+        root = self.export(["roundStarted"])
+        rows = [
+            {"time_ms": 20, "character_net_guid": 2, "pos_x": float("nan")},
+            {"time_ms": 20, "character_net_guid": 1, "pos_x": -0.0},
+            {"time_ms": 25, "character_net_guid": 1, "pos_x": float("inf")},
+            {"time_ms": 21, "character_net_guid": 1, "pos_z": float("inf")},
+        ]
+        table = pa.Table.from_pylist([dict.fromkeys(timeline.MOVEMENT, 0) | r for r in rows])
+        pq.write_table(table, root / "movement.parquet", row_group_size=2)
+        doc = timeline.build(root, 20, 21, pawn=1)
+        self.assertEqual([(m["source_index"], json.dumps(m["pos_x"])) for m in doc["movement"]], [(1, "-0.0")])
+        with self.assertRaisesRegex(ValueError, "^movement row 3 has nonfinite pos_z$"):
+            timeline.build(root, 20, 25, pawn=1)
+
+    def test_movement_nonfinite_reports_first_physical_row_and_column(self):
+        root = self.export(["roundStarted"])
+        rows = [
+            {"time_ms": 20, "character_net_guid": 2, "pos_x": float("nan")},
+            {"time_ms": 25, "character_net_guid": 1, "pos_x": float("nan"), "pos_z": float("inf")},
+            {"time_ms": 24, "character_net_guid": 1, "pos_y": float("nan")},
+            {"time_ms": 22, "character_net_guid": 1, "pos_z": float("inf")},
+        ]
+        table = pa.Table.from_pylist([dict.fromkeys(timeline.MOVEMENT, 0) | r for r in rows])
+        pq.write_table(table, root / "movement.parquet", row_group_size=2)
+        with self.assertRaisesRegex(ValueError, "^movement row 1 has nonfinite pos_x$"):
+            timeline.build(root, 20, 35, pawn=1)
+
+    def test_movement_preserves_float_types_nulls_signed_zero_and_tie_order(self):
+        root = self.export(["roundStarted"])
+        columns = [
+            pa.array([20, 20, 20], pa.int64()), pa.array([7, 7, 7], pa.int32()),
+            pa.array([1, 1, 1], pa.int64()), pa.array([-0.0, None, 1.5], pa.float32()),
+            pa.array([None, -0.0, 2.5], pa.float64()), pa.array([0.0, 0.0, 0.0], pa.float32()),
+            pa.array([None, None, None], pa.float64()), pa.array([None, None, None], pa.float32()),
+            pa.array([2, 1, 3], pa.uint8())]
+        pq.write_table(pa.Table.from_arrays(columns, names=timeline.MOVEMENT), root / "movement.parquet")
+        doc = json.loads(json.dumps(timeline.build(root, 20, 21, pawn=1), allow_nan=False))
+        movement = doc["movement"]
+        self.assertEqual([m["source_index"] for m in movement], [0, 1, 2])
+        self.assertEqual(json.dumps([movement[0]["pos_x"], movement[1]["pos_x"]]), "[-0.0, null]")
+        self.assertEqual(json.dumps([movement[0]["pos_y"], movement[1]["pos_y"]]), "[null, -0.0]")
+        self.assertIs(type(movement[0]["time_ms"]), int)
+        self.assertIs(type(movement[0]["packet_id"]), int)
+        self.assertIs(type(movement[0]["movement_state"]), int)
+
+    def test_movement_mask_error_precedes_nonfinite_check(self):
+        root = self.export(["roundStarted"])
+        row = dict.fromkeys(timeline.MOVEMENT, 0) | {
+            "time_ms": 20, "character_net_guid": "1", "pos_x": float("inf")}
+        pq.write_table(pa.Table.from_pylist([row]), root / "movement.parquet")
+        with self.assertRaises(pa.ArrowException) as raised:
+            timeline.build(root, 20, 21, pawn=1)
+        self.assertNotIn("movement row", str(raised.exception))
+
+    def test_movement_missing_column_is_omitted_without_error(self):
+        root = self.export(["roundStarted"])
+        columns = [c for c in timeline.MOVEMENT if c != "pos_x"]
+        values = {"time_ms": [20], "packet_id": [1], "character_net_guid": [1], "movement_state": [1]}
+        pq.write_table(pa.table({c: values.get(c, [0.0]) for c in columns}),
+                       root / "movement.parquet")
+        doc = timeline.build(root, 20, 21, pawn=1)
+        self.assertEqual(len(doc["movement"]), 1)
+        self.assertNotIn("pos_x", doc["movement"][0])
+
+    def cli_json(self, root, start, end, pawn):
+        doc = timeline.build(root, start, end, pawn=pawn)
+        self.assertEqual((type(doc["timeline"]), type(doc["movement"])), (list, list))
+        out = root / "out.json"
+        code, stdout, stderr = run_cli(timeline.main, "--export", root, "--out", out,
+                                       "--from-ms", start, "--to-ms", end, "--pawn", pawn)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(out.read_bytes(), (json.dumps(doc, ensure_ascii=True, allow_nan=False) + "\n").encode())
+        self.assertEqual(stdout, f"wrote {len(doc['timeline'])} markers and "
+                                 f"{len(doc['movement'])} movement samples\n")
+        return doc
+
+    def test_main_matches_build_json_for_tied_multigroup_movement_and_empty_window(self):
+        root = self.export(["roundStarted"])
+        rng = range(1200)
+        columns = [c for c in timeline.MOVEMENT if c != "pitch"]
+        values = {"time_ms": [20 + i // 4 for i in rng], "packet_id": [i % 3 for i in rng],
+                  "character_net_guid": [1 if i % 10 else 2 for i in rng],
+                  "pos_x": [-0.0 if i % 3 == 0 else (None if i % 3 == 1 else 1.5) for i in rng]}
+        pq.write_table(pa.table({c: values.get(c, [0.0] * 1200) for c in columns}),
+                       root / "movement.parquet", row_group_size=256)
+        doc = self.cli_json(root, 0, 400, 1)
+        self.assertTrue(len(doc["movement"]) > 1024 and "pitch" not in doc["movement"][0])
+        keys = [(m["time_ms"], m["packet_id"], m["source_index"]) for m in doc["movement"]]
+        self.assertTrue(keys == sorted(keys) and len({(t, p) for t, p, _ in keys}) < len(keys))
+        self.assertEqual({m["round_number"] for m in doc["movement"]}, {1})
+        self.assertEqual({json.dumps(m["pos_x"]) for m in doc["movement"]}, {"-0.0", "1.5", "null"})
+        empty = self.cli_json(root, 10000, 10001, 1)
+        self.assertEqual((empty["timeline"], empty["movement"]), ([], []))
+
+    def test_missing_packet_id_keeps_the_previous_report(self):
+        root = self.export(["roundStarted"])
+        rows = {k: [20 if k == "time_ms" else 1] for k in timeline.MOVEMENT if k != "packet_id"}
+        pq.write_table(pa.table(rows), root / "movement.parquet")
+        out = root / "report"
+        out.write_bytes(b"previous")
+        code, _, err = run_cli(timeline.main, "--export", root, "--out", out, "--pawn", 1)
+        self.assertEqual((code, err, out.read_bytes()), (1, "FAILED: 'packet_id'\n", b"previous"))

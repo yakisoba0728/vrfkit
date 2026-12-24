@@ -681,6 +681,38 @@ class JsonStreamingTests(TempDirTestCase):
         self.assertEqual(path.read_text(encoding="utf-8"), "previous\n")
         self.assertEqual([p.name for p in path.parent.iterdir()], ["doc.json"])
 
+    def test_json_rows_matches_json_dumps_for_every_shape_and_option(self):
+        rows = self.document()["records"]
+        cases = ((0, []), (0, [[], []]), (1, [rows[:1]]),
+                 (len(rows), [rows[:5], [], rows[5:17], rows[17:]]))
+        options = self.OPTIONS + (dict(indent="\t", separators=(", ", ": "), ensure_ascii=False),)
+        for option in options:
+            for length, batches in cases:
+                expected = [row for batch in batches for row in batch]
+                lazy = atomic_io.JsonRows(length, lambda: iter(batches))
+                for document, plain in ((lazy, expected),
+                                        ({"rows": lazy, "count": len(expected)},
+                                         {"rows": expected, "count": len(expected)})):
+                    with self.subTest(length=length, options=option, kind=type(document).__name__):
+                        self.assertEqual("".join(atomic_io.json_pieces(document, **option)),
+                                         json.dumps(plain, **option))
+
+    def test_json_rows_late_failure_keeps_previous_output_and_no_temporary(self):
+        path = self.tmp() / "doc.json"
+        path.write_text("previous\n", encoding="utf-8")
+
+        def batches():
+            yield [{"n": 1}]
+            raise ValueError("late")
+
+        with self.assertRaisesRegex(ValueError, "late"):
+            atomic_io.atomic_write_json(path, {"rows": atomic_io.JsonRows(9, batches)})
+        self.assertEqual(path.read_text(encoding="utf-8"), "previous\n")
+        self.assertEqual([p.name for p in path.parent.iterdir()], ["doc.json"])
+        with self.assertRaisesRegex(ValueError, "row count"):
+            atomic_io.atomic_write_json(path, atomic_io.JsonRows(1, lambda: []))
+        self.assertEqual(path.read_text(encoding="utf-8"), "previous\n")
+
 
 class StrictJsonTests(unittest.TestCase):
     def test_excessive_json_nesting_is_an_input_error(self):
