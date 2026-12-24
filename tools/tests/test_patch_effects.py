@@ -14,7 +14,7 @@ import patch_effects as patches
 import test_extract_ground_volumes as cells
 import test_gameplay_effects as effects
 from wire_bits import WireError
-from wire_fixtures import field_row, packed
+from wire_fixtures import field_row, malformed_windows, packed
 
 CLASS = "/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C"
 PARENT = 100
@@ -145,6 +145,9 @@ class SourcesTests(TempDirTestCase):
                         bit_count=1, raw_bits=bytes([1]))
         guids = {COMPONENT: ("PatchVolume", PARENT)}
         self.assertIs(patches.prefix_value(row, patches.COMPONENT_ACTIVE, guids), True)
+        for bad in malformed_windows(row):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^component_active_width$"):
+                patches.prefix_value(bad, patches.COMPONENT_ACTIVE, guids)
         for bad in (dict(row, raw_bits=bytes([3])), dict(row, bit_count=2), dict(row, field_name="bIsActive"),
                     dict(row, actor_net_guid=PARENT + 2)):
             with self.assertRaises(WireError):
@@ -155,6 +158,9 @@ class SourcesTests(TempDirTestCase):
                      compatible_checksum=2642881703, bit_count=32, raw_bits=(8).to_bytes(4, "little"))
         guids = {COMPONENT: ("GroundVolume", PARENT)}
         self.assertEqual(patches.prefix_value(final, patches.FINAL_COUNT, guids), 8)
+        for bad in malformed_windows(final):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^final_count_width$"):
+                patches.prefix_value(bad, patches.FINAL_COUNT, guids)
         for bad in (dict(final, compatible_checksum=1), dict(final, raw_bits=b"\xff" * 4),
                     dict(final, bit_count=31)):
             with self.assertRaises(WireError):

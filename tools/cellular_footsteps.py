@@ -51,6 +51,8 @@ def pulse(row, build, declared, actors):
             or any(row[k] is not None for k in ("value_i64", "value_f64", "value_str"))):
         raise WireError("cellular_pulse_overlay")
     name, ck = row["field_name"], row["compatible_checksum"]
+    if type(row["bit_count"]) is not int:
+        raise WireError("cellular_pulse_body")
     pair = row["bit_count"], row["raw_bits"]
     if name == PULSE and ck is None and pair == (9, b"\0\0") and args in (None, {0: ARG}):
         if typed:

@@ -7,6 +7,7 @@ import cellular_grid as cg
 from cellular_fixtures import ARGS, BIG, BUILD, C, DECL, FN, MEMBERS, P, T, actor, elements, grid, node
 from check_checksum_types import chain_checksum
 from wire_bits import WireError
+from wire_fixtures import malformed_windows
 
 
 def read(rows, version="13.05", decl=DECL, actors=None):
@@ -14,6 +15,15 @@ def read(rows, version="13.05", decl=DECL, actors=None):
 
 
 class CellularGridTests(unittest.TestCase):
+    def test_scalar_and_valid_flag_require_exact_binary_windows(self):
+        rows = grid()
+        for name, reason in (("LowestNode", "cellular_scalar_width"), ("bPatchIsValid", "cellular_valid_bit")):
+            i = next(i for i, (_, r) in enumerate(rows) if r["field_name"].endswith("." + name))
+            ordinal, row = rows[i]
+            for bad in malformed_windows(row):
+                with self.subTest(row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    read([*rows[:i], (ordinal, bad), *rows[i + 1:]])
+
     def test_nested_declaration_identities(self):
         for h, (name, checksum) in MEMBERS.items():
             if h == 13:

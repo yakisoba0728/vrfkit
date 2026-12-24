@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 
 from effect_links import witness
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected
+from wire_bits import WireError, iter_selected, valid_window
 
 # The measured owners, including those that only send the component prefix.
 CLASSES = {
@@ -271,10 +271,10 @@ def prefix_value(row, identity, guids):
         raise WireError("patch_prefix_identity")
     width, raw = row["bit_count"], row["raw_bits"]
     if identity == COMPONENT_ACTIVE:
-        if row["handle"] != 1 or width != 1 or raw not in (bytes(1), bytes([1])):
+        if row["handle"] != 1 or not valid_window(raw, width, 1) or raw[0] > 1:
             raise WireError("component_active_width")
         return bool(raw[0])
-    if row["handle"] not in (20, 21, 22) or width != 32 or not raw or len(raw) != 4:
+    if row["handle"] not in (20, 21, 22) or not valid_window(raw, width, 32):
         raise WireError("final_count_width")
     count = int.from_bytes(raw, "little", signed=True)
     if count < 0:

@@ -9,7 +9,7 @@ import math
 import struct
 
 from inventory_slots import BUILDS
-from wire_bits import InputError, WireError, parse_array
+from wire_bits import InputError, WireError, parse_array, valid_window
 
 PREFIX = "++Ares-Core+release-"
 CNC = "_ClassNetCache"
@@ -119,11 +119,11 @@ def _parameters(rows):
         if h == 7:
             result[h] = row
         elif h == 15:
-            if width != 1 or raw not in (b"\x00", b"\x01"):
+            if not valid_window(raw, width, 1) or raw[0] > 1:
                 raise WireError("cellular_valid_bit")
             result[h] = bool(raw[0])
         else:
-            if width != 32 or not raw or len(raw) != 4:
+            if not valid_window(raw, width, 32):
                 raise WireError("cellular_scalar_width")
             result[h], = struct.unpack("<f" if h in (4, 5, 6) else "<i", raw)
     return result

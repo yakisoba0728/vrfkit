@@ -15,7 +15,7 @@ from cellular_fixtures import (BASE, BUILD, C, FOOT, OPEN, OPEN_PC, P, PACKAGE, 
                                SHOT, TAGS, T, actor, footstep, grid as raw_grid, pair, pulse, sample)
 from movement_evidence import Actors, Movement
 from wire_bits import WireError
-from wire_fixtures import array, packed
+from wire_fixtures import array, malformed_windows, packed
 
 VERSION = BUILD + "13.01"
 
@@ -38,6 +38,9 @@ class PulseTests(unittest.TestCase):
         with self.assertRaises(WireError):
             f.pulse(pulse(), VERSION, sparse, actor())
         for present in (True, False):
+            for bad in malformed_windows(pulse(present)):
+                with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^cellular_pulse_body$"):
+                    f.pulse(bad, VERSION, SCHEMA, actor())
             for decl in ({**SCHEMA, T + C: {0: (PULSE, 12)}},
                          {**SCHEMA, key: {0: ("Another", 2424469202)}},
                          {**SCHEMA, key: {0: ("PlayerMovingInSlowField", 0)}}):
