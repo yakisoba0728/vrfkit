@@ -362,6 +362,38 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertIn("malformed roundStarted metadata: 1", stdout)
         self.assertIn("  rounds 1,", stdout)
 
+    def test_events_parquet_is_optional(self):
+        root = self.export()
+        (root / "events.parquet").unlink()
+        rows, events, malformed, _ = spike.build(root)
+        self.assertEqual(events, {})
+        self.assertEqual(malformed, 0)
+        self.assertEqual([r["owner_net_guid"] for r in rows], [1510, 950, 45530])
+        self.assertTrue(all(r["round_number"] is None for r in rows))
+
+    def test_actors_packet_id_is_used_when_present(self):
+        root = self.export()
+        actors = read_parquet(root / "actors.parquet")
+        rows = actors.to_pylist()
+        for row in rows:
+            row["packet_id"] = row["time_ms"]
+        rows.append(dict(rows[1], time_ms=1948300, packet_id=4, event="close",
+                         class_path=None))
+        schema = actors.schema.append(pa.field("packet_id", pa.uint32()))
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / "actors.parquet")
+        with self.assertRaisesRegex(ValueError, "follows actor close"):
+            spike.build(root)
+
+    def test_spawned_character_error_precedes_untyped_custody_error(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows[0]["value_i64"] = -1
+        rows.append(dict(rows[1], time_ms=150, packet_id=150, value_i64=None))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+        with self.assertRaisesRegex(ValueError, "SpawnedCharacter is not a u32 NetGUID"):
+            spike.build(root)
+
     def test_equal_time_writes_keep_packet_then_physical_row_order(self):
         for packets in ((10, 20, 30), (10, 20, 20), (10, 30, 20)):
             with self.subTest(packets=packets):
