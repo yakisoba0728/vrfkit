@@ -13,7 +13,7 @@ from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
 from smoke_links import SHIFT
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 PROBE = ["actor_net_guid", "object_net_guid", "group_path", "field_name", "handle"]
 MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
@@ -22,9 +22,11 @@ MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
 def spawns(export, actors):
     columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event",
                "spawn_x", "spawn_y", "spawn_z"]
+    mobile = pa.array(sorted(MOBILE))
     coords = {}
-    for i, row in iter_selected(export / "actors.parquet", columns,
-                                lambda b: pc.is_in(text(b, "class_path"), pa.array(sorted(MOBILE)))):
+    for i, row in iter_selected(
+            export / "actors.parquet", columns,
+            lambda b: text_mask(b, "class_path", lambda p: pc.is_in(p, mobile))):
         if row["event"] != "open":
             continue
         a = row["actor_net_guid"]
@@ -61,17 +63,27 @@ def _mask(roster):
 
     def select(batch):
         a, obj, h = (batch.column(k) for k in ("actor_net_guid", "object_net_guid", "handle"))
-        group, name = text(batch, "group_path"), text(batch, "field_name")
         both, either = pc.and_kleene, pc.or_kleene
         # Mage shields also carry an AresAttributeSet with overlapping
         # handles. The actor fallback applies only to the actor payload.
-        mobile = either(both(pc.is_in(a, moving), pc.is_null(obj)), pc.is_in(group, motion_paths))
-        flight = both(mobile, either(pc.is_in(name, flight_names), pc.is_in(h, flight_slots)))
-        rpc = pc.is_in(group, marked)
-        pawn = either(pc.is_in(a, pawns), pc.is_in(group, pawn_paths))
-        held = both(pawn, either(pc.equal(name, POSE), both(pc.is_null(obj), pc.equal(h, pose))))
-        state = either(pc.is_in(obj, machines), both(pc.is_in(a, item_set), pc.equal(group, MACHINE)))
-        control = both(state, either(pc.is_in(name, machine_names), pc.is_in(h, machine_slots)))
+        mobile = either(both(pc.is_in(a, moving), pc.is_null(obj)),
+                        text_mask(batch, "group_path", lambda g: pc.is_in(g, motion_paths)))
+        flight = both(mobile, either(
+            text_mask(batch, "field_name", lambda n: pc.is_in(n, flight_names)),
+            pc.is_in(h, flight_slots)))
+        rpc = text_mask(batch, "group_path", lambda g: pc.is_in(g, marked))
+        pawn = either(pc.is_in(a, pawns),
+                      text_mask(batch, "group_path", lambda g: pc.is_in(g, pawn_paths)))
+        held = both(pawn, either(
+            text_mask(batch, "field_name", lambda n: pc.equal(n, POSE)),
+            both(pc.is_null(obj), pc.equal(h, pose))))
+        state = either(
+            pc.is_in(obj, machines),
+            both(pc.is_in(a, item_set),
+                 text_mask(batch, "group_path", lambda g: pc.equal(g, MACHINE))))
+        control = both(state, either(
+            text_mask(batch, "field_name", lambda n: pc.is_in(n, machine_names)),
+            pc.is_in(h, machine_slots)))
         return either(either(flight, rpc), either(held, control))
 
     return select

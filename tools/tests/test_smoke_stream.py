@@ -4,8 +4,9 @@ from __future__ import annotations
 import math
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, read_parquet
 import test_smoke_fields as f
 from test_extract_aim_targets import write
 from test_smoke_geometry import movement
@@ -70,6 +71,31 @@ class Stream(TempDirTestCase):
         write(src, "actors", rows[1:])
         with self.assertRaises(WireError):
             spawns(src, root.actors)
+
+    def test_dictionary_columns_match_plain_strings(self):
+        root = f.roster()
+        rows = [f.ref(20, 2, 26, obj=22, g=f.MACHINE), f.motion(30), f.field(10, 58, b"\1", 1, value_bool=True),
+                f.ref(40, 11, 30), field_row(actor_net_guid=16, time_ms=50, packet_id=15)]
+        opens = [dict(r, spawn_x=float(j), spawn_y=9., spawn_z=-1.) for j, r in enumerate(root.actors.opens.values())]
+        opens += [opens[2] | {"event": "close"}, dict(opens[0], actor_net_guid=99, event=None, class_path=None)]
+        plain, encoded = self.tmp(), self.tmp()
+        write(plain, "fields", rows, FIELD_SCHEMA)
+        write(encoded, "fields", rows, FIELD_SCHEMA)
+        path = encoded / "fields.parquet"
+        table = read_parquet(path)
+        for name in ("group_path", "field_name"):
+            table = table.set_column(table.schema.get_field_index(name), name, table[name].dictionary_encode())
+        pq.write_table(table, path, row_group_size=2)
+        for root_dir in (plain, encoded):
+            write(root_dir, "actors", opens)
+        path = encoded / "actors.parquet"
+        table = read_parquet(path)
+        for name in ("class_path", "event"):
+            table = table.set_column(table.schema.get_field_index(name), name, table[name].dictionary_encode())
+        pq.write_table(table, path, row_group_size=2)
+        left = list(observed(plain, root))
+        self.assertEqual(list(observed(encoded, root)), left)
+        self.assertEqual(spawns(encoded, root.actors), spawns(plain, root.actors))
 
     def test_movement_sample_ties_and_shifted_latest_prior(self):
         s = trace(movement(1, 192), movement(2, 200), movement(3, 200),
