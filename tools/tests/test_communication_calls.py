@@ -115,6 +115,32 @@ def decode(rows, build=NEW, declared=None, reg=REG, actors=None):
 
 
 class VoiceTests(unittest.TestCase):
+    def test_only_the_measured_bountyhunter_team_event_uses_the_default_package(self):
+        event = "Play_VO_BountyHunter_MatchS_Chat_BountyHunterSmonk"
+        base = "/Game/WwiseAudio/Events/Default_Work_Unit/"
+        actor = "/Game/Characters/BountyHunter/BountyHunter_PC.BountyHunter_PC_C"
+
+        def request(version="13.11", cls=actor, label="AudBountyHunterVOComponent", name=event,
+                    package=base + event, fn=TEAM, outer=None):
+            group = ROOT + label + "." + label + "_C_ClassNetCache"
+            rows = [(i, {**r, "group_path": group}) for i, r in voice(fn=fn)]
+            dec = declarations()
+            dec[group] = dec.pop(SOUND)
+            actors = fx.actors()
+            actors[0]["class_path"] = cls
+            reg = REG | {30: (label, 20), 41: (name, 43), 43: (package, outer)}
+            return decode(rows, fx.PREFIX + version, declared=dec, reg=reg, actors=actors)
+
+        for build in ("13.01", "13.02", "13.04", "13.05", "13.10", "13.11"):
+            with self.subTest(build=build):
+                got = request(build)
+                self.assertEqual((got["event_name"], got["event_package"]), (event, base + event))
+        for changes in (dict(version="13.06"), dict(cls=fx.PC), dict(label="OtherVOComponent"),
+                        dict(name=NAME, package=base + NAME), dict(package=base + "Test/" + event),
+                        dict(fn=ALL), dict(outer=45), dict(name=NAME)):
+            with self.subTest(change=changes), self.assertRaisesRegex(WireError, "voice_event"):
+                request(**changes)
+
     def test_three_slot_layouts_preserve_both_switches_and_recipient_links(self):
         for build in (OLD, MID, NEW):
             with self.subTest(build=build):

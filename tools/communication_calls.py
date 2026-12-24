@@ -14,6 +14,13 @@ ALL, TEAM, HALO = "TriggerVOLineToAll", "TriggerVOLineToTeam", "UpdateHalosEvent
 VOICE = "/Game/Audio/VOComponent/"
 GROUP = VOICE + "BaseVOComponent.BaseVOComponent_C:"
 EVENTS = "/Game/WwiseAudio/Events/VO/"
+# One team request lives outside VO. Its same-tick Smonk response references
+# the BountyHunter component through WaitOnCharacter in all ten observations.
+BOUNTY_CHAT = "Play_VO_BountyHunter_MatchS_Chat_BountyHunterSmonk"
+BOUNTY_PACKAGE = "/Game/WwiseAudio/Events/Default_Work_Unit/" + BOUNTY_CHAT
+BOUNTY_PC = "/Game/Characters/BountyHunter/BountyHunter_PC.BountyHunter_PC_C"
+BOUNTY_GROUP = VOICE + "AudBountyHunterVOComponent.AudBountyHunterVOComponent_C_ClassNetCache"
+BOUNTY_BUILDS = {effects.PREFIX + n for n in ("13.01", "13.02", "13.04", "13.05", "13.10", "13.11")}
 MAGE = "/Game/Characters/Mage/Mage_PC.Mage_PC_C"
 PAPRIKA = "/Game/Characters/Paprika/Paprika_PC.Paprika_PC_C"
 PROTOTYPE = ("/Game/Characters/_Prototypes/SherryPrototypes/Paprika/"
@@ -109,12 +116,14 @@ class Decoder:
             raise WireError("voice_component")
         return label, actor
 
-    def _event(self, row):
+    def _event(self, row, fn, character):
         guid = _guid(row)
         name, pkg = self.registry.get(guid, (None, None))
         path, outer = self.registry.get(pkg, (None, None))
+        chat = (self.build in BOUNTY_BUILDS and fn == TEAM and character == BOUNTY_PC
+                and row["group_path"] == BOUNTY_GROUP and name == BOUNTY_CHAT and path == BOUNTY_PACKAGE)
         if (not guid & 1 or not pkg or not pkg & 1 or outer is not None or not name or not name.startswith("Play_")
-                or not path or not path.startswith(EVENTS) or path.rsplit("/", 1)[-1] != name):
+                or not path or not (path.startswith(EVENTS) or chat) or path.rsplit("/", 1)[-1] != name):
             raise WireError("voice_event")
         return {"event_net_guid": guid, "event_name": name, "event_package": path}
 
@@ -167,7 +176,7 @@ class Decoder:
             for who in allies:
                 self._actor(who, first)
         switch = TEAM_SWITCH if fn == TEAM else ALL_SWITCH
-        return {**self._event(args["Event"]), "component_net_guid": obj, "component_path": label,
+        return {**self._event(args["Event"], fn, character), "component_net_guid": obj, "component_path": label,
                 "priority": payload.small(args["Priority"], 3, "value_i64"),
                 "random_seed": payload.scalar(args["RandomSeed"], "<I", "value_i64"),
                 "to_self": flag("ToSelf"), "to_allies": flag("ToAllies"), "to_enemies": flag("ToEnemies"),
