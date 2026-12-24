@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -234,11 +235,10 @@ TRACK_SCHEMA = pa.schema([
 
 
 def _number(value):
-    """A JSON number (or absent), else ValueError: a string or list in a
-    coordinate slot must not reach a float column as if it were a position."""
-    if value is None or (type(value) in (int, float)):
+    """Accept absent or finite numeric coordinates, excluding bool."""
+    if value is None or (type(value) in (int, float) and math.isfinite(value)):
         return value
-    raise ValueError(f"coordinate is not a number: {value!r}")
+    raise ValueError("expected a finite coordinate")
 
 
 def tracks(export: Path) -> tuple[list[dict], Counter]:
@@ -265,9 +265,9 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
                            vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
                            yaw=_number((movement.get("rotation") or {}).get("yaw")))
             else:
-                x, y, z = (float(part) for part in value.strip("()").split(","))
+                x, y, z = (_number(float(part)) for part in value.strip("()").split(","))
                 out.update(x=x, y=y, z=z)
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, OverflowError):
             # No value, or text that is not the vector it should be: a row
             # with null coordinates and a count, never a plausible position.
             untyped[out["class_name"]] += 1

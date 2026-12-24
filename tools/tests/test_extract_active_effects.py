@@ -197,17 +197,41 @@ class TracksTests(TempDirTestCase):
             ("MulticastAddSmokeScreenPoint", "Wall_Manager_C", 1.5, -2.0, 3.0, *[None] * 4)])
         self.assertEqual(untyped, {"Projectile_Wushu_4_Smoke_C": 1})
 
-    def test_malformed_or_foreign_vectors_are_counted_with_null_coordinates(self):
-        bad = ["not json", "[1, 2]", '"text"', "{}", '{"location": 3}', "7", "null",
-               '{"location":{"x":"a"},"linear_velocity":[]}']
-        wall_bad = ["(1,2)", "(a,b,c)", "()", "(1,2,3,4)", ""]
-        rows = [(SMOKE, "ReplicatedMovement", value) for value in bad] + [
-            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", value) for value in wall_bad]
+    def _write_tracks(self, rows):
         pq.write_table(pa.table({
             "time_ms": list(range(len(rows))), "packet_id": list(range(len(rows))),
             "actor_net_guid": [5] * len(rows),
             "group_path": [r[0] for r in rows], "field_name": [r[1] for r in rows],
             "value_str": pa.array([r[2] for r in rows], pa.string())}), self.export / "fields.parquet")
+
+    def test_non_finite_points_keep_their_row_and_clear_all_coordinates_in_parquet(self):
+        wall = "MulticastAddSmokeScreenPoint.Translation"
+        self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT),
+                            (SMOKE, "ReplicatedMovement", MOVEMENT.replace("954", "NaN")),
+                            (WALL_MANAGER, wall, "(1.5,-2,3)"), (WALL_MANAGER, wall, "(1,2,1e400)")])
+        out = self.root / "tracks.parquet"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.export, "--out",
+                                       self.root / "effects.parquet", "--tracks", out)
+        self.assertEqual(code, 0, stderr)
+        with pq.ParquetFile(out, pre_buffer=False) as source:
+            rows = source.read().to_pylist()
+        axes = ("x", "y", "z", "vx", "vy", "vz", "yaw")
+        self.assertEqual([tuple(r[axis] for axis in axes) for r in rows], [
+            (-339, 954, 515, 643, -766, -29, 310.78125), (None,) * 7,
+            (1.5, -2., 3., None, None, None, None), (None,) * 7])
+        self.assertIn("untyped rows, kept with null coordinates: 2", stdout)
+
+    def test_malformed_or_foreign_vectors_are_counted_with_null_coordinates(self):
+        bad = ["not json", "[1, 2]", '"text"', "{}", '{"location": 3}', "7", "null",
+               '{"location":{"x":"a"},"linear_velocity":[]}']
+        for token in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400", "9" * 400):
+            bad.extend(MOVEMENT.replace(number, token) for number in ("-339", "954", "515", "643", "-766",
+                                                                       "-29", "310.78125"))
+        wall_bad = ["(1,2)", "(a,b,c)", "()", "(1,2,3,4)", "", "(nan,2,3)", "(1,inf,3)",
+                    "(1,2,-inf)", "(1e400,2,3)", "(1,2,1e400)"]
+        rows = [(SMOKE, "ReplicatedMovement", value) for value in bad] + [
+            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", value) for value in wall_bad]
+        self._write_tracks(rows)
         got, untyped = effects.tracks(self.export)
         self.assertEqual(len(got), len(rows), "a malformed row stays, never dropped")
         axes = ("x", "y", "z", "vx", "vy", "vz", "yaw")
