@@ -19,6 +19,7 @@ from inventory_slots import INVENTORY, MULTI, SINGLE, SLOT_FIELDS, SHIFTED
 import phase_clocks
 import phase_samples
 from player_identity import PLAYER_STATE_GROUPS
+import team_state
 from wire_bits import iter_selected, text
 
 FORMS = {p for p in controlled_pawns.PAWNS if p.endswith("_PC_C")}
@@ -28,10 +29,12 @@ NAMES = (*BODIES, "Owner", "Instigator", "UniqueId", *(f for _, f in SLOT_FIELDS
          *phase_samples.CLOCKS)
 
 
-def _mask():
+def _mask(with_teams=False):
     names = pa.array(sorted(NAMES))
+    extra = (team_state.TEAM, team_state.BASE, team_state.INFO) if with_teams else ()
     groups = pa.array([GROUP, INVENTORY, SINGLE, MULTI, *PLAYER_STATE_GROUPS, *phase_clocks.GAME,
-                       *(g + phase_clocks.CNC for g in (*phase_clocks.GAME, phase_clocks.JANUS, phase_clocks.REPLAY))])
+                       *(g + phase_clocks.CNC for g in (*phase_clocks.GAME, phase_clocks.JANUS, phase_clocks.REPLAY)),
+                       *extra])
 
     def keep(batch):
         name, path = text(batch, "field_name"), text(batch, "group_path")
@@ -42,9 +45,10 @@ def _mask():
 
 
 class Stream:
-    def __init__(self, roster):
+    def __init__(self, roster, *, people=None):
         self.roster = roster
-        self.pawns = controlled_pawns.Possession(roster)
+        self.people = people
+        self.pawns = people.pawns if people else controlled_pawns.Possession(roster)
         self.slots = Loadout(roster)
         self.phase_decoder = phase_clocks.Decoder(roster)
         self.samples = phase_samples.Samples(roster)
@@ -62,11 +66,14 @@ class Stream:
             return "phase"
         if self.samples.relevant(row):
             return "clock"
+        if self.people and team_state.relevant(row):
+            return "team"
         if row["actor_net_guid"] in self.characters:
             if ((group, name) in SLOT_FIELDS or group == SINGLE and h == 0 or group == MULTI and h == 1
                     or group == INVENTORY and 2 <= h < (19 if self.roster.build in SHIFTED else 18)):
                 return "inventory"
-        if ((group in FORMS and name in ("PlayerState", "Instigator", "Owner"))
+        if ((self.people and controlled_pawns.relevant(row))
+                or (group in FORMS and name in ("PlayerState", "Instigator", "Owner"))
                 or (group in OWNERS and name == "Owner")):
             return "possession"
         if name in BODIES and combat_actors.relevant(row):
@@ -74,7 +81,7 @@ class Stream:
         return None
 
     def records(self, export):
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask()):
+        for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(self.people is not None)):
             role = self._role(row)
             if role == "cast":
                 self.casts.append((i, row))
@@ -86,6 +93,8 @@ class Stream:
                 yield "clocks", self.samples.observe(i, row)
             elif role == "inventory":
                 yield "inventory", self.slots.observe(i, row)
+            elif role == "team":
+                yield "teams", self.people.teams.observe(i, row)
             elif role == "possession":
                 yield "references", self.pawns.observe(i, row)
             elif role in ("identity", "body"):
