@@ -590,29 +590,13 @@ fn kill_weapon_theme(raw: &[u8], bit_count: u32, retain: bool) -> Option<String>
     if !reader.read_bit().ok()? {
         return None;
     }
-    let mut framing = reader.clone();
-    let length = framing.read_i32().ok()?;
-    let units = i64::from(length).unsigned_abs();
-    let unit_bits = if length < 0 { 16 } else { 8 };
-    if units * (unit_bits / 8) > 64 * 1024 {
-        return None;
-    }
-    if units != 0 {
-        framing.skip_bits((units - 1) * unit_bits).ok()?;
-        if framing.read_bits(unit_bits as u32).ok()? != 0 {
-            return None;
-        }
-    }
-    if framing.bits_remaining() != 0 {
-        return None;
-    }
     let value = if retain {
-        reader.read_fstring(64 * 1024).ok()?
+        reader.read_terminated_fstring(64 * 1024).ok()?
     } else {
-        reader.validate_fstring(64 * 1024).ok()?;
+        reader.validate_terminated_fstring(64 * 1024).ok()?;
         String::new()
     };
-    (reader.bits_remaining() == 0).then_some(value)
+    reader.at_end().then_some(value)
 }
 
 /// The measured route a flattened-array parent belongs to, from its exact

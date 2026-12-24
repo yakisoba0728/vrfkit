@@ -1306,6 +1306,37 @@ mod event_chunks {
         }
     }
 
+    #[test]
+    fn known_event_utf16_name_requires_its_terminator_only_in_strict() {
+        let name = "EReplayEventGroup::RoundStart";
+        for (terminated, layout, strict) in [
+            (true, Ok(2), Ok(2)),
+            (false, Ok(2), Err(EventValidationError::Layout)),
+        ] {
+            let mut units: Vec<u16> = name.encode_utf16().collect();
+            if terminated {
+                units.push(0);
+            }
+            let mut payload = Vec::new();
+            add_u32(&mut payload, 2);
+            add_u32(&mut payload, 0);
+            add_i32(&mut payload, -(units.len() as i32));
+            for unit in units {
+                add_u16(&mut payload, unit);
+            }
+            add_f32(&mut payload, 1.5);
+            let inputs = EventValidationInputs {
+                group: "roundStarted".into(),
+                time1: 1500,
+                size: payload.len() as i32,
+                trailing: 0,
+                payload,
+            };
+            assert_eq!(validate(&inputs, EventValidation::Layout), layout);
+            assert_eq!(validate(&inputs, EventValidation::Strict), strict);
+        }
+    }
+
     /// Every entry must come back out of all three accessors, and a group listed
     /// twice would leave the second unreachable. The values themselves are
     /// pinned against the adapter's allowlists in vrfkit's adapter_contract.

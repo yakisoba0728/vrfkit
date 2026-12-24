@@ -383,7 +383,10 @@ fn unique_net_id_repl_rejects_missing_string_terminator() {
         .finish();
     let err = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap_err();
     assert!(
-        matches!(err, DecodeError::BitIo(_)),
+        matches!(
+            err,
+            DecodeError::BitIo(BitError::InvalidString { position: 8 })
+        ),
         "missing terminator must fail, got {err:?}"
     );
     // Same for the id string.
@@ -393,7 +396,10 @@ fn unique_net_id_repl_rejects_missing_string_terminator() {
         .i32(3)
         .bytes(b"abc")
         .finish();
-    assert!(decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).is_err());
+    assert!(matches!(
+        decode_field(FieldType::UniqueNetIdRepl, &data, bit_count),
+        Err(DecodeError::BitIo(BitError::InvalidString { position: 80 }))
+    ));
 }
 
 fn unique_net_id_length_overrun(bits: &BitWriter, position: u64, length: i64) {
@@ -415,6 +421,15 @@ fn unique_net_id_repl_length_overrun_is_invalid_length_not_eof() {
     unique_net_id_length_overrun(BitWriter::new().u8(248).i32(-4), 8, -4);
     unique_net_id_length_overrun(BitWriter::new().u8(248).i32(4).bytes(b"abc"), 8, 4);
     unique_net_id_length_overrun(BitWriter::new().u8(248).fstring("Riot").i32(5), 80, 5);
+    let oversized = 64 * 1024 + 1;
+    unique_net_id_length_overrun(
+        BitWriter::new()
+            .u8(248)
+            .i32(oversized)
+            .repeat(false, oversized as usize * 8),
+        8,
+        i64::from(oversized),
+    );
     let partial = BitWriter::new().u8(248).bits(5, 8).finish();
     let err = decode_field(FieldType::UniqueNetIdRepl, &partial.0, partial.1).unwrap_err();
     assert!(
@@ -454,6 +469,14 @@ fn validate_field_reader_matches_decode_field_at_every_cut_and_alignment() {
         ),
         (FieldType::FName, inline_fname_bits("Source", 1)),
         (FieldType::FName, inline_fname_bits("Source", -1)),
+        (
+            FieldType::UniqueNetIdRepl,
+            unique_net_id_bits(248, "Riot", "abc"),
+        ),
+        (
+            FieldType::UniqueNetIdRepl,
+            BitWriter::new().u8(7).i32(-1).u16(1).finish(),
+        ),
     ];
     for (ft, (raw, payload_bits)) in cases {
         for offset in 0..8 {

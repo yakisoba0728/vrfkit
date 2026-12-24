@@ -13,8 +13,8 @@
 //! # Features
 //!
 //! The crate is `no_std` whenever it is not being tested. `alloc` (default)
-//! only adds `read_fstring`, the one read that allocates; [`BitError`] keeps
-//! its shape either way.
+//! adds the two allocating string readers, `read_fstring` and
+//! `read_terminated_fstring`. Both validators work without `alloc`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), no_std)]
@@ -628,7 +628,7 @@ impl<'a> BitReader<'a> {
 
     /// Consume the signed length and check both the byte cap and the
     /// remaining window. On a length error only the prefix has been read.
-    fn fstring_size(&mut self, max_bytes: i64) -> Result<(u64, bool)> {
+    fn fstring_size<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<(u64, bool)> {
         let start = self.pos;
         let raw = i64::from(self.read_i32()?);
         let utf16 = raw < 0;
@@ -641,6 +641,16 @@ impl<'a> BitReader<'a> {
                 length: raw,
             });
         }
+        if TERMINATED && byte_len != 0 {
+            let mut probe = self.clone();
+            let unit_bits = if utf16 { 16 } else { 8 };
+            probe.skip_bits(byte_len * 8 - u64::from(unit_bits))?;
+            if probe.read_bits(unit_bits)? != 0 {
+                // Like a bad encoding, a missing NUL consumes the body.
+                self.pos = probe.pos;
+                return Err(BitError::InvalidString { position: start });
+            }
+        }
         Ok((byte_len, utf16))
     }
 
@@ -648,8 +658,21 @@ impl<'a> BitReader<'a> {
     /// negative one counts UTF-16 units. A trailing null is stripped if present.
     #[cfg(feature = "alloc")]
     pub fn read_fstring(&mut self, max_bytes: i64) -> Result<String> {
+        self.read_string::<false>(max_bytes)
+    }
+
+    /// Read an `FString` whose last declared unit must be NUL. A zero
+    /// length is an empty string. A missing NUL consumes the declared
+    /// body and reports [`BitError::InvalidString`] at the length prefix.
+    #[cfg(feature = "alloc")]
+    pub fn read_terminated_fstring(&mut self, max_bytes: i64) -> Result<String> {
+        self.read_string::<true>(max_bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn read_string<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<String> {
         let start = self.pos;
-        let (byte_len, utf16) = self.fstring_size(max_bytes)?;
+        let (byte_len, utf16) = self.fstring_size::<TERMINATED>(max_bytes)?;
         if byte_len == 0 {
             return Ok(String::new());
         }
@@ -680,8 +703,18 @@ impl<'a> BitReader<'a> {
     /// optional trailing null, error positions and cursor match `read_fstring`.
     /// An invalid encoding still consumes the entire declared payload.
     pub fn validate_fstring(&mut self, max_bytes: i64) -> Result<()> {
+        self.validate_string::<false>(max_bytes)
+    }
+
+    /// Check and consume the same bytes as `read_terminated_fstring`
+    /// without allocating, including the NUL for every nonzero length.
+    pub fn validate_terminated_fstring(&mut self, max_bytes: i64) -> Result<()> {
+        self.validate_string::<true>(max_bytes)
+    }
+
+    fn validate_string<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<()> {
         let bad = BitError::InvalidString { position: self.pos };
-        let (byte_len, utf16) = self.fstring_size(max_bytes)?;
+        let (byte_len, utf16) = self.fstring_size::<TERMINATED>(max_bytes)?;
         let mut body = self.sub_reader(byte_len * 8)?;
         // A final null is valid in either encoding and need not be stripped.
         if utf16 {
@@ -1689,6 +1722,62 @@ mod tests {
                 length: 0,
             }
         );
+    }
+
+    #[test]
+    fn terminated_fstring_checks_the_length_before_the_last_unit() {
+        let bytes = [2, 0, 0, 0, b'a', b'b'];
+        for (cap, width) in [(1, 48), (2, 47)] {
+            let mut reader = BitReader::with_bit_len(&bytes, width).unwrap();
+            assert_eq!(
+                reader.validate_terminated_fstring(cap),
+                Err(BitError::InvalidLength {
+                    position: 0,
+                    length: 2
+                })
+            );
+            assert_eq!(reader.position(), 32);
+        }
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(
+            reader.validate_terminated_fstring(2),
+            Err(BitError::InvalidString { position: 0 })
+        );
+        assert!(reader.at_end());
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn terminated_fstring_matches_validation_at_every_alignment() {
+        for (length, body, expected) in [
+            (0_i32, &[][..], Some("")),
+            (2, &[b'a', 0], Some("a")),
+            (2, &[0, 0], Some("\0")),
+            (2, &[0xff, 0], None),
+            (2, &[0, b'a'], None),
+            (-2, &[b'a', 0, 0, 0], Some("a")),
+            (-2, &[0, 0xd8, 0, 0], None),
+            (-2, &[0, 0, 1, 0], None),
+            (-2, &[0, 0, 0, 1], None),
+        ] {
+            let mut wire = length.to_le_bytes().to_vec();
+            wire.extend_from_slice(body);
+            wire.push(0xab);
+            for offset in 0..8 {
+                let (data, width) = unaligned(&wire, offset);
+                let mut reader = BitReader::with_bit_len(&data, width).unwrap();
+                reader.skip_bits(offset).unwrap();
+                let mut check = reader.clone();
+                let value = reader.read_terminated_fstring(4);
+                assert_eq!(
+                    value.as_deref(),
+                    expected.ok_or(&BitError::InvalidString { position: offset })
+                );
+                assert_eq!(check.validate_terminated_fstring(4), value.map(drop));
+                assert_eq!(check.position(), reader.position());
+                assert_eq!(reader.read_u8(), Ok(0xab));
+            }
+        }
     }
 
     #[test]

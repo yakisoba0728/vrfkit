@@ -180,27 +180,10 @@ fn read_terminated_fstring(
     max_bytes: i64,
     retain: bool,
 ) -> Result<String, DecodeError> {
-    let start = r.position();
-    let mut probe = r.clone();
-    let length = probe.read_i32()?;
-    if length != 0 {
-        let utf16 = length < 0;
-        let units = u64::from(length.unsigned_abs());
-        let unit_bits = if utf16 { 16 } else { 8 };
-        let byte_len = units * (unit_bits / 8);
-        // As in read_fstring, a complete length that cannot fit belongs
-        // to the prefix. Probing the terminator first would report EOF.
-        if byte_len > max_bytes as u64 || byte_len * 8 > probe.bits_remaining() {
-            return Err(BitError::InvalidLength {
-                position: start,
-                length: i64::from(length),
-            }
-            .into());
-        }
-        probe.skip_bits((units - 1) * unit_bits)?;
-        if probe.read_bits(unit_bits as u32)? != 0 {
-            return Err(BitError::InvalidString { position: start }.into());
-        }
+    if retain {
+        Ok(r.read_terminated_fstring(max_bytes)?)
+    } else {
+        r.validate_terminated_fstring(max_bytes)?;
+        Ok(String::new())
     }
-    Ok(read_string(r, max_bytes, retain)?)
 }
