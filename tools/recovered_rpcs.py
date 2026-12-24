@@ -29,8 +29,14 @@ class Schema:
         return cls(manifest["replay_build"], main_declarations(manifest), checkpoint_slots)
 
     def require(self, path, handle, name, checksum):
-        if self.declarations.get(path, {}).get(handle) != (name, checksum):
+        declarations = self.declarations.get(path)
+        if declarations is None or declarations.get(handle) != (name, checksum):
             raise WireError("declaration_mismatch")
+
+
+_ARRAY_LIMITS = {"WorldLocation": 2, "DamageResponseList": 3, "AkSwitchArray": 1}
+_DAGGER_PATHS = frozenset(f"Projectile_Wushu_X_Dagger{i}_C" for i in range(1, 6))
+_BURST_DAGGER_PATHS = frozenset(f"Projectile_Wushu_X_Dagger{i}_BurstFalloff_C" for i in range(1, 6))
 
 
 def _members(bits):
@@ -77,7 +83,7 @@ def _reference(bits, static):
 
 def _array(bits, name, nested):
     size = bits.packed()
-    limit = {"WorldLocation": 2, "DamageResponseList": 3, "AkSwitchArray": 1}[name]
+    limit = _ARRAY_LIMITS[name]
     if not 1 <= size <= limit:
         raise WireError("array_count")
     expected = tuple(h for h, _, _ in nested)
@@ -158,8 +164,9 @@ def _value(leaf, name, bits, nested, registry):
             if not package or package.rsplit("/", 1)[-1] != path:
                 raise WireError("event_package")
         else:
-            suffix = "_BurstFalloff_C" if leaf == "BurstProjectileFireState" else "_C"
-            if path not in {f"Projectile_Wushu_X_Dagger{i}{suffix}" for i in range(1, 6)}:
+            allowed = (_BURST_DAGGER_PATHS if leaf == "BurstProjectileFireState"
+                       else _DAGGER_PATHS)
+            if path not in allowed:
                 raise WireError("static_reference")
         return {"net_guid": ref, "path": path}
     if name == "Priority":
@@ -190,7 +197,8 @@ def _value(leaf, name, bits, nested, registry):
 
 
 def _parameters(leaf, bits, function, schema, registry):
-    if function.path is None:
+    path = function.path
+    if path is None:
         bits.finish()
         return []
     if bits.read(1):
@@ -209,13 +217,13 @@ def _parameters(leaf, bits, function, schema, registry):
     for h, name, checksum in function.fields:
         if h not in fields:
             continue
-        schema.require(function.path, h, name, checksum)
+        schema.require(path, h, name, checksum)
         if name == "NewPhase":
             for group in ("ShooterGameState:MulticastSetPhase", "AresPlayerController:ClientGamePhaseBegin"):
                 schema.require(sig.SHOOTER + group, *sig.PHASE)
         if name in ("WorldLocation", "DamageResponseList", "AkSwitchArray"):
             for entry in function.nested:
-                schema.require(function.path, *entry)
+                schema.require(path, *entry)
         field = fields[h]
         offset, width = field.pos, field.remaining()
         value = _value(leaf, name, field, function.nested, registry)
@@ -244,9 +252,9 @@ def _object_layout(schema, path):
 def decode(leaf, raw, width, schema, registry):
     """Read a complete call or raise WireError. The caller checks the actor,
     object name, stream and any additional evidence required by the route."""
-    path, slots, functions = sig.layout(leaf, schema.build)
+    is_level, path, slots, functions = sig.resolve_layout(leaf, schema.build)
     observed = schema.checkpoint_slots.get(path)
-    if observed is None and sig.level_key(leaf):
+    if observed is None and is_level:
         raise WireError("level_slots_missing")
     if observed is not None and observed != {slots}:
         raise WireError("slot_count_conflict")
@@ -271,9 +279,10 @@ def decode(leaf, raw, width, schema, registry):
     if function is None:
         raise WireError("unsupported_function")
     schema.require(path, handle, function.name, function.checksum)
-    if function.path in sig.AUDIO_PARAM_SLOTS:
-        if schema.checkpoint_slots.get(function.path) != {sig.AUDIO_PARAM_SLOTS[function.path]}:
-            raise WireError("slot_count_conflict")
+    function_path = function.path
+    audio_slots = sig.AUDIO_PARAM_SLOTS.get(function_path)
+    if audio_slots is not None and schema.checkpoint_slots.get(function_path) != {audio_slots}:
+        raise WireError("slot_count_conflict")
     body = bits.packed()
     if body != bits.remaining():
         raise WireError("call_length")
@@ -283,6 +292,6 @@ def decode(leaf, raw, width, schema, registry):
         "declaration_group": path, "slots": slots,
         "slot_evidence": "checkpoints" if observed else "measured_build",
         "function_handle": handle, "function": function.name, "function_checksum": function.checksum,
-        "body_bit_offset": offset, "body_bit_count": body, "parameter_group": function.path,
+        "body_bit_offset": offset, "body_bit_count": body, "parameter_group": function_path,
         "parameters": parameters,
     }

@@ -7,7 +7,9 @@ must also exist in this replay's declarations. See docs/RECOVERED_RPCS.md.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 import re
+from types import MappingProxyType
 
 import state_rpc_signatures as state
 from wire_bits import WireError
@@ -249,14 +251,18 @@ class Function:
     nested: tuple = ()
     optional: tuple = ()
 
-    @property
+    @cached_property
     def path(self):
         if self.declaring_class:
             return f"{self.declaring_class}:{self.name}"
         return None
 
-    def handles(self):
+    @cached_property
+    def _handles(self):
         return tuple(i for i, _, _ in self.fields)
+
+    def handles(self):
+        return self._handles
 
 
 LIFE = Function("MulticastNotifySetLife", 34054743, SHOOTER + "DamageSectionComponent",
@@ -385,12 +391,28 @@ def voice(build):
 
 
 def layout(leaf, replay_build):
-    """Return the measured lookup group, declared slot count and functions."""
+    """Return a fresh command map for callers inspecting a measured layout."""
+    _, path, slots, functions = resolve_layout(leaf, replay_build)
+    return path, slots, dict(functions)
+
+
+def resolve_layout(leaf, replay_build):
+    """Read-only layout for decoding. Never cache per-replay actor evidence."""
     build = replay_build.removeprefix(PREFIX)
     if not replay_build.startswith(PREFIX) or build not in BUILDS:
         raise WireError("unvalidated_build")
-    if key := level_key(leaf):
-        return _level_layout(key, build)
+    # Validate instance suffixes before collapsing them to the measured key.
+    return _layout(level_key(leaf) or leaf, build)
+
+
+@lru_cache(maxsize=512)
+def _layout(key, build):
+    level = key in LEVELS
+    path, slots, functions = (_level_layout if level else _component_layout)(key, build)
+    return level, path, slots, MappingProxyType(functions)
+
+
+def _component_layout(leaf, build):
     if leaf in state.PROFILES:
         measured = state.signatures(leaf, build)
         return (measured[0].path + CNC, measured[0].slots,
