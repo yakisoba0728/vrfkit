@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from wire_bits import InputError, column_rows, column_values, read_parquet
+from wire_bits import InputError, column_rows, column_values, read_parquet, string_codes
 
 
 @dataclass
@@ -67,6 +67,30 @@ class CheckpointGroup:
     fields: list = field(default_factory=list)
 
 
+def _join_keys(table, keys):
+    """Pack the two checked u32s, keeping the path index as an independent witness."""
+    scope = _coordinate(table, keys[0])
+    ordinal = _coordinate(table, keys[1])
+    if len(keys) == 3:
+        _coordinate(table, keys[2])
+    return pc.add(pc.multiply(scope, pa.scalar(1 << 32, pa.uint64())), ordinal)
+
+
+def _selected_groups(groups, keys, select, slots):
+    _require_keys(groups, *keys, "group_path")
+    packed = _join_keys(groups, keys)
+    # A duplicate in another path can still invalidate a selected group.
+    counts = pc.value_counts(packed)
+    repeated = counts.field("values").filter(pc.greater(counts.field("counts"), 1))
+    conflicts = {value >> 32 for value in repeated.to_pylist()}
+    mask = string_codes(groups["group_path"], select, pa.bool_())
+    selected = {}
+    for key, row in zip(column_values(packed.filter(mask)), column_rows(groups.filter(mask)), strict=True):
+        selected[key] = CheckpointGroup(row[0], row[len(keys)], row[2] if len(keys) == 3 else None,
+                                        row[-1] if slots else None)
+    return selected, conflicts
+
+
 def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None):
     """Return selected groups and the checkpoint indices with conflicting joins.
 
@@ -93,37 +117,28 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         for source, names in ((g, group_columns), (f, field_columns)):
             if missing := set(names).difference(source.schema_arrow.names):
                 raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
-        groups = g.read(columns=group_columns, use_threads=False)
-        fields = f.read(columns=field_columns, use_threads=False)
-    _require_keys(groups, *group_keys, "group_path")
-    _require_keys(fields, *field_columns)
-    for table, keys in ((groups, group_keys), (fields, field_keys)):
-        for name in keys:
-            _coordinate(table, name)
-    # Check all group keys before filtering. An unrelated group can share
-    # the same ordinal as a selected group in a damaged table.
-    selected, seen, conflicts = {}, set(), set()
-    cross_check = len(group_keys) == 3
-    for row in column_rows(groups):
-        scope, ordinal = key = row[:2]
-        if key in seen:
-            conflicts.add(scope)
-        seen.add(key)
-        path = row[len(group_keys)]
-        if select(path):
-            selected[key] = CheckpointGroup(scope, path, row[2] if cross_check else None,
-                                            row[-1] if slots else None)
-    if selected and len(fields):
-        ordinal = _coordinate(fields, field_keys[1])
-        wanted = pa.array(sorted({key[1] for key in selected}), type=ordinal.type)
-        for row in column_rows(fields.filter(pc.is_in(ordinal, value_set=wanted))):
-            group = selected.get(row[:2])
-            if group is None:
+        selected, conflicts = _selected_groups(g.read(columns=group_columns, use_threads=False),
+                                                group_keys, select, slots)
+        wanted = pa.array(list(selected), pa.uint64())
+        by_index = list(selected.values())
+        for batch in f.iter_batches(columns=field_columns, use_threads=False):
+            _require_keys(batch, *field_columns)
+            keys = _join_keys(batch, field_keys)
+            if not selected:
                 continue
-            if cross_check and group.path_index != row[2]:
-                conflicts.add(group.scope)
+            indices = pc.index_in(keys, value_set=wanted)
+            if indices.null_count == len(indices):
                 continue
-            group.fields.append(row[len(field_keys):])
+            mask = indices.is_valid()
+            members = batch.select(field_columns[2:]).filter(mask)
+            for index, row in zip(column_values(indices.filter(mask)), column_rows(members), strict=True):
+                group = by_index[index]
+                if len(field_keys) == 3:
+                    if group.path_index != row[0]:
+                        conflicts.add(group.scope)
+                        continue
+                    row = row[1:]
+                group.fields.append(row)
     return selected.values(), conflicts
 
 
