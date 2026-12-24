@@ -247,6 +247,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             counts["TrackedRewards windows"] += 1
             (length, _, leaves), trailer = array_window(raw, bit_count)
             counts["windows with a zero trailer"] += trailer
+            if not rewards and length:
+                problems.append("TrackedRewards window observed without declared Rewards handles")
+                return [], counts, problems
             while len(slots) > length:
                 element = slots.pop()
                 if element is None:

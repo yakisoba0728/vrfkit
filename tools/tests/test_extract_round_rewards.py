@@ -314,6 +314,44 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(rows, [])
         self.assertIn("not 9 consecutive", problems[0])
 
+    def test_a_non_empty_window_without_declared_rewards_handles_is_a_problem(self):
+        only_rewards = rewards_window(10, 1, [(0, [
+            (h, leaf(32, 3000 if i == rr.CREDITS_INDEX else 0))
+            for i, h in enumerate(REWARDS)])])
+        for label, rows in (("round", won_round()), ("rewards leaves", [only_rewards]),
+                            ("unobserved slot", [rewards_window(10, 1, [])])):
+            with self.subTest(label=label):
+                got, counts, problems = self.build(rows, rewards=[])
+                self.assertEqual(got, [])
+                self.assertEqual(problems, ["TrackedRewards window observed without declared Rewards handles"])
+                self.assertGreater(counts["TrackedRewards windows"], 0)
+
+    def test_a_window_without_any_oepi_declarations_is_not_trusted_empty(self):
+        export = self.write(won_round(), rewards=[])
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"] = []
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+        rows, counts, problems = rr.build(export)
+        self.assertEqual(rows, [])
+        self.assertIn("TrackedRewards window observed without declared Rewards handles", problems)
+
+    def test_missing_rewards_declarations_fail_the_cli_without_writing(self):
+        out = self.tmp() / "round_rewards.parquet"
+        self.write(won_round(), rewards=[])
+        code, stdout, stderr = run_cli(rr.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("TrackedRewards window observed without declared Rewards handles", stderr)
+        self.assertFalse(out.exists())
+
+    def test_legitimate_empty_exports_without_rewards_declarations_stay_valid(self):
+        for label, rows in (
+                ("no rows", []),
+                ("round end without a window", [end_of_round(50, 800), money(50, 800)]),
+                ("empty window", [rewards_window(10, 0, [])])):
+            with self.subTest(label=label):
+                got, _, problems = self.build(rows, rewards=[])
+                self.assertEqual((got, problems), ([], []))
+
     def test_the_cli_prints_every_count_and_writes_the_view(self):
         out = self.tmp() / "round_rewards.parquet"
         self.write(won_round())
