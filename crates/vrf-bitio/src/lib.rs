@@ -156,18 +156,29 @@ impl core::error::Error for BitError {}
 /// Result alias for bit reads.
 pub type Result<T> = core::result::Result<T, BitError>;
 
-/// A cursor over a borrowed bit stream. Sub-readers are views, not copies, so
-/// framing a bunch into blocks and a block into fields allocates nothing; a
-/// window may start mid-byte, the normal case for field payloads.
-#[derive(Debug, Clone)]
+/// A cursor over a borrowed bit stream. Sub-readers share the buffer, so
+/// framing a bunch into blocks and a block into fields allocates nothing.
+/// Each window reports positions from its start, which may be mid-byte.
+#[derive(Clone)]
 pub struct BitReader<'a> {
     data: &'a [u8],
-    /// Absolute bit index in `data` where the window begins.
+    // Absolute offsets let each read index the backing slice directly.
+    // The invariant is start_bit <= cursor <= end <= data.len() * 8.
     start_bit: u64,
-    /// Bits consumed, relative to `start_bit`.
-    pos: u64,
-    /// Window length in bits.
-    len: u64,
+    cursor: u64,
+    end: u64,
+}
+
+// Preserve the window-relative fields used in debug output.
+impl fmt::Debug for BitReader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitReader")
+            .field("data", &self.data)
+            .field("start_bit", &self.start_bit)
+            .field("pos", &self.position())
+            .field("len", &self.len_bits())
+            .finish()
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -210,8 +221,8 @@ impl<'a> BitReader<'a> {
         Self {
             data,
             start_bit: 0,
-            pos: 0,
-            len: (data.len() as u64) * 8,
+            cursor: 0,
+            end: (data.len() as u64) * 8,
         }
     }
 
@@ -230,8 +241,8 @@ impl<'a> BitReader<'a> {
         Ok(Self {
             data,
             start_bit: 0,
-            pos: 0,
-            len: bit_len,
+            cursor: 0,
+            end: bit_len,
         })
     }
 
@@ -239,28 +250,28 @@ impl<'a> BitReader<'a> {
     #[must_use]
     #[inline]
     pub const fn position(&self) -> u64 {
-        self.pos
+        self.cursor - self.start_bit
     }
 
     /// Total window length in bits.
     #[must_use]
     #[inline]
     pub const fn len_bits(&self) -> u64 {
-        self.len
+        self.end - self.start_bit
     }
 
     /// Bits left to read.
     #[must_use]
     #[inline]
     pub const fn bits_remaining(&self) -> u64 {
-        self.len - self.pos
+        self.end - self.cursor
     }
 
     /// Whether the window is fully consumed.
     #[must_use]
     #[inline]
     pub const fn at_end(&self) -> bool {
-        self.pos >= self.len
+        self.cursor >= self.end
     }
 
     #[inline]
@@ -269,8 +280,8 @@ impl<'a> BitReader<'a> {
             // Inline on purpose: a #[cold] builder taking &self cost ~2%; see
             // docs/PERFORMANCE_NOTES.md#cold-path-builders-stay-free-functions.
             return Err(BitError::Eof {
-                position: self.pos,
-                length: self.len,
+                position: self.position(),
+                length: self.len_bits(),
                 requested: bits,
             });
         }
@@ -291,12 +302,12 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_bit(&mut self) -> Result<bool> {
         self.need(1)?;
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         // In range (`need`, and the window lies inside `data`). `get` only
         // spares the hottest function a panic path: `unwrap_or` is unreachable.
         let byte = self.data.get((abs >> 3) as usize).copied().unwrap_or(0);
         let bit = (byte >> (abs & 7)) & 1;
-        self.pos += 1;
+        self.cursor += 1;
         Ok(bit != 0)
     }
 
@@ -312,7 +323,7 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         self.need(u64::from(count))?;
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         let byte = (abs >> 3) as usize;
         let off = (abs & 7) as u32;
 
@@ -328,7 +339,7 @@ impl<'a> BitReader<'a> {
             let high = u64::from(self.data.get(byte + 8).copied().unwrap_or(0));
             (low | (high << got)) & mask_u64(count)
         };
-        self.pos += u64::from(count);
+        self.cursor += u64::from(count);
         Ok(value)
     }
 
@@ -383,22 +394,22 @@ impl<'a> BitReader<'a> {
         // One load covers a one-byte handle and a one- or two-byte width.
         // Bytes after a short header can be anything, including payload bits.
         if self.bits_remaining() >= 24 {
-            let abs = self.start_bit + self.pos;
+            let abs = self.cursor;
             let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
             let first = word as u8;
             if first & 1 == 0 {
                 if first == 0 {
-                    self.pos += 8;
+                    self.cursor += 8;
                     return Ok(None);
                 }
                 let handle = u32::from(first >> 1) - 1;
                 let width = (word >> 9) as u32 & 127;
                 if word & 0x100 == 0 {
-                    self.pos += 16;
+                    self.cursor += 16;
                     return Ok(Some((handle, width)));
                 }
                 if word & 0x1_0000 == 0 {
-                    self.pos += 24;
+                    self.cursor += 24;
                     let high = (word >> 17) as u32 & 127;
                     return Ok(Some((handle, width | (high << 7))));
                 }
@@ -432,9 +443,8 @@ impl<'a> BitReader<'a> {
     /// the shift, and the window guarantees the 40 used are real stream bits.
     #[inline]
     fn int_packed_in_register(&mut self) -> Result<u32> {
-        let start = self.pos;
-        let abs = self.start_bit + start;
-        let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
+        let start = self.cursor;
+        let word = self.load_u64((start >> 3) as usize) >> (start & 7);
         // Byte k holds its continuation bit at bit 8k and 7 payload bits above.
         let more = !word & 0x0101_0101;
         if more != 0 {
@@ -445,17 +455,21 @@ impl<'a> BitReader<'a> {
                 | ((word >> 2) & (0x7F << 7))
                 | ((word >> 3) & (0x7F << 14))
                 | ((word >> 4) & (0x7F << 21));
-            self.pos = start + u64::from(bytes) * 8;
+            self.cursor = start + u64::from(bytes) * 8;
             return Ok((payload & ((1u64 << (7 * bytes)) - 1)) as u32);
         }
-        self.pos = start + INT_PACKED_REGISTER_BITS;
+        self.cursor = start + INT_PACKED_REGISTER_BITS;
         let last = (word >> 32) as u8;
         if last & 1 != 0 {
-            return Err(BitError::MalformedIntPacked { position: start });
+            return Err(BitError::MalformedIntPacked {
+                position: start - self.start_bit,
+            });
         }
         let chunk = u32::from(last >> 1);
         if chunk > LAST_INT_PACKED_MAX {
-            return Err(BitError::IntPackedOverflow { position: start });
+            return Err(BitError::IntPackedOverflow {
+                position: start - self.start_bit,
+            });
         }
         let low = ((word >> 1) & 0x7F)
             | ((word >> 2) & (0x7F << 7))
@@ -468,7 +482,7 @@ impl<'a> BitReader<'a> {
     /// `Eof { requested: 8 }` and the partly advanced position are what
     /// callers classify.
     fn read_int_packed_bytewise(&mut self) -> Result<u32> {
-        let start = self.pos;
+        let start = self.position();
         let mut value: u32 = 0;
         let mut shift: u32 = 0;
         for _ in 0..MAX_INT_PACKED_BYTES - 1 {
@@ -559,7 +573,7 @@ impl<'a> BitReader<'a> {
     /// exact EOF positions, even with more bytes in the backing slice.
     #[inline]
     fn try_small_vector(&mut self) -> Option<([i64; 3], bool)> {
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         let (low, rest) = self
             .data
             .get((abs >> 3) as usize..)?
@@ -575,7 +589,7 @@ impl<'a> BitReader<'a> {
         }
         let shift = offset + 7;
         let packed = (low >> shift) | (u64::from(u16::from_le_bytes(*high)) << (64 - shift));
-        self.pos += u64::from(width);
+        self.cursor += u64::from(width);
         Some((Self::unpack_components(packed, bits), header & 64 != 0))
     }
 
@@ -635,7 +649,7 @@ impl<'a> BitReader<'a> {
     /// Consume the signed length and check both the byte cap and the
     /// remaining window. On a length error only the prefix has been read.
     fn fstring_size<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<(u64, bool)> {
-        let start = self.pos;
+        let start = self.position();
         let raw = i64::from(self.read_i32()?);
         let utf16 = raw < 0;
         // An i32 length is at most 2^31 units, so neither product overflows.
@@ -653,7 +667,7 @@ impl<'a> BitReader<'a> {
             probe.skip_bits(byte_len * 8 - u64::from(unit_bits))?;
             if probe.read_bits(unit_bits)? != 0 {
                 // Like a bad encoding, a missing NUL consumes the body.
-                self.pos = probe.pos;
+                self.cursor = probe.cursor;
                 return Err(BitError::InvalidString { position: start });
             }
         }
@@ -677,7 +691,7 @@ impl<'a> BitReader<'a> {
 
     #[cfg(feature = "alloc")]
     fn read_string<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<String> {
-        let start = self.pos;
+        let start = self.position();
         let (byte_len, utf16) = self.fstring_size::<TERMINATED>(max_bytes)?;
         if byte_len == 0 {
             return Ok(String::new());
@@ -685,11 +699,11 @@ impl<'a> BitReader<'a> {
         let bad = BitError::InvalidString { position: start };
         // Byte-aligned strings (every checkpoint FString) decode straight from
         // the borrowed bytes: no temporary buffer, no copy.
-        let abs = self.start_bit + self.pos;
+        let abs = self.cursor;
         if abs & 7 == 0 {
             let byte_index = (abs >> 3) as usize;
             let bytes = &self.data[byte_index..byte_index + byte_len as usize];
-            self.pos += byte_len * 8;
+            self.cursor += byte_len * 8;
             return decode_fstring_bytes(bytes, utf16, bad);
         }
         // Fits `usize`: the bytes lie inside the remaining window, in `data`.
@@ -719,7 +733,9 @@ impl<'a> BitReader<'a> {
     }
 
     fn validate_string<const TERMINATED: bool>(&mut self, max_bytes: i64) -> Result<()> {
-        let bad = BitError::InvalidString { position: self.pos };
+        let bad = BitError::InvalidString {
+            position: self.position(),
+        };
         let (byte_len, utf16) = self.fstring_size::<TERMINATED>(max_bytes)?;
         let mut body = self.sub_reader(byte_len * 8)?;
         // A final null is valid in either encoding and need not be stripped.
@@ -749,7 +765,7 @@ impl<'a> BitReader<'a> {
                 }
                 // A code point straddles buffers. Re-read its one to three
                 // leading bytes with the continuation in the next buffer.
-                body.pos -= (n - err.valid_up_to()) as u64 * 8;
+                body.cursor -= (n - err.valid_up_to()) as u64 * 8;
             }
         }
         Ok(())
@@ -774,8 +790,8 @@ impl<'a> BitReader<'a> {
         // Fits `usize`: `dst` holds that many bytes.
         let byte_count = count.div_ceil(8) as usize;
 
-        let abs = self.start_bit + self.pos;
-        self.pos += count;
+        let abs = self.cursor;
+        self.cursor += count;
         let mut byte = (abs >> 3) as usize;
         let off = (abs & 7) as u32;
 
@@ -825,11 +841,11 @@ impl<'a> BitReader<'a> {
         self.need(count)?;
         let child = BitReader {
             data: self.data,
-            start_bit: self.start_bit + self.pos,
-            pos: 0,
-            len: count,
+            start_bit: self.cursor,
+            cursor: self.cursor,
+            end: self.cursor + count,
         };
-        self.pos += count;
+        self.cursor = child.end;
         Ok(child)
     }
 
@@ -837,14 +853,14 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn skip_bits(&mut self, count: u64) -> Result<()> {
         self.need(count)?;
-        self.pos += count;
+        self.cursor += count;
         Ok(())
     }
 
     /// Skip the rest of the window.
     #[inline]
     pub fn skip_remaining(&mut self) {
-        self.pos = self.len;
+        self.cursor = self.end;
     }
 }
 
@@ -1213,17 +1229,29 @@ mod tests {
                 for (i, &byte) in header.iter().enumerate() {
                     put_bits(&mut data, offset + 8 * i as u64, u64::from(byte), 8);
                 }
+                let mut prefixed = pattern(8);
+                prefixed.extend_from_slice(&data);
                 for bits in 0..=header.len() as u64 * 8 {
-                    let mut parent = BitReader::new(&data);
-                    parent.skip_bits(offset).unwrap();
-                    let mut fast = parent.sub_reader(bits).unwrap();
-                    let mut slow = fast.clone();
-                    assert_eq!(
-                        fast.read_packed_field_header(),
-                        reference(&mut slow),
-                        "{header:?} offset {offset} length {bits}"
-                    );
-                    assert_eq!(fast.position(), slow.position());
+                    // Compare a logical cut with the shortest backing slice.
+                    // A prefix also exercises the final-word padding path.
+                    let end = (offset + bits).div_ceil(8) as usize;
+                    for (backing, start) in [
+                        (&data[..], offset),
+                        (&data[..end], offset),
+                        (&prefixed[..8 + end], 64 + offset),
+                    ] {
+                        let mut parent = BitReader::new(backing);
+                        parent.skip_bits(start).unwrap();
+                        let mut fast = parent.sub_reader(bits).unwrap();
+                        let mut slow = fast.clone();
+                        assert_eq!(
+                            fast.read_packed_field_header(),
+                            reference(&mut slow),
+                            "{header:?} offset {offset} length {bits} backing {}",
+                            backing.len()
+                        );
+                        assert_eq!(fast.position(), slow.position());
+                    }
                 }
             }
         }

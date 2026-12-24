@@ -83,6 +83,51 @@ fn rejected_bit_read_keeps_a_nested_window_usable() {
     assert_eq!(parent.position(), 73);
 }
 
+#[test]
+fn nested_window_errors_report_offsets_from_the_window_start() {
+    fn nested_reader(data: &[u8], len: u64) -> BitReader<'_> {
+        let mut parent = BitReader::new(data);
+        parent.skip_bits(3).unwrap();
+        let mut child = parent.sub_reader(len + 1).unwrap();
+        child.skip_bits(1).unwrap();
+        let mut nested = child.sub_reader(len).unwrap();
+        nested.skip_bits(12).unwrap();
+        nested
+    }
+
+    // Absolute bit 16 is offset 12 inside the innermost window. The full
+    // string fits, but its declared length exceeds the two-byte cap.
+    let mut nested = nested_reader(&[0, 0, 3, 0, 0, 0, 65, 66, 0], 68);
+    assert_eq!(
+        nested.validate_fstring(2),
+        Err(BitError::InvalidLength {
+            position: 12,
+            length: 3,
+        })
+    );
+    assert_eq!(nested.position(), 44);
+
+    let packed = [0, 0, 1, 1, 1, 1, 0x20, 0];
+    let mut nested = nested_reader(&packed, 60);
+    assert_eq!(
+        nested.read_int_packed(),
+        Err(BitError::IntPackedOverflow { position: 12 })
+    );
+    assert_eq!(nested.position(), 52);
+
+    // Two complete continuation bytes and half of the next byte.
+    let mut nested = nested_reader(&packed, 32);
+    assert_eq!(
+        nested.read_int_packed(),
+        Err(BitError::Eof {
+            position: 28,
+            length: 32,
+            requested: 8,
+        })
+    );
+    assert_eq!(nested.position(), 28);
+}
+
 fn append_bits(bits: &mut Vec<bool>, value: u64, width: u32) {
     bits.extend((0..width).map(|shift| value & (1 << shift) != 0));
 }
