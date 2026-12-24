@@ -146,7 +146,10 @@ class ResourceFields(unittest.TestCase):
         self.bad(value(value_bool=False), "report_columns")
         self.bad(value(value_i64=2), "effect_scalar_value")
         self.bad(value(COOL, 3, 1.25, value_f64=1.5), "effect_scalar_value")
-        self.bad(value(COOL, 3, 0., value_f64=-0.), "resource_double")
+        for zero in (0., -0.):
+            self.bad(value(COOL, 3, zero, value_f64=-zero), "resource_double")
+            stored = reader().observe(1, value(COOL, 3, zero))["value"]
+            self.assertEqual(struct.pack("<d", stored), struct.pack("<d", zero))
         self.bad(value(COOL, 7, 40., value_f64=30.), "effect_scalar_value", build=EARLY)
         self.bad(value(COOL, 5, True, value_bool=False), "effect_small_value")
         self.bad(value(COOL, 4, True, raw_bits=b"\x81"), "effect_padding")

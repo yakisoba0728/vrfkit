@@ -57,14 +57,18 @@ def source(row, indexed):
     return SERVER
 
 
-def scalar(row, fmt, typed):
+def scalar(row, fmt, typed, *, zero_error="effect_scalar_value"):
     size = struct.calcsize(fmt)
     raw = row["raw_bits"]
     if row["bit_count"] != size * 8 or raw is None or len(raw) != size:
         raise WireError("effect_scalar_width")
     value, = struct.unpack(fmt, raw)
-    if not math.isfinite(value) or (row[typed] is not None and not same_number(row[typed], value)):
+    if not math.isfinite(value):
         raise WireError("effect_scalar_value")
+    shown = row[typed]
+    if shown is not None and not same_number(shown, value):
+        # Some reports distinguish opposite signs of an otherwise equal zero.
+        raise WireError(zero_error if shown == value else "effect_scalar_value")
     return value
 
 
