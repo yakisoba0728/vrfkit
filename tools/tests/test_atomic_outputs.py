@@ -222,6 +222,35 @@ def pa_schema():
 
 
 class ReportTests(TempDirTestCase):
+    def test_nonfinite_receipt_aborts_publication_and_removes_the_stage(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        with self.assertRaises(ValueError):
+            atomic_io.staged_output(source, root / "out", (), lambda _: {"value": float("nan")},
+                                    prefix=".test-")
+        self.assertEqual(list(root.iterdir()), [source])
+
+    def test_input_iterator_is_checked_again_after_writing(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        path = source / "file"
+        path.write_bytes(b"before")
+        receipt = atomic_io.staged_output(source, root / "out", iter(["file"]), lambda _: {},
+                                          prefix=".test-")
+        expected = {"file": atomic_io.sha256_file(path)}
+        for key in ("input_sha256_before", "input_sha256_after"):
+            self.assertEqual(receipt[key], expected)
+
+        def modify(_):
+            path.write_bytes(b"after")
+            return {}
+
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            atomic_io.staged_output(source, root / "again", iter(["file"]), modify, prefix=".test-")
+        self.assertFalse((root / "again").exists())
+
     def test_streams_are_compact_strict_and_closed_before_hashing(self):
         stage = self.tmp()
         with atomic_io.ndjson_files(stage, ("main", "empty")) as files:

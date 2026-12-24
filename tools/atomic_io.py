@@ -400,12 +400,12 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
     stage = Path(tempfile.mkdtemp(prefix=prefix, dir=out_dir.parent))
     try:
         receipt = write(stage)
-        after = {name: sha256_file(export_dir / name) for name in inputs}
+        after = {name: sha256_file(export_dir / name) for name in before}
         if before != after:
             raise ValueError("input changed during read")
         receipt.update(input_sha256_before=before, input_sha256_after=after)
-        (stage / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n",
-                                            encoding="utf-8", newline="\n")
+        document = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False)
+        (stage / "receipt.json").write_text(document + "\n", encoding="utf-8", newline="\n")
         os.rename(stage, out_dir)
         return receipt
     finally:
