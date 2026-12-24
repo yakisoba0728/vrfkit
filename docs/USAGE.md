@@ -824,14 +824,18 @@ Scoped types require the exact group, field name and compatible checksum. They
 never propagate to an unobserved class alias or globally by checksum, and they
 are not checksum donors. Besides the primitives, the fixture accepts
 `VectorDouble`, `FTextTree`, `EnumRemainingBits`, `RotationShort`,
-`VectorNetQuantize100`, `RepMovementByte` and `RepMovementShort`, each with an
+`VectorNetQuantize100`, `RepMovementByte`, `RepMovementShort` and
+`RepMovementStationary`, each with an
 independent decoder in `validate_type_evidence.py` (`test_generate_scoped_types.py`
 fails on a type name without one). A `RepMovement` entry must also state its
 `location_quantization` (`RoundWholeNumber`, `RoundOneDecimal` or
-`RoundTwoDecimals`), measured by the [spawn join](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level):
-exact consumption cannot see a wrong level, and the Rust test
-`every_rep_movement_entry_carries_its_measured_location_level` fails on a
-`RepMovement` type whose group it does not list.
+`RoundTwoDecimals`), measured by the
+[spawn join](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level)
+or [independent coordinates](DATA.md#seven-more-replicatedmovement-classes).
+Exact consumption cannot see a wrong level. The Rust test
+`every_rep_movement_entry_carries_its_measured_location_level` covers
+each declared group. The stationary form rejects every present angle
+and accepts only the measured packed zero velocity.
 
 ### Validation
 
@@ -850,7 +854,7 @@ exact consumption cannot see a wrong level, and the Rust test
 | `check_checksum_types.py` | Whether each overlay type hashes to the replay's own `compatible_checksum`: recomputes Unreal's checksum from the C++ type vrfkit decodes and sorts every typed identity into match / mismatch / untestable (enums, object references of an unknown class and members whose parent checksum is unknown are untestable, never a match), and checks every `checksum_table.rs` checksum under the names that carry it. Needs only manifests (`--export`, or `--corpus`). A mismatch kept on purpose is listed with reason and evidence in `tools/fixtures/checksum_types_expected.json` by exact shape; exit 1 on an unlisted mismatch or a listed item that applies but covers nothing (STALE), 2 on a malformed list. Method and limits: [CHECKSUM_TYPES.md](CHECKSUM_TYPES.md) |
 | `check_entry_survival.py` | Whether every name-keyed entry (`table.rs`, `scoped_types.rs`, `checksum_table.rs`, the measured array routes, component-remap targets, group aliases) is still declared build after build, from the manifests and checkpoint declaration tables of a directory of exports. Separates a field a group stopped declaring, a group that moved (naming the successor and whether its field is still typed) and a class nobody used, judging each absence by the chance it is sampling so a three-replay build never fails. `--region {global,china}` keeps regional lineages apart. Fails on an evidenced loss neither still typed nor listed with its reason in `tools/fixtures/entry_survival_expected.json`. Run it on every new build ([section 7](#checking-a-new-build-still-matches-every-entry)) |
 | `check_rep_movement_levels.py` | Each class's `ReplicatedMovement` location level from the first update joined to its spawn ([DATA.md](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level)), a speed check and the rotator width that consumes each row. Exits 1 when a typed class measures another level, no clean level, an unconsumed row or a row with no typed value; 2 on no `ReplicatedMovement` row. A typed class absent from the input is only counted (`--require-all` fails on it) |
-| `check_paprika_movement.py` | Cross-checks the three Paprika classes whose first movement cannot be joined to their own spawn. Takes the same export roots. `--checkpoints` includes snapshot proxy spawns. `--compare-typed` checks the exact whole-unit rendering. `--require-all` requires width and world-space evidence for every class. See [the movement evidence](DATA.md#replicatedmovement-classes-left-raw) |
+| `check_paprika_movement.py` | Cross-checks the three Paprika classes whose first movement cannot be joined to their own spawn. Takes the same export roots. Use `anchor_1` for the final sample and `segment_1` for an indicator between the last two moving samples. `--checkpoints` includes snapshot proxy spawns. `--compare-typed` checks the exact whole-unit rendering. `--require-all` requires width and world-space evidence for every class. See [the movement evidence](DATA.md#seven-more-replicatedmovement-classes) |
 | `check_spawn_rotations.py` | Tests both movement encodings against independently sent spawn angles, position and velocity. Takes one or more export roots. Defaults to Cable underhand NetToss. Use `--group <full-class-path>` for another class or `--compare-typed` to check its rendering |
 | `check_unique_ids.py` | `--export-dir <checkpoint-export>` checks the measured Riot `UniqueId` form, PlayerState subject witnesses and distinct observer cases in both streams. Only counters are printed. Keep the source export private |
 | `overlay_mirror.py` | Not a check: the Python mirror of the overlay shared by `check_checksum_types.py` and `check_entry_survival.py`. It parses `table.rs`, the generated `scoped_types.rs` and `checksum_table.rs` and the `overlay.rs` constants, refuses any table that does not parse whole, and follows `overlay::resolve_entry`'s order |
@@ -1207,13 +1211,14 @@ proposals decoded from Unreal's wire layout rather than by the Rust readers:
 each specification names an exact group and field, the decoder requires full
 payload consumption, and it checks structure and observed ranges, not gameplay
 meaning. Use it before adding overlay types and with `--compare-typed` on fresh
-exports. It reads the byte-aligned primitives (`UInt32`, `VectorDouble` as 192
-bits of three finite doubles) and eight bit-level types (`EnumByte`,
-`EnumRemainingBits`, `FName`, `FTextTree`, `RotationShort`,
-`VectorNetQuantize100`, `RepMovementByte`, `RepMovementShort`) with its own
-LSB-first reader rather than `vrf-bitio`'s, requiring zero padding above
-`bit_count`; a `ReplicatedMovement` `location` is accepted at either scale the
-packed integers allow (the per-class level is pinned by the Rust test, not here).
+exports. It reads byte-aligned primitives such as `UInt32` and `VectorDouble`
+(three finite doubles in 192 bits). The independent LSB-first reader
+handles `Bool`, `FString`, `ObjectNetGuid`, `EnumByte`, `EnumRemainingBits`,
+`FName`, `FTextTree`, `RotationShort`, `VectorNetQuantize100`,
+`RepMovementByte`, `RepMovementShort` and `RepMovementStationary`.
+It requires zero padding above `bit_count`. Its location check accepts
+the scales allowed by the packed integers. The Rust test pins the
+measured level per class.
 Its recursive search skips an interrupted export's leftovers and refuses a table
 without `manifest.json`; unusable input is one `error:` line and exit 2.
 

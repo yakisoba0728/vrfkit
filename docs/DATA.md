@@ -171,19 +171,80 @@ with and without it, because the target group is not declared where the rows
 are bare. It would also make `check_component_remaps.py`, whose contract is
 exactly zero bare rows, read `broken` on those 627 replays.
 
-### `ReplicatedMovement` classes left raw
+### Seven more `ReplicatedMovement` classes
 
-Seven classes of the nine untyped ones were measured and stay raw, each for a
-reason the wire cannot settle (the other two are the Cypher cages, typed above):
+For all seven the field is handle 10, checksum 2749104612. The group
+path selects the decoder. Each location is in whole units. The three
+stationary forms leave the rotation width unknown. Their
+`StationaryRepMovement` reader requires clear flags, a scaled packed
+location, three absent angles and a scaled, one-bit-per-axis zero
+velocity. A present zero angle still requires a width and is rejected.
 
-| Class | Rows | Reason |
-|---|---:|---|
-| `GameObject_Iris_E_Smoke_C` | 8,702 | whole units on all 8,702 joins (13 builds), but it never sends a rotation: the rotator width is a prior, not a measurement |
-| `GameObject_Cashew_E_AirStrikeMortar_C` | 1,911 | same (1,911 joins, 5 builds) |
-| `Zone_Gumshoe_4_Cage_C` | 146 | same (146 joins, 7 builds) |
-| `Projectile_NetToss_Underhand_C` | 32 | same (2 joins, 1 build) |
-| `Projectile_Paprika_E_RedirectPull_Underhand_C`, `Projectile_Paprika_Q_RedirectFlash_Underhand_C` | 372, 568 | byte rotator measured (222 and 321 byte-only rows), no spawn join, so the location level is unmeasured |
-| `Actor_Paprika_X_ForceModuleProxy_C` | 13,652 | 13,613 short-only rows, no spawn join: level unmeasured |
+| Class | Main rows | Checkpoint rows | Independent evidence |
+|---|---:|---:|---|
+| `GameObject_Iris_E_Smoke_C` | 8,702 | 0 | Stationary, 8,702 same-packet spawns |
+| `GameObject_Cashew_E_AirStrikeMortar_C` | 1,911 | 0 | Stationary, 1,911 same-packet spawns |
+| `Zone_Gumshoe_4_Cage_C` | 146 | 0 | Stationary, 146 same-packet spawns |
+| `Projectile_NetToss_Underhand_C` | 32 | 0 | Byte angles on two throws, checked against their spawns |
+| `Projectile_Paprika_E_RedirectPull_Underhand_C` | 372 | 0 | 222 byte-only rows, 91 explosion indicators |
+| `Projectile_Paprika_Q_RedirectFlash_Underhand_C` | 568 | 0 | 321 byte-only rows, 157 explosion indicators |
+| `Actor_Paprika_X_ForceModuleProxy_C` | 13,652 | 132 | 13,613 short-only main rows and 129 short-only snapshot rows |
+
+**Stationary actors.** All 10,759 movement observations have a single
+opening at the same tick, packet, class, actor and channel. Each
+coordinate agrees within 0.5 units. Dividing the packed location by 10
+or 100 instead fails on every join, allowing for rounding at both ends.
+The reverse join leaves 619 mortar openings without movement. Never
+create a movement write for an opening.
+
+**Cable.** Byte and short rotations both consume every underhand sample
+in the measured 11.08 recording. They give different angles. Only byte
+rotations with whole units pass the separate opening location, velocity
+and angle checks on both throws and the eleven overhand controls.
+Use `tools/check_spawn_rotations.py <export-root> --compare-typed`.
+
+**Paprika.** The projectiles begin attached. A force proxy can open at
+the origin. `tools/check_paprika_movement.py <export-root> --checkpoints --compare-typed`
+checks other actors' coordinates and reports missing evidence separately.
+With a root covering all three classes, add `--require-all`.
+
+* On 88 Pull and 153 Flash launches the first motion, clear attachment
+  and selected point share a packet. Speed is within 1 unit/s of 3,500.
+  The forward ray passes within 5 units of the selected point.
+* Require the explosion indicator and stop on the same tick. For Flash
+  the final movement at most 200 ms **after** the indicator matches each
+  axis within 0.5 units. For Pull, project from the last moving sample
+  at most 200 ms **before** the indicator. One travel time must satisfy
+  all three axes. Allow 1 ms of timestamp rounding and up to two 128 Hz
+  ticks before the stop, with 0.5 units of position and 0.5 units/s of
+  velocity uncertainty per axis. Direct position comparison fails on all
+  91 Pull indicators. The forward projection fits 86.
+* In five Pull cases the last motion already falls beyond the indicator
+  7 or 8 ms before the stop. Check the previous sample independently
+  wherever both packets precede the indicator and stop, their times and
+  packets increase, the velocities agree and the previous sample is at
+  most 200 ms old. Of 84 eligible pairs, all 84 support a forward
+  projection from the earlier sample. Exactly five also bracket the
+  indicator on the closed segment between samples, requiring a single
+  fraction for all axes within 0.5 packed units. These five are exactly
+  the final-sample misses. Keep the two checks separate. Neither gives
+  a collision timestamp.
+* Use a pickup that opens and attaches at the proxy movement tick.
+  Of 58 pickups, 31 supply this comparison and 27 open earlier. Another
+  35 checks use non-origin [proxy snapshot](LEVITATION.md) coordinates.
+  Both comparisons allow 0.06 extra units for the spawn coordinates.
+* Dividing the packed position by 10 or 100 passes none of the measured
+  launch, indicator, simultaneous pickup or snapshot tests.
+
+**Export comparison.** Across 1,073 replays on 29 builds, all 10,754,671
+main-stream movement field rows on 98 classes have typed renderings.
+Comparing all 13,949 Parquet files with the earlier exports found changes
+in 398 main and 24 checkpoint field files. Of the 539,460,185 rows in
+those files, only 25,383 main and 132 checkpoint `value_str` cells
+changed, all from null to independently verified movement JSON. Other
+columns, including raw windows, matched. The manifest comparison
+accounts for the change from untyped to decoded counts and excludes
+elapsed run time. All 684,075,264 scored blocks passed validation.
 
 ### Shared Event validation and typed projections (Rust)
 
@@ -472,7 +533,7 @@ with 100.
 | Persistent effect lifetime | `actors.time_ms` paired across `event` `open`/`close` (non-fuel; a `dormant` event does not end the instance); `CurrentFuelLevel`+`WallActivated` (Viper) | ✅ |
 | Smoke live position | `ReplicatedMovement.location` (world units, [per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)) / `MulticastAddSmokeScreenPoint.Translation` | ✅ as a track: `extract_active_effects.py --tracks` |
 | Raze ability items (owner, persistence, attachment, seed) | `Ability_Clay_{4,E,Q,X}_*`: `CreatedByCharacter`, `bInPersistentData`, `AttachComponent`, `RelativeScale3D`, `CosmeticRandomSeed` | ✅ exact group/name/checksum; `CreatedByCharacter` resolves to the `Clay_PC_C` actor on every non-null main row. `bInPersistentData` is now typed globally by checksum 4104327948 (`Bool`, 189 groups; see [What's new in this branch](#whats-new-in-this-branch)) |
-| Hush (Paprika) ability owner and projectiles | `Ability_Paprika_*_C.CreatedByCharacter`; `ReplicatedMovement` on `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash,X_FullBendPop}_C`; `Selected Point` on the Flashbulb and Displacement projectiles, overhand and underhand | ✅ exact group/name/checksum, measured on one 13.09 replay: `CreatedByCharacter` resolves to the `Paprika_PC_C` actor on all 53 rows; movement in whole units with byte rotators ([per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)); `Selected Point` is VectorDouble (world units), at a median 75-560 units from its own projectile's path against 400-2,971 from the others'. What the point selects is not established. The underhand projectiles' movement stays raw |
+| Hush (Paprika) ability owner and projectiles | `Ability_Paprika_*_C.CreatedByCharacter`; `ReplicatedMovement` on `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash,X_FullBendPop}_C`; `Selected Point` on the Flashbulb and Displacement projectiles, overhand and underhand | ✅ exact group/name/checksum, measured on one 13.09 replay: `CreatedByCharacter` resolves to the `Paprika_PC_C` actor on all 53 rows; movement in whole units with byte rotators ([per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)); `Selected Point` is VectorDouble (world units), at a median 75-560 units from its own projectile's path against 400-2,971 from the others'. What the point selects is not established. The [underhand projectiles and force proxy](#seven-more-replicatedmovement-classes) also decode. See the [levitation report](LEVITATION.md) for affected characters and pickups |
 | Raze satchel attachment | `Projectile_Clay_Q_Satchel_Arming`: `AttachComponent`, `LocationOffset`, `RotationOffset`, `RelativeScale3D` | ✅ exact identity; offsets are relative to the attach component, which resolves to world geometry or a character capsule |
 | Raze Boom Bot position | `Pawn_Clay_E_Boomba.ReplicatedMovement` (short rotation) / `bAIControlled` | ✅ location in centimetres, checked against spawn; `bAIControlled` is true on every observed row |
 | Cypher trapwire armed, trap owner | `GameObject_Gumshoe_{E,4}_TripWire(_SecondWire)_C.Deployed`; `CreatedByCharacter` on the trapwire and cage ability items; the cage item's `RelativeScale3D` | ✅ on both sides of the 13.01 rename (`Ability_E` trapwire -> `Ability_4`, `Ability_4` cage -> `Ability_Q`; typed at the new paths). `Deployed` is sent once per wire, always true: false is the class default and is never replicated, so the row's `time_ms` is when that wire went live. `CreatedByCharacter` resolves to the `Gumshoe_PC_C` actor. The cage projectile's `HasStopped` has no 13.01 successor field |
@@ -668,7 +729,7 @@ crouch speed is ~190 cm/s.
 | Posture (crouch) | `fields.bCrouchHeld` (not movement_state) | ✅ |
 | Trajectory | movement time series per character | ✅ |
 | Force modules on a character (tagging, knockback, movement modifiers) | `ForceModuleManagerComponent` RPCs: `NetMulticastApplyForceModule` -- `Module` (→ `net_guids`, a `ForceModule_*` class), `ModuleType`, `Character` (equals the row's actor), `RespawnNumber`, `NetTimestamp`, `HandleNumber`, `SourceLocation`, `Source`, `Duration`; `NetMulticastRemoveForceModule` -- `HandleNumber`, `ModuleType` | ✅ typed: `Source` and `Duration` by exact group/name/checksum, Remove's `ModuleType` through Apply's checksum, the rest by name. `ModuleType` names are unknown: 0 is most modules and 2 the six displacement ones on Apply; Remove's 1 has no established meaning. `NetTimestamp` is a per-actor/per-life clock, not replay time |
-| Ability projectile, smoke, deployable, pawn (turret, bot, decoy) and dropped-weapon position | `fields.ReplicatedMovement` `location` / `linear_velocity` (JSON in `value_str`) | ✅ world units on the 89 classes the overlay types (26 in the table, 63 scoped) -- [see below](#replicatedmovementlocation-is-world-units-at-a-per-class-level) |
+| Ability projectile, smoke, deployable, pawn (turret, bot, decoy) and dropped-weapon position | `fields.ReplicatedMovement` `location` / `linear_velocity` (JSON in `value_str`) | ✅ world units on the 98 measured classes (28 in the table, 70 scoped) -- [see below](#replicatedmovementlocation-is-world-units-at-a-per-class-level) |
 
 ### The tick is 128 Hz by a 3:13 pattern, not by alternating
 
@@ -788,33 +849,29 @@ replays that declare their movement, are at `GAME_OBJECT_BYTE_ROTATOR_GROUPS`
 in `tools/apply_type_corrections.py`. A rotator flag, if one ever appears,
 decides by exact consumption.
 
-Every class the table types was observed, so no entry rests on the default
-alone. Sixty-three more are exact scoped identities
-(`tools/fixtures/scoped_type_evidence.json`, each entry with its own
-figures): the Boom Bot, measured on the 1,018 replays, 59 measured by the
-tool on 123 (every replay of the 11.06-12.09 folders, 15 per 13.x build),
-where the Boom Bot reads the same, and three Hush projectiles measured on one
-13.09 replay (18 joins, within 0.5; speed 0.98-1.00). The ten `Pawn_*`/`AIPawn_*` classes --
-`Pawn_Killjoy_E_Turret_C` and `Pawn_Killjoy_Q_StealthAlarmbot_C` among them --
-pack two decimals with short rotators (ratio 99.998-100.003, every join within
-0.0504 of spawn); the other 53, Raze's satchel, Paint Shells and rocket among
-them, pack whole units with byte rotators (0.9997-1.0004, within 0.5).
+The table and scoped overlays together cover 98 observed classes.
+The 28 table entries include both Cypher cage projectiles
+(`Projectile_Gumshoe_4_CageTrap_C` and its 13.01 successor
+`Projectile_Gumshoe_Q_CageTrap_C`). Their 266 and 5,704 spawn joins
+on seven builds agree with whole units, and the speed ratios are
+1.00 on 1,553 pairs and 1.01 on 27,025 pairs.
 
-What the evidence does **not** cover:
+Of the 70 exact scoped identities in
+`tools/fixtures/scoped_type_evidence.json`, ten `Pawn_*` or `AIPawn_*`
+classes pack two decimals with short rotators. They include
+`Pawn_Killjoy_E_Turret_C` and `Pawn_Killjoy_Q_StealthAlarmbot_C`. Their
+ratios range from 99.998 to 100.003, with every join within 0.0504 of
+spawn. Fifty-six classes pack whole units with byte rotators, including
+Raze's satchel, Paint Shells and rocket. The Paprika proxy uses short
+rotators and whole units. Three classes use the stationary form.
+See the [seven additional measurements](#seven-more-replicatedmovement-classes)
+for the separate snapshot comparison and the limits of the angle tests.
 
-- **SeekerNade's velocity level.** All 932 of its velocities are the zero vector,
-  which reads the same at any divisor, so its speed check has nothing to measure.
-  The reader uses whole units for every velocity.
-- **Checkpoints.** No checkpoint table in the 1,018 exports holds a single
-  `ReplicatedMovement` row, so every figure above is main-stream only.
-- **Classes left raw** ([list and reasons](#whats-new-after-090)). Four never send
-  a rotation, so the wire cannot choose the rotator width; Hush's two underhand
-  throws and `Actor_Paprika_X_ForceModuleProxy_C` have no spawn join, so their
-  level is unmeasured. Cypher's two cage projectiles
-  (`Projectile_Gumshoe_4_CageTrap_C` and its 13.01 successor
-  `Projectile_Gumshoe_Q_CageTrap_C`) are typed byte / whole units: 266 and 5,704
-  joins on 7 builds, ratio p1-p99 0.9999-1.0002 and 0.9999-1.0001, speed 1.00
-  (1,553 pairs) and 1.01 (27,025).
+All 932 SeekerNade velocities in the original comparison were zero.
+The format cannot establish a velocity divisor from those samples. The
+reader uses whole units for velocity. The initial 1,018-replay sample
+also lacked checkpoint `ReplicatedMovement`. The expanded corpus
+contains 132 such rows for the Paprika proxy.
 
 **New entries.** Every `RepMovement` entry in `table.rs` is whole units --
 Unreal's own `FRepMovement` default -- except SeekerNade, which
