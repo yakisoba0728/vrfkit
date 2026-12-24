@@ -47,7 +47,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import remove_tree, require_descendant  # noqa: E402
-from wire_bits import Bits, WireError, column_values, read_net_guids, read_parquet  # noqa: E402
+from wire_bits import (Bits, WireError, column_values, read_net_guids,  # noqa: E402
+                       read_parquet, require_projection)
 
 
 # ---------------------------------------------------------------------------
@@ -2345,6 +2346,7 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
     movement_written = non_finite_rows = 0
     with (pq.ParquetFile(movement_path, pre_buffer=False) as source,
           open(output_dir / "movement.ndjson", "wb") as handle):
+        require_projection(source, _MOVEMENT_COLUMNS)
         n_mv = source.metadata.num_rows
         # Check ordering before writing anything. Even a regression in the
         # final batch can change which move survives from the first packet.
@@ -2393,10 +2395,10 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
         # Future frames can regress in time or in packet order. Read the two
         # sort keys first to place every server event and check whether it is
         # safe to release groups at packet boundaries.
+        require_projection(source, _FIELD_COLUMNS)
         ordered, timeline = _build_server_timeline_events(export_dir, source, verbose)
         timeline_count = server_timeline_rows_read = len(timeline)
-        columns = [name for name in _FIELD_COLUMNS if name in source.schema_arrow.names]
-        for batches, through in _packet_windows(source, columns, _FIELD_BATCH_ROWS, ordered):
+        for batches, through in _packet_windows(source, _FIELD_COLUMNS, _FIELD_BATCH_ROWS, ordered):
             cols = _load_field_columns(batches, group_index)
             prop_groups, rpc_groups, unresolved = _group_rows(cols)
             field_count += cols.n_rows

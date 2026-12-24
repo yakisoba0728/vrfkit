@@ -193,6 +193,22 @@ class RequiredInputTests(unittest.TestCase):
                     bundle.convert(export, Path(tmp) / "out" / "bundle")
                 self.assertFalse((Path(tmp) / "out").exists())
 
+    def test_empty_tables_missing_a_required_column_are_refused(self):
+        for table in ("fields", "movement"):
+            for column in SPECS[table]:
+                with self.subTest(table=table, column=column), \
+                        tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    export = write_export(
+                        root / "export",
+                        fields=[] if table == "fields" else MINIMAL_FIELD_ROWS,
+                    )
+                    path = export / f"{table}.parquet"
+                    pq.write_table(read_parquet(path).drop([column]), path)
+                    with self.assertRaisesRegex((ValueError, KeyError), column):
+                        bundle.convert(export, root / "bundle")
+                    self.assertFalse((root / "bundle").exists())
+
 
 class MovementCollapseTests(unittest.TestCase):
     """The final move per PACKET is kept, never per millisecond (the reason is
@@ -211,7 +227,6 @@ class MovementCollapseTests(unittest.TestCase):
         self.assertEqual(len(lines), 2, lines)
         self.assertIn('"x":2', lines[0])
         self.assertIn('"x":3', lines[1])
-
 
 #: float32 values where a vectorised shortcut and the per-value encoder can
 #: disagree, compared with the per-value rule, never with a literal, so the
@@ -511,6 +526,23 @@ class TransactionalConversionTests(TempDirTestCase):
         self.assertEqual(
             [p for p in root.iterdir() if p.name.startswith(".bundle.")], []
         )
+
+    def test_empty_table_missing_a_required_column_preserves_existing_bundle(self):
+        for table, column in (("fields", "value_str"), ("movement", "pos_x")):
+            with self.subTest(table=table), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                export = write_export(root / "export", movement=[
+                    {"time_ms": 1, "packet_id": 1, "char": 5, "pos_x": 1.0}])
+                output = root / "bundle"
+                bundle.convert(export, output)
+                before = self.snapshot(output)
+                self.assertTrue(before["events.ndjson"] and before["movement.ndjson"])
+                path = export / f"{table}.parquet"
+                pq.write_table(read_parquet(path).slice(0, 0).drop([column]), path)
+                with self.assertRaisesRegex((ValueError, KeyError), column):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+                self.assertFalse(list(root.glob(".bundle.*")))
 
     def test_empty_directory_and_same_replay_can_be_published(self):
         root = self.tmp()

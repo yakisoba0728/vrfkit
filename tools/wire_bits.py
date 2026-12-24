@@ -534,6 +534,13 @@ def iter_text_matches(path, columns, **labels):
     return iter_selected(path, projection, selected, probe_columns=list(labels), require_columns=True)
 
 
+def require_projection(source, columns):
+    """Check required columns even if a Parquet reader yields no batches."""
+    missing = set(columns).difference(source.schema_arrow.names)
+    if missing:
+        raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
+
+
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
                   as_tuple=False, require_columns=False):
     """(physical row ordinal, row) for each row of a Parquet file where
@@ -556,9 +563,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
-            missing = set(columns).difference(source.schema_arrow.names)
-            if missing:
-                raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
+            require_projection(source, columns)
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
