@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -65,6 +66,26 @@ class RawPriorityTests(TempDirTestCase):
         self.assertEqual(code, 2)
         self.assertIn("FAILED: disk full", err)
         self.assertFalse((root / "out").exists())
+
+    def test_failed_large_merge_rolls_back_and_reports_the_original_error(self):
+        shard = self.tmp() / "shard.sqlite"
+        with closing(sqlite3.connect(shard)) as source:
+            priority._database(source)
+            # More than one fetch batch, leaving the old SELECT cursor active.
+            source.execute("""
+                WITH RECURSIVE rows(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM rows WHERE i < 10000)
+                INSERT INTO groups SELECT 'fields','A','p',0,i,0,0,0,1,8,1,1,8,0,0,0,0 FROM rows
+            """)
+            source.commit()
+        with closing(sqlite3.connect(":memory:")) as target:
+            priority._database(target)
+            target.execute("""CREATE TRIGGER failure BEFORE INSERT ON groups WHEN NEW.field_name = '1'
+                              BEGIN SELECT RAISE(ABORT, 'merge failed'); END""")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "merge failed"):
+                priority._merge_shard(target, shard, 0)
+            self.assertFalse(target.in_transaction)
+            self.assertEqual(target.execute("SELECT count(*) FROM groups").fetchone(), (0,))
+            self.assertEqual(len(target.execute("PRAGMA database_list").fetchall()), 1)
 
     def test_manifest_or_table_replaced_during_scan_discards_its_shard(self):
         scan = priority._scan_table

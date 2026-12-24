@@ -183,8 +183,7 @@ def _scan_table(connection: sqlite3.Connection, directory: Path, export_id: str,
 
 
 def _database(connection: sqlite3.Connection) -> None:
-    # A high-cardinality catalog: SQLite's page cache stays bounded, and temp
-    # sort/index pages spill to the per-run directory, not process memory.
+    # Bound the page cache and let sort/index pages spill to SQLite temp files.
     connection.execute("PRAGMA cache_size = -32768")
     connection.execute("PRAGMA temp_store = FILE")
     key = ", ".join(f"{name} {kind} NOT NULL" for name, kind in KEY_COLUMNS.items())
@@ -267,17 +266,12 @@ def _merge_shard(connection: sqlite3.Connection, path: Path, index: int) -> None
     alias = f"shard_{index}"
     connection.execute(f"ATTACH DATABASE ? AS {alias}", (str(path),))
     try:
-        group_rows = connection.execute(f"SELECT * FROM {alias}.groups")
-        statement = (f"INSERT INTO groups VALUES ({', '.join('?' * (len(KEY_COLUMNS) + len(AGGREGATE_COLUMNS)))}) "
-                     + MERGE_AGGREGATES)
-        while batch := group_rows.fetchmany(10_000):
-            connection.executemany(statement, batch)
-        group_rows.close()
-        file_rows = connection.execute(f"SELECT * FROM {alias}.group_files")
-        while batch := file_rows.fetchmany(10_000):
-            connection.executemany("INSERT OR IGNORE INTO group_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", batch)
-        file_rows.close()
-        connection.commit()
+        # Both schemas come from _database. Keep the rows in SQLite and end
+        # the transaction before DETACH, even if one of the inserts fails.
+        with connection:
+            # WHERE disambiguates the upsert's ON from a join constraint.
+            connection.execute(f"INSERT INTO groups SELECT * FROM {alias}.groups WHERE 1 {MERGE_AGGREGATES}")
+            connection.execute(f"INSERT OR IGNORE INTO group_files SELECT * FROM {alias}.group_files")
     finally:
         connection.execute(f"DETACH DATABASE {alias}")
 
