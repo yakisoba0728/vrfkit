@@ -273,3 +273,20 @@ class AnchorTests(TempDirTestCase):
                 ((-2600, 2000, 0), (870, -1900, 350), 50, True),
                 ((-2600, 2000, 0), (870, -1920, 350), 50, False)):
             self.assertEqual(check.impact_fit(p, v, d, 1, gap), expected)
+
+    def test_timed_line_fit_handles_half_velocity_touching_zero(self):
+        p = (0, 0, 0)
+        for v, d, scale, expected in (
+                ((0.5, 0, 0), (-0.5, 0, 0), 1, True),
+                ((0.5, 0, 0), (-0.500001, 0, 0), 1, False),
+                ((0.5, 0, 0), (-0.499999, 0, 0), 1, True),
+                ((-0.5, 0, 0), (0.5, 0, 0), 1, True),
+                ((-0.5, 0, 0), (0.500001, 0, 0), 1, False),
+                ((-0.5, 0, 0), (0.499999, 0, 0), 1, True),
+                ((0.5 + 1e-9, 0, 0), (-0.500001, 0, 0), 1, False),
+                ((0.5 + 1e-9, 0, 0), (-0.499999, 0, 0), 1, True),
+                ((0.5 - 1e-9, 0, 0), (-0.500001, 0, 0), 1, False),
+                ((0.5 - 1e-9, 0, 0), (-0.499999, 0, 0), 1, True),
+                ((0.5, 0, 0), (-0.05, 0, 0), 10, True),
+                ((0.5, 0, 0), (-0.051, 0, 0), 10, False)):
+            self.assertEqual(check.impact_fit(p, v, d, scale, 50), expected, (v, d, scale))

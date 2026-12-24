@@ -64,8 +64,10 @@ def impact_fit(p, velocity, indicator, scale, gap_ms):
             limit = sign * (target - x / scale) + 0.5 / scale
             if coefficient > 0:
                 high = min(high, limit / coefficient)
-            else:  # v is an integer, so the coefficient cannot be zero.
+            elif coefficient < 0:
                 low = max(low, limit / coefficient)
+            elif limit < 0:  # v = +-0.5 leaves a constant inequality.
+                return False
     return low <= high
 
 
