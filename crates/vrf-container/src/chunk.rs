@@ -1,7 +1,9 @@
 //! The chunk stream after the replay info. A [`RawChunk`] names a byte range in
 //! the caller's buffer, so a consumer can skip whole chunk kinds unread.
 
-use crate::error::ContainerError;
+use std::io::Read;
+
+use crate::error::{ContainerError, ContainerReadError};
 use crate::io::le_u32;
 
 /// Chunk discriminant. Header (0) must be the first chunk; values other than
@@ -46,6 +48,55 @@ impl ChunkType {
     }
 }
 
+/// Read a chunk header and validate its payload against a known extent.
+///
+/// `remaining` is the number of bytes from the start of this header through
+/// the end of the input. At zero this returns `Ok(None)` without reading.
+/// On success the cursor is at the start of the payload. The caller reads
+/// or skips exactly the returned number of bytes before the next header.
+///
+/// This checks the same wire lengths as [`ChunkIterator`]. It does not
+/// allocate a payload or apply any decoding or buffering limits.
+pub fn read_chunk_header<R: Read + ?Sized>(
+    reader: &mut R,
+    remaining: u64,
+) -> Result<Option<(ChunkType, usize)>, ContainerReadError> {
+    let Some(available) = payload_space(remaining)? else {
+        return Ok(None);
+    };
+    let mut header = [0; 8];
+    reader.read_exact(&mut header)?;
+    Ok(Some(parse_header(&header, available)?))
+}
+
+fn payload_space(remaining: u64) -> Result<Option<u64>, ContainerError> {
+    match remaining {
+        0 => Ok(None),
+        1..=7 => Err(ContainerError::Truncated {
+            context: "chunk header",
+            needed: 8,
+            available: remaining as usize,
+        }),
+        _ => Ok(Some(remaining - 8)),
+    }
+}
+
+fn parse_header(bytes: &[u8], available: u64) -> Result<(ChunkType, usize), ContainerError> {
+    let size = le_u32(bytes, 4) as i32;
+    if size < 0 {
+        return Err(ContainerError::InvalidChunkSize { size });
+    }
+    if size as u64 > available {
+        return Err(ContainerError::Truncated {
+            context: "chunk payload",
+            needed: size as usize,
+            // Less than a nonnegative i32, even on a 32-bit host.
+            available: available as usize,
+        });
+    }
+    Ok((ChunkType::from_raw(le_u32(bytes, 0)), size as usize))
+}
+
 /// A single chunk's type and byte range, without owning its payload.
 #[derive(Debug, Clone)]
 pub struct RawChunk {
@@ -88,43 +139,17 @@ impl<'a> ChunkIterator<'a> {
     /// end of the buffer; an error when too few bytes remain for a chunk header
     /// or the declared size runs past the buffer.
     pub fn next_chunk(&mut self) -> Result<Option<RawChunk>, ContainerError> {
-        let available = match self.data.len().checked_sub(self.pos) {
-            None | Some(0) => return Ok(None),
-            Some(n) => n,
+        let remaining = self.data.len().saturating_sub(self.pos);
+        let Some(available) = payload_space(remaining as u64)? else {
+            return Ok(None);
         };
-        if available < 8 {
-            return Err(ContainerError::Truncated {
-                context: "chunk header",
-                needed: 8,
-                available,
-            });
-        }
-
-        let raw_type = le_u32(self.data, self.pos);
-        let size = le_u32(self.data, self.pos + 4) as i32;
-
-        if size < 0 {
-            return Err(ContainerError::InvalidChunkSize { size });
-        }
-        let size_usize = size as usize;
-        let data_offset = self.pos + 8;
-
-        // Against what is left: `data_offset + size_usize` can overflow a 32-bit `usize`.
-        if size_usize > self.data.len() - data_offset {
-            return Err(ContainerError::Truncated {
-                context: "chunk payload",
-                needed: size_usize,
-                available: self.data.len() - data_offset,
-            });
-        }
-
+        let (chunk_type, size) = parse_header(&self.data[self.pos..], available)?;
         let chunk = RawChunk {
-            chunk_type: ChunkType::from_raw(raw_type),
-            size_in_bytes: size,
-            data_offset,
+            chunk_type,
+            size_in_bytes: size as i32,
+            data_offset: self.pos + 8,
         };
-
-        self.pos = data_offset + size_usize;
+        self.pos = chunk.data_offset + size;
         Ok(Some(chunk))
     }
 }

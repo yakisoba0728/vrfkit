@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
 use vrf_container::{
-    ChunkType, ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE, Preamble, read_preamble,
-    read_replay_data,
+    ChunkType, ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE, Preamble,
+    read_chunk_header, read_preamble, read_replay_data,
 };
 
 use crate::error::{CliError, io_at, open_input};
@@ -293,38 +293,13 @@ impl FileChunks {
     /// seeking over its payload. `position` then names the next chunk header.
     fn next_header(&mut self) -> Result<Option<(ChunkType, usize)>, CliError> {
         let available = self.len.saturating_sub(self.position);
-        if available == 0 {
-            if self.file.metadata()?.len() != self.len {
-                return Err(std::io::Error::other("replay length changed while reading").into());
-            }
-            return Ok(None);
+        let header = read_chunk_header(&mut self.file, available).map_err(read_error)?;
+        if let Some((_, size)) = header {
+            self.position += 8 + size as u64;
+        } else if self.file.metadata()?.len() != self.len {
+            return Err(std::io::Error::other("replay length changed while reading").into());
         }
-        if available < 8 {
-            return Err(ContainerError::Truncated {
-                context: "chunk header",
-                needed: 8,
-                available: usize::try_from(available).unwrap_or(usize::MAX),
-            }
-            .into());
-        }
-        let mut header = [0; 8];
-        self.file.read_exact(&mut header)?;
-        let kind = ChunkType::from_raw(u32::from_le_bytes(header[..4].try_into().unwrap()));
-        let size = i32::from_le_bytes(header[4..].try_into().unwrap());
-        if size < 0 {
-            return Err(ContainerError::InvalidChunkSize { size }.into());
-        }
-        let available = available - 8;
-        if size as u64 > available {
-            return Err(ContainerError::Truncated {
-                context: "chunk payload",
-                needed: size as usize,
-                available: usize::try_from(available).unwrap_or(usize::MAX),
-            }
-            .into());
-        }
-        self.position += 8 + size as u64;
-        Ok(Some((kind, size as usize)))
+        Ok(header)
     }
 
     /// Read the `size`-byte body the last header declared into `buf`, which

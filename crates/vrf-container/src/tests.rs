@@ -336,6 +336,35 @@ fn chunk_iter_multiple_chunks() {
 }
 
 #[test]
+fn stream_headers_check_the_extent_and_stop_before_the_payload() {
+    let bytes = chunk(17, &[42, 43]);
+    for remaining in 0..=bytes.len() {
+        // Extra physical bytes must not let a short logical extent through.
+        let mut input = bytes.as_slice();
+        let result = read_chunk_header(&mut input, remaining as u64);
+        let expected = ChunkIterator::new(&bytes[..remaining], 0).next_chunk();
+        match (result, expected) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b.map(|c| (c.chunk_type, c.size_in_bytes as usize))),
+            (Err(ContainerReadError::Container(a)), Err(b)) => {
+                assert_eq!(a.to_string(), b.to_string());
+            }
+            pair => panic!("remaining {remaining}: {pair:?}"),
+        }
+        assert_eq!(input, &bytes[if remaining < 8 { 0 } else { 8 }..]);
+    }
+    // Payload extents can exceed usize on 32-bit readers. Real I/O errors
+    // must stay distinguishable from a short declared extent.
+    assert_eq!(
+        read_chunk_header(&mut &bytes[..], u64::MAX).unwrap(),
+        Some((ChunkType::Unknown(17), 2))
+    );
+    assert!(matches!(
+        read_chunk_header(&mut &bytes[..7], 8),
+        Err(ContainerReadError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+}
+
+#[test]
 fn chunk_iter_truncated_header_rejected() {
     let data = [0u8; 6];
     let mut iter = ChunkIterator::new(&data, 0);

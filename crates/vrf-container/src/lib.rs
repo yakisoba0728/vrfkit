@@ -42,7 +42,7 @@ mod checkpoint;
 #[cfg(feature = "event")]
 mod event;
 
-pub use chunk::{ChunkIterator, ChunkType, RawChunk};
+pub use chunk::{ChunkIterator, ChunkType, RawChunk, read_chunk_header};
 pub use error::{ContainerError, ContainerReadError};
 pub use header::{ReplayHeader, ReplayVersion};
 pub use info::ReplayInfo;

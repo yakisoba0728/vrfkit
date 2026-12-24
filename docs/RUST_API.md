@@ -513,7 +513,7 @@ or check values it has no reason to retain.
 | Crate | Addition |
 |---|---|
 | `vrf-bitio` | `BitReader::read_packed_field_header` returns a zero-based handle and payload width, or `None` at the terminator. The caller still checks the payload bounds. |
-| `vrf-container` | `read_replay_data` reads a size-checked chunk from a reader and returns plaintext and the unused byte count. The caller checks the file extent first. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
+| `vrf-container` | `read_chunk_header(&mut reader, remaining)` checks the header and declared body against the remaining file extent, including the eight header bytes. It returns `None` at the end or the kind and size with the cursor at the payload. For ReplayData, pass that size to `read_replay_data` to get plaintext and the unused byte count. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
 | `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
 | `vrf-export` | `TableWriter::push_buffer` consumes the rows of a mutable vector in order, leaving its allocation available to the caller on success. It preserves the batch and byte limits of `push_batch`. |
 | `vrf-schema`, `vrf-frame` | [Field declaration observers](#field-declaration-chronology). Existing walks can continue without callbacks for field declarations. |
