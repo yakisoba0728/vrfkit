@@ -1344,10 +1344,10 @@ def _field_name_flags(column, rpc_keys):
             return False, False, False, False
         blob = name in RAW_BLOB_PREFERRED
         function, dot, param = name.partition(".")
-        special = function in _RAW_SOURCED_RPC_PARAMS
-        if not special and "[" not in param:
+        sourced = _RAW_SOURCED_RPC_PARAMS.get(function)
+        if sourced is None and "[" not in param:
             rpc_keys[name] = (function, param if dot else function)
-        raw = blob or special
+        raw = blob or (sourced is not None and param in sourced)
         bare = not blob and not dot and "[" not in name and "]" not in name
         return name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME, True, raw, bare
 

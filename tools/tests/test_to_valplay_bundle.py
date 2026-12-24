@@ -2221,6 +2221,25 @@ class FabricatedShotGeometryTests(unittest.TestCase):
                 self.assertEqual(tally[counter], fabricated)
 
 
+class RawSourcedRetentionTests(unittest.TestCase):
+    def test_only_raw_sourced_parameters_and_untyped_rows_retain_bytes(self):
+        sourced = [f"{name}.{param}" for name, params in bundle._RAW_SOURCED_RPC_PARAMS.items()
+                   for param in sorted(params)]
+        names = ["MulticastNotifyDamage_Point.RegionalDamage",
+                 "ReplayPlayContinuousEffectAtLocation.EffectID",
+                 "MulticastNotifyDamage_Point.LifeChangeEvents[0].LifeResult",
+                 *sourced, "MulticastNotifyDamage_Point.DamagedBone"]
+        raw = [bytes([i]) for i in range(len(names))]
+        columns = {
+            name: pa.array([MINIMAL_FIELD_ROWS[0].get(key or name, default)] * len(names), kind)
+            for name, (kind, key, default) in SPECS["fields"].items()
+        }
+        columns.update(field_name=pa.array(names), raw_bits=pa.array(raw),
+                       value_i64=pa.array([5] * (len(names) - 1) + [None]))
+        result = bundle._load_field_columns([pa.RecordBatch.from_pydict(columns)], {})
+        self.assertEqual(result.raw_bits, [None, None, None, *raw[3:]])
+
+
 class RawSourcedFieldTests(unittest.TestCase):
     """A field whose consumer decodes the raw wire blob gets the blob, typed
     or not, and a blob that cannot be built is counted (RAW_BLOB_PREFERRED)."""
