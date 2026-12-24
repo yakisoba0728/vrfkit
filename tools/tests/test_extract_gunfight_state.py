@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
+from atomic_io import strict_json_loads
 import extract_gunfight_state as gunfight
 
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -254,6 +255,21 @@ class ZoomTests(GunfightFixture):
         self.assertEqual((c["zoom float rows read from raw bits"], c["zoom rows without a usable value"]),
                          (1, 1))
 
+    def test_the_largest_finite_float_is_still_usable_typed_and_raw(self):
+        limit = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+        rows = [zoom(1100, 5, "TargetFov", value_f64=limit, bit_count=32),
+                zoom(1100, 5, "SourceFov", value_f64=-limit, bit_count=32),
+                zoom(1100, 5, "TargetFov1P", bit_count=32, raw_bits=struct.pack("<I", 0x7F7FFFFF)),
+                zoom(1100, 5, "SourceFov1P", bit_count=32, raw_bits=struct.pack("<I", 0xFF7FFFFF))]
+        document = self.build(rows)
+        record = document["zoom"][0]
+        self.assertEqual((record["target_fov"], record["source_fov"],
+                          record["target_fov_1p"], record["source_fov_1p"]),
+                         (limit, -limit, limit, -limit))
+        c = document["counts"]
+        self.assertEqual((c["zoom float rows read from raw bits"],
+                          c["zoom rows without a usable value"]), (2, 0))
+
     def test_a_member_nobody_named_is_counted_not_dropped_silently(self):
         document = self.build([zoom(1100, 5, "Mystery", value_i64=1, bit_count=8)])
         self.assertEqual(document["zoom"], [])
@@ -365,6 +381,27 @@ class CliTests(GunfightFixture):
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertIn("output aliases an input or implementation file", stderr)
                 self.assertEqual(target.read_bytes(), before)
+
+    def test_non_finite_members_are_counted_and_written_as_json_null(self):
+        variants = [dict(value_f64=value) for value in (float("inf"), float("-inf"), float("nan"))]
+        # Both infinities, quiet NaN and signaling NaN on the wire.
+        variants += [dict(raw_bits=struct.pack("<I", bits))
+                     for bits in (0x7F800000, 0xFF800000, 0x7FC00000, 0x7F800001)]
+        rows = self.base_rows()
+        for packet, values in enumerate(variants, 5):
+            rows += [zoom(1100, packet, "TargetFov", bit_count=32, **values),
+                     machine(1100, packet, "AuthStartWorldTime", bit_count=32, **values)]
+        self.write(rows)
+        out = self.root / "gunfight_state.json"
+        code, _, stderr = run_cli(gunfight.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0, stderr)
+        document = strict_json_loads(out.read_text(encoding="utf-8"))
+        for table, field, prefix in (("zoom", "target_fov", "zoom"),
+                                     ("state_transitions", "auth_start_world_time", "state machine")):
+            with self.subTest(table=table):
+                self.assertEqual([r[field] for r in document[table]], [None] * len(variants))
+                self.assertEqual(document["counts"][prefix + " rows without a usable value"], len(variants))
+                self.assertEqual(document["counts"][prefix + " float rows read from raw bits"], 0)
 
     def test_an_export_that_lacks_a_table_fails_instead_of_printing_a_partial_result(self):
         self.write(self.base_rows())

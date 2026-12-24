@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import struct
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -97,19 +98,26 @@ def _round_starts(export: Path):
     return [t for t, _ in rows], [n for _, n in rows]
 
 
+def _finite_float(value):
+    if not math.isfinite(value):
+        raise InputError("non-finite float")
+    return value
+
+
 def _scalar(row, kind, counts, prefix):
     """The row's value: typed, else read from its raw bits (counted), else None.
     `kind` is "float" (32-bit float), "int" (32-bit signed), "enum" (the whole
-    window as an unsigned integer) or "ref" (a packed object reference)."""
-    if kind == "float" and row["value_f64"] is not None:
-        return row["value_f64"]
+    window as an unsigned integer) or "ref" (a packed object reference). A
+    non-finite float is not a usable value and is never returned."""
     if kind in ("int", "enum", "ref") and row["value_i64"] is not None:
         return row["value_i64"]
-    raw, width = row["raw_bits"], row["bit_count"]
     try:
-        bits = Bits(raw, width)
+        if kind == "float" and row["value_f64"] is not None:
+            return _finite_float(row["value_f64"])
+        width = row["bit_count"]
+        bits = Bits(row["raw_bits"], width)
         if kind == "float" and width == 32:
-            value = struct.unpack("<f", bits.take_bytes(32))[0]
+            value = _finite_float(struct.unpack("<f", bits.take_bytes(32))[0])
         elif kind == "int" and width == 32:
             value = bits.i32()
         elif kind == "enum" and 0 < width <= 8:
