@@ -115,8 +115,9 @@ class ActorIdentityIndex:
         for row in latest_rows:
             if any(row[k] is not None for k in ('value_f64', 'value_bool', 'value_str')):
                 raise InputError('PlayerState has conflicting typed columns')
-            raw, bits = row['raw_bits'], row['bit_count']
-            if raw is None or len(raw) != (bits+7)//8 or exact_ref(raw, bits) != value:
+            raw, bits = row.get('raw_bits'), row.get('bit_count')
+            if (type(bits) is not int or bits < 0 or not isinstance(raw, bytes)
+                    or len(raw) != (bits+7)//8 or exact_ref(raw, bits) != value):
                 raise InputError('PlayerState typed value disagrees with raw reference')
         if value == 0:
             return unresolved('null_player_state')
