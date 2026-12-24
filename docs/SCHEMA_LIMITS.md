@@ -44,9 +44,15 @@ leaves the indexes released. Use `clear` to discard the declarations too.
 
 A refusal returns `SchemaError::ResourceLimit` through the existing frame or
 checkpoint error path. It never reports a successful parse with a silently
-dropped declaration. Previously accepted groups remain intact. Checkpoint group
-observers still see a declaration before cache storage, including one whose
-admission is refused; no field rows for that refused group are decoded.
+dropped declaration. Previously accepted groups remain intact.
+
+Within a checkpoint, every export group must have a distinct path index and
+distinct replay path keys, including aliases. A collision raises
+`SchemaError::CheckpointGroupCollision` before the observer sees the second
+group, whichever spelling comes first. For a group that passes the identity
+check, the observer sees the declaration before cache admission. If the slot
+or group budget refuses it, no fields from that group reach the observer.
+
 The CLI follows its existing export-failure behavior. Original replay files
 remain read-only. Valid exports within the limits retain their schemas and
 raw data preservation behavior.

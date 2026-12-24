@@ -62,6 +62,7 @@ use crate::cache::NetGuidCache;
 use crate::error::{Result, SchemaError};
 use crate::export::NetFieldExport;
 use crate::guid::NetworkGuid;
+use crate::path::find_replay_path_key;
 use crate::reader::{MAX_FIELDS_PER_GROUP, MAX_FSTRING_BYTES, read_fname};
 
 /// Streaming observer for checkpoint schema records. Borrowed strings are valid
@@ -222,7 +223,8 @@ impl PathSource {
 ///
 /// Beyond truncation, each `Checkpoint*` [`SchemaError`] is a check that the
 /// cursor is still aligned. `PathIsString` accepts only 0 and 1; the FName
-/// kind and exported-slot flag accept any nonzero byte.
+/// kind and exported-slot flag accept any nonzero byte. Each export group
+/// must have its own index and path keys, including replay aliases.
 /// GUID paths also have a cumulative 256 MiB resolved UTF-8 byte budget per
 /// checkpoint, including repeated GUIDs and literal/legacy paths. Exceeding it
 /// returns [`SchemaError::ResourceLimit`] before cloning an indexed path,
@@ -387,10 +389,10 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
             .into());
         }
 
-        // The two lookups `add_export_group` merges on (`by_path` with aliases,
-        // `by_index`): in a fresh cache, a hit means a group declared twice.
+        // A snapshot may not overwrite an earlier group. Probe every key
+        // registration would install, since aliases need not be symmetric.
         if cache.get_group_by_index(path_name_index).is_some()
-            || cache.get_group_by_path(&path).is_some()
+            || find_replay_path_key(&path, |key| cache.group_index_by_path(key)).is_some()
         {
             return Err(SchemaError::CheckpointGroupCollision {
                 path,
@@ -1197,6 +1199,36 @@ mod tests {
                     "{first} then {second}"
                 ),
                 other => panic!("{first} then {second}: expected a collision, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_group_aliases_cannot_shadow_earlier_keys_in_either_order() {
+        let base = "/Game/Characters/Example";
+        let outer = "/Game/_Core/Characters/Example";
+        let inner = "/Game/Characters/_Core/Example";
+        // Only the outer spelling produces the base as an alias in the
+        // first pair. In the second pair both claim the same third key.
+        for (a, b) in [(base, outer), (inner, outer)] {
+            for (first, second) in [(a, b), (b, a)] {
+                let archive = build(&[], &[(first, 1, 0, &[]), (second, 2, 0, &[])], &[]);
+                let mut cache = NetGuidCache::new();
+                let mut sink = RecordingSink::default();
+                let result = read_checkpoint_tables_with_sink(&archive, &mut cache, &mut sink);
+                assert!(
+                    matches!(
+                        result,
+                        Err(CheckpointReadError::Schema(SchemaError::CheckpointGroupCollision {
+                            ref path,
+                            path_name_index: 2,
+                        })) if path == second
+                    ),
+                    "{first} then {second} gave {result:?}"
+                );
+                assert_eq!(sink.groups.len(), 1);
+                assert_eq!(cache.group_count(), 1);
+                assert_eq!(cache.get_group_by_path(base).unwrap().path, first);
             }
         }
     }
