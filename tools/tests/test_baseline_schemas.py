@@ -163,6 +163,23 @@ class BaselineSchemaTests(TempDirTestCase):
                          "team_score.Red"):
             self.assertIn(expected, joined)
 
+    def test_replay_extensions_match_case_insensitive_discovery(self):
+        for filename, validate, section in (
+                ("bench.json", schemas.validate_bench_baseline, "replay"),
+                ("export_02d4d478.json", schemas.validate_export_baseline, "replay"),
+                ("metrics_builds.json", schemas.validate_metrics_baseline, "replays"),
+                ("build_1311.json", schemas.validate_corpus_baseline, "per_file")):
+            path = schemas.BASELINES / filename
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if section == "replay":
+                data["replay"] = "sample.VrF"
+            elif section == "replays":
+                data[section][next(iter(data[section]))] = "sample.VrF"
+            else:
+                data[section]["sample.VrF"] = data[section].pop(next(iter(data[section])))
+            with self.subTest(file=filename):
+                self.assertEqual(validate(path, data), [])
+
     def _corpus_baseline(self):
         entry = dict.fromkeys(schemas.CORPUS_TOTALS, 1)
         return {"corpus": "sample", "branches": {"release": 1}, "totals": entry,

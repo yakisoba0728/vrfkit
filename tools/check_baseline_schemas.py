@@ -74,6 +74,10 @@ def _object(path: Path, data: dict, key: str, problems: list[str]) -> dict:
     return {}
 
 
+def _replay_name(value) -> bool:
+    return isinstance(value, str) and value.lower().endswith(".vrf")
+
+
 def _nonnegative_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -84,7 +88,7 @@ def validate_bench_baseline(path: Path, data: dict) -> list[str]:
     timings = {"export"} | ({"export_checkpoints"} & set(data))
     _keys(path, data, {"replay"} | timings, problems)
     replay = data.get("replay")
-    if not isinstance(replay, str) or not replay.endswith(".vrf"):
+    if not _replay_name(replay):
         problems.append(f"{path.name}: replay must name a .vrf file")
     for key in sorted(timings):
         elapsed = data.get(key)
@@ -103,7 +107,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
     _keys(path, replays, set(BUILDS), problems)
     _keys(path, metrics, set(BUILDS), problems)
     for build, replay in replays.items():
-        if not isinstance(replay, str) or not replay.endswith(".vrf"):
+        if not _replay_name(replay):
             problems.append(f"{path.name}: replays.{build} must name a .vrf file")
     for build, values in metrics.items():
         if not isinstance(values, dict):
@@ -143,7 +147,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
 def validate_export_baseline(path: Path, data: dict) -> list[str]:
     problems: list[str] = []
     _keys(path, data, {"replay", "counters", "parquet"}, problems)
-    if not isinstance(data.get("replay"), str) or not data.get("replay", "").endswith(".vrf"):
+    if not _replay_name(data.get("replay")):
         problems.append(f"{path.name}: replay must name a .vrf file")
 
     checkpoint = path.name.startswith("checkpoint_")
@@ -191,7 +195,7 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
     if not per_file:
         problems.append(f"{path.name}: per_file must contain at least one replay")
     for name, entry in per_file.items():
-        if not isinstance(name, str) or not name.endswith(".vrf") or not isinstance(entry, dict):
+        if not _replay_name(name) or not isinstance(entry, dict):
             problems.append(f"{path.name}: invalid per_file entry {name!r}")
             continue
         _keys(path, entry, {"branch", "rate", *CORPUS_TOTALS}, problems)
