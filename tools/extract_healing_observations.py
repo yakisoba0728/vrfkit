@@ -442,8 +442,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
 
 
 def extract(export, *, array=list):
-    inputs = [export / n for n in INPUT_NAMES]
-    before = {p.name: sha(p) for p in inputs}
+    before = sections.input_hashes(export, INPUT_NAMES, sha)
     manifest = load_manifest(export)
     declared, outer_handle = declarations(manifest)
     bodies = load_player_bodies(export, manifest)
@@ -496,19 +495,18 @@ def extract(export, *, array=list):
             last_key = None
             last_selected_ordinal = o
     cp = array()
-    for o, r in iter_selected_fields(
-        export / "checkpoint_fields.parquet", False, CHECKPOINT_FIELD_COLS
-    ):
-        if outer_handle is None:
-            raise IntegrityError("observed heal row lacks its declaration")
-        record = sections.raw(r, o, "checkpoint")
-        try:
-            validate_row_schema(r, outer_handle)
-            record["schema_status"] = "matches_main_route"
-        except InputError as e:
-            record["schema_status"] = "foreign_or_invalid"
-            record["schema_error"] = str(e)
-        cp.append(record)
+    with sections.checkpoint_rows(export, manifest, iter_selected_fields, False, CHECKPOINT_FIELD_COLS) as rows:
+        for o, r in rows:
+            if outer_handle is None:
+                raise IntegrityError("observed heal row lacks its declaration")
+            record = sections.raw(r, o, "checkpoint")
+            try:
+                validate_row_schema(r, outer_handle)
+                record["schema_status"] = "matches_main_route"
+            except InputError as e:
+                record["schema_status"] = "foreign_or_invalid"
+                record["schema_error"] = str(e)
+            cp.append(record)
     section_declarations = sections.declarations(manifest, (ROUTE,)) if groups else None
     # Each ordinal identifies one main-stream row. Many heals repeat
     # the same evidence in their histories and current reference edges.
@@ -548,7 +546,7 @@ def extract(export, *, array=list):
         for s in x["amount"]["sections"]:
             by_section[s["changed_component_path"] or "<unresolved>"] += s["delta_life"]
             by_recipient[str(x["identity"]["actor_net_guid"])] += s["delta_life"]
-    after = {p.name: sha(p) for p in inputs}
+    after = sections.input_hashes(export, INPUT_NAMES, sha)
     if before != after:
         raise IntegrityError("input changed during extraction")
     return {

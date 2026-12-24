@@ -439,11 +439,10 @@ def actor_rows(path):
 
 
 def extract(export, *, array=list):
-    inputs = [export / n for n in INPUT_NAMES]
-    before = {p.name: sha(p) for p in inputs}
+    before = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
     timeline = build(raw, list(actor_rows(export / "actors.parquet")), array=array)
-    after = {p.name: sha(p) for p in inputs}
+    after = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     if before != after:
         raise ValueError("input changed during extraction")
     return {"schema_version": 2, "kind": "vrfkit_section_packet_timeline",

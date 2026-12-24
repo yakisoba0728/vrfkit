@@ -140,6 +140,31 @@ class Tests(TempDirTestCase):
         )
         return p
 
+    def set_quality(self, p, enabled):
+        data = manifest()
+        data["quality"] = {"checkpoints_enabled": enabled, "checkpoints": None}
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_default_export_without_checkpoint_table_matches_empty_table(self):
+        p = self.make()
+        self.set_quality(p, False)
+        expected = tool.extract(p)
+        (p / "checkpoint_fields.parquet").unlink()
+        document = tool.extract(p)
+        for key in ("input_sha256_before", "input_sha256_after"):
+            del expected["provenance"][key]["checkpoint_fields.parquet"]
+        expected["source_hashes"].pop("checkpoint_fields.parquet", None)
+        self.assertEqual(document, expected)
+        self.assertEqual(document["checkpoint_observations"], [])
+        self.assertEqual(document["counts"]["checkpoint_selected_rows"], 0)
+
+    def test_explicit_checkpoints_enabled_without_checkpoint_table_still_fails(self):
+        p = self.make()
+        self.set_quality(p, True)
+        (p / "checkpoint_fields.parquet").unlink()
+        with self.assertRaises((OSError, ValueError)):
+            tool.extract(p)
+
     def test_cli_orders_and_counts_main_and_checkpoint_rows_across_batches(self):
         rows = [dict(row, packet_id=packet) for packet in range(40, 0, -1) for row in fixture(1.5)]
         p = self.make(rows, checkpoint=rows[:27])

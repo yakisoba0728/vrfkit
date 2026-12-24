@@ -84,6 +84,13 @@ def as_tuples(rows):
     return [(ordinal, tuple(row[name] for name in tool.FIELDS)) for ordinal, row in rows]
 
 
+def write_actors(export):
+    pq.write_table(pa.table({
+        "actor_net_guid": [4], "channel_index": [3], "packet_id": [0],
+        "time_ms": [1], "event": ["open"], "class_path": ["Declared"],
+    }), export / "actors.parquet")
+
+
 class SectionObservationTests(support.TempDirTestCase):
     def export(self, rows, manifest, checkpoint=()):
         export = self.tmp()
@@ -108,10 +115,7 @@ class SectionObservationTests(support.TempDirTestCase):
         checkpoints = [(i, {**item, "checkpoint_index": 2, "checkpoint_id": "snapshot"})
                        for i, item in items]
         export = self.export(rows, manifest, checkpoints)
-        pq.write_table(pa.table({
-            "actor_net_guid": [4], "channel_index": [3], "packet_id": [0],
-            "time_ms": [1], "event": ["open"], "class_path": ["Declared"],
-        }), export / "actors.parquet")
+        write_actors(export)
         for module in (tool, section_timeline):
             with self.subTest(module=module.__name__):
                 output = export / "document.json"
@@ -127,6 +131,37 @@ class SectionObservationTests(support.TempDirTestCase):
                 self.assertEqual((code, error), (0, ""))
                 self.assertEqual(output.read_bytes(),
                                  (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode())
+
+    def test_default_export_without_checkpoint_table_matches_empty_table(self):
+        _, rows, manifest = fixture()
+        manifest["quality"] = {"checkpoints_enabled": False, "checkpoints": None}
+        export = self.export(rows, manifest)
+        write_actors(export)
+        expected = {module: module.extract(export) for module in (tool, section_timeline)}
+        (export / "checkpoint_fields.parquet").unlink()
+        for module, baseline in expected.items():
+            with self.subTest(module=module.__name__):
+                for key in ("input_sha256_before", "input_sha256_after"):
+                    del baseline["provenance"][key]["checkpoint_fields.parquet"]
+                document = module.extract(export)
+                self.assertEqual(document, baseline)
+                if module is tool:
+                    self.assertEqual(document["checkpoint_observations"], [])
+                    self.assertEqual(document["counts"]["checkpoint_selected_rows"], 0)
+                else:
+                    counts = document["provenance"]["raw_observation_counts"]
+                    self.assertEqual(counts["checkpoint_selected_rows"], 0)
+
+    def test_explicit_checkpoints_enabled_without_checkpoint_table_still_fails(self):
+        _, rows, manifest = fixture()
+        manifest["quality"] = {"checkpoints_enabled": True, "checkpoints": None}
+        export = self.export(rows, manifest)
+        write_actors(export)
+        (export / "checkpoint_fields.parquet").unlink()
+        for module in (tool, section_timeline):
+            with self.subTest(module=module.__name__):
+                with self.assertRaises((OSError, ValueError)):
+                    module.extract(export)
 
     def test_a_late_packet_revisit_or_null_cannot_split_a_coordinate(self):
         _, items, manifest = fixture()

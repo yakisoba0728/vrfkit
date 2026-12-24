@@ -8,7 +8,7 @@ pools, death, or player credit.
 from __future__ import annotations
 
 import collections, functools, itertools, math, re, struct
-from contextlib import closing
+from contextlib import closing, nullcontext
 from operator import itemgetter
 from pathlib import Path
 
@@ -122,6 +122,28 @@ def reference(r):
 
 def route_name(field):
     return (field or "").split(".", 1)[0]
+
+
+def input_hashes(export, names, digest):
+    """Cover exactly the tables present before and after each section read."""
+    hashes = {}
+    for name in names:
+        try:
+            hashes[name] = digest(export / name)
+        except FileNotFoundError:
+            # checkpoint_rows requires the file unless the manifest opts out.
+            if name != "checkpoint_fields.parquet":
+                raise
+    return hashes
+
+
+def checkpoint_rows(export, manifest, select, *args):
+    """Default Rust exports explicitly disable checkpoint tables."""
+    path = export / "checkpoint_fields.parquet"
+    quality = manifest.get("quality")
+    if isinstance(quality, dict) and quality.get("checkpoints_enabled") is False and not path.exists():
+        return nullcontext(())
+    return closing(select(path, *args))
 
 
 def selected_rows(path, columns, *, as_tuple=False):
@@ -440,8 +462,7 @@ def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
     observations. Library callers get lists. The CLI encodes them in batches
     as their counts become known.
     """
-    inputs = [export / n for n in INPUT_NAMES]
-    before = {p.name: sha(p) for p in inputs} if hash_inputs else None
+    before = input_hashes(export, INPUT_NAMES, sha) if hash_inputs else None
     manifest = load_manifest(export)
     decl = declarations(manifest)
     paths = load_net_guids(export, "path")
@@ -476,14 +497,14 @@ def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
             observations.append(obs)
     checkpoint = array()
     checkpoint_count = 0
-    with closing(selected_rows(export / "checkpoint_fields.parquet", CP_FIELDS)) as snapshots:
+    with checkpoint_rows(export, manifest, selected_rows, CP_FIELDS) as snapshots:
         for ordinal, record in snapshots:
             checkpoint_count += 1
             if not timeline_only:
                 row = raw(record, ordinal, "checkpoint")
                 row["state_interpretation"] = "checkpoint state-only row; not a main event"
                 checkpoint.append(row)
-    after = {p.name: sha(p) for p in inputs} if hash_inputs else None
+    after = input_hashes(export, INPUT_NAMES, sha) if hash_inputs else None
     if before != after: raise IntegrityError("input changed during extraction")
 
     counts = {"main_coordinate_groups": len(observations),

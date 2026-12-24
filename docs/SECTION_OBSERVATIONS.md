@@ -9,6 +9,11 @@ python tools/extract_healing_observations.py --export out/replay --out out/heali
 python tools/section_timeline.py --export out/replay --out out/timeline.json
 ```
 
+Default exports set `quality.checkpoints_enabled` to false and omit
+`checkpoint_fields.parquet`. The readers then report zero checkpoint
+rows and hash only the inputs present. An export made with
+`--checkpoints` must include the table, even when it has no rows.
+
 | Route | Array | Serialized amount |
 |---|---|---|
 | MulticastNotifyDamage_Point | LifeChangeEvents | DamageTaken |
