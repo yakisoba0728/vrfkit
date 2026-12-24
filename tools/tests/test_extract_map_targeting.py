@@ -86,7 +86,7 @@ class TargetingFixture(TempDirTestCase):
         pq.write_table(pa.table({
             "group": ["roundStarted"] * len(rounds), "time1": pa.array([t for t, _ in rounds], pa.uint32()),
             "word0": pa.array([n for _, n in rounds], pa.uint32())}), self.export / "events.parquet")
-        manifest = {"replay_build": "++Ares-Core+release-test",
+        manifest = {"replay_build": "++Ares-Core+release-test", "net_field_export_groups": [],
                     "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
                                  "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
                                 for p in (A, B)]}
@@ -392,6 +392,27 @@ class CasterTests(TargetingFixture):
                               single(3000, 15, P1))
         self.assertEqual(document["clicks"][0]["owner_net_guid"], A["pawn"])
         self.assertEqual(document["clicks"][0]["subject"], "subject-a")
+
+    def test_owner_at_the_physical_row_is_the_same_in_both_modes(self):
+        for late, expected in ((True, "subject-a"), (False, "subject-b")):
+            with self.subTest(late=late):
+                rows = [cursor(3000, 15, P1), single(3000, 15, P2)]
+                rows.insert(len(rows) if late else 0, owner(3000, 15, B["pawn"]))
+                export = self.write([*self.base_rows(), *rows])
+                # Recovery consults additional registries even without unresolved calls.
+                pq.write_table(pa.table({"actor_net_guid": [ABILITY], "class_path": [SMOKE],
+                                         "event": ["open"]}), export / "actors.parquet")
+                pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
+                                         "outer_net_guid": [ABILITY]}), export / "net_guids.parquet")
+                pq.write_table(pa.table({"group_path": pa.array([], pa.string()),
+                                         "declared_slots": pa.array([], pa.uint32())}),
+                               export / "checkpoint_export_groups.parquet")
+                plain = targeting.build(export)
+                recovered = targeting.build(export, recover_unresolved=True)
+                for key in ("clicks", "cursor_samples"):
+                    self.assertEqual([r["subject"] for r in plain[key]], [expected])
+                    self.assertEqual(plain[key], recovered[key])
+                    self.assertNotIn("_order", plain[key][0])
 
     def test_a_null_owner_write_is_counted_separately_and_sorts_beside_an_int_owner(self):
         document = self.build(owner(2500, 10, B["pawn"]), owner(2500, 10, None),

@@ -255,8 +255,7 @@ def build(export: Path, *, recover_unresolved=False, include_ordinals=False) -> 
     def place(record):
         path = actors.get(record["actor_net_guid"])
         packets, owners = histories.get(record["actor_net_guid"], ((), ()))
-        order = record["_order"] if recover_unresolved else math.inf
-        at = bisect.bisect_right(packets, (record["packet_id"], order)) - 1
+        at = bisect.bisect_right(packets, (record["packet_id"], record["_order"])) - 1
         owner = subject = None
         if at < 0:
             counts["records without an owner write"] += 1
