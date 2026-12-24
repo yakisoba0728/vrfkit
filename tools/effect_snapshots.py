@@ -26,6 +26,7 @@ INNER = {9: (("58", 68903861), ("Float", 400309560)), 13: (("58", 3075005098), (
 CORE = {"EffectID", "EffectType", "StartTimeStamp"}
 FULL = CORE | {"SourceID", "bLocalEffect", "bTransient", "WaitOnReplicationActor", "249", "Translation",
                "Scale3D", "Socket", "AllianceFilter"}
+SPARSE_FIRST = CORE | {"SourceID", "FloatValues", "ObjectValues", "AllianceFilter"}
 COORDINATES = (*effects.COORDINATES[:-1], "checkpoint_index", "checkpoint_id")
 
 
@@ -100,7 +101,11 @@ class Decoder:
     def _decode_item(self, index, members):
         checkpoint = self.scope is not None
         needed = CORE if checkpoint and index else FULL
-        if not needed <= members.keys():
+        # Eleven 13.04 checkpoints omit the first item's flags and transform.
+        # The tagged arrays are both present, including explicit empty arrays.
+        sparse = (checkpoint and index == 0 and self.build == effects.PREFIX + "13.04"
+                  and members.keys() == SPARSE_FIRST)
+        if not sparse and not needed <= members.keys():
             raise WireError("effect_state_missing")
         number = payload.scalar(members["EffectID"], "<q", "value_i64")
         sec = payload.scalar(members["StartTimeStamp"], "<f", "value_f64")

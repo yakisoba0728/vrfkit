@@ -161,6 +161,39 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 read(rows)
 
+    def test_first_item_can_have_only_seven_fields_in_13_04_checkpoints(self):
+        build = "++Ares-Core+release-13.04"
+        raw = item()
+        first = {h: raw[h] for h in (3, 4, 7, 9, 17, 33, 34)}
+        for empty in (9, 17):
+            record = first | {empty: array([])}
+            rows = group([record, item(ident=83)], cp=13)
+            observed, full = read(rows, build, cp=13)["items"]
+            self.assertEqual(observed["effect_id"], 82)
+            self.assertEqual(observed["source_id"], "DedicatedServerWorldSourceID")
+            self.assertEqual(observed["alliance_filter"], 3)
+            self.assertEqual(observed["start_time_stamp"], 17.25)
+            self.assertEqual(observed["floats"], {} if empty == 9 else {"FXC.Duration": 1.25})
+            self.assertEqual(observed["objects"], {} if empty == 17 else {"FXC.EffectContext": 20})
+            self.assertEqual(observed["transform"], {})
+            for name in ("local", "transient", "socket", "wait_on_actor_net_guid", "vectors"):
+                self.assertIsNone(observed[name])
+            self.assertFalse(full["local"])
+            self.assertEqual(full["first_row_ordinal"], 207)
+        for key in raw:
+            changed = first.copy()
+            if key in changed:
+                del changed[key]
+            else:
+                changed = dict(sorted((first | {key: raw[key]}).items()))
+            with self.subTest(handle=key), self.assertRaises(WireError):
+                read(group([changed], cp=13), build, cp=13)
+        for version in (BUILD, "++Ares-Core+release-13.05"):
+            with self.assertRaises(WireError):
+                read(group([first], cp=13), version, cp=13)
+        with self.assertRaises(WireError):
+            read(group([first]), build)
+
     def test_checkpoint_empty_vector_with_no_declared_pair(self):
         record = item() | {13: array([])}
         seq = group([record], cp=0)
