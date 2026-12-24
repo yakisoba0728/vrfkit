@@ -548,6 +548,10 @@ excess stops emission and increments `ArrayDecodeStats::truncations` once.
 The walker checks the remaining framing. A new walk starts with both
 budgets restored, including when reusing a `StructArrayDecoder`. Keep the
 raw parent and check `is_clean()` before treating the leaves as complete.
+The exporter publishes children of `MultiContents`, `LifeChangeEvents`
+and `LifeChangeBySection` only after a clean walk. A framing error
+leaves the raw parent intact. Walk counters include attempted leaves even
+when no children are published. Sparse updates keep their wire indices.
 
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage

@@ -281,6 +281,9 @@ pub struct DamageEvent {
     pub wall_penetration: Option<bool>,
     /// `Point` only.
     pub damaged_bone: Option<String>,
+    /// Changes projected from the supplied child rows. An empty list can
+    /// also mean the reader kept only a malformed array's raw parent.
+    /// Consult the array walk counters before assuming completeness.
     pub life_changes: Vec<LifeChange>,
 }
 

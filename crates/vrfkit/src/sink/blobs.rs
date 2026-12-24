@@ -1169,8 +1169,12 @@ impl ExportSink<'_> {
     /// labels the row: arrays are delta-replicated per element, so a re-send may
     /// carry only the changed slot, which arrival order would put in slot 0.
     fn emit_multi_contents(&mut self, raw: &[u8], bit_count: u32) {
-        let guids =
-            vrf_decode::decode_object_ref_array_with_stats(raw, bit_count, &mut self.stats.array);
+        let mut walk = ArrayDecodeStats::default();
+        let guids = vrf_decode::decode_object_ref_array_with_stats(raw, bit_count, &mut walk);
+        self.stats.array.merge_from(&walk);
+        if !walk.is_clean() {
+            return;
+        }
         for (index, guid) in &guids {
             self.emit_struct_sub_field(
                 |out| {
@@ -4315,6 +4319,52 @@ mod tests {
             leaf_rule(LEAF_RULES, effects, 30, 192, member, None, None),
             None
         );
+    }
+
+    #[test]
+    fn multi_contents_requires_its_array_terminator_and_keeps_sparse_index() {
+        let identity = ("/Script/ShooterGame.MultiItemSlot", "MultiContents", 0);
+        let mut missing = Vec::new();
+        for value in [1, 1, 3, 8, 5, 0] {
+            missing.int_packed(value);
+        }
+        let mut sparse = Vec::new();
+        for value in [3, 2, 3, 16, 5150, 0, 0] {
+            sparse.int_packed(value);
+        }
+        let run = |retain| {
+            let mut rig = array_rig(0, identity, &[]);
+            let mut sink = rig.sink();
+            sink.retain_rows = retain;
+            sink.set_current_group_path(Arc::from(identity.0));
+            // A bad walk must not suppress a later well-framed delta.
+            for bits in [&missing, &sparse] {
+                let raw = pack(bits);
+                let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
+                sink.on_field(0, bits.len() as u32, reader);
+            }
+            rig
+        };
+        let (rows, checked) = (run(true), run(false));
+        assert!(checked.records.fields.is_empty());
+        assert_eq!(checked.stats.counters(), rows.stats.counters());
+        let fields = rows.records.fields;
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].field_name.as_deref(), Some("MultiContents"));
+        assert_eq!(
+            fields[0].raw_bits.as_deref(),
+            Some(pack(&missing).as_slice())
+        );
+        assert_eq!(fields[1].field_name.as_deref(), Some("MultiContents[1]"));
+        assert_eq!(fields[1].value_i64(), Some(5150));
+        assert_eq!(
+            fields[2].raw_bits.as_deref(),
+            Some(pack(&sparse).as_slice())
+        );
+        assert_eq!(rows.stats.multi_contents_items_emitted, 1);
+        assert_eq!(rows.stats.array.implicit_terminations, 1);
+        assert_eq!(rows.stats.array.fields_emitted, 2, "attempted leaves");
+        assert_eq!(rows.stats.array.errors, 0);
     }
 
     #[test]

@@ -609,10 +609,14 @@ impl ExportSink<'_> {
         bit_count: u32,
     ) {
         self.with_array_decoders(|sink, arrays| {
-            let flattened =
-                arrays
-                    .outer
-                    .decode(raw, bit_count, Some(schema), &[], &mut sink.stats.array);
+            let mut walk = ArrayDecodeStats::default();
+            let flattened = arrays
+                .outer
+                .decode(raw, bit_count, Some(schema), &[], &mut walk);
+            sink.stats.array.merge_from(&walk);
+            if !walk.is_clean() {
+                return;
+            }
             for field in flattened {
                 let value = match life_change_member_type(&field.path) {
                     Some(ft) => super::blobs::decode_leaf_with_stats(
@@ -1296,23 +1300,50 @@ mod tests {
 
     #[test]
     fn temporary_death_array_malformed_windows_keep_raw_and_count_failures() {
-        let mut truncated = temporary_death_array(32);
-        truncated.truncate(truncated.len() - 20);
-        for array in [truncated, temporary_death_array(31)] {
-            let (records, stats) = parse_temporary_death(
+        let parse = |array: &BitWriter, retain| {
+            parse_array_parameter(
                 "++Ares-Core+release-13.10",
                 "MulticastReceivePlayerTemporaryDeathEvent_Point",
                 "LifeChangeEvents",
-                &array,
-            );
-            let parent = records.fields.last().unwrap();
-            assert_eq!(
-                parent.raw_bits.as_deref(),
-                Some(array.finish().0.as_slice())
-            );
-            assert_eq!(parent.bit_count, array.bit_len());
-            assert!(!stats.array.is_clean() || stats.array_leaf_decode_errors > 0);
-        }
+                array,
+                retain,
+            )
+        };
+
+        let mut truncated = temporary_death_array(32);
+        truncated.truncate(truncated.len() - 20);
+        let (rows, retained) = parse(&truncated, true);
+        let (empty, checked) = parse(&truncated, false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        assert_eq!(rows.fields.len(), 1, "only the raw parent");
+        let parent = &rows.fields[0];
+        assert_eq!(
+            parent.raw_bits.as_deref(),
+            Some(truncated.finish().0.as_slice())
+        );
+        assert_eq!(parent.bit_count, truncated.bit_len());
+        assert!(!retained.array.is_clean());
+        assert_eq!(retained.array.errors, 1);
+        assert_eq!(retained.array.fields_emitted, 3, "attempted leaves");
+        assert_eq!(retained.array_leaf_decode_errors, 0);
+
+        let bad = temporary_death_array(31);
+        let (rows, retained) = parse(&bad, true);
+        let (empty, checked) = parse(&bad, false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        assert_eq!(rows.fields.len(), 5, "four framed children and parent");
+        let parent = rows.fields.last().unwrap();
+        assert_eq!(parent.raw_bits.as_deref(), Some(bad.finish().0.as_slice()));
+        assert_eq!(parent.bit_count, bad.bit_len());
+        assert!(retained.array.is_clean());
+        assert_eq!(retained.array.fields_emitted, 4);
+        assert_eq!(retained.array_leaf_decode_errors, 1);
+        let failed = &rows.fields[1];
+        assert!(failed.value_f64().is_none());
+        assert_eq!(failed.bit_count, 31);
+        assert!(failed.raw_bits.is_some());
     }
 
     fn float_effect(value: f32) -> (Vec<u8>, u32) {
