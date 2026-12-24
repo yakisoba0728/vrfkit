@@ -283,9 +283,17 @@ class TimelineTests(TempDirTestCase):
     def test_actor_filter_preserves_ordinals_across_batches(self):
         folder = self.tmp()
         path = folder / "actors.parquet"
-        rows = [{**event(i, i, "other")[1], "class_path": "x"} for i in range(65538)]
-        rows[1]["event"] = "open"; rows[-1]["event"] = "close"
-        pq.write_table(pa.Table.from_pylist(rows), path)
+        count = 65538
+        kinds = ["other"] * count
+        kinds[1], kinds[-1] = "open", "close"
+        pq.write_table(pa.table({
+            "time_ms": pa.array(range(count), pa.int64()),
+            "packet_id": pa.array(range(count), pa.int64()),
+            "channel_index": pa.array([1] * count, pa.int64()),
+            "actor_net_guid": pa.array([1] * count, pa.int64()),
+            "event": kinds,
+            "class_path": ["x"] * count,
+        }), path)
         with retained_parquet_readers() as readers:
             actual = list(tool.actor_rows(path))
             self.assertTrue(readers)
@@ -440,20 +448,22 @@ class IndexedLifetimeTests(unittest.TestCase):
         checked = Counter()
         for rows in self.histories():
             history = tool._History(rows)
-            for time in range(-1, 12):
-                for actor, channel in ((1, 1), (4, 1), (1, 5)):
-                    coordinate = {"time_ms": time, "packet_id": time, "actor_net_guid": actor,
-                                  "channel_index": channel}
-                    for fast, slow in ((tool.active_at, _linear_active_at),
-                                       (tool.active_at_packet, _linear_active_at_packet)):
-                        try:
-                            expected = slow(rows, coordinate)
-                        except TypeError:
-                            continue  # a None clock past the replay point: the scan raised
-                        with self.subTest(rows=rows, coordinate=coordinate, fast=fast.__name__):
-                            self.assertEqual(fast(history, coordinate), expected)
-                            self.assertEqual(fast(rows, coordinate), expected)
-                        checked[expected[1]] += 1
+            with self.subTest(rows=rows):
+                for time in range(-1, 12):
+                    for actor, channel in ((1, 1), (4, 1), (1, 5)):
+                        coordinate = {"time_ms": time, "packet_id": time, "actor_net_guid": actor,
+                                      "channel_index": channel}
+                        for fast, slow in ((tool.active_at, _linear_active_at),
+                                           (tool.active_at_packet, _linear_active_at_packet)):
+                            try:
+                                expected = slow(rows, coordinate)
+                            except TypeError:
+                                continue  # a None clock past the replay point: the scan raised
+                            self.assertEqual(fast(history, coordinate), expected,
+                                             (fast.__name__, coordinate))
+                            self.assertEqual(fast(rows, coordinate), expected,
+                                             ("plain-list", fast.__name__, coordinate))
+                            checked[expected[1]] += 1
         # The sweep must reach every outcome, or equality proves nothing.
         for status in ("active", "no_active_actor", "active_identity_mismatch", "reopen_without_close",
                        "close_without_open", "close_identity_mismatch", "same_packet_boundary",
