@@ -8,6 +8,7 @@ component to distinguish the copies.
 ```text
 vrfkit export <replay.vrf> --out <export> --checkpoints --low-resource
 python tools/check_connection_status.py --export-dir <export>
+python tools/extract_connection_changes.py --export-dir <export> --out-dir <changes>
 ```
 
 The checker reads the original export. Its JSON contains only counts for
@@ -138,6 +139,69 @@ snapshot. No checkpoint supplies the starting state for another one.
   snapshots and matched 107,855 slots. Of the 162 differences, 159
   affected status and three affected AFK. This comparison uses future
   information and cannot establish when each change occurred.
+
+## Reconstruct changes without checkpoints
+
+`extract_connection_changes.py` uses only `manifest.json`, `fields.parquet`,
+`actors.parquet` and `net_guids.parquet`. A normal export is enough. Choose
+a new output directory outside that export.
+
+`changes.ndjson` records the set of distinct `(bIsAfk, ConnectionStatus)`
+pairs for each local PlayerState whenever that set changes. Read it in
+time order. For a query between records, use the last record for that
+PlayerState. Before the first record there is no observation.
+
+1. Apply sparse edits by actor and array index. For each owner actor,
+   take the last `Owner` and last array at or before the query time.
+   Break timestamp ties by physical row ordinal on each stream.
+2. Include all slots on that actor only while its last owner reference
+   is nonzero. Check the controller against the player identities and
+   team membership. A late owner can make an earlier array available.
+3. Combine the observations by PlayerState. Exclude the observer.
+   `consensus` means that at least one view exists and all views agree.
+   `conflict` preserves the distinct values without selecting one.
+   `missing` marks a return to no observed value. The last two leave
+   both scalar fields null. Only a change in the **set of pairs** emits
+   a record. Changing the number of identical copies alone emits none.
+
+Each element of `votes` is a view at the recorded time. It identifies the
+actor, controller and slot, with `owner_row_ordinal` and `array_row_ordinal`
+in the unfiltered `fields.parquet`. The latest array can omit a member.
+`subject_row_ordinal`, `afk_row_ordinal` and `status_row_ordinal` point to
+the original parent writes that last supplied each member. Of 280,702
+views in the report, 221,081 used at least one earlier member write.
+
+The report found 56,256 changes at 97,961 candidate times. Of these changes
+33,835 were unanimous and 22,421 had conflicting copies. No disappearance
+was observed. A disagreement that changes into a different disagreement
+stays in the same interval. Of 22,241 intervals, 13,503 reached agreement
+within 50 ms and 18,833 within one second. Five were still open at the end
+of the replay. Subtracting each start from `duration_ms` in `manifest.json`
+leaves 4 to 1,702 ms. Three held both codes 2 and 4 with AFK false.
+The other two held code 4 with both AFK values. Among the 22,236 resolved
+intervals, 5,033 returned to the preceding unanimous pair. The longest
+observed resolution took 47,359 ms.
+A majority rule or a fixed short timeout would hide these differences.
+
+### Check the prediction by player
+
+Sample the main history at each checkpoint using only writes at or before
+its time. Compare player values independently against the owner and base
+arrays of that checkpoint. The checker keeps the `predicted_owner_` and
+`predicted_base_` counts separate. These populations overlap.
+
+| Checkpoint reference | Checked | Exact | Two seconds earlier | Two seconds later | Next player instead |
+|---|---:|---:|---:|---:|---:|
+| Unanimous owner views | 199,800 | 199,800 | 188,770 | 199,119 | 197,611 |
+| Base player slots | 108,009 | 108,009 | 107,648 | 107,433 | 106,244 |
+
+All 1,115 nondefault owner comparisons and all 1,114 nondefault base
+comparisons agreed. The 162 differences left by the roster comparison
+above are all covered. In this subset 79 pairs differed from `(false, 4)`.
+Rotating the player by one manifest position matched 83 of 162, including
+none of those 79. The per-player prediction does not use the 600 ms
+lookahead. It leaves the original slot observations and their disagreements
+intact. Checkpoint agreement does not assign names to the four codes.
 
 ## Compare switches and AFK writes
 

@@ -29,8 +29,10 @@ all six array routes, including the extra player and observer slots.
 ## Remaining work
 
 - Seek independent labels for the four [connection codes](CONNECTIONS.md).
-  Inspect the 162 base slots that still differ from the prediction
-  after the roster comparison. Keep absent and null owners distinct.
+  The per-player history agrees on all 162 base slots that differed
+  after aligning roster indices. The five [open disagreements](CONNECTIONS.md#reconstruct-changes-without-checkpoints)
+  started in the last 1,702 ms. Keep omitted and null
+  owner references distinct.
 - Investigate the exceptions in the [item sequence comparison](INPUT_EVENTS.md#item-sequences).
   Of 330,090 non-null runs followed by the same item with trailer 0,
   324,247 have a matching intervening write. Test the remaining runs

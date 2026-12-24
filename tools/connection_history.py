@@ -10,7 +10,9 @@ from collections import Counter, defaultdict
 from operator import itemgetter
 
 import connection_children
+from connection_predictions import compare
 from connection_scope import ARRAY, BASE, JANUS, MEMBERS, OBSERVER, OWNER, PLAYER_STATE_GROUPS
+from connection_votes import Timeline
 from wire_bits import WireError
 
 SHIFT_MS = 2000
@@ -87,6 +89,8 @@ def _snapshot(counts, track, kind, time_ms, slots):
         aligned, future = track.align(time_ms, _roster(slots))
         counts["base_future_roster"] += future
         counts["base_aligned"] += _matches(slots, aligned)
+        return aligned
+    return ()
 
 
 class Views:
@@ -97,8 +101,13 @@ class Views:
         self.base = {}
         self.active = defaultdict(set)
         self.absent = defaultdict(set)
+        self.owner_time = None
 
-    def add(self, kind, role, slots, players):
+    def add(self, kind, role, slots, players, time_ms):
+        if role == "with_owner":
+            if self.owner_time is not None and self.owner_time != time_ms:
+                raise WireError("connection_owner_clock")
+            self.owner_time = time_ms
         for player, afk, status in slots:
             if player not in players:
                 continue
@@ -111,10 +120,13 @@ class Views:
             elif role == "without_owner":
                 self.absent[player].add((afk, status))
 
-    def count(self, counts):
+    def count(self, counts, timeline):
         for label, views in (("owner", self.active), ("absent", self.absent)):
             counts[label + "_players"] += len(views)
             counts[label + "_consensus"] += sum(len(states) == 1 for states in views.values())
+        if self.active:
+            unanimous = {p: next(iter(states)) for p, states in self.active.items() if len(states) == 1}
+            compare(counts, "owner", timeline, self.owner_time, unanimous, self.rotated, SHIFT_MS)
         for player, truth in self.base.items():
             other = self.rotated.get(player)
             agrees = self.active.get(player) == {truth}
@@ -148,6 +160,8 @@ class History:
     def __init__(self, teams):
         self.teams = teams
         self.tracks = defaultdict(Track)
+        self.timeline = Timeline()
+        self.origins = {}
         self.flags = {"base": [], "owner": []}
         self.first_full_ms = None
 
@@ -174,12 +188,21 @@ class History:
         views = Views(scope.players)
         counts = Counter(scopes=1, players=len(scope.players), observers=int(scope.observer is not None))
         owners, prior, pending = {}, {}, []
+        sources = defaultdict(dict)
         for ordinal, field in rows:
             group, name = field["group_path"], field["field_name"]
             actor, time_ms = field["actor_net_guid"], field["time_ms"]
             if name == "Owner" and group in (OWNER, *PLAYER_STATE_GROUPS):
                 target = owners if group == OWNER else prior
                 target[actor] = scope.reference(field)
+                if group == OWNER and not saved:
+                    controller = owners[actor]
+                    existing = tracks.get((group, actor))
+                    if controller:
+                        viewer = scope.controllers.get(controller)
+                        if viewer not in scope.players or (existing and viewer not in _roster(existing.at(time_ms))):
+                            raise WireError("connection_owner_change")
+                    self.timeline.owner(time_ms, ordinal, actor, controller)
             if name and name.startswith(ARRAY + "["):
                 pending.append((ordinal, field))
                 continue
@@ -204,12 +227,29 @@ class History:
             if kind == "owner":
                 role = self._owner(scope, counts, slots, owners.get(actor), prior)
                 counts[role] += 1
+                if not saved:
+                    self.timeline.array(time_ms, ordinal, actor, slots)
+                    # A parent may have changed just one member of one
+                    # slot. Keep the last explicit origin for each leaf.
+                    written = sources[actor]
+                    for edit in changes:
+                        for member in ("player", "afk", "status"):
+                            if edit[member] is not None:
+                                written[edit["index"], member] = ordinal
+                    self.origins[ordinal] = tuple(
+                        (written[i, "player"], written[i, "afk"], written[i, "status"])
+                        for i in range(capacity))
             elif not saved and self.first_full_ms is None and scope.players.keys() <= set(_roster(slots)):
                 self.first_full_ms = time_ms
                 counts["replaced_at_first_full"] += replaced
             if saved:
-                _snapshot(counts, self.tracks[key], kind, time_ms, slots)
-                views.add(kind, role, slots, scope.players)
+                aligned = _snapshot(counts, self.tracks[key], kind, time_ms, slots)
+                views.add(kind, role, slots, scope.players, time_ms)
+                if kind == "base":
+                    baseline = {p: (f, s) for p, f, s in aligned}
+                    misses = {p for p, f, s in slots if baseline.get(p) != (f, s)}
+                    expected = {p: (f, s) for p, f, s in slots if p in scope.players}
+                    compare(counts, "base", self.timeline, time_ms, expected, views.rotated, SHIFT_MS, misses)
             elif kind == "base" or role == "with_owner":
                 for edit in changes:
                     if edit["afk"] is True:
@@ -217,5 +257,5 @@ class History:
         if pending:
             raise WireError("connection_orphan")
         if saved:
-            views.count(counts)
+            views.count(counts, self.timeline)
         return counts

@@ -405,7 +405,10 @@ with its own field and be absent from the player roster. The
   Two on 13.04 include a separate observer. Verify these identities
   before accepting the extra slot. Keep all account values private.
   [Compare the copies](CONNECTIONS.md) by owner and team before
-  using a connection code or AFK observation.
+  using a connection code or AFK observation. The [per-player report](CONNECTIONS.md#reconstruct-changes-without-checkpoints)
+  preserves all conflicting copies and explicit member origins. Its
+  main-stream predictions matched 108,009 base and 199,800 owner
+  observations at checkpoint times.
 
 ### Round 2 data typing
 

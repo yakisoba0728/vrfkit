@@ -85,10 +85,8 @@ def _teams(export, scope, rows):
     return teams
 
 
-def check(export):
-    manifest = strict_json_loads((export / "manifest.json").read_bytes())
-    build, players = manifest["replay_build"], roster(manifest["players"])
-    declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM))
+def main_history(export, build, players, declared):
+    """Fold only the original main stream. Checkpoint reads happen separately."""
     main = list(_rows(export, build, False))
     actors = _actors(export, False)
     if None not in actors:
@@ -96,6 +94,14 @@ def check(export):
     scope = Scope(build, None, declared, actors[None], players, (r for _, r in main))
     history = History(_teams(export, scope, main))
     counts = history.read(scope, main)
+    return scope, history, counts
+
+
+def check(export):
+    manifest = strict_json_loads((export / "manifest.json").read_bytes())
+    build, players = manifest["replay_build"], roster(manifest["players"])
+    declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM))
+    scope, history, counts = main_history(export, build, players, declared)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
     evidence = connection_events.summarize(events.to_pylist(), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
