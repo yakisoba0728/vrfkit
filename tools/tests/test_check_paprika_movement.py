@@ -5,7 +5,8 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import CONSOLE_CASES, TempDirTestCase, dictionary_columns, read_parquet, run_cli
+from support import (CONSOLE_CASES, TempDirTestCase, dictionary_columns, read_parquet,
+                     replace_column_value, run_cli)
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 import check_paprika_movement as check
 
@@ -159,6 +160,15 @@ class AnchorTests(TempDirTestCase):
                                                    dictionary=dictionary,
                                                    row_group_size=row_group_size), *args)
                 self.assertEqual(got, expected)
+
+    def test_matching_length_string_raw_bits_is_a_controlled_rejection(self):
+        rows = [movement(E, 100, 50, (1000, -2000, 350), (3500, 0, 0))]
+        root = export(self.tmp(), rows)
+        replace_column_value(root / "fields.parquet", "raw_bits", "a" * len(rows[0]["raw_bits"]))
+        status, out, err = run_cli(check.main, root)
+        self.assertEqual((status, err), (1, ""))
+        doc = json.loads(out)
+        self.assertEqual((doc["rejected"], doc["classes"][E]["rows"]), (1, 1))
 
     def test_missing_root_escapes_on_a_restricted_console(self):
         root = self.tmp()

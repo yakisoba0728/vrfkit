@@ -2,7 +2,7 @@
 import json
 import math
 
-from support import CONSOLE_CASES, TempDirTestCase, run_cli, write_rows
+from support import CONSOLE_CASES, TempDirTestCase, replace_column_value, run_cli, write_rows
 from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row
 import check_spawn_rotations as check
 
@@ -153,6 +153,18 @@ class RotationTests(TempDirTestCase):
         self.assertEqual(self.check([actor], [before], "--compare-typed")[0], 1)
         self.assertEqual(self.check([actor], [dict(field, value_str=sample(SHORT)[1]["value_str"])],
                                     "--compare-typed")[0], 1)
+
+    def test_matching_length_string_raw_bits_is_a_controlled_rejection(self):
+        actor, field = sample()
+        root = self.tmp()
+        (root / "manifest.json").write_text("{}", encoding="utf-8")
+        write_rows(root / "actors.parquet", [actor])
+        write_rows(root / "fields.parquet", [field], FIELD_SCHEMA)
+        replace_column_value(root / "fields.parquet", "raw_bits", "a" * len(field["raw_bits"]))
+        code, out, err = run_cli(check.main, root)
+        self.assertEqual((code, err), (1, ""))
+        doc = json.loads(out)
+        self.assertEqual((doc["rows"], doc["rejected"]), (1, 1))
 
     def test_missing_root_escapes_on_a_restricted_console(self):
         root = self.tmp()

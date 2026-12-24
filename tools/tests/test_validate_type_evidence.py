@@ -631,6 +631,19 @@ class DecodeExactTests(TempDirTestCase):
         unscoped = validate(directory, [{"group": "g", "field": "B", "type": "Byte"}])
         self.assertEqual(unscoped["failure_count"], 1)
 
+    def test_non_buffer_raw_bits_are_value_errors_and_buffers_still_decode(self):
+        raw = struct.pack("<i", 5)
+        for bad, bits, type_name in (
+                ("a" * len(raw), 32, "Int32"), ([5], 8, "EnumByte"),
+                ([5, 0, 0, 0], 32, "Int32"), ((5,), 8, "EnumByte"), (5, 8, "EnumByte")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_exact(bad, bits, type_name)
+        for good in (raw, bytearray(raw), memoryview(raw)):
+            self.assertEqual(decode_exact(good, 32, "Int32"), 5)
+        for width in (None, 32.0, "32"):
+            with self.subTest(width=width), self.assertRaises(ValueError):
+                decode_exact(raw, width, "Int32")
+
     def test_primitive_widths_and_values(self):
         self.assertIs(decode_exact(b"\x01", 1, "Bool"), True)
         self.assertEqual(decode_exact(b"\xff", 8, "Byte"), 255)

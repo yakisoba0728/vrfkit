@@ -71,11 +71,17 @@ class Bits(wire_bits.Bits):
     PACKED_UNTERMINATED = "runaway IntPacked"
 
     def __init__(self, raw: bytes, bit_count: int):
+        if not isinstance(raw, bytes):
+            if not isinstance(raw, (bytearray, memoryview)):
+                raise ValueError("expected binary raw_bits")
+            raw = bytes(raw)
+        if type(bit_count) is not int or bit_count < 0:
+            raise ValueError("expected a non-negative integer bit_count")
         if len(raw) != (bit_count + 7) // 8:
             raise ValueError(f"raw_bits holds {len(raw)} bytes, bit_count {bit_count} needs {(bit_count + 7) // 8}")
         if int.from_bytes(raw, "little") >> bit_count:
             raise ValueError("nonzero padding above bit_count")
-        super().__init__(bytes(raw), bit_count)
+        super().__init__(raw, bit_count)
 
     def bits(self, count: int) -> int:
         """`read` without its 64-bit cap: a member of any width is read whole."""
@@ -348,13 +354,13 @@ TYPED_COLUMNS = {name: spec[-1] for table in (FIXED, BIT_LEVEL_TYPES) for name, 
 
 def decode_exact(raw: bytes | None, bit_count: int, type_name: str):
     """Decode one value while requiring the declared payload width."""
-    raw = raw or b""  # a zero-bit payload is exported as null
-    reader = Bits(raw, bit_count)
+    # A zero-bit payload is exported as null.
+    reader = Bits(b"" if raw is None else raw, bit_count)
     if type_name in FIXED:
         width, fmt, _column = FIXED[type_name]
         if bit_count != width:
             raise ValueError(f"{type_name} is not {width} bits")
-        value = struct.unpack(fmt, raw)
+        value = struct.unpack(fmt, reader.raw)
         if not all(map(math.isfinite, value)):
             raise ValueError(f"{type_name} is non-finite")
         return value if len(value) > 1 else value[0]
