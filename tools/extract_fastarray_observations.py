@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
 from wire_bits import Bits as _Bits, WireError, fastarray_header, rows_at, text, text_mask
 
 SCHEMA_VERSION = 2
@@ -200,7 +200,10 @@ def tally(counts: Counter, prefix: str, record: dict) -> None:
 
 def extract(export_dir: Path, out_dir: Path) -> dict:
     def write(stage: Path) -> dict:
-        build = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))["replay_build"]
+        manifest = strict_json_loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("replay_build"), str):
+            raise ValueError("manifest must declare a replay_build string")
+        build = manifest["replay_build"]
         counts, reasons = empty_counts(), Counter()
         output = stage / "observations.ndjson"
         with output.open("w", encoding="utf-8", newline="\n") as handle:
@@ -214,7 +217,7 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
                     tally(counts, f"{record['route']}.{stream}.", record)
                     if record["structure"] is None:
                         reasons[record["status"]] += 1
-                    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+                    write_line(handle, record)
                 counts[f"unselected_route_name.{stream}.rows"] += unselected[0]
         return {"schema_version": SCHEMA_VERSION, "replay_build": build,
                 "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}

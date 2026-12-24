@@ -76,6 +76,18 @@ def run(source, out):
 
 
 class FastArrayTests(TempDirTestCase):
+    def test_invalid_build_cannot_publish_a_receipt_even_without_observations(self):
+        root = self.tmp()
+        source = write_export(root, "unused")
+        cases = ('[]', '{"replay_build":[]}', '{"replay_build":NaN}',
+                 '{"replay_build":"bad","replay_build":"also bad"}')
+        for index, invalid in enumerate(cases):
+            with self.subTest(invalid=invalid):
+                (source / "manifest.json").write_text(invalid, encoding="utf-8")
+                out = root / f"result-{index}"
+                self.assertEqual(run(source, out), (1, ""))
+                self.assertFalse(out.exists())
+
     def test_changed_fields_and_deleted_ids_exact_raw_offsets(self):
         raw, count = payload([1, -3], [(5, [(0, b"\x96\xab"), (18, b""), (130, b"\xfe")])])
         result = fast.decode(raw, count)
