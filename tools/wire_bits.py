@@ -583,13 +583,18 @@ class CheckpointGroup:
     fields: list = field(default_factory=list)
 
 
+def pack_u32_keys(scope, ordinal):
+    """Pair two u32 Arrow columns in one u64 key. A null part gives a null key."""
+    return pc.add(pc.multiply(scope, pa.scalar(1 << 32, pa.uint64())), ordinal)
+
+
 def _checkpoint_join_keys(table, keys):
     """Pack the two checked u32s, keeping the path index as an independent witness."""
     scope = _checkpoint_coordinate(table, keys[0])
     ordinal = _checkpoint_coordinate(table, keys[1])
     if len(keys) == 3:
         _checkpoint_coordinate(table, keys[2])
-    return pc.add(pc.multiply(scope, pa.scalar(1 << 32, pa.uint64())), ordinal)
+    return pack_u32_keys(scope, ordinal)
 
 
 def _selected_checkpoint_groups(groups, keys, select, slots):

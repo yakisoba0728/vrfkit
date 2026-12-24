@@ -472,14 +472,12 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
         if nulls:
             raise TableError(f"{source}: null checkpoint declaration key(s) {', '.join(nulls)}; "
                              f"the export schema writes them as non-null u32")
-    if groups.num_rows != groups.group_by(keys, use_threads=False).aggregate([]).num_rows:
-        # Two groups under one (checkpoint, ordinal): which one a field
-        # belongs to is ambiguous, and guessing would type it against either.
-        raise TableError(f"{groups_pq}: a (checkpoint_index, ordinal) key names more than one group")
     try:
-        joined = fields.join(groups, keys=keys, join_type="left outer", use_threads=False)
+        joined, _ = export_scan.join_checkpoint_declarations(groups, fields)
     except pa.ArrowException as exc:
         raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: {exc}") from exc
+    except ValueError as exc:
+        raise TableError(f"{groups_pq}: {exc}") from exc
     orphans = joined["group_path"].null_count
     keys = ["group_path", "rendered_name", "handle", "compatible_checksum"]
     unique = joined.filter(pc.is_valid(joined["group_path"])).group_by(keys).aggregate([])

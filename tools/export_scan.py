@@ -118,8 +118,8 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     """`(groups, fields)` Arrow tables of the two checkpoint declaration files,
     with the group's `ordinal` renamed `group_ordinal` so both join on
     `CHECKPOINT_KEYS`. `path_index` also reads each side's `path_name_index`
-    (the group's as `group_path_index`). Each checker keeps its own join and
-    its own reading of what an unmatched field means."""
+    (the group's as `group_path_index`). Each checker decides what an
+    unmatched field means."""
     import pyarrow as pa
     from wire_bits import read_parquet
 
@@ -140,6 +140,38 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
         *CHECKPOINT_KEYS, *(["path_name_index"] if path_index else []),
         "handle", "compatible_checksum", "rendered_name"])
     return plain(groups), plain(fields)
+
+
+def join_checkpoint_declarations(groups, fields, *, allow_repeated=False):
+    """Left-join each field to its declaring group and count repeated group keys.
+
+    Normal exports have unique u32 pairs. Keep the general join for wider
+    fixtures, null group coordinates (packing would collapse distinct pairs)
+    and ambiguous groups when the caller needs every matching row.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from wire_bits import pack_u32_keys
+
+    keys = CHECKPOINT_KEYS
+    packed = None
+    if (all(t[k].type == pa.uint32() for t in (groups, fields) for k in keys)
+            and not any(groups[k].null_count for k in keys)):
+        packed = pack_u32_keys(groups[keys[0]], groups[keys[1]])
+        repeated = groups.num_rows - len(pc.unique(packed))
+    else:
+        repeated = groups.num_rows - groups.group_by(keys, use_threads=False).aggregate([]).num_rows
+    if repeated and not allow_repeated:
+        raise ValueError("a (checkpoint_index, ordinal) key names more than one group")
+    if packed is None or repeated:
+        return fields.join(groups, keys, join_type="left outer", use_threads=False), repeated
+
+    pairs = pack_u32_keys(fields[keys[0]], fields[keys[1]])
+    indices = pc.index_in(pairs, value_set=packed.combine_chunks(), skip_nulls=True)
+    for name in groups.column_names:
+        if name not in keys:
+            fields = fields.append_column(name, pc.take(groups[name], indices))
+    return fields, repeated
 
 
 def manifest_groups(manifest: dict) -> list:

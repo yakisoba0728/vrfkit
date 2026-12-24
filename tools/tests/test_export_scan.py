@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 
 from support import REPO, TempDirTestCase
+import check_checksum_types as cct
+import check_entry_survival as guard
 import export_scan
+from test_check_entry_survival import write_export
 
 PUBLISH_RS = REPO / "crates" / "vrfkit" / "src" / "driver" / "publish.rs"
 
@@ -125,3 +128,48 @@ class CheckpointDeclarationTests(TempDirTestCase):
         self.assertEqual(export_scan.manifest_groups({}), [])
         self.assertEqual(export_scan.manifest_groups({"net_field_export_groups": None}), [])
         self.assertEqual(export_scan.manifest_groups({"net_field_export_groups": [1]}), [1])
+
+
+class CheckpointCallerJoinTests(TempDirTestCase):
+    def checkpoint_export(self, groups, fields):
+        d = self.tmp() / "e"
+        write_export(d, "13.01", {}, checkpoint=(groups, fields))
+        return d
+
+    def test_path_index_is_a_survival_witness_but_not_a_checksum_join_key(self):
+        high = (1 << 32) - 1
+        d = self.checkpoint_export(
+            [(0, high, high, "/A"), (high, 0, 0, "/B"), (high, high, high, "/C"),
+             (0, 0, None, "/D")],
+            [(0, high, high, 1, 10, "X"), (high, 0, 0, 2, 20, "Y"),
+             (high, high, high, 3, high, "Z"), (0, 0, None, 4, 40, "BothNull"),
+             (high, 0, 9, 5, 50, "Mismatch"), (high, 0, None, 6, 60, "HalfNull"),
+             (0, high, high, 1, 10, "X"), (1, 0, 0, 7, 70, "Orphan")])
+        stats = guard.LoadStats()
+        replay = guard.load_export(d, stats)
+        self.assertEqual(replay.fields, {
+            ("/A", "X", 10, 1), ("/B", "Y", 20, 2), ("/C", "Z", high, 3),
+            ("/D", "BothNull", 40, 4)})
+        self.assertEqual((stats.orphan_checkpoint_fields, stats.path_index_mismatches,
+                          stats.repeated_checkpoint_groups), (1, 2, 0))
+        count, orphans, unique = cct.checkpoint_declarations(
+            d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet")
+        self.assertEqual((count, orphans), (8, 1))
+        self.assertCountEqual(unique, [
+            ("/A", "X", 1, 10), ("/B", "Y", 2, 20), ("/C", "Z", 3, high),
+            ("/D", "BothNull", 4, 40), ("/B", "Mismatch", 5, 50), ("/B", "HalfNull", 6, 60)])
+
+    def test_survival_counts_every_match_on_a_repeated_key(self):
+        d = self.checkpoint_export(
+            [(0, 0, 5, "/A"), (0, 0, 6, "/B")], [(0, 0, 5, 1, 10, "X")])
+        stats = guard.LoadStats()
+        self.assertEqual(guard.load_export(d, stats).fields, {("/A", "X", 10, 1)})
+        self.assertEqual((stats.orphan_checkpoint_fields, stats.path_index_mismatches,
+                          stats.repeated_checkpoint_groups), (0, 1, 1))
+
+    def test_null_keys_never_match_and_distinct_null_pairs_do_not_collide(self):
+        for groups in ([(0, 0, 1, "/A")], [(None, 0, 1, "/A"), (None, 1, 1, "/B")]):
+            d = self.checkpoint_export(groups, [(None, 0, 1, 1, 10, "X")])
+            stats = guard.LoadStats()
+            self.assertEqual(guard.load_export(d, stats).fields, set())
+            self.assertEqual((stats.orphan_checkpoint_fields, stats.repeated_checkpoint_groups), (1, 0))

@@ -88,7 +88,8 @@ from pathlib import Path
 import overlay_mirror as mirror
 from atomic_io import atomic_write_text, export_inputs, load_manifest, refuse_input_path
 from check_component_remaps import remap_entries, table_source, unparsed_entries
-from export_scan import CHECKPOINT_KEYS, child_exports, declaration_groups, read_checkpoint_declarations
+from export_scan import (child_exports, declaration_groups, join_checkpoint_declarations,
+                         read_checkpoint_declarations)
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -492,20 +493,23 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
         import pyarrow.compute as pc
 
         stats.exports_with_checkpoints += 1
-        keys = CHECKPOINT_KEYS
         gt, ft = read_checkpoint_declarations(group_file, field_file, path_index=True)
         groups.update(map(_intern, pc.unique(gt["group_path"]).to_pylist()))
         stats.checkpoint_groups += gt.num_rows
-        stats.repeated_checkpoint_groups += gt.num_rows - gt.group_by(keys).aggregate([]).num_rows
-        joined = ft.join(gt.append_column("declared", pa.repeat(True, gt.num_rows)), keys)
+        joined, repeated = join_checkpoint_declarations(
+            gt.append_column("declared", pa.repeat(True, gt.num_rows)), ft, allow_repeated=True)
+        stats.repeated_checkpoint_groups += repeated
         declared = pc.is_valid(joined["declared"])
         mine, theirs = joined["path_name_index"], joined["group_path_index"]
         same = pc.or_(pc.fill_null(pc.equal(mine, theirs), False),
                       pc.and_(pc.is_null(mine), pc.is_null(theirs)))
-        stats.orphan_checkpoint_fields += joined.num_rows - pc.count(joined["declared"]).as_py()
-        stats.path_index_mismatches += joined.filter(pc.and_(declared, pc.invert(same))).num_rows
-        unique = joined.filter(pc.and_(declared, same)).group_by(
-            ["group_path", "rendered_name", "compatible_checksum", "handle"]).aggregate([])
+        stats.orphan_checkpoint_fields += joined["declared"].null_count
+        mismatches = pc.sum(pc.and_(declared, pc.invert(same))).as_py() or 0
+        stats.path_index_mismatches += mismatches
+        if joined["declared"].null_count or mismatches:
+            joined = joined.filter(pc.and_(declared, same))
+        identity = ["group_path", "rendered_name", "compatible_checksum", "handle"]
+        unique = joined.group_by(identity, use_threads=False).aggregate([])
         fields.update(zip(map(_intern, unique["group_path"].to_pylist()),
                           map(_intern, unique["rendered_name"].to_pylist()),
                           unique["compatible_checksum"].to_pylist(), unique["handle"].to_pylist()))
