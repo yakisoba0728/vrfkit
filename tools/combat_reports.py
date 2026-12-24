@@ -111,11 +111,12 @@ def grouped(source, parent="Rounds"):
 
 
 def _subject(row):
-    raw = row["raw_bits"]
-    if (row["bit_count"] != 328 or raw[:4] != b"%\0\0\0" or raw[-1] != 0
-            or not SHAPE.fullmatch(raw[4:-1]) or raw[4:-1].decode("ascii") != row["value_str"]):
+    raw, subject = row.get("raw_bits"), row.get("value_str")
+    if (row.get("bit_count") != 328 or not isinstance(raw, bytes) or len(raw) != 41
+            or raw[:4] != b"%\0\0\0" or raw[-1] != 0
+            or not SHAPE.fullmatch(raw[4:-1]) or raw[4:-1].decode("ascii") != subject):
         raise WireError("report_subject")
-    return row["value_str"]
+    return subject
 
 
 def _typed(row, key):
@@ -194,7 +195,8 @@ class Decoder:
                     raise WireError("report_missing_child")
                 i, row = pair
                 if (row["handle"] != h or row["field_name"] != path or row["compatible_checksum"] is not None
-                        or row["bit_count"] != bits or row["raw_bits"] != data):
+                        or row["bit_count"] != bits or not isinstance(row.get("raw_bits"), bytes)
+                        or row["raw_bits"] != data):
                     raise WireError("report_child")
                 value = Write(i, _value(name, row, i, self.resolve))
             items.setdefault(index, {})[key] = value
