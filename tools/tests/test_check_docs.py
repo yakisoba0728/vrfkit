@@ -3,12 +3,16 @@ its detection logic must not rot into something that passes everything."""
 import ast
 import inspect
 import json
+import os
 import re
+import select
+import signal
 import sys
 import textwrap
 import unittest
-from unittest.mock import Mock, patch
-from subprocess import CompletedProcess, TimeoutExpired
+from contextlib import ExitStack, suppress
+from unittest.mock import MagicMock, Mock, patch
+from subprocess import TimeoutExpired
 
 from support import TempDirTestCase, run_cli
 import check_docs as guard
@@ -261,30 +265,21 @@ class AnchorTests(TempDirTestCase):
         self.assertIn("does not exist", problems[2])
 
     def test_a_scan_that_read_nothing_is_reported_not_passed(self):
-        import subprocess as sp
-        empty = sp.CompletedProcess([], 0, stdout="", stderr="")
         with patch.object(guard, "link_checked_docs", return_value=[]), \
-                patch.object(guard.subprocess, "run", return_value=empty):
+                patch.object(guard, "_run", return_value=(0, "")):
             problems = guard.anchor_problems()
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all("read no" in p for p in problems), problems)
 
     def test_source_listing_failure_cannot_pass_the_anchor_check(self):
-        for error in (OSError("git missing"), TimeoutExpired(["git"], 120, stderr=b"stalled")):
-            with self.subTest(error=error), patch.object(guard, "link_checked_docs", return_value=[]), \
-                    patch.object(guard.subprocess, "run", side_effect=error):
+        for result in ((127, "could not run git: git missing"),
+                       (124, "git timed out after 120s\nstalled")):
+            with self.subTest(result=result), patch.object(guard, "link_checked_docs", return_value=[]), \
+                    patch.object(guard, "_run", return_value=result):
                 self.assertIn("went unchecked", " ".join(guard.anchor_problems()))
 
     def test_an_unlistable_source_tree_is_reported_not_passed(self):
-        import subprocess as sp
-        real = guard.subprocess.run
-
-        def failing(cmd, *a, **kw):
-            if cmd[:2] == ["git", "-C"]:
-                return sp.CompletedProcess(cmd, 128, stdout="", stderr="fatal")
-            return real(cmd, *a, **kw)
-
-        with patch.object(guard.subprocess, "run", side_effect=failing):
+        with patch.object(guard, "_run", return_value=(128, "fatal")):
             problems = guard.anchor_problems()
         self.assertTrue(any("went unchecked" in p for p in problems), problems)
 
@@ -309,19 +304,19 @@ class AnchorProblemTests(unittest.TestCase):
                 else:
                     path.write_text(content, encoding="utf-8")
             if run is None:
-                def run(cmd, *a, **kw):
-                    return CompletedProcess(cmd, 0, stdout=listing, stderr="")
+                def run(cmd, timeout, *, stdout_only=False, **_):
+                    return 0, listing
             with patch.object(guard, "REPO", root), \
                     patch.object(guard, "link_checked_docs", return_value=[source_doc]), \
-                    patch.object(guard.subprocess, "run", side_effect=run):
+                    patch.object(guard, "_run", side_effect=run):
                 return guard.anchor_problems()
 
     def test_unicode_tracked_path_is_scanned_without_git_quoting(self):
         source = "src/\uac00\ub098.py"
 
-        def run(cmd, *args, **kwargs):
+        def run(cmd, timeout, *, stdout_only=False, **_):
             self.assertIn("-z", cmd)
-            return CompletedProcess(cmd, 0, stdout=source + "\0", stderr="")
+            return 0, source + "\0"
 
         problems = self.scan({source: "# docs/TARGET" ".md#name-intern\n"}, run=run)
         self.assertTrue(any("#name-intern" in p for p in problems), problems)
@@ -344,11 +339,17 @@ class AnchorProblemTests(unittest.TestCase):
         self.assertIn("could not read", problems[0])
 
     def test_an_unexpected_subprocess_failure_is_reported(self):
-        import subprocess
-        def run(cmd, *a, **kw):
-            raise subprocess.SubprocessError("broken pipe")
+        def run(cmd, timeout, *, stdout_only=False, **_):
+            raise guard.subprocess.SubprocessError("broken pipe")
         problems = self.scan({}, run=run)
         self.assertTrue(any("went unchecked" in p for p in problems), problems)
+
+    def test_a_listing_failure_diagnostic_keeps_only_its_first_120_characters(self):
+        problems = self.scan(
+            {}, run=lambda cmd, *a, **kw: (128, "x" * 200))
+        message = " ".join(problems)
+        self.assertIn("x" * 120, message)
+        self.assertNotIn("x" * 121, message)
 
 
 class Utf8BomTests(TempDirTestCase):
@@ -432,13 +433,11 @@ class SuiteMeasurementTests(unittest.TestCase):
     MODULES = ["test_a.py", "test_b.py"]
 
     def measure(self, rust=None, python=None, rust_exit=0, python_exit=0):
-        def run(cmd, *a, **kw):
+        def run(cmd, timeout, *, stdout_only=False, **_):
             if cmd[0] == "cargo":
-                return CompletedProcess(cmd, rust_exit, stdout=self.RUST if rust is None else rust,
-                                        stderr="")
-            return CompletedProcess(cmd, python_exit, stdout="",
-                                    stderr=self.PYTHON if python is None else python)
-        with patch.object(guard.subprocess, "run", side_effect=run) as mock:
+                return rust_exit, self.RUST if rust is None else rust
+            return python_exit, self.PYTHON if python is None else python
+        with patch.object(guard, "_run", side_effect=run) as mock:
             result = guard.measure_tests(self.MODULES)
         return result, [c.args[0] for c in mock.call_args_list]
 
@@ -469,17 +468,22 @@ class SuiteMeasurementTests(unittest.TestCase):
     def test_unrelated_passing_text_is_not_a_rust_suite_summary(self):
         self.assertTrue(self.measure(rust="an example says 999 passed\n")[0][2])
 
-    def test_subprocess_error_or_timeout_fails_the_check_with_its_diagnostic(self):
+    def test_run_error_or_timeout_fails_the_check_with_its_diagnostic(self):
         cases = (
-            (TimeoutExpired(["cargo"], 1, output=b"partial output"), "partial output"),
-            (OSError("cargo missing"), "cargo missing"),
+            ((124, "cargo timed out after 1s\npartial output"), "partial output"),
+            ((127, "could not run cargo: cargo missing"), "cargo missing"),
         )
-        for error, diagnostic in cases:
-            with self.subTest(error=type(error).__name__), \
-                    patch.object(guard.subprocess, "run", side_effect=error):
+        for outcome, diagnostic in cases:
+            with self.subTest(outcome=outcome), \
+                    patch.object(guard, "_run", return_value=outcome):
                 result = guard.measure_tests(self.MODULES)
                 self.assertTrue(result[2], result)
                 self.assertIn(diagnostic, " ".join(result[2]))
+
+    def test_a_failed_run_diagnostic_keeps_only_its_last_4000_characters(self):
+        result, _ = self.measure(rust_exit=1, rust="x" * 5000 + "tail")
+        self.assertTrue(result[2][0].endswith("x" * 3996 + "tail"), result[2])
+        self.assertNotIn("x" * 3997, result[2][0])
 
     def test_job_limit_includes_cargo_and_defaults_for_invalid_values(self):
         pool = guard.ThreadPoolExecutor
@@ -495,16 +499,170 @@ class SuiteMeasurementTests(unittest.TestCase):
 
 class SubprocessDecodingTests(unittest.TestCase):
     def test_python_child_output_is_utf8_even_under_cp1252(self):
-        with patch.dict("os.environ", {"PYTHONIOENCODING": "cp1252"}):
-            code, output = guard._run(
-                [sys.executable, "-c", "import sys; print('\\u2014', file=sys.stderr)"], 60)
-        self.assertEqual((code, output), (0, "\u2014\n"))
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), \
+                    patch.dict("os.environ", {"PYTHONIOENCODING": "cp1252"}):
+                code, output = guard._run(
+                    [sys.executable, "-c",
+                     f"import sys; print('\\u2014', file=sys.{stream})"], 60)
+                self.assertEqual((code, output), (0, "\u2014\n"))
 
     def test_invalid_utf8_child_output_is_reported_not_replaced(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                code, output = guard._run(
+                    [sys.executable, "-c",
+                     f"import sys; sys.{stream}.buffer.write(b'\\xff')"], 60)
+                self.assertEqual(code, 126, output)
+                self.assertIn("could not decode", output)
+                self.assertIn("UTF-8", output)
+
+    def test_stdout_only_keeps_only_stdout_on_success_and_combined_on_failure(self):
+        child = ("import sys; sys.stdout.write('out\\n'); sys.stderr.write('err\\n'); "
+                 "sys.exit(int(sys.argv[1]))")
+        self.assertEqual(
+            guard._run([sys.executable, "-c", child, "0"], 60, stdout_only=True),
+            (0, "out\n"))
+        self.assertEqual(
+            guard._run([sys.executable, "-c", child, "3"], 60, stdout_only=True),
+            (3, "out\nerr\n"))
+
+    def test_stdout_only_still_rejects_invalid_utf8_on_stderr(self):
         code, output = guard._run(
-            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff')"], 60)
-        self.assertNotEqual(code, 0)
+            [sys.executable, "-c",
+             "import sys; sys.stdout.write('ok'); sys.stderr.buffer.write(b'\\xff')"],
+            60, stdout_only=True)
+        self.assertEqual(code, 126, output)
         self.assertIn("UTF-8", output)
+
+    def test_missing_executable_is_reported_as_127(self):
+        code, output = guard._run(["vrfkit-no-such-command"], 60)
+        self.assertEqual(code, 127, output)
+        self.assertIn("could not run vrfkit-no-such-command", output)
+
+    def test_timeout_preserves_partial_output_and_replaces_invalid_utf8(self):
+        def fake_popen(cmd, **kwargs):
+            kwargs["stdout"].write(b"p\r\n\xff")
+            kwargs["stderr"].write(b"e\n")
+            child = MagicMock(pid=4321, returncode=None)
+            child.__enter__.return_value = child
+            child.wait.side_effect = [TimeoutExpired(cmd, 1), 0]
+            return child
+
+        with patch.object(guard.subprocess, "Popen", fake_popen), \
+                patch.object(guard.subprocess, "run") as taskkill, \
+                patch.object(guard.os, "killpg", create=True) as killpg:
+            code, output = guard._run(["probe"], 1)
+        self.assertEqual(code, 124, output)
+        self.assertEqual(output, "probe timed out after 1s\np\r\n\ufffde\n")
+        self.assertTrue(killpg.called or taskkill.called)
+
+
+CHILD = (
+    "import os,signal,sys; w,r=map(int,sys.argv[1:3]); pid=os.fork(); "
+    "(os.write(w,f'{os.getpid()}\\n'.encode()),os.read(r,1),os._exit(0)) "
+    "if pid==0 else (os.close(w),os.close(r),signal.pause())")
+
+
+class RunProcessTests(unittest.TestCase):
+    def test_timeout_kills_lingering_grandchild(self):
+        if os.name == "nt":
+            return self._windows_taskkill_timeout()
+        ready_r, ready_w = os.pipe()
+        release_r, release_w = os.pipe()
+        state, real = {}, guard.subprocess.Popen
+
+        def popen(cmd, **kwargs):
+            p = state["child"] = real(cmd, pass_fds=(ready_w, release_r), **kwargs)
+            os.close(ready_w)
+            if not select.select([ready_r], [], [], 5)[0]:
+                raise RuntimeError("grandchild did not report")
+            state["grandchild"] = int(os.read(ready_r, 64))
+            return p
+
+        try:
+            with patch.object(guard.subprocess, "Popen", popen):
+                code, output = guard._run(
+                    [sys.executable, "-c", CHILD, str(ready_w), str(release_r)], 0)
+            self.assertEqual(code, 124, output)
+            self.assertIsNotNone(state["child"].returncode)
+            self.assertTrue(select.select([ready_r], [], [], 2)[0],
+                            f"grandchild {state['grandchild']} survived timeout")
+            self.assertEqual(os.read(ready_r, 1), b"")
+        finally:
+            os.close(release_w)
+            child = state.get("child")
+            if child:
+                with suppress(OSError, TimeoutExpired):
+                    child.kill()
+                    real.wait(child, timeout=5)
+                select.select([ready_r], [], [], 5)
+            for fd in (ready_r, release_r) + (() if child else (ready_w,)):
+                os.close(fd)
+
+    def _windows_taskkill_timeout(self):
+        child = MagicMock(pid=101, returncode=None)
+        child.__enter__.return_value = child
+        child.wait.side_effect = [TimeoutExpired("probe", 5), 0]
+        with patch.object(guard.subprocess, "Popen", return_value=child) as popen, \
+                patch.object(guard.subprocess, "run") as taskkill:
+            self.assertEqual(guard._run(["probe"], 5)[0], 124)
+        self.assertEqual(taskkill.call_args.args[0],
+                         ["taskkill", "/T", "/F", "/PID", "101"])
+        self.assertEqual((child.kill.call_count, child.wait.call_count), (1, 2))
+        self.assertEqual(popen.call_args.kwargs.get("creationflags"),
+                         guard.subprocess.CREATE_NEW_PROCESS_GROUP)
+        self.assertNotIn("start_new_session", popen.call_args.kwargs)
+
+    def test_interruption_stops_running_suites_before_waiting_for_the_pool(self):
+        pool = Mock()
+        with (patch.object(guard, "ThreadPoolExecutor", return_value=pool),
+              patch.object(guard.subprocess, "Popen") as start,
+              patch.object(guard.subprocess, "run"),
+              patch.object(guard.os, "killpg", create=True),
+              patch.object(guard, "kill_tree") as kill,
+              ExitStack() as stack):
+            start.return_value.__enter__.return_value = start.return_value
+
+            def interrupt():
+                children = pool.submit.call_args.kwargs["children"]
+                stack.enter_context(children.launch(["active"]))
+                raise KeyboardInterrupt
+
+            def shutdown(**kwargs):
+                kill.assert_called_once_with(start.return_value)
+                children = pool.submit.call_args.kwargs["children"]
+                with self.assertRaises(guard.CancelledError):
+                    guard._run(["queued"], 30, children=children)
+                start.assert_called_once()
+
+            pool.submit.return_value.result.side_effect = interrupt
+            pool.shutdown.side_effect = shutdown
+            with self.assertRaises(KeyboardInterrupt):
+                guard.measure_tests(["test_one.py", "test_two.py"])
+            pool.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+
+    def test_signal_during_popen_launch_cleans_the_child(self):
+        child = MagicMock(pid=4321, returncode=None)
+        child.__enter__.return_value = child
+        child.__exit__.return_value = False
+        child.wait.return_value = 0
+        signum = signal.SIGINT
+        handlers = {signum: signal.default_int_handler}
+
+        def popen(*args, **kwargs):
+            handlers[signum](signum, None)
+            return child
+
+        with (patch.object(signal, "getsignal", handlers.get),
+              patch.object(signal, "signal", handlers.__setitem__),
+              patch.object(guard.subprocess, "Popen", side_effect=popen),
+              patch.object(guard.subprocess, "run") as taskkill,
+              patch.object(guard.os, "killpg", create=True) as killpg):
+            with guard.termination_signals(), self.assertRaises(KeyboardInterrupt):
+                guard._run(["probe"], 30)
+        self.assertTrue(killpg.called or taskkill.called)
+        child.kill.assert_called()
 
 
 class TestCountTests(unittest.TestCase):
@@ -951,15 +1109,16 @@ class CargoToolchainTests(unittest.TestCase):
     def test_the_measurement_runs_cargo_with_the_chosen_toolchain(self):
         seen = []
 
-        def run(cmd, *a, **kw):
+        def run(cmd, timeout, *, stdout_only=False, **_):
             seen.append(cmd)
-            out = "test result: ok. 1 passed; 0 failed\n" if cmd[0] == "cargo" else ""
-            return CompletedProcess(cmd, 0, stdout=out, stderr="Ran 1 test in 0.01s\n\nOK\n")
+            if cmd[0] == "cargo":
+                return 0, "test result: ok. 1 passed; 0 failed\n"
+            return 0, "Ran 1 test in 0.01s\n\nOK\n"
 
         for chosen, expected in (("+nightly", ["cargo", "+nightly", "test"]), ("", ["cargo", "test"])):
             seen.clear()
             with self.subTest(chosen=chosen), patch.dict("os.environ", {"VRFKIT_CARGO_TOOLCHAIN": chosen}), \
-                    patch.object(guard.subprocess, "run", side_effect=run):
+                    patch.object(guard, "_run", side_effect=run):
                 guard.measure_tests(["test_a.py"])
             [cargo] = [c for c in seen if c[0] == "cargo"]
             self.assertEqual(cargo[:len(expected)], expected)

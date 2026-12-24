@@ -48,18 +48,22 @@ from __future__ import annotations
 
 import argparse
 import functools
+import io
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
 from atomic_io import console, strict_json_loads
 from package_release import workspace_version
-from summary_counters import is_u64_count
+from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
@@ -1030,29 +1034,67 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
     return problems
 
 
-def _run(cmd: list[str], timeout: int, *, stdout_only=False) -> tuple[int, str]:
+class _Children:
+    """Track only this check's children. Serialize launch with cancellation."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = set()
+        self.cancelled = False
+
+    @contextmanager
+    def launch(self, cmd, **options):
+        with ExitStack() as stack:
+            with self.lock:
+                if self.cancelled:
+                    raise CancelledError
+                child = stack.enter_context(managed_process(cmd, **options))
+                self.active.add(child)
+            try:
+                yield child
+            finally:
+                with self.lock:
+                    self.active.remove(child)
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            running = list(self.active)
+        for child in running:
+            kill_tree(child)  # The thread waiting for it owns the reap.
+
+
+def _read_output(stream, *, partial=False):
+    stream.seek(0)
+    # A timeout can interrupt a UTF-8 sequence. Keep the original line endings
+    # in partial diagnostics, as subprocess.TimeoutExpired does.
+    if partial:
+        return stream.read().decode("utf-8", "replace")
+    with io.TextIOWrapper(stream, encoding="utf-8", errors="strict") as text:
+        return text.read()
+
+
+def _run(cmd: list[str], timeout: int, *, stdout_only=False, children=None) -> tuple[int, str]:
     env = None
     if cmd[0] == sys.executable:
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    if children is None:
+        children = _Children()
     try:
-        r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
-                           encoding="utf-8", errors="strict", timeout=timeout,
-                           env=env)
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout or ""
-        err = exc.stderr or ""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", errors="replace")
-        if isinstance(err, bytes):
-            err = err.decode("utf-8", errors="replace")
-        return 124, f"{cmd[0]} timed out after {timeout}s\n{out}{err}"
+        # A descendant holding an inherited pipe cannot keep wait() blocked.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            try:
+                with children.launch(cmd, cwd=REPO, stdout=out, stderr=err, env=env) as child:
+                    code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                partial = _read_output(out, partial=True) + _read_output(err, partial=True)
+                return 124, f"{cmd[0]} timed out after {timeout}s\n{partial}"
+            stdout, stderr = _read_output(out), _read_output(err)
+            return code, stdout if stdout_only and code == 0 else stdout + stderr
     except UnicodeDecodeError as exc:
         return 126, f"could not decode {cmd[0]} output as UTF-8: {exc}"
     except OSError as exc:
         return 127, f"could not run {cmd[0]}: {exc}"
-    if stdout_only and r.returncode == 0:
-        return 0, r.stdout or ""
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
 def pool_workers() -> int:
@@ -1073,16 +1115,27 @@ def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]
     Python test is a problem, so a passing summary cannot hide a failure."""
     if modules is None:
         modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
-    with ThreadPoolExecutor(max_workers=pool_workers()) as pool:
+    children = _Children()
+    pool = ThreadPoolExecutor(max_workers=pool_workers())
+    try:
         # CI's toolchain and lockfile: a newer default toolchain could measure
         # code that 1.86 rejects.
         rust_run = pool.submit(_run, ["cargo", *cargo_toolchain(), "test", "--workspace",
-                                      "--locked", "--quiet"], 3600)
+                                      "--locked", "--quiet"], 3600, children=children)
         # `-b` keeps a passing test's output out of the capture.
         tool_runs = [(module, pool.submit(_run, [sys.executable, "-W", "error", "-m", "unittest",
                                                  "discover", "-b", "-s", "tools/tests", "-p",
-                                                 module], 1800))
+                                                 module], 1800, children=children))
                      for module in modules]
+        return _test_counts(rust_run, tool_runs)
+    except BaseException:
+        children.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _test_counts(rust_run, tool_runs):
     problems = [] if tool_runs else ["found no tools test module"]
     rc, out = rust_run.result()
     passed = re.findall(r"^test result: ok\. (\d+) passed;", out, re.M)
@@ -1219,4 +1272,5 @@ def check_docs(fast: bool) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with termination_signals():
+        raise SystemExit(main())

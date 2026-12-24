@@ -267,7 +267,7 @@ def run_cli(main, *argv, prog=None, merged=False, encoding=None):
     def stream():
         if encoding is None:
             return io.StringIO()
-        return io.TextIOWrapper(io.BytesIO(), encoding=encoding, newline="\n")
+        return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict", newline="\n")
 
     args = [str(a) for a in argv]
     with (stream() as out, stream() as err, contextlib.redirect_stdout(out),

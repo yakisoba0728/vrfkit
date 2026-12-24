@@ -181,9 +181,10 @@ def _scan(source: str, filename: str) -> dict:
 
         is_module_call = (isinstance(func, ast.Attribute) and func.attr in SUBPROCESS_CALLS
                           and isinstance(func.value, ast.Name) and func.value.id in subprocess_modules)
-        if is_module_call or (isinstance(func, ast.Name) and func.id in subprocess_functions):
+        wrapper = target == "io.TextIOWrapper"
+        if wrapper or is_module_call or (isinstance(func, ast.Name) and func.id in subprocess_functions):
             keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
-            if _uses_text(keywords):
+            if wrapper or _uses_text(keywords):
                 checked_subprocess += 1
                 if any(name not in keywords or _is_none(keywords[name]) for name in ("encoding", "errors")):
                     flagged_subprocess.append(node.lineno)
@@ -212,7 +213,7 @@ def unencoded_text_io(source: str, filename: str = "<source>") -> tuple[list[int
 
 
 def undecided_subprocess_text(source: str, filename: str = "<source>") -> tuple[list[int], int]:
-    """Lines of text-mode subprocess calls missing encoding or errors, and the call count."""
+    """Text-mode subprocess calls or stream wrappers missing encoding or errors, and count."""
     return _scan(source, filename)[undecided_subprocess_text]
 
 
