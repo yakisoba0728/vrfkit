@@ -9,7 +9,7 @@ credit. See docs/INPUT_EVENTS.md for the measured scope.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, namedtuple
 import json
 from pathlib import Path
 import sys
@@ -22,7 +22,7 @@ from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
-from wire_bits import Bits, WireError, iter_selected, read_parquet, text
+from wire_bits import Bits, WireError, iter_selected, read_parquet, text_mask
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -40,6 +40,12 @@ STATES = {
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet")
 COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
+COORDINATE_COUNT = len(COORDINATES)
+_ActionRow = namedtuple("_ActionRow", COLUMNS)
+PARAMETER_FIELDS = frozenset((PLAYER_ID, EVENT_DATA))
+STATE_FIELDS = frozenset(("PlayerId", "SpawnedCharacter"))
+MASK_NAMES = pa.array([PLAYER_ID, EVENT_DATA, *sorted(STATE_FIELDS),
+                       *sorted(name for _, name in SLOT_FIELDS)])
 COUNTERS = ("parameter_rows", "calls", "decoded", "rejected", "state_rows", "invalid_state_rows",
             "inventory_rows", "invalid_inventory_rows", "resolved_characters", "unresolved_characters",
             "item_references", "unresolved_item_classes", "negative_one_times", "slot_lookups")
@@ -71,11 +77,11 @@ def _classes(export):
 
 
 def _id(row):
-    bits = Bits(row["raw_bits"], row["bit_count"])
-    if bits.remaining() != 32 or row["compatible_checksum"] != ID_CHECKSUM:
+    bits = Bits(row.raw_bits, row.bit_count)
+    if bits.remaining() != 32 or row.compatible_checksum != ID_CHECKSUM:
         raise WireError("player_id_identity")
     value = bits.i32()
-    if row["value_i64"] is not None and value != row["value_i64"]:
+    if row.value_i64 is not None and value != row.value_i64:
         raise WireError("player_id_disagreement")
     return value
 
@@ -90,20 +96,20 @@ class Characters:
         self.characters = {}
 
     def observe(self, ordinal, row):
-        actor = row["actor_net_guid"]
-        if row["field_name"] == "PlayerId":
+        actor = row.actor_net_guid
+        if row.field_name == "PlayerId":
             if actor in self.ids:
                 del self.states[self.ids.pop(actor)][actor]
-            if row["handle"] != 14:
+            if row.handle != 14:
                 raise WireError("state_id_handle")
             pid = _id(row)
             self.ids[actor] = pid
             self.states[pid][actor] = ordinal
         else:
             self.characters.pop(actor, None)
-            if row["handle"] != 198 or row["compatible_checksum"] != 1413303948:
+            if row.handle != 198 or row.compatible_checksum != 1413303948:
                 raise WireError("spawn_identity")
-            pawn = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            pawn = reference(row.raw_bits, row.bit_count, row.value_i64)
             self.characters[actor] = (ordinal, pawn)
 
     def lookup(self, pid):
@@ -126,15 +132,15 @@ def _window(pair):
     if pair is None:
         return None
     ordinal, row = pair
-    raw = row["raw_bits"]
-    return {"physical_row_ordinal": ordinal, "handle": row["handle"],
-            "compatible_checksum": row["compatible_checksum"], "bit_count": row["bit_count"],
+    raw = row.raw_bits
+    return {"physical_row_ordinal": ordinal, "handle": row.handle,
+            "compatible_checksum": row.compatible_checksum, "bit_count": row.bit_count,
             "raw_bits_hex": raw.hex() if raw is not None else None}
 
 
 def _record(player, data, build, declared, characters, inventory, classes):
     first = (player or data)[1]
-    event = {"identity": {key: first[key] for key in COORDINATES},
+    event = {"identity": dict(zip(COORDINATES, first[:COORDINATE_COUNT])),
              "player_parameter": _window(player), "data_parameter": _window(data),
              "player_id": None, "association": None, "input": None, "slot_observation": None}
     try:
@@ -145,11 +151,11 @@ def _record(player, data, build, declared, characters, inventory, classes):
         if not declared:
             raise WireError("rpc_declaration")
         p, d = player[1], data[1]
-        if (p["group_path"] != CONTROLLER or p["handle"] != 0 or d["handle"] != 0
-                or d["compatible_checksum"] != DATA_CHECKSUM):
+        if (p.group_path != CONTROLLER or p.handle != 0 or d.handle != 0
+                or d.compatible_checksum != DATA_CHECKSUM):
             raise WireError("route_identity")
         pid = _id(p)
-        value = decode(d["raw_bits"], d["bit_count"], build)
+        value = decode(d.raw_bits, d.bit_count, build)
         association = characters.lookup(pid)
         if value["tag"] in (4, 8):
             ref = value["item_net_guid"]
@@ -164,40 +170,42 @@ def _record(player, data, build, declared, characters, inventory, classes):
     return event
 
 
+def _mask(batch):
+    return text_mask(batch, "field_name",
+                     lambda names: pc.is_in(names, value_set=MASK_NAMES))
+
+
 def _observations(export, build, declared, counts, reasons):
-    names = pa.array([PLAYER_ID, EVENT_DATA, "PlayerId", "SpawnedCharacter", *sorted(n for _, n in SLOT_FIELDS)])
-
-    def mask(batch):
-        return pc.is_in(text(batch, "field_name"), value_set=names)
-
     characters = Characters()
     inventory = InventoryState()
     classes = _classes(export)
+    valid_build = build in BUILDS
 
     def record(player, data):
         return _record(player, data, build, declared, characters, inventory, classes)
 
     pending = None
-    for ordinal, row in iter_selected(export / "fields.parquet", COLUMNS, mask):
-        group, name = row["group_path"], row["field_name"]
+    for ordinal, values in iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True):
+        row = _ActionRow._make(values)
+        group, name = row.group_path, row.field_name
         if pending is not None:
             number, previous = pending
             if (name == EVENT_DATA and number + 1 == ordinal
-                    and all(previous[k] == row[k] for k in COORDINATES)):
+                    and previous[:COORDINATE_COUNT] == row[:COORDINATE_COUNT]):
                 counts["parameter_rows"] += 1
                 yield record(pending, (ordinal, row))
                 pending = None
                 continue
             yield record(pending, None)
             pending = None
-        if name in (PLAYER_ID, EVENT_DATA):
+        if name in PARAMETER_FIELDS:
             counts["parameter_rows"] += 1
             if name == PLAYER_ID:
                 pending = (ordinal, row)
             else:
                 yield record(None, (ordinal, row))
-        elif build in BUILDS:
-            if group in STATES and name in ("PlayerId", "SpawnedCharacter"):
+        elif valid_build:
+            if group in STATES and name in STATE_FIELDS:
                 target, kind = characters, "state"
             elif (group, name) in SLOT_FIELDS:
                 target, kind = inventory, "inventory"
@@ -208,7 +216,7 @@ def _observations(export, build, declared, counts, reasons):
                 if kind == "state":
                     target.observe(ordinal, row)
                 else:
-                    target.observe(ordinal, row, build)
+                    target.observe(ordinal, row._asdict(), build)
             except WireError as error:
                 counts[f"invalid_{kind}_rows"] += 1
                 reasons[str(error)] += 1

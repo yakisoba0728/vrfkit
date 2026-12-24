@@ -343,6 +343,28 @@ class ExtractionTests(TempDirTestCase):
             self.assertIsNone(record["input"])
             self.assertEqual(bytes.fromhex(record["data_parameter"]["raw_bits_hex"]), raw)
 
+    def test_field_mask_handles_nulls_unknowns_and_dictionary_slices(self):
+        known = [tool.PLAYER_ID, tool.EVENT_DATA, "PlayerId", "SpawnedCharacter",
+                 "ItemSlots", "Contents", "MultiContents"]
+        values = pa.array([*known, None, "Unrelated"])
+        indexed = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1, None, 2, 3, 4, 5, 6, 7, 8], type=pa.int8()),
+            pa.array([*known, None, "Unrelated"]))
+        for column in (values, indexed):
+            for part in (column, column.slice(1), column.slice(2, 5)):
+                batch = pa.record_batch([part], names=["field_name"])
+                self.assertEqual([bool(v) for v in tool._mask(batch).to_pylist()],
+                                 [value in known for value in part.to_pylist()])
+
+    def test_null_field_names_are_skipped_and_unknown_state_handles_rejected(self):
+        root = self.tmp()
+        rows = [dict(state()[0], handle=15), dict(state()[1], handle=199),
+                dict(state()[0], field_name=None), *call(select(0))]
+        doc = tool.extract(generate(root, rows), root / "result")
+        self.assertEqual(doc["association_errors"], {"state_id_handle": 1, "spawn_identity": 1})
+        self.assertEqual((doc["counts"]["state_rows"], doc["counts"]["invalid_state_rows"],
+                          doc["counts"]["decoded"]), (2, 2, 1))
+
     def test_intervening_rows_and_coordinate_changes_break_pairs(self):
         root = self.tmp()
         p, d = call(timed(1, False, 2.0))
