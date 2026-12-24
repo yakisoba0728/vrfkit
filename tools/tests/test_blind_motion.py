@@ -107,6 +107,25 @@ class PoseTests(TempDirTestCase):
             self.assertIsNone(motion.compare(e))
         self.assertFalse(Motion.read(self.tmp(), roster(), [entry(checkpoint_index=0)]).holds)
 
+    def test_dictionary_encoded_hold_names_select_the_same_rows(self):
+        e = entry()
+        fields = [field_row(), hold(actor_net_guid=204), hold(), hold(time_ms=2000, packet_id=90),
+                  hold(time_ms=2001, packet_id=91, compatible_checksum=1)]
+        moves = [sample(127), sample(128)]
+        results = []
+        for encoded in (False, True):
+            out = self.tmp()
+            table = pa.Table.from_pylist(fields, schema=FIELD_SCHEMA)
+            if encoded:
+                i = table.schema.get_field_index("field_name")
+                table = table.set_column(i, "field_name", table["field_name"].dictionary_encode())
+            pq.write_table(table, out / "fields.parquet", row_group_size=2)
+            pq.write_table(pa.Table.from_pylist(moves), out / "movement.parquet", row_group_size=1)
+            motion = Motion.read(out, roster(), [e])
+            results.append((motion.holds, motion.compare(e)))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([r["physical_row_ordinal"] for r in results[0][0]], [2, 3, 4])
+
     def test_age_and_heading_require_the_same_source(self):
         motion = observations([sample(127), sample(128)])
         guide = entry(config_path=GUIDE.config[0])

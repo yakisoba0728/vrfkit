@@ -141,3 +141,20 @@ class CueStream(TempDirTestCase):
         r = roster()
         r.registry.clear()
         self.assertEqual(cues.Cues.read(self.tmp(), r).calls, [])
+
+    def test_dictionary_encoded_strings_select_same_calls(self):
+        rows = [field_row(), *[row for group in (command(), command(305), command(309)) for _, row in group],
+                field_row(field_name=AT + ".EffectContainer", compatible_checksum=0, value_i64=301, packet_id=121)]
+        results = []
+        for encoded in (False, True):
+            out = self.tmp()
+            table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
+            if encoded:
+                for name in ("group_path", "field_name"):
+                    i = table.schema.get_field_index(name)
+                    table = table.set_column(i, name, table[name].dictionary_encode())
+            pq.write_table(table, out / "fields.parquet", row_group_size=3)
+            report = cues.Cues.read(out, roster(MODERN))
+            results.append((report.calls, report.one(130), report.one(200), report.invalid))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([x["status"] == "decoded" for x in results[0][0]], [True, True, True, False])

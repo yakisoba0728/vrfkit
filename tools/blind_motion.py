@@ -16,7 +16,7 @@ from effect_links import witness
 from movement_evidence import Movement
 import movement_timeline as controls
 from smoke_geometry import height
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 POSE = ("pos_x", "pos_y", "pos_z", "yaw", "pitch")
 SHIFT = 16
@@ -50,7 +50,7 @@ def _selected(export, entries):
     ids, requests = pa.array(sorted(actors), pa.uint32()), pa.array(sorted(keys), pa.uint64())
 
     def holds(batch):
-        name = pc.equal(text(batch, "field_name"), controls.HELD)
+        name = text_mask(batch, "field_name", lambda field: pc.equal(field, controls.HELD))
         crc = pc.equal(batch.column("compatible_checksum"), controls.CHECKSUM[controls.HELD])
         return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), pc.or_kleene(name, crc))
 

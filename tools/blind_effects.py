@@ -18,7 +18,7 @@ from blind_manager import UNOBSERVED
 from blind_populations import COLUMNS, _window
 from combat_reports import _typed
 import continuous_effects as fx
-from wire_bits import WireError, iter_selected, packed_guid, text
+from wire_bits import WireError, iter_selected, packed_guid, text_mask
 
 LOCATION = "FXC.FinalLocation"
 CONTAINER = fx.PLAY + ".EffectContainer"
@@ -38,7 +38,7 @@ def _selector(names, checksum, numbers, encode):
     raw = pa.array([encode(n) for n in numbers], pa.binary())
 
     def matches(batch):
-        field = pc.or_kleene(pc.is_in(text(batch, "field_name"), labels),
+        field = pc.or_kleene(text_mask(batch, "field_name", lambda name: pc.is_in(name, labels)),
                              pc.equal(batch.column("compatible_checksum"), checksum))
         value = pc.or_kleene(pc.is_in(batch.column("value_i64"), typed), pc.is_in(batch.column("raw_bits"), raw))
         return pc.and_kleene(field, value)
@@ -65,7 +65,7 @@ def _packets(export, mask, split):
     """Resolve selector hits to whole RPC windows without reading unrelated packets."""
     path = export / "fields.parquet"
     columns = ["field_name", "compatible_checksum", "value_i64", "raw_bits", "packet_id"]
-    markers = {i: r["packet_id"] for i, r in iter_selected(path, columns, mask)}
+    markers = {i: row[-1] for i, row in iter_selected(path, columns, mask, as_tuple=True)}
     if not markers:
         return
     packets = pa.array(sorted(set(markers.values())), pa.uint32())

@@ -227,6 +227,24 @@ class SelectionTests(TempDirTestCase):
             rec, = self.select([rows], entries=[] if key == "EffectContainer" else [entry()]).calls
             self.assertEqual(rec["status"], "report_columns")
 
+    def test_dictionary_encoded_strings_select_same_calls(self):
+        rows = [field_row(), *[row for group in (command(), command(STOP)) for _, row in group],
+                field_row(field_name=PLAY + ".EffectID", compatible_checksum=0, value_i64=9,
+                          raw_bits=struct.pack("<q", 9), packet_id=23)]
+        results = []
+        for encoded in (False, True):
+            out = self.tmp()
+            table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
+            if encoded:
+                for name in ("group_path", "field_name"):
+                    i = table.schema.get_field_index(name)
+                    table = table.set_column(i, name, table[name].dictionary_encode())
+            pq.write_table(table, out / "fields.parquet", row_group_size=4)
+            effects = be.Effects.read(out, roster(), [entry()])
+            results.append((effects.calls, effects.connect(entry(), GUIDE)))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([r["status"] == "decoded" for r in results[0][0]], [True, True, False])
+
     def test_corrupt_duplicate_still_competes_by_function_slot(self):
         duplicate = change(command(STOP), "EffectID", field_name="Other.EffectID")
         result = self.select([command(), command(STOP), duplicate])

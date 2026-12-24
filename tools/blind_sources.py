@@ -17,7 +17,7 @@ from effect_links import REFERENCES, actor_ref, witness
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 SOURCES = {**CAUSERS, HAWK: GUIDE}
 CLASSES = SOURCES | ITEMS
@@ -123,8 +123,8 @@ class Sources:
 
         def mask(batch):
             actor = pc.is_in(batch.column("actor_net_guid"), actors)
-            path = pc.is_in(text(batch, "group_path"), paths)
-            name = pc.is_in(text(batch, "field_name"), names)
+            path = text_mask(batch, "group_path", lambda group: pc.is_in(group, paths))
+            name = text_mask(batch, "field_name", lambda field: pc.is_in(field, names))
             slot = pc.is_in(batch.column("handle"), handles)
             return pc.and_kleene(actor, pc.or_kleene(name, pc.and_kleene(path, slot)))
 
