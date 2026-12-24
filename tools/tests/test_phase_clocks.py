@@ -96,6 +96,14 @@ class PhaseWireTests(unittest.TestCase):
             roster, row, _ = phase_fixture(**opts)
             self.assertNotEqual(Decoder(roster).read(0, sequence(row)[slot])["status"], "decoded")
 
+    def test_marker_requires_integer_bit_count(self):
+        roster, make, _ = phase_fixture()
+        decoder = Decoder(roster)
+        row = sequence(make)[0]
+        self.assertEqual(decoder._read(row), 1)
+        with self.assertRaisesRegex(WireError, "phase_value"):
+            decoder._read({**row, "bit_count": 8.0})
+
     def test_lifecycle_columns_checksum_payload_and_name_or_slot_selection(self):
         for i in range(4):
             roster, row, _ = phase_fixture()

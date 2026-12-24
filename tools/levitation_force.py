@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, read_parquet, same_number, text_mask, vector_text_matches
+from wire_bits import WireError, iter_selected, read_parquet, same_number, text_mask, valid_window, vector_text_matches
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -38,7 +38,7 @@ def _parameter(row, name):
     if name in ("Character", "Source", "Module"):
         return reference(raw, width, row["value_i64"])
     if name == "SourceLocation":
-        if width != 192 or raw is None or len(raw) != 24:
+        if not valid_window(raw, width, 192):
             raise WireError("force_vector_width")
         value = struct.unpack("<ddd", raw)
         if not all(math.isfinite(v) for v in value):
@@ -47,11 +47,11 @@ def _parameter(row, name):
             raise WireError("force_vector_text")
         return value
     if name == "ModuleType":
-        if width != 3 or raw != b"\0":
+        if not valid_window(raw, width, 3) or raw != b"\0":
             raise WireError("force_type")
         value = 0
     else:
-        if width != 32 or raw is None or len(raw) != 4:
+        if not valid_window(raw, width, 32):
             raise WireError("force_scalar_width")
         fmt = {"HandleNumber": "<I", "RespawnNumber": "<i"}.get(name, "<f")
         value, = struct.unpack(fmt, raw)

@@ -2,7 +2,9 @@
 import struct
 
 from support import TempDirTestCase
-from wire_fixtures import field_row, packed
+from wire_bits import WireError
+from wire_fixtures import field_row, malformed_windows, packed
+import levitation_force as force
 import test_gameplay_effects as gas
 import test_levitation as base
 
@@ -83,6 +85,16 @@ class ForceTests(TempDirTestCase):
                     force = out["zones"][0]["players"][0]["force"]
                     self.assertEqual(struct.pack("<3d", *force["source_location"]), location)
                     self.assertEqual(struct.pack("<f", force["net_timestamp"]), zero)
+
+    def test_parameter_requires_the_declared_binary_window(self):
+        for name, row, reason, expected in (
+                ("SourceLocation", parameter(3, struct.pack("<ddd", 1., 2., 3.)), "force_vector_width", (1., 2., 3.)),
+                ("Duration", parameter(5, struct.pack("<f", 4.)), "force_scalar_width", 4.),
+                ("ModuleType", parameter(1, (bytes(1), 3)), "force_type", 0)):
+            self.assertEqual(force._parameter(row, name), expected)
+            for bad in malformed_windows(row):
+                with self.subTest(name=name, row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    force._parameter(bad, name)
 
     def test_concurrent_lists_do_not_duplicate_one_physical_call(self):
         actors, rows = forces()
