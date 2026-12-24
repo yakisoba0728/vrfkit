@@ -61,14 +61,26 @@ fn probe_joined<T>(
     second: &str,
     probe: &mut impl FnMut(&str) -> Option<T>,
 ) -> Option<T> {
+    with_joined(&mut [0; 256], first, second, probe)
+}
+
+/// Reuse the caller's stack space across successive suffix probes. A long
+/// replay path takes the same lookup on a temporary owned string.
+#[inline(always)]
+pub(crate) fn with_joined<R>(
+    buf: &mut [u8],
+    first: &str,
+    second: &str,
+    probe: impl FnOnce(&str) -> R,
+) -> R {
     let len = first.len() + second.len();
-    if len <= 256 {
-        let mut buf = [0; 256];
-        let joined = &mut buf[..len];
+    if let Some(joined) = buf.get_mut(..len) {
         let (left, right) = joined.split_at_mut(first.len());
         left.copy_from_slice(first.as_bytes());
         right.copy_from_slice(second.as_bytes());
-        return probe(core::str::from_utf8(joined).expect("two complete strings"));
+        if let Ok(key) = core::str::from_utf8(joined) {
+            return probe(key);
+        }
     }
     let mut alias = String::with_capacity(len);
     alias.push_str(first);
