@@ -603,6 +603,12 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertIsNone(cct.deviation(3, "int32", "uint32"))
         self.assertIsNone(cct.deviation(3, "FVector", "fvector"))
 
+    def test_unicode_lowercase_length_change_keeps_deviation_semantics(self):
+        """Lowercasing U+0130 expands it, while deviation compares original lengths."""
+        s = cct.SiblingSeeds(("j",))
+        self.assertEqual(s.ambiguous(("A", "\u0130"), ("B", "i")),
+                         "an alternative pair deviates identically")
+
 
 def write_export(root: Path, name: str, groups, build="++Ares-Core+release-13.06"):
     d = root / name
@@ -828,6 +834,43 @@ class MainTests(TempDirTestCase):
         for label, column in cases.items():
             with self.subTest(label):
                 self.assert_unreadable(export(label.replace(" ", "_"), **column))
+
+    def test_duplicate_manifest_declaration_counts_once_and_keeps_first_order(self):
+        d = write_export(self.root, "e", {INVENTORY: [
+            (30, "CorrectionIndex", CORRECTION_INDEX),
+            (30, "CorrectionIndex", CORRECTION_INDEX),
+            (31, "LastSeenClientCorrectionIndex", 1076231069)]})
+        ids, counts = cct.load_declarations([d])
+        self.assertEqual(counts["main declarations"], 3)
+        self.assertEqual(list(ids), [(INVENTORY, "CorrectionIndex", 30, CORRECTION_INDEX),
+                                     (INVENTORY, "LastSeenClientCorrectionIndex", 31, 1076231069)])
+        self.assertEqual([identity.builds for identity in ids.values()],
+                         [{"13.06"}, {"13.06"}])
+
+    def test_checkpoint_identity_validation_rejects_null_and_non_u32_columns(self):
+        import pyarrow as pa
+        base = {"group_ordinal": pa.array([0], pa.uint32()),
+                "handle": pa.array([30], pa.uint32()),
+                "compatible_checksum": pa.array([CORRECTION_INDEX], pa.uint32()),
+                "rendered_name": pa.array(["CorrectionIndex"])}
+        cases = {
+            "null handle": dict(handle=pa.array([None], pa.uint32())),
+            "null checksum": dict(compatible_checksum=pa.array([None], pa.uint32())),
+            "bool handle": dict(handle=pa.array([True], pa.bool_())),
+            "float checksum": dict(compatible_checksum=pa.array([float(CORRECTION_INDEX)], pa.float64())),
+            "dictionary text handle": dict(handle=pa.DictionaryArray.from_arrays(
+                pa.array([0], pa.int8()), pa.array(["30"]))),
+            "dictionary null handle": dict(handle=pa.DictionaryArray.from_arrays(
+                pa.array([None], pa.int8()), pa.array([30], pa.uint32()))),
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                d = write_export(self.root, label.replace(" ", "_"), {})
+                write_checkpoint(d, **{**base, **change})
+                with self.assertRaisesRegex(
+                        cct.TableError, r"is not \(path, name, u32 handle, u32 checksum\)"):
+                    cct.checkpoint_declarations(d / "checkpoint_export_groups.parquet",
+                                                d / "checkpoint_export_fields.parquet")
 
     def test_corpus_children_and_generated_siblings(self):
         write_export(self.root, "a", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})

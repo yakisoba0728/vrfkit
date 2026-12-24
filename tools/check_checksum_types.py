@@ -391,11 +391,8 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
     ids: dict = {}
     counts = collections.Counter()
 
-    def add(build, group, name, handle, checksum, seen):
+    def add(build, group, name, handle, checksum):
         key = (group, name, handle, checksum)
-        if key in seen:
-            return
-        seen.add(key)
         ident = ids.get(key)
         if ident is None:
             ident = ids[key] = Identity(group, name, handle, checksum)
@@ -403,11 +400,10 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
 
     for d in dirs:
         build, main_declared = manifest_declarations(d / "manifest.json")
-        seen: set = set()
         counts["exports"] += 1
         counts["main declarations"] += len(main_declared)
         for group, name, handle, checksum in main_declared:
-            add(build, group, name, handle, checksum, seen)
+            add(build, group, name, handle, checksum)
         groups_pq, fields_pq = d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet"
         if groups_pq.is_file() != fields_pq.is_file():
             raise TableError(f"{d}: incomplete checkpoint declaration table pair")
@@ -417,7 +413,7 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
             counts["checkpoint declarations"] += declared
             counts["checkpoint declarations without a group"] += orphans
             for group, name, handle, checksum in unique:
-                add(build, group, name, handle, checksum, seen)
+                add(build, group, name, handle, checksum)
     return ids, counts
 
 
@@ -428,7 +424,7 @@ def _require_identities(source, identities) -> None:
     for identity in identities:
         group, name, handle, checksum = identity
         if not (isinstance(group, str) and isinstance(name, str)
-                and all(type(v) is int and 0 <= v < 1 << 32 for v in (handle, checksum))):
+                and export_scan.is_u32(handle) and export_scan.is_u32(checksum)):
             raise TableError(f"{source}: declaration {identity!r} is not (path, name, u32 "
                              f"handle, u32 checksum)")
 
@@ -481,9 +477,14 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
     orphans = joined["group_path"].null_count
     keys = ["group_path", "rendered_name", "handle", "compatible_checksum"]
     unique = joined.filter(pc.is_valid(joined["group_path"])).group_by(keys).aggregate([])
-    cols = [unique.column(k).to_pylist() for k in keys]
-    identities = list(zip(*cols))
-    _require_identities(fields_pq, identities)
+    columns = [unique.column(k) for k in keys]
+    identities = list(zip(*(column.to_pylist() for column in columns)))
+    # The native non-null Arrow types already prove the identity contract.
+    # Reduced exports can use wider integers and need the per-value check.
+    if not (all(col.type in (pa.string(), pa.large_string()) for col in columns[:2])
+            and all(col.type == pa.uint32() for col in columns[2:])
+            and all(col.null_count == 0 for col in columns)):
+        _require_identities(fields_pq, identities)
     return fields.num_rows, orphans, identities
 
 
@@ -557,24 +558,32 @@ class Checker:
             self._name_states[name] = states
         return states
 
-    def _tails(self, spelling, indices):
-        key = (spelling, indices)
+    def _tails(self, spellings, indices):
+        # Cache each ordered layout once. The object layout alone can have
+        # thousands of spellings, repeated for every declared property.
+        key = (spellings, indices)
         tails = self._encoded.get(key)
         if tails is None:
-            body = spelling.lower().encode("utf-32-le")
-            tails = self._encoded[key] = [(i, body + struct.pack("<I", i)) for i in indices]
+            suffixes = [(i, struct.pack("<I", i)) for i in indices]
+            tails = []
+            for spelling in spellings:
+                body = spelling.lower().encode("utf-32-le")
+                tails.extend((spelling, i, body + suffix) for i, suffix in suffixes)
+            self._encoded[key] = tails
         return tails
 
     def _find(self, checksum, spellings, indices, states):
         """Every `Hit` among `spellings` x `states` x `indices`, where each
         state is the CRC after the name under one labelled seed."""
+        if not states:
+            return []
+        tails = self._tails(spellings, indices)
         hits = []
         for label, state in states:
-            for spelling in spellings:
-                for index, tail in self._tails(spelling, indices):
-                    self.trials += 1
-                    if zlib.crc32(tail, state) == checksum:
-                        hits.append(Hit(spelling, label, index))
+            for spelling, index, tail in tails:
+                self.trials += 1
+                if zlib.crc32(tail, state) == checksum:
+                    hits.append(Hit(spelling, label, index))
         return hits
 
     def classify(self, field_type: str, name: str, checksum: int) -> Verdict:
