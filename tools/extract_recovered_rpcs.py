@@ -30,8 +30,9 @@ from wire_bits import ExactBits, WireError, column_rows, iter_selected, raw_hex,
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
           "checkpoint_export_groups.parquet", "events.parquet")
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-           "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits"]
+IDENTITY = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+            "group_path", "field_name", "handle", "compatible_checksum", "bit_count")
+COLUMNS = [*IDENTITY, "raw_bits"]
 ACTOR_CLASSES = {
     sig.ARMOR: {"LightArmorItem_C", "HeavyArmorItem_C", "PlasmaArmorItem_C"},
     sig.HEALTH: {
@@ -101,7 +102,7 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
     raw = row["raw_bits"]
     actor, obj, leaf = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
     cls = actors.get(actor)
-    record = {"physical_row_ordinal": ordinal, "identity": {k: row[k] for k in COLUMNS if k != "raw_bits"},
+    record = {"physical_row_ordinal": ordinal, "identity": {k: row[k] for k in IDENTITY},
               "raw_bits_hex": raw_hex(raw), "actor_class": cls,
               "call": None, "state_observation": None}
     try:
@@ -176,14 +177,17 @@ def observations(export, schema, registry, actors):
     with closing(iter_selected(export / "fields.parquet", COLUMNS, mask)) as rows:
         for _, frame in groupby(rows, lambda item: item[1]["time_ms"]):
             calls = []
-            states = defaultdict(list)
+            states = {}
             for ordinal, row in frame:
                 if row["field_name"] == "CurrentState":
-                    states[_state_key(row)].append((ordinal, row))
+                    states.setdefault(_state_key(row), []).append((ordinal, row))
                 else:
                     calls.append((ordinal, row))
             for ordinal, row in calls:
-                yield observation(row, ordinal, schema, registry, actors, states.get(_state_key(row), ()),
+                matching = ()
+                if states and row["group_path"] in sig.RESETS:
+                    matching = states.get(_state_key(row), ())
+                yield observation(row, ordinal, schema, registry, actors, matching,
                                   evidence=evidence, state_evidence=state_evidence)
 
 

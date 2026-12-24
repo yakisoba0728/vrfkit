@@ -258,11 +258,13 @@ class Function:
         return None
 
     @cached_property
-    def _handles(self):
-        return tuple(i for i, _, _ in self.fields)
+    def handle_sequences(self):
+        """The supported layouts include every field or omit all optional fields."""
+        full = tuple(i for i, _, _ in self.fields)
+        return full, tuple(i for i in full if i not in self.optional)
 
     def handles(self):
-        return self._handles
+        return self.handle_sequences[0]
 
 
 LIFE = Function("MulticastNotifySetLife", 34054743, SHOOTER + "DamageSectionComponent",

@@ -205,9 +205,7 @@ def _parameters(leaf, bits, function, schema, registry):
         raise WireError("parameter_checksums")
     fields = _members(bits)
     bits.finish()
-    expected = function.handles()
-    required = tuple(h for h in expected if h not in function.optional)
-    if tuple(fields) not in (expected, required):
+    if tuple(fields) not in function.handle_sequences:
         raise WireError("parameter_handles")
     if function == sig.DURATION and not fields and leaf != "ExpandTimer":
         raise WireError("missing_duration")
