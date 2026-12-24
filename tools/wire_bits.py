@@ -53,6 +53,12 @@ def packed_guid(value: int) -> bytes:
     return bytes(data)
 
 
+def valid_window(raw, bit_count):
+    """An exact byte buffer for the declared number of bits, including zero."""
+    return (isinstance(raw, bytes) and type(bit_count) is int and bit_count >= 0
+            and len(raw) == (bit_count + 7) // 8)
+
+
 class Bits:
     """LSB-first reader over a window, bounded to [pos, end). The class
     attributes are the rejection reasons a tool records; subclasses rename them."""
@@ -65,8 +71,7 @@ class Bits:
     REQUIRE_MINIMAL = False
 
     def __init__(self, raw: bytes, bit_count: int):
-        if (not isinstance(raw, bytes) or type(bit_count) is not int or bit_count < 0
-                or len(raw) != (bit_count + 7) // 8):
+        if not valid_window(raw, bit_count):
             raise WireError("invalid_window")
         self.raw, self.pos, self.end = raw, 0, bit_count
 
@@ -225,9 +230,12 @@ def parse_array(raw, bit_count, allowed=None, *, canonical=False):
     """A replicated array window as (capacity, elements, [(index, handle,
     width, payload)]). Every bit must be consumed. Canonical mode also
     requires minimal packed integers and zero high padding bits."""
-    if raw is None or type(bit_count) is not int or bit_count <= 0 or len(raw) != (bit_count + 7) // 8:
+    try:
+        bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
+    except WireError as exc:
+        raise InputError("invalid raw array window") from exc
+    if not bit_count:
         raise InputError("invalid raw array window")
-    bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
     if canonical and bit_count % 8 and raw[-1] >> (bit_count % 8):
         raise WireError("array_padding")
     capacity = bits.packed()

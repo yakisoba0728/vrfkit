@@ -312,7 +312,8 @@ class ParseArrayTests(unittest.TestCase):
 
     def test_a_window_that_disagrees_with_its_bit_count_is_refused(self):
         raw, count = array([])
-        for args in ((None, 8), (raw, 0), (raw, count + 8), (raw, str(count))):
+        for args in ((None, 8), (raw, 0), (raw, count + 8), (raw, str(count)), (1, 8),
+                     (bytearray(raw), count), (memoryview(raw), count), ("x", 8)):
             with self.subTest(args=args), self.assertRaisesRegex(wire.InputError, "invalid raw array window"):
                 wire.parse_array(*args)
 
