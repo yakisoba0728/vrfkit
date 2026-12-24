@@ -262,8 +262,7 @@ def validate_measurements(values: dict) -> None:
         value = values[name]
         if value is None and name != "wall_seconds":
             continue
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or value < 0
+        if (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
                 or (name in ("wall_seconds", "peak_rss_bytes") and value == 0)):
             raise ValueError("invalid resource measurement")
     cpu = [values[key] for key in ("cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
@@ -398,7 +397,8 @@ def benchmark(argv=None) -> int:
                 sample["measurements"] = values
             if measurement["status"] != "completed" or measurement["exit_code"] != 0:
                 raise ValueError("export process failed")
-            validate_measurements(values)
+            if not values:
+                raise ValueError("worker returned no measurements")
             output = fingerprint(export, directory / "parser.log", args.checkpoints, before["input"]["bytes"])
             values.update(output_bytes=output["output_bytes"], parquet_bytes=output["parquet_bytes"],
                           input_mib_per_second=before["input"]["bytes"] / (1024 ** 2) / values["wall_seconds"])

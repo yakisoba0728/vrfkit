@@ -159,9 +159,14 @@ class MeasurementTests(TempDirTestCase):
     def test_invalid_measurement_and_partial_cpu_values_are_rejected(self):
         values = {"wall_seconds": 1.0, **bench.resource_metrics(None, 1.0, "Windows")}
         bench.validate_measurements(values)
-        for key, value in (("wall_seconds", float("nan")), ("wall_seconds", 0),
-                           ("peak_rss_bytes", -1), ("cpu_total_seconds", 1.0),
-                           ("io_input_blocks", True)):
+        cases = [("wall_seconds", float("nan")), ("wall_seconds", 0),
+                 ("peak_rss_bytes", -1), ("cpu_total_seconds", 1.0),
+                 ("io_input_blocks", True)]
+        cases.extend((key, 10**500) for key in
+                     ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds",
+                      "cpu_total_seconds", "cpu_utilization_percent",
+                      "peak_rss_bytes", "io_input_blocks", "io_output_blocks"))
+        for key, value in cases:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 bench.validate_measurements({**values, key: value})
 
