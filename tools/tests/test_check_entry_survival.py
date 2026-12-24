@@ -124,6 +124,17 @@ class ClassificationTests(unittest.TestCase):
                          [("13.02", f"table|{OLD}|Deployed", "moved", True)])
         self.assertIn("rare", judgement.findings[0].successors[0].rule)
 
+    def test_rarity_counts_groups_across_the_window_once_per_pair(self):
+        pair = [("Owner", 99, 11), ("Owner", 99, 12)]
+        cat = catalog(table(OLD, "Owner", GUID))
+        for last, category in (("second", "moved"), ("third", "vanished")):
+            with self.subTest(last=last):
+                reps = [replay("13.01", {OLD: pair, "first": pair, "second": pair}),
+                        replay("13.02", {OLD: pair, last: pair}),
+                        replay("13.03", {"unrelated": pair})]
+                _, judgement = judge(reps, cat)
+                self.assertEqual([f.category for f in judgement.findings], [category])
+
     def test_a_generic_field_does_not_nominate_a_successor(self):
         """`Owner` sits on hundreds of groups; a new class declaring it is not
         a successor of every class that stopped being used."""

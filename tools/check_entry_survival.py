@@ -757,29 +757,47 @@ def _rule_rank(rule: str) -> int:
     return 1 if rule.startswith("one short token") else 2
 
 
-def find_successors(tally_: Tally, group: str, build: str, window: list[str]) -> list[Successor]:
+def _successor_index(tally_: Tally, build: str, window: list[str]):
+    """Index new groups and the pairs they could share with a vanished group.
+
+    Rarity counts distinct groups across the entire reference window. A field
+    declared on several handles or builds in one group still counts once.
+    """
+    previous = set().union(*(tally_.group_replays[b] for b in window))
+    fresh = collections.defaultdict(dict)
+    owners = {}
+    for group in tally_.group_replays[build]:
+        if group not in previous:
+            pairs = tally_.pairs([build], group)
+            fresh[group_kind(group)][group] = pairs
+            for pair in pairs:
+                owners.setdefault(pair, set())
+    if owners:
+        for b in window:
+            for group, declarations in tally_.by_group(b).items():
+                for name, checksum, _ in declarations:
+                    groups = owners.get((name, checksum))
+                    if groups is not None and len(groups) <= RARE_PAIR_GROUPS:
+                        groups.add(group)
+    rare = {pair for pair, groups in owners.items() if len(groups) <= RARE_PAIR_GROUPS}
+    return fresh, rare
+
+
+def find_successors(tally_: Tally, group: str, build: str, window: list[str],
+                    *, index=None) -> list[Successor]:
     """Groups that took over from `group`, which `build` no longer declares:
     the successor rule of the module docstring's `moved` state (`leaf_rule`,
     or one of `group`'s RARE reference pairs)."""
-    in_window = set()
-    for b in window:
-        in_window.update(tally_.group_replays[b])
-    kind = group_kind(group)
-    fresh = [g for g in tally_.group_replays[build]
-             if g not in in_window and group_kind(g) == kind and g != group]
+    by_kind, rare = index if index is not None else _successor_index(tally_, build, window)
+    fresh = by_kind.get(group_kind(group))
     if not fresh:
         return []
     old_pairs = tally_.pairs(window, group)
-    pair_groups = collections.defaultdict(set)
-    for b in window:
-        for g, declared in tally_.by_group(b).items():
-            for (n, c, _) in declared:
-                if (n, c) in old_pairs:
-                    pair_groups[(n, c)].add(g)
-    rare = {p for p in old_pairs if len(pair_groups[p]) <= RARE_PAIR_GROUPS}
+    rare = rare & old_pairs
     out = []
-    for g in fresh:
-        cur_pairs = tally_.pairs([build], g)
+    for g, cur_pairs in fresh.items():
+        if g == group:
+            continue
         rule = leaf_rule(group, g)
         if rule is None and rare & cur_pairs:
             rule = f"shares {len(rare & cur_pairs)} rare field(s)"
@@ -893,14 +911,17 @@ def judge(tally_: Tally, catalog: Catalog, overlay: Overlay) -> Judgement:
         n_ref = sum(tally_.replays[b] for b in window)
         n_cur = tally_.replays[build]
         successor_cache: dict = {}
+        index = None
         for entry in catalog.entries:
-            k_ref = sum(tally_.hits[entry][b] for b in window)
+            hits = tally_.hits[entry]
+            k_ref = sum(hits[b] for b in window)
             if k_ref == 0:
                 continue
             counts["judged"] += 1
-            c_ref = sum(tally_.contexts[entry][b] for b in window)
-            k = tally_.hits[entry][build]
-            c = tally_.contexts[entry][build]
+            contexts = tally_.contexts[entry]
+            c_ref = sum(contexts[b] for b in window)
+            k = hits[build]
+            c = contexts[build]
             if k:
                 counts["survived"] += 1
                 if entry.kind in ("table", "handle"):
@@ -938,8 +959,10 @@ def judge(tally_: Tally, catalog: Catalog, overlay: Overlay) -> Judgement:
             successors = []
             if entry.group is not None:
                 if entry.group not in successor_cache:
+                    if index is None:
+                        index = _successor_index(tally_, build, window)
                     successor_cache[entry.group] = find_successors(
-                        tally_, entry.group, build, window)
+                        tally_, entry.group, build, window, index=index)
                 successors = successor_cache[entry.group]
             f = Finding(build, window, entry, "moved" if successors else "vanished", k_ref,
                         c_ref, n_ref, c, n_cur, p, evidenced, successors)
