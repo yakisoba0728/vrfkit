@@ -23,9 +23,14 @@ and 2,037,181 `SubjectUniqueId` rows on 19 builds. All 96,657 rows in a
 outside the player roster. `tools/extract_unique_ids.py` compares typed
 values and subjects. `tools/check_unique_ids.py` checks the PlayerState
 and observer identities and reports counts only.
+The [connection comparison](CONNECTIONS.md) also verifies subjects in
+all six array routes, including the extra player and observer slots.
 
 ## Remaining work
 
+- Seek independent labels for the four [connection codes](CONNECTIONS.md).
+  Inspect the 162 base slots that still differ from the prediction
+  after the roster comparison. Keep absent and null owners distinct.
 - Resolve the remaining [input](INPUT_EVENTS.md) ambiguities. In particular,
   tag 4's trailer occurs on both null and non-null references. Timed code
   3 has several associations and the release-only codes still have no

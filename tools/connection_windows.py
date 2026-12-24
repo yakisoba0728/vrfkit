@@ -25,8 +25,10 @@ def decode(raw, bit_count, parent):
     return _read(raw, bit_count, parent, extended=False)
 
 
-def _account(value):
-    return type(value) is str and value.isascii() and check_unique_ids.SHAPE.fullmatch(value.encode("ascii"))
+def is_account(value):
+    """Check the measured account spelling without printing or returning the string."""
+    return (type(value) is str and value.isascii()
+            and check_unique_ids.SHAPE.fullmatch(value.encode("ascii")) is not None)
 
 
 def decode_with_observer(raw, bit_count, parent, build, observer):
@@ -36,7 +38,7 @@ def decode_with_observer(raw, bit_count, parent, build, observer):
     new subject. The caller checks the observer's own Subject and UniqueId
     in the same stream and checkpoint before supplying this account.
     """
-    if build != "++Ares-Core+release-13.04" or parent not in (29, 47) or not _account(observer):
+    if build != "++Ares-Core+release-13.04" or parent not in (29, 47) or not is_account(observer):
         raise WireError("observer_scope")
     capacity, changes = _read(raw, bit_count, parent, extended=True)
     for item in changes:
@@ -54,7 +56,7 @@ def decode_with_roster(raw, bit_count, parent, build, roster):
     if (build not in ("++Ares-Core+release-13.02", "++Ares-Core+release-13.05")
             or parent not in (29, 47)
             or not isinstance(roster, (list, tuple)) or len(roster) != 11
-            or not all(map(_account, roster)) or len(set(roster)) != 11):
+            or not all(map(is_account, roster)) or len(set(roster)) != 11):
         raise WireError("roster_scope")
     capacity, changes = _read(raw, bit_count, parent, extended=True)
     subjects = [entry["subject"] for entry in changes if entry["subject"] is not None]

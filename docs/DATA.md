@@ -404,6 +404,8 @@ with its own field and be absent from the player roster. The
   slots. Four replays on 13.02 and 13.05 have eleven distinct players.
   Two on 13.04 include a separate observer. Verify these identities
   before accepting the extra slot. Keep all account values private.
+  [Compare the copies](CONNECTIONS.md) by owner and team before
+  using a connection code or AFK observation.
 
 ### Round 2 data typing
 
