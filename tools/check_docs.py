@@ -376,12 +376,25 @@ def quotes_number(text: str, number: str) -> bool:
     return re.search(rf"(?<!\d)(?<!\d,){re.escape(number)}(?!\d)(?!,\d)", text) is not None
 
 
+# Match the whole candidate before checking comma placement. A build range
+# such as "12.01--12.05 handles ..." makes no claim about a table size.
+INTEGER_CLAIM = r"(?<![\w.,/+-])(\d[\d,]*)"
+MEASURED_CLAIM = r"(?<![\w.,+-])([+-]?\d(?:[\d,.]*\d)?)"
+
+
+def count_digits(raw: str) -> str | None:
+    """Compare as strings so even a very long malformed claim can be reported."""
+    if re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", raw):
+        return raw.replace(",", "")
+    return None
+
+
 #: How prose states the two table sizes, narrow enough that a match is always
 #: that claim; every match must be live, so a stale figure cannot hide beside a
 #: correct one.
 TABLE_CLAIM_RE = (
-    ("overlay table", 0, re.compile(r"(\d[\d,]*)\s+entries\b")),
-    ("handle table", 1, re.compile(r"(\d[\d,]*)\s+handles\b")),
+    ("overlay table", 0, re.compile(INTEGER_CLAIM + r"\s+entries\b")),
+    ("handle table", 1, re.compile(INTEGER_CLAIM + r"\s+handles\b")),
 )
 
 
@@ -396,7 +409,7 @@ def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
         for i, line in enumerate(text.splitlines(), 1)
         for what, index, pattern in TABLE_CLAIM_RE
         for quoted in pattern.findall(line)
-        if quoted.replace(",", "") != lengths[index]
+        if count_digits(quoted) != lengths[index]
     ]
 
 
@@ -435,7 +448,7 @@ def check_source_table_size() -> list[str]:
 #: How the docs state a suite size, narrow enough that a match is always a
 #: claim about one of the two suites; the suite may sit between the number and
 #: the noun ("807 Rust tests").
-TEST_COUNT_RE = re.compile(r"(\d[\d,]*)\s+(?:(Rust|Python)\s+)?(?:tests|passing)\b")
+TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)\b")
 
 
 def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int, str, str]]:
@@ -468,7 +481,7 @@ def unquoted_test_counts(docs: dict[str, str], counts: dict[str, int], *,
     return [f"{name}: {label} test count is {count}, not quoted"
             for label, count in counts.items()
             for name, text in docs.items()
-            if not any(q.replace(",", "") == str(count)
+            if not any(count_digits(q) == str(count)
                        for _i, q, _suite in test_count_claims(text, platform))]
 
 
@@ -486,7 +499,10 @@ def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
             for name, text in docs.items()
             for i, quoted, _suite in test_count_claims(text, platform)
         ]
-        distinct = {quoted.replace(",", "") for _, _, quoted in seen}
+        distinct = {count_digits(quoted) for _, _, quoted in seen}
+        if None in distinct:
+            return [f"{name}:{i}: malformed test count {quoted}"
+                    for name, i, quoted in seen if count_digits(quoted) is None]
         if len(distinct) > 2:
             sites = ", ".join(f"{name}:{i} says {quoted}" for name, i, quoted in seen)
             return [
@@ -509,7 +525,7 @@ LINK_ONLY_DOCS = ("CHANGELOG.md", ".github/PULL_REQUEST_TEMPLATE.md")
 #: Where a doc states the release it describes. Each pattern captures the
 #: version it quotes; every capture must equal the Cargo workspace version, and
 #: a doc with none is reported, so the check cannot pass by finding nothing.
-RELEASE_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+RELEASE_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[\w.+-]*[\w+-])?"
 RELEASE_CLAIM_RES = (
     re.compile(rf"(?:These examples target|The current release is) \[?\*\*({RELEASE_VERSION})\*\*"),
     re.compile(rf"(?:releases/tag/|--branch |Select the `|\(tag `)v({RELEASE_VERSION})"),
@@ -523,12 +539,12 @@ RELEASE_DOCS = ("README.md", "docs/ADOPTION.md", "docs/USAGE.md")
 #: its line or within `window` lines above (prose wraps: "`ADDITIONS` ..." then
 #: "currently 142 of them").
 MEASURED_RE = {
-    "corrections": (re.compile(r"(\d+) corrections"), None, 0),
-    "additions": (re.compile(r"currently (\d+) of them"),
+    "corrections": (re.compile(MEASURED_CLAIM + r" corrections"), None, 0),
+    "additions": (re.compile(rf"currently {MEASURED_CLAIM} of them"),
                   re.compile(r"ADDITIONS"), 2),
-    "golden": (re.compile(r"(\d+) mechanically extracted golden vectors"), None, 0),
+    "golden": (re.compile(MEASURED_CLAIM + r" mechanically extracted golden vectors"), None, 0),
     # "N builds" is generic, so only on a line naming the semantic guard.
-    "metrics_builds": (re.compile(r"(\d+) builds\b"),
+    "metrics_builds": (re.compile(MEASURED_CLAIM + r" builds\b"),
                        re.compile(r"check_metrics_baseline"), 0),
 }
 
@@ -572,6 +588,9 @@ def cargo_toolchain() -> list[str]:
 def check_release_version(docs: dict[str, str], version: str) -> list[str]:
     """Every release version a doc quotes as the current one is `version`, the
     Cargo workspace version, and each doc quotes at least one."""
+    # As in package_release, tags can omit or vary SemVer build metadata.
+    expected = re.compile(re.escape(version.partition("+")[0])
+                          + r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
     problems = []
     for name, text in docs.items():
         quoted = [(i, found) for i, line in enumerate(text.splitlines(), 1)
@@ -579,7 +598,7 @@ def check_release_version(docs: dict[str, str], version: str) -> list[str]:
         if not quoted:
             problems.append(f"{name}: names no release version; expected {version}")
         problems += [f"{name}:{i}: says release {found}, but the workspace version is {version}"
-                     for i, found in quoted if found != version]
+                     for i, found in quoted if not expected.fullmatch(found)]
     return problems
 
 
@@ -799,24 +818,21 @@ def check_baseline_figures(
         for table_name, expected in figures.items():
             pattern = re.compile(
                 rf"^\|\s*`?{re.escape(table_name)}`?\s*\|"
-                rf"\s*([\d,]+)\s*\|\s*([\d,]+)\s*\|",
+                r"\s*([+-]?[\d,.]+)\s*\|\s*([+-]?[\d,.]+)\s*\|",
                 re.MULTILINE,
             )
-            matches = pattern.findall(text)
+            matches = list(pattern.finditer(text))
             if not matches:
                 problems.append(
                     f"{doc_name}: measured export table is missing {table_name}"
                 )
                 continue
-            for quoted_rows, quoted_bytes in matches:
-                actual = (
-                    int(quoted_rows.replace(",", "")),
-                    int(quoted_bytes.replace(",", "")),
-                )
-                if actual != expected:
+            for match in matches:
+                if tuple(map(count_digits, match.groups())) != tuple(map(str, expected)):
+                    line = text.count("\n", 0, match.start()) + 1
                     problems.append(
-                        f"{doc_name}: {table_name} says {actual[0]:,} rows / "
-                        f"{actual[1]:,} bytes, baseline says {expected[0]:,} / "
+                        f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
+                        f"{match[2]} bytes, baseline says {expected[0]:,} / "
                         f"{expected[1]:,}"
                     )
     return problems
@@ -846,7 +862,7 @@ OVERLAY_PARTITION = ("overlay_decoded_ok", "overlay_decode_errors",
 
 #: `Typed` is not stored: it is `Decoded OK / Rows offered` as a percentage,
 #: derived rather than pinned so it cannot drift from the two counters.
-TYPED_RE = re.compile(r"Typed:\s*([\d.]+)%")
+TYPED_RE = re.compile(r"Typed:\s*([+-]?[\d,.]+)%")
 
 
 def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
@@ -885,7 +901,7 @@ def stale_overlay_counters(docs: dict[str, str],
     """
     problems = []
     label_patterns = [
-        (label, key, re.compile(rf"{re.escape(label)}:\s*([\d,]+)"))
+        (label, key, re.compile(rf"{re.escape(label)}:\s*{MEASURED_CLAIM}"))
         for label, key in OVERLAY_COUNTER_KEYS.items()
         if key in counters
     ]
@@ -896,13 +912,16 @@ def stale_overlay_counters(docs: dict[str, str],
                 if f"{label}:" not in line:
                     continue
                 for quoted in pattern.findall(line):
-                    if int(quoted.replace(",", "")) != counters[key]:
+                    if count_digits(quoted) != str(counters[key]):
                         problems.append(
                             f"{name}:{i}: says {label} {quoted}, but "
                             f"counters.{key} is {counters[key]:,}")
             if not check_typed or "Typed:" not in line:
                 continue
             for quoted in TYPED_RE.findall(line):
+                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?|\.[0-9]+", quoted):
+                    problems.append(f"{name}:{i}: malformed Typed percentage {quoted}%")
+                    continue
                 # Compared at the precision the doc chose, so 75.1 and 75.10
                 # are the same claim and 75.2 is not.
                 places = len(quoted.partition(".")[2])
@@ -964,12 +983,15 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
             for what, (pattern, context, window) in MEASURED_RE.items():
                 if what not in live:
                     continue
+                claims = pattern.findall(line)
+                if not claims:
+                    continue
                 if context is not None:
                     scope = lines[max(0, i - 1 - window):i]
                     if not any(context.search(ln) for ln in scope):
                         continue
-                for quoted in pattern.findall(line):
-                    if int(quoted) != live[what]:
+                for quoted in claims:
+                    if count_digits(quoted) != str(live[what]):
                         problems.append(
                             f"{name}:{i}: says {quoted} {what}, but it is "
                             f"{live[what]}")

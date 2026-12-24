@@ -546,7 +546,8 @@ class TestCountTests(unittest.TestCase):
         self.assertEqual(guard.unquoted_test_counts({"a.md": "**1,233 passing**"}, counts), [])
         self.assertEqual(guard.unquoted_test_counts({"a.md": "1233 Python tests"}, counts), [])
         # A number that merely contains the count, or is not a count claim, quotes nothing.
-        for text in ("a byte count of 91,233,120", "1233 rows"):
+        for text in ("a byte count of 91,233,120", "1233 rows", "1,,233 tests",
+                     "1,2,33 passing", "0.1233 tests"):
             with self.subTest(text=text):
                 self.assertEqual(len(guard.unquoted_test_counts({"a.md": text}, counts)), 1)
 
@@ -604,6 +605,12 @@ class TableSizeClaimTests(unittest.TestCase):
     one line from the correct one."""
 
     LENGTHS = ("1255", "84")
+
+    def test_bad_grouping_cannot_match_and_build_ranges_are_prose(self):
+        docs = {"a.md": "1,,255 entries\n12.01--12.05 handles these records"}
+        problems = guard.stale_table_size_claims(docs, self.LENGTHS)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("a.md:1", problems[0])
 
     def test_a_stale_entry_count_beside_the_live_one_is_caught(self):
         docs = {"README.md": "the overlay table (1,255 entries, 84 handles)\n"
@@ -674,6 +681,9 @@ class ContradictingCountTests(unittest.TestCase):
         docs = {"README.md": "394 tests", "USAGE.md": "394 passing"}
         self.assertEqual(guard.contradicting_test_counts(docs), [])
 
+    def test_fast_mode_reports_bad_grouping_even_beside_the_same_digits(self):
+        self.assertTrue(guard.contradicting_test_counts({"a.md": "1,,233 tests\n1,233 tests"}))
+
     def test_a_stale_highlight_is_a_third_count(self):
         docs = {"README.md": "- **390 Rust tests** plus\n394 passing",
                 "USAGE.md": "# 133 passing"}
@@ -710,6 +720,15 @@ class MeasuredCountTests(unittest.TestCase):
     def test_live_correction_count_is_pinned(self):
         # Pinned on purpose: a verified typing change must change it visibly.
         self.assertEqual(guard.measured_counts()["corrections"], 346)
+
+    def test_decimal_and_malformed_comma_are_not_suffix_matched(self):
+        for text, live in (("12.5 corrections", 5), ("1,,2 corrections", 2), ("-12 corrections", 12)):
+            with self.subTest(text=text):
+                problems = guard.stale_measured_counts({"x.md": text}, {"corrections": live})
+                self.assertTrue(problems and problems[0].startswith("x.md:1"), problems)
+        self.assertEqual(guard.stale_measured_counts(
+            {"x.md": "(1,234 corrections).\n12 builds"},
+            {"corrections": 1234, "metrics_builds": 7}), [])
 
 
 class GeneratedInventoryTests(unittest.TestCase):
@@ -756,6 +775,24 @@ class BaselineFigureTests(unittest.TestCase):
         self.assertGreater(len(expected), 1, "the baseline lost its checkpoint tables")
         tables = guard.baseline_table_figures()
         self.assertEqual({name: tables.get(name) for name in expected}, expected)
+
+    def test_malformed_comma_grouped_cell_is_reported_not_coerced(self):
+        problems = guard.check_baseline_figures(
+            {"README.md": "| `fields.parquet` | 1,,2 | 34 |"}, {"fields.parquet": (12, 34)})
+        self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
+
+
+class OverlayCounterTests(unittest.TestCase):
+    COUNTERS = {**dict.fromkeys(guard.OVERLAY_COUNTER_KEYS.values(), 12), "overlay_rows_offered": 12}
+
+    def test_malformed_counter_decimal_and_typed_literals_are_line_problems(self):
+        for line in ("Decoded OK: 1,,2", "Decoded OK: 12.5", "Decoded OK: -12",
+                     "Decoded OK: １２", "Typed: 1.2.3%", "Typed: .%"):
+            with self.subTest(line=line):
+                problems = guard.stale_overlay_counters({"README.md": line}, self.COUNTERS)
+                self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
+        self.assertEqual(guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 12\nTyped: 100.0%\nTyped: ."}, self.COUNTERS), [])
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -804,6 +841,19 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(guard.check_release_version(docs, guard.workspace_version()), [])
         for text in docs.values():
             self.assertTrue(any(p.search(text) for p in guard.RELEASE_CLAIM_RES))
+
+    def test_build_metadata_is_normalized_but_prerelease_must_match(self):
+        for dv, wv in (("0.9.0", "0.9.0+meta"), ("0.9.0+meta", "0.9.0+meta"),
+                       ("0.9.0+meta", "0.9.0"), ("1.0.0-rc-2+one.two", "1.0.0-rc-2+other")):
+            with self.subTest(doc=dv, workspace=wv):
+                self.assertEqual(guard.check_release_version(self.docs(dv), wv), [])
+        self.assertTrue(guard.check_release_version(self.docs("0.9.0-rc.2"), "0.9.0-rc.1+meta"))
+
+    def test_a_correct_release_prefix_does_not_hide_a_mistyped_tag(self):
+        for suffix in (".1", "junk", "+"):
+            with self.subTest(suffix=suffix):
+                docs = {"README.md": "target release 0.8.1.\n--branch v0.8.1" + suffix}
+                self.assertTrue(guard.check_release_version(docs, "0.8.1"))
 
 
 class MojibakeTests(unittest.TestCase):
