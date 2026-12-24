@@ -315,6 +315,27 @@ class ReportTests(unittest.TestCase):
         self.assertIn("field(s) (0 without a name or checksum)", out)
         self.assertIn("OK:", out)
 
+    def test_checksum_and_group_only_contexts_count_every_replay(self):
+        """Checksum contexts come from groups carried anywhere in the input,
+        while remap and alias contexts are per replay."""
+        remap = "/Game/RemapTarget.Target_ClassNetCache"
+        alias = "/Game/Old.Old_C"
+        cat = catalog(
+            guard.Entry("checksum", checksum=11, ftype=BOOL),
+            guard.Entry("remap", remap),
+            guard.Entry("alias", alias))
+        reps = (many("13.01", 20, {STATE: [("Deployed", 11, 3)]})
+                + many("13.02", 20, {STATE: [("Other", 12, 4)]}))
+        _, judgement = judge(iter(reps), cat)
+        self.assertEqual(categories(judgement),
+                         [("13.02", "checksum|11", "field-missing", True)])
+        code, out, _ = run_cli(lambda _: guard.run(
+            reps, cat, [], guard.LoadStats(), show=r"checksum\|11|remap|alias"))
+        self.assertEqual(code, 1)
+        self.assertIn("checksum 11\n    20/20 0/20", out)
+        self.assertIn(f"remap {remap}\n    0/20 0/20", out)
+        self.assertIn(f"alias {alias}\n    0/20 0/20", out)
+
     def test_pass_and_fail_do_not_look_alike(self):
         cat = catalog(table(STATE, "bArmed"))
         good = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
@@ -611,6 +632,35 @@ class RegionTests(TempDirTestCase):
         self.assertEqual(code, 2)
         self.assertIn("FAILED", err.getvalue())
 
+    def test_reference_windows_stay_inside_one_region(self):
+        """The china window is filled from china replays only, repeated roots
+        do not inflate the sample, and each build's exports add up."""
+        tmp = self.tmp()
+        root = tmp / "exports"
+        for build, count, prefix in (("china-12.08", 2, "cn-old"),
+                                     ("china-13.01", 15, "cn-a"),
+                                     ("china-13.02", 15, "cn-b"),
+                                     ("china-13.03", 15, "cn-c")):
+            for i in range(count):
+                write_export(root / f"{prefix}{i}", build, {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "global-old", "12.08", {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "global-a", "13.01", {STATE: [("bArmed", 11, 3)]})
+        empty = tmp / "empty.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        report = tmp / "report.json"
+        code, out, err = run_cli(
+            guard.main, "--root", str(root), "--root", str(root), "--region", "china",
+            "--expected", str(empty), "--json", str(report))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("exports skipped as another region: 2", out)
+        builds = json.loads(report.read_text(encoding="utf-8"))["builds"]
+        self.assertEqual([(b["build"], b["replays"], b["reference"]) for b in builds], [
+            ("china-12.08", 2, []),
+            ("china-13.01", 15, ["china-12.08"]),
+            ("china-13.02", 15, ["china-13.01", "china-12.08"]),
+            ("china-13.03", 15, ["china-13.02", "china-13.01"]),
+        ])
+
 
 class LoadTests(TempDirTestCase):
     def test_join_uses_values_across_checkpoint_row_group_dictionaries(self):
@@ -708,6 +758,30 @@ class LoadTests(TempDirTestCase):
         found = guard.discover([root], [], stats)
         self.assertEqual([p.name for p in found], ["a"])
         self.assertEqual([p.name for p in stats.skipped], [".a.vrfkit-staging-12-3"])
+
+    def test_duplicate_version_and_compare_errors_keep_their_precedence(self):
+        """A wrong compare set still reports the compare error before the
+        duplicate-version error the same input raises on a normal run."""
+        tmp = self.tmp()
+        root = tmp / "exports"
+        write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "b", "13.02", {STATE: [("bArmed", 11, 3)]})
+        (root / "c").mkdir(parents=True)
+        (root / "c" / "manifest.json").write_text(json.dumps({
+            "replay_build": "++Other+release-13.02",
+            "net_field_export_groups": [{"path": STATE, "fields": [
+                {"handle": 3, "name": "bArmed", "compatible_checksum": 11}]}]}),
+            encoding="utf-8")
+        empty = tmp / "empty.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        code, _, err = run_cli(guard.main, "--root", str(root), "--expected", str(empty))
+        self.assertEqual(code, 2)
+        self.assertIn("two build strings carry the same version", err)
+        code, _, err = run_cli(guard.main, "--root", str(root), "--compare", "13.01", "13.02",
+                               "--expected", str(empty))
+        self.assertEqual(code, 2)
+        self.assertIn("--compare requires one distinct build per requested release", err)
+        self.assertNotIn("same version", err)
 
     def test_main_reads_the_real_tables_and_the_committed_expected_list(self):
         """End to end: every committed item names a finding this input

@@ -81,6 +81,7 @@ import json
 import math
 import re
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -596,94 +597,95 @@ class Tally:
         return {(n, c) for b in builds for (n, c, _) in self.by_group(b).get(group, ())}
 
 
-def tally(replays: list[Replay], catalog: Catalog, overlay: Overlay) -> Tally:
+def tally(replays: Iterable[Replay], catalog: Catalog, overlay: Overlay) -> Tally:
     kinds = catalog.by_kind()
-    by_build = collections.defaultdict(list)
-    for r in replays:
-        by_build[r.build].append(r)
-    versions = {b: build_version(b) for b in by_build}
-    if len(set(versions.values())) != len(versions):
-        raise InputError("two build strings carry the same version; cannot order them")
-    builds = sorted(by_build, key=versions.get)
-
+    # A checksum's carriers can first appear in a later export. Keep only
+    # each replay's group set until all carriers are known.
+    groups_by_build = collections.defaultdict(list)
     hits = collections.defaultdict(collections.Counter)
     contexts = collections.defaultdict(collections.Counter)
     identities = collections.defaultdict(lambda: collections.defaultdict(set))
     conflicts = collections.defaultdict(collections.Counter)
-    group_replays = {b: collections.Counter() for b in builds}
-    declarations = {b: collections.Counter() for b in builds}
-    replay_count = {b: len(by_build[b]) for b in builds}
-
-    # The groups that carry each learned checksum anywhere in the input: a
-    # checksum entry's "group" for the field-missing test.
-    carriers = collections.defaultdict(set)
-    for r in replays:
-        for group, _, checksum, _ in r.fields:
-            if checksum in overlay.checksums:
-                carriers[checksum].add(group)
+    group_replays = collections.defaultdict(collections.Counter)
+    declarations = collections.defaultdict(collections.Counter)
     group_keyed = kinds["table"] + kinds["handle"]
     literal_keyed = kinds["scoped"] + kinds["route"]
 
-    for build in builds:
-        for r in by_build[build]:
-            group_replays[build].update(r.groups)
-            declarations[build].update(r.fields)
-            effective = set(r.groups)
-            effective.update(overlay.aliases[g] for g in r.groups if g in overlay.aliases)
-            hit: set = set()
-            conflicted: set = set()
+    for r in replays:
+        build = r.build
+        groups_by_build[build].append(r.groups)
+        group_replays[build].update(r.groups)
+        declarations[build].update(r.fields)
+        effective = set(r.groups)
+        effective.update(overlay.aliases[g] for g in r.groups if g in overlay.aliases)
+        hit: set = set()
+        conflicted: set = set()
 
-            def note(entry, name, checksum):
-                hit.add(entry)
-                identities[entry][build].add((name, checksum))
+        def note(entry, name, checksum):
+            hit.add(entry)
+            identities[entry][build].add((name, checksum))
 
-            for group, name, checksum, handle in r.fields:
-                resolved = overlay.resolve(group, name, checksum, handle)
-                if resolved is not None and resolved.step in ("table", "alias"):
-                    note(resolved.entry, name, checksum)
-                if handle is not None:
-                    via, state = overlay.handle_state(group, name, handle)
-                    if state == "hit":
-                        note(via, name, checksum)
-                    elif state == "conflict":
-                        conflicted.add(via)
-                if checksum is not None:
-                    scoped = overlay.scoped.get((name, group, checksum))
-                    if scoped is not None:
-                        note(scoped, name, checksum)
-                    learned = overlay.checksums.get(checksum)
-                    if learned is not None:
-                        note(learned, name, checksum)
-                    route = (overlay.routes.get((group, name, checksum))
-                             or overlay.routes.get(("*", name, checksum)))
-                    if route is not None:
-                        note(route, name, checksum)
-            for group in r.groups:
-                for table in (overlay.remaps, overlay.alias_entries):
-                    if group in table:
-                        hit.add(table[group])
+        for group, name, checksum, handle in r.fields:
+            resolved = overlay.resolve(group, name, checksum, handle)
+            if resolved is not None and resolved.step in ("table", "alias"):
+                note(resolved.entry, name, checksum)
+            if handle is not None:
+                via, state = overlay.handle_state(group, name, handle)
+                if state == "hit":
+                    note(via, name, checksum)
+                elif state == "conflict":
+                    conflicted.add(via)
+            if checksum is not None:
+                scoped = overlay.scoped.get((name, group, checksum))
+                if scoped is not None:
+                    note(scoped, name, checksum)
+                learned = overlay.checksums.get(checksum)
+                if learned is not None:
+                    note(learned, name, checksum)
+                route = (overlay.routes.get((group, name, checksum))
+                         or overlay.routes.get(("*", name, checksum)))
+                if route is not None:
+                    note(route, name, checksum)
+        for group in r.groups:
+            for table in (overlay.remaps, overlay.alias_entries):
+                if group in table:
+                    hit.add(table[group])
 
-            for entry in hit:
-                hits[entry][build] += 1
-            for entry in conflicted:
-                conflicts[entry][build] += 1
-            for entry in group_keyed:
-                if entry.group in effective:
-                    contexts[entry][build] += 1
-            for entry in literal_keyed:
-                if entry.group == "*":
-                    if any(n == entry.name and c == entry.checksum
-                           for _, n, c, _ in r.fields):
-                        contexts[entry][build] += 1
-                elif entry.group in r.groups:
-                    contexts[entry][build] += 1
-            for entry in kinds["checksum"]:
-                if any(g in r.groups for g in carriers.get(entry.checksum, ())):
-                    contexts[entry][build] += 1
-            for entry in kinds["remap"] + kinds["alias"]:
+        for entry in hit:
+            hits[entry][build] += 1
+        for entry in conflicted:
+            conflicts[entry][build] += 1
+        for entry in group_keyed:
+            if entry.group in effective:
                 contexts[entry][build] += 1
+        for entry in literal_keyed:
+            if entry.group == "*":
+                if any(n == entry.name and c == entry.checksum
+                       for _, n, c, _ in r.fields):
+                    contexts[entry][build] += 1
+            elif entry.group in r.groups:
+                contexts[entry][build] += 1
+    versions = {b: build_version(b) for b in groups_by_build}
+    if len(set(versions.values())) != len(versions):
+        raise InputError("two build strings carry the same version; cannot order them")
+    builds = sorted(versions, key=versions.get)
+    replay_count = {b: len(groups_by_build[b]) for b in builds}
+    for entry in kinds["remap"] + kinds["alias"]:
+        contexts[entry].update(replay_count)
+    carriers = collections.defaultdict(set)
+    for fields in declarations.values():
+        for group, _, checksum, _ in fields:
+            if checksum in overlay.checksums:
+                carriers[checksum].add(group)
+    for entry in kinds["checksum"]:
+        paths = carriers.get(entry.checksum)
+        if paths:
+            for build in builds:
+                count = sum(not paths.isdisjoint(groups) for groups in groups_by_build[build])
+                if count:
+                    contexts[entry][build] = count
     return Tally(builds, replay_count, hits, contexts, identities, conflicts,
-                 group_replays, declarations)
+                 {b: group_replays[b] for b in builds}, {b: declarations[b] for b in builds})
 
 
 def p_absent(total: int, hits: int, drawn: int) -> float:
@@ -1186,7 +1188,7 @@ def to_json(tally_: Tally, catalog: Catalog, judgement: Judgement, stale: list) 
     }
 
 
-def run(replays: list[Replay], catalog: Catalog, expected: list[dict], stats: LoadStats,
+def run(replays: Iterable[Replay], catalog: Catalog, expected: list[dict], stats: LoadStats,
         verbose: bool = False, show: str | None = None,
         json_path: Path | None = None, expected_name: str = EXPECTED_JSON.name) -> int:
     overlay = Overlay(catalog)
@@ -1268,6 +1270,31 @@ def run(replays: list[Replay], catalog: Catalog, expected: list[dict], stats: Lo
     return 0
 
 
+def _replays(dirs, stats, compare):
+    """Stream selected exports, checking the requested build set after discovery."""
+    wanted = parse_compare(compare, stats.region)[1] if compare else None
+    builds = set()
+    for directory in dirs:
+        manifest = None
+        if wanted:
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+            build = manifest.get("replay_build")
+            if not isinstance(build, str):
+                raise InputError(f"{directory}: manifest has no replay_build")
+            # Keep other regions in the same release for load_export to count.
+            if release(build) not in wanted:
+                continue
+        replay = load_export(directory, stats, manifest, region=stats.region)
+        if replay is not None:
+            builds.add(replay.build)
+            yield replay
+    if compare:
+        if len(builds) != 2 or {short(b) for b in builds} != set(compare):
+            raise InputError("--compare requires one distinct build per requested release")
+        print(f"focused comparison {compare[0]} -> {compare[1]}, "
+              f"{len(dirs)-stats.exports} other exports excluded")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1311,34 +1338,10 @@ def main(argv: list[str] | None = None) -> int:
             refuse_input_path(args.json, [args.expected, Path(__file__), *(
                 p for d in dirs for p in export_inputs(d))])
         if args.compare:
-            previous, target = args.compare
-            _, wanted = parse_compare(args.compare, args.region)
-            replays = []
-            for d in dirs:
-                manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-                build = manifest.get("replay_build")
-                if not isinstance(build, str):
-                    raise InputError(f"{d}: manifest has no replay_build")
-                # Matched on the version alone so an export of another region
-                # reaches load_export, which skips and counts it.
-                if release(build) in wanted:
-                    replay = load_export(d, stats, manifest, region=args.region)
-                    if replay is not None:
-                        replays.append(replay)
-            if len({r.build for r in replays}) != 2 or {short(r.build) for r in replays} != set(args.compare):
-                raise InputError("--compare requires one distinct build per requested release")
-            expected = [item for item in expected if item["build"] == target]
-            print(f"focused comparison {previous} -> {target}, {len(dirs)-len(replays)} other exports excluded")
-        else:
-            replays = [r for r in (load_export(d, stats, region=args.region) for d in dirs)
-                       if r is not None]
+            expected = [item for item in expected if item["build"] == args.compare[1]]
+        return run(_replays(dirs, stats, args.compare), catalog, expected, stats,
+                   args.verbose, args.show, args.json, expected_name=args.expected.name)
     except (InputError, OSError, ValueError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
-        return 2
-    try:
-        return run(replays, catalog, expected, stats, args.verbose, args.show, args.json,
-                   expected_name=args.expected.name)
-    except InputError as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
 
