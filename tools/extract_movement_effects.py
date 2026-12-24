@@ -18,7 +18,7 @@ from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
 import movement_effects as wire
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, text
+from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, text_mask
 
 EQUIP = "NewCurrentEquippable"
 INPUTS = ("manifest.json", "actors.parquet", "net_guids.parquet", "fields.parquet", "movement.parquet")
@@ -64,10 +64,11 @@ def _equipment(row, index, build, declared, registry):
 
 def _fields(export):
     def mask(batch):
-        names, groups = text(batch, "field_name"), text(batch, "group_path")
-        routed = pc.and_(pc.equal(groups, wire.CNC), pc.equal(batch.column("handle"), 2))
-        calls = pc.or_kleene(routed, pc.starts_with(names, wire.CALL))
-        return pc.or_kleene(calls, pc.equal(names, EQUIP))
+        calls = text_mask(batch, "field_name", pc.starts_with, wire.CALL)
+        routed = pc.and_(text_mask(batch, "group_path", pc.equal, wire.CNC),
+                         pc.equal(batch.column("handle"), 2))
+        return pc.or_kleene(pc.or_kleene(routed, calls),
+                            text_mask(batch, "field_name", pc.equal, EQUIP))
 
     columns = [*actions.COLUMNS, "value_f64", "value_str"]
     return iter_selected(export / "fields.parquet", columns, mask)

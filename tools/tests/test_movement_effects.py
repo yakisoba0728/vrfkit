@@ -7,9 +7,9 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from wire_bits import WireError
-from wire_fixtures import BitWriter, array, field_row, packed
+from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, packed
 import test_input_actions as inputs
 import movement_effects as wire
 from movement_evidence import Actors
@@ -395,6 +395,38 @@ class ExtractionTests(TempDirTestCase):
         for after in ([dict(late, time_ms=101)], [dict(late, packet_id=9)], [late, dict(late, handle=3)]):
             _, (event,) = self.extract(rows() + after)
             self.assertIsNone(event["later_equipment"])
+
+    def test_dictionary_fields_keep_selection_and_nulls(self):
+        root = self.tmp()
+        src = fixture(root, rows())
+        plain = tool.extract(src, root / "plain")
+        path = src / "fields.parquet"
+        pq.write_table(dictionary_columns(read_parquet(path), "field_name", "group_path"), path)
+        encoded = tool.extract(src, root / "encoded")
+        self.assertEqual(encoded["counts"], plain["counts"])
+        self.assertEqual(encoded["effects_sha256"], plain["effects_sha256"])
+        selected = [field_row(field_name=n, group_path=g, handle=h) for n, g, h in (
+            (wire.CALL + ".EffectContainer", wire.CNC, 2), (tool.EQUIP, wire.CNC, 2),
+            ("Other", "other", 2), (None, wire.CNC, 2), ("Other", "other", None))]
+        table = pa.Table.from_pylist(selected, schema=FIELD_SCHEMA)
+        pq.write_table(dictionary_columns(table, "field_name", "group_path"), path)
+        self.assertEqual([i for i, _ in tool._fields(src)], [0, 1, 3])
+
+    def test_identity_error_precedence_and_missing_keys(self):
+        with self.assertRaisesRegex(WireError, "effect_declaration"):
+            decoded(rows()[:1], decl={**DECL, CNC: {}})
+        with self.assertRaisesRegex(WireError, "effect_parameters"):
+            decoded(rows()[:1])
+        bad = rows()
+        del bad[0]["time_ms"]
+        with self.assertRaises(KeyError):
+            decoded(bad)
+        bad = rows()
+        del bad[1]["time_ms"]
+        items = list(enumerate(bad, 900))
+        items[1] = (19, bad[1])
+        with self.assertRaisesRegex(WireError, "effect_member"):
+            wire.Decoder(BUILD, DECL, WORLD, Actors(actors())).decode(items)
 
     def test_back_to_back_calls_and_missing_middle_row(self):
         body = rows()

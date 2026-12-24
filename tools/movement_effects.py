@@ -19,7 +19,6 @@ CALL = "ClientPlayOneShotEffectAtLocation"
 ARGS = BASE + ":" + CALL
 TAGS = "NetworkGameplayTagNodeIndex"
 HEAD = CALL + ".EffectContainer"
-KEYS = ("actor_net_guid", "object_net_guid", "channel_index", "packet_id", "time_ms")
 PARAMETERS = (0, 1, 2, 10, 22, 23, 24)
 MEMBERS = {
     0: ("EffectContainer", 2464220081), 1: ("WaitOnReplicationActor", 320507500),
@@ -27,6 +26,7 @@ MEMBERS = {
     10: ("ObjectValues", 2603685570), 11: ("58", 1012937640), 12: ("100", 2873024973),
     22: ("248", 598402184), 23: ("249", 2526428638), 24: ("StartMovementTime", 2613419017),
 }
+PARAMETER_FIELDS = tuple((CALL + "." + MEMBERS[h][0], MEMBERS[h][1]) for h in PARAMETERS)
 JANUS = frozenset("++Ares-Core+release-" + v for v in (
     "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01", "12.02",
     "12.03", "12.04", "12.05", "12.06"))
@@ -159,11 +159,15 @@ class Decoder:
         if len(rows) != len(PARAMETERS):
             raise WireError("effect_parameters")
         start, first = rows[0]
-        for k, ((ordinal, row), handle) in enumerate(zip(rows, PARAMETERS)):
-            name, checksum = MEMBERS[handle]
-            if (ordinal != start + k or any(first[c] != row[c] for c in KEYS)
+        for k, ((ordinal, row), (name, checksum)) in enumerate(zip(rows, PARAMETER_FIELDS)):
+            if (ordinal != start + k
+                    or first["actor_net_guid"] != row["actor_net_guid"]
+                    or first["object_net_guid"] != row["object_net_guid"]
+                    or first["channel_index"] != row["channel_index"]
+                    or first["packet_id"] != row["packet_id"]
+                    or first["time_ms"] != row["time_ms"]
                     or row["group_path"] != CNC or row["handle"] != 2
-                    or row["field_name"] != CALL + "." + name or row["compatible_checksum"] != checksum):
+                    or row["field_name"] != name or row["compatible_checksum"] != checksum):
                 raise WireError("effect_member")
         actor = first["actor_net_guid"]
         opened = self.actors.at(actor, first)
