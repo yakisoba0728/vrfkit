@@ -397,6 +397,11 @@ class ExtractionTests(TempDirTestCase):
         extractor.extract(src, root / "dict")
         self.assertEqual([r["physical_row_ordinal"] for r in calls(root / "dict")], [1, 3])
         self.assertEqual(calls(root / "dict"), calls(root / "plain"))
+        self.assertEqual(list(calls(root / "dict")[0]["identity"]), [
+            "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+            "group_path", "field_name", "handle", "compatible_checksum", "bit_count"])
+        self.assertEqual((root / "dict" / "calls.ndjson").read_bytes(),
+                         (root / "plain" / "calls.ndjson").read_bytes())
 
     def test_null_group_path_fails_before_a_receipt_is_published(self):
         root = self.tmp()
@@ -423,6 +428,7 @@ class ExtractionTests(TempDirTestCase):
         self.assertEqual(records[0]["state_observation"], {
             "state_net_guid": 904, "state_path": "ZoomStateExample", "packet_id": 410, "physical_row_ordinal": 3})
         self.assertEqual(records[0]["call"]["parameters"], [])
+        self.assertIsNone(records[1]["state_observation"])
         self.assertEqual(records[1]["raw_bits_hex"], clear["raw_bits"].hex())
         with self.assertRaisesRegex(ValueError, "already exists"):
             extractor.extract(src, out)
@@ -440,6 +446,26 @@ class ExtractionTests(TempDirTestCase):
             (record,) = calls(root / "out")
             self.assertIsNone(record["call"])
             self.assertIsNone(record["state_observation"])
+
+    def test_reset_after_same_tick_state_is_state_identity(self):
+        root = self.tmp()
+        rows = [current(), unresolved("ZoomStateMachine", command(0, 1))]
+        extractor.extract(fixture(root, rows), root / "out")
+        (record,) = calls(root / "out")
+        self.assertEqual((record["status"], record["state_observation"]),
+                         ("state_identity", None))
+
+    def test_non_consecutive_time_groups_do_not_share_states(self):
+        root = self.tmp()
+        rows = [unresolved("ZoomStateMachine", command(0, 1)),
+                current(),
+                unresolved("AttachedDamageSection", command(0, 2), 42, time_ms=941),
+                unresolved("ZoomStateMachine", command(0, 1))]
+        extractor.extract(fixture(root, rows), root / "out")
+        records = calls(root / "out")
+        self.assertEqual([r["physical_row_ordinal"] for r in records], [0, 2, 3])
+        self.assertIsNotNone(records[0]["state_observation"])
+        self.assertEqual(records[2]["status"], "missing_or_ambiguous_state")
 
     def test_rejected_window_keeps_raw_and_other_call_still_decodes(self):
         for changes, options, reason in [
