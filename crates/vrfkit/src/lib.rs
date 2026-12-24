@@ -59,6 +59,7 @@ pub use vrf_export::{
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
 pub use vrf_frame::FrameSkips;
+pub use vrf_movement::MovementWire;
 pub use vrf_net::stats::NetStats;
 pub use vrf_schema::{CheckpointTables, SchemaError, SchemaLimits};
 

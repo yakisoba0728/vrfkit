@@ -25,7 +25,7 @@ use crate::error::{CliError, io_at};
 use crate::json::push_json_string_ascii;
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
-use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
+use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS, MovementCapture};
 
 /// The checkpoint pass's counters and per-chunk metadata.
 #[derive(Debug, Default)]
@@ -313,7 +313,7 @@ fn process_checkpoint_chunk(
         index,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
-            capture_movement_provenance: false,
+            movement_capture: MovementCapture::Rows,
             failure_aggregate: Some(include_payloads),
             field_row_offset: 0,
             scratch: &mut scratch,

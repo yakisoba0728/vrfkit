@@ -125,6 +125,7 @@ fn batch<'a>(
         actors: &[],
         movement,
         movement_provenance: provenance,
+        movement_wire: None,
         partials: &[],
     }
 }

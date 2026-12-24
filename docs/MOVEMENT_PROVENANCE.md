@@ -38,6 +38,58 @@ ReplayReader::new().read_path("match.vrf", |event| {
 This example prints replay-derived identifiers; keep such output private when
 working with a private replay. The API does not publish anything automatically.
 
+## Optional move fields
+
+Set `ReadOptions::with_movement_wire(true)` to read six additional fields
+alongside the ordinary movement rows. This also applies to checkpoint
+callbacks when you enable them. The associated `movement_wire` slice
+has the same order and length as `movement` and `movement_provenance`.
+The field is `None` by default and `Some(&[])` for an enabled batch
+without moves.
+
+```rust
+use std::convert::Infallible;
+use vrfkit::{ReadOptions, ReplayEvent, ReplayReader};
+
+let options = ReadOptions::default().with_movement_wire(true);
+let mut optional_bytes = 0_u64;
+let summary = ReplayReader.read_path_with_options("match.vrf", options, |event| {
+    if let ReplayEvent::Records(rows) = event {
+        let wire = rows.movement_wire.expect("requested above");
+        for (sample, raw) in rows.movement.iter().zip(wire) {
+            assert_eq!(raw.variant1_flag.is_some(), sample.move_type == 1);
+            optional_bytes += u64::from(raw.optional_byte.is_some());
+        }
+    }
+    Ok::<(), Infallible>(())
+})?;
+assert!(optional_bytes <= summary.movement_rows);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`MovementWire` exposes `rotation_yaw_multiplier`, `unused_byte`,
+`rotation_input`, `optional_byte`, `flag48` and `variant1_flag`.
+The names follow the low-level parser. `rotation_input_bytes()` returns
+the six bytes of the 48-bit field in stream order. Distinguish an absent
+optional byte from a transmitted zero and an absent variant-1 flag from
+a transmitted false.
+
+A later error in a component preserves both its decoded prefix and the
+whole original RPC. Each prefix move also gets a wire entry. The six values
+alone cannot reproduce the complete input. For example, the component
+envelope and the bit widths of the packed vectors are separate.
+
+In an initial check on builds 11.09, 12.10, 13.01, 13.05 and 13.11,
+an observation pass copied complete main-stream movement RPCs before
+decoding. A separate bit reader walked the property loops, marker sequence,
+vectors and native component boundaries. It compared all six extra values,
+the ordinary movement record (including f32 bit patterns) and the array,
+update, component and move indices with a fresh public Reader pass.
+All 6,794,982 moves agreed, including 16,053 from reassembled bunches.
+The ordinary movement Parquet file matched its baseline byte for byte
+in all five cases. These files contained no checkpoint moves. Synthetic
+snapshots exercise collection in that pass.
+
 ## Exact identity fields
 
 | Field | Meaning |

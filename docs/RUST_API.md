@@ -312,6 +312,11 @@ sparse update index, property occurrences and move ordinal. Every Reader call
 captures this companion slice; consumers can borrow it or clone selected rows.
 The CLI's existing Parquet schema and collection path remain unchanged.
 
+With [`ReadOptions::with_movement_wire(true)`](MOVEMENT_PROVENANCE.md#optional-move-fields),
+`movement_wire` adds one `MovementWire` per move in main and enabled
+checkpoint batches. This includes successfully decoded prefixes even when
+the full RPC is also preserved. The field is `None` by default.
+
 See [Movement provenance](MOVEMENT_PROVENANCE.md) for field definitions,
 repeated-property limits and the streaming diagnostic example. Numeric values
 and timestamps are not used to guess transport identities. A context describes
