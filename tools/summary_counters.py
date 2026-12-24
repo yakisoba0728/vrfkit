@@ -476,6 +476,15 @@ def no_exe(exe: Path) -> bool:
     return True
 
 
+def run_baseline_cli(main) -> int:
+    """Handle filesystem failures at the script boundary. Library calls still raise."""
+    try:
+        return main()
+    except OSError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
+
+
 def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
     """Read one baseline, checking supplied fields before any measurement.
 

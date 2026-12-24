@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import runpy
 from pathlib import Path
 import sys
 import unittest
 from unittest import mock
 
-from support import (CONSOLE_CASES, TempDirTestCase, link_denied, linked_output, read_parquet,
-                     refused_symlink, run_cli)
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import (CONSOLE_CASES, TOOLS, TempDirTestCase, link_denied, linked_output,
+                     read_parquet, refused_symlink, run_cli)
+from test_check_export_baseline import AGREEING_COUNTERS, manifest_quality
+from test_check_metrics_baseline import RAW_METRICS
 import atomic_io
 import bench_export
 import check_metrics_baseline
@@ -321,6 +328,55 @@ class AtomicOutputTests(TempDirTestCase):
                 ([], {"went_dormant": 0}), output
             ),
         )
+
+    def test_script_entrypoints_report_replacement_failure(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        previous = b'{"replays": {"13.01": "match.vrf"}}\n'
+        for path in (root / "match.vrf", root / "pipeline/metrics/compute_metrics.py"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        out = root / "export_check"
+        out.mkdir()
+        for name in atomic_io.PARQUET_FILES:
+            pq.write_table(pa.table({}), out / f"{name}.parquet")
+        (out / "manifest.json").write_text(json.dumps({"quality": manifest_quality()}), encoding="utf-8")
+        export_summary = "\n".join(
+            sc.render(line, {key: AGREEING_COUNTERS.get(key, 0) for key in line.keys}).replace(",", "")
+            for line in sc.lines("P", False))
+
+        def fake_run(cmd, timeout=None):
+            if cmd[1] == "validate":
+                return 0, ("Branch: 13.01\nTotal content blocks: 1\nFields emitted: 1\nRPCs emitted: 1\n"
+                           "Malformed framing: 0\nSkipped bits: 0\nORACLE PASS RATE: 100.000000%\n")
+            if Path(cmd[1]).name == "compute_metrics.py":
+                Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(RAW_METRICS), encoding="utf-8")
+            return 0, export_summary if cmd[1] == "export" else ""
+
+        def refuse(src, dst):
+            self.assertEqual(Path(dst), baseline)
+            raise OSError("simulated replace failure")
+
+        for script, extra in (
+                ("bench_export.py", ["--replay", "match.vrf", "--repeats", "1"]),
+                ("check_metrics_baseline.py", ["--jobs", "1"]),
+                ("check_export_baseline.py", ["--replay", "match.vrf", "--out", "export_check"]),
+                ("check_corpus_baseline.py", ["--corpus", "."])):
+            with self.subTest(script=script):
+                baseline.write_bytes(previous)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                args = [str(TOOLS / script), "--exe", "match.vrf", "--baseline", "baseline.json", "--update", *extra]
+                with (contextlib.chdir(root), mock.patch.object(sys, "argv", args),
+                      mock.patch.dict(os.environ, {"VRFKIT_VALPLAY_DIR": ".", "VRFKIT_CORPUS_DIR": ""}),
+                      mock.patch.object(os, "replace", refuse), mock.patch.object(sc, "run", fake_run),
+                      mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr),
+                      self.assertRaises(SystemExit) as raised):
+                    runpy.run_path(args[0], run_name="__main__")
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(stderr.getvalue(), "FAILED: simulated replace failure\n")
+                self.assertNotIn("wrote", stdout.getvalue())
+                self.assertEqual(baseline.read_bytes(), previous)
+                self.assertEqual(list(root.glob(".vrfkit-*.tmp")), [])
 
 
 class SharedCliGuardTests(TempDirTestCase):
