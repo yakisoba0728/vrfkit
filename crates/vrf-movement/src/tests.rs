@@ -1005,3 +1005,52 @@ fn the_plain_decode_agrees_with_the_raw_decode_on_what_it_emits() {
     assert_eq!(raw[0].movement.timestamp, moves[0].timestamp);
     assert_eq!(raw[0].movement.shooter_character_net_guid, 5);
 }
+
+/// Cut the logical movement payload inside an otherwise complete envelope.
+/// Cutting only the RPC would fail its length check before the first move.
+#[test]
+fn decoded_move_prefixes_and_counters_agree_at_every_bit_cut() {
+    let extras = WireExtras {
+        optional_byte: Some(0xAB),
+        ..WireExtras::default()
+    };
+    let first = build_move_with(true, 7, 1.0, 2.0, 3.0, &extras);
+    let second = build_move(false, 8, 4.0, 5.0, 6.0);
+    let first_end = 8 + 3 + first.len();
+    let mut payload = section(&[first, second], &[]);
+    let second_end = payload.len() - 3;
+    payload.u16((payload.len() + 24) as u16).u8(0xA3).u8(0xA4);
+    let rpc = |cut| build_rpc_payload(11, &native_envelope(&payload[..cut]));
+    let complete = rpc(payload.len());
+    let mut expected = Vec::new();
+    let (data, bits) = complete.finish();
+    let mut reader = BitReader::with_bit_len(&data, bits.into()).unwrap();
+    let ok = decode_movement_rpc_raw(&mut reader, |m, c| {
+        expected.push((movement_values(m.movement), c, m.wire));
+    })
+    .unwrap();
+    assert_eq!((ok.total_moves, ok.error_count), (2, 0));
+
+    for cut in 0..=payload.len() {
+        let count = usize::from(cut >= first_end) + usize::from(cut >= second_end);
+        let body = rpc(cut);
+        let (plain, moves) = decode(&body);
+        let (context, located) = decode_with_context(&body);
+        let (data, bits) = body.finish();
+        let mut reader = BitReader::with_bit_len(&data, bits.into()).unwrap();
+        let mut raw = Vec::new();
+        let detailed = decode_movement_rpc_raw(&mut reader, |m, c| {
+            raw.push((movement_values(m.movement), c, m.wire));
+        })
+        .unwrap();
+        assert_eq!(format!("{plain:?}"), format!("{context:?}"), "cut {cut}");
+        assert_eq!(format!("{plain:?}"), format!("{detailed:?}"), "cut {cut}");
+        assert_eq!(raw, expected[..count], "cut {cut}");
+        assert_eq!((moves.len(), located.len()), (count, count));
+        for (i, (m, context)) in located.into_iter().enumerate() {
+            assert_eq!(movement_values(m), raw[i].0);
+            assert_eq!(movement_values(moves[i]), raw[i].0);
+            assert_eq!(context, raw[i].1);
+        }
+    }
+}

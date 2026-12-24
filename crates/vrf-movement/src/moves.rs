@@ -31,22 +31,11 @@ pub(crate) fn parse_movement_section<const RAW: bool>(
     }
 
     let mut expected_marker: u8 = 1;
-    let mut marker = reader.read_bits(3)? as u8;
-
-    while marker != 0 {
-        if marker != expected_marker {
-            return Err(MovementError::MarkerMismatch {
-                expected: expected_marker,
-                actual: marker,
-            });
-        }
-
-        let (mv, wire) = parse_single_move::<RAW>(reader, shooter_guid)?;
+    while let Some(header) = move_header(reader, expected_marker)? {
+        let (mv, wire) = parse_single_move::<RAW>(reader, shooter_guid, header)?;
         emit(mv, wire);
         result.total_moves += 1;
-
         expected_marker = next_marker(expected_marker);
-        marker = reader.read_bits(3)? as u8;
     }
 
     Ok(())
@@ -59,6 +48,68 @@ pub(crate) fn next_marker(marker: u8) -> u8 {
     if next < 2 { 1 } else { next }
 }
 
+/// Probe the 3-bit marker and 25-bit header in one read. Only the expected
+/// marker owns a header. A terminator or mismatch consumes just three bits,
+/// and short windows must still report the individual read that failed.
+#[inline(always)]
+fn move_header(reader: &mut BitReader<'_>, expected: u8) -> Result<Option<u64>, MovementError> {
+    let mut probe = reader.clone();
+    let marker = if let Ok(word) = probe.read_bits(28) {
+        let marker = word as u8 & 7;
+        if marker == expected {
+            *reader = probe;
+            return Ok(Some(word >> 3));
+        }
+        reader.skip_bits(3)?;
+        marker
+    } else {
+        reader.read_bits(3)? as u8
+    };
+    if marker == 0 {
+        Ok(None)
+    } else if marker == expected {
+        Ok(Some(reader.read_bits(25)?))
+    } else {
+        Err(MovementError::MarkerMismatch {
+            expected,
+            actual: marker,
+        })
+    }
+}
+
+/// The angle word holds flag48 and two u16 angles. For variant 1, bit 33
+/// holds the next flag as well. Preserve the original read order at EOF.
+#[inline(always)]
+fn angle_word<const RAW: bool>(
+    reader: &mut BitReader<'_>,
+    variant1: bool,
+    wire: &mut MovementWire,
+) -> Result<u64, MovementError> {
+    if variant1 && reader.bits_remaining() >= 43 {
+        // Presence bit + 34 bits. If the optional byte intervenes, only
+        // 26 angle/flag bits fit in this read and the last eight follow.
+        let word = reader.read_bits(35)?;
+        if word & 1 == 0 {
+            return Ok(word >> 1);
+        }
+        if RAW {
+            wire.optional_byte = Some((word >> 1) as u8);
+        }
+        return Ok((word >> 9) | (reader.read_bits(8)? << 26));
+    }
+    if reader.read_bit()? {
+        let byte = reader.read_u8()?;
+        if RAW {
+            wire.optional_byte = Some(byte);
+        }
+    }
+    let mut word = reader.read_bits(33)?;
+    if variant1 {
+        word |= u64::from(reader.read_bit()?) << 33;
+    }
+    Ok(word)
+}
+
 /// Parse one MovementMove. The fields it drops all vary on real data; their
 /// meaning is unknown, and with `RAW` they are returned beside it. Always inlined into its one loop: out of line, the
 /// `Result<MovementMove>` was returned through memory and copied again into
@@ -67,9 +118,9 @@ pub(crate) fn next_marker(marker: u8) -> u8 {
 fn parse_single_move<const RAW: bool>(
     reader: &mut BitReader<'_>,
     shooter_guid: u32,
+    header: u64,
 ) -> Result<(MovementMove, MovementWire), MovementError> {
     let mut wire = MovementWire::default();
-    let header = reader.read_bits(25)?;
     let move_type_flag = (header & 1) != 0; // bit 0
     let rotation_yaw_multiplier = ((header >> 1) & 0xFF) as u8; // bits [1..9]
     let movement_state = ((header >> 9) & 0xFF) as u8; // bits [9..17]
@@ -89,18 +140,10 @@ fn parse_single_move<const RAW: bool>(
 
     let [pos_x, pos_y, pos_z] = reader.read_quantized_vector(100)?;
 
-    let has_optional = reader.read_bit()?;
-    if has_optional {
-        if RAW {
-            wire.optional_byte = Some(reader.read_u8()?);
-        } else {
-            reader.skip_bits(8)?;
-        }
-    }
-
-    let flag_and_angles = reader.read_bits(33)?;
+    let flag_and_angles = angle_word::<RAW>(reader, move_type_flag, &mut wire)?;
     if RAW {
         wire.flag48 = (flag_and_angles & 1) != 0;
+        wire.variant1_flag = move_type_flag.then_some(flag_and_angles & (1 << 33) != 0);
     }
     let packed_angles = (flag_and_angles >> 1) as u32;
     let raw_pitch = (packed_angles & 0xFFFF) as u16;
@@ -110,11 +153,6 @@ fn parse_single_move<const RAW: bool>(
     let pitch = f64::from(raw_pitch) * ANGLE_SCALE;
 
     let [vel_x, vel_y, vel_z] = if move_type_flag {
-        if RAW {
-            wire.variant1_flag = Some(reader.read_bit()?);
-        } else {
-            reader.skip_bits(1)?;
-        }
         reader.read_quantized_vector(10)?
     } else {
         // Variant 0: 33-bit packed angles, no velocity.
@@ -148,4 +186,75 @@ fn parse_single_move<const RAW: bool>(
         },
         wire,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vrf_bitio::BitError;
+    use vrf_testkit::{BitWrite, BitWriter};
+
+    #[test]
+    fn only_a_matching_marker_consumes_a_header() {
+        for marker in [0, 5, 7] {
+            let (data, _) = BitWriter::new()
+                .bits(marker, 3)
+                .bits(0x1234567, 25)
+                .finish();
+            for cut in 0..=28 {
+                let mut r = BitReader::with_bit_len(&data, cut).unwrap();
+                let mut reference = r.clone();
+                let want = (|| -> Result<_, MovementError> {
+                    match reference.read_bits(3)? as u8 {
+                        0 => Ok(None),
+                        5 => Ok(Some(reference.read_bits(25)?)),
+                        actual => Err(MovementError::MarkerMismatch {
+                            expected: 5,
+                            actual,
+                        }),
+                    }
+                })();
+                let got = move_header(&mut r, 5);
+                assert_eq!(format!("{got:?}"), format!("{want:?}"));
+                assert_eq!(r.position(), reference.position());
+            }
+        }
+    }
+
+    #[test]
+    fn angle_read_matches_individual_reads_at_every_cut_and_offset() {
+        for offset in 0..8 {
+            for optional in [false, true] {
+                let mut data = BitWriter::new();
+                data.repeat(true, offset).bit(optional);
+                if optional {
+                    data.u8(0xAB);
+                }
+                let (bytes, _) = data.bits(0x3_1234_5679, 34).u8(0xff).finish();
+                for cut in 0..=43 {
+                    let mut stream = BitReader::new(&bytes);
+                    stream.skip_bits(offset as u64).unwrap();
+                    let mut r = stream.sub_reader(cut).unwrap();
+                    let mut reference = r.clone();
+                    let mut wire = MovementWire::default();
+                    let expected = (|| -> Result<_, BitError> {
+                        let byte = reference
+                            .read_bit()?
+                            .then(|| reference.read_u8())
+                            .transpose()?;
+                        let angles = reference.read_bits(33)?;
+                        Ok((angles | (u64::from(reference.read_bit()?) << 33), byte))
+                    })();
+                    let actual = angle_word::<true>(&mut r, true, &mut wire)
+                        .map(|word| (word, wire.optional_byte))
+                        .map_err(|err| match err {
+                            MovementError::Bit(e) => e,
+                            other => panic!("{other}"),
+                        });
+                    assert_eq!(actual, expected);
+                    assert_eq!(r.position(), reference.position());
+                }
+            }
+        }
+    }
 }
