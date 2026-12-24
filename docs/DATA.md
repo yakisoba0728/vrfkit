@@ -25,7 +25,7 @@ Physical row ratios are not semantic completeness.
 | What changed in 0.9.0 and since | [What's new in 0.9.0](#whats-new-in-090), [What's new after 0.9.0](#whats-new-after-090) |
 | Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
 | Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
-| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
+| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Resets, revivals and life numbers](LIVES.md), [Blind recipients and durations](BLINDS.md), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
 | Abilities and effects | [Abilities](#abilities), [`CastTime` is not measured from `roundStarted`](#casttime-is-not-measured-from-roundstarted), [Status effects](#status-effects-and-where-they-actually-live), [Callout regions](#callout-regions-the-export-names-the-actor-not-the-callout), [Slows in the movement data](#slows-are-visible-in-the-movement-data-itself) |
 | Position and time | [Movement & position](#movement--position), [The 128 Hz tick](#the-tick-is-128-hz-by-a-313-pattern-not-by-alternating), [Minimap projection](#minimap-projection), [World units](#replicatedmovementlocation-is-world-units-at-a-per-class-level), [Rotation quaternions](#rpc-transforms-249-is-a-rotation-quaternion-not-a-rotator) |
 | Rounds, score and the spike | [Rounds & score](#rounds--score), [Spike & objective](#spike--objective) |
@@ -448,9 +448,17 @@ corpus) out of its purchase evidence.
 | Multikill level | `MulticastNotifyKilledEnemy.MultikillLevel` | ✅ single/double/triple/quad |
 | Kill timeline | `events.characterDeath` time_ms | ✅ |
 
-Deaths count every `bDied`. After a resurrect (Clove's self-revive, Sage's
-raise) Riot's trackers drop some, so deaths can exceed theirs by up to the
-resurrection count; `Rounds[N].Reports[1]` existing marks such a round.
+Deaths count every `bDied`. A player can die again after a revival.
+Use [the life report](LIVES.md#identify-a-resurrection) to compare
+the current body, the reset and resurrection calls, the combat report
+and the caster's ultimate marker. The 2,789 matched revivals include
+20 at report index 2. An index-1 report also occurred with a null
+resurrector. A report index alone cannot identify a revival.
+
+For a direct-body hit, follow `life.preceding_reset` in `damage.ndjson`.
+Both life numbers matched the count of previous resets on that body on
+all 595,626 hits. Temporary deaths have [their own evidence](LIVES.md#separate-temporary-deaths-from-kills).
+Keep them separate from `characterDeath` records.
 
 ## Combat — damage
 

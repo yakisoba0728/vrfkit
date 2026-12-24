@@ -1025,7 +1025,7 @@ report under `resources/`, so it needs just one invocation.
 | Script | Where to start in the report |
 |---|---|
 | [`extract_blinds.py`](BLINDS.md) | `entries.ndjson` for the source, target, lifetime, duration and motion of each blind. `bursts.ndjson` compares actor cues with recipient counts |
-| `extract_lives.py` | `calls.ndjson` for resets, revivals and temporary deaths. `damage.ndjson` checks both life numbers. `episodes.ndjson` groups temporary calls by body and ultimate time |
+| [`extract_lives.py`](LIVES.md) | `calls.ndjson` for resets, revivals and temporary deaths. `damage.ndjson` checks both life numbers. `episodes.ndjson` groups temporary calls by body and ultimate time |
 | `extract_health.py` | `calls.ndjson` for damage, healing, decay and section changes, `links.ndjson` for sources, `balances.ndjson` and `intervals.ndjson` for consecutive section observations |
 | `extract_ability_outcomes.py` | `casts.ndjson` and `changes.ndjson` for sparse ability statistics, `heals.ndjson` for target totals compared with ordered heal calls. Includes the health report |
 | `extract_ability_resources.py` | `resources.ndjson` for signed counter changes and cooldown writes, `spending.ndjson` for both cast clocks, `placements.ndjson` for successive cast locations and `cooldowns.ndjson` for renewals and gains. Check `snapshots.ndjson` and `missing.ndjson` together |
