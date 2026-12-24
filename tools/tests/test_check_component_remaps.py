@@ -134,6 +134,21 @@ class ClassNetCachePairTests(TempDirTestCase):
         self.assertEqual(rep_layout, {"DamageHandlerComponent": 1})
         self.assertEqual(cnc, {"DamageHandlerComponent": 0})
 
+    def test_group_totals_are_summed_across_batches(self):
+        """Streaming batches must not overwrite earlier rows of the same group."""
+        directory = self.tmp()
+        write_fields(directory, [("DamageHandlerComponent", None),
+                                 ("DamageHandlerComponent", CNC_PAYLOAD),
+                                 ("DamageHandlerComponent", None),
+                                 ("AbilitiesAndBuffsComponent", "X"),
+                                 ("AbilitiesAndBuffsComponent", "_cnc_h1"),
+                                 (None, None)])
+        expected = ({"DamageHandlerComponent": 2, "AbilitiesAndBuffsComponent": 1},
+                    {"DamageHandlerComponent": 1, "AbilitiesAndBuffsComponent": 1})
+        self.assertEqual(guard.row_counts(directory), expected)
+        with mock.patch.object(guard, "BATCH_SIZE", 1):
+            self.assertEqual(guard.row_counts(directory), expected)
+
     def test_the_rep_layout_tally_counts_only_class_net_cache_leaves(self):
         rows = {"DamageHandlerComponent": 2, "EffectManager": 3,
                 "ZoomStateMachine": 70}

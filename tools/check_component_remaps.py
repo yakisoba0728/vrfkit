@@ -69,6 +69,9 @@ CNC_MARKERS = ("_cnc_h", "__vrfkit_unresolved_class_net_cache_payload__")
 #: A ClassNetCache pair routes its leaf's blocks to the target path plus this.
 CNC_GROUP_SUFFIX = "_ClassNetCache"
 
+#: Rows per streamed Parquet batch in `row_counts`.
+BATCH_SIZE = 65_536
+
 
 class Verdict(NamedTuple):
     leaf: str
@@ -172,33 +175,39 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
 
     A native (`/`-rooted) group counts every row; a bare group puts its
     RepLayout rows in the first map and its `CNC_MARKERS` rows in the second,
-    so each row counts once. Grouped in Arrow: 26x faster than a Python loop
-    over the 1.3M rows of a match export.
+    so each row counts once. A null `group_path` belongs to no group and is
+    skipped. Streamed in Arrow batches, projecting only the two columns.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
-    from wire_bits import read_parquet
+    import pyarrow.parquet as pq
+    from wire_bits import text_mask
 
-    table = read_parquet(export_dir / "fields.parquet",
-                          columns=["group_path", "field_name"])
-    names = pc.fill_null(table.column("field_name").cast(pa.string()), "")
-    is_cnc = pc.match_substring(names, CNC_MARKERS[0])
-    for marker in CNC_MARKERS[1:]:
-        is_cnc = pc.or_(is_cnc, pc.match_substring(names, marker))
-    grouped = pa.table({
-        "group": table.column("group_path").cast(pa.string()), "cnc": is_cnc,
-    }).group_by("group").aggregate([([], "count_all"), ("cnc", "sum")])
+    def is_cnc(field_names):
+        mask = pc.match_substring(field_names, CNC_MARKERS[0])
+        for marker in CNC_MARKERS[1:]:
+            mask = pc.or_(mask, pc.match_substring(field_names, marker))
+        return pc.fill_null(mask, False)
+
     out, cnc_bare = {}, {}
-    for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
-                                     grouped["count_all"].to_pylist(),
-                                     grouped["cnc_sum"].to_pylist()):
-        if group is None:
-            continue
-        if group.startswith("/"):
-            out[group] = rows
-        else:
-            out[group] = rows - cnc_rows
-            cnc_bare[group] = cnc_rows
+    with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
+        for batch in source.iter_batches(batch_size=BATCH_SIZE,
+                                         columns=["group_path", "field_name"],
+                                         use_threads=False):
+            grouped = pa.table({
+                "group": batch.column("group_path"),
+                "cnc": text_mask(batch, "field_name", is_cnc),
+            }).group_by("group", use_threads=False).aggregate([([], "count_all"), ("cnc", "sum")])
+            for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
+                                             grouped["count_all"].to_pylist(),
+                                             grouped["cnc_sum"].to_pylist()):
+                if group is None:
+                    continue
+                if group.startswith("/"):
+                    out[group] = out.get(group, 0) + rows
+                else:
+                    out[group] = out.get(group, 0) + rows - cnc_rows
+                    cnc_bare[group] = cnc_bare.get(group, 0) + cnc_rows
     return out, cnc_bare
 
 
