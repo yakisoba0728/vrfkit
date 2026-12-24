@@ -450,30 +450,7 @@ impl NetGuidCache {
         path: impl AsRef<str>,
         outer: Option<NetworkGuid>,
     ) {
-        let outer = outer.filter(|g| g.is_valid());
-        let inserted = match self.guids.entry(net_guid) {
-            Entry::Occupied(mut entry) => {
-                let existing = entry.get_mut();
-                if &*existing.path == path.as_ref() && existing.outer == outer {
-                    return;
-                }
-                existing.path = Arc::from(path.as_ref());
-                existing.outer = outer;
-                false
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(GuidEntry {
-                    path: Arc::from(path.as_ref()),
-                    outer,
-                });
-                true
-            }
-        };
-        if inserted {
-            self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
-        } else {
-            self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
-        }
+        self.register_guid(net_guid, path.as_ref(), outer);
     }
 
     /// [`Self::set_net_guid_path`] from an already shared path: a reference
@@ -485,26 +462,35 @@ impl NetGuidCache {
         path: Arc<str>,
         outer: Option<NetworkGuid>,
     ) {
+        self.register_guid(net_guid, path, outer);
+    }
+
+    // Compare before converting. Unchanged borrowed paths need no allocation,
+    // and an already shared path moves into the cache on a real write.
+    fn register_guid(
+        &mut self,
+        net_guid: u32,
+        path: impl AsRef<str> + Into<Arc<str>>,
+        outer: Option<NetworkGuid>,
+    ) {
         let outer = outer.filter(|g| g.is_valid());
-        let inserted = match self.guids.entry(net_guid) {
+        match self.guids.entry(net_guid) {
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
-                if existing.path == path && existing.outer == outer {
+                if existing.path.as_ref() == path.as_ref() && existing.outer == outer {
                     return;
                 }
-                existing.path = path;
+                existing.path = path.into();
                 existing.outer = outer;
-                false
+                self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
             }
             Entry::Vacant(entry) => {
-                entry.insert(GuidEntry { path, outer });
-                true
+                entry.insert(GuidEntry {
+                    path: path.into(),
+                    outer,
+                });
+                self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
             }
-        };
-        if inserted {
-            self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
-        } else {
-            self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
         }
     }
 
@@ -899,6 +885,12 @@ mod tests {
             (start.0 + 1, start.1),
             "unchanged is no write"
         );
+        let independent: Arc<str> = Arc::from("/Game/Test.Test_C");
+        cache.set_net_guid_path_arc(17, independent, Some(NetworkGuid(0)));
+        assert_eq!(cache.get_outer_guid(17), None);
+        assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
+        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
         cache.set_net_guid_path_arc(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
         assert_eq!(
             (
