@@ -351,6 +351,9 @@ carry their own tables.
 
 See [field_exports.rs](../crates/vrfkit/examples/field_exports.rs) for a
 complete walk with exclusive packet ends and a final accounting check.
+The example reads one ReplayData chunk at a time from a stable, seekable
+file. The file reader limits the Header payload to 16 MiB and each
+ReplayData payload to 256 MiB, with a separate 256 MiB plaintext limit.
 The [RPC audit](RECOVERED_RPCS.md) joins these commands to the final
 manifest. The frame containing a declaration can hold many unrelated
 calls.
