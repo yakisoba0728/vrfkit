@@ -338,6 +338,20 @@ class MovementTextRuleTests(unittest.TestCase):
             for shorten in (True, False):
                 self.assertEqual(column_text(values, shorten=shorten), ["NaN", "NaN"])
 
+    def test_double_inputs_use_one_precision_rule_across_positional_boundaries(self):
+        values = numpy.array([0.1234567890123, 0.0001234567890123, 1.23456789e-6,
+                              -0.0, 0.0, 1e6, 1000000.125, float("inf"), float("nan")])
+        for shorten in (True, False):
+            texts, indices = bundle._json_scalar_column(values, shorten=shorten)
+            expected = [bundle._JSON.encode(bundle._f32_shortest(v) if shorten else v)
+                        for v in values.tolist()]
+            self.assertEqual(texts.take(indices).to_pylist(), expected)
+
+    def test_finite_positions_cannot_become_uncounted_infinities(self):
+        for value in (1e40, -1e40):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "float32"):
+                bundle._json_scalar_column(numpy.array([value]), shorten=True)
+
     def test_a_candidate_rounded_past_float32_is_skipped_on_every_python(self):
         # struct.pack("f", x) past FLT_MAX returns inf on 3.12 and raises
         # OverflowError on 3.13, and shortening FLT_MAX tries 3.403e+38.

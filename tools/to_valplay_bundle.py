@@ -310,7 +310,8 @@ def _json_scalar_column(arr, *, shorten=False):
     _f32_shortest(v))` with `shorten=True`, else `_JSON.encode(v)`,
     `Infinity`/`NaN` included. Unique over bit patterns, so -0.0 keeps its
     sign. The export's float32 columns share the Arrow formatter with the
-    JSONL writer. Foreign float64 columns keep the adapter's NumPy spelling.
+    JSONL writer. Positions and velocities always use float32 precision,
+    even in a foreign table with double-precision columns.
     """
     if arr.dtype.kind != "f" or arr.dtype.itemsize not in (4, 8):
         # The bit-pattern view needs a same-width unsigned type.
@@ -318,35 +319,21 @@ def _json_scalar_column(arr, *, shorten=False):
     if arr.shape[0] > numpy.iinfo(numpy.int32).max:
         # The int32 inverse would wrap and point rows at wrong texts.
         raise ValueError(f"{arr.shape[0]:,} rows is more than an int32 index can address")
+    if shorten and arr.dtype.itemsize == 8:
+        # Narrow once, before choosing positional or exponential spelling.
+        # An overflowing finite input would otherwise evade the loss tally.
+        with numpy.errstate(over="ignore", invalid="ignore"):
+            narrowed = arr.astype(numpy.float32)
+        if (numpy.isfinite(arr) & ~numpy.isfinite(narrowed)).any():
+            raise ValueError("movement coordinate outside the float32 range")
+        arr = narrowed
     if arr.dtype.itemsize == 4:
         return arrow_json.float32_tokens(
             pa.array(arr), _JSON.encode, shorten=_f32_shortest if shorten else None)
 
     encoded = pa.array(arr.view(numpy.uint64)).dictionary_encode()
-    inverse = encoded.indices
     uniq = encoded.dictionary.to_numpy().view(arr.dtype)
-    if shorten:
-        # An object array: a wide int text would truncate to a `<U` width.
-        magnitude = numpy.abs(uniq.astype(numpy.float64))
-        finite = numpy.isfinite(uniq)
-        integral = finite & (uniq == numpy.trunc(uniq))
-        low, high = arrow_json.POSITIONAL_BAND
-        as_int = integral & (magnitude < arrow_json.EXACT_INT_LIMIT)
-        as_dragon4 = finite & ~integral & (magnitude >= low) & (magnitude < high)
-        texts = numpy.empty(uniq.shape[0], dtype=object)
-        if as_dragon4.any():
-            texts[as_dragon4] = uniq[as_dragon4].astype(str)
-        if as_int.any():
-            texts[as_int] = uniq[as_int].astype(numpy.int64).astype(str)
-        per_value = ~(as_int | as_dragon4)
-        if per_value.any():
-            encode = _JSON.encode
-            texts[per_value] = [encode(_f32_shortest(v))
-                                for v in uniq[per_value].tolist()]
-    else:
-        encode = _JSON.encode
-        texts = [encode(float(v)) for v in uniq.tolist()]
-    return pa.array(texts, type=pa.string()), inverse
+    return pa.array(list(map(_JSON.encode, uniq.tolist())), type=pa.string()), encoded.indices
 
 
 def _vec3(x, y, z) -> dict:
