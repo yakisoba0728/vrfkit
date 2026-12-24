@@ -393,9 +393,50 @@ class BombColumnsTests(TempDirTestCase):
         rows = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0))
         rows[1] = (1300, 105, 46, "BombPlantedRPC.PlantLocation", None, "(1.0,2.0,3.5)")
         self.write(rows, self.EVENTS[:2])
-        _, counts, problems = rounds.build(self.export)
+        built, counts, problems = rounds.build(self.export)
+        self.assertIsNone(built[0]["plant_x"])
         self.assertEqual(counts["plant location sources disagree"], 1)
         self.assertEqual(len(problems), 1)
+
+    def test_nonfinite_plant_locations_are_absent_and_do_not_disagree(self):
+        for text in ("(inf,0,0)", "(-inf,0,0)", "(nan,0,0)", "(1e400,0,0)"):
+            with self.subTest(location=text):
+                self.write(self.plant(1300, self.SITE_A, tuple(text.strip("()").split(","))),
+                           self.EVENTS[:2])
+                rows, counts, problems = rounds.build(self.export)
+                self.assertEqual([rows[0][axis] for axis in ("plant_x", "plant_y", "plant_z")],
+                                 [None, None, None])
+                self.assertEqual(problems, [])
+                self.assertEqual(counts["plant location sources disagree"], 0)
+        rows = [row for row in self.plant(1300, self.SITE_A, ("nan", "0", "0"))
+                if row[3] != rounds.PLANT_LOCATION]
+        self.write(rows, self.EVENTS[:2])
+        built, counts, problems = rounds.build(self.export)
+        self.assertEqual((built[0]["plant_x"], problems, counts["plant location sources disagree"]),
+                         (None, [], 0))
+        out = self.export.parent / "rounds.parquet"
+        code, _, stderr = run_cli(rounds.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual([row["plant_x"] for row in read_parquet(out).to_pylist()], [None, None])
+
+    def test_a_nonfinite_location_does_not_hide_or_override_a_valid_one(self):
+        for index, bad in ((0, "(nan,0,0)"), (1, "(inf,0,0)")):
+            with self.subTest(bad_source=index):
+                rows = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0))
+                rows[index] = (*rows[index][:5], bad)
+                self.write(rows, self.EVENTS[:2])
+                built, counts, problems = rounds.build(self.export)
+                self.assertEqual([built[0][axis] for axis in ("plant_x", "plant_y", "plant_z")],
+                                 [1.0, 2.0, 3.0])
+                self.assertEqual((problems, counts["plant location sources disagree"]), ([], 0))
+
+    def test_finite_plant_locations_preserve_signed_zero(self):
+        for value in ("0", "-0"):
+            with self.subTest(value=value):
+                self.write(self.plant(1300, self.SITE_A, (value, 0, 0)), self.EVENTS[:2])
+                rows, _, problems = rounds.build(self.export)
+                self.assertEqual(problems, [])
+                self.assertEqual(str(rows[0]["plant_x"]), value + ".0")
 
     def test_a_second_plant_in_a_round_leaves_its_site_default_and_location_null(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),

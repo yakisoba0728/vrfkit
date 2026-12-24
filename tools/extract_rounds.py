@@ -27,6 +27,7 @@ replay never replicates its field. `ceremony` is the class of the actor
 from __future__ import annotations
 
 import bisect
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -119,10 +120,12 @@ def _mask(batch):
 
 
 def _vector(value):
-    """`(x,y,z)` as floats, or None for anything else."""
+    """`(x,y,z)` as finite floats, or None for anything else."""
     try:
         x, y, z = map(float, value.strip("()").split(","))
     except (AttributeError, ValueError):
+        return None
+    if not all(map(math.isfinite, (x, y, z))):
         return None
     return (x, y, z)
 
