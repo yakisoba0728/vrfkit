@@ -9,6 +9,21 @@ from test_resource_respawns import FORM, ultimate
 
 
 class FormTests(unittest.TestCase):
+    def test_unregistered_open_form_does_not_borrow_a_nearby_death(self):
+        scene = Scene()
+        scene.actors.pop()
+        scene.registrations.clear()
+        result = scene.run()
+        form, = result.forms
+        self.assertEqual(form["open_ms"], 180)
+        self.assertIsNone(form["close_ms"])
+        self.assertEqual(form["player_state_rows"], [])
+        self.assertIsNone(form["possession"])
+        self.assertEqual(form["death_events"], [])
+        self.assertEqual(form["limit_candidates"], [])
+        self.assertEqual([r["value"] for r in result.changes], [1, 2])
+        self.assertIsNone(form["restore_row"])
+
     def test_limit_and_restoration_are_separate_writes(self):
         result = Scene().run()
         self.assertEqual(len(result.changes), 2)
