@@ -99,6 +99,17 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.assertEqual((code, report["complete"], report["successful_exports"]), (1, False, 1))
         self.assertIn("manifest.json", report["errors"][0]["error"])
 
+    def test_every_column_overlap_combination_is_counted_once(self):
+        path = self.root / "combinations.parquet"
+        pq.write_table(pa.table({
+            "value_i64": pa.array([0 if mask & 1 else None for mask in range(16)], type=pa.int64()),
+            "value_f64": pa.array([0.0 if mask & 2 else None for mask in range(16)], type=pa.float64()),
+            "value_bool": pa.array([False if mask & 4 else None for mask in range(16)], type=pa.bool_()),
+            "value_str": pa.array(["" if mask & 8 else None for mask in range(16)]).dictionary_encode(),
+        }), path)
+        counts = coverage.count_table(path)
+        self.assertEqual((counts["rows"], counts["typed_rows"], counts["multi_value_rows"]), (16, 15, 11))
+
     def test_discovery_permission_error_is_an_input_failure(self):
         with mock.patch.object(coverage, "discover", side_effect=PermissionError("denied")):
             code, output, error = run_cli(coverage.main, str(self.root))

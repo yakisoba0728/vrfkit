@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 
 MAX_ELEMENTS = 4096
 MAX_FIELDS = 128
+VALUE_COLUMNS = ("value_i64", "value_f64", "value_bool", "value_str")
 
 
 def read_parquet(path, **options):
@@ -310,6 +311,30 @@ def load_net_guids(export, *columns):
     if len(out) != len(guids):
         raise InputError("net_guids.parquet repeats a NetGUID")
     return out
+
+
+def present(column):
+    """Validity of a batch column, including nulls in dictionary values."""
+    if pa.types.is_dictionary(column.type) and column.dictionary.null_count:
+        return pc.fill_null(pc.is_valid(column.dictionary).take(column.indices), False)
+    return pc.is_valid(column)
+
+
+def value_masks(batch, *, with_overlap=False):
+    """Rows with any populated typed value and, optionally, more than one.
+
+    Accumulate Boolean bitmaps so no integer count array is needed per row.
+    A typed false, zero or empty string is evidence just like any other value.
+    """
+    populated = present(batch.column(VALUE_COLUMNS[0]))
+    overlap = None
+    for name in VALUE_COLUMNS[1:]:
+        valid = present(batch.column(name))
+        if with_overlap:
+            both = pc.and_(populated, valid)
+            overlap = both if overlap is None else pc.or_(overlap, both)
+        populated = pc.or_(populated, valid)
+    return populated, overlap
 
 
 def text(batch, name):

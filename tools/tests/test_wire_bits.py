@@ -526,6 +526,20 @@ class ParquetHelperTests(TempDirTestCase):
             wire.read_parquet(path, use_threads=True)
         self.assertEqual(seen, [False, True])
 
+    def test_value_masks_handle_both_kinds_of_dictionary_null(self):
+        strings = pa.DictionaryArray.from_arrays(
+            pa.array([1, 0, None, 1], pa.int8()), pa.array(["", None]))
+        batch = pa.RecordBatch.from_pydict({
+            "value_str": strings,
+            "value_bool": [None, False, True, None],
+            "value_f64": pa.nulls(4, pa.float64()),
+            "value_i64": [None, None, 0, None],
+        })
+        any_value, multiple = wire.value_masks(batch, with_overlap=True)
+        self.assertEqual(any_value.to_pylist(), [False, True, True, False])
+        self.assertEqual(multiple.to_pylist(), [False, True, True, False])
+        self.assertEqual(wire.value_masks(batch), (any_value, None))
+
     def test_text_casts_a_dictionary_column_to_strings(self):
         batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])
         self.assertEqual(wire.text(batch, "n").to_pylist(), ["a", "b", "a"])

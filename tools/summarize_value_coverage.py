@@ -18,10 +18,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from export_scan import discover_exports, skipped_report
+from wire_bits import VALUE_COLUMNS, value_masks
 
 #: Most export scanners at once, as in summarize_unresolved_fields.py.
 MAX_JOBS = 16
-VALUE_COLUMNS = ("value_i64", "value_f64", "value_bool", "value_str")
 TABLES = ("fields", "checkpoint_fields")
 
 #: Export directories named directly, or the direct child exports of a parent.
@@ -29,19 +29,16 @@ discover = discover_exports
 
 
 def count_table(path: Path) -> dict[str, int]:
-    with path.open("rb") as source:
-        parquet = pq.ParquetFile(source)
+    with pq.ParquetFile(path, pre_buffer=False) as parquet:
         missing = set(VALUE_COLUMNS) - set(parquet.schema_arrow.names)
         if missing:
             raise ValueError(f"{path.name}: missing value columns {sorted(missing)}")
         rows = typed = multi = 0
         for batch in parquet.iter_batches(batch_size=65536, columns=list(VALUE_COLUMNS), use_threads=False):
-            populated = pc.cast(pc.is_valid(batch.column(0)), pa.uint8())
-            for index in range(1, len(VALUE_COLUMNS)):
-                populated = pc.add(populated, pc.cast(pc.is_valid(batch.column(index)), pa.uint8()))
+            populated, overlap = value_masks(batch, with_overlap=True)
             rows += batch.num_rows
-            typed += pc.sum(pc.greater(populated, 0)).as_py() or 0
-            multi += pc.sum(pc.greater(populated, 1)).as_py() or 0
+            typed += pc.sum(populated).as_py() or 0
+            multi += pc.sum(overlap).as_py() or 0
         if rows != parquet.metadata.num_rows:
             raise ValueError(f"{path.name}: scanned rows disagree with footer")
     return {"rows": rows, "typed_rows": typed, "untyped_rows": rows - typed, "multi_value_rows": multi}
