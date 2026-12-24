@@ -160,7 +160,7 @@ class SectionObservationTests(support.TempDirTestCase):
         (export / "checkpoint_fields.parquet").unlink()
         for module in (tool, section_timeline):
             with self.subTest(module=module.__name__):
-                with self.assertRaises((OSError, ValueError)):
+                with self.assertRaisesRegex(FileNotFoundError, r"checkpoint_fields\.parquet"):
                     module.extract(export)
 
     def test_a_late_packet_revisit_or_null_cannot_split_a_coordinate(self):

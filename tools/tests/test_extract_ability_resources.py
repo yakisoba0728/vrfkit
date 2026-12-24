@@ -383,7 +383,8 @@ class Extract(TempDirTestCase):
             for i, words in ((0, ["a"]), (0, ["b"]), (None, ["a"]), (0, [None])))
         self.assertEqual(scope(first, first), {0})
         for chunk in (other, missing, null_word):
-            with self.subTest(chunk=chunk), self.assertRaises(stream.WireError):
+            with self.subTest(chunk=chunk), self.assertRaisesRegex(
+                    stream.WireError, "resource_checkpoint_identity"):
                 scope(first, chunk)
 
     def test_population_mismatch_and_input_failures_do_not_publish(self):

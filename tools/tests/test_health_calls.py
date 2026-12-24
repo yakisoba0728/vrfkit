@@ -148,8 +148,10 @@ class TestHealthCalls(unittest.TestCase):
             for field, value in (("handle", 999), ("group_path", ROOT), ("object_net_guid", 83),
                                  ("actor_net_guid", 81), ("channel_index", 13)):
                 self.rejected(decoder(), [(i, dict(r, **{field: value})) for i, r in rows])
-            self.rejected(decoder(), edit(rows, 1, packet_id=16))
-            self.rejected(decoder(), edit(rows, 2, time_ms=200))
+                self.rejected(decoder(), edit(rows, 2, **{field: value}))
+            for i in range(len(rows)):
+                self.rejected(decoder(), edit(rows, i, packet_id=16))
+                self.rejected(decoder(), edit(rows, i, time_ms=200))
         self.rejected(decoder(), [])
         self.rejected(decoder(VERSION + "13.00"), call())
         self.rejected(decoder(VERSION + "11.10", decl(OLD)), call(DECAY, build=OLD))
@@ -206,13 +208,6 @@ class TestHealthCalls(unittest.TestCase):
         result = decoder().decode(call(RESET))
         self.assertEqual(list(result["parameters"]), ["LifeChangeEvents", "bAliveOnServer", "Character",
                                                       "NetTimestamp", "RespawnNumber", "LifeChangeEventIndex"])
-
-    def test_coordinates_are_checked_on_every_row(self):
-        rows = call()
-        for field, value in (("time_ms", 200), ("packet_id", 16), ("channel_index", 13),
-                             ("actor_net_guid", 81), ("object_net_guid", 83),
-                             ("group_path", ROOT), ("handle", 999)):
-            self.rejected(decoder(), edit(rows, 2, **{field: value}))
 
     def test_placed_heal_ends_at_parent_and_checks_the_entire_static_chain(self):
         level = "Ascent_Gameplay_Dynamic"

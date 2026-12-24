@@ -1,4 +1,4 @@
-import copy, inspect, json, tempfile, unittest
+import copy, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 import pyarrow as pa, pyarrow.parquet as pq
@@ -92,10 +92,9 @@ class BuildScopeTests(unittest.TestCase):
                 self.assertIn("1 serialized updates", printed)
                 result = json.loads(out.read_text(encoding="utf-8"))
                 self.assertEqual(result["provenance"]["replay_build"], branch)
+                self.assertEqual(tool.checkpoint_groups.__module__, "wire_bits")
                 self.assertEqual(result["provenance"]["wire_bits_sha256"],
                                  tool.sha(Path(tool.__file__).with_name("wire_bits.py")))
-                self.assertEqual(result["provenance"]["wire_bits_sha256"],
-                                 tool.sha(Path(inspect.getsourcefile(tool.checkpoint_groups))))
                 self.assertEqual(result["counts"]["fields"]["parent_rows"], 1)
                 [record] = result["observations"]
                 self.assertTrue(record["members"]["did_kill_trigger_finisher"])
@@ -175,24 +174,26 @@ class HashingAndDeclarationTests(unittest.TestCase):
         field = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
                  "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
         cases = [
-            ("duplicate key under another path", [group, dict(group, group_path="Other")], []),
-            ("mismatched path_name_index", [group], [dict(field, path_name_index=8)]),
-            ("null group_path", [dict(group, group_path=None)], []),
-            ("null handle", [group], [dict(field, handle=None)]),
-            ("null checksum", [group], [dict(field, compatible_checksum=None)]),
+            ("duplicate key under another path", [group, dict(group, group_path="Other")], [],
+             "conflicting checkpoint declaration groups"),
+            ("mismatched path_name_index", [group], [dict(field, path_name_index=8)],
+             "conflicting checkpoint declaration groups"),
+            ("null group_path", [dict(group, group_path=None)], [], "null group_path"),
+            ("null handle", [group], [dict(field, handle=None)], "null handle"),
+            ("null checksum", [group], [dict(field, compatible_checksum=None)], "null compatible_checksum"),
         ]
-        for label, groups, fields in cases:
+        for label, groups, fields, reason in cases:
             with self.subTest(label), tempfile.TemporaryDirectory() as t:
                 export = build_export(Path(t) / "export", self.BUILD)
                 write_checkpoint_declarations(export, groups, fields)
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(tool.InputError, reason):
                     tool.declarations(export)
         with self.subTest("empty fields missing a required column"), tempfile.TemporaryDirectory() as t:
             export = build_export(Path(t) / "export", self.BUILD)
             write_checkpoint_declarations(export, [group], [])
             path = export / "checkpoint_export_fields.parquet"
             pq.write_table(read_parquet(path).drop(["handle"]), path)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(tool.InputError, r"missing checkpoint declaration columns: \['handle'\]"):
                 tool.declarations(export)
 
     def test_checkpoint_declaration_positive_control(self):

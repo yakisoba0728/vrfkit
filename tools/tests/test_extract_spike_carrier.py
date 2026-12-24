@@ -410,6 +410,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
         code, _, err = run_cli(spike.main, "--export", root, "--out", out,
                                prog="extract_spike_carrier.py")
         self.assertEqual(code, 1)
+        self.assertIn("missing Parquet columns: packet_id", err)
         self.assertIn("FAILED:", err)
         self.assertFalse(out.exists())
 
@@ -425,6 +426,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 code, _, err = run_cli(spike.main, "--export", root, "--out", out,
                                        prog="extract_spike_carrier.py")
                 self.assertEqual(code, 1)
+                self.assertIn(f"missing or invalid {event['group'][0]} time", err)
                 self.assertIn("FAILED:", err)
                 self.assertFalse(out.exists())
 

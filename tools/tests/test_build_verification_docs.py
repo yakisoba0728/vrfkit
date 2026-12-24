@@ -50,6 +50,10 @@ class BuildVerificationDocsTests(unittest.TestCase):
         report = deepcopy(self.REPORT)
         del report["executable_changed"]
         self.assertTrue(self.check(report=report))
+        self.assertEqual(self.check(report={"executable_changed": False, "builds": []}),
+                         ["build audit expected an object for builds",
+                          "build audit does not cover exactly the supported registry"])
+        self.assertEqual(self.check(report=[]), ["build audit report is malformed"])
 
     def test_empty_or_unreadable_registry_and_inconsistent_report_cannot_pass(self):
         self.assertTrue(self.check(registry="transforms! {\n}\n"))
@@ -79,19 +83,18 @@ class BuildVerificationDocsTests(unittest.TestCase):
         self.assertTrue(any("11.06" in p for p in problems), problems)
 
     def test_a_malformed_audit_row_is_reported_not_a_crash(self):
-        for row in (
-            None,
-            {"replays": 3, "failed": 1},
-            {"replays": 3, "passed": 2, "failed": 1, "counts": None},
-            {"replays": 3, "passed": 2, "failed": 1, "input_sha256": None},
-        ):
+        base = self.REPORT["builds"]["++Ares-Core+release-11.06"]
+        cases = (
+            (None, "malformed build row"),
+            (dict(base, passed=None), "invalid replay accounting"),
+            (dict(base, counts=None), "no positive checkpoint decoding evidence"),
+            (dict(base, input_sha256=None), "input hashes do not match replay count"),
+        )
+        for row, reason in cases:
             with self.subTest(row=row):
                 report = {"executable_changed": False,
                           "builds": {"++Ares-Core+release-11.06": row}}
-                problems = self.check(report=report)
-                self.assertTrue(problems)
-        self.assertTrue(self.check(report={"executable_changed": False, "builds": []}))
-        self.assertTrue(self.check(report=[]))
+                self.assertEqual(self.check(report=report), [f"build audit 11.06: {reason}"])
 
 
 class TransformEvidenceTests(unittest.TestCase):

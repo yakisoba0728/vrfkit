@@ -162,7 +162,7 @@ class Tests(TempDirTestCase):
         p = self.make()
         self.set_quality(p, True)
         (p / "checkpoint_fields.parquet").unlink()
-        with self.assertRaises((OSError, ValueError)):
+        with self.assertRaisesRegex(FileNotFoundError, r"checkpoint_fields\.parquet"):
             tool.extract(p)
 
     def test_cli_orders_and_counts_main_and_checkpoint_rows_across_batches(self):

@@ -77,12 +77,14 @@ class IdentityTests(unittest.TestCase):
     def test_nullable_and_missing_raw_evidence_is_structured(self):
         for row in (prop(bit_count=None), prop(bit_count='8'),
                     prop(raw_bits=None), prop(raw_bits='ab')):
-            with self.subTest(row=row), self.assertRaises(InputError):
+            with self.subTest(row=row), self.assertRaisesRegex(
+                    InputError, "typed value disagrees with raw reference"):
                 ActorIdentityIndex([actor()], [(0, row)]).resolve(100, 30)
         for key in ('bit_count', 'raw_bits'):
             row = prop()
             del row[key]
-            with self.subTest(key=key), self.assertRaises(InputError):
+            with self.subTest(key=key), self.assertRaisesRegex(
+                    InputError, "typed value disagrees with raw reference"):
                 ActorIdentityIndex([actor()], [(0, row)]).resolve(100, 30)
 
     def test_nullable_lifecycle_and_mapping_coordinates_do_not_break_ordering(self):

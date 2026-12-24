@@ -336,22 +336,24 @@ class RoundSnapshotTests(EconomyFixture):
     def test_duplicate_checkpoint_group_key_with_an_unrelated_path_fails_in_either_order(self):
         other = {**self.GROUP, "path_name_index": 9, "group_path": "/Game/Unrelated.Other_C"}
         for groups in ([self.GROUP, other], [other, self.GROUP]):
-            with self.subTest(groups=groups), self.assertRaises(ValueError):
+            with self.subTest(groups=groups), self.assertRaisesRegex(
+                    ValueError, "checkpoint declarations conflict"):
                 self.declarations(groups, [self.FIELD])
 
     def test_mismatched_path_name_index_between_group_and_field_fails(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "checkpoint declarations conflict"):
             self.declarations([self.GROUP], [{**self.FIELD, "path_name_index": 6}])
 
     def test_null_group_declaration_coordinates_fail(self):
-        for group in ({**self.GROUP, "checkpoint_index": None},
-                      {**self.GROUP, "group_path": None}):
-            with self.subTest(group=group), self.assertRaises(ValueError):
+        for group, reason in (({**self.GROUP, "checkpoint_index": None}, "null checkpoint_index"),
+                              ({**self.GROUP, "group_path": None}, "null group_path")):
+            with self.subTest(group=group), self.assertRaisesRegex(ValueError, reason):
                 self.declarations([group], [{**self.FIELD, "checkpoint_index": group["checkpoint_index"]}])
 
     def test_null_field_identity_fails(self):
-        for field in ({**self.FIELD, "handle": None}, {**self.FIELD, "rendered_name": None}):
-            with self.subTest(field=field), self.assertRaises(ValueError):
+        for field, reason in (({**self.FIELD, "handle": None}, "null handle"),
+                              ({**self.FIELD, "rendered_name": None}, "null rendered_name")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
                 self.declarations([self.GROUP], [field])
 
     def test_valid_path_name_index_and_ordinal_in_multiple_checkpoints(self):
