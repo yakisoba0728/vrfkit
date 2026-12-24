@@ -1,5 +1,6 @@
 """Physical coverage counts rows once and never substitutes truthiness for null."""
 import json
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -97,6 +98,12 @@ class PhysicalCoverageTests(TempDirTestCase):
         report = json.loads(output)
         self.assertEqual((code, report["complete"], report["successful_exports"]), (1, False, 1))
         self.assertIn("manifest.json", report["errors"][0]["error"])
+
+    def test_discovery_permission_error_is_an_input_failure(self):
+        with mock.patch.object(coverage, "discover", side_effect=PermissionError("denied")):
+            code, output, error = run_cli(coverage.main, str(self.root))
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("FAILED: denied", error)
 
     def test_empty_table_has_unknown_fraction_and_schema_is_required(self):
         empty = self.root / "fields.parquet"
