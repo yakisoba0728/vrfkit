@@ -232,6 +232,11 @@ Inspect the separate evidence:
 
 - `network` contains complete replication counters, preserved unresolved RPC
   counts, lost-block counts, partial rejections and capped diagnostic events.
+  The log keeps the earliest 16,384 events or stops before their combined
+  actor and archetype path text would exceed 8 MiB, whichever comes first.
+  `diagnostics_dropped` counts every omitted event. `NetStats::absorb`
+  applies both limits across passes. Packet and bunch indices remain local
+  to the originating pass, so keep each checkpoint's summary for identity.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up

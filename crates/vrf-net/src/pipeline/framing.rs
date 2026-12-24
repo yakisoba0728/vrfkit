@@ -161,8 +161,8 @@ fn abort<S: ReplicationSink + ?Sized>(
     payload.skip_remaining();
 }
 
-/// Record one diagnostic event (built only if the capped log keeps it), with
-/// the actor's and archetype's paths as the sink's GUID cache holds them now.
+/// Record one diagnostic event with the actor and archetype paths the sink
+/// holds now. Once the log fills, it stops requesting path copies.
 fn record<S: ReplicationSink + ?Sized>(
     stats: &mut NetStats,
     sink: &S,
