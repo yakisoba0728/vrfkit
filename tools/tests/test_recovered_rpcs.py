@@ -379,6 +379,15 @@ def calls(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_null_group_path_fails_before_a_receipt_is_published(self):
+        root = self.tmp()
+        src = fixture(root, [])
+        table = pa.table({"group_path": [ARMOR, None], "declared_slots": [3, 1]})
+        pq.write_table(table, src / "checkpoint_export_groups.parquet")
+        with self.assertRaisesRegex(ValueError, "checkpoint.*group_path"):
+            extractor.extract(src, root / "out")
+        self.assertFalse((root / "out").exists())
+
     def test_preserves_repeated_calls_and_attaches_the_later_observation_separately(self):
         root = self.tmp()
         reset = unresolved("ZoomStateMachine", command(0, 1))

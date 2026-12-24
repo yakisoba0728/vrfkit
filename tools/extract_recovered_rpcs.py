@@ -62,6 +62,8 @@ def schema_for(export):
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
     for path, count in zip(groups["group_path"].to_pylist(), groups["declared_slots"].to_pylist()):
+        if path is None:
+            raise ValueError("checkpoint declaration has null group_path")
         if (path.endswith(sig.CNC) or path in sig.TRAP_SLOTS or path in sig.AUDIO_PARAM_SLOTS
                 or path in sig.PANEL_SLOTS or path in sig.OBJECT_SLOTS or path == sig.GAMEPLAY.path
                 or path == sig.state.WAVE + ":MulticastInitialize"):
