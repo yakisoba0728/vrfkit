@@ -111,6 +111,20 @@ pub struct NetGuidCache {
 }
 
 impl NetGuidCache {
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn reserve_checkpoint_guids(&mut self, capacity: usize) {
+        self.guids.reserve(capacity);
+    }
+
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn reserve_checkpoint_groups(&mut self, capacity: usize) {
+        let n = capacity.min(self.limits.max_groups);
+        self.groups.reserve_exact(n);
+        self.by_index.reserve(n);
+        self.by_path.reserve(n);
+        self.by_leaf.reserve(n);
+    }
+
     /// `by_leaf` sentinel: two or more groups share the leaf.
     pub(crate) const AMBIGUOUS_LEAF: usize = usize::MAX;
 
