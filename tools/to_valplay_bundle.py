@@ -47,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import remove_tree, require_descendant  # noqa: E402
-from wire_bits import Bits, column_values, read_net_guids, read_parquet  # noqa: E402
+from wire_bits import Bits, WireError, column_values, read_net_guids, read_parquet  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -532,21 +532,13 @@ class _BitReader(Bits):
         return self._next(n)
 
     def read_int_packed(self) -> int:
-        """Read a UE4 IntPacked value (7-bit variable-length, LSB first)."""
-        value = 0
-        shift = 0
-        while True:
-            if self.pos + 8 > self.end:
-                raise EOFError
-            byte_val = self._next_byte()
-            has_more = byte_val & 1
-            value |= (byte_val >> 1) << shift
-            shift += 7
-            if not has_more:
-                break
-            if shift > 35:
-                raise ValueError("IntPacked overflow")
-        return value
+        """Bound IntPacked to u32, retaining this port's short-read exception."""
+        try:
+            return self.packed()
+        except WireError as exc:
+            if exc.args[0] == self.TRUNCATED:
+                raise EOFError from exc
+            raise
 
     def read_f32(self) -> float:
         return _struct.unpack('<f', _struct.pack('<I', self.read_bits(32)))[0]

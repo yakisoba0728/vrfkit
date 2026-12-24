@@ -830,6 +830,26 @@ class EffectFramingTallyTests(unittest.TestCase):
     def test_a_well_formed_array_leaves_nothing(self):
         self.assertEqual(self.residual(self.ONE_ELEMENT), ([(284, 1.0)], 0))
 
+    def test_intpacked_stops_at_the_unsigned_32_bit_boundary(self):
+        for offset in (0, 3):
+            for encoded in (bytes([1, 1, 1, 1, 32]), bytes([1, 1, 1, 1, 1, 0])):
+                with self.subTest(offset=offset, encoded=encoded):
+                    raw = (int.from_bytes(encoded, "little") << offset).to_bytes(7, "little")
+                    reader = bundle._BitReader(raw, offset + 8 * len(encoded))
+                    reader.skip_bits(offset)
+                    with self.assertRaises(ValueError):
+                        reader.read_int_packed()
+                    self.assertEqual(reader.tell(), offset + 40)
+        self.assertEqual(bundle._BitReader(bytes([255] * 4 + [30]), 40).read_int_packed(), 2**32 - 1)
+
+    def test_an_overflowing_tag_is_a_half_pair_and_cannot_consume_the_value(self):
+        data = bytes.fromhex("02021050 0101010120 12400000803f0000")
+        tally = bundle._Tally()
+        self.assertEqual(bundle._decode_effect_elements(data, len(data) * 8, self.SPEC, tally),
+                         [(None, 1.0)])
+        self.assertEqual(tally["effect_half_read_pairs"], 1)
+        self.assertEqual(tally["effect_array_residual_bits"], 0)
+
     def test_a_tail_after_the_terminator_is_counted(self):
         self.assertEqual(self.residual(self.ONE_ELEMENT + bytes(6)), ([(284, 1.0)], 1))
 
@@ -843,7 +863,7 @@ class EffectFramingTallyTests(unittest.TestCase):
         self.assertEqual(self.residual(bytes([0xFF, 0x04]) + bytes(40), 336), ([], 1))
 
     def test_an_unreadable_count_with_bits_left_is_counted(self):
-        # Six continuation bytes overflow IntPacked's 35-bit limit.
+        # The sixth continuation byte is outside the u32 window.
         self.assertEqual(self.residual(bytes([0xFF] * 6) + bytes(10)), ([], 1))
 
     def test_an_empty_array_is_not_counted(self):
