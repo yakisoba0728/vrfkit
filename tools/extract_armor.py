@@ -25,7 +25,7 @@ from movement_evidence import Actors, checkpoint_registries
 from recovered_rpcs import Schema
 from replication_schema import read_declarations
 import rpc_signatures as sig
-from wire_bits import WireError, iter_selected, load_net_guids, text
+from wire_bits import WireError, iter_selected, load_net_guids, text_mask
 
 OUTPUTS = ("observations", "damage", "ownership", "changes", "pool_steps", "markers")
 SOURCES = ("extract_armor.py", "armor_wire.py", "armor_history.py", "armor_sections.py", "force_damage.py",
@@ -48,21 +48,30 @@ COUNTS = (
 PHOENIX = "/Game/Characters/Phoenix/Phoenix_PC.Phoenix_PC_C"
 
 
-def _source(export, checkpoint):
-    fixed = pa.array([wire.BASIC, wire.NATIVE, sig.ARMOR,
-                      *(path + sig.CNC for path in (wire.BASIC, wire.NATIVE, *wire.ITEMS))])
-    items = pa.array(sorted(wire.ITEMS))
-    names = pa.array(["Owner", "Instigator", "CurrentRegenPool"])
-    handles = pa.array([11, 13, 14, 15])
-    damage = pa.array(sorted(sections.NAMES))
+FIXED = pa.array([wire.BASIC, wire.NATIVE, sig.ARMOR,
+                  *(path + sig.CNC for path in (wire.BASIC, wire.NATIVE, *wire.ITEMS))])
+ITEMS = pa.array(sorted(wire.ITEMS))
+NAMES = pa.array(["Owner", "Instigator", "CurrentRegenPool"])
+HANDLES = pa.array([11, 13, 14, 15])
+DAMAGE = pa.array(sorted(sections.NAMES))
 
+
+def _mask(batch, checkpoint):
+    member = pc.or_(pc.is_in(batch.column("handle"), HANDLES),
+                    text_mask(batch, "field_name", lambda name: pc.is_in(name, NAMES)))
+    keep = pc.or_(text_mask(batch, "group_path", lambda group: pc.is_in(group, FIXED)),
+                  pc.and_(text_mask(batch, "group_path", lambda group: pc.is_in(group, ITEMS)),
+                          member))
+    if not checkpoint:
+        keep = pc.or_(keep, pc.and_(
+            text_mask(batch, "group_path", lambda group: pc.equal(group, sections.CNC)),
+            text_mask(batch, "field_name", lambda name: pc.is_in(name, DAMAGE))))
+    return keep
+
+
+def _source(export, checkpoint):
     def mask(batch):
-        group, name = text(batch, "group_path"), text(batch, "field_name")
-        member = pc.or_(pc.is_in(batch.column("handle"), handles), pc.is_in(name, names))
-        keep = pc.or_(pc.is_in(group, fixed), pc.and_(pc.is_in(group, items), member))
-        if not checkpoint:
-            keep = pc.or_(keep, pc.and_(pc.equal(group, sections.CNC), pc.is_in(name, damage)))
-        return keep
+        return _mask(batch, checkpoint)
 
     table = "checkpoint_fields" if checkpoint else "fields"
     return iter_selected(export / (table + ".parquet"), CP_FIELDS if checkpoint else FIELDS, mask,

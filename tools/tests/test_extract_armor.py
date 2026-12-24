@@ -199,5 +199,31 @@ class IntegrationTests(TempDirTestCase):
             self.report(corrupt=duplicate)
 
 
+class MaskTests(unittest.TestCase):
+    def test_dictionary_and_plain_masks_select_the_same_rows(self):
+        damage = sorted(tool.sections.NAMES)[0]
+        rows = [
+            (BASIC, "any", 0),
+            (PLASMA, "x", 11),
+            (PLASMA, "Owner", 99),
+            (PLASMA, "Other", 99),
+            (tool.sections.CNC, damage, 0),
+            (tool.sections.CNC, "Other", 0),
+            ("/Other", "Owner", 11),
+            (None, "Owner", 11),
+            (PLASMA, None, None),
+        ]
+        groups, names, handles = map(pa.array, zip(*rows))
+        columns = ["group_path", "field_name", "handle"]
+        plain = pa.record_batch([groups, names, handles], names=columns)
+        encoded = pa.record_batch([groups.dictionary_encode(), names.dictionary_encode(), handles], names=columns)
+        for checkpoint, expected in (
+                (False, [True, True, True, False, True, False, False, None, False]),
+                (True, [True, True, True, False, False, False, False, False, False])):
+            with self.subTest(checkpoint=checkpoint):
+                self.assertEqual(tool._mask(plain, checkpoint).to_pylist(), expected)
+                self.assertEqual(tool._mask(encoded, checkpoint).to_pylist(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
