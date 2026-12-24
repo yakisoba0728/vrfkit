@@ -59,6 +59,8 @@ LOCATION_LEVELS = {"RoundWholeNumber", "RoundOneDecimal", "RoundTwoDecimals"}
 
 def load(path: Path) -> list[dict]:
     document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("expected scoped evidence object")
     if document.get("schema_version") != 1:
         raise ValueError("expected scoped evidence schema_version 1")
     entries = document.get("entries")
@@ -66,19 +68,24 @@ def load(path: Path) -> list[dict]:
         raise ValueError("expected non-empty entries")
     seen = set()
     for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each scoped evidence entry must be an object")
         for key in ("group", "field", "evidence"):
             if not isinstance(entry.get(key), str) or not entry[key].strip():
                 raise ValueError(f"missing {key}")
-        if not entry["group"].isascii() or not entry["field"].isascii():
-            raise ValueError("Rust field identities must be ASCII")
+        for key in ("group", "field"):
+            if not entry[key].isascii():
+                raise ValueError("Rust field identities must be ASCII")
+            if not entry[key].isprintable():
+                raise ValueError("Rust field identities must not contain control characters")
         checksum = entry.get("checksum")
         if type(checksum) is not int or not 0 < checksum <= 0xFFFFFFFF:
             raise ValueError("checksum must be a nonzero u32")
-        if entry.get("type") not in TYPES:
+        if not isinstance(entry.get("type"), str) or entry["type"] not in TYPES:
             raise ValueError(f"unsupported scoped type {entry.get('type')!r}")
         level = entry.get("location_quantization")
         if entry["type"] in NEEDS_LOCATION_QUANTIZATION:
-            if level not in LOCATION_LEVELS:
+            if not isinstance(level, str) or level not in LOCATION_LEVELS:
                 raise ValueError(f"{entry['type']} needs a measured location_quantization, "
                                  f"one of {sorted(LOCATION_LEVELS)}")
         elif level is not None:
