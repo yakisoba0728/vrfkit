@@ -27,7 +27,6 @@ anything unpaired fails the run.
 
 from __future__ import annotations
 
-import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -36,8 +35,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from equippable_table import EQUIPPABLE_BY_PATH
-from atomic_io import parquet_cli
-from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies
+from atomic_io import load_manifest, parquet_cli
+from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_players
 from wire_bits import dictionary_column_to_pylist, iter_selected, read_parquet, string_flags
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
@@ -197,12 +196,12 @@ def invocations(export: Path, counts: Counter):
 
 def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     identity = load_player_bodies(export, manifest)
     counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
     bodies = identity.subjects
     subject_of_state = {p.get("actor_net_guid"): p.get("subject")
-                        for p in manifest.get("players", []) if p.get("actor_net_guid") is not None}
+                        for p in manifest_players(manifest) if p.get("actor_net_guid") is not None}
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
     rows, blows, deaths = [], defaultdict(list), defaultdict(list)

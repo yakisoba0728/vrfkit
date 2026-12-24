@@ -63,6 +63,13 @@ class ExtractDamageEventsTests(TempDirTestCase):
         out = self.root / "damage.parquet"
         return *run_cli(damage.main, "--export", self.export, "--out", out)[:2], out
 
+    def test_ambiguous_manifest_is_refused_before_publishing(self):
+        path = self.write(invocation(100, WALL), []) / "manifest.json"
+        path.write_text('{"players": [], "players": []}', encoding="utf-8")
+        code, _, out = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertFalse(out.exists())
+
     def test_two_invocations_in_one_bunch_split_on_the_repeated_parameter(self):
         rows, counts, problems = damage.build(self.write(invocation(100, PAWN) + invocation(100, PAWN), []))
         self.assertEqual((len(rows), counts["repeated-parameter splits"], problems), (2, 1, []))

@@ -143,6 +143,11 @@ class PlayerBodiesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "u32"):
             self.bodies([spawned(256, -1, 66)])
 
+    def test_malformed_players_cannot_masquerade_as_an_empty_roster(self):
+        for manifest in ([], {"players": [1]}, {"players": None}, {"players": {}}):
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, "manifest"):
+                identity.player_bodies(manifest, [])
+
 
 class ManifestBodyListTests(unittest.TestCase):
     """The manifest's `character_net_guids` must equal the fields' history in last-write order."""

@@ -24,7 +24,6 @@ differs from its parent window's leaf fails the run.
 from __future__ import annotations
 
 import bisect
-import json
 import re
 import sys
 from collections import Counter, defaultdict
@@ -33,8 +32,9 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import parquet_cli
-from player_identity import PLAYER_STATE_GROUPS
+from atomic_io import load_manifest, parquet_cli
+from export_scan import declaration_groups
+from player_identity import PLAYER_STATE_GROUPS, manifest_players
 from validate_type_evidence import Bits, fname
 from wire_bits import InputError, iter_selected, parse_array, text
 
@@ -144,23 +144,38 @@ def _mask(batch):
     return pc.or_(pc.or_(ours, state_owner), money)
 
 
-def _declarations(manifest: dict) -> dict[int, str]:
-    for group in manifest.get("net_field_export_groups", []):
-        if group["path"] == OEPI:
-            return {f["handle"]: re.sub(FIELD_SUFFIX, "", f["name"]) for f in group["fields"]}
-    return {}
+def _declarations(manifest: dict, problems: list[str]) -> dict[int, str]:
+    if "net_field_export_groups" not in manifest:
+        return {}
+    declared = None
+    for path, fields in declaration_groups(manifest):
+        if path != OEPI:
+            continue
+        if declared is not None:
+            raise ValueError("repeated OwnerExclusivePlayerInfo declaration")
+        declared = {}
+        for field in fields:
+            handle, name = field.get("handle"), field.get("name")
+            if (type(handle) is not int or not 0 <= handle <= 0xFFFFFFFF
+                    or not isinstance(name, str) or not name):
+                raise ValueError("invalid OwnerExclusivePlayerInfo field")
+            if handle in declared:
+                problems.append(f"repeated OwnerExclusivePlayerInfo handle {handle}")
+            declared[handle] = re.sub(FIELD_SUFFIX, "", name)
+    return declared or {}
 
 
 def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     """`(rows, counts, problems)`; any problem means the rows are not trusted."""
     counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
-    declared = _declarations(manifest)
+    manifest = load_manifest(export)
+    declared = _declarations(manifest, problems)
     rewards = sorted(h for h, n in declared.items() if n == "Rewards")
     if declared and rewards != list(range(rewards[0], rewards[0] + REWARDS_LEN) if rewards else []):
-        problems.append(f"Rewards is declared at handles {rewards}, not {REWARDS_LEN} consecutive ones")
+        problems.insert(0, f"Rewards is declared at handles {rewards}, not {REWARDS_LEN} consecutive ones")
+    if problems:
         return [], counts, problems
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", [])}
+    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest_players(manifest)}
 
     windows, children = defaultdict(list), {}
     eorb, owners, state_owners, money = defaultdict(list), defaultdict(set), defaultdict(set), defaultdict(list)

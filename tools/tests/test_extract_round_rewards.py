@@ -352,6 +352,40 @@ class ExtractRoundRewardsTests(TempDirTestCase):
                 got, _, problems = self.build(rows, rewards=[])
                 self.assertEqual((got, problems), ([], []))
 
+    def test_ambiguous_reward_declarations_are_refused(self):
+        rows, _, problems = self.build(won_round(), rewards=[*REWARDS, REWARDS[0]])
+        self.assertEqual(rows, [])
+        self.assertEqual(problems, [f"repeated OwnerExclusivePlayerInfo handle {REWARDS[0]}"])
+
+    def test_malformed_manifests_are_refused_without_touching_the_output(self):
+        self.write(won_round())
+        manifest = self.export / "manifest.json"
+        valid = manifest.read_text(encoding="utf-8")
+        document = json.loads(valid)
+        group, = document["net_field_export_groups"]
+        repeated = json.dumps(dict(document, net_field_export_groups=[group, group]))
+        group["fields"][0]["handle"] = True
+        cases = (
+            ("deep", '{"x": ' + "[" * 2000 + "]" * 2000 + "}"),
+            ("non-object", "[]"),
+            ("non-dict player", '{"players": [1]}'),
+            ("non-dict group", '{"net_field_export_groups": [1]}'),
+            ("repeated group", repeated),
+            ("missing fields", json.dumps({"net_field_export_groups": [{"path": OEPI}]})),
+            ("bool handle", json.dumps(document)),
+            ("duplicate keys", '{"players": [], ' + valid.lstrip()[1:]),
+        )
+        out = self.tmp() / "round_rewards.parquet"
+        for label, text in cases:
+            with self.subTest(label=label):
+                out.write_bytes(b"old")
+                manifest.write_text(text, encoding="utf-8", newline="\n")
+                code, _, stderr = run_cli(rr.main, "--export", self.export, "--out", out)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED:", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(out.read_bytes(), b"old")
+
     def test_the_cli_prints_every_count_and_writes_the_view(self):
         out = self.tmp() / "round_rewards.parquet"
         self.write(won_round())

@@ -82,6 +82,16 @@ def spawned_character_rows(fields_path: Path) -> list[dict]:
         probe_columns=["field_name"])]
 
 
+def manifest_players(manifest: dict) -> list[dict]:
+    """Older exports can omit the roster. A present roster must be a list of objects."""
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must contain a JSON object")
+    players = manifest.get("players", [])
+    if not isinstance(players, list) or any(not isinstance(p, dict) for p in players):
+        raise ValueError("manifest players must be a list of objects")
+    return players
+
+
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     """Join `SpawnedCharacter` rows and manifest players into bodies."""
     counts = dict.fromkeys(COUNT_KEYS, 0)
@@ -112,7 +122,7 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     states = defaultdict(set)
     subjects = defaultdict(set)
     finals = set()
-    for player in manifest.get("players", []):
+    for player in manifest_players(manifest):
         state = player.get("actor_net_guid")
         character = player.get("character_net_guid")
         if state is not None:
