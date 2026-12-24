@@ -95,8 +95,10 @@ class LinkTests(unittest.TestCase):
                        "`` `[x](no_such_file.md)` ``"):
             with self.subTest(sample=sample):
                 self.assertEqual(guard.check_links(guard.USAGE, sample), [])
-        text = "`a``b` [x](../README.md)"
-        self.assertEqual(guard.check_links(guard.USAGE, text), [])
+        text = "`a``b` [x](no_such_file.md)"
+        problems = guard.check_links(guard.USAGE, text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("no_such_file.md", problems[0])
 
     def test_link_titles_angle_brackets_and_percent_encoded_paths_resolve(self):
         for link in ('[a](../README.md "title")',

@@ -389,10 +389,11 @@ class ReconnectedCarrierTests(TempDirTestCase):
         table = read_parquet(root / "fields.parquet")
         rows = table.to_pylist()
         rows[0]["value_i64"] = -1
-        rows.append(dict(rows[1], time_ms=150, packet_id=150, value_i64=None))
-        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
-        with self.assertRaisesRegex(ValueError, "SpawnedCharacter is not a u32 NetGUID"):
-            spike.build(root)
+        untyped = dict(rows[1], time_ms=150, packet_id=150, value_i64=None)
+        for ordered in ([*rows, untyped], [untyped, *rows]):
+            pq.write_table(pa.Table.from_pylist(ordered, schema=table.schema), root / "fields.parquet")
+            with self.assertRaisesRegex(ValueError, "SpawnedCharacter is not a u32 NetGUID"):
+                spike.build(root)
 
     def test_equal_time_writes_keep_packet_then_physical_row_order(self):
         for packets in ((10, 20, 30), (10, 20, 20), (10, 30, 20)):
