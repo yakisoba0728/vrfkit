@@ -7,6 +7,7 @@ import support
 import blind_fixtures as f
 from blind_history import History, comparison
 from wire_bits import WireError
+from wire_fixtures import packed
 
 
 def update(history, ordinal, t, n, items, *, extra=False, packet=None, **keys):
@@ -57,6 +58,69 @@ class BlindHistoryTests(unittest.TestCase):
         self.assertEqual(h.entries[1]["end"]["parent_row_ordinal"], 70)
         last = update(h, 80, 110, 0, [])
         self.assertEqual((last["items"], last["max_initial"], last["latest_expiry_initial"]), ([], 0., 0.))
+
+    def test_single_slot_handoff_at_expiry_inherits_exactly_five_members(self):
+        h = self.history
+        update(h, 60, 80, 1, [(0, self.first)])
+        replacement = f.item(1, 107, 430, 1.75, 6.)
+        patch = {k: replacement[k] for k in (3, 4, 9, 11)}
+        state = update(h, 101, 1831, 1, [(0, patch)])
+        self.assertEqual(state["departures"], [0])
+        self.assertEqual(state["items"][0]["kind"], "first")
+        prior, fresh = h.entries
+        self.assertEqual(prior["end"]["parent_row_ordinal"], fresh["first_parent_ordinal"])
+        self.assertEqual((prior["values"]["BlindId"], prior["values"]["CausingActor"]), (0, 422))
+        self.assertEqual((fresh["values"]["EffectID"], fresh["values"]["CausingActor"]), (107, 430))
+        self.assertEqual(fresh["inherited"], dict(SourceID=60, bLocalEffect=60, bTransient=60,
+                                                 InitialDuration=60, BlindConfig=60))
+        self.assertEqual(prior["inherited"], {})
+        cp = History(0)
+        update(cp, 75, 2840, 1, [(0, f.item(1, 107, 0, 1.75, 6.))])
+        self.assertEqual(comparison(cp.entries[0], h.entries), {"entry_index": 1, "causer_cleared": True})
+
+    def test_sparse_handoff_requires_its_own_ids_source_clock_and_single_baseline(self):
+        valid = f.item(1, 107, 430, 1.75, 6.)
+        patch = {k: valid[k] for k in (3, 4, 9, 11)}
+        changes = [{k: value for k, value in patch.items() if k != omit} for omit in patch]
+        changes.extend([patch | {4: self.first[4]}, patch | {9: f.item(seconds=6. + 1/128)[9]},
+                        patch | {11: self.first[11]}, patch | {11: f.item(source=0)[11]}, patch | {8: valid[8]}])
+        for bad in changes:
+            h = History()
+            update(h, 60, 80, 1, [(0, self.first)])
+            with self.assertRaises(WireError):
+                update(h, 90, 1830, 1, [(0, dict(sorted(bad.items())))])
+            self.assertEqual(h.entries[0]["invalidated_at"], 90)
+        with self.assertRaises(WireError):
+            update(History(), 90, 1830, 1, [(0, patch)])
+        h = History()
+        update(h, 60, 80, 2, [(0, self.first), (1, self.other)])
+        with self.assertRaises(WireError):
+            update(h, 90, 1830, 1, [(0, patch)])
+
+        h = History()
+        update(h, 60, 80, 1, [(0, self.first)])
+        with self.assertRaises(WireError):
+            update(h, 90, 1830, 2, [(0, patch), (1, self.other)])
+
+    def test_config_switch_at_the_next_whole_tick(self):
+        # 3.5 ticks of exposure expires on tick four.
+        for ticks in (3, 4, 5):
+            h = History()
+            update(h, 60, 80, 1, [(0, f.item(duration=3.5/128))])
+            new = f.item(2, 94, 432, 5/128, 4.25 + ticks/128)
+            new[10] = f.member(packed(899), "value_i64", 899)
+            patch = {k: new[k] for k in (3, 4, 8, 9, 10, 11)}
+            if ticks != 4:
+                with self.assertRaises(WireError):
+                    update(h, 95, 111, 1, [(0, patch)])
+                continue
+            changed = update(h, 95, 111, 1, [(0, patch)])
+            self.assertEqual(changed["max_initial"], 5/128)
+            self.assertEqual(changed["departures"], [0])
+            first, second = h.entries
+            self.assertEqual(second["inherited"], {"SourceID": 60, "bLocalEffect": 60, "bTransient": 60})
+            self.assertEqual((first["values"]["BlindConfig"], second["values"]["BlindConfig"]), (759, 899))
+            self.assertEqual(second["values"]["InitialDuration"], 5/128)
 
     def test_invalid_baseline_order_and_recovery(self):
         for t, packet, ordinal in ((60, 72, 80), (71, 69, 80), (72, 72, 60)):

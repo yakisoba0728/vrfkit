@@ -1,6 +1,8 @@
 """Recover overlapping blind lifetimes from sparse slot deltas."""
 from __future__ import annotations
 
+import math
+
 from blind_manager import KEYS
 from combat_reports import COORDS
 from wire_bits import WireError
@@ -42,6 +44,20 @@ def _item(index, before, patch, ordinal):
     return {"index": index, "values": values, "origins": origins}
 
 
+def _handoff(before, size, patch, values):
+    # In three single-slot replacements the new play and the prior stop
+    # shared the first tick at or past expiry. One changed configuration
+    # and duration together. Each inherited the three server ID fields.
+    keys = {"BlindId", "EffectID", "StartNetMovementTime", "CausingActor"}
+    if size != 1 or len(before) != 1 or patch.keys() not in (keys, keys | {"BlindConfig", "InitialDuration"}):
+        return False
+    old = before[0]["values"]
+    elapsed = (values["StartNetMovementTime"] - old["StartNetMovementTime"]) * 128
+    return (values["EffectID"] != old["EffectID"] and values["CausingActor"] != 0
+            and values["CausingActor"] != old["CausingActor"]
+            and elapsed == math.ceil(old["InitialDuration"] * 128))
+
+
 def _transition(before, delta, ordinal):
     """Apply sparse writes by position, then follow identities across positions."""
     live = {item["values"]["BlindId"]: item for item in before}
@@ -65,7 +81,7 @@ def _transition(before, delta, ordinal):
             item.update(kind="retained" if previous["index"] == j else "moved",
                         entry_index=previous["entry_index"], previous_index=previous["index"])
         else:
-            if patch.keys() != KEYS:
+            if patch.keys() != KEYS and not _handoff(before, delta["size"], patch, values):
                 raise WireError("blind_partial_new")
             item.update(kind="first", previous_index=None)
         current.append(item)
@@ -110,6 +126,7 @@ class History:
                 item["entry_index"] = len(self.entries)
                 self.entries.append({**{k: row[k] for k in COORDS}, "checkpoint_index": self.scope,
                                      "entry_index": item["entry_index"], "values": item["values"].copy(),
+                                     "inherited": {k: j for k, j in item["origins"].items() if j != i},
                                      "first_parent_ordinal": i, "first_index": item["index"],
                                      "moves": 0, "end": None, "invalidated_at": None})
             record = self.entries[item["entry_index"]]
