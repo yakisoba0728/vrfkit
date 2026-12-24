@@ -22,12 +22,8 @@ use super::intern::push_u32;
 use super::{ArrayDecoders, ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
-/// The four typed columns a decoded value lands in. At most one is ever
-/// populated; `vrf_export`'s crate doc ("sparse value columns vs. Union") says
-/// why this is four nullable columns rather than a union.
-type DecodedColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
 // Stage just one container. Only a fully typed set can follow its raw row.
-type NestedMembers<'a> = SmallVec<[(&'a FlattenedField, &'a str, DecodedColumns); 4]>;
+type NestedMembers<'a> = SmallVec<[(&'a FlattenedField, &'a str, FieldValue); 4]>;
 
 /// Over 99% of the declaration lists on the reference builds fit inline.
 /// Larger groups keep all their slots, including unnamed gaps.
@@ -335,12 +331,12 @@ fn decode_nested<'a>(
             *failures += 1;
             return None;
         };
-        // A failed decode is all-`None` and already counted.
-        let columns = decode_leaf_with_stats(field_type, &leaf.raw_bits, leaf.bit_count, failures);
-        if columns == (None, None, None, None) {
+        // A failed decode is already counted.
+        let value = decode_leaf_with_stats(field_type, leaf, failures);
+        if value.is_none() {
             return None;
         }
-        members.push((leaf, leaf.path.as_str(), columns));
+        members.push((leaf, leaf.path.as_str(), value));
     }
     Some(members)
 }
@@ -429,14 +425,9 @@ fn decode_effect_locations<'a>(
             return None;
         }
         *word |= bit;
-        let columns = decode_leaf_with_stats(
-            FieldType::VectorDouble,
-            &member.raw_bits,
-            member.bit_count,
-            failures,
-        );
-        columns.3.as_ref()?;
-        members.push((member, path, columns));
+        let value = decode_leaf_with_stats(FieldType::VectorDouble, member, failures);
+        value.as_str()?;
+        members.push((member, path, value));
     }
     Some(members)
 }
@@ -565,26 +556,21 @@ fn single_object_array_bits(raw: &[u8], bit_count: u32, member_encoded: u32) -> 
     }
 }
 
-/// Decode a leaf a rule typed; a failure counts in `failures` and leaves the
-/// columns null.
-fn decode_leaf(
-    leaf: Leaf,
-    raw: &[u8],
-    bit_count: u32,
-    failures: &mut u64,
-    retain: bool,
-) -> DecodedColumns {
+/// Decode a typed leaf. A failure is counted and leaves the value absent.
+fn decode_leaf(leaf: Leaf, field: &FlattenedField, failures: &mut u64, retain: bool) -> FieldValue {
+    let raw = &field.raw_bits;
+    let bit_count = field.bit_count;
     let text = match leaf {
         Leaf::Field(field_type) => {
-            return decode_leaf_with_stats(field_type, raw, bit_count, failures);
+            return decode_leaf_with_stats(field_type, field, failures);
         }
-        Leaf::Nested => return (None, None, None, None),
+        Leaf::Nested => return FieldValue::None,
         Leaf::WeaponTheme => kill_weapon_theme(raw, bit_count),
         Leaf::Effect(kind) if !retain => {
             let valid = BitReader::with_bit_len(raw, u64::from(bit_count))
                 .is_ok_and(|reader| vrf_decode::validate_effect_blob_reader(kind, reader).is_ok());
             if valid {
-                return DecodedColumns::default();
+                return FieldValue::None;
             }
             None
         }
@@ -593,7 +579,7 @@ fn decode_leaf(
     if text.is_none() {
         *failures = failures.saturating_add(1);
     }
-    (None, None, None, text)
+    text.map_or(FieldValue::None, FieldValue::Str)
 }
 
 /// A set bit, then an FString whose null terminator is required for every
@@ -990,28 +976,18 @@ impl ExportSink<'_> {
 
         let rows_before = self.stats.fields_emitted;
         for (f, leaf) in flattened.iter().zip(leaves) {
-            let columns = {
+            let value = {
                 let errors = &mut self.stats.array_leaf_decode_errors;
                 match leaf {
-                    Some(leaf) => {
-                        decode_leaf(leaf, &f.raw_bits, f.bit_count, errors, self.retain_rows)
-                    }
+                    Some(leaf) => decode_leaf(leaf, f, errors, self.retain_rows),
                     // CombatReport-only: handle 3 is Int32 there and an FString in
                     // AbilityCastsThisRound.
-                    None if kind == ArrayKind::Rounds => {
-                        decode_array_leaf(f.handle, &f.raw_bits, f.bit_count, errors)
-                    }
-                    None => (None, None, None, None),
+                    None if kind == ArrayKind::Rounds => decode_array_leaf(f, errors),
+                    None => FieldValue::None,
                 }
             };
             // `f.path` carries its own leading separator: "Rounds[0].RoundNumber".
-            self.push_child(
-                f.handle,
-                &[parent, &f.path],
-                f.bit_count,
-                &f.raw_bits,
-                columns,
-            );
+            self.push_child(f.handle, &[parent, &f.path], f, value);
             // Validate one container at a time. A refusal preserves this
             // raw row and cannot suppress the next container's children.
             let members = if effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0 {
@@ -1036,14 +1012,8 @@ impl ExportSink<'_> {
                 continue;
             };
             if let Some(members) = members {
-                for (member, suffix, columns) in members {
-                    self.push_child(
-                        member.handle,
-                        &[parent, &f.path, suffix],
-                        member.bit_count,
-                        &member.raw_bits,
-                        columns,
-                    );
+                for (member, suffix, value) in members {
+                    self.push_child(member.handle, &[parent, &f.path, suffix], member, value);
                     if kind == ArrayKind::AbilityCasts {
                         self.stats.route_children_ability_effect_locations += 1;
                     }
@@ -1105,13 +1075,11 @@ impl ExportSink<'_> {
         }
         let mut decoded: SmallVec<[i64; 16]> = SmallVec::with_capacity(flattened.len());
         for field in flattened {
-            let columns = decode_leaf_with_stats(
+            let FieldValue::I64(value) = decode_leaf_with_stats(
                 FieldType::ObjectNetGuid,
-                &field.raw_bits,
-                field.bit_count,
+                field,
                 &mut self.stats.array_leaf_decode_errors,
-            );
-            let Some(value) = columns.0 else {
+            ) else {
                 return;
             };
             decoded.push(value);
@@ -1141,9 +1109,8 @@ impl ExportSink<'_> {
             self.push_child(
                 field.handle,
                 &[spec.name, &field.path],
-                field.bit_count,
-                &field.raw_bits,
-                (Some(value), None, None, None),
+                field,
+                FieldValue::I64(value),
             );
         }
     }
@@ -1176,9 +1143,8 @@ impl ExportSink<'_> {
         &mut self,
         handle: u32,
         name: &[&str],
-        bit_count: u32,
-        raw: &[u8],
-        (value_i64, value_f64, value_bool, value_str): DecodedColumns,
+        field: &FlattenedField,
+        value: FieldValue,
     ) {
         self.push_field(|names| FieldValues {
             handle,
@@ -1188,9 +1154,9 @@ impl ExportSink<'_> {
                 }
             })),
             compatible_checksum: None,
-            bit_count,
-            raw_bits: Some(SmallVec::from_slice(raw)),
-            value: FieldValue::from_columns((value_i64, value_f64, value_bool, value_str)),
+            bit_count: field.bit_count,
+            raw_bits: Some(SmallVec::from_slice(&field.raw_bits)),
+            value,
         });
     }
 
@@ -1428,33 +1394,26 @@ impl ExportSink<'_> {
     }
 }
 
-/// Decode one array leaf with a type the caller already resolved: the one
-/// decode-and-widen every typing path shares.
+/// Decode one array leaf with its resolved type. Only the wire bytes and
+/// width of this leaf are used, even for an RPC named by its parent.
 pub(super) fn decode_leaf_with_stats(
     field_type: FieldType,
-    raw: &[u8],
-    bit_count: u32,
+    field: &FlattenedField,
     failures: &mut u64,
-) -> DecodedColumns {
-    vrf_decode::decode_field(field_type, raw, bit_count).map_or_else(
-        |_| {
+) -> FieldValue {
+    match vrf_decode::decode_field(field_type, &field.raw_bits, field.bit_count) {
+        Ok(value) => FieldValue::from_columns(value.into_columns()),
+        Err(_) => {
             *failures = failures.saturating_add(1);
-            DecodedColumns::default()
-        },
-        vrf_decode::DecodedValue::into_columns,
-    )
+            FieldValue::None
+        }
+    }
 }
 
-/// A handle -> type map derived from the CombatRoundReports descriptors: the
-/// floor for leaves the overlay cannot name (the caller asks it first). All
-/// `None` for an unknown handle or a failed decode.
-fn decode_array_leaf(
-    handle: u32,
-    raw: &[u8],
-    bit_count: u32,
-    failures: &mut u64,
-) -> DecodedColumns {
-    let field_type = match handle {
+/// The CombatRoundReports descriptor is the fallback for leaves whose
+/// names the overlay could not resolve.
+fn decode_array_leaf(field: &FlattenedField, failures: &mut u64) -> FieldValue {
+    let field_type = match field.handle {
         3 | 5 | 19 | 21 | 46 | 81 | 96 => FieldType::Int32,
         18 | 20 | 47 | 82 => FieldType::Float,
         22 | 25 | 48 | 49 | 83 | 84 | 103 => FieldType::Bool,
@@ -1462,10 +1421,10 @@ fn decode_array_leaf(
         13 | 24 | 50 | 85 | 98 => FieldType::ObjectNetGuid,
         11 => FieldType::FString,
         12 => FieldType::FName,
-        _ => return (None, None, None, None),
+        _ => return FieldValue::None,
     };
 
-    decode_leaf_with_stats(field_type, raw, bit_count, failures)
+    decode_leaf_with_stats(field_type, field, failures)
 }
 
 #[cfg(test)]

@@ -20,8 +20,6 @@ use vrf_export::FieldValue;
 use super::field_names::ParamInfo;
 use super::{ChannelState, ExportSink, ExportStats, FieldValues, MeasuredArrayRoute};
 
-type DecodedLeafColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
-
 /// Replay-local memo of successful small effect arrays. The wire bytes repeat
 /// for float and object parameters. Vectors are almost always distinct. A
 /// short sparse array can still produce a long JSON string, so cap the
@@ -615,22 +613,15 @@ impl ExportSink<'_> {
                     .outer
                     .decode(raw, bit_count, Some(schema), &[], &mut sink.stats.array);
             for field in flattened {
-                let columns = match life_change_member_type(&field.path) {
+                let value = match life_change_member_type(&field.path) {
                     Some(ft) => super::blobs::decode_leaf_with_stats(
                         ft,
-                        &field.raw_bits,
-                        field.bit_count,
+                        field,
                         &mut sink.stats.array_leaf_decode_errors,
                     ),
-                    None => (None, None, None, None),
+                    None => FieldValue::None,
                 };
-                sink.push_child(
-                    rpc_handle,
-                    &[prefix, &field.path],
-                    field.bit_count,
-                    &field.raw_bits,
-                    columns,
-                );
+                sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
             }
         })
     }
@@ -667,7 +658,7 @@ impl ExportSink<'_> {
             let prior_errors = sink.stats.array_leaf_decode_errors;
             let mut paths: FxHashSet<&str> = FxHashSet::default();
             let mut failed = !complete;
-            let mut decoded: SmallVec<[DecodedLeafColumns; 8]> = SmallVec::new();
+            let mut decoded: SmallVec<[FieldValue; 8]> = SmallVec::new();
             if !failed {
                 decoded.reserve(flattened.len());
                 for field in flattened {
@@ -688,22 +679,21 @@ impl ExportSink<'_> {
                         failed = true;
                         break;
                     }
-                    let columns = super::blobs::decode_leaf_with_stats(
+                    let value = super::blobs::decode_leaf_with_stats(
                         kind,
-                        &field.raw_bits,
-                        field.bit_count,
+                        field,
                         &mut sink.stats.array_leaf_decode_errors,
                     );
                     let typed = match kind {
-                        FieldType::Float => columns.1.is_some_and(f64::is_finite),
-                        FieldType::ObjectNetGuid => columns.0.is_some(),
-                        _ => columns.3.is_some(),
+                        FieldType::Float => value.as_f64().is_some_and(f64::is_finite),
+                        FieldType::ObjectNetGuid => value.as_i64().is_some(),
+                        _ => value.as_str().is_some(),
                     };
                     if !typed {
                         failed = true;
                         break;
                     }
-                    decoded.push(columns);
+                    decoded.push(value);
                 }
             }
             if failed {
@@ -713,14 +703,8 @@ impl ExportSink<'_> {
                 return 0;
             }
             let pushed = flattened.len() as u64;
-            for (field, columns) in flattened.iter().zip(decoded) {
-                sink.push_child(
-                    rpc_handle,
-                    &[prefix, &field.path],
-                    field.bit_count,
-                    &field.raw_bits,
-                    columns,
-                );
+            for (field, value) in flattened.iter().zip(decoded) {
+                sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
             }
             pushed
         })
