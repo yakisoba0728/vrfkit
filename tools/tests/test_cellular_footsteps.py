@@ -57,6 +57,26 @@ class PulseTests(unittest.TestCase):
 
 
 class FootstepTests(unittest.TestCase):
+    def test_additional_pawns_are_recipients_and_use_their_own_clocks(self):
+        for build, relative in (
+            ("13.04", "AggroBot/S0/Ability_X/Pawn_Aggrobot_RollyPolly.Pawn_Aggrobot_RollyPolly_C"),
+            ("13.05", "Hunter/S0/Ability_E/Drone/Pawn_Hunter_E_Drone.Pawn_Hunter_E_Drone_C"),
+            ("13.01", "Guide/S0/Ability_X/Pawn_Guide_X_Pack.Pawn_Guide_X_Pack_C"),
+        ):
+            path = "/Game/Characters/" + relative
+            opened = (OPEN, OPEN_PC | {"class_path": path})
+            with self.subTest(path=path):
+                step = read(build=BUILD + build, opened=opened)
+                self.assertEqual((step["recipient_class"], step["recipient_net_guid"], step["is_character"]),
+                                 (path, 100, False))
+                self.assertEqual(step["patch_net_guid"], 200)
+                self.assertEqual(f.compare(step, footstep()[0][1], movement(), None)["next"]["clock_difference"], 0)
+            for impostor in (path + "_Other", path.replace("Ability_", "Ability_Q/")):
+                with self.assertRaisesRegex(WireError, "cellular_footstep_actor"):
+                    read(opened=(OPEN, OPEN_PC | {"class_path": impostor}))
+            with self.assertRaisesRegex(WireError, "cellular_footstep_actor"):
+                read(opened=opened, registry=REG | {102: ("EffectManager", 200)})
+
     def test_reference_and_recipient_are_independent(self):
         q = read()
         self.assertEqual(q, {"recipient_net_guid": 100, "recipient_class": PC, "is_character": True,

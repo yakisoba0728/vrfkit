@@ -33,7 +33,10 @@ PAWNS = frozenset(
         ("Stealth", "E", "Pawn_Stealth_E_TeleporterMoving_FakeTP"),
         ("Stealth", "4", "Pawn_Stealth_4_Decoy_V2"),
         ("AggroBot", "Q", "Pawn_Aggrobot_SeekerNade"),
+        ("AggroBot", "X", "Pawn_Aggrobot_RollyPolly"),
+        ("Hunter", "E/Drone", "Pawn_Hunter_E_Drone"),
         ("Guide", "Q", "Pawn_Guide_Q_PossessableScout"),
+        ("Guide", "X", "Pawn_Guide_X_Pack"),
         ("Cashew", "4", "Pawn_Cashew_4_Spider_LockOn"),
     )
 )
