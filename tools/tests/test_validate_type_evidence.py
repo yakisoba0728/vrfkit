@@ -9,9 +9,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-
-from atomic_io import strict_json_loads
 from support import TOOLS, TempDirTestCase
+from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
     InputError, check_specifications, decode_exact, exported_matches, exported_value,

@@ -27,9 +27,11 @@ class AtomicOutputTests(TempDirTestCase):
         saved = root / "saved"
         saved.write_bytes(b"previous")
         alias = root / "missing" / ".." / saved.name
-        if alias.exists():
-            self.skipTest("the OS resolves the missing component before file lookup")
-        with self.assertRaises(FileExistsError):
+        # Simulate the unresolved POSIX lookup even when Windows normalizes
+        # the path before the OS sees it.
+        exists = Path.exists
+        with mock.patch.object(Path, "exists", lambda p: p != alias and exists(p)), \
+                self.assertRaises(FileExistsError):
             atomic_io.atomic_write_text(alias, "new")
         self.assertEqual(saved.read_bytes(), b"previous")
         self.assertFalse((root / "missing").exists())

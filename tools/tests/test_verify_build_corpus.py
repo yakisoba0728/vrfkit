@@ -365,7 +365,7 @@ class AuditExecutionTests(TempDirTestCase):
                 result, _ = self.run_audit()
                 self.assertTrue(result["failures"])
                 self.assertIn(message, (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
-                self.assertNotIn(str(self.root), json.dumps(result))
+                self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
 
     def test_array_errors_survive_successful_processes(self):
         self.data["quality"]["sink"]["array_errors"] = 2

@@ -4,9 +4,9 @@ from __future__ import annotations
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from support import TempDirTestCase
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations, registries
-from support import TempDirTestCase
 
 
 class CheckpointKeys(TempDirTestCase):
