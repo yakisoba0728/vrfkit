@@ -494,6 +494,44 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["money_decreases_in_team_switch_window"], [])
         self.assertIn(199, [row["time_ms"] for row in result["money_decreases"]])
 
+    def _transactions(self, root, money, snapshots):
+        write_export(root)
+        m, p = "/Script/ShooterGame.MoneyManagementComponent", "/Script/ShooterGame.PurchasedItemComponent"
+        rows = [(t, i, 0, c, m, "Money", v, None) for t, i, c, v in money]
+        for i, (t, buyer, item) in enumerate(snapshots):
+            rows += [(t, i + 1, 910, 911, p, "PurchasingPlayerState", buyer, None),
+                     (t, i + 1, 910, 911, p, "Purchaseable", item, None)]
+        append_field_rows(root, rows)
+        return observations.build(root)
+
+    def test_transaction_snapshot_duplicate_times_and_tie_keep_insertion_order(self):
+        root = self.tmp()
+        result = self._transactions(root, [
+            (0, 1, 100, 1100), (0, 1, 300, 1200),
+            (10, 2, 100, 1000), (10, 2, 300, 1000),
+            (4900, 3, 100, 1600), (4900, 3, 300, 1600),
+            (5200, 4, 100, 1100), (5000, 4, 300, 1000),
+        ], [(15, 200, 200), (10, 200, 201), (5100, 200, 202)])
+        rows = [(r["time_ms"], r["nearby_money_decrease_count_2s"],
+                 r["nearest_money_decrease_ms"], r["nearest_money_decrease_amount"])
+                for r in result["transaction_snapshots"]
+                if r["purchasing_player_state_guid"] == 200]
+        self.assertEqual(rows, [(10, 2, 10, 100), (15, 2, 10, 100), (5100, 2, 5200, 500)])
+
+    def test_transaction_snapshot_window_boundaries_and_empty_buyer(self):
+        root = self.tmp()
+        result = self._transactions(root, [
+            (-1, 1, 100, 1100), (0, 2, 100, 1000), (3999, 3, 100, 2000), (4000, 4, 100, 1000),
+            (-1, 1, 300, 1200), (0, 2, 300, 1000), (3999, 3, 300, 2100), (4001, 4, 300, 1000),
+            (-1, 1, 400, 1100), (0, 2, 400, 1000),
+        ], [(2000, 200, 200), (2000, 999, 201), (9000, 200, 202), (100, 400, 203)])
+        rows = {(r["purchasing_player_state_guid"], r["time_ms"]):
+                (r["nearby_money_decrease_count_2s"], r["nearest_money_decrease_ms"],
+                 r["nearest_money_decrease_amount"]) for r in result["transaction_snapshots"]}
+        self.assertEqual(rows[(200, 2000)], (3, 0, 100))
+        self.assertEqual([rows[(999, 2000)], rows[(200, 9000)], rows[(400, 100)]],
+                         [(0, None, None)] * 3)
+
     def test_a_non_finite_defuse_progress_is_an_unknown_boundary_and_counted(self):
         root = self.tmp()
         write_export(root)

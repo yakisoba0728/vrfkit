@@ -16,6 +16,7 @@ import json
 import math
 import re
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
 
 import pyarrow as pa
@@ -152,6 +153,25 @@ def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
     """How many of `sorted_times` lie within +/-window_ms of time_ms."""
     return (bisect.bisect_right(sorted_times, time_ms + window_ms)
             - bisect.bisect_left(sorted_times, time_ms - window_ms))
+
+
+def _nearby_money(events, time_ms):
+    """Count decreases within two seconds and keep the first observed tie."""
+    if not events:
+        return 0, None
+    low = bisect.bisect_left(events, (time_ms - 2000,))
+    high = bisect.bisect_left(events, (time_ms + 2000, len(events)), low)
+    if low == high:
+        return 0, None
+    at = bisect.bisect_left(events, (time_ms,), low, high)
+    if at == low:
+        return high - low, events[at][2]
+    # The last earlier time may repeat. Its first observation wins that tie.
+    before = bisect.bisect_left(events, (events[at - 1][0],), low, at)
+    nearest = events[before]
+    if at < high and (events[at][0] - time_ms, events[at][1]) < (time_ms - nearest[0], nearest[1]):
+        nearest = events[at]
+    return high - low, nearest[2]
 
 
 def _stable_rows(rows: list[dict]) -> list[dict]:
@@ -552,6 +572,12 @@ def build(export_dir: Path) -> dict:
     for event in money_decreases:
         if event["player_state_guid"] is not None:
             money_by_player[event["player_state_guid"]].append(event)
+
+    @cache
+    def buyer_index(player):
+        return sorted((event["time_ms"], i, event)
+                      for i, event in enumerate(money_by_player.get(player, ())))
+
     transaction_snapshots = []
     ambiguous_purchase_packets = 0
     for (actor, component), updates in purchase_updates.items():
@@ -582,9 +608,7 @@ def build(export_dir: Path) -> dict:
                 previous_pair = object()
             elif pair != previous_pair:
                 previous_pair = pair
-                nearby = [event for event in money_by_player.get(buyer, [])
-                          if abs(event["time_ms"] - time_ms) <= 2000]
-                nearest = min(nearby, key=lambda event: abs(event["time_ms"] - time_ms), default=None)
+                nearby, nearest = _nearby_money(buyer_index(buyer), time_ms)
                 transaction_snapshots.append({
                     "time_ms": time_ms,
                     "source_packet_id": packet_id,
@@ -594,7 +618,7 @@ def build(export_dir: Path) -> dict:
                     "purchasing_player_state_guid": buyer,
                     "purchaseable_guid": item,
                     "transaction_source": state.get("PurchasableTransactionSource"),
-                    "nearby_money_decrease_count_2s": len(nearby),
+                    "nearby_money_decrease_count_2s": nearby,
                     "nearest_money_decrease_ms": nearest["time_ms"] if nearest else None,
                     "nearest_money_decrease_amount": nearest["amount"] if nearest else None,
                     "evidence": "PurchasedItemComponent state transition; not a purchase ledger",
