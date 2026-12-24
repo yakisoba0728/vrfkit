@@ -14,7 +14,7 @@ use vrf_decode::{
     ABILITY_CASTS_SCHEMA, ArrayDecodeStats, COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310,
     EffectArrayKind, FieldType, FlattenedField, GroupHashState, structs,
 };
-use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+use vrf_schema::NetFieldExportGroup;
 
 use vrf_export::FieldValue;
 
@@ -26,6 +26,10 @@ use super::{ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 /// why this is four nullable columns rather than a union.
 type DecodedColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
 type NestedMembers = Vec<(FlattenedField, DecodedColumns)>;
+
+/// Over 99% of the declaration lists on the reference builds fit inline.
+/// Larger groups keep all their slots, including unnamed gaps.
+type DeclaredNames<'g> = SmallVec<[Option<&'g str>; 128]>;
 
 /// What the replay declares at `handle`.
 fn declared_at<T: Copy>(slots: &[Option<T>], handle: u32) -> Option<T> {
@@ -784,26 +788,19 @@ pub(super) enum StructBlob {
     RoundInfos,
 }
 
-impl ExportSink<'_> {
-    /// The group and its declared names by handle (empty for an unknown group),
-    /// borrowed from `cache` alone so `&mut self.stats` stays free. Checksums
-    /// are read from the same group where a rule needs them, instead of a
-    /// second Vec per array parent.
-    fn declared_names<'g>(
-        cache: &'g NetGuidCache,
-        group_path: &str,
-    ) -> (Option<&'g NetFieldExportGroup>, Vec<Option<&'g str>>) {
-        let Some(group) = cache.get_group_by_path(group_path) else {
-            return (None, Vec::new());
-        };
-        let names = group
-            .fields
-            .iter()
-            .map(|slot| slot.as_ref().map(|field| field.name.as_str()))
-            .collect();
-        (Some(group), names)
-    }
+/// Replay names by handle. Read checksums directly from the same group.
+fn declared_names(group: Option<&NetFieldExportGroup>) -> DeclaredNames<'_> {
+    let Some(group) = group else {
+        return DeclaredNames::new();
+    };
+    group
+        .fields
+        .iter()
+        .map(|slot| slot.as_ref().map(|field| field.name.as_str()))
+        .collect()
+}
 
+impl ExportSink<'_> {
     /// The array a field is on this replay: its cached route, minus a measured
     /// route this branch does not admit.
     fn admitted_array(&self, array: Option<ArrayKind>) -> Option<ArrayKind> {
@@ -836,7 +833,8 @@ impl ExportSink<'_> {
                 return;
             }
         }
-        let (group, names) = Self::declared_names(self.cache, &self.current_group_path);
+        let group = self.cache.get_group_by_path(&self.current_group_path);
+        let names = declared_names(group);
         let route = match kind {
             ArrayKind::Measured(route) => Some(route),
             ArrayKind::Rounds | ArrayKind::AbilityCasts => None,
@@ -1005,6 +1003,7 @@ impl ExportSink<'_> {
                 }
             }
         }
+        drop(names);
         if route.is_some_and(|route| route.is_all_or_nothing())
             && leaves.iter().any(|leaf| leaf.is_none())
         {
@@ -1074,7 +1073,6 @@ impl ExportSink<'_> {
         bit_count: u32,
         spec: SingleObjectArraySpec,
     ) {
-        let (group, names) = Self::declared_names(self.cache, &self.current_group_path);
         let Some((parent, member)) = spec
             .layouts
             .iter()
@@ -1084,6 +1082,7 @@ impl ExportSink<'_> {
             self.note_single_object_array_refusal(spec.route);
             return;
         };
+        let group = self.cache.get_group_by_path(&self.current_group_path);
         let matches = |handle: u32, checksum: u32| {
             group
                 .and_then(|group| group.get_field(handle))
@@ -1101,7 +1100,7 @@ impl ExportSink<'_> {
         };
         let mut walk = ArrayDecodeStats::default();
         let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
-        let flattened = decoder.decode_exact(raw, array_bits, &names, &mut walk);
+        let flattened = decoder.decode_exact(raw, array_bits, &declared_names(group), &mut walk);
         self.stats.array.merge_from(&walk);
         if !walk.is_clean() {
             return;
@@ -1413,8 +1412,9 @@ impl ExportSink<'_> {
         };
         // The decoded elements own their strings, so once `decode` returns
         // nothing borrows `self.cache` and a failure can be recorded.
-        let (_, names) = Self::declared_names(self.cache, &self.current_group_path);
-        match decode(&mut reader, &names) {
+        let group = self.cache.get_group_by_path(&self.current_group_path);
+        let result = decode(&mut reader, &declared_names(group));
+        match result {
             Ok(results) => Some(results),
             Err(err) => {
                 self.record_blob_failure(&err);
@@ -4181,5 +4181,28 @@ mod tests {
             leaf_rule(LEAF_RULES, effects, 30, 192, member, None, None),
             None
         );
+    }
+
+    #[test]
+    fn declared_names_preserves_sparse_slots_beyond_inline_storage() {
+        let mut group = NetFieldExportGroup::new("Sparse".into(), 7, 130);
+        for (handle, name) in [(2, "Alpha"), (127, "NearTail"), (129, "Tail")] {
+            assert!(group.set_field(vrf_schema::NetFieldExport {
+                handle,
+                compatible_checksum: handle,
+                name: name.into(),
+            }));
+        }
+        let names = declared_names(Some(&group));
+        assert_eq!(declared_at(&names, 2), Some("Alpha"));
+        assert_eq!(declared_at(&names, 127), Some("NearTail"));
+        assert_eq!(declared_at(&names, 129), Some("Tail"));
+        for hole in [0, 1, 126, 128] {
+            assert_eq!(declared_at(&names, hole), None, "hole {hole}");
+        }
+        assert_eq!(declared_at(&names, 130), None);
+        let unknown = declared_names(None);
+        assert!(unknown.is_empty());
+        assert_eq!(declared_at(&unknown, 0), None);
     }
 }
