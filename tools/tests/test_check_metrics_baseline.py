@@ -5,6 +5,7 @@ none, so team_score was empty.
 """
 import contextlib
 import copy
+import importlib.util
 import json
 import os
 import subprocess
@@ -12,7 +13,6 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
-
 
 from support import TempDirTestCase, run_cli
 import check_metrics_baseline as guard
@@ -161,6 +161,22 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(stage, "metrics")
         self.assertIn("JSON object", why)
 
+    def test_ambiguous_or_nonfinite_metrics_json_is_a_metrics_failure(self):
+        for text, reason in (
+                ('{"kills": 1, "kills": 2}', "duplicate JSON key"),
+                ('{"damage_dealt": NaN}', "nonfinite JSON value"),
+                ('{"damage_dealt": Infinity}', "nonfinite JSON value"),
+                ('{"damage_dealt": -Infinity}', "nonfinite JSON value"),
+                ('{"damage_dealt": 1e309}', "nonfinite JSON value")):
+            with self.subTest(text=text), \
+                    mock.patch.object(guard.sc, "run", return_value=(0, "")), \
+                    mock.patch.object(Path, "read_text", return_value=text):
+                data, stage, why = guard.run_pipeline(
+                    Path("vrfkit"), Path("m.vrf"), Path("e"), Path("b"))
+            self.assertIsNone(data)
+            self.assertEqual(stage, "metrics")
+            self.assertIn(reason, why)
+
     def test_a_stage_that_fails_or_times_out_is_a_controlled_stage_error(self):
         for effect, stage, why in (([(0, ""), (3, "a\nboom")], "bundle", "rc=3: a | boom"),
                                    (subprocess.TimeoutExpired("x", 1), "export",
@@ -173,6 +189,36 @@ class WiringTests(unittest.TestCase):
         """Saved\\Demos is VALORANT's own, and the game rotates it."""
         for build, path in guard.REPLAYS.items():
             self.assertNotIn("Saved\\Demos", path, f"{build} points at Saved\\Demos")
+
+
+class BaselineJsonTests(TempDirTestCase):
+    """Baseline JSON is strict, including the default REPLAYS loaded at import."""
+
+    def test_load_replays_rejects_duplicate_keys_and_nonfinite_numbers(self):
+        baseline = self.tmp() / "baseline.json"
+        baseline.write_text('{"replays": {"a": "x.vrf"}}', encoding="utf-8")
+        self.assertEqual(guard.load_replays(baseline), {"a": "x.vrf"})
+        for text, reason in (
+                ('{"replays": {"a": "x.vrf"}, "replays": {"b": "y.vrf"}}',
+                 "duplicate JSON key"),
+                ('{"replays": {"a": "x.vrf", "a": "y.vrf"}}', "duplicate JSON key"),
+                ('{"replays": {"a": "x.vrf"}, "x": NaN}', "nonfinite JSON value"),
+                ('{"replays": {"a": "x.vrf"}, "x": 1e309}', "nonfinite JSON value")):
+            with self.subTest(text=text):
+                baseline.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, reason):
+                    guard.load_replays(baseline)
+
+    def test_invalid_default_does_not_prevent_a_valid_custom_baseline(self):
+        spec = importlib.util.spec_from_file_location("isolated_metrics", guard.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(Path, "read_text", return_value='{"replays": []}'):
+            spec.loader.exec_module(module)
+        custom = self.tmp() / "custom.json"
+        with self.assertRaisesRegex(ValueError, "replays"):
+            module.load_replays(custom)
+        custom.write_text('{"replays": {"test": "one.vrf"}}', encoding="utf-8")
+        self.assertEqual(module.load_replays(custom), {"test": "one.vrf"})
 
 
 #: A raw `compute_metrics.py` output shaped like the valplay JSON `extract()`
@@ -557,6 +603,20 @@ class MainWiringTests(TempDirTestCase):
 
         self.assertEqual(code, 2, output)
         self.assertIn("baseline not found", output)
+
+    def test_malformed_baseline_metrics_shape_is_refused_not_rewritten(self):
+        self.stage_metrics(RAW_METRICS)
+        for bad in ('{"metrics": []}', '{"metrics": null}',
+                    '{"metrics": {"test": []}}',
+                    '{"metrics": {"test": {"kills": 1}, "test": {"kills": 2}}}'):
+            baseline = self.root / "bad.json"
+            for extra in ((), ("--update",)):
+                with self.subTest(bad=bad, extra=extra):
+                    baseline.write_text(bad, encoding="utf-8")
+                    code, output = self.run_custom("--baseline", str(baseline), *extra)
+                    self.assertEqual(code, 2, output)
+                    self.assertNotIn("Traceback", output)
+                    self.assertEqual(baseline.read_text(encoding="utf-8"), bad)
 
     def test_a_replay_that_does_not_exist_fails_the_pipeline(self):
         guard.REPLAYS = {"test": str(self.root / "missing.vrf")}

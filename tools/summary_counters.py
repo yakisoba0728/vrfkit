@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, strict_json_loads
 
 ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {} kills / "
                   "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
@@ -447,10 +447,10 @@ def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
     required comparison sections once the input is available.
     """
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = strict_json_loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read baseline {path}: {exc}") from exc
     if not isinstance(document, dict):
         raise ValueError(f"baseline {path} is not a JSON object")

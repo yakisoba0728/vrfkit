@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
@@ -53,10 +53,36 @@ COMPUTE_METRICS = Path(
     os.environ.get("VRFKIT_VALPLAY_DIR", "")
 ) / "pipeline" / "metrics" / "compute_metrics.py"
 
+
+def _replay_map(document: dict, baseline: Path) -> dict:
+    replays = document.get("replays")
+    if (not isinstance(replays, dict) or not replays
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in replays.items())):
+        raise ValueError(f"baseline {baseline}: `replays` must map build to a replay path")
+    return replays
+
+
 #: One replay per build, as the baseline pins it (check_baseline_schemas.py
 #: checks each against its build's corpus). Never the game's own Saved\Demos:
 #: the game rotates it.
-REPLAYS = json.loads(DEFAULT_BASELINE.read_text(encoding="utf-8"))["replays"]
+try:
+    REPLAYS = _replay_map(sc.load_baseline(DEFAULT_BASELINE), DEFAULT_BASELINE)
+except ValueError as error:
+    # Only using the default map depends on this file. An explicitly named
+    # baseline with its own map must still work, as must --help.
+    REPLAYS = None
+    _default_error = str(error)
+
+
+def _inputs(baseline):
+    document = sc.load_baseline(baseline, sections=("metrics",), records="metrics")
+    if "replays" in document:
+        replays = _replay_map(document, baseline)
+    elif REPLAYS is None:
+        raise ValueError(_default_error)
+    else:
+        replays = REPLAYS
+    return replays, document.get("metrics", {})
 
 
 def load_replays(baseline: Path) -> dict:
@@ -64,20 +90,7 @@ def load_replays(baseline: Path) -> dict:
     given (`--baseline custom.json` pins and checks that file's replays), else
     the default baseline's, for a baseline that does not exist yet or names
     none. ValueError for a file that is not a JSON object or a malformed map."""
-    if baseline.is_file():
-        try:
-            document = json.loads(baseline.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"cannot read baseline {baseline}: {exc}") from exc
-        if not isinstance(document, dict):
-            raise ValueError(f"baseline {baseline} is not a JSON object")
-        if "replays" in document:
-            replays = document["replays"]
-            if (not isinstance(replays, dict) or not replays
-                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in replays.items())):
-                raise ValueError(f"baseline {baseline}: `replays` must map build to a replay path")
-            return replays
-    return REPLAYS
+    return _inputs(baseline)[0]
 
 
 def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
@@ -99,7 +112,7 @@ def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
         if code != 0:
             return None, stage, f"rc={code}: {sc.tail(text, 3, 300) or 'no output'}"
     try:
-        data = json.loads(metrics.read_text(encoding="utf-8"))
+        data = strict_json_loads(metrics.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
         return data, "ok", ""
@@ -271,7 +284,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        replays = load_replays(args.baseline)
+        replays, stored = _inputs(args.baseline)
     except ValueError as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
@@ -339,9 +352,7 @@ def main() -> int:
         return 1
 
     if args.update:
-        stored = json.loads(args.baseline.read_text(encoding="utf-8")) \
-            if args.baseline.is_file() else {}
-        metrics = merged_metrics(stored.get("metrics", {}), results, args.only)
+        metrics = merged_metrics(stored, results, args.only)
         payload = {
             "note": "Semantic metrics per build. See the module docstring: "
                     "framing counters cannot see a decoder that stops "
@@ -361,8 +372,7 @@ def main() -> int:
         print(f"\nbaseline not found: {args.baseline}\n"
               f"create it with --update", file=sys.stderr)
         return 2
-    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
-    want = baseline.get("metrics", {})
+    want = stored
 
     drift = []
     for build in sorted(results):

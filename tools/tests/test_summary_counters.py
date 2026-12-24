@@ -197,6 +197,8 @@ class LoadBaselineTests(TempDirTestCase):
         for name, content in (
                 ("bad utf-8", b'{"replay": "\xff"}'),
                 ("malformed JSON", b'{"replay": '),
+                ("duplicate", b'{"replay": "old", "replay": "new"}'),
+                ("nonfinite", b'{"counter": 1e309}'),
                 ("array", b"[1]"),
                 ("string", b'"x"'),
                 ("null", b"null")):
