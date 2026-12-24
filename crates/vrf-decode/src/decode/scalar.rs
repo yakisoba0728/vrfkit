@@ -153,7 +153,9 @@ fn read_terminated_fstring(r: &mut BitReader<'_>, max_bytes: i64) -> Result<Stri
         let units = u64::from(length.unsigned_abs());
         let unit_bits = if utf16 { 16 } else { 8 };
         let byte_len = units * (unit_bits / 8);
-        if byte_len > max_bytes as u64 {
+        // As in read_fstring, a complete length that cannot fit belongs
+        // to the prefix. Probing the terminator first would report EOF.
+        if byte_len > max_bytes as u64 || byte_len * 8 > probe.bits_remaining() {
             return Err(BitError::InvalidLength {
                 position: start,
                 length: i64::from(length),

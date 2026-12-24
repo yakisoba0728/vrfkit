@@ -3,6 +3,7 @@
 use super::str_value;
 use crate::FTextTreeError;
 use crate::decode::{DecodeError, DecodedValue, FieldType, decode_field};
+use vrf_bitio::BitError;
 use vrf_testkit::{BitWrite, BitWriter};
 
 #[test]
@@ -393,6 +394,33 @@ fn unique_net_id_repl_rejects_missing_string_terminator() {
         .bytes(b"abc")
         .finish();
     assert!(decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).is_err());
+}
+
+fn unique_net_id_length_overrun(bits: &BitWriter, position: u64, length: i64) {
+    let (data, bit_count) = bits.finish();
+    let err = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DecodeError::BitIo(BitError::InvalidLength { position: p, length: l })
+                if p == position && l == length
+        ),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn unique_net_id_repl_length_overrun_is_invalid_length_not_eof() {
+    unique_net_id_length_overrun(BitWriter::new().u8(248).i32(5), 8, 5);
+    unique_net_id_length_overrun(BitWriter::new().u8(248).i32(-4), 8, -4);
+    unique_net_id_length_overrun(BitWriter::new().u8(248).i32(4).bytes(b"abc"), 8, 4);
+    unique_net_id_length_overrun(BitWriter::new().u8(248).fstring("Riot").i32(5), 80, 5);
+    let partial = BitWriter::new().u8(248).bits(5, 8).finish();
+    let err = decode_field(FieldType::UniqueNetIdRepl, &partial.0, partial.1).unwrap_err();
+    assert!(
+        matches!(err, DecodeError::BitIo(BitError::Eof { position: 8, .. })),
+        "got {err:?}"
+    );
 }
 
 #[test]
