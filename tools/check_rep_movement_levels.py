@@ -36,7 +36,7 @@ from collections import Counter
 from pathlib import Path
 
 import pyarrow.compute as pc
-from wire_bits import read_parquet
+from wire_bits import iter_selected, read_parquet, text_mask
 
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
@@ -109,11 +109,12 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
         *(actors[n].to_pylist() for n in ACTOR_COLUMNS if n != "event"))
         if all(v is not None and math.isfinite(v) for v in (x, y, z))
         and math.hypot(x, y, z) >= MIN_SPAWN}
-    fields = read_parquet(export / "fields.parquet", columns=FIELD_COLUMNS,
-                           filters=[("field_name", "==", FIELD)])
+    rows = 0
     last = {}
-    for t, c, g, group, checksum, bits, raw, text in zip(
-            *(fields[n].to_pylist() for n in FIELD_COLUMNS)):
+    for _ordinal, (t, c, g, group, checksum, bits, raw, text, _field) in iter_selected(
+            export / "fields.parquet", [*FIELD_COLUMNS, "field_name"],
+            lambda batch: text_mask(batch, "field_name", lambda name: pc.equal(name, FIELD)), as_tuple=True):
+        rows += 1
         s = stats.setdefault(group, ClassStats())
         s.rows += 1
         s.typed += text is not None
@@ -147,7 +148,7 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
                 s.steps.append((step / dt, speed))
         last[(c, g)] = (t, packed, velocity)
     unjoined.update(cls for cls, _spawn in spawns.values())
-    return fields.num_rows
+    return rows
 
 
 def percentile(values: list[float], q: float) -> float:
