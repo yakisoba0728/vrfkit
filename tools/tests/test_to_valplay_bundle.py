@@ -2199,12 +2199,18 @@ class FabricatedShotGeometryTests(unittest.TestCase):
             ("248", "(1,2)", origin, 1),
             ("248", "(1,NaN,3)", origin, 1),
             ("248", "(1,2,1e400)", origin, 1),
+            ("248", {"BitCount": 192}, origin, 1),
+            ("248", {"BitCount": 192, "Data": "abc"}, origin, 1),
+            ("248", {"BitCount": 192, "Data": 5}, origin, 1),
             ("248", {"BitCount": 192, "Data": base64.b64encode(
                 struct.pack("<3d", -math.inf, 2, 3)).decode("ascii")}, origin, 1),
             ("248", "(1,2,3)", {"x": 1, "y": 2, "z": 3}, 0),
             ("248", "(0,0,0)", origin, 0),
             ("249", {"BitCount": 35, "Data": self.ROTATION}, pitch_yaw, 0),
+            ("249", {"BitCount": 3, "Data": "+A=="}, zero, 0),
             ("249", {"BitCount": 17, "Data": self.ROTATION}, zero, 1),
+            ("249", {"Data": self.ROTATION}, zero, 1),
+            ("249", {"BitCount": 35, "Data": self.ROTATION + "!"}, zero, 1),
             ("249", "rot(1,2,-Infinity)", zero, 1),
             ("249", "rot(1e300,2,3)", zero, 1),
             ("249", {"pitch": 0.0, "yaw": math.nan, "roll": 0.0}, zero, 1),
@@ -2219,6 +2225,34 @@ class FabricatedShotGeometryTests(unittest.TestCase):
                                   else ("rotation", "fabricated_shot_rotations"))
                 self.assertEqual(shot[field], published)
                 self.assertEqual(tally[counter], fabricated)
+
+    def test_shot_geometry_consumes_exact_windows_and_keeps_rpc_bytes(self):
+        xyz = struct.pack("<3d", 1, 2, 3)
+        rot = base64.b64decode(self.ROTATION)
+        cases = (
+            ("248", "location", {"x": 1, "y": 2, "z": 3},
+             ((192, xyz), (200, xyz), (184, xyz), (200, xyz + b"X"),
+              (192, xyz + b"X"), (192, xyz[:-1]))),
+            ("249", "rotation", {"pitch": 356.1932373046875, "yaw": 141.4324951171875, "roll": 0},
+             ((35, rot[:-1] + b"\xf9"), (200, rot), (40, rot), (35, rot + b"X"), (17, rot[:3]))),
+        )
+        for handle, field, expected, windows in cases:
+            result = run([
+                {"time_ms": 30 + i, "packet_id": 3 + i, "actor": 2, "object": 22,
+                 "channel_index": 1, "group_path": SHOT_RPC, "handle": 9,
+                 "field_name": "ReplayPlayContinuousEffectAtLocation." + handle,
+                 "bit_count": bits, "raw_bits": raw}
+                for i, (bits, raw) in enumerate(windows)])
+            shots = result.events("valorant_shot_received")
+            rpcs = result.events("rpc_received")
+            for i, (bits, raw) in enumerate(windows):
+                with self.subTest(handle=handle, bits=bits, size=len(raw)):
+                    self.assertEqual(shots[i]["shot"][field],
+                                     expected if i == 0 else dict.fromkeys(expected, 0))
+                    self.assertEqual(rpcs[i]["payload"][handle], {
+                        "BitCount": bits, "Data": base64.b64encode(raw).decode("ascii")})
+            with self.subTest(counter=field):
+                self.assertEqual(result.tally[f"fabricated_shot_{field}s"], len(windows) - 1)
 
 
 class RawSourcedRetentionTests(unittest.TestCase):

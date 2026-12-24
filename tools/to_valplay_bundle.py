@@ -50,7 +50,7 @@ from atomic_io import (best_effort_stderr, console, display_text, load_manifest,
                        remove_tree, require_descendant)
 from export_scan import declaration_groups  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
-                       read_parquet, require_projection)
+                       read_parquet, require_projection, valid_window)
 
 
 # ---------------------------------------------------------------------------
@@ -652,15 +652,29 @@ def _decode_effect_blob(blob: _EffectBlob | None, spec: _EffectArraySpec,
 
 
 def _decode_rotation_short(data: bytes, bit_count: int):
-    """A UE4 RotationShort: per axis a non-zero bit, then 16 bits of
-    value * 360 / 65536 degrees. None on a short read, so the caller counts a
-    fabricated rotation instead of publishing the unread axes as 0."""
-    r = _BitReader(data, bit_count)
+    """Each axis has a presence bit followed by an optional 16-bit angle."""
     try:
-        return {axis: r.read_bits(16) * 360.0 / 65536.0 if r.read_bits(1) else 0.0
-                for axis in ("pitch", "yaw", "roll")}
-    except EOFError:
+        reader = Bits(data, bit_count)
+        angles = {axis: reader.read(16) * 360.0 / 65536.0 if reader.read(1) else 0.0
+                  for axis in ("pitch", "yaw", "roll")}
+        return None if reader.remaining() else angles
+    except WireError:
         return None
+
+
+def _shot_geometry(params, handle):
+    """Keep typed geometry or decode a whole untyped field without changing its RPC."""
+    value = params.get(handle)
+    if not isinstance(value, dict) or ("Data" not in value and "BitCount" not in value):
+        return value
+    try:
+        raw = base64.b64decode(value.get("Data"), validate=True)
+    except (TypeError, ValueError):
+        return None
+    bits = value.get("BitCount")
+    if handle == "248":
+        return _vec3(*_struct.unpack("<3d", raw)) if valid_window(raw, bits, 192) else None
+    return _decode_rotation_short(raw, bits)
 
 
 # ---------------------------------------------------------------------------
@@ -711,17 +725,8 @@ def _build_shot_event(
     objects = _decode_effect_blob(blobs.objects, _EFFECT_OBJECTS, tag_table, tally)
     vectors = _decode_effect_blob(blobs.vectors, _EFFECT_VECTORS, tag_table, tally)
 
-    # Location and Rotation arrive under their bare handles "248"/"249"
-    # (typed on every measured shot). A {BitCount, Data} blob
-    # there is a row the overlay did not type: decode the wire. Keep it.
-    location = scalar_params.get("248")
-    if isinstance(location, dict) and "Data" in location:
-        raw = base64.b64decode(location["Data"])
-        location = _vec3(*_struct.unpack_from("<3d", raw)) if len(raw) >= 24 else None
-    rotation = scalar_params.get("249")
-    if isinstance(rotation, dict) and "Data" in rotation:
-        raw = base64.b64decode(rotation["Data"])
-        rotation = _decode_rotation_short(raw, rotation.get("BitCount", len(raw) * 8))
+    location = _shot_geometry(scalar_params, "248")
+    rotation = _shot_geometry(scalar_params, "249")
     effect_id = scalar_params.get("EffectID")
     source_id = scalar_params.get("SourceID")
     start_time = scalar_params.get("StartMovementTime")
