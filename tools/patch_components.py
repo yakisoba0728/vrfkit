@@ -13,7 +13,7 @@ from inventory_slots import BUILDS, reference
 from patch_effects import (
     CLASSES, COMPONENT_ACTIVE, FINAL_COUNT, VOLUME, prefix_component, prefix_value,
 )
-from wire_bits import InputError, WireError, parse_array, valid_window
+from wire_bits import InputError, WireError, check_typed_column, parse_array, valid_window
 
 # Owner classes are checked by full path first. Entries below are the build
 # suffixes with prefix writes for that class, including components without cells.
@@ -133,9 +133,7 @@ def decode(build, patch, row, ordinal, declared, guids):
         value = list(struct.unpack("<ddd", raw))
         if not all(math.isfinite(x) for x in value):
             raise WireError("component_vector_nonfinite")
-    for column in ("value_i64", "value_f64", "value_bool", "value_str"):
-        if row[column] is not None and (column != typed or row[column] != value):
-            raise WireError("component_overlay")
+    check_typed_column(row, typed, "component_overlay", expected=value)
     record = witness(row, ordinal, value)
     record["declaration"] = identity
     if h == 4:

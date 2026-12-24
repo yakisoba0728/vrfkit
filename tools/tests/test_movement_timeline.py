@@ -59,6 +59,20 @@ class MovementTimelineTests(unittest.TestCase):
             with self.subTest(row=row), self.assertRaisesRegex(WireError, "^movement_write_width$"):
                 self.field(row)
 
+    def test_write_overlay_requires_exact_parquet_type(self):
+        reason = "^movement_write_overlay$"
+        self.assertIs(self.field(f.write() | {"value_bool": None}), True)
+        self.assertEqual(self.field(f.write(mt.MODE, 3) | {"value_i64": None}), 3)
+        for flag in (0, 1):
+            held = f.write() | {"raw_bits": bytes([flag])}
+            mode = f.write(mt.MODE, flag)
+            for change in ({"value_bool": flag}, {"value_bool": float(flag)}, {"value_i64": flag}):
+                with self.subTest(flag=flag, change=change), self.assertRaisesRegex(WireError, reason):
+                    self.field(held | change)
+            for value in (bool(flag), float(flag)):
+                with self.subTest(mode=flag, value=value), self.assertRaisesRegex(WireError, reason):
+                    self.field(mode | {"value_i64": value})
+
     def test_track_identity_same_packet_and_neighbors(self):
         t = f.tracks()
         seen = t.bracket(f.write(), True)

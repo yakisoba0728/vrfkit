@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
-from wire_bits import WireError, read_parquet, valid_window
+from wire_bits import WireError, check_typed_column, read_parquet, valid_window
 
 MODE = "ReplicatedMovementMode"
 HELD = "bCrouchHeld"
@@ -43,9 +43,7 @@ def field(row, build, declared, actors):
         raise WireError("movement_write_width")
     if key == MODE and raw[0] not in (0, 1, 3, 5):
         raise WireError("movement_write_mode")
-    if (row[column] is not None and row[column] != raw[0]
-            or any(row.get(k) is not None for k in ("value_bool", "value_i64", "value_f64", "value_str") if k != column)):
-        raise WireError("movement_write_overlay")
+    check_typed_column(row, column, "movement_write_overlay", expected=raw[0])
     return bool(raw[0]) if key == HELD else raw[0]
 
 

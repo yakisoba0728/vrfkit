@@ -60,6 +60,17 @@ class ComponentTests(unittest.TestCase):
                 self.assertIs(type(got["value"]), type(value))
                 self.assertEqual(got.get("element_declaration"), MEMBERS[5] if h == 4 else None)
 
+    def test_prefix_overlay_requires_exact_parquet_type(self):
+        for r in (row(14, b"\x01", bit_count=1, value_bool=1),
+                  row(14, b"\x00", bit_count=1, value_bool=0.0),
+                  row(1, b"\x01", bit_count=1, value_bool=1.0),
+                  row(21, struct.pack("<i", 40), value_i64=40.0),
+                  row(21, bytes(4), value_i64=False),
+                  row(2, packed(204), value_i64=204.0),
+                  row(14, b"\x01", bit_count=1, value_bool=True, value_i64=1)):
+            with self.subTest(row=r), self.assertRaisesRegex(WireError, "^component_overlay$"):
+                read(r)
+
     def test_final_handle_reuses_early_vector_handles(self):
         for h, xyz in [(20, [-1.25, -2.5, 3.75]), (21, [160.0] * 3)]:
             self.assertEqual(read(row(h, struct.pack("<ddd", *xyz)), "11.09", decl=EARLY)["value"], xyz)

@@ -14,7 +14,8 @@ import pyarrow.parquet as pq
 
 MAX_ELEMENTS = 4096
 MAX_FIELDS = 128
-VALUE_COLUMNS = ("value_i64", "value_f64", "value_bool", "value_str")
+_VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
+VALUE_COLUMNS = tuple(_VALUE_TYPES)
 
 
 def read_parquet(path, **options):
@@ -43,6 +44,19 @@ class InputError(ValueError):
 
 class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
+
+
+def check_typed_column(row, column, reason, *, expected=None):
+    """Allow only the named optional projection, with its exact exported type.
+
+    Pass column=None for a raw-only field. Structured or floating-point
+    decoders can omit expected and apply their own comparison rules.
+    """
+    for name, kind in _VALUE_TYPES.items():
+        value = row[name]
+        if value is not None and (name != column or type(value) is not kind
+                                  or expected is not None and value != expected):
+            raise WireError(reason)
 
 
 def require_field_clock(ordinal, row):
