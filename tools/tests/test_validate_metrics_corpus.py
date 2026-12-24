@@ -2,6 +2,8 @@
 even when another completes, and a previous run's output is never read as
 this run's (see `fresh_dir`).
 """
+import contextlib
+import importlib.util
 import json
 import sys
 import unittest
@@ -355,3 +357,27 @@ class MainWiringTests(TempDirTestCase):
                 [sys.executable, str(guard.cmb.COMPUTE_METRICS), str(bundle_dir)],
             ],
         )
+
+
+class ValplayEnvTests(TempDirTestCase):
+    def _run(self, env):
+        root = self.tmp()
+        spec = importlib.util.spec_from_file_location("iso_xval", guard.__file__)
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict("os.environ", {} if env is None else {"VRFKIT_VALPLAY_DIR": env},
+                             clear=env is None), contextlib.chdir(root):
+            spec.loader.exec_module(mod)
+            with mock.patch.multiple(mod, REPO=root, VRFKIT=Path(sys.executable),
+                                     ProcessPoolExecutor=_SyncPool), \
+                    mock.patch.object(mod, "process", return_value=OK) as process:
+                code, out, _ = run_cli(mod.main, "--jobs", "1", "--only", "a",
+                                       prog="validate_metrics_corpus.py", merged=True)
+        return code, out, process
+
+    def test_valplay_env_blank_rejects_only_before_workers_but_dot_is_valid(self):
+        for env, expected in ((None, 2), ("", 2), ("   ", 2), (".", 0)):
+            with self.subTest(env=env):
+                code, out, process = self._run(env)
+                self.assertEqual((code, process.called), (expected, expected == 0), out)
+                if expected == 2:
+                    self.assertIn("VRFKIT_VALPLAY_DIR", out)

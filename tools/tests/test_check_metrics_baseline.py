@@ -162,6 +162,9 @@ class UpdateScopeTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(guard, "COMPUTE_METRICS", Path("compute_metrics.py")))
+
     def test_non_object_output_is_a_metrics_failure(self):
         with mock.patch.object(guard.sc, "run", return_value=(0, "")), \
                 mock.patch.object(Path, "read_text", return_value="null"):
@@ -728,3 +731,30 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("did not complete the pipeline", output)
         self.assertIn("replay not found", output)
+
+
+class ValplayEnvTests(TempDirTestCase):
+    def _run(self, env):
+        root = self.tmp()
+        (root / "pipeline/metrics").mkdir(parents=True)
+        (root / "pipeline/metrics/compute_metrics.py").touch()
+        spec = importlib.util.spec_from_file_location("iso_metrics", guard.__file__)
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, {} if env is None else {"VRFKIT_VALPLAY_DIR": env},
+                             clear=env is None), contextlib.chdir(root):
+            spec.loader.exec_module(mod)
+            build = next(iter(mod.REPLAYS))
+            with mock.patch.object(mod, "ThreadPoolExecutor") as pool:
+                code, out, _ = run_cli(mod.main, "--exe", sys.executable, "--update",
+                                       "--baseline", root / "b.json", "--jobs", "1",
+                                       "--only", build, prog="check_metrics_baseline.py",
+                                       merged=True)
+        return code, out, pool
+
+    def test_valplay_env_blank_rejects_cwd_decoy_but_dot_is_valid(self):
+        for env, expected in ((None, 2), ("", 2), ("   ", 2), (".", 0)):
+            with self.subTest(env=env):
+                code, out, pool = self._run(env)
+                self.assertEqual((code, pool.called), (expected, expected == 0), out)
+                if expected == 2:
+                    self.assertEqual(out.strip(), "set VRFKIT_VALPLAY_DIR to the valplay checkout root")

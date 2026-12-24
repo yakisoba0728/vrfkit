@@ -48,10 +48,16 @@ DEFAULT_EXE = sc.DEFAULT_EXE
 BUNDLE_TOOL = REPO / "tools" / "to_valplay_bundle.py"
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "metrics_builds.json"
 
-#: valplay is never modified, only invoked; VRFKIT_VALPLAY_DIR is its checkout.
-COMPUTE_METRICS = Path(
-    os.environ.get("VRFKIT_VALPLAY_DIR", "")
-) / "pipeline" / "metrics" / "compute_metrics.py"
+VALPLAY_HINT = "set VRFKIT_VALPLAY_DIR to the valplay checkout root"
+
+
+def valplay_path(*parts: str) -> Path | None:
+    """An explicit checkout path, including ".". A blank setting selects none."""
+    root = os.environ.get("VRFKIT_VALPLAY_DIR", "")
+    return Path(root, *parts) if root.strip() else None
+
+
+COMPUTE_METRICS = valplay_path("pipeline", "metrics", "compute_metrics.py")
 
 
 def _replay_map(document: dict, baseline: Path) -> dict:
@@ -97,6 +103,8 @@ def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
                  metrics_out: Path | None = None) -> tuple[dict | None, str, str]:
     """export -> bundle -> compute_metrics: `(metrics.json, "ok", "")`, or
     `(None, stage, why)` for the stage that failed."""
+    if COMPUTE_METRICS is None:
+        return None, "metrics", VALPLAY_HINT
     metrics = metrics_out or bundle_dir / "metrics.json"
     for stage, cmd in (
             ("export", [exe, "export", replay, "--out", export_dir]),
@@ -302,10 +310,11 @@ def main() -> int:
         console(f"executable not found: {args.exe}\n"
                 f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
         return 2
+    if COMPUTE_METRICS is None:
+        console(VALPLAY_HINT, file=sys.stderr)
+        return 2
     if not COMPUTE_METRICS.is_file():
-        console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n"
-                f"set VRFKIT_VALPLAY_DIR to the valplay checkout root",
-                file=sys.stderr)
+        console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n{VALPLAY_HINT}", file=sys.stderr)
         return 2
 
     builds = {k: v for k, v in replays.items()

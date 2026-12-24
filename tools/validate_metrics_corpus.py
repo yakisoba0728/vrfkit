@@ -30,9 +30,8 @@ import check_metrics_baseline as cmb
 from atomic_io import atomic_write_text, console, remove_tree, require_descendant, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
-VALPLAY = Path(os.environ.get("VRFKIT_VALPLAY_DIR", ""))
-EXPORTS = VALPLAY / "pipeline" / "exports"
-VRF_DIR = VALPLAY / "data" / "raw" / "vrf"
+EXPORTS = cmb.valplay_path("pipeline", "exports")
+VRF_DIR = cmb.valplay_path("data", "raw", "vrf")
 VRFKIT = cmb.DEFAULT_EXE
 
 # Present in metrics.json but not a metric: provenance that necessarily differs
@@ -43,13 +42,14 @@ REPLAY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 def discover():
     """Replay ids that have both a reference metrics.json and a source .vrf."""
+    if EXPORTS is None or VRF_DIR is None:
+        console(cmb.VALPLAY_HINT, file=sys.stderr)
+        return []
     if not EXPORTS.is_dir():
-        console(f"set VRFKIT_VALPLAY_DIR to the valplay checkout root; "
-                f"exports dir not found at {EXPORTS}", file=sys.stderr)
+        console(f"{cmb.VALPLAY_HINT}; exports dir not found at {EXPORTS}", file=sys.stderr)
         return []
     if not VRF_DIR.is_dir():
-        console(f"set VRFKIT_VALPLAY_DIR to the valplay checkout root; "
-                f"corpus dir not found at {VRF_DIR}", file=sys.stderr)
+        console(f"{cmb.VALPLAY_HINT}; corpus dir not found at {VRF_DIR}", file=sys.stderr)
         return []
     have_vrf = {p.stem for p in VRF_DIR.glob("*.vrf")}
     out = []
@@ -99,6 +99,8 @@ def process(replay_id: str) -> dict:
     if not isinstance(replay_id, str) or not REPLAY_ID_RE.fullmatch(replay_id):
         return {"id": str(replay_id), "stage": "input", "error": "invalid replay id"}
 
+    if VRF_DIR is None or EXPORTS is None:
+        return {"id": replay_id, "stage": "input", "error": cmb.VALPLAY_HINT}
     source = VRF_DIR / f"{replay_id}.vrf"
     reference = EXPORTS / replay_id / "metrics.json"
     if not source.is_file():
@@ -166,6 +168,9 @@ def main() -> int:
         if not REPLAY_ID_RE.fullmatch(replay_id):
             console(f"invalid replay id: {replay_id!r}", file=sys.stderr)
             return 2
+    if EXPORTS is None or VRF_DIR is None:
+        console(cmb.VALPLAY_HINT, file=sys.stderr)
+        return 2
     summary = REPO / "out" / "xval_summary.json"
     expected = []
     if args.expect_exact:
