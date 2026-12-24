@@ -360,7 +360,7 @@ fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32, hint: usize) -> Optio
 mod tests {
     use super::*;
     use crate::sink::MeasuredArrayRoute;
-    use crate::sink::blobs::{ArrayKind, PlayerField, StructBlob};
+    use crate::sink::blobs::{ArrayKind, Expansion, PlayerField, StructBlob};
     use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 
     fn cache_with(path: &str, index: u32, fields: &[(u32, &str)]) -> NetGuidCache {
@@ -431,13 +431,15 @@ mod tests {
         let mut memo = FieldNameMemo::default();
         let cache = NetGuidCache::new();
         let entry = memo.group(&cache, &path);
-        let tracked = Some(ArrayKind::Measured(MeasuredArrayRoute::TrackedRewards));
+        let tracked = Some(Expansion::Array(ArrayKind::Measured(
+            MeasuredArrayRoute::TrackedRewards,
+        )));
         let right = entry.field(&mut interner, 3, Some(("TrackedRewards", 976_048_801)));
-        assert_eq!(right.route.array, tracked);
+        assert_eq!(right.route.expansion, tracked);
         let wrong = entry.field(&mut interner, 3, Some(("TrackedRewards", 1)));
-        assert_eq!((wrong.checksum, wrong.route.array), (Some(1), None));
+        assert_eq!((wrong.checksum, wrong.route.expansion), (Some(1), None));
         let again = entry.field(&mut interner, 3, Some(("TrackedRewards", 976_048_801)));
-        assert_eq!(again.route.array, tracked);
+        assert_eq!(again.route.expansion, tracked);
         let undeclared = entry.field(&mut interner, 3, None);
         assert_eq!((undeclared.name, undeclared.checksum), (None, None));
         assert_eq!(undeclared.route, FieldRoute::PLAIN);
@@ -449,7 +451,7 @@ mod tests {
         let plain = FieldRoute::PLAIN;
         let player = |player| FieldRoute { player, ..plain };
         let measured = |route| FieldRoute {
-            array: Some(ArrayKind::Measured(route)),
+            expansion: Some(Expansion::Array(ArrayKind::Measured(route))),
             ..plain
         };
         vec![
@@ -475,12 +477,22 @@ mod tests {
                 player(PlayerField::Other),
             ),
             (
+                "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
+                12,
+                "FocusProjectiles",
+                957_945_936,
+                FieldRoute {
+                    player: PlayerField::Other,
+                    ..measured(MeasuredArrayRoute::FocusProjectiles)
+                },
+            ),
+            (
                 "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
                 7,
                 "RoundResults",
                 14,
                 FieldRoute {
-                    blob: Some(StructBlob::RoundResults),
+                    expansion: Some(Expansion::Blob(StructBlob::RoundResults)),
                     ..plain
                 },
             ),
@@ -490,7 +502,7 @@ mod tests {
                 "TeamEconomy",
                 15,
                 FieldRoute {
-                    blob: Some(StructBlob::TeamEconomy),
+                    expansion: Some(Expansion::Blob(StructBlob::TeamEconomy)),
                     ..plain
                 },
             ),
@@ -500,7 +512,7 @@ mod tests {
                 "RoundInfos",
                 16,
                 FieldRoute {
-                    blob: Some(StructBlob::RoundInfos),
+                    expansion: Some(Expansion::Blob(StructBlob::RoundInfos)),
                     ..plain
                 },
             ),
@@ -524,7 +536,7 @@ mod tests {
                 "MultiContents",
                 17,
                 FieldRoute {
-                    multi_contents: true,
+                    expansion: Some(Expansion::MultiContents),
                     ..plain
                 },
             ),
@@ -534,7 +546,7 @@ mod tests {
                 "Rounds",
                 18,
                 FieldRoute {
-                    array: Some(ArrayKind::Rounds),
+                    expansion: Some(Expansion::Array(ArrayKind::Rounds)),
                     ..plain
                 },
             ),
@@ -544,7 +556,7 @@ mod tests {
                 "AbilityCastsThisRound",
                 19,
                 FieldRoute {
-                    array: Some(ArrayKind::AbilityCasts),
+                    expansion: Some(Expansion::Array(ArrayKind::AbilityCasts)),
                     ..plain
                 },
             ),
@@ -680,7 +692,7 @@ mod tests {
         let moved = memo
             .group(&cache, &path)
             .field(&mut interner, 10, Some(("TrackedRewards", 5)));
-        assert_eq!(moved.route.array, None);
+        assert_eq!(moved.route.expansion, None);
 
         // A schema change starts the memo over, and the answers still match.
         cache

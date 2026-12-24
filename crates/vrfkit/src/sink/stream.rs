@@ -156,13 +156,11 @@ impl FieldSink for ExportSink<'_> {
         }
         let raw_bits = copy_raw_bits(reader, bit_count);
 
-        // Additive passes, each a no-op unless it owns the field; the parent row
-        // with the whole payload is still emitted below.
-        if let Some(raw) = raw_bits.as_deref() {
-            let name = field_name.as_deref();
-            self.emit_flattened_array(handle, name, route.array, raw, bit_count);
-            self.decode_struct_blob(name, route.blob, raw, bit_count);
-            self.emit_multi_contents(route.multi_contents, raw, bit_count);
+        // A routed parent still keeps its own row and original payload.
+        if let (Some(expansion), Some(name), Some(raw)) =
+            (route.expansion, field_name.as_deref(), raw_bits.as_deref())
+        {
+            self.expand_field(handle, name, expansion, raw, bit_count);
         }
 
         let (value_i64, value_f64, value_bool, value_str) = apply_overlay_resolved(

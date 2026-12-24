@@ -705,21 +705,24 @@ pub(super) enum PlayerField {
 /// it once per handle instead of string-matching each row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FieldRoute {
-    /// The flattened array this field is, before the branch admits it.
-    pub(super) array: Option<ArrayKind>,
-    pub(super) blob: Option<StructBlob>,
-    pub(super) multi_contents: bool,
+    pub(super) expansion: Option<Expansion>,
     pub(super) player: PlayerField,
 }
 
 impl FieldRoute {
     /// A field no additive pass owns.
     pub(super) const PLAIN: Self = Self {
-        array: None,
-        blob: None,
-        multi_contents: false,
+        expansion: None,
         player: PlayerField::NotPlayerState,
     };
+}
+
+/// Only one decoder expands a given parent. Player tracking is independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Expansion {
+    Array(ArrayKind),
+    Blob(StructBlob),
+    MultiContents,
 }
 
 /// Classify a field of `group` named `name` with declared `checksum`. Must stay
@@ -743,29 +746,27 @@ pub(super) fn classify_field_route(
     } else {
         PlayerField::NotPlayerState
     };
-    let blob = match parent {
-        "RoundResults" if canonical.contains("BombGameState") => Some(StructBlob::RoundResults),
-        "TeamEconomy" if canonical.contains("BombGameState") => Some(StructBlob::TeamEconomy),
-        "RoundInfos" if group.contains("OwnerExclusivePlayerInfo") => Some(StructBlob::RoundInfos),
-        _ => None,
-    };
-    FieldRoute {
-        array: classify_array(group, parent, checksum),
-        blob,
-        multi_contents: parent == "MultiContents" && group.contains("MultiItemSlot"),
-        player,
-    }
-}
-
-/// Which array `parent` is on `group`, if any, before the branch's admission.
-fn classify_array(group: &str, parent: &str, checksum: Option<u32>) -> Option<ArrayKind> {
-    match parent {
-        "Rounds" if group.contains("CombatReportComponent") => Some(ArrayKind::Rounds),
-        "AbilityCastsThisRound" if group.contains("Comp_AbilityStatisticsReplicator") => {
-            Some(ArrayKind::AbilityCasts)
+    let expansion = match parent {
+        "RoundResults" if canonical.contains("BombGameState") => {
+            Some(Expansion::Blob(StructBlob::RoundResults))
         }
-        _ => measured_array_route(group, parent, checksum).map(ArrayKind::Measured),
-    }
+        "TeamEconomy" if canonical.contains("BombGameState") => {
+            Some(Expansion::Blob(StructBlob::TeamEconomy))
+        }
+        "RoundInfos" if group.contains("OwnerExclusivePlayerInfo") => {
+            Some(Expansion::Blob(StructBlob::RoundInfos))
+        }
+        "MultiContents" if group.contains("MultiItemSlot") => Some(Expansion::MultiContents),
+        "Rounds" if group.contains("CombatReportComponent") => {
+            Some(Expansion::Array(ArrayKind::Rounds))
+        }
+        "AbilityCastsThisRound" if group.contains("Comp_AbilityStatisticsReplicator") => {
+            Some(Expansion::Array(ArrayKind::AbilityCasts))
+        }
+        _ => measured_array_route(group, parent, checksum)
+            .map(|route| Expansion::Array(ArrayKind::Measured(route))),
+    };
+    FieldRoute { expansion, player }
 }
 
 /// A flattened array this module expands.
@@ -801,33 +802,38 @@ fn declared_names(group: Option<&NetFieldExportGroup>) -> DeclaredNames<'_> {
 }
 
 impl ExportSink<'_> {
-    /// The array a field is on this replay: its cached route, minus a measured
-    /// route this branch does not admit.
-    fn admitted_array(&self, array: Option<ArrayKind>) -> Option<ArrayKind> {
-        match array {
-            Some(ArrayKind::Measured(route)) if !self.admits(route) => None,
-            other => other,
-        }
-    }
-
-    /// Flatten a known array field and emit one row per leaf, each nested row
-    /// after its raw container. `array` is the field's cached
-    /// [`FieldRoute::array`].
-    pub(super) fn emit_flattened_array(
+    /// Emit the children of a routed parent before the unmodified raw row.
+    #[cold]
+    pub(super) fn expand_field(
         &mut self,
-        parent_handle: u32,
-        field_name: Option<&str>,
-        array: Option<ArrayKind>,
+        handle: u32,
+        parent: &str,
+        expansion: Expansion,
         raw: &[u8],
         bit_count: u32,
     ) {
-        let Some(parent) = field_name else {
-            return;
-        };
-        let Some(kind) = self.admitted_array(array) else {
-            return;
-        };
+        match expansion {
+            Expansion::Array(kind) => {
+                self.emit_flattened_array(handle, parent, kind, raw, bit_count)
+            }
+            Expansion::Blob(kind) => self.decode_struct_blob(parent, kind, raw, bit_count),
+            Expansion::MultiContents => self.emit_multi_contents(raw, bit_count),
+        }
+    }
+
+    /// Flatten a known array field, emitting nested rows after their raw containers.
+    fn emit_flattened_array(
+        &mut self,
+        parent_handle: u32,
+        parent: &str,
+        kind: ArrayKind,
+        raw: &[u8],
+        bit_count: u32,
+    ) {
         if let ArrayKind::Measured(route) = kind {
+            if !self.admits(route) {
+                return;
+            }
             if let Some(spec) = single_object_array_spec(route) {
                 self.emit_single_object_array(parent_handle, raw, bit_count, spec);
                 return;
@@ -1202,10 +1208,7 @@ impl ExportSink<'_> {
     /// for `ItemSlot.Contents`; the parent stays `Raw`. The wire element index
     /// labels the row: arrays are delta-replicated per element, so a re-send may
     /// carry only the changed slot, which arrival order would put in slot 0.
-    pub(super) fn emit_multi_contents(&mut self, owned: bool, raw: &[u8], bit_count: u32) {
-        if !owned {
-            return;
-        }
+    fn emit_multi_contents(&mut self, raw: &[u8], bit_count: u32) {
         let guids =
             vrf_decode::decode_object_ref_array_with_stats(raw, bit_count, &mut self.stats.array);
         for (index, guid) in &guids {
@@ -1224,16 +1227,7 @@ impl ExportSink<'_> {
 
     /// Decode a struct blob with its dedicated decoder and emit one
     /// `{field}[{index}].{member}` row per member that has a value.
-    pub(super) fn decode_struct_blob(
-        &mut self,
-        field_name: Option<&str>,
-        kind: Option<StructBlob>,
-        raw: &[u8],
-        bit_count: u32,
-    ) {
-        let (Some(name), Some(kind)) = (field_name, kind) else {
-            return;
-        };
+    fn decode_struct_blob(&mut self, name: &str, kind: StructBlob, raw: &[u8], bit_count: u32) {
         match kind {
             StructBlob::RoundResults => {
                 let Some(rows) = self.decode_blob(raw, bit_count, structs::decode_round_results)
