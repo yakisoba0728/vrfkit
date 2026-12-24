@@ -1563,6 +1563,122 @@ class RpcObjectIdentityTests(unittest.TestCase):
         self.assertEqual(result.tally["rpc_param_collisions"], 0)
 
 
+class MultiRowRpcGroupTests(unittest.TestCase):
+    """The first named row identifies the RPC even if parameter names differ."""
+
+    def check_call(self, rows, name, payload, unnamed=1):
+        result = run(rows)
+        first = rows[0]
+        expected = json.dumps({
+            "type": "rpc_received", "time_ms": first["time_ms"], "function_name": name,
+            "actor_net_guid": first["actor"], "object_net_guid": first["object"], "payload": payload,
+        }, separators=(",", ":")) + "\n"
+        self.assertEqual(result.files["events.ndjson"], expected.encode())
+        self.assertEqual(result.tally["rpc_param_collisions"], 1)
+        self.assertEqual(result.tally["unnamed_rpc_rows"], unnamed)
+        for counter in ("unnamed_rpc_invocations", "multi_typed_rows", "raw_blobs_unavailable"):
+            self.assertEqual(result.tally[counter], 0, counter)
+
+    def test_plain_multi_row_group_pins_escaped_bytes_falsey_null_and_raw(self):
+        common = {"time_ms": 15, "packet_id": 2, "actor": 7, "object": 0,
+                  "group_path": RPC_GROUP, "handle": 4}
+        name = 'Fn"\n\\\u00e9'
+        rows = [
+            {**common, "field_name": f"{name}.Zero", "bit_count": 8, "value_i64": 0},
+            {**common, "field_name": "Other.Missing", "bit_count": 0},
+            {**common, "field_name": f"{name}.Flag", "bit_count": 1, "value_bool": False},
+            {**common, "field_name": "Other.Text", "bit_count": 0, "value_str": ""},
+            {**common, "field_name": f"{name}.Raw", "bit_count": 16, "raw_bits": b"\x01\x02"},
+            {**common, "field_name": name, "bit_count": 8, "value_i64": 9},
+            {**common, "field_name": f"Other.{name}", "bit_count": 8, "value_i64": 11},
+            {**common, "field_name": f"{name}.TypedRaw", "bit_count": 8,
+             "raw_bits": b"\x07", "value_i64": 7},
+        ]
+        payload = {"Zero": 0, "Flag": False, "Text": "",
+                   "Raw": {"BitCount": 16, "Data": "AQI="},
+                   name: 11, "TypedRaw": 7}
+        self.check_call(rows, name, payload, unnamed=0)
+        rows[1].update(field_name=None, bit_count=3, raw_bits=b"\x05")
+        self.check_call(rows, name, payload)
+
+    def test_damage_aliases_collide_and_raw_blobs_keep_types(self):
+        damage = "MulticastNotifyDamage_Point"
+        common = {"time_ms": 20, "packet_id": 2, "actor": 7, "object": 3,
+                  "group_path": RPC_GROUP, "handle": 1}
+        rows = [
+            {**common, "field_name": f"{damage}.bDamageKilledTarget",
+             "bit_count": 1, "value_bool": True},
+            {**common, "field_name": f"{damage}.DamageKilledTarget",
+             "bit_count": 1, "value_bool": False},
+            {**common, "field_name": f"{damage}.bAliveAfterDamage",
+             "bit_count": 1, "value_bool": False},
+            {**common, "field_name": f"{damage}.LifeChangeEvents",
+             "bit_count": 16, "raw_bits": b"\x02\x01", "value_str": "[{}]"},
+            {**common, "field_name": f"{damage}.DeathMontageEffectOverrideContext",
+             "bit_count": 8, "raw_bits": b"\x00"},
+            {**common, "field_name": None, "bit_count": 3, "raw_bits": b"\x05"},
+        ]
+        payload = {
+            "DamageKilledTarget": False,
+            "AliveAfterDamage": False,
+            "LifeChangeEvents": {"BitCount": 16, "Data": "AgE=",
+                                 "TypeName": "LifeChangeEvents"},
+            "DeathMontageEffectOverrideContext": {
+                "BitCount": 8, "Data": "AA==",
+                "TypeName": "DeathMontageEffectOverrideContext"},
+        }
+        self.check_call(rows, damage, payload)
+
+    def test_bracketed_and_shot_multi_row_groups_keep_order_and_counts(self):
+        bracket = {"time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
+                   "group_path": RPC_GROUP, "handle": 8}
+        shot = {**bracket, "group_path": SHOT_RPC, "handle": 9, "channel_index": 1}
+        rows = [
+            {**bracket, "field_name": "Notify.Items[0].Id",
+             "bit_count": 16, "value_i64": 700},
+            {**bracket, "field_name": "Notify.Items",
+             "bit_count": 16, "raw_bits": b"\x02\xbc"},
+            {**shot,
+             "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues",
+             "bit_count": 8, "raw_bits": b"\x00"},
+            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.EffectID",
+             "bit_count": 8, "value_i64": 0},
+            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.bLocalEffect",
+             "bit_count": 1, "value_bool": False},
+            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.248",
+             "bit_count": 0, "value_str": "(1,2,3)"},
+            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.249",
+             "bit_count": 0, "value_str": "rot(0,0,0)"},
+        ]
+        manifest = {"net_field_export_groups": [{
+            "path": "NetworkGameplayTagNodeIndex",
+            "fields": [{"handle": 1, "name": "FiringState.AmmoRemaining"}],
+        }]}
+        result = run(rows, manifest=manifest)
+        events = result.events()
+        self.assertEqual(
+            [(e["type"], e.get("function_name")) for e in events],
+            [("rpc_received", "Notify"),
+             ("valorant_shot_received", None),
+             ("rpc_received", "ReplayPlayContinuousEffectAtLocation")],
+        )
+        self.assertEqual(events[0]["payload"],
+                         {"Items": {"BitCount": 16, "Data": "Arw="}})
+        self.assertEqual(events[2]["payload"], {
+            "FloatValues": {"BitCount": 8, "Data": "AA=="},
+            "EffectID": 0, "bLocalEffect": False,
+            "248": "(1,2,3)", "249": "rot(0,0,0)",
+        })
+        self.assertEqual((events[1]["shot"]["effect_id"],
+                          events[1]["shot"]["is_local_effect"],
+                          events[1]["shot"]["location"]),
+                         (0, False, {"x": 1, "y": 2, "z": 3}))
+        for counter in ("raw_blobs_unavailable", "fabricated_shot_locations",
+                        "fabricated_shot_rotations", "empty_gameplay_tag_table",
+                        "rpc_param_collisions", "multi_typed_rows"):
+            self.assertEqual(result.tally[counter], 0, counter)
+
+
 class PropertyKeyCollisionTallyTests(unittest.TestCase):
     """Same-named rows in one property event (struct members or array
     elements only `handle` tells apart, like the crosshair profile's

@@ -1316,6 +1316,7 @@ class _FieldColumns(NamedTuple):
     group_names: list
     handle: object
     field_name: list
+    rpc_keys: dict
     bit_count: object
     raw_bits: list
     typed: list
@@ -1338,7 +1339,7 @@ _FIELD_COLUMNS = (
 _FIELD_BATCH_ROWS = 65536
 
 
-def _field_name_flags(column):
+def _field_name_flags(column, rpc_keys):
     """Classify once per dictionary name in this batch. A bare numeric
     property cannot hide a container, request a blob or need path parsing.
     Both brackets matter even if the path is malformed."""
@@ -1346,8 +1347,12 @@ def _field_name_flags(column):
         if name is None:
             return False, False, False, False
         blob = name in RAW_BLOB_PREFERRED
-        raw = blob or name.partition(".")[0] in _RAW_SOURCED_RPC_PARAMS
-        bare = not blob and "." not in name and "[" not in name and "]" not in name
+        function, dot, param = name.partition(".")
+        special = function in _RAW_SOURCED_RPC_PARAMS
+        if not special and "[" not in param:
+            rpc_keys[name] = (function, param if dot else function)
+        raw = blob or special
+        bare = not blob and not dot and "[" not in name and "]" not in name
         return name == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME, True, raw, bare
 
     if pa.types.is_dictionary(column.type):
@@ -1449,6 +1454,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     unresolved_flags = bytearray()
     named_flags = bytearray()
     flat_numbers = bytearray()
+    rpc_keys = {}
     intern = {}
     n_rows = 0
     for batch in batches:
@@ -1470,7 +1476,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         if pa.types.is_string(names.type) or pa.types.is_large_string(names.type):
             names = pc.dictionary_encode(names)
         lists["field_name"] += column_values(names, intern)
-        unresolved, named, raw_name, bare = _field_name_flags(names)
+        unresolved, named, raw_name, bare = _field_name_flags(names, rpc_keys)
         unresolved_flags += unresolved.tobytes()
         named_flags += named.tobytes()
         flat_numbers += (bare & typed.numeric).tobytes()
@@ -1501,7 +1507,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         obj=obj,
         channel=ints["channel_index"],
         group_id=group_ids, group_names=list(group_index), handle=ints["handle"],
-        field_name=lists["field_name"],
+        field_name=lists["field_name"], rpc_keys=rpc_keys,
         bit_count=bit_count_nulls if bit_count_nulls is not None else bit_count,
         raw_bits=lists["raw_bits"],
         typed=lists["typed"], has_bool=bool_flags, multiple=multiple,
@@ -1610,7 +1616,7 @@ class _EventPlan:
     def __init__(self):
         self.packets = array.array("q")
         self.times = array.array("q")
-        self.kinds = array.array("q")
+        self.kinds = bytearray()  # At most four sources per window.
         self.slots = array.array("q")
         self.sources = []
 
@@ -1619,11 +1625,10 @@ class _EventPlan:
         numbers 0.. in the given order."""
         kind = len(self.sources)
         self.sources.append(build)
-        packets = numpy.asarray(packets, dtype="<i8")
-        self.packets.frombytes(packets.tobytes())
-        self.times.frombytes(numpy.asarray(times, dtype="<i8").tobytes())
-        self.kinds.frombytes(numpy.full(len(packets), kind, dtype="<i8").tobytes())
-        self.slots.frombytes(numpy.arange(len(packets), dtype="<i8").tobytes())
+        self.packets.frombytes(numpy.ascontiguousarray(packets, dtype=numpy.int64).view(numpy.uint8))
+        self.times.frombytes(numpy.ascontiguousarray(times, dtype=numpy.int64).view(numpy.uint8))
+        self.kinds += bytes([kind]) * len(packets)
+        self.slots.frombytes(numpy.arange(len(packets), dtype=numpy.int64).view(numpy.uint8))
 
     def add_encoded(self, entries, through) -> None:
         """Drain the packet-ordered actor or timeline entries through this window."""
@@ -2158,7 +2163,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     counts are complete once the final plan is written."""
     first = rpc_groups.first_rows()
     sizes = rpc_groups.sizes()
-    named = numpy.frombuffer(cols.named, dtype=numpy.uint8).astype(bool)
+    named = numpy.frombuffer(cols.named, dtype=bool)
     # Whether any row of a group is named, per group in iteration order.
     group_named = rpc_groups.any_row(named)
     dropped = ~group_named
@@ -2169,6 +2174,29 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
     single = numpy.where(sizes[keep] == 1, first[keep], -1).tolist()
     groups = keep.tolist()
     quote = lru_cache(maxsize=4096)(encode)
+
+    keys, names, typed, multiple = cols.rpc_keys, cols.field_name, cols.typed, cols.multiple
+    raw, widths = cols.raw_bits, cols.bit_count
+
+    def invocation(rows):
+        # Ordinary parameters, including bare function rows, already have
+        # their exact output key. Defer counters until every row qualifies.
+        payload = {}
+        count = len(rows)
+        for i in rows:
+            parts = keys.get(names[i])
+            if parts is None or multiple[i]:
+                return _rpc_events(cols, rows, shot_ctx, tally)
+            value = typed[i]
+            if value is None:
+                if raw[i] is None:
+                    count -= 1
+                    continue
+                value = _raw_blob(raw[i], widths[i])
+            payload[parts[1]] = value
+        if count != len(payload):
+            tally.bump("rpc_param_collisions", count - len(payload))
+        return None, keys[names[rows[0]]][0], payload or None
 
     def build(slot):
         # The common movement marker is just a named call with no parameters.
@@ -2185,7 +2213,7 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
         else:
             rows = rpc_groups.rows_of(groups[slot])
             row = rows[0]
-            shot, name, payload = _rpc_events(cols, rows, shot_ctx, tally)
+            shot, name, payload = invocation(rows)
         if name is None:
             return []
         obj = cols.obj[row]
@@ -2220,7 +2248,7 @@ def _write_events(plan: _EventPlan, handle, previous_time):
     """
     packets = numpy.frombuffer(plan.packets, dtype=numpy.int64)
     times = numpy.frombuffer(plan.times, dtype=numpy.int64)
-    kinds = numpy.frombuffer(plan.kinds, dtype=numpy.int64)
+    kinds = numpy.frombuffer(plan.kinds, dtype=numpy.uint8)
     slots = numpy.frombuffer(plan.slots, dtype=numpy.int64)
     # lexsort is stable and its last key is the primary one. A shot's two
     # events share their group's key and come out of one slot, shot first, as
