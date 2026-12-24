@@ -102,14 +102,17 @@ impl<'a> Dictionary<'a> {
     /// The key of `text`, adding it to the dictionary if it is new.
     #[inline]
     fn key_of(&mut self, text: &'a str) -> i32 {
-        if let Some(&key) = self.by_text.get(text) {
-            return key;
+        let next_key = self.by_text.len();
+        match self.by_text.entry(text) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let key = i32::try_from(next_key)
+                    .expect("a dictionary column cannot hold 2^31 distinct strings");
+                self.values.append_value(text);
+                entry.insert(key);
+                key
+            }
         }
-        let key = i32::try_from(self.by_text.len())
-            .expect("a dictionary column cannot hold 2^31 distinct strings");
-        self.values.append_value(text);
-        self.by_text.insert(text, key);
-        key
     }
 
     fn finish(self) -> DictionaryArray<Int32Type> {
