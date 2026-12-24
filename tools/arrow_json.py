@@ -34,18 +34,25 @@ def float32_tokens(column, encode, *, shorten=None, text_type=pa.string()):
         integral = np.isfinite(values) & (values == np.trunc(values))
     low, high = POSITIONAL_BAND
     direct = ~integral & (magnitude >= low) & (magnitude < high)
-    if shorten is None:
-        # Python preserves ".0" on widened integral values.
-        distinct = pc.cast(distinct, pa.float64())
-    else:
+    if shorten is not None:
         # Arrow writes negative zero as "-0". Shortening gives "0".
         direct |= integral & (magnitude > 0) & (magnitude < EXACT_INT_LIMIT)
-    texts = pc.cast(distinct, text_type)
     if not direct.all():
+        # An all-exception column needs neither the casts nor a mask scatter.
         fallback = ~direct
-        remaining = values[fallback].tolist()
+        all_fallback = fallback.all()
+        remaining = (values if all_fallback else values[fallback]).tolist()
         if shorten is not None:
             remaining = map(shorten, remaining)
         replacements = pa.array(list(map(encode, remaining)), type=text_type)
+        if all_fallback:
+            return replacements, encoded.indices
+    else:
+        fallback = None
+    if shorten is None:
+        # Python preserves ".0" on widened integral values.
+        distinct = pc.cast(distinct, pa.float64())
+    texts = pc.cast(distinct, text_type)
+    if fallback is not None:
         texts = pc.replace_with_mask(texts, pa.array(fallback), replacements)
     return texts, encoded.indices
