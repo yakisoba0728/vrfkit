@@ -10,12 +10,16 @@ import extract_blinds as tool
 
 
 class BlindReport(TempDirTestCase):
-    def report(self, *, bad=None, saved=False, broken=None, code=0):
+    def report(self, *, bad=None, saved=False, code=0):
         root = self.tmp()
-        src, out = fixture(root, bad=bad), root / "report"
+        src = fixture(root, bad=bad)
+        if saved:
+            checkpoint(src)
+        return self.run_report(src, root / "report", saved=saved, code=code)
+
+    def run_report(self, src, out, *, saved, code):
         args = ["--export-dir", src, "--out-dir", out]
         if saved:
-            checkpoint(src, bad=broken)
             args.append("--with-checkpoints")
         status, stdout, stderr = run_cli(tool.main, *args)
         self.assertEqual((status, stderr), (code, ""))
@@ -101,8 +105,11 @@ class BlindReport(TempDirTestCase):
                     self.assertIsNone(entry["motion"])
                     self.assertEqual(entry["statistic"]["basis"], "rejected_input")
                 self.assertIsNone(files["bursts"][0]["enemy_agrees"])
-        for bad in ("bits", "asset"):
-            files, counts = self.report(saved=True, broken=bad, code=1)
+        root = self.tmp()
+        src = fixture(root)
+        for i, bad in enumerate(("bits", "asset")):
+            checkpoint(src, bad=bad)
+            files, counts = self.run_report(src, root / f"report-{i}", saved=True, code=1)
             self.assertEqual(counts["matching_snapshots"], 0)
             self.assertEqual(len(files["snapshot_writes"]), 1)
             self.assertEqual(counts["compared_views"], 1)

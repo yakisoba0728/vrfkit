@@ -1,6 +1,7 @@
 """Run the resource command on synthetic main and checkpoint populations."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import struct
@@ -47,7 +48,7 @@ def fixture(root, rows, *, events=None):
                          declared=fields.DECLARED)
 
 
-def checkpoints(src, broken=None):
+def checkpoint_tables(rows, broken=None):
     tables = {k: [] for k in ("fields", "net_guids", "actors", "export_groups", "export_fields")}
     gap = field_row(field_name="other", group_path="other")
     for k in (0, 1):
@@ -55,7 +56,7 @@ def checkpoints(src, broken=None):
         ms = 1750 if k == 0 else 21750
         tables["actors"].append(dict(actors.OPEN[210], **point, channel_index=8, packet_id=1, time_ms=ms))
         saved = {}
-        for r in sequence():
+        for r in rows:
             if r["time_ms"] <= ms and r["group_path"] in SLOTS:
                 saved[r["group_path"], r["handle"]] = r
         tables["fields"].append(dict(gap, **point))
@@ -78,17 +79,39 @@ def checkpoints(src, broken=None):
     elif broken:
         name, index, changes = broken
         tables[name][index].update(changes)
-    for name, vals in tables.items():
-        write(src, "checkpoint_"+name, vals, CHECKPOINT_FIELD_SCHEMA if name == "fields" else None)
+    return tables
+
+
+def checkpoints(src, rows):
+    for name, vals in checkpoint_tables(rows).items():
+        write(src, "checkpoint_" + name, vals, CHECKPOINT_FIELD_SCHEMA if name == "fields" else None)
+
+
+@contextmanager
+def changed_checkpoint(src, rows, mutation):
+    """Isolate each corruption while reusing the unaffected Parquet tables."""
+    key = mutation[0] if isinstance(mutation, tuple) else "fields"
+    name = "checkpoint_" + key
+    path = src / (name + ".parquet")
+    original = path.read_bytes()
+    try:
+        write(src, name, checkpoint_tables(rows, mutation)[key], CHECKPOINT_FIELD_SCHEMA if key == "fields" else None)
+        yield
+    finally:
+        path.write_bytes(original)
 
 
 class Extract(TempDirTestCase):
-    def report(self, rows, *, saved=False, broken=None, code=0):
+    def report(self, rows, *, saved=False, code=0):
         root = self.tmp()
-        src, out = fixture(root, rows), root / "results"
+        src = fixture(root, rows)
+        if saved:
+            checkpoints(src, rows)
+        return self.run_report(src, root / "results", saved=saved, code=code)
+
+    def run_report(self, src, out, *, saved, code):
         args = ["--export-dir", src, "--out-dir", out]
         if saved:
-            checkpoints(src, broken)
             args.append("--with-checkpoints")
         ret, stdout, stderr = run_cli(tool.main, *args)
         self.assertEqual((ret, stderr), (code, ""))
@@ -230,22 +253,27 @@ class Extract(TempDirTestCase):
         self.assertEqual(doc["counts"]["missing"], 0)
 
     def test_missing_duplicate_mutated_and_unregistered_snapshots_fail(self):
-        for mutation, reason, expected in (
-            ("missing", "resource_snapshot_missing", 1), ("missing_all", "resource_snapshot_missing", 9),
-            ("duplicate", "resource_snapshot_duplicate", 2), ("bits", "resource_snapshot_bits", 1),
-            (("net_guids", 0, dict(outer_net_guid=212)), "resource_component", 1),
-            (("actors", 0, dict(channel_index=99)), "resource_actor", 4),
-            (("export_fields", 1, dict(compatible_checksum=7)), "resource_declaration", 1),
-            (("fields", 1, dict(group_path="damaged")), "resource_scope", 1)):
-            with self.subTest(mutation=mutation):
-                out, doc = self.report(sequence(), saved=True, broken=mutation, code=1)
+        rows = sequence()
+        root = self.tmp()
+        src = fixture(root, rows)
+        checkpoints(src, rows)
+        for i, (mutation, reason, expected) in enumerate((
+                ("missing", "resource_snapshot_missing", 1), ("missing_all", "resource_snapshot_missing", 9),
+                ("duplicate", "resource_snapshot_duplicate", 2), ("bits", "resource_snapshot_bits", 1),
+                (("net_guids", 0, dict(outer_net_guid=212)), "resource_component", 1),
+                (("actors", 0, dict(channel_index=99)), "resource_actor", 4),
+                (("export_fields", 1, dict(compatible_checksum=7)), "resource_declaration", 1),
+                (("fields", 1, dict(group_path="damaged")), "resource_scope", 1))):
+            with self.subTest(mutation=mutation), changed_checkpoint(src, rows, mutation):
+                out, doc = self.run_report(src, root / f"results-{i}", saved=True, code=1)
                 self.assertEqual(doc["rejection_reasons"][reason], expected)
                 if reason == "resource_snapshot_missing":
                     self.assertEqual(len(load(out, "missing")), expected)
 
     def test_invalid_main_witness_and_owner_never_disappear(self):
+        base = sequence()
         for changes in (dict(value_i64=3), dict(group_path="wrong"), dict(object_net_guid=408)):
-            rows = sequence()
+            rows = [dict(r) for r in base]
             q = next(r for r in rows if r["group_path"] == fields.EQUIP)
             q.update(changes)
             out, doc = self.report(rows, code=1)
@@ -253,7 +281,7 @@ class Extract(TempDirTestCase):
             self.assertEqual(load(out, "resources")[0]["raw_bits_hex"], q["raw_bits"].hex())
             self.assertEqual(load(out, "spending"), [])
         for key, name in (("Owner", "owners"), ("AggregateKills", "scores")):
-            rows = sequence()
+            rows = [dict(r) for r in base]
             next(r for r in rows if r["field_name"] == key and r["actor_net_guid"] in (210, 30)
                  and (key != "Owner" or r["actor_net_guid"] == 210))["field_name"] = "wrong"
             out, doc = self.report(rows, code=1)
@@ -277,9 +305,10 @@ class Extract(TempDirTestCase):
             self.assertFalse(tool._gain(rows))
 
     def test_unused_death_name_or_bad_payload_still_reaches_validation(self):
+        rows = sequence()
         for damaged in (dict(group="other"), dict(payload_tag=1)):
             root = self.tmp()
-            src = fixture(root, sequence(), events=[views.inv.event(125), death(2092, who=20, **damaged)])
+            src = fixture(root, rows, events=[views.inv.event(125), death(2092, who=20, **damaged)])
             doc = tool.extract(src, root / "out")
             self.assertEqual(doc["counts"]["deaths"], 1)
             self.assertEqual(doc["counts"]["signature_with_death"], 0)
@@ -305,16 +334,18 @@ class Extract(TempDirTestCase):
         self.assertEqual([json.loads(r)["value"] for r in files["smoke_limits"].getvalue().splitlines()], [1, 2])
 
     def test_population_mismatch_and_input_failures_do_not_publish(self):
-        for key in ("actors", "fields", "net_guids", "export_groups", "export_fields"):
-            root = self.tmp()
-            src, out = fixture(root, sequence()), root / "results"
-            checkpoints(src, (key, 0, dict(checkpoint_id="wrong")))
-            ret, _, err = run_cli(tool.main, "--export-dir", src, "--out-dir", out, "--with-checkpoints")
-            self.assertEqual(ret, 1)
-            self.assertNotIn(str(root), err)
-            self.assertFalse(out.exists())
+        rows = sequence()
         root = self.tmp()
-        src, out = fixture(root, sequence()), root / "results"
+        src, out = fixture(root, rows), root / "results"
+        checkpoints(src, rows)
+        for key in ("actors", "fields", "net_guids", "export_groups", "export_fields"):
+            with self.subTest(table=key), changed_checkpoint(src, rows, (key, 0, dict(checkpoint_id="wrong"))):
+                ret, _, err = run_cli(tool.main, "--export-dir", src, "--out-dir", out, "--with-checkpoints")
+                self.assertEqual(ret, 1)
+                self.assertNotIn(str(root), err)
+                self.assertFalse(out.exists())
+        root = self.tmp()
+        src, out = fixture(root, rows), root / "results"
         with self.assertRaises(ValueError):
             tool.extract(src, src / "derived")
         (src / "events.parquet").unlink()
