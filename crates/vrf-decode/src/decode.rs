@@ -4,6 +4,7 @@
 //! module keeps its path.
 
 mod geometry;
+pub(crate) use geometry::read_fixed_vector_normal;
 pub(crate) mod scalar;
 
 use vrf_bitio::BitReader;

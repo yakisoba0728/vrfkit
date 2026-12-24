@@ -50,7 +50,7 @@ fn read_quantized_vector(r: &mut BitReader<'_>, scale: u32) -> Result<FVector, D
 }
 
 /// Fixed-point normal vector: 3 x SerializedInt(65536), bias 32768, scale 32767.
-pub(super) fn read_fixed_vector_normal(r: &mut BitReader<'_>) -> Result<FVector, BitError> {
+pub(crate) fn read_fixed_vector_normal(r: &mut BitReader<'_>) -> Result<FVector, BitError> {
     const BIAS: i32 = 1 << 15;
     let mut axis = || -> Result<f64, BitError> {
         Ok(f64::from(r.read_serialized_int(1 << 16)? as i32 - BIAS) / f64::from(BIAS - 1))

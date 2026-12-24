@@ -30,6 +30,7 @@
 //! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
+//! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
 //! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
@@ -56,6 +57,8 @@ mod ftext;
 mod types;
 
 pub mod cnc;
+
+pub mod cellular_patch;
 
 pub mod damage_assists;
 
