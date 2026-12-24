@@ -241,8 +241,17 @@ class CrossCheckTests(TempDirTestCase):
     def test_checkpoint_manifest_rejects_unreadable_json(self):
         root = self.tmp()
         manifest = root / "manifest.json"
-        for name, content in (("bad utf-8", b'{"quality": {"checkpoints": {"x": "\xff"}}}'),
-                              ("malformed JSON", b'{"quality": ')):
+        valid = json.dumps({"quality": {"checkpoints": {
+            "checkpoint_actor_rows_dropped": 0,
+            "checkpoint_path_resolution_mode": "preceding_literal_zero_based",
+            "checkpoint_literal_paths": 1, "checkpoint_indexed_paths": 0,
+            "checkpoint_resolved_path_indices": 0, "checkpoint_guid_entries": 1,
+            "unused_note": "corrupt me"}}})
+        manifest.write_text(valid, encoding="utf-8")
+        self.assertEqual(guard.checkpoint_manifest_errors(root), [])
+        for name, content in (
+                ("bad utf-8", valid.encode("utf-8").replace(b"corrupt me", b"\xff")),
+                ("malformed JSON", b'{"quality": ')):
             with self.subTest(name):
                 manifest.write_bytes(content)
                 self.assertIn("omits required",
@@ -892,6 +901,13 @@ class MainTests(TempDirTestCase):
                 self.assertIn(marker, output)
                 measured.assert_not_called()
 
+    def assert_refused(self, root: Path, *extra: str, corpus_dir: str | None = None):
+        code, output, measured = self.run_main(root, *extra, corpus_dir=corpus_dir)
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+
     def test_unreadable_or_non_object_baseline_fails_before_the_export_runs(self):
         root = self.tmp()
         baseline = root / "baseline.json"
@@ -902,11 +918,7 @@ class MainTests(TempDirTestCase):
                 ("null", b"null")):
             with self.subTest(name):
                 baseline.write_bytes(content)
-                code, output, measured = self.run_main(root)
-                self.assertEqual(code, 2, output)
-                self.assertIn("FAILED:", output)
-                self.assertNotIn("Traceback", output)
-                measured.assert_not_called()
+                self.assert_refused(root)
 
     def test_invalid_baseline_field_types_fail_before_the_export_runs(self):
         root = self.tmp()
@@ -919,22 +931,14 @@ class MainTests(TempDirTestCase):
                  {"replay": "match.vrf", "parquet": {"fields": 5}})):
             with self.subTest(name):
                 baseline.write_text(json.dumps(stored), encoding="utf-8")
-                code, output, measured = self.run_main(root)
-                self.assertEqual(code, 2, output)
-                self.assertIn("FAILED:", output)
-                self.assertNotIn("Traceback", output)
-                measured.assert_not_called()
+                self.assert_refused(root)
 
     def test_an_incomplete_baseline_with_a_present_replay_is_rejected(self):
         root = self.tmp()
         (root / "match.vrf").write_bytes(b"replay")
         (root / "baseline.json").write_text(
             json.dumps({"replay": "match.vrf"}), encoding="utf-8")
-        code, output, measured = self.run_main(root, corpus_dir=str(root))
-        self.assertEqual(code, 2, output)
-        self.assertIn("FAILED:", output)
-        self.assertNotIn("Traceback", output)
-        measured.assert_not_called()
+        self.assert_refused(root, corpus_dir=str(root))
 
     def test_export_process_failure_is_reported_without_touching_the_baseline(self):
         root = self.tmp()

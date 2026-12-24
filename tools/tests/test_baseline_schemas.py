@@ -100,17 +100,13 @@ class BaselineSchemaTests(TempDirTestCase):
             self.assertTrue((schemas.BASELINES / schemas.CORPUS_BASELINES[build]).is_file(), build)
 
     def test_a_regional_baseline_for_the_wrong_branch_fails(self):
-        root = self.tmp()
-        for path in schemas.BASELINES.glob("*.json"):
-            (root / path.name).write_bytes(path.read_bytes())
+        root = self._copy_baselines()
         (root / "build_china_1311.json").write_bytes((root / "build_1311.json").read_bytes())
         problems = schemas.validate_repository(root)
         self.assertIn("build_china_1311.json: branch does not identify build china-13.11", problems)
 
     def test_a_missing_or_wrong_build_corpus_baseline_fails(self):
-        root = self.tmp()
-        for path in schemas.BASELINES.glob("*.json"):
-            (root / path.name).write_bytes(path.read_bytes())
+        root = self._copy_baselines()
         (root / "build_1106.json").unlink()
         problems = schemas.validate_repository(root)
         self.assertIn("missing committed baselines: build_1106.json", problems)
@@ -227,14 +223,23 @@ class BaselineSchemaTests(TempDirTestCase):
                 self.assertIn(f"{section}.{key}", " ".join(problems))
 
     def test_corpus_rejects_incomplete_or_malformed_aggregate_maps(self):
+        path = Path("build_sample.json")
         for section in ("totals", "branches"):
-            data = self._corpus_baseline()
-            del data[section]
             for invalid in (None, [], {}):
-                if invalid is not None:
-                    data[section] = invalid
-                problems = schemas.validate_corpus_baseline(Path("build_sample.json"), data)
-                self.assertIn(section, " ".join(problems))
+                with self.subTest(section=section, invalid=invalid):
+                    data = self._corpus_baseline()
+                    if invalid is None:
+                        del data[section]
+                    else:
+                        data[section] = invalid
+                    problems = "\n".join(schemas.validate_corpus_baseline(path, data))
+                    if invalid is None or invalid == []:
+                        expected = f"{section} must be an object"
+                    elif section == "totals":
+                        expected = "keys are []"
+                    else:
+                        expected = "branches do not count per_file entries"
+                    self.assertIn(expected, problems)
 
     def _copy_baselines(self) -> Path:
         root = self.tmp()

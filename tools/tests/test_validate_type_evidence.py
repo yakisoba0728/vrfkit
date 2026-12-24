@@ -380,10 +380,13 @@ class FieldTableInputTests(TempDirTestCase):
 
     def test_integer_widths_and_unrelated_nulls_do_not_change_evidence_scope(self):
         root = write_rows(self.tmp(), [row("g", "f", *VALID)])
-        pq.write_table(pa.table(dict(group_path=["g", "other"], field_name=["f", "f"], handle=[1, 1],
-                                     compatible_checksum=[7, 7], bit_count=[32, None],
-                                     raw_bits=[VALID[0], None])), root / "fields.parquet")
+        table = pa.table(dict(group_path=["g", "other"], field_name=["f", "f"], handle=[1, 1],
+                              compatible_checksum=[7, 7], bit_count=[32, None],
+                              raw_bits=[VALID[0], None]))
+        pq.write_table(table, root / "fields.parquet")
         self.assertEqual(validate(root, self.SPEC)["failure_count"], 0)
+        kept = validate_type_evidence.spec_rows(table, pa.array(["g"]), pa.array(["f"]))
+        self.assertEqual(kept["group_path"].to_pylist(), ["g"])
 
 
 class SpecificationFileTests(TempDirTestCase):
