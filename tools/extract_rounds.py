@@ -157,7 +157,7 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
 def _site_actors(export: Path, counts: Counter) -> dict:
     """{net GUID: site number} of every `BombDestination_<letter>` in net_guids.parquet."""
     names = _named(export, "net_guids", "path",
-                   lambda batch: text_mask(batch, "path", lambda p: pc.starts_with(p, "BombDestination_")),
+                   lambda batch: text_mask(batch, "path", pc.starts_with, "BombDestination_"),
                    counts, "BombDestination GUIDs named two sites")
     out = {}
     for guid, path in names.items():
@@ -171,7 +171,7 @@ def _site_actors(export: Path, counts: Counter) -> dict:
 def _ceremony_classes(export: Path, counts: Counter) -> dict:
     """{actor GUID: class name} of the ceremony actors in actors.parquet."""
     paths = _named(export, "actors", "class_path",
-                   lambda batch: text_mask(batch, "class_path", lambda p: pc.ends_with(p, "Ceremony_C")),
+                   lambda batch: text_mask(batch, "class_path", pc.ends_with, "Ceremony_C"),
                    counts, "ceremony GUIDs named two classes")
     return {g: path.rsplit(".", 1)[-1] for g, path in paths.items() if path}
 

@@ -71,12 +71,12 @@ SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
     def mask(batch):
-        heal = text_mask(batch, "field_name", lambda names: pc.starts_with(names, ROUTE + "."))
+        heal = text_mask(batch, "field_name", pc.starts_with, ROUTE + ".")
         if not include_references:
             return heal
         refs = pc.and_(
             text_mask(batch, "field_name",
-                      lambda names: pc.is_in(names, value_set=pa.array(["Owner", "Instigator"]))),
+                      pc.is_in, pa.array(["Owner", "Instigator"])),
             pc.is_null(batch.column("object_net_guid")),
         )
         return pc.or_(heal, refs)
@@ -453,7 +453,7 @@ def extract(export, *, array=list):
     with closing(iter_selected(
         export / "actors.parquet",
         ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        lambda b: text_mask(b, "event", lambda e: pc.is_in(e, value_set=events)),
+        lambda b: text_mask(b, "event", pc.is_in, events),
         batch_size=16384,
     )) as lifecycle_rows:
         for o, r in lifecycle_rows:

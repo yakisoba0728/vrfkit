@@ -172,7 +172,7 @@ def _record(player, data, build, declared, characters, inventory, classes):
 
 def _mask(batch):
     return text_mask(batch, "field_name",
-                     lambda names: pc.is_in(names, value_set=MASK_NAMES))
+                     pc.is_in, MASK_NAMES)
 
 
 def _observations(export, build, declared, counts, reasons):

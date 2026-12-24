@@ -118,7 +118,7 @@ def _player_id(typed, width, raw, counts):
 
 
 def _mask(batch):
-    return text_mask(batch, "field_name", lambda names: pc.starts_with(names, RPC))
+    return text_mask(batch, "field_name", pc.starts_with, RPC)
 
 
 def build(export: Path, include_events: bool = False, *, array=list) -> dict:

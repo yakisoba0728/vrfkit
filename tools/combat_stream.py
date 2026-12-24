@@ -29,7 +29,7 @@ def roster(export):
 def damage_mask(batch):
     # An invalid header must still reach the decoder when the route or name
     # alone identifies it. An ordinal gap also splits a call after filtering.
-    group = text_mask(batch, "group_path", lambda s: pc.equal(s, damage.CNC))
+    group = text_mask(batch, "group_path", pc.equal, damage.CNC)
     route = pc.and_(group, pc.less_equal(batch.column("handle"), 1))
     name = text_mask(batch, "field_name", lambda s: pc.or_(
         pc.starts_with(s, damage.POINT + "."), pc.starts_with(s, damage.DIRECT + ".")))

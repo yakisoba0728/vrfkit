@@ -44,17 +44,17 @@ def _rows(export, build, saved):
     references = pa.array(sorted(REFERENCES))
 
     def mask(batch):
-        parent = text_mask(batch, "field_name", lambda name: pc.starts_with(name, ARRAY))
+        parent = text_mask(batch, "field_name", pc.starts_with, ARRAY)
         use = pc.fill_null(parent, False)
         use = pc.or_kleene(use, pc.equal(batch.column("compatible_checksum"), MEMBERS[0][1]))
         for path, handle in handles.items():
-            group = text_mask(batch, "group_path", lambda name: pc.equal(name, path))
+            group = text_mask(batch, "group_path", pc.equal, path)
             use = pc.or_kleene(use, pc.and_kleene(group, pc.equal(batch.column("handle"), handle)))
         if not saved:
-            team = text_mask(batch, "group_path", lambda name: pc.equal(name, team_state.TEAM))
+            team = text_mask(batch, "group_path", pc.equal, team_state.TEAM)
             use = pc.or_kleene(use, team)
-        refs = pc.and_(text_mask(batch, "group_path", lambda group: pc.is_in(group, groups)),
-                       text_mask(batch, "field_name", lambda name: pc.is_in(name, references)))
+        refs = pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
+                       text_mask(batch, "field_name", pc.is_in, references))
         return pc.or_kleene(use, refs)
 
     # Team and identity updates are sparse. Every snapshot repeats the roster.

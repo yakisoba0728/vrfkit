@@ -19,15 +19,15 @@ COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count
 
 
 def selected(batch, *, checkpoint):
-    base = text_mask(batch, "group_path", lambda path: pc.equal(path, effects.BASE))
+    base = text_mask(batch, "group_path", pc.equal, effects.BASE)
     if checkpoint:
-        field = text_mask(batch, "field_name", lambda name: pc.starts_with(name, ROOT))
+        field = text_mask(batch, "field_name", pc.starts_with, ROOT)
         return pc.or_kleene(base, field)
     field = text_mask(batch, "field_name", lambda name: pc.or_kleene(
         pc.starts_with(name, ROOT), pc.match_substring_regex(name, FUNCTION_PATTERN)))
     mask = pc.or_kleene(base, field)
     for group, slots in _COMMAND_ROUTES:
-        routed = pc.and_(text_mask(batch, "group_path", lambda path: pc.equal(path, group)),
+        routed = pc.and_(text_mask(batch, "group_path", pc.equal, group),
                          pc.is_in(batch.column("handle"), slots))
         mask = pc.or_kleene(mask, routed)
     return mask

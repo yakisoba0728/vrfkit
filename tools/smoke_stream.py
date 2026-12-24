@@ -26,7 +26,7 @@ def spawns(export, actors):
     coords = {}
     for i, row in iter_selected(
             export / "actors.parquet", columns,
-            lambda b: text_mask(b, "class_path", lambda p: pc.is_in(p, mobile))):
+            lambda b: text_mask(b, "class_path", pc.is_in, mobile)):
         if row["event"] != "open":
             continue
         a = row["actor_net_guid"]
@@ -67,22 +67,22 @@ def _mask(roster):
         # Mage shields also carry an AresAttributeSet with overlapping
         # handles. The actor fallback applies only to the actor payload.
         mobile = either(both(pc.is_in(a, moving), pc.is_null(obj)),
-                        text_mask(batch, "group_path", lambda g: pc.is_in(g, motion_paths)))
+                        text_mask(batch, "group_path", pc.is_in, motion_paths))
         flight = both(mobile, either(
-            text_mask(batch, "field_name", lambda n: pc.is_in(n, flight_names)),
+            text_mask(batch, "field_name", pc.is_in, flight_names),
             pc.is_in(h, flight_slots)))
-        rpc = text_mask(batch, "group_path", lambda g: pc.is_in(g, marked))
+        rpc = text_mask(batch, "group_path", pc.is_in, marked)
         pawn = either(pc.is_in(a, pawns),
-                      text_mask(batch, "group_path", lambda g: pc.is_in(g, pawn_paths)))
+                      text_mask(batch, "group_path", pc.is_in, pawn_paths))
         held = both(pawn, either(
-            text_mask(batch, "field_name", lambda n: pc.equal(n, POSE)),
+            text_mask(batch, "field_name", pc.equal, POSE),
             both(pc.is_null(obj), pc.equal(h, pose))))
         state = either(
             pc.is_in(obj, machines),
             both(pc.is_in(a, item_set),
-                 text_mask(batch, "group_path", lambda g: pc.equal(g, MACHINE))))
+                 text_mask(batch, "group_path", pc.equal, MACHINE)))
         control = both(state, either(
-            text_mask(batch, "field_name", lambda n: pc.is_in(n, machine_names)),
+            text_mask(batch, "field_name", pc.is_in, machine_names),
             pc.is_in(h, machine_slots)))
         return either(either(flight, rpc), either(held, control))
 

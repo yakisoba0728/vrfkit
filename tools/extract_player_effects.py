@@ -81,7 +81,7 @@ def build(export_dir: Path, *, array=list) -> dict:
     groups = pa.array([BLIND_GROUP, EFFECT_GROUP])
 
     def selected(batch):
-        return text_mask(batch, "group_path", lambda g: pc.is_in(g, value_set=groups))
+        return text_mask(batch, "group_path", pc.is_in, groups)
 
     fields = iter_selected(path, columns, selected, batch_size=16384, as_tuple=True)
     context_of = itemgetter(*CONTEXT)

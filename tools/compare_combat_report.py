@@ -125,9 +125,9 @@ def load_ours(parquet=DEFAULT_OURS):
 
     def mask(batch):
         group = text_mask(batch, "group_path",
-                          lambda values: pc.match_substring(values, "CombatReportComponent"))
+                          pc.match_substring, "CombatReportComponent")
         name = text_mask(batch, "field_name",
-                         lambda values: pc.starts_with(values, "Rounds"))
+                         pc.starts_with, "Rounds")
         return pc.and_(group, name)
 
     # Only the CombatReport Rounds rows become Python objects (of ~1.3M).

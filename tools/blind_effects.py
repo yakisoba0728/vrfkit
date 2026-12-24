@@ -38,7 +38,7 @@ def _selector(names, checksum, numbers, encode):
     raw = pa.array([encode(n) for n in numbers], pa.binary())
 
     def matches(batch):
-        field = pc.or_kleene(text_mask(batch, "field_name", lambda name: pc.is_in(name, labels)),
+        field = pc.or_kleene(text_mask(batch, "field_name", pc.is_in, labels),
                              pc.equal(batch.column("compatible_checksum"), checksum))
         value = pc.or_kleene(pc.is_in(batch.column("value_i64"), typed), pc.is_in(batch.column("raw_bits"), raw))
         return pc.and_kleene(field, value)

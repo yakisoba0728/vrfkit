@@ -381,8 +381,8 @@ def _string_dictionary(column):
                  or pa.types.is_large_string(column.type.value_type)))
 
 
-def text_mask(batch, name, predicate):
-    """Evaluate a string predicate once per dictionary entry, then gather.
+def text_mask(batch, name, predicate, *args):
+    """Evaluate predicate(strings, *args) once per dictionary entry, then gather.
 
     A null index never visits the dictionary. Apply the same predicate to
     null explicitly, since equality, membership and Kleene combinations can
@@ -390,18 +390,18 @@ def text_mask(batch, name, predicate):
     """
     column = batch.column(name)
     if not _string_dictionary(column):
-        return predicate(text(batch, name))
+        return predicate(text(batch, name), *args)
     if isinstance(column, pa.ChunkedArray):
-        return pa.chunked_array([_dictionary_mask(chunk, predicate) for chunk in column.chunks],
+        return pa.chunked_array([_dictionary_mask(chunk, predicate, args) for chunk in column.chunks],
                                 type=pa.bool_())
-    return _dictionary_mask(column, predicate)
+    return _dictionary_mask(column, predicate, args)
 
 
-def _dictionary_mask(column, predicate):
-    matches = predicate(pc.cast(column.dictionary, pa.string()))
+def _dictionary_mask(column, predicate, args):
+    matches = predicate(pc.cast(column.dictionary, pa.string()), *args)
     mask = matches.take(column.indices)
     if column.indices.null_count:
-        missing = predicate(pa.nulls(1, type=pa.string()))[0]
+        missing = predicate(pa.nulls(1, type=pa.string()), *args)[0]
         if missing.is_valid:
             mask = pc.if_else(column.indices.is_null(), missing, mask)
     return mask

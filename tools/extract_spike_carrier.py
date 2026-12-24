@@ -147,7 +147,7 @@ def load(out_dir: Path):
     fields = iter_selected(
         out_dir / "fields.parquet", list(FIELD_COLUMNS),
         lambda batch: text_mask(batch, "field_name",
-                                lambda names: pc.is_in(names, value_set=wanted)),
+                                pc.is_in, wanted),
         probe_columns=["field_name"], as_tuple=True)
 
     a = _read_actors(out_dir / "actors.parquet")

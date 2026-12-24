@@ -169,9 +169,8 @@ def scoped_refs(export, table):
 
 def selected(path):
     def mask(batch):
-        group = text_mask(batch, "group_path", lambda g: pc.equal(g, GROUP))
-        field = text_mask(batch, "field_name", lambda f: pc.match_substring_regex(
-            f, r"^KillData(?:\[[0-9]+\](?:\..*)?)?$"))
+        group = text_mask(batch, "group_path", pc.equal, GROUP)
+        field = text_mask(batch, "field_name", pc.match_substring_regex, r"^KillData(?:\[[0-9]+\](?:\..*)?)?$")
         return pc.and_(group, field)
     return iter_selected(path, None, mask, probe_columns=["group_path", "field_name"],
                          batch_size=16384)

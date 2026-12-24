@@ -209,7 +209,7 @@ def load_rust_records(path):
     wanted = pa.array([f"{func}.{param}" for func, params in vtypes.items() for param in params])
 
     def mask(batch):
-        return text_mask(batch, "field_name", lambda names: pc.is_in(names, value_set=wanted))
+        return text_mask(batch, "field_name", pc.is_in, wanted)
 
     # Only the compared parameter rows, in file order, become Python objects.
     records = []

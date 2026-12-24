@@ -56,12 +56,12 @@ def _source(export):
         return pc.or_kleene(command, pc.is_in(name, names))
 
     def mask(batch):
-        group = text_mask(batch, "group_path", lambda g: pc.equal(g, location.CNC))
+        group = text_mask(batch, "group_path", pc.equal, location.CNC)
         route = pc.and_(group, pc.is_in(batch.column("handle"), slots))
         keep = pc.or_kleene(route, text_mask(batch, "field_name", field))
         for g, n in ((gear.AMMO, gear.AMOUNT), (gear.MACHINE, gear.CURRENT)):
-            matches = text_mask(batch, "group_path", lambda values: pc.equal(values, g))
-            named = text_mask(batch, "field_name", lambda values: pc.equal(values, n))
+            matches = text_mask(batch, "group_path", pc.equal, g)
+            named = text_mask(batch, "field_name", pc.equal, n)
             keep = pc.or_kleene(keep, pc.and_(matches, named))
         return pc.or_kleene(keep, stream.damage_mask(batch))
 

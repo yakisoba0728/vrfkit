@@ -105,7 +105,7 @@ def selected_rows(path, columns):
     pattern = "^(?:" + "|".join(ROUTES) + r")\."
 
     def wanted(batch):
-        return text_mask(batch, "field_name", lambda names: pc.match_substring_regex(names, pattern))
+        return text_mask(batch, "field_name", pc.match_substring_regex, pattern)
 
     # These are wide projections. Checkpoint groups rarely contain a match.
     probe = ["field_name"] if "checkpoint_index" in columns else None

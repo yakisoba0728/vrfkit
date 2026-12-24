@@ -632,6 +632,11 @@ class ParquetHelperTests(TempDirTestCase):
                 actual = wire.text_mask(batch, "n", observed)
                 self.assertEqual(actual.to_pylist(), predicate(wire.text(batch, "n")).to_pylist())
                 self.assertEqual(calls, [3, 1] if column is names else [80])
+            for source in (batch, pa.Table.from_batches([batch.slice(0, 7), batch.slice(7)])):
+                for predicate, arg in ((wire.pc.equal, "beta"), (wire.pc.starts_with, "a"),
+                                       (wire.pc.is_in, pa.array(["alpha", None]))):
+                    actual = wire.text_mask(source, "n", predicate, arg)
+                    self.assertEqual(actual.to_pylist(), predicate(wire.text(source, "n"), arg).to_pylist())
 
     def test_selected_strings_use_local_dictionary_indices_even_after_slicing(self):
         for kind in (pa.string(), pa.large_string()):

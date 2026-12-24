@@ -52,7 +52,7 @@ def _source(export):
 
     def mask(batch):
         name = text_mask(batch, "field_name", field)
-        group = text_mask(batch, "group_path", lambda g: pc.is_in(g, parents))
+        group = text_mask(batch, "group_path", pc.is_in, parents)
         parent = pc.and_(group, pc.equal(batch.column("handle"), 2))
         return pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
 
@@ -163,7 +163,7 @@ class Combat:
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
         for i, row in iter_selected(export / "events.parquet", EVENTS,
-                                    lambda b: text_mask(b, "group", lambda group: pc.equal(group, "characterDeath"))):
+                                    lambda b: text_mask(b, "group", pc.equal, "characterDeath")):
             self.emit("death_events", self.events.add(i, row))
 
     def compare(self):

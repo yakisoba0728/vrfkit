@@ -113,7 +113,7 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
     last = {}
     for _ordinal, (t, c, g, group, checksum, bits, raw, text, _field) in iter_selected(
             export / "fields.parquet", [*FIELD_COLUMNS, "field_name"],
-            lambda batch: text_mask(batch, "field_name", lambda name: pc.equal(name, FIELD)), as_tuple=True):
+            lambda batch: text_mask(batch, "field_name", pc.equal, FIELD), as_tuple=True):
         rows += 1
         s = stats.setdefault(group, ClassStats())
         s.rows += 1

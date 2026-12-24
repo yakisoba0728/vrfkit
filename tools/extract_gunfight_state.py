@@ -143,9 +143,9 @@ _GROUPS = pa.array([AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP])
 
 def _mask(batch):
     # A null field name (an unnamed handle) must not turn a test null and drop the row.
-    is_owner = text_mask(batch, "field_name", lambda field: pc.equal(field, "Owner"))
+    is_owner = text_mask(batch, "field_name", pc.equal, "Owner")
     owner = pc.and_(pc.fill_null(is_owner, False), pc.is_null(batch.column("object_net_guid")))
-    groups = text_mask(batch, "group_path", lambda group: pc.is_in(group, value_set=_GROUPS))
+    groups = text_mask(batch, "group_path", pc.is_in, _GROUPS)
     return pc.or_(owner, groups)
 
 

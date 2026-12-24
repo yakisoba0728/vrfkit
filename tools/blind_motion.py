@@ -50,7 +50,7 @@ def _selected(export, entries):
     ids, requests = pa.array(sorted(actors), pa.uint32()), pa.array(sorted(keys), pa.uint64())
 
     def holds(batch):
-        name = text_mask(batch, "field_name", lambda field: pc.equal(field, controls.HELD))
+        name = text_mask(batch, "field_name", pc.equal, controls.HELD)
         crc = pc.equal(batch.column("compatible_checksum"), controls.CHECKSUM[controls.HELD])
         return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), pc.or_kleene(name, crc))
 

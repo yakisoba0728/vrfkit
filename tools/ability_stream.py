@@ -53,9 +53,9 @@ def _mask(routes, with_teams):
     def keep(batch):
         named = text_mask(batch, "field_name", lambda n: pc.or_kleene(
             pc.is_in(n, fields), pc.starts_with(n, ARRAY)))
-        direct = text_mask(batch, "group_path", lambda p: pc.is_in(p, groups))
+        direct = text_mask(batch, "group_path", pc.is_in, groups)
         # The cross product is a superset. _role checks the exact pair.
-        by_path = text_mask(batch, "group_path", lambda p: pc.is_in(p, routed))
+        by_path = text_mask(batch, "group_path", pc.is_in, routed)
         by_slot = pc.and_(by_path, pc.is_in(batch.column("handle"), slots))
         return pc.or_kleene(named, pc.or_(direct, by_slot))
 

@@ -119,7 +119,7 @@ def _route_positions(batch, unselected):
     """Resolve exact pairs only at field-name hits, preserving physical order."""
     pairs = batch.select(["group_path", "field_name"])
     named = pc.indices_nonzero(text_mask(
-        batch, "field_name", lambda names: pc.is_in(names, value_set=_ROUTE_NAMES)))
+        batch, "field_name", pc.is_in, _ROUTE_NAMES))
     if not len(named):
         return named
     candidates = pairs.take(named)

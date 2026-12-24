@@ -58,14 +58,14 @@ DAMAGE = pa.array(sorted(sections.NAMES))
 
 def _mask(batch, checkpoint):
     member = pc.or_(pc.is_in(batch.column("handle"), HANDLES),
-                    text_mask(batch, "field_name", lambda name: pc.is_in(name, NAMES)))
-    keep = pc.or_(text_mask(batch, "group_path", lambda group: pc.is_in(group, FIXED)),
-                  pc.and_(text_mask(batch, "group_path", lambda group: pc.is_in(group, ITEMS)),
+                    text_mask(batch, "field_name", pc.is_in, NAMES))
+    keep = pc.or_(text_mask(batch, "group_path", pc.is_in, FIXED),
+                  pc.and_(text_mask(batch, "group_path", pc.is_in, ITEMS),
                           member))
     if not checkpoint:
         keep = pc.or_(keep, pc.and_(
-            text_mask(batch, "group_path", lambda group: pc.equal(group, sections.CNC)),
-            text_mask(batch, "field_name", lambda name: pc.is_in(name, DAMAGE))))
+            text_mask(batch, "group_path", pc.equal, sections.CNC),
+            text_mask(batch, "field_name", pc.is_in, DAMAGE)))
     return keep
 
 

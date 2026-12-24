@@ -123,8 +123,8 @@ class Sources:
 
         def mask(batch):
             actor = pc.is_in(batch.column("actor_net_guid"), actors)
-            path = text_mask(batch, "group_path", lambda group: pc.is_in(group, paths))
-            name = text_mask(batch, "field_name", lambda field: pc.is_in(field, names))
+            path = text_mask(batch, "group_path", pc.is_in, paths)
+            name = text_mask(batch, "field_name", pc.is_in, names)
             slot = pc.is_in(batch.column("handle"), handles)
             return pc.and_kleene(actor, pc.or_kleene(name, pc.and_kleene(path, slot)))
 

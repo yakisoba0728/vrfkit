@@ -32,20 +32,20 @@ def _mask(objects, items=None):
 
     def select(batch):
         route = pc.or_kleene(
-            text_mask(batch, "group_path", lambda path: pc.is_in(path, groups)),
+            text_mask(batch, "group_path", pc.is_in, groups),
             pc.is_in(batch.column("object_net_guid"), guids))
         if items is None:
             return route
         handle = batch.column("handle")
         actor = pc.is_in(batch.column("actor_net_guid"), actors)
         owner = pc.or_kleene(
-            text_mask(batch, "field_name", lambda name: pc.equal(name, "Owner")),
+            text_mask(batch, "field_name", pc.equal, "Owner"),
             pc.equal(handle, REFERENCES["Owner"][0]))
         score = pc.and_kleene(
-            text_mask(batch, "group_path", lambda path: pc.equal(path, SCORES)),
+            text_mask(batch, "group_path", pc.equal, SCORES),
             pc.equal(handle, COUNTERS[KILLS][0]))
         counters = pc.or_kleene(
-            text_mask(batch, "field_name", lambda name: pc.equal(name, KILLS)), score)
+            text_mask(batch, "field_name", pc.equal, KILLS), score)
         return pc.or_kleene(route, pc.or_kleene(counters, pc.and_kleene(actor, owner)))
 
     return select

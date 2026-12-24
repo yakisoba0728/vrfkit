@@ -38,8 +38,8 @@ COUNTERS = (
 def _mask(batch):
     primary = text_mask(batch, "field_name",
                         lambda name: pc.or_(pc.equal(name, gas.UNRESOLVED), pc.equal(name, gas.TAIL)))
-    child = pc.and_(text_mask(batch, "field_name", lambda name: pc.equal(name, CHILD)),
-                    text_mask(batch, "group_path", lambda group: pc.equal(group, gas.BARE)))
+    child = pc.and_(text_mask(batch, "field_name", pc.equal, CHILD),
+                    text_mask(batch, "group_path", pc.equal, gas.BARE))
     return pc.or_kleene(primary, child)
 
 

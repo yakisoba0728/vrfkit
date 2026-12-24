@@ -49,10 +49,10 @@ def _groups(export, roster):
     pattern = "^(" + "|".join(FUNCTIONS) + r")(\.|$)"
 
     def mask(batch):
-        group = text_mask(batch, "group_path", lambda value: pc.equal(value, health.CNC))
+        group = text_mask(batch, "group_path", pc.equal, health.CNC)
         route = pc.and_(group, pc.is_in(batch.column("handle"), slots))
         return pc.or_kleene(route, text_mask(batch, "field_name",
-                                             lambda name: pc.match_substring_regex(name, pattern)))
+                                             pc.match_substring_regex, pattern))
 
     yield from split_calls(iter_selected(export / "fields.parquet", FIELDS, mask), HEADS)
 
@@ -66,9 +66,9 @@ def _history(export, reader):
     times = pa.array(sorted({t for _, t in reader.calls if t is not None}), pa.uint32())
 
     def mask(batch):
-        refs = pc.and_(text_mask(batch, "field_name", lambda name: pc.is_in(name, names)),
+        refs = pc.and_(text_mask(batch, "field_name", pc.is_in, names),
                        pc.is_in(batch.column("actor_net_guid"), actors))
-        clocks = pc.and_(text_mask(batch, "field_name", lambda name: pc.equal(name, TIME)),
+        clocks = pc.and_(text_mask(batch, "field_name", pc.equal, TIME),
                          pc.is_in(batch.column("time_ms"), times))
         return pc.or_kleene(refs, clocks)
 
