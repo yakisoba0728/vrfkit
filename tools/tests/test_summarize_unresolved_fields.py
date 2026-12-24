@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -29,12 +30,13 @@ def field(group: str, name: str | None, checksum: int | None, bits: int, raw: by
 
 
 class RawPriorityTests(TempDirTestCase):
-    def write_export(self, directory: Path, rows: list[dict], checkpoint: list[dict] | None = None, build: str = "13.05") -> None:
+    def write_export(self, directory: Path, rows: list[dict], checkpoint: list[dict] | None = None,
+                     build: str = "13.05", schema: pa.Schema = SCHEMA) -> None:
         directory.mkdir()
         (directory / "manifest.json").write_text(json.dumps({"replay_build": build}), encoding="utf-8")
-        pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), directory / "fields.parquet")
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), directory / "fields.parquet")
         if checkpoint is not None:
-            pq.write_table(pa.Table.from_pylist(checkpoint, schema=SCHEMA), directory / "checkpoint_fields.parquet")
+            pq.write_table(pa.Table.from_pylist(checkpoint, schema=schema), directory / "checkpoint_fields.parquet")
 
     def test_only_all_null_values_are_untyped_and_keys_keep_width_checksum_and_nulls(self):
         rows = [
@@ -175,3 +177,66 @@ class RawPriorityTests(TempDirTestCase):
         self.assertEqual(report["top_preserved_raw"][0]["field_name"], "preserved")
         missing = next(item for item in catalog if item["field_name"] == "missing")
         self.assertEqual((missing["preserved_raw_bit_sum"], missing["missing_declared_bit_sum"]), (0, 8))
+
+    def test_typed_only_batches_keep_counts_without_catalog_rows(self):
+        rows = [field("/A", "typed", 7, 8, b"\x01", value_i64=0),
+                field("/A", "typed", 7, 8, b"\x02", value_str="")]
+        td = self.tmp()
+        root = td / "one"
+        self.write_export(root, rows)
+        with mock.patch.object(priority, "BATCH_SIZE", 1):
+            report, catalog = priority.summarize([root])
+        totals = report["tables"]["fields"]
+        self.assertEqual((totals["physical_rows"], totals["typed_rows"], totals["untyped_rows"]), (2, 2, 0))
+        detail = report["provenance"][0]["tables"]["fields"]["counts"]
+        self.assertEqual(detail, {name: totals[name] for name in priority.TOTALS})
+        self.assertEqual(catalog, [])
+
+    def test_null_bit_count_on_a_typed_row_is_still_an_error(self):
+        schema = SCHEMA.set(3, pa.field("bit_count", pa.uint32()))
+        td = self.tmp()
+        root = td / "one"
+        self.write_export(root, [field("/A", "typed", None, None, b"\x01", value_i64=1)], schema=schema)
+        report, _catalog = priority.summarize([root])
+        self.assertFalse(report["complete"])
+        self.assertIn("bit_count contains null values", report["errors"][0]["error"])
+
+    def test_batch_boundaries_do_not_change_grouping_order_or_impacted_files(self):
+        rows = [
+            field("/B", "b", 2, 8, b"\x01"), field("/A", "a", 1, 8, b"\x01"),
+            field("/A", "a", 1, 8, b"\x02"), field("/B", "b", 2, 8, b"\x03"),
+            field("/A", None, None, 8, None), field("/A", "", 0, 0, b""),
+        ]
+        td = self.tmp()
+        self.write_export(td / "one", rows)
+        self.write_export(td / "two", rows)
+        exports = priority.discover([td])
+        with mock.patch.object(priority, "BATCH_SIZE", len(rows)):
+            expected = priority.summarize(exports)
+        with mock.patch.object(priority, "BATCH_SIZE", 2):
+            actual = priority.summarize(exports)
+        self.assertEqual(actual, expected)
+        report, catalog = actual
+        self.assertEqual([(entry["group_path"], entry["field_name"]) for entry in catalog],
+                         [("/A", "a"), ("/B", "b"), ("/A", ""), ("/A", None)])
+        for entry in catalog:
+            self.assertEqual(entry["impacted_file_count"], 2)
+            self.assertEqual([Path(item).name for item in entry["impacted_export_ids"]], ["one", "two"])
+        self.assertEqual(report["tables"]["fields"]["untyped_rows"], 12)
+
+    def test_dictionary_encoded_and_nullable_columns_match_plain_columns(self):
+        dictionary = pa.dictionary(pa.int32(), pa.string())
+        schema = (SCHEMA.set(0, pa.field("group_path", dictionary))
+                  .set(1, pa.field("field_name", dictionary)).set(8, pa.field("value_str", dictionary)))
+        rows = [field("/A", "raw", 7, 8, b"\x01"), field("/A", None, None, 3, b"\x05"),
+                field("/B", "typed", 7, 8, b"\x01", value_str="x")]
+        td = self.tmp()
+        self.write_export(td / "plain", rows)
+        self.write_export(td / "dict", rows, schema=schema)
+        plain_report, plain_catalog = priority.summarize([td / "plain"])
+        dict_report, dict_catalog = priority.summarize([td / "dict"])
+        self.assertEqual(dict_report["tables"], plain_report["tables"])
+        self.assertEqual(
+            [{key: value for key, value in entry.items() if key != "impacted_export_ids"} for entry in dict_catalog],
+            [{key: value for key, value in entry.items() if key != "impacted_export_ids"} for entry in plain_catalog])
+        self.assertEqual(dict_report["tables"]["fields"]["typed_rows"], 1)
