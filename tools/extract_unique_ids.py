@@ -33,14 +33,13 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli, strict_json_loads
-from wire_bits import InputError, iter_selected, text
+from wire_bits import InputError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
 WINDOW_BITS = 408
 UNIQUE_ID_FIELD = "UniqueId"
 SUBJECT_SUFFIX = "SubjectUniqueId"
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", "value_str"]
+_COLUMNS = ["group_path", "field_name", "bit_count", "raw_bits", "value_str"]
 COUNT_KEYS = (
     "rows",
     "main rows",
@@ -180,11 +179,11 @@ def _sorted_counts(counter: Counter, *, int_key: bool = False) -> dict:
 
 
 def _mask(batch):
-    field = text(batch, "field_name")
-    return pc.or_(
-        pc.fill_null(pc.equal(field, UNIQUE_ID_FIELD), False),
-        pc.fill_null(pc.ends_with(field, SUBJECT_SUFFIX), False),
-    )
+    def unique_id(field):
+        matches = pc.or_(pc.equal(field, UNIQUE_ID_FIELD), pc.ends_with(field, SUBJECT_SUFFIX))
+        return pc.fill_null(matches, False)
+
+    return text_mask(batch, "field_name", unique_id)
 
 
 def _load_manifest(export: Path) -> dict:
@@ -247,7 +246,7 @@ def build(export: Path) -> dict:
 
     def process_table(path: Path, scope: str) -> None:
         try:
-            rows = iter_selected(path, _COLUMNS, _mask)
+            rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
             for _, row in rows:
                 counts["rows"] += 1
                 counts[f"{scope} rows"] += 1
