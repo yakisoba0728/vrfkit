@@ -564,3 +564,19 @@ def load_manifest(export: Path) -> dict:
     if not isinstance(manifest, dict):
         raise ValueError("manifest.json must contain a JSON object")
     return manifest
+
+
+def iter_json_objects(path: Path, contains: str = ""):
+    """Read strict UTF-8 NDJSON, skipping unrelated lines before parsing.
+
+    The C# reference may start with a UTF-8 BOM. A substring is only
+    a prefilter. The caller checks the event type and payload it consumes.
+    """
+    with path.open(encoding="utf-8-sig") as source:
+        for i, line in enumerate(source, 1):
+            if contains not in line or not line.strip():
+                continue
+            obj = strict_json_loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError(f"expected a JSON object on line {i}")
+            yield obj
