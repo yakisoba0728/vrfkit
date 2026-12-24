@@ -187,7 +187,10 @@ def _export_one(
     exe: Path, replay: Path, with_checkpoints: bool = False,
 ) -> tuple[dict[str, int] | None, str]:
     """Export one replay to a scratch dir and return its counters."""
-    out = Path(tempfile.mkdtemp(prefix="vrfkit-decode-"))
+    try:
+        out = Path(tempfile.mkdtemp(prefix="vrfkit-decode-"))
+    except OSError as exc:
+        return None, f"could not create temporary directory: {exc}"
     try:
         code, text = sc.vrfkit(exe, "export", replay, out, with_checkpoints, timeout=600)
         return read_counters(text, code, require_checkpoints=with_checkpoints)
@@ -215,7 +218,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--redact-identifiers", action="store_true",
                     help="replace corpus paths and replay filenames in output "
                          "with private, run-local labels")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
+    if args.limit < 0:
+        ap.error("--limit must be non-negative")
+    return args
 
 
 def main() -> int:

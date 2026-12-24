@@ -3,6 +3,7 @@ an export that failed, decoded nothing, or printed a line the gate never read.
 The summary patterns themselves are test_summary_counters.py's.
 """
 import contextlib
+import io
 import re
 import subprocess
 import sys
@@ -239,6 +240,18 @@ class ArgParsingTests(unittest.TestCase):
                 self.assertFalse(getattr(plain, flag))
                 given = guard.parse_args(["vrfkit.exe", "corpus", "--" + flag.replace("_", "-")])
                 self.assertTrue(getattr(given, flag))
+
+    def test_invalid_jobs_and_negative_limit_are_parser_errors(self):
+        for flag, value in (("--jobs", "0"), ("--jobs", "-1"), ("--limit", "-1")):
+            with self.subTest(flag=flag, value=value):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    guard.parse_args(["vrfkit.exe", "corpus", flag, value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(flag, err.getvalue())
+
+    def test_limit_zero_is_allowed(self):
+        self.assertEqual(guard.parse_args(["vrfkit.exe", "corpus", "--limit", "0"]).limit, 0)
 
 
 class FailureTests(unittest.TestCase):
@@ -582,6 +595,22 @@ class MainWiringTests(TempDirTestCase):
         self.assertIn("replay-0001: could not start process", output)
         self.assertNotIn(secret, output)
         self.assertNotIn("session-identifier", output)
+
+    def test_a_mkdtemp_oserror_is_a_per_replay_error_and_redacts_its_path(self):
+        secret = "/private/player/session-identifier.vrf"
+        with mock.patch.object(guard.tempfile, "mkdtemp",
+                               side_effect=OSError(13, "Permission denied", secret)):
+            code, output = self.run_main("a.vrf", extra_args=["--redact-identifiers"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("replay-0001: could not create temporary directory", output)
+        self.assertNotIn(secret, output)
+        self.assertNotIn("session-identifier", output)
+
+    def test_limit_zero_keeps_every_discovered_replay(self):
+        code, output = self.run_main("a.vrf", extra_args=["--limit", "0"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("exporting 1 replays", output)
+        self.assertNotIn("limited to", output)
 
     def test_a_timeout_is_reported_as_a_timeout_not_a_spawn_error(self):
         with mock.patch.object(guard.sc, "vrfkit",
