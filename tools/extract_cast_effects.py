@@ -6,19 +6,17 @@ main-stream observations. Neither player IDs nor cast credit are assigned.
 """
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import closing
 import json
 from pathlib import Path
 import re
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
 import extract_ability_stats as stats
@@ -267,18 +265,10 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"cast-effects: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"]))
+    return run_report_cli(
+        __doc__, extract, "cast-effects",
+        summaries=("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

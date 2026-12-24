@@ -6,17 +6,13 @@ does not establish who could hear it or that a player controlled its source.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from itertools import groupby
-import json
 from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 import extract_input_actions as actions
 from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
@@ -191,18 +187,10 @@ def extract(export: Path, out: Path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, KeyError, ValueError, TypeError, pa.ArrowException) as error:
-        print(f"movement effects: {error}", file=sys.stderr)
-        return 1
-    for name in ("counts", "kinds", "emitters", "rejection_reasons"):
-        print(json.dumps(receipt[name], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"]))
+    return run_report_cli(
+        __doc__, extract, "movement effects", argv,
+        summaries=("counts", "kinds", "emitters", "rejection_reasons"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

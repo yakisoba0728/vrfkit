@@ -7,16 +7,12 @@ explicit deletions, with no extrapolation to ability casts or player credit.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
-import json
 from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
@@ -318,18 +314,10 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"gameplay-effects: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "routes", "rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"]))
+    return run_report_cli(
+        __doc__, extract, "gameplay-effects",
+        summaries=("counts", "routes", "rejection_reasons"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

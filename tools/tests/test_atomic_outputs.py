@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 
@@ -540,6 +541,20 @@ class ReportTests(TempDirTestCase):
         code, out, err = run_cli(cli, *args)
         self.assertEqual((code, out, err), (1, "", "sample input or output failed (ValueError)\n"))
         run.assert_called_with(Path("from"), Path("to"), with_checkpoints=False)
+
+    def test_report_cli_failure_callback_orders_summaries_and_stderr_diagnostic(self):
+        def failure(receipt):
+            print(json.dumps(receipt["join_rejections"], sort_keys=True), file=sys.stderr)
+            return receipt["counts"]["rejected"]
+
+        receipt = {"counts": {"rejected": 1}, "join_rejections": {"bad": 2}, "functions": {"z": 0}}
+        run = mock.Mock(return_value=receipt)
+        code, out, err = run_cli(
+            lambda argv: atomic_io.run_report_cli(
+                "", run, "sample", argv, summaries=("functions", "counts"), failure=failure),
+            "--export-dir", "from", "--out-dir", "to")
+        self.assertEqual((code, out, err),
+                         (1, '{"z": 0}\n{"rejected": 1}\n', '{"bad": 2}\n'))
 
 
 class JsonStreamingTests(TempDirTestCase):

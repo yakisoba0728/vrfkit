@@ -5,16 +5,11 @@ Patch links require explicit actor references. See docs/CELLULAR_PATCHES.md.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
 from contextlib import closing
-import json
 from pathlib import Path
-import sys
 
-import pyarrow as pa
-
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from cellular_activity import Activity
 import cellular_footsteps as steps
 import cellular_grid as grid
@@ -161,18 +156,10 @@ def extract(export: Path, out: Path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"cellular-patches: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "node_states", "rejection_reasons", "effect_rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"] or receipt["counts"]["effect_rejections"]))
+    return run_report_cli(
+        __doc__, extract, "cellular-patches", argv,
+        summaries=("counts", "node_states", "rejection_reasons", "effect_rejection_reasons"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"] or r["counts"]["effect_rejections"])
 
 
 if __name__ == "__main__":

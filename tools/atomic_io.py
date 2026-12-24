@@ -426,11 +426,13 @@ def report_hashes(stage: Path, sources) -> dict:
 
 
 def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
-                   checkpoint_help=None, summaries=("counts", "rejection_reasons")) -> int:
-    """Run a report whose rejection tally determines its exit code.
+                   checkpoint_help=None, summaries=("counts", "rejection_reasons"),
+                   error_detail=False, failure=None) -> int:
+    """Print the requested receipt summaries and report any rejections.
 
-    Print only the exception type on failure. The exception text can contain
-    private replay paths or raw values.
+    By default only the exception type is public. The message may contain
+    private replay paths or raw values. A custom failure check can print
+    additional diagnostics after the summaries and returns a rejection tally.
     """
     import pyarrow as pa
 
@@ -444,11 +446,15 @@ def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
     try:
         receipt = extract(args.export_dir, args.out_dir, **options)
     except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
-        print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
+        if error_detail:
+            print(f"{label}: {error}", file=sys.stderr)
+        else:
+            print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
         return 1
     for key in summaries:
         print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"]))
+    rejected = failure(receipt) if failure is not None else receipt["rejection_reasons"]
+    return int(bool(rejected))
 
 
 @contextmanager

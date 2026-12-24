@@ -7,18 +7,15 @@ See docs/RECOVERED_RPCS.md for tested groups and limits.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 from itertools import groupby
-import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
@@ -244,18 +241,8 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"recovered-rpcs: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "functions", "rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "recovered-rpcs",
+                          summaries=("counts", "functions", "rejection_reasons"), error_detail=True)
 
 
 if __name__ == "__main__":

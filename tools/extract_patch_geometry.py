@@ -6,7 +6,6 @@ See docs/GROUND_VOLUMES.md for the scope of the comparisons.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 import json
@@ -16,7 +15,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from effect_links import witness
 import extract_ground_volumes as ground
 from extract_patch_effects import volumes
@@ -188,21 +187,15 @@ def extract(export: Path, out: Path):
     return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-geometry-")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
-        print(f"patch-geometry: {exc}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
+def report_failures(receipt):
     if receipt["counts"]["rejected"]:
         print(json.dumps([receipt["rejection_reasons"], receipt["ground_rejection_reasons"]]), file=sys.stderr)
-        return 1
-    return 0
+    return receipt["counts"]["rejected"]
+
+
+def main():
+    return run_report_cli(__doc__, extract, "patch-geometry", summaries=("counts",),
+                          error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

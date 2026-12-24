@@ -8,17 +8,14 @@ credit. See docs/INPUT_EVENTS.md for the measured scope.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict, namedtuple
 from contextlib import closing
-import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
@@ -307,18 +304,10 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"input-actions: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "tags", "release_counts", "rejection_reasons", "association_errors"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"] or receipt["association_errors"]))
+    return run_report_cli(
+        __doc__, extract, "input-actions",
+        summaries=("counts", "tags", "release_counts", "rejection_reasons", "association_errors"),
+        error_detail=True, failure=lambda r: r["rejection_reasons"] or r["association_errors"])
 
 
 if __name__ == "__main__":

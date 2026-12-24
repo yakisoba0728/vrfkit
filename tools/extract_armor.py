@@ -5,12 +5,8 @@ rejection. Checkpoints never extend the main stream's history.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
-import json
-from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -18,7 +14,7 @@ import pyarrow.compute as pc
 from armor_history import History
 import armor_sections as sections
 import armor_wire as wire
-from atomic_io import load_manifest, ndjson_files, report_hashes, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, report_hashes, run_report_cli, staged_output, write_line
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
 from extract_section_observations import CP_FIELDS, FIELDS
@@ -228,18 +224,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        print(f"armor: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "armor", argv, error_detail=True)
 
 
 if __name__ == "__main__":

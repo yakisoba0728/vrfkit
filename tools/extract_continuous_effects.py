@@ -6,17 +6,14 @@ Checkpoint snapshots do not contribute to these main-stream lifetimes.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
 from contextlib import closing
-import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
@@ -121,18 +118,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        result = extract(args.export_dir, args.out_dir)
-    except (OSError, KeyError, ValueError, TypeError, pa.ArrowException) as error:
-        print(f"continuous effects: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(result[key], sort_keys=True))
-    return int(bool(result["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "continuous effects", argv, error_detail=True)
 
 
 if __name__ == "__main__":
