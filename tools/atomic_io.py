@@ -455,4 +455,7 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
             raise error(constant)
         return value
 
-    return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite)
+    try:
+        return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite)
+    except RecursionError as exc:
+        raise error("JSON nesting is too deep") from exc

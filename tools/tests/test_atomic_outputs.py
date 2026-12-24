@@ -380,6 +380,15 @@ class JsonStreamingTests(TempDirTestCase):
 
 
 class StrictJsonTests(unittest.TestCase):
+    def test_excessive_json_nesting_is_an_input_error(self):
+        class InvalidDocument(ValueError):
+            pass
+
+        # The actual nesting limit varies by interpreter and available stack.
+        with mock.patch.object(json, "loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(InvalidDocument, "nesting"):
+                atomic_io.strict_json_loads("[]", InvalidDocument)
+
     def test_finite_syntax_cannot_smuggle_an_infinity_through_the_decoder(self):
         class Overflow(ValueError):
             pass
