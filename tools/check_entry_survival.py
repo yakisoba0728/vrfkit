@@ -132,7 +132,7 @@ class InputError(ValueError):
 
 def normalize_type(text: str) -> str:
     """One spelling for a `FieldType` expression, whatever rustfmt did to it."""
-    return re.sub(r"\s+", "", text).replace(",}", "}")
+    return "".join(text.split()).replace(",}", "}")
 
 
 OBJECT_NET_GUID = normalize_type("FieldType::ObjectNetGuid")

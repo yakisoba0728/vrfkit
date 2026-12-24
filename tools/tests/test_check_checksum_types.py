@@ -213,6 +213,17 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(cct.canonical_type(multi),
                          "RepMovement { rotation: ByteComponents, location: RoundWholeNumber }")
 
+    def test_field_type_fast_path_keeps_ascii_and_unicode_semantics(self):
+        self.assertEqual(cct.parse_field_type("  FieldType::Float \n"), ("Float", {}))
+        self.assertEqual(cct.parse_field_type("Float"), ("Float", {}))
+        self.assertEqual(cct.parse_field_type("FieldType::Café"), ("Café", {}))
+        for text in ("FieldType::\u1885", "FieldType::\u1886", "FieldType::\u2118",
+                     "FieldType::\u212e", "FieldType::Float}", "FieldType:: Float",
+                     "float_type()", ""):
+            with self.subTest(text=text), self.assertRaisesRegex(
+                    ValueError, "unparsable FieldType"):
+                cct.parse_field_type(text)
+
     def test_every_field_type_variant_is_classified(self):
         """A new FieldType must be given a C++ spelling (or a reason) before
         this check can be trusted with it; main() refuses to run otherwise."""

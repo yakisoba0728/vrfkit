@@ -370,6 +370,15 @@ class ResolutionTests(unittest.TestCase):
 
 
 class ParseTests(unittest.TestCase):
+    def test_normalize_type_strips_ascii_and_unicode_whitespace(self):
+        self.assertEqual(guard.normalize_type("FieldType::Float"), "FieldType::Float")
+        self.assertEqual(guard.normalize_type("FieldType::Vector { scale: 1, }"),
+                         "FieldType::Vector{scale:1}")
+        self.assertEqual(guard.normalize_type("FieldType::Vector\u00a0{ scale: 1 }"),
+                         "FieldType::Vector{scale:1}")
+        self.assertEqual(guard.normalize_type("Field\u00a0Type"), "FieldType")
+        self.assertEqual(guard.normalize_type("FieldType::Float\x1f"), "FieldType::Float")
+
     def test_the_real_tables_parse_completely(self):
         cat = guard.load_catalog(guard.Sources.from_repo())
         kinds = cat.by_kind()

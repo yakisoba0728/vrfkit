@@ -49,6 +49,12 @@ class UnescapeTests(unittest.TestCase):
     def test_plain_text_is_unchanged(self):
         self.assertEqual(mirror.unescape("/Game/Plain.Plain_C"), "/Game/Plain.Plain_C")
 
+    def test_escape_replacement_order_and_malformed_backslash(self):
+        # `\"` is replaced before `\\`, so `\\"` becomes `\"`, not `"`.
+        self.assertEqual(mirror.unescape('\\\\"'), '\\"')
+        self.assertEqual(mirror.unescape("a\\"), "a\\")
+        self.assertEqual(mirror.unescape("a\\\n  b"), "ab")
+
 
 class ArrayBodyTests(unittest.TestCase):
     HEADER = r"static T: \[X; (\d+)\] = \["
@@ -86,6 +92,36 @@ class TableParserTests(unittest.TestCase):
         self.assertEqual(mirror.overlay_entries(OVERLAY), [
             ("/Game/A.A_C", "Health", "FieldType::Float"),
             ("/Game/A.A_C", "Pos", "FieldType::Vector { scale: 100 }")])
+
+    def test_overlay_entries_keep_source_order_with_escapes_and_unicode(self):
+        src = '''
+pub static OVERLAY_TABLE: [OverlayEntry; 3] = [
+    OverlayEntry {
+        group_path: "/Game/Café.A_C",
+        field_name: "First\\"Quote",
+        field_type: FieldType::Float,
+    },
+    OverlayEntry {
+        group_path: "/Game/A.A_C",
+        field_name: "Zweite\\\\Pfad",
+        field_type: FieldType::Bool,
+    },
+    OverlayEntry {
+        group_path: "/Game/A.A_C",
+        field_name: "Third",
+        field_type: FieldType::Vector { scale: 1 },
+    },
+];
+'''
+        self.assertEqual(mirror.overlay_entries(src), [
+            ("/Game/Café.A_C", 'First"Quote', "FieldType::Float"),
+            ("/Game/A.A_C", "Zweite\\Pfad", "FieldType::Bool"),
+            ("/Game/A.A_C", "Third", "FieldType::Vector { scale: 1 }")])
+
+    def test_an_unterminated_string_is_refused_by_the_literal_count(self):
+        broken = OVERLAY.replace('"Health"', '"Health')
+        with self.assertRaisesRegex(mirror.ParseError, "OVERLAY_TABLE"):
+            mirror.overlay_entries(broken)
 
     def test_overlay_entry_with_an_unparseable_type_is_refused(self):
         broken = OVERLAY.replace("FieldType::Float", "float_type()")

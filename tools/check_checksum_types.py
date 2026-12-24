@@ -255,10 +255,17 @@ def spelling_universe(objects=()) -> tuple:
     return tuple(dict.fromkeys(spellings))
 
 
+_FIELD_TYPE_RE = re.compile(r"(?:FieldType::)?(\w+)(?:\s*\{(.*)\})?")
+
+
 def parse_field_type(text: str) -> tuple[str, dict]:
     """`FieldType::X { k: v, .. }` (any whitespace) -> `("X", {k: v})`."""
+    if "{" not in text:
+        variant = text.strip().removeprefix("FieldType::")
+        if variant.isascii() and variant.isidentifier():
+            return variant, {}
     text = " ".join(text.split())
-    m = re.fullmatch(r"(?:FieldType::)?(\w+)(?:\s*\{(.*)\})?", text)
+    m = _FIELD_TYPE_RE.fullmatch(text)
     if not m:
         raise ValueError(f"unparsable FieldType: {text!r}")
     params = {}

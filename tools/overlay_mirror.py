@@ -13,8 +13,35 @@ import re
 
 #: A Rust string literal's body. `\\.` also takes a backslash-newline
 #: continuation, which `unescape` then removes.
-STR = r'"((?:[^"\\]|\\.)*)"'
+STR = r'"([^"\\]*(?:\\.[^"\\]*)*)"'
 FIELD_TYPE = r"(FieldType::\w+(?:\s*\{[^}]*\})?)"
+
+_CONTINUATION = re.compile(r"\\\r?\n\s*")
+_STR_DOTALL = re.compile(STR, re.S)
+_STR_PLAIN = re.compile(STR)
+_OVERLAY_HEADER = re.compile(
+    r"pub static OVERLAY_TABLE: \[OverlayEntry; (\d+)\] = \[")
+_HANDLE_HEADER = re.compile(
+    r"pub static OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\] = \[")
+_SCOPED_HEADER = re.compile(
+    r"static SCOPED_TYPES: \[\(&str, &str, u32, FieldType\); (\d+)\] = \[")
+_CHECKSUM_HEADER = re.compile(
+    r"pub static CHECKSUM_TYPES: \[\(u32, FieldType\); (\d+)\] = \[")
+_OVERLAY_PATTERN = re.compile(
+    r"OverlayEntry \{\s*group_path: " + STR + r",\s*field_name: " + STR
+    + r",\s*field_type: " + FIELD_TYPE + r",?\s*\}", re.S)
+_HANDLE_PATTERN = re.compile(
+    r"OverlayHandleEntry \{\s*group_path: " + STR + r",\s*handle: (\d+),\s*"
+    r"field_name: " + STR + r",?\s*\}", re.S)
+_SCOPED_PATTERN = re.compile(
+    r"\(\s*" + STR + r",\s*" + STR + r",\s*(\d+),\s*" + FIELD_TYPE
+    + r",?\s*\)", re.S)
+_CHECKSUM_PATTERN = re.compile(
+    r"\(\s*(\d+),\s*" + FIELD_TYPE + r",?\s*\)", re.S)
+_PAIR_PATTERN = re.compile(
+    r"\(\s*" + STR + r",\s*" + STR + r",?\s*\)", re.S)
+_ENGINE_PATTERN = re.compile(
+    r"const ENGINE_OBJECT_REFS: \[&str; (\d+)\] = \[([^\]]*)\];")
 
 
 class ParseError(ValueError):
@@ -27,11 +54,13 @@ def unescape(raw: str) -> str:
     A backslash before a newline drops the newline and the next line's leading
     whitespace -- `GROUP_ALIASES` splits its paths that way.
     """
-    raw = re.sub(r"\\\r?\n\s*", "", raw)
+    if "\\" not in raw:
+        return raw
+    raw = _CONTINUATION.sub("", raw)
     return raw.replace('\\"', '"').replace("\\\\", "\\")
 
 
-def array_body(src: str, header: str, what: str) -> tuple[int, str]:
+def array_body(src: str, header: str | re.Pattern, what: str) -> tuple[int, str]:
     """`(declared length, body)` of a `[T; N] = [ ... ];` array literal,
     rustfmt's one-line `= [];` included."""
     m = re.search(header, src)
@@ -62,12 +91,9 @@ def _unique(what: str, keys) -> None:
 
 def overlay_entries(src: str) -> list[tuple[str, str, str]]:
     """`(group, field name, FieldType text)` for every `OVERLAY_TABLE` entry."""
-    declared, body = array_body(
-        src, r"pub static OVERLAY_TABLE: \[OverlayEntry; (\d+)\] = \[", "OVERLAY_TABLE")
-    pattern = re.compile(
-        r"OverlayEntry \{\s*group_path: " + STR + r",\s*field_name: " + STR
-        + r",\s*field_type: " + FIELD_TYPE + r",?\s*\}", re.S)
-    entries = [(unescape(g), unescape(n), t) for g, n, t in pattern.findall(body)]
+    declared, body = array_body(src, _OVERLAY_HEADER, "OVERLAY_TABLE")
+    entries = [(unescape(g), unescape(n), t)
+               for g, n, t in _OVERLAY_PATTERN.findall(body)]
     check_count("OVERLAY_TABLE", declared, body.count("OverlayEntry {"), len(entries))
     _unique("OVERLAY_TABLE", ((g, n) for g, n, _ in entries))
     return entries
@@ -75,13 +101,9 @@ def overlay_entries(src: str) -> list[tuple[str, str, str]]:
 
 def handle_entries(src: str) -> list[tuple[str, int, str]]:
     """`(group, handle, field name)` for every `OVERLAY_HANDLE_TABLE` entry."""
-    declared, body = array_body(
-        src, r"pub static OVERLAY_HANDLE_TABLE: \[OverlayHandleEntry; (\d+)\] = \[",
-        "OVERLAY_HANDLE_TABLE")
-    pattern = re.compile(
-        r"OverlayHandleEntry \{\s*group_path: " + STR + r",\s*handle: (\d+),\s*"
-        r"field_name: " + STR + r",?\s*\}", re.S)
-    entries = [(unescape(g), int(h), unescape(n)) for g, h, n in pattern.findall(body)]
+    declared, body = array_body(src, _HANDLE_HEADER, "OVERLAY_HANDLE_TABLE")
+    entries = [(unescape(g), int(h), unescape(n))
+               for g, h, n in _HANDLE_PATTERN.findall(body)]
     check_count("OVERLAY_HANDLE_TABLE", declared, body.count("OverlayHandleEntry {"),
                 len(entries))
     _unique("OVERLAY_HANDLE_TABLE", ((g, h) for g, h, _ in entries))
@@ -90,12 +112,9 @@ def handle_entries(src: str) -> list[tuple[str, int, str]]:
 
 def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
     """`(field name, group, checksum, FieldType text)` for every `SCOPED_TYPES` entry."""
-    declared, body = array_body(
-        src, r"static SCOPED_TYPES: \[\(&str, &str, u32, FieldType\); (\d+)\] = \[",
-        "SCOPED_TYPES")
-    pattern = re.compile(
-        r"\(\s*" + STR + r",\s*" + STR + r",\s*(\d+),\s*" + FIELD_TYPE + r",?\s*\)", re.S)
-    entries = [(unescape(n), unescape(g), int(c), t) for n, g, c, t in pattern.findall(body)]
+    declared, body = array_body(src, _SCOPED_HEADER, "SCOPED_TYPES")
+    entries = [(unescape(n), unescape(g), int(c), t)
+               for n, g, c, t in _SCOPED_PATTERN.findall(body)]
     check_count("SCOPED_TYPES", declared, body.count("FieldType::"), len(entries))
     _unique("SCOPED_TYPES", (e[:3] for e in entries))
     return entries
@@ -103,11 +122,8 @@ def scoped_entries(src: str) -> list[tuple[str, str, int, str]]:
 
 def checksum_entries(src: str) -> list[tuple[int, str]]:
     """`(checksum, FieldType text)` for every `CHECKSUM_TYPES` entry."""
-    declared, body = array_body(
-        src, r"pub static CHECKSUM_TYPES: \[\(u32, FieldType\); (\d+)\] = \[",
-        "CHECKSUM_TYPES")
-    pattern = re.compile(r"\(\s*(\d+),\s*" + FIELD_TYPE + r",?\s*\)", re.S)
-    entries = [(int(c), t) for c, t in pattern.findall(body)]
+    declared, body = array_body(src, _CHECKSUM_HEADER, "CHECKSUM_TYPES")
+    entries = [(int(c), t) for c, t in _CHECKSUM_PATTERN.findall(body)]
     check_count("CHECKSUM_TYPES", declared, body.count("FieldType::"), len(entries))
     _unique("CHECKSUM_TYPES", (c for c, _ in entries))
     return entries
@@ -125,9 +141,8 @@ def group_aliases(src: str) -> list[tuple[str, str]]:
         raise ParseError("GROUP_ALIASES: array end not found")
     body = src[start:end]
     body = body[body.index("= &[") + 4:]
-    pairs = [(unescape(a), unescape(b)) for a, b in re.findall(
-        r"\(\s*" + STR + r",\s*" + STR + r",?\s*\)", body, re.S)]
-    literals = len(re.findall(STR, body, re.S))
+    pairs = [(unescape(a), unescape(b)) for a, b in _PAIR_PATTERN.findall(body)]
+    literals = len(_STR_DOTALL.findall(body))
     check_count("GROUP_ALIASES", len(pairs), literals // 2 if literals % 2 == 0 else -1,
                 len(pairs))
     if not pairs:
@@ -138,10 +153,10 @@ def group_aliases(src: str) -> list[tuple[str, str]]:
 
 def engine_object_refs(src: str) -> list[str]:
     """The field names `ENGINE_OBJECT_REFS` types as object references."""
-    m = re.search(r"const ENGINE_OBJECT_REFS: \[&str; (\d+)\] = \[([^\]]*)\];", src)
+    m = _ENGINE_PATTERN.search(src)
     if m is None:
         raise ParseError("ENGINE_OBJECT_REFS: not found")
-    names = [unescape(n) for n in re.findall(STR, m.group(2))]
+    names = [unescape(n) for n in _STR_PLAIN.findall(m.group(2))]
     check_count("ENGINE_OBJECT_REFS", int(m.group(1)), len(names), len(names))
     return names
 
