@@ -24,7 +24,7 @@ import life_snapshots
 from life_stream import Stream
 from resource_respawns import BodySignals
 from temporary_deaths import OLD
-from wire_bits import read_parquet
+from wire_bits import PendingRows, read_parquet
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -100,6 +100,17 @@ class Report:
                 counts["partial_damage"] += len(hit["temporary_partial_rows"])
             self.emit("damage", hit)
 
+    def _scan(self, export, stream):
+        """Discover report times, body writes and life calls in one fields pass."""
+        signals = BodySignals(stream.roster)
+        inventory = PendingRows(signals.life_mask())
+        reports = PendingRows(life_reports.time_mask(stream.roster.build))
+        for record in stream.references(export, inventory, reports):
+            self.emit("references", record)
+        calls = list(stream.calls())
+        writes = [signals.observe(i, row) for i, row in inventory]
+        return calls, writes, {row["time_ms"] for _, row in reports}
+
     def run(self, export, saved):
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
@@ -108,13 +119,10 @@ class Report:
         for row in events.records:
             self.emit("events", row)
         stream = Stream(roster)
-        for row in stream.references(export):
-            self.emit("references", row)
-        calls = list(stream.calls())
+        calls, inventory, discovered = self._scan(export, stream)
         resets = [r for r in calls if r["function"] == RESET]
         times = {TIME(r) for r in calls if r["function"] == RAISE}
         temporary = [r for r in calls if (r["function"] or "").startswith(OLD)]
-        inventory = [r for _, r in BodySignals(roster).records(export, [])]
         index = Index(resets, inventory, invalid_from=stream.invalid_from)
         for row in inventory:
             if row["status"] == "decoded":
@@ -123,7 +131,7 @@ class Report:
                            reset_agrees=life["reset_agrees"])
                 self.counts["inventory_reset_matches"] += row["reset_agrees"] is True
             self.emit("inventory", row)
-        reports = list(life_reports.read(export, roster, times))
+        reports = list(life_reports.read(export, roster, times, discovered=discovered))
         for row in reports:
             self.emit("reports", row)
         links = Links(calls, inventory, reports, index, events)

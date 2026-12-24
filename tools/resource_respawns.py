@@ -104,12 +104,9 @@ class BodySignals:
                     shifted_respawn_rows=list(map(ORDER, self.by_time.get((actor, t+2000), ()))),
                     ultimate_rows=ult(t), shifted_ultimate_rows=ult(t+2000))
 
-    def records(self, export, events):
+    def life_mask(self):
         if not self.bodies:
-            return
-        for i, row in enumerate(events):
-            if item := self.event(i, row):
-                yield "ultimates", item
+            return lambda batch: pa.repeat(False, batch.num_rows)
         actors = pa.array(sorted(self.bodies), pa.uint32())
 
         def select(batch):
@@ -120,8 +117,16 @@ class BodySignals:
             return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), actors),
                                  pc.or_kleene(checksum, pc.and_kleene(group, identity)))
 
+        return select
+
+    def records(self, export, events):
+        if not self.bodies:
+            return
+        for i, row in enumerate(events):
+            if item := self.event(i, row):
+                yield "ultimates", item
         probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, select, probe_columns=probe):
+        for i, row in iter_selected(export / "fields.parquet", FIELDS, self.life_mask(), probe_columns=probe):
             yield "respawns", self.observe(i, row)
 
 

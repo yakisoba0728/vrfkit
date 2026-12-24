@@ -12,7 +12,7 @@ from wire_bits import InputError, WireError, iter_selected, require_field_clock,
 KEY = "ResurrectorPlayerState"
 
 
-def _times(export, build):
+def time_mask(build):
     # Find additional reports independently of the game-state calls. Keep
     # the observed explicit zero at index one. A report index on its own
     # cannot establish that a revival took place.
@@ -27,12 +27,18 @@ def _times(export, build):
         zero = pc.and_kleene(initial, pc.equal(batch.column("value_i64"), 0))
         return pc.and_kleene(candidate, pc.invert(pc.fill_null(zero, False)))
 
+    return mask
+
+
+def _times(export, build):
     columns = ["time_ms", "group_path", "handle", "field_name", "value_i64"]
-    return {r["time_ms"] for _, r in iter_selected(export / "fields.parquet", columns, mask)}
+    return {r["time_ms"] for _, r in iter_selected(export / "fields.parquet", columns, time_mask(build))}
 
 
-def read(export, roster, times):
-    wanted = set(times) | _times(export, roster.build)
+def read(export, roster, times, *, discovered=None):
+    if discovered is None:
+        discovered = _times(export, roster.build)
+    wanted = set(times) | discovered
     if not wanted:
         return
     if None in wanted:
