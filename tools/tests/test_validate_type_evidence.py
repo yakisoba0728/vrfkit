@@ -10,11 +10,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
+from atomic_io import strict_json_loads
 from support import TOOLS, TempDirTestCase
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
     InputError, check_specifications, decode_exact, exported_matches, exported_value,
-    load_specifications, main, spec_rows, validate, values_match)
+    is_own_report, load_specifications, main, spec_rows, validate, values_match)
 import validate_type_evidence
 
 
@@ -525,6 +526,61 @@ class SpecificationFileTests(TempDirTestCase):
             self.assertEqual(written["status"], "error")
             self.assertIn(message, written["error"])
 
+    def test_duplicate_and_nonfinite_evidence_json_is_rejected(self):
+        root = self.tmp()
+        cases = {
+            "duplicate entry key": '[{"group":"g","group":"g","field":"f","type":"Int32"}]',
+            "duplicate object key": '{"entries":[],"entries":[]}',
+            "NaN": '[{"group":"g","field":"f","type":"Int32","checksum":NaN}]',
+            "Infinity": '[{"group":"g","field":"f","type":"Int32","checksum":Infinity}]',
+            "overflow": '[{"group":"g","field":"f","type":"Int32","checksum":1e309}]',
+        }
+        for name, text in cases.items():
+            path = root / (name.replace(" ", "-") + ".json")
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(name), self.assertRaisesRegex(InputError, "is not valid JSON"):
+                load_specifications(path)
+
+    def test_typed_mismatch_examples_keep_the_report_strict_json(self):
+        root = self.tmp()
+        export = root / "a"
+        write_rows(export, [
+            row("g", "f", struct.pack("<f", 1.0), 32, value_f64=float("nan")),
+            row("g", "d", struct.pack("<d", 2.0), 64, value_f64=float("inf")),
+        ])
+        spec, report = root / "spec.json", root / "report.json"
+        spec.write_text(json.dumps([
+            {"group": "g", "field": "f", "type": "Float"},
+            {"group": "g", "field": "d", "type": "Double"}]), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main([str(export), str(spec), "--compare-typed",
+                                   "--output", str(report)]), 1)
+        written = strict_json_loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(strict_json_loads(out.getvalue()), written)
+        examples = {entry["field"]: entry for entry in written["typed_mismatch_examples"]}
+        self.assertEqual(examples["g::f"]["exported"], "NaN")
+        self.assertEqual(examples["g::d"]["exported"], "Infinity")
+        self.assertEqual(examples["g::f"]["decoded"], 1.0)
+
+    def test_invalid_json_with_our_marker_is_not_our_report(self):
+        root = self.tmp()
+        cases = {
+            "duplicate marker": '{"report":"other","report":"validate_type_evidence"}',
+            "duplicate legacy": '{"fields":{},"missing":[],"failure_count":0,'
+                                '"provenance":{},"provenance":{}}',
+            "NaN": '{"report":"validate_type_evidence","x":NaN}',
+            "Infinity": '{"report":"validate_type_evidence","x":Infinity}',
+        }
+        for name, text in cases.items():
+            path = root / (name.replace(" ", "-") + ".json")
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(name):
+                self.assertFalse(is_own_report(path))
+        valid = root / "valid.json"
+        valid.write_text(json.dumps({"report": "validate_type_evidence", "status": "pass"}),
+                         encoding="utf-8")
+        self.assertTrue(is_own_report(valid))
+
     def test_empty_specification_and_missing_root_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "empty"):
             validate(Path("."), [])
@@ -718,6 +774,33 @@ class DecodeExactTests(TempDirTestCase):
         ):
             with self.subTest(wrong=wrong):
                 self.assertFalse(exported_matches("UniqueNetIdRepl", wrong, decoded))
+
+    def test_duplicate_and_nonfinite_typed_json_never_matches(self):
+        hex_bits, bits, text = DIVEBOMB_BYTE
+        decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
+        for bad in (
+            text.replace('"location":{"x":25.25', '"location":{"x":0,"x":25.25'),
+            text.replace('"pitch":16.875', '"pitch":NaN'),
+            text.replace('"pitch":16.875', '"pitch":Infinity'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(rep_movement_matches(bad, decoded), (False, None))
+        ft = decode_exact(bytes.fromhex(self.TIMER_NUMBER[0]), self.TIMER_NUMBER[1], "FTextTree")
+        for bad in (
+            self.TIMER_NUMBER_JSON.replace('"culture":""', '"culture":"x","culture":""'),
+            self.TIMER_NUMBER_JSON.replace("15.614009857177734", "NaN"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(exported_matches("FTextTree", bad, ft))
+        raw, bits = self.unique_payload()
+        uid = decode_exact(raw, bits, "UniqueNetIdRepl")
+        encoded = json.dumps(uid, separators=(",", ":"))
+        for bad in (
+            encoded.replace(f'"id":"{self.UNIQUE_ID}"', f'"id":"wrong","id":"{self.UNIQUE_ID}"'),
+            encoded.replace('"prefix":248', '"prefix":NaN'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(exported_matches("UniqueNetIdRepl", bad, uid))
 
     def test_non_finite_float_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "non-finite"):

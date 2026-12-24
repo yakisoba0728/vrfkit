@@ -46,7 +46,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import atomic_write_text, refuse_input_path
+from atomic_io import atomic_write_text, refuse_input_path, strict_json_loads
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
 
@@ -283,7 +283,7 @@ def _f32(value: float) -> float:
 
 def _exported_rep_movement(text: str) -> dict:
     """The exporter's ``value_str`` JSON in the shape ``_rep_movement`` returns."""
-    obj = json.loads(text)
+    obj = strict_json_loads(text)
 
     def vector(v):
         return None if v is None else (v["x"], v["y"], v["z"])
@@ -411,7 +411,7 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
         return _parse_triple(exported, "(") == decoded
     if type_name in {"FTextTree", "UniqueNetIdRepl"}:
         try:
-            return json.loads(exported) == decoded
+            return strict_json_loads(exported) == decoded
         except (TypeError, ValueError):
             return False
     if type_name == "RotationShort":
@@ -423,6 +423,15 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
         except OverflowError:
             return False
     return exported == decoded
+
+
+def _example_value(value):
+    """Keep evidence of a nonfinite typed scalar in valid JSON diagnostics."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
 
 
 def _summary(type_name: str, value):
@@ -609,7 +618,7 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
                                     typed_mismatch_examples.append({
                                         "file": str(path), "field": label,
                                         "decoded": value,
-                                        "exported": row[TYPED_COLUMNS[type_name]],
+                                        "exported": _example_value(row[TYPED_COLUMNS[type_name]]),
                                         "unexpected_columns": extra,
                                     })
                         summary = _summary(type_name, value)
@@ -655,7 +664,7 @@ def load_specifications(path: Path) -> list[dict]:
     [...]}`), whose RPC parameter group `Class:Function` is exported as group
     `Class_ClassNetCache`, field `Function.field`."""
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = strict_json_loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise InputError(f"cannot read evidence specification {path}: {exc.strerror or exc}") from exc
     except ValueError as exc:  # JSONDecodeError, or bytes that are not UTF-8
@@ -688,7 +697,7 @@ def is_own_report(path: Path) -> bool:
     """Whether `path` holds a report this tool wrote, so replacing it loses
     nothing a rerun cannot regenerate."""
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return isinstance(document, dict) and (document.get("report") == REPORT_NAME
@@ -698,7 +707,7 @@ def is_own_report(path: Path) -> bool:
 def unfinished_report(status: str, error: str) -> str:
     """A report with no counts, so a consumer reading `failure_count` fails."""
     return json.dumps({"report": REPORT_NAME, "status": status, "error": error},
-                      indent=2, ensure_ascii=True) + "\n"
+                      indent=2, ensure_ascii=True, allow_nan=False) + "\n"
 
 
 def main(argv=None):
@@ -747,7 +756,7 @@ def main(argv=None):
         "specification": str(args.evidence.resolve()),
         "specification_sha256": hashlib.sha256(args.evidence.read_bytes()).hexdigest(),
     }
-    rendered = json.dumps(report, indent=2, ensure_ascii=True) + "\n"
+    rendered = json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
     if args.output:
         atomic_write_text(args.output, rendered)
     print(rendered, end="")
