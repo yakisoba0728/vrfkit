@@ -125,6 +125,15 @@ class ClassNetCachePairTests(TempDirTestCase):
         self.assertEqual(cnc, {"DamageHandlerComponent": 4563,
                                "AbilitiesAndBuffsComponent": 4683})
 
+    def test_rows_without_a_group_path_are_ignored(self):
+        """An unresolved row has no group to judge; it must not crash the tally."""
+        directory = self.tmp()
+        rep_layout, cnc = guard.row_counts(write_fields(
+            directory, [("DamageHandlerComponent", None),
+                        (None, None), (None, CNC_PAYLOAD), (None, "X")]))
+        self.assertEqual(rep_layout, {"DamageHandlerComponent": 1})
+        self.assertEqual(cnc, {"DamageHandlerComponent": 0})
+
     def test_the_rep_layout_tally_counts_only_class_net_cache_leaves(self):
         rows = {"DamageHandlerComponent": 2, "EffectManager": 3,
                 "ZoomStateMachine": 70}
@@ -231,6 +240,24 @@ class MainTests(TempDirTestCase):
                                        + [("ZoomStateMachine", None)])
         self.assertEqual(code, 1, out + err)
         self.assertIn("broken  ZoomStateMachine", out)
+
+    def test_missing_table_markers_fail_cleanly(self):
+        """A paths.rs without the table must fail, not raise through main."""
+        paths = self.tmp() / "paths.rs"
+        cases = {
+            "marker": "fn other() {}\n",
+            "terminator": (
+                "const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[\n"
+                '    ("ZoomStateMachine", "/Script/X.Y", GroupKind::RepLayout),\n'),
+        }
+        for name, source in cases.items():
+            with self.subTest(name):
+                paths.write_text(source, encoding="utf-8", newline="\n")
+                with mock.patch.object(guard, "PATHS_RS", paths):
+                    self.assertEqual(guard.table_source(), "")
+                    code, out, err = self.run_main([(NATIVE, "CurrentState")] * 100)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("FAILED: parsed no pairs out of paths.rs", err)
 
     def test_main_fails_a_pair_whose_kind_has_no_rule(self):
         """With the table's kinds replaced: paths.rs has only the two kinds

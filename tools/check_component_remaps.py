@@ -78,11 +78,13 @@ class Verdict(NamedTuple):
 
 
 def table_source() -> str:
-    """The body of the Rust remap table, as text."""
+    """The body of the Rust remap table, as text; empty if its markers are absent."""
     src = PATHS_RS.read_text(encoding="utf-8")
-    start = src.index("const KNOWN_SUBOBJECT_CLASS_PATHS")
-    end = src.index("\n];", start)
-    return src[start:end]
+    start = src.find("const KNOWN_SUBOBJECT_CLASS_PATHS")
+    if start < 0:
+        return ""
+    end = src.find("\n];", start)
+    return src[start:end] if end >= 0 else ""
 
 
 def remap_entries(table: str | None = None) -> list[tuple[str, str, str]]:
@@ -190,6 +192,8 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
                                      grouped["count_all"].to_pylist(),
                                      grouped["cnc_sum"].to_pylist()):
+        if group is None:
+            continue
         if group.startswith("/"):
             out[group] = rows
         else:
