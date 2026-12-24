@@ -454,6 +454,47 @@ fn a_closed_actor_leaves_no_stale_channel_to_end_its_next_lifetime() {
 }
 
 #[test]
+fn conflicting_opens_close_every_channel_before_a_fresh_lifetime() {
+    let mut timeline = known();
+    timeline
+        .observe_packet(2, &[actor(2, BODY, BODY, "dormant")], &[])
+        .unwrap();
+    timeline
+        .observe_packet(
+            3,
+            &[actor(3, BODY, 72, "open"), actor(3, BODY, 74, "open")],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(status(&timeline, BODY, 4), "lifecycle");
+    timeline
+        .observe_packet(4, &[actor(4, BODY, 72, "close")], &[])
+        .unwrap();
+    timeline
+        .observe_packet(
+            5,
+            &[actor(5, BODY, 73, "open")],
+            &[declaration(5, STATE, BODY)],
+        )
+        .unwrap();
+    assert_eq!(status(&timeline, BODY, 6), "resolved");
+    timeline
+        .observe_packet(
+            6,
+            &[actor(6, 99, 72, "open"), actor(6, 98, 74, "open")],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(status(&timeline, BODY, 7), "resolved");
+    let IdentityResolution::Resolved(body) =
+        timeline.resolve_before_packet(ActorReference { net_guid: BODY }, 7)
+    else {
+        panic!()
+    };
+    assert_eq!(body.character_open.packet_id, 5);
+}
+
+#[test]
 fn malformed_observation_poisoning_prevents_stale_resolution_after_ignored_errors() {
     for bad in [
         IdentityError::FieldRawValue,
