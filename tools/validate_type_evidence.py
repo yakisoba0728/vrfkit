@@ -38,6 +38,7 @@ import math
 import struct
 import sys
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 import pyarrow as pa
@@ -538,6 +539,20 @@ def check_specifications(specifications: list[dict]) -> dict:
     return expected
 
 
+@contextmanager
+def _field_table(path, columns):
+    """Keep the reader owned even if a matching row makes the input unusable."""
+    try:
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            names = source.schema_arrow.names
+            missing = [name for name in columns if name not in names]
+            if missing:
+                raise InputError(f"{path}: missing required columns {missing}")
+            yield source
+    except (pa.ArrowException, OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"cannot read field table {path}: {exc}") from exc
+
+
 def validate(export_root: Path, specifications: list[dict], export_ids=None, compare_typed=False) -> dict:
     if not export_root.exists():
         raise InputError(f"export root does not exist: {export_root}")
@@ -567,7 +582,7 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
     if compare_typed:
         columns += ["value_str", "value_i64", "value_f64", "value_bool"]
     for path in paths:
-        with pq.ParquetFile(path, pre_buffer=False) as source:
+        with _field_table(path, columns) as source:
             for batch in source.iter_batches(batch_size=131072, columns=columns, use_threads=False):
                 table = spec_rows(pa.Table.from_batches([batch]), wanted_groups, wanted_fields)
                 for row in table.to_pylist():
@@ -577,6 +592,10 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
                     type_name = expected.get(key)
                     if type_name is None:
                         continue
+                    if type(row["bit_count"]) is not int or row["bit_count"] < 0:
+                        raise InputError(f"{path}: expected a non-negative integer bit_count")
+                    if row["raw_bits"] is not None and not isinstance(row["raw_bits"], bytes):
+                        raise InputError(f"{path}: expected binary raw_bits")
                     label = label_for(key)
                     counts[label] += 1
                     widths[label][row["bit_count"]] += 1

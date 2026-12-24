@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 from support import TOOLS, TempDirTestCase
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
-    check_specifications, decode_exact, exported_matches, exported_value,
+    InputError, check_specifications, decode_exact, exported_matches, exported_value,
     load_specifications, main, spec_rows, validate, values_match)
 import validate_type_evidence
 
@@ -351,6 +351,39 @@ class ExportDiscoveryTests(TempDirTestCase):
         ):
             self.assertEqual(report["fields"]["g::f"]["rows"], 1)
             self.assertEqual(report["skipped_generated_dirs"], [])
+
+
+class FieldTableInputTests(TempDirTestCase):
+    SPEC = [{"group": "g", "field": "f", "type": "Int32"}]
+
+    def test_a_corrupt_field_table_is_refused(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        (root / "fields.parquet").write_bytes(b"PAR1 no footer")
+        with self.assertRaisesRegex(InputError, "fields.parquet"):
+            validate(root, self.SPEC)
+
+    def test_unusable_field_columns_are_reported(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        columns = dict(group_path=["g"], field_name=["f"], handle=[1], compatible_checksum=[7],
+                       bit_count=[32], raw_bits=[VALID[0]])
+        for key, value in (("bit_count", ["32"]), ("bit_count", [None]), ("bit_count", [-1]),
+                           ("raw_bits", ["oops"]), ("raw_bits", None)):
+            with self.subTest(key=key, value=value):
+                trial = columns.copy()
+                if value is None:
+                    del trial[key]
+                else:
+                    trial[key] = value
+                pq.write_table(pa.table(trial), root / "fields.parquet")
+                with self.assertRaisesRegex(InputError, key):
+                    validate(root, self.SPEC)
+
+    def test_integer_widths_and_unrelated_nulls_do_not_change_evidence_scope(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        pq.write_table(pa.table(dict(group_path=["g", "other"], field_name=["f", "f"], handle=[1, 1],
+                                     compatible_checksum=[7, 7], bit_count=[32, None],
+                                     raw_bits=[VALID[0], None])), root / "fields.parquet")
+        self.assertEqual(validate(root, self.SPEC)["failure_count"], 0)
 
 
 class SpecificationFileTests(TempDirTestCase):
