@@ -75,9 +75,10 @@ def raw_hex(raw):
     return raw.hex()
 
 
-def valid_window(raw, bit_count):
-    """An exact byte buffer for the declared number of bits, including zero."""
+def valid_window(raw, bit_count, width=None):
+    """An exact byte buffer for the declared bit count and optional fixed width."""
     return (isinstance(raw, bytes) and type(bit_count) is int and bit_count >= 0
+            and (width is None or bit_count == width)
             and len(raw) == (bit_count + 7) // 8)
 
 

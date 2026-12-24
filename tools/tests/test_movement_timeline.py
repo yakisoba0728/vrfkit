@@ -15,6 +15,7 @@ import movement_input_fixtures as f
 import movement_pipe_fixtures as pipe
 import movement_timeline as mt
 from wire_bits import WireError
+from wire_fixtures import malformed_windows
 
 
 class MovementTimelineTests(unittest.TestCase):
@@ -52,6 +53,11 @@ class MovementTimelineTests(unittest.TestCase):
                        {"raw_bits": b"\x81", "value_bool": None}):
             with self.assertRaises(WireError):
                 mt.field(f.write() | change, f.BUILD, known, f.roster())
+
+    def test_write_requires_an_exact_binary_window(self):
+        for row in malformed_windows(f.write()):
+            with self.subTest(row=row), self.assertRaisesRegex(WireError, "^movement_write_width$"):
+                self.field(row)
 
     def test_track_identity_same_packet_and_neighbors(self):
         t = f.tracks()

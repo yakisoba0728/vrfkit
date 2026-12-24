@@ -11,7 +11,7 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, check_effect_pairs, parse_array
+from wire_bits import InputError, WireError, check_effect_pairs, parse_array, valid_window
 
 BASE = "/Script/ShooterGame.LocationalEffectManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -64,7 +64,7 @@ def _check_text(row, prefix, exact, fmt):
 
 def _position(row):
     raw = row["raw_bits"]
-    if row["bit_count"] != 192 or raw is None or len(raw) != 24:
+    if not valid_window(raw, row["bit_count"], 192):
         raise WireError("effect_position_width")
     point = struct.unpack("<ddd", raw)
     if not all(map(math.isfinite, point)):
@@ -75,9 +75,11 @@ def _position(row):
 
 def _yaw(row):
     raw, n = row["raw_bits"], row["bit_count"]
+    if not valid_window(raw, n):
+        raise WireError("effect_rotation")
     if n == 3 and raw == b"\x00":
         yaw = 0.
-    elif n == 19 and raw is not None and len(raw) == 3:
+    elif n == 19:
         # Only the yaw presence bit was set. Check both the roll bit
         # and storage padding above the 16-bit axis.
         word = int.from_bytes(raw, "little")

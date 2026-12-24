@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 from wire_bits import WireError
-from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, packed
+from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed
 import continuous_effects as wire
 import continuous_values
 import extract_continuous_effects as tool
@@ -126,6 +126,18 @@ class CommandTests(unittest.TestCase):
         for raw in (1, 1.5, "xxxx"):
             with self.subTest(raw=raw), self.assertRaisesRegex(WireError, "effect_scalar_width"):
                 continuous_values.scalar({"bit_count": 32, "raw_bits": raw}, "<f", "value_f64")
+
+    def test_vector_transform_and_source_require_exact_binary_windows(self):
+        vector = field_row(raw_bits=struct.pack("<3d", 1, 2, 3), bit_count=192, value_str="(1,2,3)")
+        self.assertEqual(continuous_values.transform(vector), (1., 2., 3.))
+        for bad in malformed_windows(vector):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^effect_vector_width$"):
+                continuous_values.transform(bad)
+        source = field_row(raw_bits=bytes((1, 0)), bit_count=9, value_str="0")
+        self.assertEqual(continuous_values.source(source, True), "0")
+        for bad in malformed_windows(source):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^effect_source_index$"):
+                continuous_values.source(bad, True)
 
     def test_id_order_and_source_encoding_change_at_different_builds(self):
         for build in (FIRST, MIDDLE, PREFIX + "13.00", BUILD):

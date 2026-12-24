@@ -49,7 +49,7 @@ def source(row, indexed):
     # FName index zero and the unnumbered FString are distinct wire forms.
     # This hot path needs no general string allocation.
     if indexed:
-        if row["bit_count"] != 9 or row["raw_bits"] != b"\1\0":
+        if type(row["bit_count"]) is not int or row["bit_count"] != 9 or row["raw_bits"] != b"\1\0":
             raise WireError("effect_source_index")
         return _text_value(row, "0")
     if row["bit_count"] != 297 or name(row) != SERVER:
@@ -60,7 +60,7 @@ def source(row, indexed):
 def scalar(row, fmt, typed, *, zero_error="effect_scalar_value"):
     size = struct.calcsize(fmt)
     raw = row["raw_bits"]
-    if row["bit_count"] != size * 8 or not valid_window(raw, row["bit_count"]):
+    if not valid_window(raw, row["bit_count"], size * 8):
         raise WireError("effect_scalar_width")
     value, = struct.unpack(fmt, raw)
     if not math.isfinite(value):
@@ -82,7 +82,7 @@ def small(row, width, typed):
 
 
 def vector(raw, width):
-    if width != 192 or raw is None or len(raw) != 24:
+    if not valid_window(raw, width, 192):
         raise WireError("effect_vector_width")
     xyz = struct.unpack("<ddd", raw)
     if not all(map(math.isfinite, xyz)):

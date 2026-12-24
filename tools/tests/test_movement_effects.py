@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from wire_bits import WireError
-from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, packed
+from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, malformed_windows, packed
 import test_input_actions as inputs
 import movement_effects as wire
 from movement_evidence import Actors
@@ -206,6 +206,14 @@ class MovementEffectTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 decoded(events=[*actors(), extra])
         self.assertEqual(decoded(events=[*actors(), dict(actors()[1], event="dormant")])["actor_net_guid"], 40)
+
+    def test_position_and_rotation_require_exact_binary_windows(self):
+        for i, reason in ((4, "effect_position_width"), (5, "effect_rotation")):
+            for bad in malformed_windows(rows()[i]):
+                source = rows()
+                source[i] = bad
+                with self.subTest(row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    decoded(source)
 
     def test_all_windows_consume_exactly_and_rotation_padding_is_zero(self):
         for i in range(7):

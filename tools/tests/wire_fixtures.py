@@ -125,3 +125,11 @@ def write_empty_tables(root) -> None:
 def field_row(defaults=(), **kw) -> dict:
     """A fields.parquet row: every column null unless `defaults` or `kw` sets it."""
     return {**dict.fromkeys(FIELD_SCHEMA.names), **dict(defaults), **kw}
+
+
+def malformed_windows(row):
+    """Keep the encoded size or value while changing one Parquet column's type."""
+    raw = row["raw_bits"]
+    yield dict(row, raw_bits=list(raw))
+    yield dict(row, raw_bits="x" * len(raw))
+    yield dict(row, bit_count=float(row["bit_count"]))

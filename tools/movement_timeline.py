@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
-from wire_bits import WireError, read_parquet
+from wire_bits import WireError, read_parquet, valid_window
 
 MODE = "ReplicatedMovementMode"
 HELD = "bCrouchHeld"
@@ -39,7 +39,7 @@ def field(row, build, declared, actors):
             or declared.get(group, {}).get(slot) != (key, CHECKSUM[key])):
         raise WireError("movement_write_declaration")
     raw = row["raw_bits"]
-    if row["bit_count"] != width or raw is None or len(raw) != 1 or raw[0] >= 1 << width:
+    if not valid_window(raw, row["bit_count"], width) or raw[0] >= 1 << width:
         raise WireError("movement_write_width")
     if key == MODE and raw[0] not in (0, 1, 3, 5):
         raise WireError("movement_write_mode")
