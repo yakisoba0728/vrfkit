@@ -100,14 +100,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--redact-identifiers", action="store_true",
                     help="replace corpus paths and replay filenames in output "
                          "with private, run-local labels")
-    return ap.parse_args(argv[1:])
+    args = ap.parse_args(argv[1:])
+    if args.limit is not None and args.limit < 0:
+        ap.error("limit must be non-negative")
+    try:
+        jobs = int(os.environ.get("VRFKIT_JOBS", "").strip() or "0")
+    except ValueError:
+        ap.error("VRFKIT_JOBS must be a non-negative integer")
+    if jobs < 0:
+        ap.error("VRFKIT_JOBS must be a non-negative integer")
+    # Leave two cores for the OS. Each worker runs a whole vrfkit process.
+    args.jobs = max(1, min(jobs or (os.cpu_count() or 2) - 2, 16))
+    return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    exe, root = args.exe, args.corpus
-    # Leave two cores for the OS; each worker is a whole vrfkit process.
-    jobs = max(1, min(int(os.environ.get("VRFKIT_JOBS", "0")) or (os.cpu_count() or 2) - 2, 16))
+    exe, root, jobs = args.exe, args.corpus, args.jobs
 
     scan = corpus_scan.discover(root, args.recursive)
     print(corpus_scan.scope_line(scan, args.redact_identifiers))

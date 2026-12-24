@@ -292,6 +292,14 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(pinned.read_bytes(), original)
                 self.assertEqual(self.run_calls, [])
 
+    def test_invalid_pool_or_negative_limit_fails_before_work(self):
+        for key, value in (("--limit", "-1"), ("--jobs", "-1"), ("--jobs", "0")):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_main(extra=[key, value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertFalse(self.run_calls)
+
     def test_deduplicate_before_limit_and_keep_requested_order(self):
         code, output = self.run_main(("a", "a", "b"), ["--limit", "2"])
         self.assertEqual(code, 1, output)

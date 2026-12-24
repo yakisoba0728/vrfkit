@@ -2,9 +2,10 @@
 must fail the run, not print a WARNING beside exit 0."""
 import collections
 import contextlib
+import os
 import sys
 import unittest
-
+from unittest import mock
 
 from support import TempDirTestCase, run_cli
 import validate_corpus as guard
@@ -122,6 +123,22 @@ class OracleOutputTests(unittest.TestCase):
 
 
 class ArgParsingTests(unittest.TestCase):
+    def test_negative_limit_or_invalid_job_count_fails_before_discovery(self):
+        for extra, jobs in ((["-1"], "1"), ([], "many"), ([], "-2")):
+            with (self.subTest(extra=extra, jobs=jobs),
+                  mock.patch.dict(os.environ, VRFKIT_JOBS=jobs),
+                  mock.patch.object(guard.corpus_scan, "discover") as discover):
+                with self.assertRaises(SystemExit) as stop:
+                    run_cli(guard.main, "validate_corpus.py", "exe", "corpus", *extra)
+                self.assertEqual(stop.exception.code, 2)
+                discover.assert_not_called()
+
+    def test_empty_and_zero_jobs_keep_the_cpu_default_and_positive_jobs_are_capped(self):
+        for jobs, expected in (("", 4), ("0", 4), ("1", 1), ("30", 16)):
+            with (self.subTest(jobs=jobs), mock.patch.dict(os.environ, VRFKIT_JOBS=jobs),
+                  mock.patch.object(os, "cpu_count", return_value=6)):
+                self.assertEqual(guard.parse_args(["script", "exe", "root"]).jobs, expected)
+
     def test_flags_are_opt_in_and_the_limit_still_parses_positionally(self):
         """Discovery recursion and redaction are explicit, opt-in flags, and
         `<exe> <corpus> [limit]` must keep working."""

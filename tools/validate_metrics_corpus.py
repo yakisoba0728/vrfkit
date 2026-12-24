@@ -145,6 +145,10 @@ def main() -> int:
                     help="a separate pinned JSON with an always_exact list: "
                          "fail when one of its sections is not EXACT on every replay")
     args = ap.parse_args()
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
+    if args.limit is not None and args.limit < 0:
+        ap.error("--limit must be non-negative")
 
     # Resolve duplicate selections before --limit and before any workers start.
     unique = {}
