@@ -482,9 +482,60 @@ class IndexedLifetimeTests(unittest.TestCase):
     def test_index_follows_appended_rows(self):
         history = tool._History([event(0, 0)])
         coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
-        self.assertEqual(tool.active_at(history, coordinate)[1], "active")
+        for active in (tool.active_at, tool.active_at_packet):
+            self.assertEqual(active(history, coordinate)[1], "active")
         history.append(event(1, 3, "close"))
-        self.assertEqual(tool.active_at(history, coordinate)[1], "no_active_actor")
+        for active in (tool.active_at, tool.active_at_packet):
+            self.assertEqual(active(history, coordinate)[1], "no_active_actor")
+
+    def test_clock_and_packet_precedence(self):
+        coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
+        duplicate_time = [event(0, 5, packet=1), event(1, 5, "dormant", packet=2)]
+        self.assertEqual(tool.active_at(duplicate_time, coordinate)[1], "lifecycle_boundary_same_time")
+        self.assertEqual(tool.active_at(duplicate_time, {**coordinate, "time_ms": 6})[1], "active")
+        duplicate_clock = [event(0, 5, packet=1), event(1, 5, "dormant", packet=1)]
+        self.assertEqual(tool.active_at(duplicate_clock, coordinate)[1],
+                         "lifecycle_clock_duplicate_or_regression")
+        regressed_missing = [event(0, 2, packet=2), event(1, 1, packet=1),
+                             event(2, 3, packet=3)]
+        regressed_missing[2][1]["time_ms"] = None
+        self.assertEqual(tool.active_at(regressed_missing, coordinate)[1], "missing_lifecycle_clock")
+
+    def test_packet_error_precedes_same_row_and_follows_earlier_replay(self):
+        coordinate = {"time_ms": 9, "packet_id": 9, "actor_net_guid": 1, "channel_index": 1}
+        same_row = [event(0, 0, packet=1), event(1, 1, packet=1)]
+        self.assertEqual(tool.active_at_packet(same_row, coordinate)[1],
+                         "packet_clock_duplicate_or_regression")
+        replay_earlier = [event(0, 0, packet=1), event(1, 1, packet=2),
+                          event(2, 2, "dormant", packet=1)]
+        self.assertEqual(tool.active_at_packet(replay_earlier, coordinate)[1], "reopen_without_close")
+        packet_earlier = [event(0, 0, packet=2), event(1, 1, "dormant", packet=1),
+                          event(2, 2, "close", actor=4, packet=3)]
+        self.assertEqual(tool.active_at_packet(packet_earlier, coordinate)[1],
+                         "packet_clock_duplicate_or_regression")
+
+    def test_boundaries_yield_to_global_errors(self):
+        coordinate = {"time_ms": 1, "packet_id": 1, "actor_net_guid": 1, "channel_index": 1}
+        rows = [event(0, 1, packet=1), event(1, 2, packet=2)]
+        self.assertEqual(tool.active_at(rows, coordinate)[1], "lifecycle_boundary_same_time")
+        self.assertEqual(tool.active_at(rows, {**coordinate, "time_ms": 3})[1], "reopen_without_close")
+        self.assertEqual(tool.active_at_packet(rows, coordinate)[1], "reopen_without_close")
+        packet_duplicate = [event(0, 1, packet=1), event(1, 2, "dormant", packet=1)]
+        self.assertEqual(tool.active_at_packet(packet_duplicate, coordinate)[1],
+                         "packet_clock_duplicate_or_regression")
+
+    def test_empty_and_plain_tuple_inputs(self):
+        coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
+        for empty in ([], ()):
+            for active in (tool.active_at, tool.active_at_packet):
+                self.assertEqual(active(empty, coordinate), (None, "no_active_actor"))
+        rows = (event(0, 0), event(1, 2, "close"))
+        history = tool._History(rows)
+        for time in (1, 3):
+            coordinate = {**coordinate, "time_ms": time, "packet_id": time}
+            self.assertEqual(tool.active_at(rows, coordinate), tool.active_at(history, coordinate))
+            self.assertEqual(tool.active_at_packet(rows, coordinate),
+                             tool.active_at_packet(history, coordinate))
 
 
 class HashingTests(unittest.TestCase):
