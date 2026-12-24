@@ -12,84 +12,10 @@ or sits in the body of a `with` that opened the file it reads (`open`,
 Names are resolved through the imports, so `from pyarrow.parquet import
 read_table` and `import pyarrow.parquet as parquet` are caught too.
 """
-import ast
 import unittest
 
+from source_checks import scan_file, unowned_parquet_readers
 from support import REPO, TOOLS
-
-#: Fully qualified readers that hold a file open until the caller closes them.
-READERS = {
-    "pyarrow.parquet.read_table",
-    "pyarrow.parquet.read_schema",
-    "pyarrow.parquet.read_metadata",
-    "pyarrow.parquet.ParquetFile",
-    "pyarrow.dataset.dataset",
-}
-#: A `with` item whose last name segment is one of these opens the file the
-#: body then reads, so the body's readers are owned by that handle.
-HANDLE_OPENERS = {"open", "OSFile", "memory_map", "ParquetFile"}
-
-
-def _dotted(node: ast.expr) -> str | None:
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-        return ".".join(reversed(parts))
-    return None
-
-
-def _imports(tree: ast.AST) -> dict[str, str]:
-    """Local name -> the fully qualified name it was imported as."""
-    names: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    names[alias.asname] = alias.name
-                else:
-                    head = alias.name.split(".")[0]
-                    names[head] = head
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            for alias in node.names:
-                names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    return names
-
-
-def unowned_parquet_readers(source: str, filename: str = "<source>") -> tuple[list[int], int]:
-    """Lines of reader calls outside a `with`, and the reader call count."""
-    tree = ast.parse(source, filename)
-    imports = _imports(tree)
-    owned: set[int] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.With, ast.AsyncWith)):
-            continue
-        for item in node.items:
-            owned.update(id(inner) for inner in ast.walk(item.context_expr))
-        opens_handle = any(
-            isinstance(item.context_expr, ast.Call)
-            and (_dotted(item.context_expr.func) or "").rpartition(".")[2] in HANDLE_OPENERS
-            for item in node.items)
-        if opens_handle:
-            owned.update(id(inner) for statement in node.body for inner in ast.walk(statement))
-    flagged, checked = [], 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name = _dotted(node.func)
-        if name is None:
-            continue
-        head, _, rest = name.partition(".")
-        if head not in imports:
-            continue
-        if imports[head] + ("." + rest if rest else "") not in READERS:
-            continue
-        checked += 1
-        if id(node) not in owned:
-            flagged.append(node.lineno)
-    return flagged, checked
 
 
 #: (folder or file, glob, a file the scan must find, floor on the readers it checks).
@@ -105,14 +31,13 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
     def test_every_parquet_reader_is_owned_by_a_with(self):
         for folder, pattern, sentinel, floor in SCANS:
             with self.subTest(folder=folder.name):
-                sources = {path.name: path.read_text(encoding="utf-8")
-                           for path in sorted(folder.glob(pattern))}
+                paths = sorted(folder.glob(pattern))
                 # A glob that found nothing would pass vacuously.
-                self.assertIn(sentinel, sources)
+                self.assertIn(sentinel, {path.name for path in paths})
                 flagged, checked = [], 0
-                for name, source in sources.items():
-                    lines, count = unowned_parquet_readers(source, name)
-                    flagged += [f"{name}:{line}" for line in lines]
+                for path in paths:
+                    lines, count = scan_file(path)[unowned_parquet_readers]
+                    flagged += [f"{path.name}:{line}" for line in lines]
                     checked += count
                 self.assertGreaterEqual(checked, floor)
                 self.assertEqual(flagged, [], "a Parquet reader outside a `with` leaves its "
@@ -121,7 +46,7 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
 
     def test_the_interop_script_is_checked_and_owns_its_reader(self):
         script = REPO / "crates" / "vrf-export" / "tests" / "python_interop.py"
-        flagged, checked = unowned_parquet_readers(script.read_text(encoding="utf-8"))
+        flagged, checked = scan_file(script)[unowned_parquet_readers]
         self.assertEqual((flagged, checked >= 1), ([], True))
 
     def test_the_scanner_flags_each_unowned_shape(self):
