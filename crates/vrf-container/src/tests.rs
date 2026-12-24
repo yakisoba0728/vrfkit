@@ -538,6 +538,18 @@ fn replay_data_reader_matches_the_slice_at_every_chunk_boundary() {
             );
             let expected =
                 decompress_replay_data_with_trailing(&payload[..cut], compressed, encrypted);
+            let mut plain = vec![0xaa; 9];
+            let reused_plain =
+                decompress_replay_data_into(&payload[..cut], compressed, encrypted, &mut plain);
+            if reused_plain.is_err() {
+                assert!(plain.is_empty());
+            }
+            let reused_plain = reused_plain.map(|unread| (plain, unread));
+            assert_eq!(
+                format!("{expected:?}"),
+                format!("{reused_plain:?}"),
+                "boundary {cut}"
+            );
             match (actual, expected) {
                 (Ok(a), Ok(b)) => assert_eq!(a, b),
                 (Err(ContainerReadError::Container(a)), Err(b)) => {

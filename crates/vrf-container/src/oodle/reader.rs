@@ -39,11 +39,7 @@ pub fn read_replay_data_into(
     encrypted: bool,
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerReadError> {
-    let result = read_into(reader, size, compressed, encrypted, out);
-    if result.is_err() {
-        out.clear();
-    }
-    result
+    read_into(reader, size, compressed, encrypted, out).inspect_err(|_| out.clear())
 }
 
 fn read_into(
