@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import InputError, column_rows, iter_selected, read_parquet
+from wire_bits import InputError, column_records, iter_selected, read_parquet
 
 
 class Actors:
@@ -39,8 +39,7 @@ class Actors:
     def read(cls, export, *, include_static=False):
         columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
         table = read_parquet(export / "actors.parquet", columns=columns)
-        rows = (dict(zip(columns, row, strict=True)) for row in column_rows(table))
-        return cls(rows, include_static=include_static)
+        return cls(column_records(table, columns), include_static=include_static)
 
     def at(self, actor, row):
         found = self.opens.get(actor)

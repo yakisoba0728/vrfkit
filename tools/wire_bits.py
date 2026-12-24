@@ -470,6 +470,14 @@ def column_rows(table):
     return zip(*(column_values(column) for column in table.columns), strict=True)
 
 
+def column_records(table, names=None):
+    """Like table.to_pylist(), yielding one record at a time after projection."""
+    if names is None:
+        names = table.column_names
+    for row in column_rows(table):
+        yield dict(zip(names, row, strict=True))
+
+
 def read_selected(path, columns, mask):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only

@@ -13,7 +13,7 @@ import pyarrow.compute as pc
 
 import rpc_signatures as sig
 import state_rpc_signatures as routes
-from wire_bits import ExactBits, WireError, iter_selected, read_parquet, text_mask
+from wire_bits import ExactBits, WireError, iter_selected, read_parquet, rows_at, text_mask
 
 MACHINES = {
     "Slide_State_Sliding": "Slide_StateMachine",
@@ -84,12 +84,12 @@ class StateEvidence:
         ids.update(a for a, path in actors.items() if path in routes.COVERS)
         if not ids:
             return result
+        selected = pa.array(sorted(ids), pa.uint32())
         openings = read_parquet(export / "actors.parquet",
                                 columns=["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"])
-        for i, row in enumerate(openings.to_pylist()):
-            if row["actor_net_guid"] in ids:
-                result.lifetimes[row["actor_net_guid"]].append((i, row))
-        selected = pa.array(sorted(ids), pa.uint32())
+        positions = pc.indices_nonzero(pc.is_in(openings.column("actor_net_guid"), selected))
+        for i, row in rows_at(openings, positions, 0):
+            result.lifetimes[row["actor_net_guid"]].append((i, row))
         names = pa.array(["CurrentState", sig.UNRESOLVED, routes.TRIGGER.name, INITIALIZE, REDIRECT])
 
         def mask(batch):

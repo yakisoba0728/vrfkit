@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from check_checksum_types import chain_checksum, compatible_checksum, implied_parent
 import extract_recovered_rpcs as extractor
 import recovered_rpcs as rpc
@@ -379,6 +379,21 @@ def calls(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_dictionary_routes_keep_physical_ordinals_and_state_joins(self):
+        root = self.tmp()
+        rows = [unresolved("UnsupportedGroup", command(0, 1)),
+                unresolved("ZoomStateMachine", command(0, 1)), current(),
+                unresolved("AttachedDamageSection", command(0, 2), 42)]
+        src = fixture(root, rows)
+        extractor.extract(src, root / "plain")
+        for table, columns in (("fields", ["field_name", "group_path"]),
+                               ("checkpoint_export_groups", ["group_path"])):
+            path = src / f"{table}.parquet"
+            pq.write_table(dictionary_columns(read_parquet(path), *columns), path, row_group_size=2)
+        extractor.extract(src, root / "dict")
+        self.assertEqual([r["physical_row_ordinal"] for r in calls(root / "dict")], [1, 3])
+        self.assertEqual(calls(root / "dict"), calls(root / "plain"))
+
     def test_null_group_path_fails_before_a_receipt_is_published(self):
         root = self.tmp()
         src = fixture(root, [])

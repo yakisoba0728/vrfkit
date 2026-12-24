@@ -25,7 +25,7 @@ from recovered_rpcs import Schema, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
-from wire_bits import ExactBits, WireError, iter_selected, read_parquet, text
+from wire_bits import ExactBits, WireError, column_rows, iter_selected, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
           "checkpoint_export_groups.parquet", "events.parquet")
@@ -61,7 +61,7 @@ def schema_for(export):
     groups = read_parquet(export / "checkpoint_export_groups.parquet",
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
-    for path, count in zip(groups["group_path"].to_pylist(), groups["declared_slots"].to_pylist()):
+    for path, count in column_rows(groups):
         if path is None:
             raise ValueError("checkpoint declaration has null group_path")
         if (path.endswith(sig.CNC) or path in sig.TRAP_SLOTS or path in sig.AUDIO_PARAM_SLOTS
@@ -161,12 +161,15 @@ def observations(export, schema, registry, actors):
     if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
         evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors)
 
-    def mask(batch):
-        group, name = text(batch, "group_path"), text(batch, "field_name")
+    def routes(group):
         selected = pc.or_(pc.is_in(group, value_set=leaves), pc.starts_with(group, sig.SHOOTABLE_PREFIX))
-        selected = pc.or_(selected, pc.starts_with(group, sig.PANEL_PREFIX))
-        candidate = pc.and_(pc.equal(name, sig.UNRESOLVED), selected)
-        state = pc.and_(pc.equal(group, sig.STATE), pc.equal(name, "CurrentState"))
+        return pc.or_(selected, pc.starts_with(group, sig.PANEL_PREFIX))
+
+    def mask(batch):
+        candidate = pc.and_(text_mask(batch, "field_name", pc.equal, sig.UNRESOLVED),
+                            text_mask(batch, "group_path", routes))
+        state = pc.and_(text_mask(batch, "group_path", pc.equal, sig.STATE),
+                        text_mask(batch, "field_name", pc.equal, "CurrentState"))
         return pc.or_(candidate, state)
 
     rows = iter_selected(export / "fields.parquet", COLUMNS, mask)

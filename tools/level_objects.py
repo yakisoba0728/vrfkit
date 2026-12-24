@@ -8,7 +8,7 @@ import pyarrow.compute as pc
 
 from level_panels import PHASE, STATES
 import rpc_signatures as sig
-from wire_bits import WireError, iter_selected, text, text_mask
+from wire_bits import WireError, iter_selected, text_mask
 
 
 class ObjectEvidence:
@@ -23,9 +23,10 @@ class ObjectEvidence:
         if not names:
             return evidence
 
+        groups = pa.array(sorted(names))
+
         def mask(batch):
-            group = text(batch, "group_path")
-            selected = pc.is_in(group, value_set=pa.array(sorted(names)))
+            selected = text_mask(batch, "group_path", pc.is_in, groups)
             if sig.BARRIER in names:
                 return pc.or_kleene(selected, text_mask(batch, "field_name", pc.equal, PHASE))
             return selected
