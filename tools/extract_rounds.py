@@ -252,7 +252,12 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             problems.append(f"phase {phase} at {kept[:3]}... ({len(kept)}) disagrees with "
                             f"{rpc} at {sent[:3]}... ({len(sent)})")
 
-    opens = [min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None) for r in rounds]
+    opens = [r["reset_ms"] if r["reset_ms"] is not None
+             else min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None)
+             for r in rounds]
+    if any(later <= earlier for earlier, later in zip(opens, opens[1:])):
+        problems.append(f"round openings are not strictly increasing: {opens}")
+        return [], counts, problems  # bisect requires sorted opening times
     placed: dict[tuple[int, str], list] = {}
     with pq.ParquetFile(export / "events.parquet", pre_buffer=False) as source:
         events = source.read(columns=["group", "time1", "word0"], use_threads=False)

@@ -177,6 +177,57 @@ class ExtractRoundsTests(TempDirTestCase):
         self.assertEqual((len(rows), rows[0]["start_ms"], problems), (2, 1010, []))
         self.assertEqual((counts["phase repeated in a round (first kept)"], counts["phase other"]), (1, 1))
 
+    def test_a_regressed_non_reset_phase_does_not_move_events_to_the_next_round(self):
+        fields = [
+            *phase_rows(1000),
+            (2000, rounds.SET_PHASE, 2, None), (2000, "ClientResetRound", None, None),
+            (2010, rounds.SET_PHASE, 3, None), (2010, "ClientRoundStart", None, None),
+            (900, rounds.SET_PHASE, 4, None), (900, "ClientBuyPhaseEnd", None, None),
+            (2500, rounds.SET_PHASE, 5, None),
+        ]
+        events = [("roundStarted", 1010, 0), ("spikePlanted", 1200, None),
+                  ("roundStarted", 2010, 1), ("spikePlanted", 2200, None)]
+        rows, counts, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["round_number"], r["plant_ms"], r["buy_end_ms"]) for r in rows],
+                         [(0, 1200, 1100), (1, 2200, 900)])
+        self.assertEqual(counts["max |roundStarted - start_ms| ms"], 0)
+
+    def test_a_phase_before_its_reset_does_not_steal_the_previous_round_events(self):
+        fields = [
+            *phase_rows(1000),
+            (2000, rounds.SET_PHASE, 2, None), (2000, "ClientResetRound", None, None),
+            (2010, rounds.SET_PHASE, 3, None), (2010, "ClientRoundStart", None, None),
+            (1950, rounds.SET_PHASE, 4, None), (1950, "ClientBuyPhaseEnd", None, None),
+            (2500, rounds.SET_PHASE, 5, None),
+        ]
+        events = [("roundStarted", 1010, 0), ("spikeExploded", 1970, None),
+                  ("roundStarted", 2010, 1)]
+        rows, _, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["round_number"], r["explode_ms"], r["buy_end_ms"]) for r in rows],
+                         [(0, 1970, 1100), (1, None, 1950)])
+
+    def test_reset_clocks_that_regress_refuse_the_run_instead_of_misjoining(self):
+        _, _, problems = rounds.build(self.write([*phase_rows(1000), *phase_rows(400)], []))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("round openings are not strictly increasing", problems[0])
+        code, _, stderr = self.run_main(self.root / "rounds.parquet")
+        self.assertEqual(code, 1)
+        self.assertIn("round openings are not strictly increasing", stderr)
+        self.assertFalse((self.root / "rounds.parquet").exists())
+
+    def test_a_round_without_a_reset_still_opens_at_its_earliest_phase(self):
+        fields = [(1010, rounds.SET_PHASE, 3, None), (1010, "ClientRoundStart", None, None),
+                  (1100, rounds.SET_PHASE, 4, None), (1100, "ClientBuyPhaseEnd", None, None),
+                  (1500, rounds.SET_PHASE, 5, None), *phase_rows(2000)]
+        events = [("roundStarted", 1010, 0), ("spikePlanted", 1200, None),
+                  ("roundStarted", 2010, 1)]
+        rows, _, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["reset_ms"], r["round_number"], r["plant_ms"]) for r in rows],
+                         [(None, 0, 1200), (2000, 1, None)])
+
     def test_a_missing_phase_stays_null_and_a_side_switch_joins_the_round_before(self):
         def fields(rpc_ms):
             return [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
