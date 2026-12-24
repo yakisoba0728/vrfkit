@@ -158,6 +158,36 @@ class ResourceFields(unittest.TestCase):
         self.assertEqual(reader().observe(1, value(AIM, 2, 1.))["value"], 1.)
         self.assertEqual(reader().observe(1, value(COOL, 5, False, value_bool=False))["value"], False)
 
+    def test_wall_alias_needs_its_declared_component_and_measured_handle(self):
+        for version in ("11.07", "11.09", "12.01", "12.04", "12.08", "13.01", "13.02", "13.04",
+                        "13.05", "13.10", "13.11"):
+            build = "++Ares-Core+release-" + version
+            for h in (2, 5, 6, 7):
+                q = value(EQUIP, h, 1, obj=34)
+                if h == 6 and version not in ("13.01", "13.05"):
+                    self.bad(q, "resource_scope", path=WALL, build=build)
+                    continue
+                for snapshot in (None, 0):
+                    with self.subTest(version=version, h=h, scope=snapshot):
+                        row = dict(q, checkpoint_index=snapshot, checkpoint_id=None if snapshot is None else "cp")
+                        r = reader(path=WALL, build=build, scope=snapshot).observe(45, row)
+                        self.assertEqual((r["status"], r["field_name"], r["value"], r["anonymous_word"]),
+                                         ("decoded", COUNTERS[h][0], 1, None))
+        q = value(EQUIP, 2, 0, obj=34)
+        self.assertEqual(reader(path=WALL).observe(8, q)["value"], 0)
+        self.bad(q, "resource_scope", path=WALL, build=EARLY)
+        self.bad(q, "resource_actor")
+        self.bad(q, "resource_component", path=WALL, registry={34: (BARE, 26)})
+        self.bad(q, "resource_declaration", path=WALL, decl={})
+        self.bad(dict(q, compatible_checksum=1), "resource_declaration", path=WALL)
+        self.bad(dict(q, field_name=None, compatible_checksum=None), "resource_declaration", path=WALL)
+        self.bad(dict(q, value_i64=None), "report_columns", path=WALL)
+        self.bad(dict(q, value_i64=1), "effect_scalar_value", path=WALL)
+        self.bad(value(EQUIP, 2, 2, obj=34), "resource_word", path=WALL)
+        for h in (1, 3):
+            self.bad(value(EQUIP, h, 1, obj=34), "resource_declaration", path=WALL)
+        self.bad(value(SIGNATURE, 2, 1, obj=34), "resource_component", path=WALL)
+
     def test_anonymous_words_have_no_named_counter_or_typed_column(self):
         for h in (2, 5, 6, 7):
             q = value(BARE, h, 0)

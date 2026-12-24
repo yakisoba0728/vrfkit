@@ -1,8 +1,8 @@
 """Observed charge, purchase, cooldown and targeting component writes.
 
 A field declaration identifies the scalar. The registered component and
-outer identify its owner. Four undeclared Nox handles remain anonymous,
-including when they happen to carry the same bits as a named counter.
+outer identify its owner. A bare Nox instance stays anonymous. Only an
+export with the matching native declaration can establish its counter.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ WALL = "/Game/Characters/Nox/S0/Ability_Q/Ability_Nox_Wall.Ability_Nox_Wall_C"
 WRAITH = "/Game/Characters/Wraith/S0/Ability_4/Ability_Wraith_4_Smoke.Ability_Wraith_4_Smoke_C"
 MAGE = "/Game/Characters/Mage/S0/Ability_E/Ability_Mage_E_WorldSmoke.Ability_Mage_E_WorldSmoke_C"
 COOLDOWNS = ("Comp_Ability_CooldownComponent", "Comp_Ability_CooldownComponent1")
-COMPONENTS = {CHARGE: ("EquipmentCharge",), SIGNATURE: ("SignatureAbilityResource",),
+COMPONENTS = {CHARGE: ("EquipmentCharge", BARE), SIGNATURE: ("SignatureAbilityResource",),
               GUN: ("Comp_Ability_GunAmmoResourceComponent",), COOL: COOLDOWNS,
               AIM: ("Comp_Equippable_Charged",), BARE: (BARE,)}
 AMOUNT = "AuthResourceAmount"
@@ -46,6 +46,9 @@ ROUTES = {
     AIM: {2: (TARGETING, 1908355023)},
 }
 EARLY = {"++Ares-Core+release-11." + v for v in ("06", "07", "08", "09", "10", "11")}
+WALL_BUILDS = {"++Ares-Core+release-" + v for v in (
+    "11.07", "11.09", "12.01", "12.04", "12.08", "13.01", "13.02", "13.04", "13.05", "13.10", "13.11")}
+WALL_TEMPORARY = {"++Ares-Core+release-13.01", "++Ares-Core+release-13.05"}
 PAUSE_BUILDS = {"++Ares-Core+release-" + v for v in ("12.01", "13.01", "13.05")}
 AIM_BUILDS = {"++Ares-Core+release-" + v for v in (
     "11.09", "11.10", "11.11", "12.00", "12.01", "12.02", "12.04", "12.05", "12.07",
@@ -92,6 +95,14 @@ class Decoder:
         if not obj or obj & 1 or obj == a or component[0] not in COMPONENTS[group] or component[1] != a:
             raise WireError("resource_component")
         pair = row["field_name"], row["compatible_checksum"]
+        remapped = group == CHARGE and component[0] == BARE
+        if remapped:
+            if path != WALL:
+                raise WireError("resource_actor")
+            if self.build not in WALL_BUILDS or h == 6 and self.build not in WALL_TEMPORARY:
+                raise WireError("resource_scope")
+            if h not in (2, 5, 6, 7):
+                raise WireError("resource_declaration")
         if group == BARE:
             if h not in (2, 5, 6, 7) or pair != (None, None) or group in self.declared:
                 raise WireError("resource_declaration")
@@ -102,7 +113,10 @@ class Decoder:
             return None, word
         if ROUTES[group].get(h) != pair or self.declared.get(group, {}).get(h) != pair:
             raise WireError("resource_declaration")
-        return _number(row), None
+        value = _number(row)
+        if remapped and value not in (0, 1):
+            raise WireError("resource_word")
+        return value, None
 
     def observe(self, i, row):
         actor = self.actors.at(row["actor_net_guid"], row)
