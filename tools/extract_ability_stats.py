@@ -44,7 +44,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from extract_economy import declared_members
-from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text_mask
+from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text_mask, vector_double
 
 SCHEMA_VERSION = 1
 GROUP = ("/Game/Characters/_Core/Comp_AbilityStatisticsReplicator."
@@ -90,15 +90,6 @@ COUNT_KEYS = (
 def _finite(value):
     """A numeric value, or None when it is non-finite like an untyped row."""
     return value if value is None or math.isfinite(value) else None
-
-
-def _vector(value):
-    """`(x,y,z)` of a CastLocation string, or None."""
-    try:
-        x, y, z = map(float, value.strip("()").split(","))
-    except (AttributeError, ValueError):
-        return None
-    return (x, y, z) if all(map(math.isfinite, (x, y, z))) else None
 
 
 class ActorState:
@@ -257,14 +248,13 @@ def _element_agrees(state: ActorState, cast: int, element: int, row: dict) -> bo
     """Whether a typed `EffectLocations[element]` row is the window's element: the
     same 192 bits, and a `value_str` that reads as those three doubles."""
     locations = state.casts[cast]["locations"] if cast < len(state.casts) else []
-    try:
-        expected = struct.unpack("<ddd", row["raw_bits"]) if row["bit_count"] == VECTOR_WIDTH else None
-    except (struct.error, TypeError):
-        expected = None
-    shown = _vector(row["value_str"])
-    return (expected is not None and shown is not None and element < len(locations)
-            and locations[element] == expected
-            and all(math.isclose(a, b, rel_tol=1e-12) for a, b in zip(shown, expected)))
+    if element >= len(locations) or locations[element] is None or row["value_str"] is None:
+        return False
+    raw = row["raw_bits"]
+    if raw != struct.pack("<3d", *locations[element]):
+        return False
+    _, status = vector_double(row["value_str"], raw, row["bit_count"])
+    return status == "typed"
 
 
 def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
@@ -275,9 +265,15 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
         if key is None:
             counts["unrecognised member rows"] += 1
             return
-        value = row["value_str"] if key in ("player", "cast_location") else (
-            _finite(row["value_f64"]) if key == "cast_time" else row["value_i64"])
-        cast[key] = _vector(value) if key == "cast_location" else value
+        if key == "cast_location":
+            # Keep the typed-only identity rule. A contradictory window
+            # cannot corroborate the reported cast position.
+            text = row["value_str"]
+            cast[key] = None if text is None else vector_double(text, row["raw_bits"], row["bit_count"])[0]
+        elif key == "player":
+            cast[key] = row["value_str"]
+        else:
+            cast[key] = _finite(row["value_f64"]) if key == "cast_time" else row["value_i64"]
         return
     effect = ActorState.element(cast["effects"], int(effect_i), lambda: {"targets": []})
     if target_i is None:

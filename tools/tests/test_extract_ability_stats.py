@@ -321,6 +321,34 @@ class CastTests(AbilityFixture):
                              *shown, window(100, 1, COMP_1, [(0, [])])])["counts"]
         self.assertEqual(counts["EffectLocations element rows that disagree with their window"], 1)
 
+    def test_effect_location_requires_the_same_bits_in_all_three_sources(self):
+        point = (460.15667724609375, -0., 0.)
+        for raw_y, shown, mismatches in (
+            (-0., "(460.15667724609375,-0,0)", 0),
+            (-0., "(460.156677246,-0,0)", 1),
+            (-0., "(460.15667724609375,0,0)", 1),
+            (0., "(460.15667724609375,0,0)", 1),
+        ):
+            with self.subTest(raw_y=raw_y, shown=shown):
+                document = self.build([
+                    *cast_rows(100, 1, COMP_1, 0),
+                    *locations_rows(100, 1, COMP_1, 0, point),
+                    *element_rows(100, 1, COMP_1, 0, (point[0], raw_y, 0.), shown=shown),
+                    window(100, 1, COMP_1, [(0, [])]),
+                ])
+                counts = document["counts"]
+                self.assertEqual(counts["EffectLocations element rows that disagree with their window"],
+                                 mismatches)
+
+    def test_disputed_cast_location_is_unusable(self):
+        for raw_x, expected in ((1., (1., 2., 3.)), (1.0000000000000002, (None,) * 3)):
+            with self.subTest(raw_x=raw_x):
+                rows = cast_rows(100, 1, COMP_1, 0)
+                location = next(r for r in rows if "CastLocation" in r["field_name"])
+                location.update(bit_count=192, raw_bits=struct.pack("<3d", raw_x, 2., 3.))
+                cast, = self.build([*rows, window(100, 1, COMP_1, [(0, [])])])["casts"]
+                self.assertEqual(tuple(cast["cast_" + k] for k in "xyz"), expected)
+
     def test_non_finite_payloads_are_rejected_like_untyped_and_malformed_rows(self):
         for label, value in (("nan", float("nan")), ("inf", float("inf")),
                              ("-inf", float("-inf")), ("1e309", float("1e309"))):
