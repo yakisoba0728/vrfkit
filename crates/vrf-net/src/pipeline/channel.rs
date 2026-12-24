@@ -14,7 +14,7 @@ use crate::stats::NetStats;
 use crate::types::{MAX_GUID_COUNT, NetworkGuid};
 
 use super::spawn;
-use super::{ActorChannelState, ChannelTable, PLAYER_CONTROLLER_LEAF, ReplicationSink};
+use super::{ActorChannelState, ChannelTable, OpenActor, PLAYER_CONTROLLER_LEAF, ReplicationSink};
 
 /// Whether `path` names the replay controller, in any of the spellings the
 /// same asset arrives under:
@@ -143,10 +143,13 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
     let slot = channels.get_or_insert_default(ch_index);
     // A reopen over a live actor stands and is counted, with no close
     // fabricated (see `NetStats::channel_reopens_while_open`).
-    if slot.state.as_ref().is_some_and(|s| s.is_open) {
+    let actor = OpenActor {
+        actor_net_guid,
+        archetype_net_guid: state.archetype_net_guid,
+    };
+    if slot.actor.replace(actor).is_some() {
         stats.channel_reopens_while_open += 1;
     }
-    slot.state = Some(state);
     Ok(())
 }
 
@@ -160,15 +163,10 @@ pub(super) fn handle_channel_close<S: ReplicationSink + ?Sized>(
 ) {
     let Some(ch) = channels
         .get_mut(header.ch_index)
-        .and_then(|s| s.state.as_mut())
+        .and_then(|s| s.actor.take())
     else {
         return;
     };
-    if !ch.is_open {
-        return;
-    }
-    ch.is_open = false;
-    ch.is_dormant = header.b_dormant;
     stats.actor_closes += 1;
     sink.on_actor_close(header.ch_index, ch.actor_net_guid, header.b_dormant);
 }

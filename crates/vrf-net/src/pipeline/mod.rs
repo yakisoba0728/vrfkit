@@ -38,13 +38,13 @@ use crate::types::NetworkGuid;
 
 use framing::BunchContext;
 
-/// Per-channel actor state tracked during replication.
+/// Full actor state delivered to [`ReplicationSink::on_actor_open`].
 #[derive(Debug, Clone, Default)]
 pub struct ActorChannelState {
     pub channel_index: u32,
     pub is_open: bool,
-    /// Set on a dormant close; sinks learn dormancy from `on_actor_close`'s
-    /// `dormant`.
+    /// False at open. A later close reports dormancy to
+    /// [`ReplicationSink::on_actor_close`].
     pub is_dormant: bool,
     pub actor_net_guid: NetworkGuid,
     /// Archetype GUID (for dynamic actors).
@@ -325,18 +325,22 @@ pub trait ReplicationSink: GuidPathSink + FieldSink {
 /// see `channel::is_player_controller_path`.
 pub const PLAYER_CONTROLLER_LEAF: &str = "BaseReplayController";
 
-/// One channel's row. A channel is counted from its first bunch, which may be
-/// a close or a bunch for a channel that never opened, while only an open
-/// produces an [`ActorChannelState`]: hence the `Option`.
+/// Once the sink has seen the spawn data, framing and close callbacks
+/// need only these two GUIDs.
+struct OpenActor {
+    actor_net_guid: NetworkGuid,
+    archetype_net_guid: NetworkGuid,
+}
+
+/// Count a channel from its first bunch, even if it never opens.
 #[derive(Default)]
 struct ChannelSlot {
     /// How many bunches this channel has carried, 1-based. Reported in
     /// diagnostics as `channel_bunch_index`.
     bunch_count: u64,
-    /// `None` until the channel opens, and again once an open bunch that did
-    /// not complete its open has retired the live actor it held
-    /// (`retire_after_failed_open`).
-    state: Option<ActorChannelState>,
+    /// A dormant close keeps the slot and its bunch count, but removes
+    /// the actor just like a failed reopen.
+    actor: Option<OpenActor>,
 }
 
 /// Channel index -> channel row, looked up once or twice per bunch.
@@ -728,12 +732,12 @@ impl ReplicationReader {
         if !header.b_open {
             return;
         }
-        let live = stage
+        if stage
             .channels
             .get_mut(header.ch_index)
-            .filter(|slot| slot.state.as_ref().is_some_and(|state| state.is_open));
-        if let Some(slot) = live {
-            slot.state = None;
+            .and_then(|slot| slot.actor.take())
+            .is_some()
+        {
             stage.stats.failed_reopens_while_open += 1;
         }
     }
@@ -787,12 +791,7 @@ impl ReplicationReader {
         }
 
         // No open actor on this channel: nothing to frame the rest under.
-        let Some(ch) = stage
-            .channels
-            .get(ch_index)
-            .and_then(|s| s.state.as_ref())
-            .filter(|s| s.is_open)
-        else {
+        let Some(ch) = stage.channels.get(ch_index).and_then(|s| s.actor.as_ref()) else {
             return Self::drop_unopened(payload, stage);
         };
         let ctx = BunchContext {
@@ -1417,6 +1416,26 @@ mod tests {
             ),
             (1, 10)
         );
+    }
+
+    #[test]
+    fn a_repeated_dormant_close_then_reopen_frames_the_latest_actor() {
+        let (reader, sink) = run_packets(&[
+            open_on_two(3),
+            close_on_two(true),
+            close_on_two(true),
+            build_open_bunch_packet(2, &guid(5)),
+            later_block_on_two(),
+        ]);
+
+        let stats = reader.stats();
+        assert_eq!(stats.actor_closes, 1, "duplicate close not counted");
+        assert_eq!(stats.actor_opens, 2);
+        assert_eq!(stats.channel_reopens_while_open, 0, "dormant is not open");
+        assert_eq!(stats.content_blocks, 2);
+        assert_eq!(sink.closes, vec![2]);
+        assert_eq!(sink.content_blocks[0].outer_net_guid, NetworkGuid(3));
+        assert_eq!(sink.content_blocks[1].outer_net_guid, NetworkGuid(5));
     }
 
     // --- open bunches stopped before their open, on a live channel ---
@@ -2423,7 +2442,7 @@ mod tests {
             .channels
             .get(2)
             .unwrap()
-            .state
+            .actor
             .as_ref()
             .expect("channel 2 opened");
         assert_eq!(
