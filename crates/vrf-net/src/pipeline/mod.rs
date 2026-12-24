@@ -784,27 +784,11 @@ impl ReplicationReader {
         else {
             return Self::drop_unopened(payload, stage);
         };
-        let (actor_net_guid, archetype_net_guid) = (ch.actor_net_guid, ch.archetype_net_guid);
-
-        // ReadNetPlayerIndex ([`channel::is_player_controller_channel`]). The
-        // cheap flags come first: the path check costs two cache lookups.
-        if header.b_open
-            && actor_net_guid.is_dynamic()
-            && !payload.at_end()
-            && channel::is_player_controller_channel(actor_net_guid, archetype_net_guid, sink)
-        {
-            // One to seven bits left cannot hold the byte: a header failure of
-            // this bunch, not a content block that fails to frame behind it.
-            if payload.read_u8().is_err() {
-                return Self::abandon_bunch(header, payload, stage);
-            }
-        }
-
         let ctx = BunchContext {
             header,
             ids,
-            actor_net_guid,
-            archetype_net_guid,
+            actor_net_guid: ch.actor_net_guid,
+            archetype_net_guid: ch.archetype_net_guid,
         };
         framing::frame_content_blocks(payload, stage, sink, &ctx);
     }
@@ -2492,8 +2476,18 @@ mod tests {
             reader.process_packet(&build_open_bunch_packet(2, &payload), 0, &mut sink);
 
             let stats = reader.stats();
-            assert_eq!(stats.actor_opens, 1, "{tail_bits} tail bits");
             let short = (1..8).contains(&tail_bits);
+            assert_eq!(stats.failed_reopens_while_open, 0, "{tail_bits} tail bits");
+            assert_eq!(
+                stats.actor_opens,
+                u64::from(!short),
+                "{tail_bits} tail bits"
+            );
+            assert_eq!(
+                sink.opens.len(),
+                usize::from(!short),
+                "{tail_bits} tail bits"
+            );
             assert_eq!(
                 stats.bunch_header_failures,
                 u64::from(short),
@@ -2505,6 +2499,31 @@ mod tests {
                 assert!(sink.content_blocks.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_short_net_player_index_reopen_retires_without_opening() {
+        let mut payload = guid(4);
+        write_minimal_spawn_data(&mut payload, 9);
+        payload.extend([true; 4]);
+        let (mut reader, mut sink) = (reader(), TestSink::default());
+        sink.guid_paths
+            .insert(9, "Default__BaseReplayController_C".to_owned());
+        reader.process_packet(&open_on_two(3), 0, &mut sink);
+        reader.process_packet(&build_open_bunch_packet(2, &payload), 1, &mut sink);
+        reader.process_packet(&later_block_on_two(), 2, &mut sink);
+
+        let stats = reader.stats();
+        assert_eq!(stats.actor_opens, 1);
+        assert_eq!(sink.opens, [2], "only the original open was announced");
+        assert_eq!(stats.channel_reopens_while_open, 0);
+        assert_eq!(stats.failed_reopens_while_open, 1);
+        assert_eq!(stats.bunch_header_failures, 1);
+        assert_eq!(stats.actor_closes, 0);
+        assert_eq!(stats.skipped_bits, payload.len() as u64);
+        assert_eq!(stats.content_blocks, 1, "only the original actor's block");
+        assert_eq!(stats.bunches_on_unopened_channel, 1);
+        assert_eq!(stats.unopened_channel_bits, 10);
     }
 
     // --- partial reassembly has exactly one authority ---

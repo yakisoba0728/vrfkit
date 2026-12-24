@@ -42,7 +42,7 @@ pub(super) fn is_player_controller_path(path: &str) -> bool {
 /// names the replay controller: Unreal writes a 1-byte player index between
 /// the spawn data and the first content block only for a dynamic
 /// PlayerController.
-pub(super) fn is_player_controller_channel<S: ReplicationSink + ?Sized>(
+fn is_player_controller_channel<S: ReplicationSink + ?Sized>(
     actor_net_guid: NetworkGuid,
     archetype_net_guid: NetworkGuid,
     sink: &S,
@@ -126,6 +126,14 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
             stats.actor_opens_missing_spawn += 1;
         }
         spawn::read_dynamic_spawn_data(payload, &mut state, sink)?;
+        // ReadNetPlayerIndex is part of the open. A controller can end
+        // immediately after spawn, but a partial index fails the open before
+        // a callback or channel replacement can make the new actor visible.
+        if !payload.at_end()
+            && is_player_controller_channel(actor_net_guid, state.archetype_net_guid, sink)
+        {
+            payload.read_u8()?;
+        }
     }
 
     stats.actor_opens += 1;
