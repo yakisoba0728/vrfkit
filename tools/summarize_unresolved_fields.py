@@ -84,6 +84,11 @@ def _require_schema(parquet: pq.ParquetFile, path: Path) -> None:
     bit_count = parquet.schema_arrow.field("bit_count")
     if bit_count.type != pa.uint32():
         raise InputError(f"{path}: bit_count must be uint32, got {bit_count.type}")
+    raw = parquet.schema_arrow.field("raw_bits").type
+    if pa.types.is_dictionary(raw):
+        raw = raw.value_type
+    if not (pa.types.is_binary(raw) or pa.types.is_large_binary(raw) or pa.types.is_fixed_size_binary(raw)):
+        raise InputError(f"{path}: raw_bits must be binary, got {raw}")
 
 
 def _scalar_sum(values: pa.Array) -> int:
@@ -134,6 +139,8 @@ def _scan_table(connection: sqlite3.Connection, directory: Path, export_id: str,
             filtered = batch.select(CATALOG_COLUMNS).filter(untyped)
             bits = filtered["bit_count"]
             raw = filtered["raw_bits"]
+            if pa.types.is_dictionary(raw.type):
+                raw = raw.dictionary_decode()
             totals["untyped_declared_bit_sum"] += _scalar_sum(bits)
             # Widen before adding seven: a valid uint32 bit_count can be
             # UINT32_MAX, and uint32 addition would wrap to a plausible zero.

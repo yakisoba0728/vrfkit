@@ -360,6 +360,33 @@ class RawPriorityTests(TempDirTestCase):
         self.assertEqual(report["tables"]["fields"]["untyped_rows"], 1)
         self.assertEqual(report["tables"]["fields"]["untyped_wrong_raw_length_rows"], 1)
 
+    def test_string_raw_bits_is_not_binary_evidence(self):
+        root = self.tmp() / "one"
+        schema = SCHEMA.set(4, pa.field("raw_bits", pa.string()))
+        self.write_export(root, [field("/A", "raw", 9, 8, "a")], schema=schema)
+        report, catalog = priority.summarize([root])
+        self.assertFalse(report["complete"])
+        self.assertEqual((report["successful_exports"], report["failed_exports"]), (0, 1))
+        self.assertEqual([Path(item["export"]).resolve() for item in report["errors"]], [root.resolve()])
+        self.assertIn("raw_bits", report["errors"][0]["error"])
+        totals = report["tables"]["fields"]
+        self.assertEqual({name: totals[name] for name in priority.TOTALS}, dict.fromkeys(priority.TOTALS, 0))
+        self.assertEqual(catalog, [])
+
+    def test_binary_raw_bits_families_still_count_as_preserved(self):
+        td = self.tmp()
+        for label, raw_type in (("binary", pa.binary()), ("large", pa.large_binary()),
+                                ("fixed", pa.binary(1)), ("dictionary", pa.dictionary(pa.int32(), pa.binary()))):
+            with self.subTest(raw_type=label):
+                root = td / label
+                schema = SCHEMA.set(4, pa.field("raw_bits", raw_type))
+                self.write_export(root, [field("/A", "raw", 9, 8, b"\x01")], schema=schema)
+                report, catalog = priority.summarize([root])
+                self.assertTrue(report["complete"], report["errors"])
+                totals = report["tables"]["fields"]
+                self.assertEqual((totals["untyped_preserved_raw_rows"], totals["untyped_preserved_raw_bit_sum"]), (1, 8))
+                self.assertEqual(catalog[0]["preserved_raw_rows"], 1)
+
     def test_maximum_uint32_bit_count_cannot_wrap_to_a_zero_byte_payload(self):
         td = self.tmp()
         root = td / "one"
