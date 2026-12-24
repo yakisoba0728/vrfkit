@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import struct
 
 from support import TempDirTestCase, run_cli
 import test_ability_resources as fields
@@ -106,7 +107,7 @@ class Extract(TempDirTestCase):
                          "combat_scores.py", "phase_samples.py", "reload_evidence.py"} <= set(tool.SOURCES))
         self.assertEqual(set(doc["output_sha256"]), {n + ".ndjson" for n in
                          ("resources", "snapshots", "missing", "owners", "scores", "deaths", "rounds",
-                          "references", "inventory", "phases", "clocks", "updates", "casts",
+                          "references", "inventory", "phases", "clocks", "updates", "casts", "placements",
                           "comparisons", "spending", "cooldowns")})
         for path in out.iterdir():
             b = path.read_bytes()
@@ -118,6 +119,62 @@ class Extract(TempDirTestCase):
                 self.assertEqual(doc["output_sha256"][path.name], views.sha(b))
                 self.assertEqual(doc["counts"][path.stem], len(b.splitlines()))
         return out, doc
+
+    def test_placement_tracks_identical_rewrites_and_clears_without_retiming(self):
+        rows = sequence()
+        initial = next(i for i, r in enumerate(rows) if r["handle"] == 10 and r["time_ms"] == 2100)
+        parent = next(i for i, r in enumerate(rows) if r["handle"] == 2 and r["time_ms"] == 2100)
+        parents, children = [parent], [initial]
+        for j, point in enumerate(((6., 5., 0.), (6., 5., 0.), (), None)):
+            at = dict(time_ms=22000+j*8, packet_id=60+j)
+            if not point:
+                # Size one without writes retains the point. Size zero clears it.
+                change = (9, 24, b"\x02\0\0" if point == () else bytes(3))
+                rows.append(dict(rows[initial-1], **at, bit_count=24, raw_bits=change[2]))
+            else:
+                raw = struct.pack("<ddd", *point)
+                change = views.casts.nest(9, [(10, 192, raw)])
+                rows.append(dict(rows[initial-1], **at, bit_count=change[1], raw_bits=change[2]))
+                children.append(len(rows))
+                rows.append(dict(rows[initial], **at, value_str=str(point), raw_bits=raw))
+            _, width, data = views.casts.nest(2, [change])
+            if point != ():
+                parents.append(len(rows))
+            rows.append(dict(rows[parent], **at, bit_count=width, raw_bits=data))
+        output, doc = self.report(rows)
+        self.assertEqual(doc["counts"]["placements"], 4)
+        writes = load(output, "placements")
+        self.assertEqual([q["time_ms"] for q in writes], [2100, 22000, 22008, 22024])
+        self.assertEqual([q["packet_id"] for q in writes], [30, 60, 61, 63])
+        self.assertEqual([q["parent_row_ordinal"] for q in writes], parents)
+        self.assertEqual([q["previous_placement_parent"] for q in writes], [None, *parents[:-1]])
+        self.assertEqual([q["effect_locations"] for q in writes],
+                         [[{"row_ordinal": i, "point": point}] for i, point in
+                          zip(children, [[2., 3., 4.], [6., 5., 0.], [6., 5., 0.]], strict=True)] + [[]])
+        for q in writes:
+            self.assertEqual((q["cast_index"], q["cast_location_row"], q["cast_location"]),
+                             (0, initial-2, [9., -2., 0.]))
+            self.assertNotIn("player", q)
+        self.assertEqual(load(output, "casts")[0]["values"]["effect_locations"], [])
+
+    def test_placements_follow_cast_index_and_origin_not_array_position(self):
+        previous = {}
+
+        def observe(index, ordinal, parent):
+            frame = dict(cast_index=index, position=0, parent_row_ordinal=parent,
+                         values=dict(source_rows={"cast_location": ordinal}, cast_location=(3., 2., 1.),
+                                     effect_locations=[]))
+            return list(tool.placements(previous, dict(packet_id=parent, time_ms=parent*8), [frame]))
+
+        first, = observe(1, 7, 10)
+        self.assertIsNone(first["previous_placement_parent"])
+        second, = observe(3, 17, 20)
+        self.assertIsNone(second["previous_placement_parent"])
+        self.assertEqual(second["cast_index"], 3)
+        self.assertEqual(observe(1, 7, 25), [])
+        rewrite, = observe(1, 27, 30)
+        self.assertEqual(rewrite["previous_placement_parent"], 10)
+        self.assertEqual(rewrite["cast_location_row"], 27)
 
     def test_delay_signature_and_cooldown_across_row_groups(self):
         rows = sequence()

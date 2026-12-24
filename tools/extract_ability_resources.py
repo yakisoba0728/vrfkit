@@ -39,7 +39,7 @@ SOURCES = (*outcomes.SOURCES, "charge_fields.py", "combat_scores.py", "ability_r
            "resource_history.py", "resource_intervals.py", "resource_links.py", "resource_stream.py",
            "resource_timing.py", "extract_ability_resources.py")
 OUTPUTS = ("resources", "snapshots", "missing", "owners", "scores", "deaths", "rounds", "references",
-           "inventory", "phases", "clocks", "updates", "casts", "comparisons", "spending", "cooldowns")
+           "inventory", "phases", "clocks", "updates", "casts", "placements", "comparisons", "spending", "cooldowns")
 COUNTS = (*OUTPUTS, "rejected", "cast_rows", "matching_snapshots", "prior_matching_snapshots",
           "amounts", "differences", "bound_decreases", "observed_cast", "phase_cast", "buy_end_cast",
           "shifted_observed_cast", "shifted_phase_cast", "shifted_buy_end_cast",
@@ -50,6 +50,27 @@ COUNTS = (*OUTPUTS, "rejected", "cast_rows", "matching_snapshots", "prior_matchi
 
 def _gain(rows):
     return bool(rows and len(rows) == 1 and rows[0]["difference"] == 1)
+
+
+def placements(previous, update, frames):
+    """Keep the first frame, each location rewrite and any array shrink.
+
+    Casts can first report the caster's location, then write a target
+    elsewhere. Compare the physical leaf ordinals, so an equal-value
+    rewrite survives while unrelated effect patches leave no new point.
+    """
+    for frame in frames:
+        index, values = frame["cast_index"], frame["values"]
+        locations = values["effect_locations"]
+        origin = values["source_rows"]["cast_location"]
+        key = origin, tuple(q["row_ordinal"] for q in locations)
+        prior, parent = previous.get(index, (None, None))
+        if key == prior:
+            continue
+        previous[index] = key, frame["parent_row_ordinal"]
+        yield dict(cast_index=index, parent_row_ordinal=frame["parent_row_ordinal"], previous_placement_parent=parent,
+                   time_ms=update["time_ms"], packet_id=update["packet_id"], cast_location_row=origin,
+                   cast_location=values["cast_location"], effect_locations=locations)
 
 
 class Report:
@@ -78,10 +99,13 @@ class Report:
             except WireError as exc:
                 self.reject(str(exc))
         reader = Casts(stream)
+        previous = {}
         for batch in stream.updates():
-            item, _ = reader.read(batch)
+            item, frames = reader.read(batch)
             self.counts["cast_rows"] += len(batch)
             self.emit("updates", item)
+            for record in placements(previous, item, frames):
+                self.emit("placements", record)
         casts = list(reader.summaries(timeline, game))
         for cast in casts:
             context.cast(cast)
