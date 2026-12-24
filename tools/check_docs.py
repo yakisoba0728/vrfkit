@@ -125,8 +125,12 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
         problems.append("build audit does not cover exactly the supported registry")
     if report.get("executable_changed") is not False:
         problems.append("build audit executable changed or its integrity result is absent")
-    if report.get("build_errors"):
-        problems.append("build audit has unresolved build-level errors")
+    for key, reason in (("build_errors", "build-level errors"), ("failures", "replay failures")):
+        failures = report.get(key, [])
+        if not isinstance(failures, list):
+            problems.append(f"build audit {key} must be a list")
+        elif failures:
+            problems.append(f"build audit has unresolved {reason}")
     for version, row in measured.items():
         if not isinstance(row, dict):
             problems.append(f"build audit {version}: malformed build row")

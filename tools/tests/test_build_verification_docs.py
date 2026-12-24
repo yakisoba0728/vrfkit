@@ -77,6 +77,18 @@ class BuildVerificationDocsTests(unittest.TestCase):
         report["build_errors"] = ["checkpoint work absent"]
         self.assertTrue(self.check(report=report))
 
+    def test_failure_lists_must_be_list_shaped_and_empty(self):
+        cases = [(key, bad, [f"build audit {key} must be a list"])
+                 for key in ("build_errors", "failures") for bad in ("", {}, 0, "x")]
+        cases.append(("failures", ["replay x failed"],
+                      ["build audit has unresolved replay failures"]))
+        cases.append(("supplements", [{"failures": ["replay x failed"]}], []))
+        for key, value, expected in cases:
+            with self.subTest(key=key, value=value):
+                report = deepcopy(self.REPORT)
+                report[key] = value
+                self.assertEqual(self.check(report=report), expected)
+
     def test_a_one_cell_supported_build_row_is_reported_not_an_index_error(self):
         problems = self.check(readme="| 11.06 |")
         self.assertTrue(problems)
