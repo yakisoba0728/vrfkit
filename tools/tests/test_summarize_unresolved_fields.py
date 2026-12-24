@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -9,8 +11,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-
-from support import TempDirTestCase
+from support import TempDirTestCase, run_cli
 import summarize_unresolved_fields as priority
 
 
@@ -29,10 +30,65 @@ def field(group: str, name: str | None, checksum: int | None, bits: int, raw: by
     return result
 
 
+def fail_replace_once(target: Path, message: str):
+    """Make os.replace fail once for one final target, then delegate."""
+    real_replace, wanted, failed = os.replace, target.resolve(), False
+
+    def replace(source, destination):
+        nonlocal failed
+        if not failed and Path(destination).resolve() == wanted:
+            failed = True
+            raise OSError(message)
+        real_replace(source, destination)
+
+    return mock.patch.object(os, "replace", side_effect=replace)
+
+
 class RawPriorityTests(TempDirTestCase):
+    def test_ambiguous_manifest_is_reported_per_export(self):
+        root = self.tmp() / "one"
+        self.write_export(root, [])
+        for raw in ('{"replay_build":"A","replay_build":"B"}', '{"replay_build":"A","bad":NaN}',
+                    '{"replay_build":"A","bad":1e309}', "[" * 2000):
+            with self.subTest(raw=raw[:40]):
+                (root / "manifest.json").write_text(raw, encoding="utf-8")
+                report, catalog = priority.summarize([root])
+                self.assertFalse(report["complete"])
+                self.assertIn("manifest", report["errors"][0]["error"])
+                self.assertEqual(catalog, [])
+
+    def test_sqlite_startup_error_is_a_controlled_failure(self):
+        root = self.tmp()
+        self.write_export(root / "one", [])
+        with mock.patch.object(sqlite3, "connect", side_effect=sqlite3.OperationalError("disk full")):
+            code, _, err = run_cli(priority.main, root / "one", "--output-dir", root / "out")
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED: disk full", err)
+        self.assertFalse((root / "out").exists())
+
+    def test_manifest_or_table_replaced_during_scan_discards_its_shard(self):
+        scan = priority._scan_table
+        for name in ("manifest.json", "fields.parquet", "checkpoint_fields.parquet"):
+            with self.subTest(name=name):
+                root = self.tmp() / "one"
+                self.write_export(root, [field("/A", "raw", 9, 8, b"\1")])
+
+                def swap(*args):
+                    counts = scan(*args)
+                    replacement = root / "replacement"
+                    replacement.write_bytes((root / "fields.parquet").read_bytes())
+                    replacement.replace(root / name)
+                    return counts
+
+                with mock.patch.object(priority, "_scan_table", side_effect=swap):
+                    report, catalog = priority.summarize([root])
+                self.assertFalse(report["complete"])
+                self.assertEqual(catalog, [])
+                self.assertIn("changed", report["errors"][0]["error"])
+
     def write_export(self, directory: Path, rows: list[dict], checkpoint: list[dict] | None = None,
                      build: str = "13.05", schema: pa.Schema = SCHEMA) -> None:
-        directory.mkdir()
+        directory.mkdir(parents=True)
         (directory / "manifest.json").write_text(json.dumps({"replay_build": build}), encoding="utf-8")
         pq.write_table(pa.Table.from_pylist(rows, schema=schema), directory / "fields.parquet")
         if checkpoint is not None:
@@ -128,6 +184,82 @@ class RawPriorityTests(TempDirTestCase):
             with self.subTest(name=name):
                 self.assertIn(b"\n", data)
                 self.assertNotIn(b"\r\n", data)
+
+    def test_output_dir_matching_or_under_an_input_export_is_refused(self):
+        root = self.tmp()
+        export = root / "one"
+        self.write_export(export, [field("/A", "raw", 9, 8, b"\x01")])
+        before = {path.name: path.read_bytes() for path in export.iterdir()}
+        cases = {
+            "equal": export,
+            "inside": export / "nested",
+            "missing-parent": root / "missing" / ".." / "one",
+        }
+        alias = root / "alias"
+        try:
+            alias.symlink_to(export, target_is_directory=True)
+        except OSError:
+            pass
+        else:
+            cases["symlink"] = alias
+        for label, out in cases.items():
+            with self.subTest(label=label):
+                code, stdout, stderr = run_cli(priority.main, export, "--output-dir", out, "--jobs", "1")
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertTrue(stderr.startswith("FAILED:"), stderr)
+                self.assertEqual({path.name: path.read_bytes() for path in export.iterdir()}, before)
+                self.assertFalse((root / "missing").exists())
+
+    def test_publish_failure_restores_the_pair_or_leaves_neither_report(self):
+        root = self.tmp()
+        inputs = root / "inputs"
+        good = inputs / "good"
+        self.write_export(good, [field("/A", "raw", 9, 8, b"\x01")])
+        self.write_export(inputs / "bad", [field("/A", "bad", 9, None, b"\x01", value_i64=1)],
+                          schema=SCHEMA.set(3, pa.field("bit_count", pa.uint32())))
+        names = ("raw_untyped_summary.json", "raw_untyped_catalog.json")
+        old = {names[0]: b'{"complete":  true}\n', names[1]: b'{"entries": []}\n'}
+        for source, prior in ((good, {}), (good, old), (inputs, old)):
+            for target in names:
+                with self.subTest(source=source.name, prior=bool(prior), target=target):
+                    out = self.tmp()
+                    for name, data in prior.items():
+                        (out / name).write_bytes(data)
+                    with fail_replace_once(out / target, f"cannot replace {target}: in use"):
+                        code, stdout, stderr = run_cli(
+                            priority.main, source, "--output-dir", out, "--jobs", "1")
+                    self.assertEqual((code, stdout), (2, ""))
+                    self.assertTrue(stderr.startswith("FAILED:"), stderr)
+                    self.assertIn(target, stderr)
+                    self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, prior)
+
+    def test_malformed_rows_publish_partial_pair_with_evidence_and_exit_one(self):
+        root = self.tmp()
+        inputs = root / "inputs"
+        good, bad = inputs / "good", inputs / "bad"
+        self.write_export(good, [field("/A", "raw", 9, 8, b"\x01")])
+        self.write_export(bad, [field("/A", "bad", 9, None, b"\x01", value_i64=1)],
+                          schema=SCHEMA.set(3, pa.field("bit_count", pa.uint32())))
+        out = root / "out"
+        out.mkdir()
+        names = ("raw_untyped_summary.json", "raw_untyped_catalog.json")
+        for name in names:
+            (out / name).write_bytes(b"stale\n")
+
+        code, stdout, stderr = run_cli(priority.main, inputs, "--output-dir", out, "--jobs", "1")
+
+        self.assertEqual((code, stderr), (1, ""))
+        summary = json.loads((out / names[0]).read_text(encoding="utf-8"))
+        catalog = json.loads((out / names[1]).read_text(encoding="utf-8"))
+        self.assertFalse(summary["complete"])
+        self.assertEqual((summary["successful_exports"], summary["failed_exports"]), (1, 1))
+        self.assertEqual([Path(item["export"]).resolve() for item in summary["errors"]], [bad.resolve()])
+        self.assertIn("bit_count contains null values", summary["errors"][0]["error"])
+        self.assertEqual(summary["tables"]["fields"]["physical_rows"], 1)
+        self.assertEqual([Path(item).resolve() for item in catalog["entries"][0]["impacted_export_ids"]],
+                         [good.resolve()])
+        self.assertFalse(json.loads(stdout)["complete"])
+        self.assertEqual(sorted(path.name for path in out.iterdir()), sorted(names))
 
     def test_a_parent_holding_only_leftovers_is_an_error_that_counts_them(self):
         parent = self.tmp()

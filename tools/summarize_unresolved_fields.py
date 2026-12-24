@@ -24,7 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_json
+from atomic_io import atomic_write_json, staged_pair, strict_json_loads
 from export_scan import discover_exports, skipped_report
 from wire_bits import VALUE_COLUMNS, value_masks
 
@@ -68,9 +68,9 @@ def _build_and_manifest_sha(directory: Path) -> tuple[str, str]:
     path = directory / "manifest.json"
     try:
         raw = path.read_bytes()
-        manifest = json.loads(raw)
+        manifest = strict_json_loads(raw)
         build = manifest["replay_build"]
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, KeyError, TypeError, ValueError) as exc:
         raise InputError(f"{directory}: cannot read manifest replay_build: {exc}") from exc
     if not isinstance(build, str) or not build:
         raise InputError(f"{directory}: manifest replay_build must be a non-empty string")
@@ -220,11 +220,25 @@ def _catalog(connection: sqlite3.Connection) -> list[dict]:
     return catalog
 
 
+def _source_state(directory: Path):
+    """Detect replacements, additions and ordinary edits during a shard scan."""
+    state = []
+    for name in ("manifest.json", *(f"{table}.parquet" for table in TABLES)):
+        try:
+            info = (directory / name).stat()
+        except FileNotFoundError:
+            state.append(None)
+        else:
+            state.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return state
+
+
 def _scan_export(directory: Path, shard: Path) -> tuple[dict | None, dict | None]:
     """Scan one export into its own disk-backed shard, safe for a worker thread."""
     connection = sqlite3.connect(shard)
     try:
         _database(connection)
+        before = _source_state(directory)
         build, manifest_sha = _build_and_manifest_sha(directory)
         export_id = str(directory.resolve())
         record = {"export_id": export_id, "path": export_id, "replay_build": build,
@@ -239,6 +253,8 @@ def _scan_export(directory: Path, shard: Path) -> tuple[dict | None, dict | None
             counts = _scan_table(connection, directory, export_id, build, table)
             record["tables"][table] = {"present": True, "parquet_size_bytes": path.stat().st_size,
                                        "physical_rows": counts["physical_rows"], "counts": counts}
+        if before != _source_state(directory):
+            raise InputError(f"{directory}: export changed during scan")
         connection.commit()
         return record, None
     except (OSError, pa.ArrowException, sqlite3.Error, InputError, ValueError) as exc:
@@ -335,13 +351,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         skipped: list[Path] = []
         exports = discover(args.inputs, skipped)
+        output = args.output_dir.resolve()
+        if any(output.is_relative_to(directory.resolve()) for directory in exports):
+            raise InputError("output directory must be outside the input exports")
         report, catalog = summarize(exports, args.jobs, args.top)
         report["skipped_generated_dirs"] = skipped_report(skipped)
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        _write_json(args.output_dir / "raw_untyped_summary.json", report)
-        _write_json(args.output_dir / "raw_untyped_catalog.json",
-                    {"schema_version": 2, "recurrence_note": RECURRENCE_NOTE, "entries": catalog})
-    except (OSError, InputError, ValueError, pa.ArrowException) as exc:
+        with staged_pair(output / "raw_untyped_summary.json", output / "raw_untyped_catalog.json",
+                         label="summary") as (summary, entries):
+            _write_json(summary, report)
+            _write_json(entries, {"schema_version": 2, "recurrence_note": RECURRENCE_NOTE,
+                                  "entries": catalog})
+    except (OSError, sqlite3.Error, ValueError, pa.ArrowException) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
     print(json.dumps({"complete": report["complete"], "summary": str(args.output_dir / "raw_untyped_summary.json"),
