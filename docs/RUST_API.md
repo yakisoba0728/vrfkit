@@ -453,6 +453,11 @@ of `SchemaLimits`; see [checkpoint path expansion](SCHEMA_LIMITS.md#checkpoint-g
 
 ### Failure ordering and migration
 
+Packet IDs start at zero and must fit the signed 32-bit network reader
+interface. The reader reports `FrameError::CountOverflow` before delivering
+a packet whose ID would exceed `i32::MAX`. It also reports this error if
+the frame total would exceed `u32::MAX` across chunks.
+
 Reader traversal stops at the first structural failure in file order. An
 earlier invalid checkpoint wins over a later main chunk, even if the main
 prefetch worker already found its error; an earlier main failure wins over a

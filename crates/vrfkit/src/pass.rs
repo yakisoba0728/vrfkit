@@ -10,7 +10,7 @@ use vrf_container::{
     ChunkIterator, ChunkType, ContainerError, Preamble, decompress_replay_data_with_trailing,
 };
 use vrf_export::{CheckpointIdentity, NetGuidRecord};
-use vrf_frame::{FrameSkips, walk_demo_frames};
+use vrf_frame::{FrameError, FrameSkips, walk_demo_frames};
 use vrf_net::pipeline::ReplicationReader;
 use vrf_schema::{NetGuidCache, NetGuidEntry, SchemaLimits};
 
@@ -219,6 +219,18 @@ impl<'a> Pass<'a> {
             if failed.is_some() {
                 return;
             }
+            // The network reader uses signed packet IDs for partial
+            // reassembly and provenance. Refuse the first unrepresentable
+            // ID before either the reader or a consumer sees this packet.
+            let Ok(packet_id) = i32::try_from(*packets) else {
+                failed = Some(
+                    FrameError::CountOverflow {
+                        counter: "packet ID",
+                    }
+                    .into(),
+                );
+                return;
+            };
             // Lent, not folded: the totals are counted in place.
             let mut packet = ExportSink::new(cache, channels, buffers, stats);
             packet.set_array_routes(array_routes);
@@ -228,7 +240,7 @@ impl<'a> Pass<'a> {
             }
             packet.time_ms = pkt.time_ms;
             packet.packet_id = *packets;
-            reader.process_packet(pkt.data, *packets as i32, &mut packet);
+            reader.process_packet(pkt.data, packet_id, &mut packet);
             *packets += 1;
             if let Some((_, fields, blocks)) = block_scope {
                 *fields += buffers.fields.len() as u64;
@@ -241,7 +253,12 @@ impl<'a> Pass<'a> {
         if let Some(error) = failed {
             return Err(error);
         }
-        self.frames += walk.frames;
+        self.frames = self
+            .frames
+            .checked_add(walk.frames)
+            .ok_or(FrameError::CountOverflow {
+                counter: "frame count",
+            })?;
         self.frame_skips.absorb(walk.skipped);
         self.non_finite_frame_times += u64::from(walk.non_finite_times);
         Ok(())
@@ -365,9 +382,7 @@ mod tests {
     /// so its tallies match the reader's across packets and walks.
     #[test]
     fn walk_accumulates_every_packets_sink_counters() {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
-        let preamble = parse_preamble(&data).unwrap();
+        let preamble = test_preamble();
         let replay = Replay::new(&preamble);
         let mut pass = Pass::new(&replay).unwrap();
         let mut counts = Pass::new(&replay).unwrap();
@@ -389,6 +404,52 @@ mod tests {
         assert_eq!((net.actor_opens, net.content_blocks), (4, 4));
         assert_eq!((stats.actor_opens, stats.content_blocks), (4, 4));
         assert_eq!(counters.fields_emitted, 4);
+    }
+
+    fn test_preamble() -> Preamble {
+        let mut data = replay_info(&Info::default());
+        data.extend(chunk(0, &header_payload()));
+        parse_preamble(&data).unwrap()
+    }
+
+    #[test]
+    fn packet_ids_cannot_wrap_into_negative_provenance() {
+        let preamble = test_preamble();
+        let mut pass = Pass::new(&Replay::new(&preamble)).unwrap();
+        pass.packets = i32::MAX as u32;
+        let mut stats = ExportStats::default();
+        let frames = frame(1.0, &[], 0, &[&open_packet(2), &open_packet(4)]);
+        let mut seen = Vec::new();
+        let result = pass.walk(&frames, &mut stats, |rows| {
+            seen.push(rows.fields[0].packet_id);
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(CliError::Frame(FrameError::CountOverflow {
+                counter: "packet ID"
+            }))
+        ));
+        assert_eq!(seen, [i32::MAX as u32]);
+        assert_eq!(pass.reader.stats().packets, 1);
+    }
+
+    #[test]
+    fn frame_totals_cannot_wrap_across_chunks() {
+        let preamble = test_preamble();
+        let mut pass = Pass::new(&Replay::new(&preamble)).unwrap();
+        pass.frames = u32::MAX - 1;
+        let mut stats = ExportStats::default();
+        let empty = frame(1.0, &[], 0, &[]);
+        pass.walk_for_stats(&empty, &mut stats).unwrap();
+        assert_eq!(pass.frames, u32::MAX);
+        assert!(matches!(
+            pass.walk_for_stats(&empty, &mut stats),
+            Err(CliError::Frame(FrameError::CountOverflow {
+                counter: "frame count"
+            }))
+        ));
+        assert_eq!(pass.frames, u32::MAX);
     }
 
     /// An uncompressed ReplayData chunk of 4 frame bytes declaring
