@@ -22,7 +22,7 @@ import subprocess
 import time
 
 
-from atomic_io import atomic_write_text, sha256_file
+from atomic_io import atomic_write_text, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
@@ -44,6 +44,8 @@ SINK_NET_EQUAL = (
     ("sink_actor_closes", "actor_closes"),
     ("sink_content_blocks", "content_blocks"),
 )
+
+
 def require_count(obj, key):
     value = obj[key]
     if type(value) is not int or value < 0:
@@ -53,9 +55,16 @@ def require_count(obj, key):
 
 def manifest_counts(manifest):
     """Measure both passes, preserving raw RPC and suffix counts as limitations."""
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
     quality = manifest["quality"]
+    if not isinstance(quality, dict):
+        raise ValueError("manifest quality must be a JSON object")
     if quality["checkpoints_enabled"] is not True:
         raise ValueError("checkpoint decoding was not enabled")
+    checkpoints = quality["checkpoints"]
+    if not isinstance(checkpoints, dict):
+        raise ValueError("manifest checkpoint quality must be a JSON object")
     counts, failures = {}, []
     for key in ("content_blocks_lost", "event_trailing_bytes",
                 "replay_data_trailing_bytes", "event_layout_mismatches",
@@ -64,7 +73,9 @@ def manifest_counts(manifest):
         counts[key] = require_count(quality, key)
         if counts[key]:
             failures.append(f"{key}={counts[key]}")
-    for prefix, scope in (("main", quality), ("checkpoint", quality["checkpoints"])):
+    for prefix, scope in (("main", quality), ("checkpoint", checkpoints)):
+        if not isinstance(scope["net"], dict) or not isinstance(scope["sink"], dict):
+            raise ValueError(f"manifest {prefix} net and sink must be JSON objects")
         failures.extend(f"{prefix}: {error}" for error in summary_counters.movement_contract_errors(
             scope["sink"], require_work=prefix == "main"))
         if summary_counters.obsolete_movement_contract(scope["sink"]):
@@ -108,10 +119,9 @@ def manifest_counts(manifest):
             counts[f"{prefix}_{key}"] for key in
             ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
              "overlay_not_in_table", "overlay_no_field_name"))
-    cp = quality["checkpoints"]
-    counts["checkpoint_chunks"] = require_count(cp, "checkpoint_chunks")
+    counts["checkpoint_chunks"] = require_count(checkpoints, "checkpoint_chunks")
     # The checkpoint twin of replay_data_trailing_bytes; 0 in every measured archive.
-    counts["checkpoint_trailing_bytes"] = require_count(cp, "checkpoint_trailing_bytes")
+    counts["checkpoint_trailing_bytes"] = require_count(checkpoints, "checkpoint_trailing_bytes")
     if counts["checkpoint_trailing_bytes"]:
         failures.append(f"checkpoint_trailing_bytes={counts['checkpoint_trailing_bytes']}")
     if not counts["main_content_blocks"]:
@@ -182,7 +192,9 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         (directory / "export.log").write_text(text, encoding="utf-8")
         if code:
             raise ValueError(f"export exit {code}")
-        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        manifest = strict_json_loads((export / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must be a JSON object")
         if manifest["replay_build"] != branch:
             raise ValueError("validate/export branches disagree")
         counts, failures = manifest_counts(manifest)
@@ -200,7 +212,7 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         if strict_guid_case and guid_counts["indexed_case_alias"]:
             result["failures"].append(f"indexed GUID case aliases={guid_counts['indexed_case_alias']}")
         checked = evidence.validate(export, specifications, compare_typed=True)
-        (directory / "type-evidence.json").write_text(json.dumps(checked, indent=2), encoding="utf-8")
+        atomic_write_text(directory / "type-evidence.json", json.dumps(checked, indent=2, allow_nan=False))
         result["evidence_fields"] = {name: value["rows"] for name, value in checked["fields"].items()}
         result["counts"]["typed_values_compared"] = sum(result["evidence_fields"].values())
         result["counts"]["type_width_failures"] = checked["failure_count"]
@@ -319,7 +331,13 @@ def main(argv=None):
     files = sorted({p.resolve() for root in args.corpus for p in find_replays(root, True)})
     if not files:
         parser.error("no replay files found")
-    specifications = json.loads(args.evidence.read_text(encoding="utf-8"))
+    try:
+        specifications = strict_json_loads(args.evidence.read_text(encoding="utf-8"))
+        evidence.check_specifications(specifications)
+    except OSError:
+        parser.error("cannot read evidence file")
+    except ValueError:
+        parser.error("invalid evidence file")
     args.work_dir.mkdir(parents=True)
     unique = {}
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:

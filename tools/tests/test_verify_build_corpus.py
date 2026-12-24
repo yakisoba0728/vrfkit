@@ -6,7 +6,8 @@ from unittest.mock import patch
 import json
 import subprocess
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
+from io import StringIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -226,6 +227,15 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.manifest_counts(data)
 
+    def test_malformed_manifest_shapes_raise_value_error(self):
+        bad_net, bad_sink = manifest(), manifest()
+        bad_net["quality"]["net"] = []
+        bad_sink["quality"]["checkpoints"]["sink"] = None
+        for bad in (None, [], {"quality": []}, bad_net, bad_sink,
+                    {"quality": {"checkpoints_enabled": True, "checkpoints": []}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                audit.manifest_counts(bad)
+
 
 class ValidationTests(unittest.TestCase):
     TEXT = "Branch: ++Ares-Core+release-11.06\nORACLE PASS RATE: 100.000000% (10 / 10 blocks passed)"
@@ -265,6 +275,7 @@ class AuditExecutionTests(TempDirTestCase):
                          "typed_mismatch_count": 0, "missing": []}
         self.codes = [0, 0]
         self.write_manifest = True
+        self.manifest_text = None
         self.guid_counts = guid_counts(indexed_joined=5, indexed_path_equal=5)
 
     def process(self, args, **kwargs):
@@ -274,7 +285,8 @@ class AuditExecutionTests(TempDirTestCase):
             output = Path(args[args.index("--out") + 1])
             output.mkdir()
             if self.write_manifest:
-                (output / "manifest.json").write_text(json.dumps(self.data), encoding="utf-8")
+                text = self.manifest_text if self.manifest_text is not None else json.dumps(self.data)
+                (output / "manifest.json").write_text(text, encoding="utf-8")
         return subprocess.CompletedProcess(args, self.codes[command == "export"],
                                            stdout=ValidationTests.TEXT if command == "validate" else "export", stderr="")
 
@@ -327,6 +339,24 @@ class AuditExecutionTests(TempDirTestCase):
     def test_missing_manifest_cannot_pass(self):
         self.write_manifest = False
         self.assertTrue(self.run_audit()[0]["failures"])
+
+    def test_duplicate_or_nonfinite_manifest_json_cannot_pass(self):
+        valid = json.dumps(self.data)
+        cases = {
+            "duplicate": (valid.replace('"checkpoints_enabled": true',
+                                        '"checkpoints_enabled": false, "checkpoints_enabled": true'),
+                          "duplicate JSON key"),
+            "nonfinite": (valid[:-1] + ', "extra": NaN}', "nonfinite JSON value"),
+        }
+        for name, (text, message) in cases.items():
+            with self.subTest(name):
+                self.work = self.root / f"work-{name}"
+                self.work.mkdir()
+                self.manifest_text = text
+                result, _ = self.run_audit()
+                self.assertTrue(result["failures"])
+                self.assertIn(message, (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
+                self.assertNotIn(str(self.root), json.dumps(result))
 
     def test_array_errors_survive_successful_processes(self):
         self.data["quality"]["sink"]["array_errors"] = 2
@@ -635,3 +665,33 @@ class AuditCommandTests(TempDirTestCase):
             audit.main(self.args)
         self.assertEqual(raised.exception.code, 2)
         self.assertFalse(self.output.exists())
+
+    def test_bad_evidence_is_refused_before_hashing_or_launching_work(self):
+        evidence = self.root / "evidence.json"
+        cases = {
+            "malformed": "{not json",
+            "duplicate key": '[{"group":"g","field":"f","type":"Int32","type":"Int32"}]',
+            "nonfinite": '[{"group":"g","field":"f","type":"Int32","checksum":NaN}]',
+            "empty": "[]",
+            "wrong type": "{}",
+            "bad entry": '[{"group":"g","field":"f"}]',
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                evidence.write_text(text, encoding="utf-8")
+                work, output = self.root / f"work-{name}", self.root / f"report-{name}.json"
+                args = ["--exe", str(self.exe), "--corpus", str(self.corpus),
+                        "--work-dir", str(work), "--output", str(output),
+                        "--evidence", str(evidence)]
+                with (patch.object(audit, "audit_one") as audit_one,
+                      patch.object(audit, "sha256_file") as hash_file,
+                      redirect_stderr(StringIO()) as errors,
+                      self.assertRaises(SystemExit) as raised):
+                    audit.main(args)
+                self.assertEqual(raised.exception.code, 2)
+                audit_one.assert_not_called()
+                hash_file.assert_not_called()
+                self.assertFalse(work.exists())
+                self.assertFalse(output.exists())
+                self.assertNotIn("Traceback", errors.getvalue())
+                self.assertNotIn(str(self.root), errors.getvalue())
