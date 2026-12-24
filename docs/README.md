@@ -48,6 +48,7 @@ A runnable Python read of an export is in
 | [`OVERLAY_RESOLUTION.md`](OVERLAY_RESOLUTION.md) | Why the overlay resolution code is shaped the way it is |
 | [`GAS_AND_PATCHVOLUME_INVESTIGATION.md`](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `AbilitiesAndBuffs` FastArray windows and what remains unverified |
 | [`GROUND_VOLUMES.md`](GROUND_VOLUMES.md) | `GroundVolumeComponent` cells and the tool that decodes them |
+| [`PATCH_GEOMETRY.md`](PATCH_GEOMETRY.md) | Component prefixes, fragment replacement, travel, direct causers and movement controls |
 | [`LEGACY_BUILD_SUPPORT.md`](LEGACY_BUILD_SUPPORT.md) | Builds 11.06 through 13.00: transforms, vectors and measured array routes (incl. the 0.9.0 property-array routes) |
 
 ### Verification, benchmarks and open work
