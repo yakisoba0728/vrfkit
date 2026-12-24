@@ -53,6 +53,19 @@ fn vector_double_reads_three_doubles() {
     assert_eq!(result, str_value("(1.25,-2.5,3.75)"));
 }
 
+#[test]
+fn transform_keeps_quaternion_translation_scale_and_signed_zeros() {
+    let data: Vec<u8> = [0.25f32, -0.5, 0.0, -0.0, -0.0, 1.5, 2.0, 1.0, -0.0, 0.75]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let decoded = decode_field(FieldType::Transform, &data, 320).unwrap();
+    assert_eq!(
+        decoded,
+        str_value("xform(quat(0.25,-0.5,0,-0);(-0,1.5,2);(1,-0,0.75))")
+    );
+}
+
 /// Each `VectorNetQuantize` level divides the packed integers by its scale,
 /// and the `VectorQuantization` levels are Unreal's divisors, in order.
 #[test]

@@ -10,7 +10,7 @@ pub(crate) mod scalar;
 use vrf_bitio::BitReader;
 
 use crate::ftext::{FTextTree, decode_ftext_tree_from};
-use crate::types::{FRepMovement, FRotator, FTransform, FVector};
+use crate::types::Geometry;
 
 /// Every primitive type the overlay can decode. Parametric variants carry
 /// their configuration inline, so the overlay table needs no side data.
@@ -260,9 +260,8 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
 }
 
 /// Render through the model type's direct writer, preserving the exact
-/// `Display` bytes without `Formatter` dispatch. Not pre-reserved: sizing from
-/// the type measured no faster end to end and raised peak RSS by ~3 MB of dead
-/// row-buffer space.
+/// `Display` bytes. Capacity hints account for spare space held by live
+/// field rows, especially the very short integral vectors.
 trait RenderValue {
     fn render_string(self) -> String;
 }
@@ -273,18 +272,10 @@ impl RenderValue for FTextTree {
     }
 }
 
-macro_rules! render_via_write_to {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl RenderValue for $ty {
-                fn render_string(self) -> String {
-                    let mut out = String::new();
-                    self.write_to(&mut out);
-                    out
-                }
-            }
-        )*
-    };
+impl<T: Geometry> RenderValue for T {
+    fn render_string(self) -> String {
+        let mut out = String::with_capacity(self.initial_capacity());
+        let _ = self.write_to(&mut out);
+        out
+    }
 }
-
-render_via_write_to!(FVector, FRotator, FTransform, FRepMovement);

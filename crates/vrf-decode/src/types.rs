@@ -3,7 +3,18 @@
 
 use core::fmt;
 
-use crate::format::{fmt_f32, fmt_f64, fmt_u32, push_f32, push_f64, push_u32};
+use crate::format::WriteNumbers;
+
+/// One layout for direct strings and Display, including the movement JSON.
+pub(crate) trait Geometry {
+    fn write_to(&self, out: &mut impl WriteNumbers) -> fmt::Result;
+
+    /// First allocation for a standalone value. These hints do not limit
+    /// output and do not apply to components written into a larger value.
+    fn initial_capacity(&self) -> usize {
+        0
+    }
+}
 
 /// How [`FRepMovement`] serializes its rotation, per axis:
 /// - `ByteComponents`: 1 flag bit + 8 data bits (+/-1.4deg precision)
@@ -46,14 +57,27 @@ pub struct FVector {
     pub z: f64,
 }
 
-impl fmt::Display for FVector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Geometry for FVector {
+    fn initial_capacity(&self) -> usize {
+        // Most integral vectors fit in eight bytes. Fractional vectors
+        // frequently carry three full-precision components.
+        if [self.x, self.y, self.z]
+            .into_iter()
+            .all(|v| v as i64 as f64 == v)
+        {
+            8
+        } else {
+            64
+        }
+    }
+
+    fn write_to(&self, f: &mut impl WriteNumbers) -> fmt::Result {
         f.write_str("(")?;
-        fmt_f64(f, self.x)?;
+        f.write_f64(self.x)?;
         f.write_str(",")?;
-        fmt_f64(f, self.y)?;
+        f.write_f64(self.y)?;
         f.write_str(",")?;
-        fmt_f64(f, self.z)?;
+        f.write_f64(self.z)?;
         f.write_str(")")
     }
 }
@@ -66,14 +90,18 @@ pub struct FRotator {
     pub roll: f32,
 }
 
-impl fmt::Display for FRotator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Geometry for FRotator {
+    fn initial_capacity(&self) -> usize {
+        20
+    }
+
+    fn write_to(&self, f: &mut impl WriteNumbers) -> fmt::Result {
         f.write_str("rot(")?;
-        fmt_f32(f, self.pitch)?;
+        f.write_f32(self.pitch)?;
         f.write_str(",")?;
-        fmt_f32(f, self.yaw)?;
+        f.write_f32(self.yaw)?;
         f.write_str(",")?;
-        fmt_f32(f, self.roll)?;
+        f.write_f32(self.roll)?;
         f.write_str(")")
     }
 }
@@ -87,16 +115,16 @@ pub struct FQuat {
     pub w: f32,
 }
 
-impl fmt::Display for FQuat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Geometry for FQuat {
+    fn write_to(&self, f: &mut impl WriteNumbers) -> fmt::Result {
         f.write_str("quat(")?;
-        fmt_f32(f, self.x)?;
+        f.write_f32(self.x)?;
         f.write_str(",")?;
-        fmt_f32(f, self.y)?;
+        f.write_f32(self.y)?;
         f.write_str(",")?;
-        fmt_f32(f, self.z)?;
+        f.write_f32(self.z)?;
         f.write_str(",")?;
-        fmt_f32(f, self.w)?;
+        f.write_f32(self.w)?;
         f.write_str(")")
     }
 }
@@ -109,14 +137,14 @@ pub struct FTransform {
     pub scale: FVector,
 }
 
-impl fmt::Display for FTransform {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Geometry for FTransform {
+    fn write_to(&self, f: &mut impl WriteNumbers) -> fmt::Result {
         f.write_str("xform(")?;
-        fmt::Display::fmt(&self.rotation, f)?;
+        self.rotation.write_to(f)?;
         f.write_str(";")?;
-        fmt::Display::fmt(&self.translation, f)?;
+        self.translation.write_to(f)?;
         f.write_str(";")?;
-        fmt::Display::fmt(&self.scale, f)?;
+        self.scale.write_to(f)?;
         f.write_str(")")
     }
 }
@@ -151,15 +179,15 @@ pub struct FRepMovement {
 /// `Display`; the effect JSON writes vectors the same way.
 pub(crate) struct VectorJson<'a>(pub(crate) &'a FVector);
 
-impl fmt::Display for VectorJson<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Geometry for VectorJson<'_> {
+    fn write_to(&self, f: &mut impl WriteNumbers) -> fmt::Result {
         let FVector { x, y, z } = self.0;
         f.write_str("{\"x\":")?;
-        fmt_f64(f, *x)?;
+        f.write_f64(*x)?;
         f.write_str(",\"y\":")?;
-        fmt_f64(f, *y)?;
+        f.write_f64(*y)?;
         f.write_str(",\"z\":")?;
-        fmt_f64(f, *z)?;
+        f.write_f64(*z)?;
         f.write_str("}")
     }
 }
@@ -168,24 +196,28 @@ impl fmt::Display for VectorJson<'_> {
 /// for byte. Finiteness is `DecodeError::NonFiniteComponent`'s job, not the
 /// type's: the raw-float fallback can carry NaN, so any other constructor owes
 /// that check (docs/OVERLAY_RESOLUTION.md "FRepMovement finiteness is enforced").
-impl fmt::Display for FRepMovement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Geometry for FRepMovement {
+    fn initial_capacity(&self) -> usize {
+        280
+    }
+
+    fn write_to(&self, f: &mut impl WriteNumbers) -> fmt::Result {
         f.write_str("{\"linear_velocity\":")?;
-        fmt::Display::fmt(&VectorJson(&self.linear_velocity), f)?;
+        VectorJson(&self.linear_velocity).write_to(f)?;
         f.write_str(",\"angular_velocity\":")?;
         match &self.angular_velocity {
-            Some(v) => fmt::Display::fmt(&VectorJson(v), f)?,
+            Some(v) => VectorJson(v).write_to(f)?,
             None => f.write_str("null")?,
         }
         f.write_str(",\"location\":")?;
-        fmt::Display::fmt(&VectorJson(&self.location), f)?;
+        VectorJson(&self.location).write_to(f)?;
         let FRotator { pitch, yaw, roll } = self.rotation;
         f.write_str(",\"rotation\":{\"pitch\":")?;
-        fmt_f32(f, pitch)?;
+        f.write_f32(pitch)?;
         f.write_str(",\"yaw\":")?;
-        fmt_f32(f, yaw)?;
+        f.write_f32(yaw)?;
         f.write_str(",\"roll\":")?;
-        fmt_f32(f, roll)?;
+        f.write_f32(roll)?;
         f.write_str("},\"simulated_physics_sleep\":")?;
         f.write_str(if self.simulated_physics_sleep {
             "true"
@@ -196,113 +228,35 @@ impl fmt::Display for FRepMovement {
         f.write_str(if self.rep_physics { "true" } else { "false" })?;
         f.write_str(",\"server_frame\":")?;
         match self.server_frame {
-            Some(v) => fmt_u32(f, v)?,
+            Some(v) => f.write_u32(v)?,
             None => f.write_str("null")?,
         }
         f.write_str(",\"server_physics_handle\":")?;
         match self.server_physics_handle {
-            Some(v) => fmt_u32(f, v)?,
+            Some(v) => f.write_u32(v)?,
             None => f.write_str("null")?,
         }
         f.write_str("}")
     }
 }
 
-impl FVector {
-    pub(crate) fn write_to(&self, out: &mut String) {
-        out.push('(');
-        push_f64(out, self.x);
-        out.push(',');
-        push_f64(out, self.y);
-        out.push(',');
-        push_f64(out, self.z);
-        out.push(')');
-    }
-
-    pub(crate) fn write_json_to(&self, out: &mut String) {
-        out.push_str("{\"x\":");
-        push_f64(out, self.x);
-        out.push_str(",\"y\":");
-        push_f64(out, self.y);
-        out.push_str(",\"z\":");
-        push_f64(out, self.z);
-        out.push('}');
-    }
+macro_rules! display_geometry {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl fmt::Display for $ty {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    self.write_to(f)
+                }
+            }
+        )*
+    };
 }
 
-impl FRotator {
-    pub(crate) fn write_to(&self, out: &mut String) {
-        out.push_str("rot(");
-        push_f32(out, self.pitch);
-        out.push(',');
-        push_f32(out, self.yaw);
-        out.push(',');
-        push_f32(out, self.roll);
-        out.push(')');
-    }
-}
-
-impl FQuat {
-    pub(crate) fn write_to(&self, out: &mut String) {
-        out.push_str("quat(");
-        push_f32(out, self.x);
-        out.push(',');
-        push_f32(out, self.y);
-        out.push(',');
-        push_f32(out, self.z);
-        out.push(',');
-        push_f32(out, self.w);
-        out.push(')');
-    }
-}
-
-impl FTransform {
-    pub(crate) fn write_to(&self, out: &mut String) {
-        out.push_str("xform(");
-        self.rotation.write_to(out);
-        out.push(';');
-        self.translation.write_to(out);
-        out.push(';');
-        self.scale.write_to(out);
-        out.push(')');
-    }
-}
-
-impl FRepMovement {
-    pub(crate) fn write_to(&self, out: &mut String) {
-        out.push_str("{\"linear_velocity\":");
-        self.linear_velocity.write_json_to(out);
-        out.push_str(",\"angular_velocity\":");
-        match &self.angular_velocity {
-            Some(v) => v.write_json_to(out),
-            None => out.push_str("null"),
-        }
-        out.push_str(",\"location\":");
-        self.location.write_json_to(out);
-        out.push_str(",\"rotation\":{\"pitch\":");
-        push_f32(out, self.rotation.pitch);
-        out.push_str(",\"yaw\":");
-        push_f32(out, self.rotation.yaw);
-        out.push_str(",\"roll\":");
-        push_f32(out, self.rotation.roll);
-        out.push_str("},\"simulated_physics_sleep\":");
-        out.push_str(if self.simulated_physics_sleep {
-            "true"
-        } else {
-            "false"
-        });
-        out.push_str(",\"rep_physics\":");
-        out.push_str(if self.rep_physics { "true" } else { "false" });
-        out.push_str(",\"server_frame\":");
-        match self.server_frame {
-            Some(v) => push_u32(out, v),
-            None => out.push_str("null"),
-        }
-        out.push_str(",\"server_physics_handle\":");
-        match self.server_physics_handle {
-            Some(v) => push_u32(out, v),
-            None => out.push_str("null"),
-        }
-        out.push('}');
-    }
-}
+display_geometry!(
+    FVector,
+    FRotator,
+    FQuat,
+    FTransform,
+    VectorJson<'_>,
+    FRepMovement
+);

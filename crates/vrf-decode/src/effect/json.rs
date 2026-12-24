@@ -5,9 +5,9 @@ use vrf_bitio::BitReader;
 use super::elements::{EffectValue, walk_elements};
 use super::framing::{MAX_ARRAY_COUNT, new_blob_reader, scan_reader};
 use super::{EffectArrayKind, EffectBlobError, EffectHandles, Result};
-use crate::format::{push_f64, push_u32};
+use crate::format::{WriteNumbers, push_u32};
 use crate::framing::read_array_count;
-use crate::types::FVector;
+use crate::types::{FVector, Geometry, VectorJson};
 
 /// Decode one effect-array blob and render it as a JSON array.
 ///
@@ -56,7 +56,7 @@ fn check_blob(
         EffectArrayKind::Float => {
             // The export pins the f64 spelling of a widened f32.
             check_values(&mut reader, handles, out, f32::is_finite, |out, v| {
-                push_f64(out, f64::from(v));
+                let _ = out.write_f64(f64::from(v));
             })?;
         }
         EffectArrayKind::Object => {
@@ -68,7 +68,9 @@ fn check_blob(
                 handles,
                 out,
                 |v: FVector| v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
-                |out, v| v.write_json_to(out),
+                |out, v| {
+                    let _ = VectorJson(&v).write_to(out);
+                },
             )?;
         }
     }
