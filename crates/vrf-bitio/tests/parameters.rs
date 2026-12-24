@@ -128,6 +128,36 @@ fn nested_window_errors_report_offsets_from_the_window_start() {
     assert_eq!(nested.position(), 28);
 }
 
+#[test]
+fn validate_fstring_checks_utf8_in_nested_windows_at_every_alignment() {
+    for offset in 0..8 {
+        for (last, expected) in [
+            (0xa9, Ok(())),
+            (0x28, Err(BitError::InvalidString { position: 1 })),
+        ] {
+            let mut bits = vec![false; 3 + offset];
+            bits.push(true); // An extra bit inside the innermost window.
+            append_bits(&mut bits, 3, 32);
+            for byte in [b'h', 0xc3, last] {
+                append_bits(&mut bits, u64::from(byte), 8);
+            }
+            bits.push(true);
+            let data = pack(&bits);
+            let mut root = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
+            root.skip_bits(3).unwrap();
+            let mut outer = root.sub_reader(root.bits_remaining()).unwrap();
+            outer.skip_bits(offset as u64).unwrap();
+            let mut inner = outer.sub_reader(outer.bits_remaining()).unwrap();
+
+            assert!(inner.read_bit().unwrap());
+            assert_eq!(inner.validate_fstring(3), expected);
+            assert_eq!(inner.position(), 1 + 32 + 3 * 8);
+            assert!(inner.read_bit().unwrap());
+            assert!(inner.at_end() && outer.at_end() && root.at_end());
+        }
+    }
+}
+
 fn append_bits(bits: &mut Vec<bool>, value: u64, width: u32) {
     bits.extend((0..width).map(|shift| value & (1 << shift) != 0));
 }
