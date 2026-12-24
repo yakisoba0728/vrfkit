@@ -27,6 +27,8 @@ class LifeTests(unittest.TestCase):
             self.assertAlmostEqual(ev["yaw_degrees"], 300.)
         ev = calls.decode(roster(EARLY, reset_handle=31), reset(handle=31, rotation=(0, 0, 1)))
         self.assertEqual(ev["yaw_degrees"], 180.)
+        tiny = calls.decode(roster(), reset(rotation=(0., 0., -1e-20)))
+        self.assertEqual(tiny["yaw_degrees"], 0.)
 
     def test_independent_sparse_kills(self):
         for p in (10, 140):

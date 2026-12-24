@@ -34,6 +34,7 @@
 //! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
+//! | `reset_pose` | Opt-in reader for character reset transforms |
 //! | `temporary_death` | Opt-in reader for temporary-death section changes |
 //! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!
@@ -70,6 +71,8 @@ pub mod fastarray;
 pub mod gameplay_effects;
 
 pub mod input_event;
+
+pub mod reset_pose;
 
 pub mod temporary_death;
 

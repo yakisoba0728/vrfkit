@@ -77,6 +77,8 @@ def _reset(roster, first, i, args):
     if xyz[:2] != (0., 0.) or abs(xyz[2]) > 1 or scale != (1., 1., 1.):
         raise WireError("life_pose")
     yaw = math.degrees(2 * math.asin(xyz[2])) % 360
+    if yaw == 360.:  # Very small negative angles round up at the wrap.
+        yaw = 0.
     return dict(target=target, rotation_xyz=xyz, translation=point, scale=scale, yaw_degrees=yaw)
 
 
