@@ -1,5 +1,5 @@
 //! Hand-rolled JSON for manifest.json: no serde; one member per line, written
-//! straight into one buffer by [`Object`] and [`write_array`].
+//! straight into one buffer by [`Object`] and [`crate::json::write_array`].
 //!
 //! The header's game-specific data entries are JSON documents themselves (entry
 //! 1 is a match roster of ~200 KB). They are emitted as
@@ -20,7 +20,7 @@ use vrf_schema::NetGuidCache;
 use crate::driver::RunTotals;
 use crate::driver::checkpoints::CheckpointStats;
 use crate::error::CliError;
-use crate::json::{Object, push_json_string};
+use crate::json::{Object, Optional, verbatim};
 use crate::sink::{ExportStats, PlayerIdentity};
 
 /// Every run-level value needed to judge whether the published tables are
@@ -50,17 +50,17 @@ pub fn write_manifest(
     let mut doc = Object::begin(&mut text, 0);
     // The first six keys are read by tools/to_valplay_bundle.py; keep their
     // names and types stable.
-    doc.add("source_file", json_str(source_file))
+    doc.add("source_file", verbatim(source_file))
         .add("source_size_bytes", file_size)
-        .add("replay_build", json_str(&ver.branch))
+        .add("replay_build", verbatim(&ver.branch))
         .add(
             "replay_version",
-            json_str(&format!("{}.{}.{}", ver.major, ver.minor, ver.patch)),
+            format_args!("\"{}.{}.{}\"", ver.major, ver.minor, ver.patch),
         )
         .add("replay_changelist", ver.changelist)
         .add("duration_ms", info.length_in_ms)
         .add("elapsed_ms", quality.run.elapsed.as_millis())
-        .add("friendly_name", json_str(&info.friendly_name))
+        .add("friendly_name", verbatim(&info.friendly_name))
         .add("is_live", info.is_live)
         .add("compressed", info.compressed)
         .add("encrypted", info.encrypted)
@@ -90,47 +90,27 @@ pub fn write_manifest(
         // extension that is not exactly one NUL-terminated string.
         .add(
             "valorant_header_extension",
-            json_option(header.valorant_header_extension.as_deref()),
+            Optional(header.valorant_header_extension.as_deref().map(verbatim)),
         )
-        // Four u32 words in serialisation order; a canonical GUID string
-        // would impose a byte order nothing here can confirm.
-        .add(
-            "guid",
-            format_args!(
-                "[{}, {}, {}, {}]",
-                header.guid[0], header.guid[1], header.guid[2], header.guid[3]
-            ),
-        )
+        .guid(header.guid)
         .add("ue4_version", header.ue4_version)
         .add("ue5_version", header.ue5_version)
         .add("package_version_license", header.package_version_license)
         .add("flags", header.flags)
-        .add("platform", json_str(&header.platform))
+        .add("platform", verbatim(&header.platform))
         .add("build_config", header.build_config)
         .add("build_target_type", header.build_target_type)
         // Expected zero; see `ReplayHeader::trailing_bytes`.
-        .add("header_trailing_bytes", header.trailing_bytes)
-        .add("min_record_hz", json_f32(header.min_record_hz))
-        .add("max_record_hz", json_f32(header.max_record_hz))
-        .add("frame_limit_in_ms", json_f32(header.frame_limit_in_ms))
-        .add(
-            "checkpoint_limit_in_ms",
-            json_f32(header.checkpoint_limit_in_ms),
-        );
-    doc.array(
-        "level_names_and_times",
-        header.level_names_and_times.iter(),
-        |out, _, (name, time)| {
-            out.push_str("{ \"name\": ");
-            push_json_string(out, name);
-            let _ = write!(out, ", \"time_ms\": {time} }}");
-        },
-    );
+        .add("header_trailing_bytes", header.trailing_bytes);
+    doc.recording_limits(header);
+    doc.levels(header, verbatim);
     // After the scalars, so the readable metadata precedes the large blob.
     doc.array(
         "game_specific_data",
         header.game_specific_data.iter(),
-        |out, _, entry| push_json_string(out, entry),
+        |out, _, entry| {
+            let _ = write!(out, "{}", verbatim(entry));
+        },
     );
 
     doc.object("stats", |summary| {
@@ -174,15 +154,16 @@ pub fn write_manifest(
         |out, level, group| {
             let mut object = Object::begin(out, level);
             object
-                .add("path", json_str(&group.path))
+                .add("path", verbatim(&group.path))
                 .add("path_name_index", group.path_name_index);
             object.array("fields", group.populated_fields(), |out, _, field| {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "{{ \"handle\": {}, \"name\": {}, \"compatible_checksum\": {} }}",
                     field.handle,
-                    json_str(&field.name),
+                    verbatim(&field.name),
                     field.compatible_checksum
-                ));
+                );
             });
             object.finish();
         },
@@ -200,15 +181,21 @@ pub fn write_manifest(
 /// body is `character_net_guid`; `character_net_guids` keeps the pawns a
 /// reconnect replaced.
 fn write_player(out: &mut String, guid: u32, id: &PlayerIdentity) {
-    let bodies: Vec<String> = id.character_net_guids.iter().map(u32::to_string).collect();
+    let bodies = &id.character_net_guids;
     let _ = write!(
         out,
         "{{ \"actor_net_guid\": {guid}, \"subject\": {}, \"character_net_guid\": {}, \
-         \"character_net_guids\": [{}] }}",
-        json_option(id.subject.as_deref()),
-        bodies.last().map_or("null", String::as_str),
-        bodies.join(", "),
+         \"character_net_guids\": [",
+        Optional(id.subject.as_deref().map(verbatim)),
+        Optional(bodies.last()),
     );
+    for (i, body) in bodies.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{body}");
+    }
+    out.push_str("] }");
 }
 
 fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
@@ -231,7 +218,7 @@ fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
         .add("event_layout_mismatches", run.event_layout_mismatches)
         .add(
             "event_first_layout_mismatch",
-            json_option(run.event_first_layout_mismatch.as_deref()),
+            Optional(run.event_first_layout_mismatch.as_deref().map(verbatim)),
         )
         .add("event_payloads_decoded", run.event_payloads_decoded)
         .add(
@@ -263,7 +250,7 @@ fn write_quality(out: &mut Object<'_>, quality: &ManifestQuality<'_>) {
 fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     out.add(
         "checkpoint_path_resolution_mode",
-        json_str("preceding_literal_zero_based"),
+        verbatim("preceding_literal_zero_based"),
     )
     .add("checkpoint_literal_paths", cp.literal_paths)
     .add("checkpoint_indexed_paths", cp.indexed_paths)
@@ -332,51 +319,22 @@ fn write_net(out: &mut Object<'_>, stats: &NetStats) {
 /// A sink counter's manifest key: `sink_` on the four that must equal the
 /// `net` block's same-named counter (tools/verify_build_corpus.py), so the
 /// two sources stay apart.
-fn sink_key(name: &str) -> String {
-    let paired = [
-        "rpcs_emitted",
-        "actor_opens",
-        "actor_closes",
-        "content_blocks",
-    ];
-    let prefix = if paired.contains(&name) { "sink_" } else { "" };
-    format!("{prefix}{name}")
-}
-
 fn write_sink(out: &mut Object<'_>, sink: &ExportStats) {
     for (key, value) in sink.counters() {
-        out.add(sink_key(key), value);
+        let prefix = match key {
+            "rpcs_emitted" | "actor_opens" | "actor_closes" | "content_blocks" => "sink_",
+            _ => "",
+        };
+        out.add(format_args!("{prefix}{key}"), value);
     }
     out.add(
         "struct_blob_first_error",
-        json_option(sink.struct_blob_first_error.as_deref()),
+        Optional(sink.struct_blob_first_error.as_deref().map(verbatim)),
     )
     .add(
         "movement_first_error",
-        json_option(sink.movement_first_error.as_deref()),
+        Optional(sink.movement_first_error.as_deref().map(verbatim)),
     );
-}
-
-fn json_option(value: Option<&str>) -> String {
-    value.map_or_else(|| "null".to_owned(), json_str)
-}
-
-/// JSON number for an `f32`, or `null` when it is not finite: Rust prints
-/// `NaN`, `inf` and `-inf`, which JSON does not admit, and the recording-rate
-/// floats come straight off the wire.
-fn json_f32(value: f32) -> String {
-    if value.is_finite() {
-        format!("{value}")
-    } else {
-        "null".to_string()
-    }
-}
-
-/// [`push_json_string`] into a fresh string.
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    push_json_string(&mut out, s);
-    out
 }
 
 #[cfg(test)]
@@ -595,6 +553,10 @@ mod tests {
         );
     }
 
+    fn json_str(s: &str) -> String {
+        verbatim(s).to_string()
+    }
+
     #[test]
     fn json_str_escapes_only_what_rfc_8259_requires() {
         assert_eq!(json_str("plain"), "\"plain\"");
@@ -620,15 +582,6 @@ mod tests {
         ] {
             assert_eq!(json_str(s), format!("\"{s}\""), "mangled {s:?}");
         }
-    }
-
-    #[test]
-    fn json_f32_replaces_non_finite_with_null() {
-        assert_eq!(json_f32(30.0), "30");
-        assert_eq!(json_f32(-0.5), "-0.5");
-        assert_eq!(json_f32(f32::NAN), "null");
-        assert_eq!(json_f32(f32::INFINITY), "null");
-        assert_eq!(json_f32(f32::NEG_INFINITY), "null");
     }
 
     #[test]

@@ -82,12 +82,16 @@ pub fn checkpoint(index: u32, archive: &[u8], trailing: usize) -> Vec<u8> {
 /// A static actor with an unresolved ClassNetCache block. Seven zero wire
 /// bits become 0x61: the 12.10 tail XOR is 0xe5 and seed is 7 ^ actor 3.
 pub fn unresolved_packet() -> Vec<u8> {
+    unresolved_packet_with(&[false; 7])
+}
+
+pub fn unresolved_packet_with(wire_bits: &[bool]) -> Vec<u8> {
     let mut payload = BitWriter::new();
     payload
         .int_packed(3)
         .extend_bits(&[false, true]) // ClassNetCache, actor
-        .int_packed(7)
-        .extend_bits(&[false; 7]);
+        .int_packed(wire_bits.len() as u32)
+        .extend_bits(wire_bits);
     let mut bits = BitWriter::new();
     bits.extend_bits(&[true, true, false, false, true])
         .int_packed(2)

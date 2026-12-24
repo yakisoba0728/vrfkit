@@ -12,6 +12,7 @@
 //! and exits 0 for any readable replay: judging is `validate`'s job.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use vrf_schema::SchemaLimits;
 
 use crate::checkpoints::{CheckpointDecode, CheckpointMode, decode_checkpoint};
 use crate::error::{CliError, io_at};
-use crate::json::push_json_string_ascii;
+use crate::json::{Object, Optional, ascii};
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
 use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
@@ -96,16 +97,20 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
     let net_main = main.reader.into_stats();
     let main_failures = main.channels.take_failure_aggregate();
     let mut json = String::with_capacity(1 << 16);
-    json.push_str("{\n  \"schema_version\": 4,\n  \"tool\": \"vrfkit diag\",\n  \"file\": ");
-    push_json_string_ascii(&mut json, path);
-    json.push_str(&format!(",\n  \"file_size\": {file_size},\n  \"branch\": "));
-    push_json_string_ascii(&mut json, branch);
-    json.push_str(",\n  \"build\": ");
-    push_json_string_ascii(&mut json, build_label(branch));
-    json.push_str(&format!(
-        ",\n  \"options\": {{\"write_tables\": false, \"walks_checkpoints\": true, \
-         \"include_payloads\": {include_payloads}}},\n"
-    ));
+    let mut doc = Object::begin(&mut json, 0);
+    doc.add("schema_version", 4)
+        .add("tool", ascii("vrfkit diag"))
+        .add("file", ascii(path))
+        .add("file_size", file_size)
+        .add("branch", ascii(branch))
+        .add("build", ascii(build_label(branch)))
+        .add(
+            "options",
+            format_args!(
+                "{{\"write_tables\": false, \"walks_checkpoints\": true, \
+                 \"include_payloads\": {include_payloads}}}"
+            ),
+        );
     let (main_skips, cp_skips) = (&main.frame_skips, &cp_stats.frame_skips);
     let chunks = vec![
         ("replay_data", replay_data_chunks),
@@ -154,17 +159,22 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         ("net_checkpoint", net_members(&cp_stats.net)),
         ("sink_checkpoint", cp_stats.sink.counters()),
     ] {
-        json.push_str(&format!("  \"{name}\": "));
-        push_members(&mut json, &members);
-        json.push_str(",\n");
+        doc.object(name, |object| {
+            for (key, value) in members {
+                object.add(key, value);
+            }
+        });
     }
-    json.push_str("  \"failures\": {\n");
-    json.push_str("    \"main\": ");
-    push_failure_aggregate(&mut json, &main_failures, &net_main);
-    json.push_str(",\n    \"checkpoint\": ");
-    push_failure_aggregate(&mut json, &cp_stats.failures, &cp_stats.net);
-    json.push_str("\n  }\n");
-    json.push_str("}\n");
+    doc.object("failures", |failures| {
+        push_failure_aggregate(failures.key("main"), &main_failures, &net_main);
+        push_failure_aggregate(
+            failures.key("checkpoint"),
+            &cp_stats.failures,
+            &cp_stats.net,
+        );
+    });
+    doc.finish();
+    json.push('\n');
 
     match json_path {
         Some(out) => write_json_file(out, &json)?,
@@ -343,17 +353,6 @@ fn build_label(branch: &str) -> &str {
         .unwrap_or("unknown")
 }
 
-/// `{`, one `"key": value` member per line, then `  }` -- the shape every flat
-/// counter object in the diag JSON shares.
-fn push_members(out: &mut String, members: &[(&str, u64)]) {
-    out.push_str("{\n");
-    for (i, (name, value)) in members.iter().enumerate() {
-        let comma = if i + 1 < members.len() { "," } else { "" };
-        out.push_str(&format!("    \"{name}\": {value}{comma}\n"));
-    }
-    out.push_str("  }");
-}
-
 /// Every counter, then the three `NetStats` derives: the partial-cause
 /// residuals and `content_blocks_lost`.
 fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
@@ -374,7 +373,8 @@ fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
 
 fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetStats) {
     let overflow = agg.overflow();
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "{{\"total_failures\": {}, \"preserved_unresolved\": {}, \"real_loss\": {}, \
          \"reconciled\": {}, \"cell_limit\": {}, \"overflow\": {{\"count\": {}, \
          \"bit_count_total\": {}, \"consumed_bits_total\": {}, \"abandoned_bits_total\": {}}}, \
@@ -389,65 +389,56 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
         overflow.consumed_bits_total,
         overflow.abandoned_bits_total,
         agg.retains_payloads(),
-    ));
+    );
     for (i, (key, cell)) in agg.cells_sorted().iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str("{\"kind\": ");
-        push_json_string_ascii(out, &format!("{:?}", key.kind));
-        out.push_str(", \"cause\": ");
-        push_json_string_ascii(out, &format!("{:?}", key.cause));
-        out.push_str(", \"group_path\": ");
-        push_json_string_ascii(out, &key.group_path);
-        out.push_str(&format!(
-            ", \"function_count\": {}, \"record_handle\": {}, \"consumed_bits\": {}, \
+        // Both debug labels are fieldless enum variants. Only the path is wire text.
+        let _ = write!(
+            out,
+            "{{\"kind\": \"{:?}\", \"cause\": \"{:?}\", \"group_path\": {}, \
+             \"function_count\": {}, \"record_handle\": {}, \"consumed_bits\": {}, \
              \"payload_preserved\": {}, \"count\": {}, \"bit_count_total\": {}, \
              \"consumed_bits_total\": {}, \"abandoned_bits_total\": {}, \"samples\": [",
+            key.kind,
+            key.cause,
+            ascii(&key.group_path),
             key.function_count,
-            json_number_or_null(key.record_handle),
+            Optional(key.record_handle),
             key.consumed_bits,
             key.payload_preserved,
             cell.count,
             cell.bit_count_total,
             cell.consumed_bits_total,
             cell.abandoned_bits_total,
-        ));
+        );
         for (j, sample) in cell.samples.iter().enumerate() {
             if j > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "{{\"actor_net_guid\": {}, \"bit_count\": {}, \"abandoned_bits\": {}, \
-                 \"record_offset\": {}, \"payload_hex\": ",
+                 \"record_offset\": {}, \"payload_hex\": {}, \"payload_truncated\": {}}}",
                 sample.actor_net_guid,
                 sample.bit_count,
                 sample.abandoned_bits,
-                json_number_or_null(sample.record_offset),
-            ));
-            match &sample.payload_hex {
-                Some(hex) => push_json_string_ascii(out, hex),
-                None => out.push_str("null"),
-            }
-            out.push_str(&format!(
-                ", \"payload_truncated\": {}}}",
-                sample.payload_truncated
-            ));
+                Optional(sample.record_offset),
+                Optional(sample.payload_hex.as_deref().map(ascii)),
+                sample.payload_truncated,
+            );
         }
         out.push_str("]}");
     }
     out.push_str("]}");
 }
 
-fn json_number_or_null<T: std::fmt::Display>(value: Option<T>) -> String {
-    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        NetStats, build_label, json_number_or_null, net_members, publish_json_file,
-        reject_input_output_alias, write_json_file,
+        NetStats, Optional, build_label, net_members, publish_json_file, reject_input_output_alias,
+        write_json_file,
     };
 
     /// Each counter under its own name with its own value, then the three
@@ -485,8 +476,8 @@ mod tests {
     /// present branch is pinned here rather than by any real output.
     #[test]
     fn optional_numbers_render_as_the_number_or_null() {
-        assert_eq!(json_number_or_null(Some(7u32)), "7");
-        assert_eq!(json_number_or_null(None::<u64>), "null");
+        assert_eq!(Optional(Some(7u32)).to_string(), "7");
+        assert_eq!(Optional(None::<u64>).to_string(), "null");
     }
 
     #[test]

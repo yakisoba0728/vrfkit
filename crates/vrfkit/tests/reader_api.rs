@@ -122,6 +122,28 @@ fn records_and_native_events_preserve_raw_data_and_file_order() {
 }
 
 #[test]
+fn diagnostic_payload_samples_match_the_first_96_decoded_bytes() {
+    for len in [96, 97] {
+        let packet = unresolved_packet_with(&vec![false; len * 8]);
+        let data = replay(&frame(1.0, &[], 0, &[&packet]));
+        let mut raw = Vec::new();
+        ReplayReader
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    raw.extend_from_slice(batch.fields[0].raw_bits.as_deref().unwrap());
+                }
+                Ok::<(), Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(raw.len(), len);
+        let prefix: String = raw[..96].iter().map(|byte| format!("{byte:02x}")).collect();
+        let report = check_diagnostic_counts(&data, Default::default());
+        assert!(report.contains(&format!("\"payload_hex\": \"{prefix}\"")));
+        assert!(report.contains(&format!("\"payload_truncated\": {}", len > 96)));
+    }
+}
+
+#[test]
 fn rejected_partials_retain_the_wire_close_reason_and_unaligned_payload() {
     for reason in 0..15 {
         let mut bits = BitWriter::new();

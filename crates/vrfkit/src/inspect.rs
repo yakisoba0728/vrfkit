@@ -8,7 +8,7 @@ use std::path::Path;
 use vrf_container::{ChunkType, Preamble};
 
 use crate::error::CliError;
-use crate::json::{Object, push_json_string_ascii};
+use crate::json::{Hex, Object, Optional, ascii};
 use crate::reader_input::FileInput;
 
 fn friendly_name(value: &str, redact_identifiers: bool) -> &str {
@@ -125,22 +125,6 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     Ok(())
 }
 
-/// `bytes` as lowercase hex, two digits each.
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn push_option_string(out: &mut String, value: Option<&str>) {
-    match value {
-        Some(text) => push_json_string_ascii(out, text),
-        None => out.push_str("null"),
-    }
-}
-
 fn push_custom_versions(object: &mut Object<'_>, versions: &[([u32; 4], i32)]) {
     object.array("custom_versions", versions, |out, _, (guid, version)| {
         let _ = write!(
@@ -167,16 +151,12 @@ fn inspect_json(
     let mut doc = Object::begin(&mut text, 0);
     doc.add("file_size_bytes", file_size);
     doc.object("replay_info", |info_object| {
-        let mut friendly = String::new();
-        push_option_string(
-            &mut friendly,
-            (!redact_identifiers).then_some(info.friendly_name.as_str()),
-        );
+        let friendly = (!redact_identifiers).then(|| ascii(&info.friendly_name));
         info_object
             .add("length_in_ms", info.length_in_ms)
             .add("network_version", info.network_version)
             .add("changelist", info.changelist)
-            .add("friendly_name", friendly)
+            .add("friendly_name", Optional(friendly))
             .add("is_live", info.is_live)
             .add("timestamp_ticks", info.timestamp)
             .add("compressed", info.compressed)
@@ -185,10 +165,6 @@ fn inspect_json(
         push_custom_versions(info_object, &info.custom_versions);
     });
     doc.object("header", |h| {
-        let mut branch = String::new();
-        push_json_string_ascii(&mut branch, &ver.branch);
-        let mut platform = String::new();
-        push_json_string_ascii(&mut platform, &header.platform);
         h.add("network_version", header.network_version)
             .add("network_checksum", header.network_checksum)
             .add(
@@ -199,61 +175,41 @@ fn inspect_json(
                 "game_network_protocol_version",
                 header.game_network_protocol_version,
             )
-            .add(
-                "guid",
-                format_args!(
-                    "[{}, {}, {}, {}]",
-                    header.guid[0], header.guid[1], header.guid[2], header.guid[3]
-                ),
-            )
+            .guid(header.guid)
             .add(
                 "replay_version",
                 format_args!(
                     "{{ \"major\": {}, \"minor\": {}, \"patch\": {}, \"changelist\": {}, \
-                     \"branch\": {branch} }}",
-                    ver.major, ver.minor, ver.patch, ver.changelist
+                     \"branch\": {} }}",
+                    ver.major,
+                    ver.minor,
+                    ver.patch,
+                    ver.changelist,
+                    ascii(&ver.branch)
                 ),
             )
             .add("ue4_version", header.ue4_version)
             .add("ue5_version", header.ue5_version)
             .add("package_version_license", header.package_version_license)
             .add("flags", header.flags)
-            .add("platform", platform)
+            .add("platform", ascii(&header.platform))
             .add("build_config", header.build_config)
             .add("build_target_type", header.build_target_type)
             .add("trailing_bytes", header.trailing_bytes);
-        for (key, value) in [
-            ("min_record_hz", header.min_record_hz),
-            ("max_record_hz", header.max_record_hz),
-            ("frame_limit_in_ms", header.frame_limit_in_ms),
-            ("checkpoint_limit_in_ms", header.checkpoint_limit_in_ms),
-        ] {
-            // Not finite is not JSON: absent, as the manifest renders it.
-            if value.is_finite() {
-                h.add(key, value);
-            } else {
-                h.add(key, "null");
-            }
-        }
+        h.recording_limits(header);
         push_custom_versions(h, &header.custom_versions);
         // Both forms of the 12.06+ extension: the text when it is exactly one
         // NUL-terminated string, and the bytes always (null for the legacy layout, which
         // has no extension).
-        let raw = header.valorant_header_extension_raw.as_deref();
-        let mut extension = String::new();
-        push_option_string(&mut extension, header.valorant_header_extension.as_deref());
-        let raw_hex = raw.map_or_else(|| "null".to_owned(), |bytes| format!("\"{}\"", hex(bytes)));
-        h.add("valorant_header_extension", extension)
-            .add("valorant_header_extension_hex", raw_hex);
-        h.array(
-            "level_names_and_times",
-            &header.level_names_and_times,
-            |out, _, (name, time)| {
-                out.push_str("{ \"name\": ");
-                push_json_string_ascii(out, name);
-                let _ = write!(out, ", \"time_ms\": {time} }}");
-            },
+        h.add(
+            "valorant_header_extension",
+            Optional(header.valorant_header_extension.as_deref().map(ascii)),
+        )
+        .add(
+            "valorant_header_extension_hex",
+            Optional(header.valorant_header_extension_raw.as_deref().map(Hex)),
         );
+        h.levels(header, ascii);
         h.array(
             "game_specific_data_lengths",
             &header.game_specific_data,
