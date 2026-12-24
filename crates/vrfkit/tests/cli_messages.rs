@@ -65,6 +65,23 @@ fn a_valued_options_value_is_not_a_help_or_version_request() {
 }
 
 #[test]
+fn an_option_cannot_consume_another_option_or_the_end_marker_as_a_path() {
+    let run = vrfkit(&["diag", "--json", "--", "-V"]);
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert!(run.stderr.contains("--json requires a file path"));
+
+    if cfg!(feature = "export") {
+        let run = vrfkit(&["export", "missing.vrf", "--out", "--cancel-file=cancel"]);
+        assert_eq!(run.code, Some(1));
+        assert!(
+            run.stderr.contains("--out requires a directory path"),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
 fn input_errors_name_the_path() {
     let dir = scratch("cli-messages", "input");
     let missing = dir.join("missing.vrf");
