@@ -5,12 +5,13 @@ subsequently replicated. For example, an equip input contains a NetGUID. A
 slot press contains a slot selection. To find out which item the character
 actually equipped, check `NewCurrentEquippable` too.
 
-Start with a [CLI export](USAGE.md) made with `--checkpoints`. Choose three
+Start with a [CLI export](USAGE.md) made with `--checkpoints`. Choose four
 new output directories outside the export. Only the modifiers and the optional
 effect join need the checkpoint tables.
 
 ```bash
 python tools/extract_input_actions.py --export-dir export --out-dir actions
+python tools/extract_item_sequences.py --export-dir export --out-dir sequences
 python tools/extract_slot_modifiers.py --export-dir export --out-dir modifiers
 python tools/extract_hold_interactions.py --export-dir export --out-dir holds --with-effects
 ```
@@ -146,13 +147,92 @@ All 6,290,852 nonzero references resolved to an actor class. Of the
 6,193,274 nonzero tag-4 calls, 5,237,678 matched the nearest same-character
 `NewCurrentEquippable` within 50 ms by **item**, and 4,523,349 matched at
 the exact time. The separate trailer byte was 1 on 3,997,995 null and
-452,667 non-null calls. Its meaning remains open.
+452,667 non-null calls. [Item sequences](#item-sequences) compare the
+trailer with the next input and independently observed inventory writes.
 
 For tag 8 the nearest loss of ownership within 50 ms was for the same
 item on 97,572 of 97,578 calls. Looking for any loss of ownership at the
 shifted time gave 1,690 hits. There were 48,789 adjacent same-player
 pairs of tag-8 calls identical in time and item. Keep both. Tag 8 was
 absent on 12.10, 12.11 and 13.00.
+
+### Item sequences
+
+Use `extract_item_sequences.py` on one of the 15 builds with controller
+captures. Read `runs.ndjson` alongside `actions.ndjson` from the **same
+export**. The physical row ordinals change when an exporter adds more
+expanded array members. No checkpoint data or external match log is
+needed. A malformed capture, an unresolved body or a bad inventory or
+event witness aborts this comparison. The original windows remain in
+the export and the action report.
+
+Read **all six tags** in physical order, separately for each mapped
+character NetGUID. A run begins at a tag-4 call with trailer byte 1.
+Continue while the next input for that body has the same tag, trailer
+and item reference, including zero. Interleaved inputs for other bodies
+do not break the run. An intervening jump, for example, does. There is no
+timeout. Emit each run at the next different input for that body and
+flush unfinished runs at the end in first-ordinal order.
+
+* `data_row_ordinals` locates every repeated `InputEventData` window.
+  The preceding field is its `PlayerID`. The common body is in
+  `raw_bits_hex` and `bit_count`. The first and last calls retain
+  their times and packets.
+* `following` is the next input on that body. Its `gap_ms` starts at the
+  last call of the run. A missing next input gives JSON null. The
+  receipt calls a non-null tag-4 reference with trailer byte 0 `item0`.
+* `prior` and `next` bracket the **first** call by strict physical row
+  order on the character's `AresInventory.NewCurrentEquippable`.
+  `next_after_last` starts at the last call. `following` has its own
+  brackets. Each witness includes the write ordinal and original bits.
+  A missing write differs from a write of zero. The inventory route uses
+  checksum 3387035138 at handle 21, shifting to 22 on the four measured
+  13.09 and later builds. Verify the actor's open channel and the
+  `InventoryComponent` outer. Of 5,550,325 writes, 208,461 were null.
+* `round_event_ordinal` and `death_event_ordinal` use the latest round
+  start and same-body victim event within 500 ms ending at the first
+  call, ties included. Event ordinals refer to `events.parquet`.
+  The receipt also runs these tests on **each** tag-4 call. Shifted
+  controls move the entire window two seconds later.
+
+The first comparison holds the deadline fixed at the call time. On
+3,056,118 trailer-one calls the next input for that body had the same
+millisecond. It always arrived in a different packet. It either repeated
+the reference with trailer 1 (3,012,312) or carried a nonzero reference
+with trailer 0 (43,806). Of 2,687,363 such pairs starting with trailer
+0, 2,686,090 continued with a different tag. Equal timestamps alone
+therefore do not explain this pattern.
+
+| Reference | Trailer | Calls | Equal to prior write | Equal to next write within 100 ms | Round start within prior 500 ms | Death within prior 500 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Null | 0 | 157,940 | 157,909 | 25 | 0 | 126,796 |
+| Null | 1 | 3,997,995 | 20,264 | 163 | 3,748,969 | 20,817 |
+| Item | 0 | 5,740,607 | 1,435,563 | 4,196,409 | 200,419 | 19,537 |
+| Item | 1 | 452,667 | 223 | 365,215 | 15,539 | 1,252 |
+
+The shifted round window matched 1,005 null calls with trailer 1. The
+shifted death window matched zero null calls with trailer 0. Treating
+every null as a clear would conflate these two populations.
+
+The second comparison counts runs. There were 211,231 null runs
+and 355,364 non-null runs. The longest null run contained 1,361 calls.
+Of the 566,595 runs, 23 had no following input and 2,167 ended with a
+different kind of input. The remaining 564,405 ended with `item0`.
+For each of those, ask whether the latest inventory write already has
+the **following** reference, first at the start of the run and then at
+the following input.
+
+| Initial reference and following item | Runs | Match at start | Match at following input | Matching latest write between the two inputs |
+|---|---:|---:|---:|---:|
+| Null then item | 211,076 | 191,797 | 191,980 | 183 |
+| Same non-null item | 330,090 | 14 | 324,255 | 324,247 |
+| Different non-null item | 23,239 | 20,207 | 22,703 | 2,496 |
+
+For 324,124 of the 353,329 non-null runs followed by `item0`, the gap
+was 7 or 8 ms. A repeated reference and a return to the earlier item
+leave different inventory evidence. These comparisons do not identify
+the trailer's engine name or establish which input caused a change.
+Keep every original call for timing and input counts.
 
 ### Contiguous release batches
 

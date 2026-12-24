@@ -969,6 +969,7 @@ python tools/extract_patch_geometry.py --export-dir <export> --out-dir <geometry
 python tools/extract_cellular_patches.py --export-dir <export> --out-dir <cellular>
 python tools/extract_levitation.py --export-dir <export> --out-dir <lift> [--with-effects]
 python tools/extract_input_actions.py --export-dir <export> --out-dir <actions>
+python tools/extract_item_sequences.py --export-dir <export> --out-dir <sequences>
 python tools/extract_slot_modifiers.py --export-dir <export> --out-dir <modifiers>
 python tools/extract_hold_interactions.py --export-dir <export> --out-dir <holds> [--with-effects]
 python tools/extract_recovered_rpcs.py --export-dir <export> --out-dir <calls>
@@ -983,6 +984,7 @@ python tools/extract_recovered_rpcs.py --export-dir <export> --out-dir <calls>
 | [Cellular patches](CELLULAR_PATCHES.md) | `cellular_stream.py` selects calls. `cellular_grid.py` and `cellular_neighbors.py` produce `grids.ndjson`, including explicit invalid grids. `cellular_footsteps.py` and `cellular_activity.py` link `pulses.ndjson` and `footsteps.ndjson` to patch references, movement samples and gameplay-effect observations in `causers.ndjson` |
 | [Paprika levitation](LEVITATION.md) | `zones.ndjson` and `pickups.ndjson` link casts, character positions, forces and item transfers. `levitation.py` reads the two arrays. `levitation_tracks.py`, `levitation_force.py` and `levitation_items.py` check actor tracks, force lifetimes and reciprocal ownership. `--with-effects` adds the buff histories |
 | [Input actions](INPUT_EVENTS.md) | `actions.ndjson` keeps both parameter rows and the preceding player, character and slot evidence. `input_event.py` reads each variant. `input_releases.py` marks contiguous release batches and writes their ranges to `release_batches.ndjson` |
+| [Item sequences](INPUT_EVENTS.md#item-sequences) | `runs.ndjson` groups repeated tag-4 inputs per character. `input_item_runs.py` retains the next input, `input_equipment.py` finds the surrounding inventory writes and `input_item_evidence.py` compares both trailer values with inventory, round and death evidence |
 | [Slot modifiers](INPUT_EVENTS.md) | `modifiers.ndjson` contains target slots and observed compatibility values in both streams. `inventory_slots.py` also tracks sparse slot contents for the action and cast readers |
 | [Hold interactions](INPUT_EVENTS.md) | `users.ndjson` and `holds.ndjson` follow starts, clock changes and clears. `hold_interactions.py` checks user, target and progress values. `--with-effects` includes an effects report and same-tick buff observations |
 | [Recovered RPCs](RECOVERED_RPCS.md) | `calls.ndjson` contains raw windows with parameter bit ranges or a rejection. `rpc_signatures.py` selects candidate declarations and `recovered_rpcs.py` checks the call grammar |

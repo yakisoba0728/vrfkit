@@ -31,10 +31,12 @@ all six array routes, including the extra player and observer slots.
 - Seek independent labels for the four [connection codes](CONNECTIONS.md).
   Inspect the 162 base slots that still differ from the prediction
   after the roster comparison. Keep absent and null owners distinct.
-- Resolve the remaining [input](INPUT_EVENTS.md) ambiguities. In particular,
-  tag 4's trailer occurs on both null and non-null references. Timed code
-  3 has several associations and the release-only codes still have no
-  independent press evidence. The six tag layouts are measured.
+- Investigate the exceptions in the [item sequence comparison](INPUT_EVENTS.md#item-sequences).
+  Of 330,090 non-null runs followed by the same item with trailer 0,
+  324,247 have a matching intervening write. Test the remaining runs
+  before assigning an engine name to the trailer. Timed code 3 has
+  several associations and the release-only codes still have no
+  independent press evidence.
 - Test [effect contexts](GAS_AND_PATCHVOLUME_INVESTIGATION.md) that have no
   unique cast match. Keep conflicting owner, avatar, causer and damage
   references distinct. An effect can stay open after the last observation.

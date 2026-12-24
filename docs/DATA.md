@@ -1661,6 +1661,10 @@ older framing tool's `sequence` into a four-bit code and a binary32
 movement clock. Compare each edge with equipment, controller and movement
 evidence. One held input can yield several shots. Many releases occur in
 contiguous batches. Neither is a reliable count of deliberate actions.
+The [item sequence report](INPUT_EVENTS.md#item-sequences) distinguishes
+566,595 runs of tag-4 calls with trailer 1. Only 20,264 of 3,997,995
+null references in those runs agreed with the preceding inventory write.
+Keep a null capture separate from an observed inventory clear.
 
 Two time fields are `Float`, in `value_f64` with their raw payloads kept:
 
