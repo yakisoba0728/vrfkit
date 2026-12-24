@@ -663,10 +663,7 @@ impl ReplicationSink for ExportSink<'_> {
         reader: BitReader<'_>,
     ) {
         if let Some(failures) = self.channel_state.failures.as_mut() {
-            let Some(raw) = copy_raw_bits(reader, failure.bit_count) else {
-                return;
-            };
-            failures.note_payload(&failure, Arc::clone(&self.current_group_path), &raw);
+            failures.note_tail(&failure, &self.current_group_path, reader);
         }
     }
 
@@ -682,7 +679,7 @@ impl ReplicationSink for ExportSink<'_> {
 
     fn on_unresolved_class_net_cache_payload(&mut self, failure: StreamFailure, payload: &[u8]) {
         if let Some(failures) = self.channel_state.failures.as_mut() {
-            failures.note_payload(&failure, Arc::clone(&self.current_group_path), payload);
+            failures.note_payload(&failure, &self.current_group_path, payload);
         }
 
         self.push_field(|names| FieldValues {
@@ -701,7 +698,7 @@ impl ReplicationSink for ExportSink<'_> {
     /// calls it after that block's `on_stream_failure`.
     fn on_stream_failure_payload(&mut self, failure: StreamFailure, payload: &[u8]) {
         if let Some(failures) = self.channel_state.failures.as_mut() {
-            failures.note_payload(&failure, Arc::clone(&self.current_group_path), payload);
+            failures.note_payload(&failure, &self.current_group_path, payload);
         }
     }
 
@@ -2741,6 +2738,57 @@ mod tests {
             cells[1].0.group_path.as_ref(),
             "/Script/ShooterGame.AresAbilitySystemComponent"
         );
+    }
+
+    #[test]
+    fn rep_layout_tail_failure_sample_keeps_partial_byte_and_cap() {
+        let mut rig = Rig::default();
+        rig.state.enable_failure_aggregate(true);
+        let mut sink = rig.sink();
+        sink.set_current_group_path(Arc::from("Group"));
+        let mut raw = [0xff; 97];
+        raw[0] = 0xf8;
+        let mut base = BitReader::with_bit_len(&raw, 3 + 769).unwrap();
+        base.skip_bits(3).unwrap();
+
+        let tail = |bit_count| StreamFailure {
+            kind: vrf_net::pipeline::StreamKind::Rpc,
+            actor_net_guid: NetworkGuid(7),
+            bit_count,
+            function_count: 0,
+            consumed_bits: 0,
+            remaining_bits: u64::from(bit_count),
+            cause: StreamFailureCause::UnverifiedRepLayoutTail,
+            record_handle: None,
+            record_offset: None,
+            payload_preserved: true,
+        };
+        // Empty and short windows do not contribute even a prefix.
+        for bits in [0, 770] {
+            sink.on_rep_layout_tail_failure_payload(tail(bits), base.clone());
+        }
+        for bit_count in [13, 768, 769] {
+            let failure = tail(bit_count);
+            sink.on_stream_failure(failure);
+            sink.on_rep_layout_tail_failure_payload(failure, base.clone());
+        }
+
+        let agg = sink.channel_state.failures.as_ref().unwrap();
+        assert_eq!(agg.total_failures(), 3);
+        assert_eq!(agg.preserved_unresolved(), 3);
+        let cell = agg.cells_sorted()[0].1;
+        let samples = &cell.samples;
+        assert_eq!(
+            samples.iter().map(|s| s.bit_count).collect::<Vec<_>>(),
+            [13, 768, 769]
+        );
+        assert_eq!(samples[0].payload_hex.as_deref(), Some("ff1f"));
+        assert!(!samples[0].payload_truncated);
+        let capped = "ff".repeat(96);
+        assert_eq!(samples[1].payload_hex.as_deref(), Some(capped.as_str()));
+        assert!(!samples[1].payload_truncated);
+        assert_eq!(samples[2].payload_hex.as_deref(), Some(capped.as_str()));
+        assert!(samples[2].payload_truncated);
     }
 
     /// Taking the aggregate drains it, so a checkpoint pass that creates one

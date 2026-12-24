@@ -10,16 +10,25 @@ use std::fmt::{self, Display, Write};
 
 use vrf_container::ReplayHeader;
 
+/// Lowercase hex without separators, shared with diagnostic samples.
+pub(crate) fn hex_digits(bytes: &[u8]) -> impl Iterator<Item = char> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes.iter().flat_map(|&byte| {
+        [
+            char::from(DIGITS[(byte >> 4) as usize]),
+            char::from(DIGITS[(byte & 15) as usize]),
+        ]
+    })
+}
+
 /// Write lowercase hex directly into the JSON string.
 pub(crate) struct Hex<'a>(pub &'a [u8]);
 
 impl Display for Hex<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
         out.write_char('"')?;
-        for &byte in self.0 {
-            out.write_char(char::from(DIGITS[(byte >> 4) as usize]))?;
-            out.write_char(char::from(DIGITS[(byte & 15) as usize]))?;
+        for digit in hex_digits(self.0) {
+            out.write_char(digit)?;
         }
         out.write_char('"')
     }
