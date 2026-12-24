@@ -2,6 +2,8 @@
 //!
 //! It preserves wire identifiers and argument trees; it makes no localization
 //! or gameplay-meaning inference.
+
+use crate::format::WriteNumbers;
 use core::fmt::{self, Write};
 use thiserror::Error;
 use vrf_bitio::{BitError, BitReader};
@@ -147,17 +149,33 @@ impl FTextTree {
     /// `null`. Such values are refused during wire decoding.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut s = String::new();
+        // Typical encoded sizes, including the fixed JSON keys. Larger
+        // numbers, escapes or nested values grow the buffer as needed.
+        let capacity = match self {
+            Self::Empty { .. } => 48,
+            Self::StringTable { table, key, .. } => 96 + table.name.len() + key.len(),
+            Self::AsNumber {
+                culture, format, ..
+            } => culture.len() + if format.is_some() { 320 } else { 128 },
+            Self::Format { .. } => 192,
+        };
+        let mut s = String::with_capacity(capacity);
         self.write_json(&mut s).expect("String write");
         s
     }
+
     fn write_json(&self, s: &mut String) -> fmt::Result {
+        s.push_str("{\"flags\":");
+        let flags = match self {
+            Self::StringTable { flags, .. }
+            | Self::Format { flags, .. }
+            | Self::AsNumber { flags, .. }
+            | Self::Empty { flags } => *flags,
+        };
+        s.write_u32(flags)?;
         match self {
-            Self::StringTable { flags, table, key } => {
-                write!(
-                    s,
-                    r#"{{"flags":{flags},"history":11,"kind":"string_table","table":{{"name":"#
-                )?;
+            Self::StringTable { table, key, .. } => {
+                s.push_str(r#","history":11,"kind":"string_table","table":{"name":"#);
                 json_string(s, &table.name)?;
                 write!(s, r#","number":{}}},"key":"#, table.number)?;
                 json_string(s, key)?;
@@ -165,14 +183,9 @@ impl FTextTree {
                 Ok(())
             }
             Self::Format {
-                flags,
-                source,
-                arguments,
+                source, arguments, ..
             } => {
-                write!(
-                    s,
-                    r#"{{"flags":{flags},"history":3,"kind":"format","source":"#
-                )?;
+                s.push_str(r#","history":3,"kind":"format","source":"#);
                 source.write_json(s)?;
                 s.push_str(r#","arguments":["#);
                 for (i, a) in arguments.iter().enumerate() {
@@ -191,22 +204,20 @@ impl FTextTree {
                 s.push_str("]}");
                 Ok(())
             }
-            Self::Empty { flags } => {
-                write!(s, r#"{{"flags":{flags},"history":255,"kind":"empty"}}"#)
+            Self::Empty { .. } => {
+                s.push_str(r#","history":255,"kind":"empty"}"#);
+                Ok(())
             }
             Self::AsNumber {
-                flags,
                 source_bits,
                 format,
                 culture,
+                ..
             } => {
-                write!(
-                    s,
-                    r#"{{"flags":{flags},"history":4,"kind":"as_number","source":{{"tag":3,"double":"#
-                )?;
+                s.push_str(r#","history":4,"kind":"as_number","source":{"tag":3,"double":"#);
                 let source = f64::from_bits(*source_bits);
                 if source.is_finite() {
-                    write!(s, "{source}")?;
+                    s.write_f64(source)?;
                 } else {
                     s.push_str("null");
                 }
@@ -397,19 +408,27 @@ fn read_string(r: &mut BitReader<'_>) -> Result<String, FTextTreeError> {
     };
     text.ok_or_else(|| BitError::InvalidString { position: start }.into())
 }
+
 pub(crate) fn json_string(s: &mut String, value: &str) -> fmt::Result {
     s.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            c if c <= '\u{1f}' => write!(s, "\\u{:04x}", c as u32)?,
-            c => s.push(c),
+    // Only ASCII bytes need escaping, so each cut is a UTF-8 boundary.
+    let mut start = 0;
+    for (i, byte) in value.bytes().enumerate() {
+        if byte >= b' ' && byte != b'"' && byte != b'\\' {
+            continue;
         }
+        s.push_str(&value[start..i]);
+        match byte {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            b'\n' => s.push_str("\\n"),
+            b'\r' => s.push_str("\\r"),
+            b'\t' => s.push_str("\\t"),
+            _ => write!(s, "\\u{byte:04x}")?,
+        }
+        start = i + 1;
     }
+    s.push_str(&value[start..]);
     s.push('"');
     Ok(())
 }
@@ -739,5 +758,15 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn json_string_escapes_controls_and_keeps_unicode_and_del() {
+        let mut s = String::new();
+        json_string(&mut s, "a\u{0}\u{1f}\"\\\n\r\tb\u{7f}\u{e9}\u{1f600}z").unwrap();
+        assert_eq!(
+            s,
+            "\"a\\u0000\\u001f\\\"\\\\\\n\\r\\tb\u{7f}\u{e9}\u{1f600}z\""
+        );
     }
 }
