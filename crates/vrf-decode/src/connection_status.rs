@@ -13,7 +13,10 @@ use std::fmt;
 
 use vrf_bitio::{BitError, BitReader};
 
-use crate::unique_net_id;
+use crate::{
+    unique_net_id,
+    wire::{is_zero_padded, read_minimal_packed},
+};
 
 #[cfg(test)]
 mod tests;
@@ -90,13 +93,7 @@ fn layout(parent: u32) -> Result<(u8, bool), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    let start = r.position();
-    let value = r.read_int_packed()?;
-    let digits = (32 - value.leading_zeros()).div_ceil(7).max(1);
-    if r.position() - start != u64::from(digits) * 8 {
-        return Err(Error::Layout);
-    }
-    Ok(value)
+    read_minimal_packed(r)?.ok_or(Error::Layout)
 }
 
 fn read_subject(r: &mut BitReader<'_>) -> Result<Subject, Error> {
@@ -197,10 +194,7 @@ pub fn decode_with_roster(
 
 fn read(raw: &[u8], bit_count: u32, parent: u32, extended: bool) -> Result<Delta, Error> {
     let (max_capacity, base) = layout(parent)?;
-    if bit_count == 0 || raw.len() != (bit_count as usize).div_ceil(8) {
-        return Err(Error::Window);
-    }
-    if bit_count % 8 != 0 && raw[raw.len() - 1] >> (bit_count % 8) != 0 {
+    if bit_count == 0 || !is_zero_padded(raw, bit_count) {
         return Err(Error::Window);
     }
     let mut r = BitReader::with_bit_len(raw, u64::from(bit_count))?;

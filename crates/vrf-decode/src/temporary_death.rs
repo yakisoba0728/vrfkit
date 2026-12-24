@@ -6,6 +6,7 @@
 //! notification carries the same changes at the damage component's slots.
 //! See the life report for declaration, player and registry checks.
 
+use crate::wire::{is_zero_padded, read_minimal_packed};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -83,8 +84,8 @@ fn reference(r: &mut BitReader<'_>) -> Result<u32, Error> {
         _ => return Err(Error::Layout),
     };
     let mut bits = r.sub_reader(width)?;
-    let guid = bits.read_int_packed()?;
-    if !bits.at_end() || guid & 1 != 0 || guid < 128 || (width == 24 && guid < 16384) {
+    let guid = read_minimal_packed(&mut bits)?.ok_or(Error::Value)?;
+    if !bits.at_end() || guid & 1 != 0 {
         return Err(Error::Value);
     }
     Ok(guid)
@@ -106,9 +107,7 @@ fn number(r: &mut BitReader<'_>, handle: u8) -> Result<f32, Error> {
 /// an invalid or empty array. Preserve the original bits on all paths.
 pub fn decode(raw: &[u8], bit_count: u32, build: &str, route: Route) -> Result<Vec<Change>, Error> {
     let (parent, allow_two) = layout(build, route)?;
-    if raw.len() != (bit_count as usize).div_ceil(8)
-        || (bit_count % 8 != 0 && raw[raw.len() - 1] >> (bit_count % 8) != 0)
-    {
+    if !is_zero_padded(raw, bit_count) {
         return Err(Error::Window);
     }
     let mut r = BitReader::with_bit_len(raw, bit_count.into())?;

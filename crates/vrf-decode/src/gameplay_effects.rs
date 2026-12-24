@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use vrf_bitio::{BitError, BitReader};
 
 use crate::fastarray::{ChecksumMode, Header, read_header};
+use crate::wire::read_minimal_packed;
 
 #[cfg(test)]
 mod tests;
@@ -165,13 +166,7 @@ fn end(r: &BitReader<'_>) -> Result<(), Error> {
 }
 
 fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    let start = r.position();
-    let value = r.read_int_packed()?;
-    let bytes = (32 - value.leading_zeros()).max(1).div_ceil(7);
-    if r.position() - start != u64::from(bytes) * 8 {
-        return Err(Error::Packed);
-    }
-    Ok(value)
+    read_minimal_packed(r)?.ok_or(Error::Packed)
 }
 
 fn expect(r: &mut BitReader<'_>, expected: u32) -> Result<(), Error> {

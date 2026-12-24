@@ -6,6 +6,7 @@
 //! ownership change can have two identical records. Keep the original row.
 //! `PlayerID` is a separate parameter, never an actor NetGUID.
 
+use crate::wire::read_minimal_packed;
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -141,9 +142,8 @@ pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Er
                 return Err(Error::Unsupported);
             }
             // The very next bit is the IntPacked continuation bit.
-            let item_net_guid = body.read_int_packed()?;
-            let bytes = (32 - item_net_guid.leading_zeros()).max(1).div_ceil(7);
-            if bytes * 8 != n - 4 || item_net_guid & 1 != 0 || (n == 12 && item_net_guid != 0) {
+            let item_net_guid = read_minimal_packed(&mut body)?.ok_or(Error::Reference)?;
+            if !body.at_end() || item_net_guid & 1 != 0 || (n == 12 && item_net_guid != 0) {
                 return Err(Error::Reference);
             }
             if tag == 4 {

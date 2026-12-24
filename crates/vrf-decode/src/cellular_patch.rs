@@ -5,7 +5,11 @@
 //! rows even on error. Both X/Y pairs have the same leaf names. Their checksums
 //! distinguish `NewGrid.Min` from `NewGrid.Max`. See `docs/CELLULAR_PATCHES.md`.
 
-use crate::{FVector, decode::read_fixed_vector_normal};
+use crate::{
+    FVector,
+    decode::read_fixed_vector_normal,
+    wire::{is_zero_padded, read_minimal_packed},
+};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -119,8 +123,8 @@ fn version(branch: &str, route: Route) -> Result<&str, Error> {
 // At most 169 nodes measured. Even the largest count and one-based index
 // require just two groups. Reject overlong representations of small values.
 fn expect(r: &mut BitReader<'_>, wanted: u32) -> Result<(), Error> {
-    let start = r.position();
-    if r.read_int_packed()? != wanted || r.position() - start != if wanted < 128 { 8 } else { 16 } {
+    let actual = read_minimal_packed(r)?.ok_or(Error::Array)?;
+    if actual != wanted {
         return Err(Error::Array);
     }
     Ok(())
@@ -230,8 +234,7 @@ impl Grid {
 fn check(p: Parameter<'_>, checksum: u32, width: u32) -> Result<(), Error> {
     if p.compatible_checksum != checksum
         || p.bit_count != width
-        || p.raw_bits.len() != (width as usize).div_ceil(8)
-        || (width % 8 != 0 && p.raw_bits[p.raw_bits.len() - 1] >> (width % 8) != 0)
+        || !is_zero_padded(p.raw_bits, width)
     {
         return Err(Error::Parameter);
     }

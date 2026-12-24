@@ -28,6 +28,8 @@
 //! | `array` | The RepLayout dynamic-array walker and the nesting schema |
 //! | `structs` | The three named struct blobs, one module each |
 //! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
+//! | `wire` | Exact zero padding and minimal packed integers for strict routes |
+//! | `connection_status` | Opt-in reader for player connection status arrays |
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
@@ -59,6 +61,7 @@ mod decode;
 mod format;
 mod ftext;
 mod types;
+mod wire;
 
 pub mod cnc;
 
