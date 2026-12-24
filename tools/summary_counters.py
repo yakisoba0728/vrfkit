@@ -75,6 +75,11 @@ OBSOLETE_MOVEMENT_CONTRACT = (
 #: Decoder error counters that must be 0 in every pass of a clean export; one
 #: definition shared by verify_build_corpus.py and benchmark_resources.py.
 #: `net` counts come from the parser, `sink` counts from the Parquet sink.
+QUALITY_ZERO = (
+    "content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
+    "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
+    "overlay_errors_unattributed", "unknown_chunks",
+)
 NET_ZERO = (
     "malformed_packets", "partial_errors", "unfinished_partials",
     "unfinished_partial_bits", "bunch_header_failures",
@@ -95,6 +100,16 @@ SINK_ZERO = (
     # component errors include malformed envelopes and unrepresented bodies.
     "cnc_bruteforce_payloads_unwalked",
     "movement_component_errors",
+)
+# Main-pass suffix bits include a measured ActiveGameplayEffects delta.
+# No checkpoint RPC has carried one.
+CHECKPOINT_SINK_ZERO = ("rpc_suffix_bits_dropped",)
+# vrf-net calls the sink beside each of these NetStats increments.
+SINK_NET_EQUAL = (
+    ("sink_rpcs_emitted", "rpcs"),
+    ("sink_actor_opens", "actor_opens"),
+    ("sink_actor_closes", "actor_closes"),
+    ("sink_content_blocks", "content_blocks"),
 )
 
 #: Who reads a line. P: check_export_baseline.py pins every key. G:

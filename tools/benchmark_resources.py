@@ -34,11 +34,8 @@ CHECKPOINT_TABLES = ("checkpoint_actors", "checkpoint_blocks", "checkpoint_expor
                      "checkpoint_guid_entries", "checkpoint_net_guids")
 # Same zero-error contract as verify_build_corpus, without its PyArrow dependency.
 NET_ZERO, SINK_ZERO = sc.NET_ZERO, sc.SINK_ZERO
-QUALITY_ZERO = ("content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
-                "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
-                "unknown_chunks", "frame_non_finite_times")
-TALLIES = (("sink_rpcs_emitted", "rpcs"), ("sink_actor_opens", "actor_opens"),
-           ("sink_actor_closes", "actor_closes"), ("sink_content_blocks", "content_blocks"))
+QUALITY_ZERO = sc.QUALITY_ZERO + ("frame_non_finite_times",)
+TALLIES = sc.SINK_NET_EQUAL
 METRICS = ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
            "cpu_utilization_percent", "peak_rss_bytes", "input_mib_per_second",
            "io_input_blocks", "io_output_blocks", "output_bytes", "parquet_bytes")
@@ -70,7 +67,9 @@ def quality_check(manifest: dict, checkpoints: bool) -> None:
     scopes = [quality]
     if checkpoints:
         cp = quality["checkpoints"]
-        if count(cp, "checkpoint_trailing_bytes") or count(cp, "checkpoint_frame_non_finite_times"):
+        if (count(cp, "checkpoint_trailing_bytes") or count(cp, "checkpoint_frame_non_finite_times")
+                or count(cp, "checkpoint_actor_rows_dropped")
+                or any(count(cp["sink"], key) for key in sc.CHECKPOINT_SINK_ZERO)):
             raise ValueError("checkpoint error counter is nonzero")
         if not count(cp, "checkpoint_chunks"):
             raise ValueError("no checkpoint work observed")
@@ -113,9 +112,7 @@ def fingerprint(directory: Path, log: Path, checkpoints: bool, input_size: int) 
             "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
             "overlay_not_in_table", "overlay_no_field_name")):
         raise ValueError("summary overlay counters do not reconcile")
-    zero_summary = ("overlay_decode_errors", "malformed_packets", "unknown_chunks",
-                    "frame_non_finite_times", "event_layout_mismatches",
-                    *(key for key in SINK_ZERO if key != "overlay_decoded_err"))
+    zero_summary = (*QUALITY_ZERO, *NET_ZERO, *SINK_ZERO, "overlay_decode_errors", "rpc_payloads_lost")
     if any(counters[key] for prefix in ("", "cp_") for name in zero_summary
            if (key := prefix + name) in counters):
         raise ValueError("summary error counter is nonzero")

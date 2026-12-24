@@ -32,18 +32,8 @@ import validate_type_evidence as evidence
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_EVIDENCE = REPO / "tools/fixtures/public_fixture_type_evidence.json"
 NET_ZERO, SINK_ZERO = summary_counters.NET_ZERO, summary_counters.SINK_ZERO
-#: Zero in the checkpoint pass only: main-pass suffix bits are the measured
-#: ActiveGameplayEffects delta, but no checkpoint RPC has carried one.
-CHECKPOINT_SINK_ZERO = ("rpc_suffix_bits_dropped",)
-#: Each sink event tally and the NetStats counter it must equal: vrf-net calls
-#: the sink beside its own increment, so a difference is broken bookkeeping.
-#: `fields_emitted` pairs with fields.parquet's rows instead (`check_export`).
-SINK_NET_EQUAL = (
-    ("sink_rpcs_emitted", "rpcs"),
-    ("sink_actor_opens", "actor_opens"),
-    ("sink_actor_closes", "actor_closes"),
-    ("sink_content_blocks", "content_blocks"),
-)
+CHECKPOINT_SINK_ZERO = summary_counters.CHECKPOINT_SINK_ZERO
+SINK_NET_EQUAL = summary_counters.SINK_NET_EQUAL
 
 
 def require_count(obj, key):
@@ -66,10 +56,7 @@ def manifest_counts(manifest):
     if not isinstance(checkpoints, dict):
         raise ValueError("manifest checkpoint quality must be a JSON object")
     counts, failures = {}, []
-    for key in ("content_blocks_lost", "event_trailing_bytes",
-                "replay_data_trailing_bytes", "event_layout_mismatches",
-                "overlay_error_buckets", "overlay_errors_reported",
-                "overlay_errors_unattributed", "unknown_chunks"):
+    for key in summary_counters.QUALITY_ZERO:
         counts[key] = require_count(quality, key)
         if counts[key]:
             failures.append(f"{key}={counts[key]}")

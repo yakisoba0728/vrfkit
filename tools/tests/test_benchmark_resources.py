@@ -33,18 +33,21 @@ def valid_manifest(checkpoints=False):
         return {"net": net, "sink": sink}
 
     quality = {**dict.fromkeys(bench.QUALITY_ZERO, 0), **scope(),
-               "checkpoints_enabled": checkpoints, "checkpoints": None}
+               "overlay_errors_unattributed": 0, "checkpoints_enabled": checkpoints, "checkpoints": None}
     if checkpoints:
         quality["checkpoints"] = {**scope(), "checkpoint_chunks": 1,
+                                  "checkpoint_actor_rows_dropped": 0,
                                   "checkpoint_trailing_bytes": 0, "checkpoint_frame_non_finite_times": 0}
+        quality["checkpoints"]["sink"]["rpc_suffix_bits_dropped"] = 0
     return {"source_file": "/private/example.vrf", "elapsed_ms": 1,
             "source_size_bytes": 6, "quality": quality,
             "players": [{"subject": "private-player-marker"}], "replay_build": "synthetic"}
 
 
-def valid_log(checkpoints=False, decoded=1):
+def valid_log(checkpoints=False, decoded=1, **overrides):
     counters = dict.fromkeys(sc.WHERE, 0)
     counters["overlay_decoded_ok"] = counters["overlay_rows_offered"] = decoded
+    counters.update(overrides)
     return "\n".join(sc.render(line, counters) for line in sc.SPEC
                      if checkpoints or not line.keys[0].startswith("cp_"))
 
@@ -312,6 +315,37 @@ class EquivalenceTests(TempDirTestCase):
             log.write_text(text, encoding="utf-8")
             with self.assertRaises(ValueError):
                 bench.fingerprint(directory, log, False, 6)
+
+    def test_printed_network_errors_invalidate_an_otherwise_clean_sample(self):
+        directory, log = self.make_export()
+        for key in (*sc.NET_ZERO, "rpc_payloads_lost"):
+            if key in sc.WHERE:
+                with self.subTest(key=key):
+                    log.write_text(valid_log(**{key: 1}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "summary error counter"):
+                        bench.fingerprint(directory, log, False, 6)
+        log.write_text(valid_log(unresolved_rpc_payloads_preserved=2, rpc_suffix_bits_dropped=3,
+                                 skipped_bits=4), encoding="utf-8")
+        bench.fingerprint(directory, log, False, 6)
+
+    def test_quality_and_checkpoint_loss_counters_are_required_and_zero(self):
+        manifest = valid_manifest(True)
+        quality = manifest["quality"]
+        cp = quality["checkpoints"]
+        quality["net"].update(rpc_stream_failures=3, unresolved_rpc_payloads_preserved=3)
+        quality["sink"]["rpc_suffix_bits_dropped"] = 4
+        cp["checkpoint_movement_rows_dropped"] = 7
+        bench.quality_check(manifest, True)
+        for scope, key in ((quality, "overlay_errors_unattributed"), (cp, "checkpoint_actor_rows_dropped"),
+                           (cp["sink"], "rpc_suffix_bits_dropped")):
+            for value in (1, True, -1, "0", None):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    scope[key] = value
+                    bench.quality_check(manifest, True)
+            del scope[key]
+            with self.subTest(key=key, missing=True), self.assertRaisesRegex(KeyError, key):
+                bench.quality_check(manifest, True)
+            scope[key] = 0
 
     def test_nonfinite_and_duplicate_json_are_rejected(self):
         for text in ('{"x":NaN}', '{"x":Infinity}', '{"x":1,"x":2}'):
