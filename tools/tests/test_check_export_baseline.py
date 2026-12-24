@@ -231,7 +231,6 @@ class CrossCheckTests(TempDirTestCase):
                 self.assertIn("omits required",
                               " ".join(guard.checkpoint_manifest_errors(root)))
 
-
 #: Checkpoint GUID declarations, independent of how an index is encoded:
 #: `(checkpoint_index, net_guid, wire outer, target)`, where `target` is a
 #: literal path or an int k meaning "a reference to this checkpoint's k-th
@@ -722,6 +721,38 @@ class ManifestCheckTests(TempDirTestCase):
             "tracked_rewards_opaque_empty_variants")
         self.assertIn("manifest omits tracked rewards opaque-empty",
                       self.errors(flat, AGREEING_COUNTERS))
+
+    def test_malformed_json_cannot_attest_main_or_checkpoint_counts(self):
+        root = self.tmp()
+        quality = manifest_quality()
+        quality["checkpoints"].update(
+            checkpoint_actor_rows_dropped=0, checkpoint_path_resolution_mode="preceding_literal_zero_based",
+            checkpoint_literal_paths=1, checkpoint_indexed_paths=0,
+            checkpoint_resolved_path_indices=0, checkpoint_guid_entries=1)
+        path = root / "manifest.json"
+        valid = json.dumps({"quality": quality})
+        path.write_text(valid, encoding="utf-8")
+        self.assertEqual(guard.manifest_errors(root, AGREEING_COUNTERS, True), [])
+        self.assertEqual(guard.checkpoint_manifest_errors(root), [])
+        for extra in ('"quality": null', '"x": NaN', '"x": Infinity', '"x": -Infinity', '"x": 1e309'):
+            with self.subTest(extra=extra):
+                path.write_text("{" + extra + ", " + valid[1:], encoding="utf-8")
+                self.assertIn("manifest omits its quality data",
+                              " ".join(guard.manifest_errors(root, AGREEING_COUNTERS, True)))
+                self.assertIn("omits required", " ".join(guard.checkpoint_manifest_errors(root)))
+
+    def test_manifest_rejects_missing_quality_objects_and_boolean_counts(self):
+        root = self.tmp()
+        path = root / "manifest.json"
+        for data in (b"[]", b"null", b'{"quality": []}', b'{"quality": null}', b'{"quality": "\\xff"}'):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                self.assertIn("manifest omits", " ".join(guard.manifest_errors(root, AGREEING_COUNTERS, True)))
+                self.assertIn("omits required", " ".join(guard.checkpoint_manifest_errors(root)))
+        quality = manifest_quality()
+        quality["sink"]["movement_component_streams"] = True
+        self.assertIn("missing or invalid native movement counter: movement_component_streams",
+                      self.errors(quality, AGREEING_COUNTERS))
 
 
 class MainTests(TempDirTestCase):

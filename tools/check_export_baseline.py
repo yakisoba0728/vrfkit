@@ -29,7 +29,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -38,7 +37,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file
+from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file, strict_json_loads
 from wire_bits import read_parquet
 
 REPO = Path(__file__).resolve().parent.parent
@@ -140,7 +139,7 @@ def unpinnable(current: dict) -> list[str]:
 def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> list[str]:
     """Checkpoint actor rows must be written, never silently dropped."""
     try:
-        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest = strict_json_loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
         checkpoints = manifest["quality"]["checkpoints"]
         dropped = checkpoints["checkpoint_actor_rows_dropped"]
         mode = checkpoints["checkpoint_path_resolution_mode"]
@@ -380,13 +379,15 @@ def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool) -> list[st
     """Each MANIFEST_CHECKS count must be a nonnegative integer equal to the
     summary's; `what` names it in every message."""
     try:
-        quality = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))["quality"]
+        quality = strict_json_loads(
+            (out_dir / "manifest.json").read_text(encoding="utf-8"))["quality"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"manifest omits its quality data: {exc}"]
     errors = []
     scopes = [("main", quality)]
     if checkpoints:
-        scopes.append(("checkpoint", quality.get("checkpoints")))
+        scopes.append(("checkpoint", quality.get("checkpoints")
+                       if isinstance(quality, dict) else None))
     for name, scope in scopes:
         if not isinstance(scope, dict) or not isinstance(scope.get("sink"), dict):
             errors.append(f"manifest omits {name} sink quality data")
