@@ -41,7 +41,7 @@ from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file, stri
 from wire_bits import read_parquet
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
+DEFAULT_EXE = sc.DEFAULT_EXE
 
 #: The summary counters the baselines pin, main pass and `--checkpoints` pass.
 COUNTERS = sc.keys("P", checkpoint=False)

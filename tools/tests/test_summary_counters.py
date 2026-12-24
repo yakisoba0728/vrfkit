@@ -78,6 +78,20 @@ def rust_name(expr: str) -> str:
 
 
 class BaselineInputs(unittest.TestCase):
+    def test_default_executables_follow_the_host_platform(self):
+        import check_corpus_baseline
+        import check_export_baseline
+        import check_metrics_baseline
+        import validate_metrics_corpus
+
+        native = "vrfkit.exe" if os.name == "nt" else "vrfkit"
+        for script, exe in ((check_corpus_baseline, check_corpus_baseline.DEFAULT_EXE),
+                            (check_export_baseline, check_export_baseline.DEFAULT_EXE),
+                            (check_metrics_baseline, check_metrics_baseline.DEFAULT_EXE),
+                            (validate_metrics_corpus, validate_metrics_corpus.VRFKIT)):
+            with self.subTest(script=script.__name__):
+                self.assertEqual(exe, REPO / "target" / "release" / native)
+
     def test_both_stored_separator_styles_resolve_under_the_corpus_directory(self):
         root = Path("corpus")
         with mock.patch.dict(os.environ, {"VRFKIT_CORPUS_DIR": str(root)}):

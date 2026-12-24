@@ -24,7 +24,7 @@ from corpus_scan import find_replays  # noqa: E402
 import summary_counters as sc  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
+DEFAULT_EXE = sc.DEFAULT_EXE
 
 
 def _oracle(exe: Path, replay: Path):

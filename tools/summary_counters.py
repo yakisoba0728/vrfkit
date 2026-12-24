@@ -22,6 +22,9 @@ from typing import NamedTuple
 
 from atomic_io import atomic_write_text, strict_json_loads
 
+DEFAULT_EXE = (Path(__file__).resolve().parents[1] / "target" / "release"
+               / ("vrfkit.exe" if os.name == "nt" else "vrfkit"))
+
 ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {} kills / "
                   "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
                   "{} visible overrides / {} using characters / {} spawned attributes / "

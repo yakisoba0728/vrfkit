@@ -44,7 +44,7 @@ import summary_counters as sc
 from atomic_io import atomic_write_text, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
+DEFAULT_EXE = sc.DEFAULT_EXE
 BUNDLE_TOOL = REPO / "tools" / "to_valplay_bundle.py"
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "metrics_builds.json"
 

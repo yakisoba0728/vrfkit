@@ -33,7 +33,7 @@ REPO = Path(__file__).resolve().parent.parent
 VALPLAY = Path(os.environ.get("VRFKIT_VALPLAY_DIR", ""))
 EXPORTS = VALPLAY / "pipeline" / "exports"
 VRF_DIR = VALPLAY / "data" / "raw" / "vrf"
-VRFKIT = REPO / "target" / "release" / "vrfkit.exe"
+VRFKIT = cmb.DEFAULT_EXE
 
 # Present in metrics.json but not a metric: provenance that necessarily differs
 # because the two bundles live at different paths.
