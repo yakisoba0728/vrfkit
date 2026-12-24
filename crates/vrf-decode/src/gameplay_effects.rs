@@ -10,7 +10,7 @@
 //! one component, not to an actor or an ability. The raw row remains the source
 //! for unsupported variants. There is no partial result on error.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use vrf_bitio::{BitError, BitReader};
 
 use crate::fastarray::{ChecksumMode, Header, read_header};
@@ -133,19 +133,35 @@ pub fn decode(payload: &[u8], bit_count: u32, window: Window) -> Result<Delta, E
     if header.num_changed > MAX_COUNT || header.num_deletes > MAX_COUNT {
         return Err(Error::Count);
     }
-    let mut deleted_replication_ids = Vec::new();
-    let mut ids = BTreeSet::new();
+    // Most deltas contain only one or two IDs. Use one set across both
+    // lists, with a bounded linear scan for small deltas and hashing above it.
+    let total = (header.num_changed + header.num_deletes) as usize;
+    let mut small = [0; 8];
+    let mut used = 0;
+    let mut large = (total > small.len()).then(|| HashSet::with_capacity(total));
+    let mut insert = |id| {
+        if let Some(ids) = &mut large {
+            return ids.insert(id);
+        }
+        if small[..used].contains(&id) {
+            return false;
+        }
+        small[used] = id;
+        used += 1;
+        true
+    };
+    let mut deleted_replication_ids = Vec::with_capacity(header.num_deletes as usize);
     for _ in 0..header.num_deletes {
         let id = r.read_i32()?;
-        if !ids.insert(id) {
+        if !insert(id) {
             return Err(Error::DuplicateId);
         }
         deleted_replication_ids.push(id);
     }
-    let mut changed_items = Vec::new();
+    let mut changed_items = Vec::with_capacity(header.num_changed.min(8) as usize);
     for _ in 0..header.num_changed {
         let change = item(&mut r)?;
-        if !ids.insert(change.replication_id) {
+        if !insert(change.replication_id) {
             return Err(Error::DuplicateId);
         }
         changed_items.push(change);
@@ -204,7 +220,7 @@ fn array<T>(
     if count > MAX_COUNT {
         return Err(Error::Count);
     }
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(count.min(16) as usize);
     for index in 0..count {
         expect(r, index + 1)?;
         items.push(read(r)?);
