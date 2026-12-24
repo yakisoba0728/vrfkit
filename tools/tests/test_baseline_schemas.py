@@ -163,6 +163,62 @@ class BaselineSchemaTests(TempDirTestCase):
                          "team_score.Red"):
             self.assertIn(expected, joined)
 
+    def _corpus_baseline(self):
+        entry = dict.fromkeys(schemas.CORPUS_TOTALS, 1)
+        return {"corpus": "sample", "branches": {"release": 1}, "totals": entry,
+                "per_file": {"sample.vrf": dict(entry, branch="release", rate="100.000000")}}
+
+    def test_export_counters_and_parquet_sizes_are_u64_counts(self):
+        path = schemas.BASELINES / "export_02d4d478.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for record, key in ((data["counters"], "chunks"), (data["parquet"]["fields"], "rows"),
+                            (data["parquet"]["fields"], "bytes")):
+            for n in (2**64, -1, True, False, 1.0, 0, 2**64 - 1):
+                with self.subTest(key=key, n=n):
+                    record[key] = n
+                    problems = schemas.validate_export_baseline(path, data)
+                    self.assertEqual(bool(problems), type(n) is not int or not 0 <= n < 2**64, problems)
+
+    def test_corpus_per_file_counts_are_u64_and_totals_stay_unbounded(self):
+        path = Path("build_sample.json")
+        for key in schemas.CORPUS_TOTALS:
+            data = self._corpus_baseline()
+            entry = data["per_file"]["sample.vrf"]
+            entry[key] = data["totals"][key] = 2**64
+            problems = schemas.validate_corpus_baseline(path, data)
+            self.assertIn(f"sample.vrf.{key}", " ".join(problems))
+            entry[key] -= 1
+            data["per_file"]["second.vrf"] = dict(entry)
+            data["branches"]["release"] = 2
+            data["totals"] = {k: 2 * entry[k] for k in schemas.CORPUS_TOTALS}
+            self.assertEqual(schemas.validate_corpus_baseline(path, data), [])
+
+    def test_corpus_rate_must_be_a_percentage_string(self):
+        data = self._corpus_baseline()
+        for rate in (True, False, 100, 100.0, None, "not-a-rate"):
+            with self.subTest(rate=rate):
+                data["per_file"]["sample.vrf"]["rate"] = rate
+                problems = schemas.validate_corpus_baseline(Path("build_sample.json"), data)
+                self.assertIn("rate is not a percentage", " ".join(problems))
+
+    def test_corpus_totals_and_branches_are_nonnegative_integers(self):
+        for section, key in (("totals", "blocks"), ("branches", "release")):
+            for value in (True, False, 1.0, -1):
+                data = self._corpus_baseline()
+                data[section][key] = value
+                problems = schemas.validate_corpus_baseline(Path("build_sample.json"), data)
+                self.assertIn(f"{section}.{key}", " ".join(problems))
+
+    def test_corpus_rejects_incomplete_or_malformed_aggregate_maps(self):
+        for section in ("totals", "branches"):
+            data = self._corpus_baseline()
+            del data[section]
+            for invalid in (None, [], {}):
+                if invalid is not None:
+                    data[section] = invalid
+                problems = schemas.validate_corpus_baseline(Path("build_sample.json"), data)
+                self.assertIn(section, " ".join(problems))
+
     def _copy_baselines(self) -> Path:
         root = self.tmp()
         for path in schemas.BASELINES.glob("*.json"):

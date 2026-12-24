@@ -155,8 +155,8 @@ def validate_export_baseline(path: Path, data: dict) -> list[str]:
         problems.append(f"{path.name}: {sc.OBSOLETE_MOVEMENT_CONTRACT}")
     _keys(path, counters, set(expected_counters), problems)
     for key, value in counters.items():
-        if not _nonnegative_int(value):
-            problems.append(f"{path.name}: counters.{key} must be a non-negative integer")
+        if not sc.is_u64_count(value):
+            problems.append(f"{path.name}: counters.{key} must be a u64 count")
 
     expected_tables = set(MAIN_PARQUET) | (set(CHECKPOINT_PARQUET_FILES) if checkpoint else set())
     parquet = _object(path, data, "parquet", problems)
@@ -167,9 +167,9 @@ def validate_export_baseline(path: Path, data: dict) -> list[str]:
             continue
         _keys(path, record, {"rows", "bytes", "sha256"}, problems)
         for field in ("rows", "bytes"):
-            if not _nonnegative_int(record.get(field)):
+            if not sc.is_u64_count(record.get(field)):
                 problems.append(
-                    f"{path.name}: parquet.{name}.{field} must be a non-negative integer"
+                    f"{path.name}: parquet.{name}.{field} must be a u64 count"
                 )
         digest = record.get("sha256")
         if not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
@@ -201,17 +201,22 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
         else:
             problems.append(f"{path.name}: {name}.branch must be a non-empty string")
         try:
-            rate = float(entry.get("rate"))
-        except (TypeError, ValueError, OverflowError):
+            rate = float(entry["rate"]) if isinstance(entry.get("rate"), str) else -1
+        except ValueError:
             rate = -1
         if not 0 <= rate <= 100:
             problems.append(f"{path.name}: {name}.rate is not a percentage")
         for key in CORPUS_TOTALS:
             value = entry.get(key)
-            if not _nonnegative_int(value):
-                problems.append(f"{path.name}: {name}.{key} must be a non-negative integer")
+            if not sc.is_u64_count(value):
+                problems.append(f"{path.name}: {name}.{key} must be a u64 count")
             else:
                 summed[key] += value
+    # A sum over multiple replays can legitimately exceed u64.
+    for label, values in (("totals", totals), ("branches", branches)):
+        for key, value in values.items():
+            if not _nonnegative_int(value):
+                problems.append(f"{path.name}: {label}.{key} must be a non-negative integer")
     if dict(seen_branches) != branches:
         problems.append(f"{path.name}: branches do not count per_file entries")
     if dict(summed) != totals:
