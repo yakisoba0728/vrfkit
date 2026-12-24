@@ -35,8 +35,6 @@ pub const MAX_ARCHIVE_FSTRING_BYTES: i64 = 1024 * 1024;
 /// Five 7-bit chunks cover a `u32` (35 bits); a sixth means a malformed stream.
 const MAX_INT_PACKED_BYTES: u32 = 5;
 
-/// Bits of a longest packed integer: the window the register path needs.
-const INT_PACKED_REGISTER_BITS: u64 = 8 * MAX_INT_PACKED_BYTES as u64;
 const LAST_INT_PACKED_SHIFT: u32 = 7 * (MAX_INT_PACKED_BYTES - 1);
 
 /// The final chunk's largest legal payload: at shift 28 a `u32` has 4 bits left.
@@ -430,80 +428,41 @@ impl<'a> BitReader<'a> {
         Ok(Some((handle, self.read_int_packed()?)))
     }
 
-    /// Read Unreal's `SerializeIntPacked`: per byte, 7 payload bits above a
-    /// continuation bit, chunks little-endian. One register load when the
-    /// window holds all five possible bytes, a byte loop otherwise, with the
-    /// same value, error and final position either way; callers classify
-    /// malformed blocks by the byte loop's `requested: 8` EOF. The fifth chunk's overflow
-    /// check (unchecked, `16u32 << 28 == 0` is `Ok(0)`, every property loop's
-    /// terminator) is peeled out of the loop after the continuation test, so a
-    /// runaway wins (docs/PERFORMANCE_NOTES.md#read_int_packed-peeling-the-overflow-check).
+    /// Read Unreal's `SerializeIntPacked`. Each byte carries seven payload
+    /// bits above a continuation bit, least significant chunk first.
+    /// On truncation, consume only complete bytes and report the next
+    /// eight-bit read as EOF. A fifth continuation takes precedence over
+    /// an overflowing fifth payload.
     #[inline]
     pub fn read_int_packed(&mut self) -> Result<u32> {
-        if self.bits_remaining() >= INT_PACKED_REGISTER_BITS {
-            return self.int_packed_in_register();
-        }
-        self.read_int_packed_bytewise()
-    }
-
-    /// [`Self::read_int_packed`] with all five possible bytes in the window:
-    /// one load, the position advanced once, and the same value, error and
-    /// final position as the byte loop. `load_u64` holds at least 57 bits after
-    /// the shift, and the window guarantees the 40 used are real stream bits.
-    #[inline]
-    fn int_packed_in_register(&mut self) -> Result<u32> {
-        let start = self.cursor;
-        let word = self.load_u64((start >> 3) as usize) >> (start & 7);
-        // Byte k holds its continuation bit at bit 8k and 7 payload bits above.
-        let more = !word & 0x0101_0101;
-        if more != 0 {
-            // First byte whose continuation bit is clear: 1..=4 bytes, none is
-            // the fifth chunk, so nothing can overflow.
-            let bytes = (more.trailing_zeros() >> 3) + 1;
-            let payload = ((word >> 1) & 0x7F)
-                | ((word >> 2) & (0x7F << 7))
-                | ((word >> 3) & (0x7F << 14))
-                | ((word >> 4) & (0x7F << 21));
-            self.cursor = start + u64::from(bytes) * 8;
-            return Ok((payload & ((1u64 << (7 * bytes)) - 1)) as u32);
-        }
-        self.cursor = start + INT_PACKED_REGISTER_BITS;
-        let last = (word >> 32) as u8;
-        if last & 1 != 0 {
-            return Err(BitError::MalformedIntPacked {
-                position: start - self.start_bit,
+        let start = self.position();
+        let abs = self.cursor;
+        let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
+        // The first clear continuation bit ends the integer. With all four
+        // set, u32::trailing_zeros returns 32 and we need a fifth byte.
+        let stops = !(word as u32) & 0x0101_0101;
+        let bytes = stops.trailing_zeros() / 8 + 1;
+        let bits = u64::from(bytes) * 8;
+        let remaining = self.bits_remaining();
+        if bits > remaining {
+            // No bit outside the logical window can end a complete byte.
+            self.cursor += remaining & !7;
+            return Err(BitError::Eof {
+                position: self.position(),
+                length: self.len_bits(),
+                requested: 8,
             });
         }
-        let chunk = u32::from(last >> 1);
-        if chunk > LAST_INT_PACKED_MAX {
-            return Err(BitError::IntPackedOverflow {
-                position: start - self.start_bit,
-            });
-        }
+        self.cursor += bits;
         let low = ((word >> 1) & 0x7F)
             | ((word >> 2) & (0x7F << 7))
             | ((word >> 3) & (0x7F << 14))
             | ((word >> 4) & (0x7F << 21));
-        Ok(low as u32 | (chunk << LAST_INT_PACKED_SHIFT))
-    }
-
-    /// The byte loop: the only path within five bytes of the end, where its
-    /// `Eof { requested: 8 }` and the partly advanced position are what
-    /// callers classify.
-    fn read_int_packed_bytewise(&mut self) -> Result<u32> {
-        let start = self.position();
-        let mut value: u32 = 0;
-        let mut shift: u32 = 0;
-        for _ in 0..MAX_INT_PACKED_BYTES - 1 {
-            let next = self.read_u8()?;
-            value |= u32::from(next >> 1) << shift;
-            if next & 1 == 0 {
-                return Ok(value);
-            }
-            shift += 7;
+        if bytes < MAX_INT_PACKED_BYTES {
+            return Ok((low & ((1u64 << (7 * bytes)) - 1)) as u32);
         }
 
-        let last = self.read_u8()?;
+        let last = (word >> 32) as u8;
         if last & 1 != 0 {
             return Err(BitError::MalformedIntPacked { position: start });
         }
@@ -511,7 +470,7 @@ impl<'a> BitReader<'a> {
         if chunk > LAST_INT_PACKED_MAX {
             return Err(BitError::IntPackedOverflow { position: start });
         }
-        Ok(value | (chunk << LAST_INT_PACKED_SHIFT))
+        Ok(low as u32 | (chunk << LAST_INT_PACKED_SHIFT))
     }
 
     /// Read Unreal's `FBitReader::SerializeInt`: `floor(log2(max))` bits, plus
@@ -1295,8 +1254,7 @@ mod tests {
             };
             assert_eq!(encoded.len(), expect_len, "{value}");
             for offset in 0..8u64 {
-                // Trailing zeros up to 8 bytes: from "exactly the varint" to
-                // plenty past it, so both sides of the 40-bit threshold run.
+                // Exercise both padded loads and a full backing word.
                 for tail in 0..=8usize {
                     let bits = encoded.len() * 8;
                     let mut buf = vec![0u8; (offset as usize + bits).div_ceil(8) + tail];
@@ -1316,9 +1274,8 @@ mod tests {
 
     #[test]
     fn int_packed_register_path_is_exact_at_every_truncation() {
-        // Every window length around the 40-bit threshold, for varints of all
-        // five lengths and every bit offset: EOF must still be `requested: 8`
-        // at the byte that is missing, with the bytes before it consumed.
+        // Cut every encoding at every bit offset. EOF must request 8 bits
+        // at the first incomplete byte, with all preceding bytes consumed.
         for value in [5u32, 300, 70_000, 20_000_000, u32::MAX] {
             let encoded = encode_int_packed(value);
             for offset in 0..8u64 {

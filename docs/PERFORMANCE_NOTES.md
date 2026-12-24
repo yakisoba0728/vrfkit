@@ -34,10 +34,22 @@ line.
 
 Code: `BitReader::read_int_packed` in `crates/vrf-bitio/src/lib.rs`.
 
-Only the fifth chunk, at shift 28, can overrun a `u32`, and `16u32 << 28` is
-zero: folded in unchecked it returns `Ok(0)`, which ends the property loop
-above. The check is peeled out of the loop, so the one-to-four byte path
-(every value below 2^28) runs exactly the instructions it did before.
+The first four continuation bits determine the encoded length. A single
+word holds all five possible bytes even at a seven-bit offset. The reader
+checks that length against the logical window before using the payload.
+If a byte is missing, the reader advances past the complete continuation
+bytes and reports an eight-bit read at the first incomplete byte. This also
+works when the backing buffer contains more data after the window.
+
+Only the fifth chunk, at shift 28, can overrun a `u32`. A set continuation
+bit there means the value failed to terminate. Otherwise the payload must
+fit four bits. Without that check, `16u32 << 28` could silently produce a
+zero property terminator.
+
+The reader keeps its cursor and end as absolute offsets so reads index
+the buffer directly. Public offsets and errors stay relative to the window.
+RepLayout headers check for an eight-bit terminator, a 16-bit header or a
+24-bit header before falling back to separate packed reads.
 
 ### copy_bits_to: the byte-aligned path
 
