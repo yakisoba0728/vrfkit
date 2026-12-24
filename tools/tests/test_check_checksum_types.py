@@ -618,15 +618,18 @@ OWNER = cct.compatible_checksum("Owner", "AActor*")
 
 def write_checkpoint(d: Path, groups=((0, INVENTORY),), **fields):
     """Checkpoint 0's declaration tables: `groups` are (ordinal, path), and
-    `fields` the field table's other columns."""
+    `fields` the field table's other columns; `group_checkpoint_index` and
+    `field_checkpoint_index` replace the default zero indices."""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    pq.write_table(pa.table({"checkpoint_index": pa.array([0] * len(groups), pa.uint32()),
+    group_indices = fields.pop("group_checkpoint_index", [0] * len(groups))
+    pq.write_table(pa.table({"checkpoint_index": pa.array(group_indices, pa.uint32()),
                              "ordinal": pa.array([o for o, _ in groups], pa.uint32()),
                              "group_path": [path for _, path in groups]}),
                    d / "checkpoint_export_groups.parquet")
     rows = len(fields["handle"])
-    pq.write_table(pa.table({"checkpoint_index": pa.array([0] * rows, pa.uint32()), **fields}),
+    field_indices = fields.pop("field_checkpoint_index", [0] * rows)
+    pq.write_table(pa.table({"checkpoint_index": pa.array(field_indices, pa.uint32()), **fields}),
                    d / "checkpoint_export_fields.parquet")
 
 
@@ -689,7 +692,7 @@ class MainTests(TempDirTestCase):
         self.assertEqual(run_main("--export", str(empty))[0], 2)
         self.assertEqual(run_main()[0], 2)
 
-    def assert_unreadable(self, d: Path):
+    def assert_unreadable(self, d: Path, expected=None):
         """Exit 2 with a FAILED line: the code the docstring gives an input
         that cannot be read, never a traceback with a mismatch's 1."""
         try:
@@ -698,6 +701,8 @@ class MainTests(TempDirTestCase):
             self.fail(f"escaped as a traceback: {exc!r}")
         self.assertEqual(code, 2, out + err)
         self.assertIn("FAILED:", err)
+        if expected is not None:
+            self.assertIn(expected, err)
 
     def test_a_malformed_manifest_exits_2(self):
         good = {"handle": 30, "name": "CorrectionIndex", "compatible_checksum": CORRECTION_INDEX}
@@ -778,6 +783,40 @@ class MainTests(TempDirTestCase):
         self.assertIn("      1  match", out)
         write_checkpoint(d, ((0, INVENTORY), (0, INVENTORY)), **fields)
         self.assertEqual(run_main("--export", str(d))[0], 2)
+
+    def test_unreferenced_duplicate_or_null_checkpoint_keys_are_refused(self):
+        """The join-row guard missed duplicate group keys no field referenced
+        and null checkpoint_index, so empty or unreferenced tables passed."""
+        import pyarrow as pa
+        empty = {"group_ordinal": pa.array([], pa.uint32()),
+                 "handle": pa.array([], pa.uint32()),
+                 "compatible_checksum": pa.array([], pa.uint32()),
+                 "rendered_name": pa.array([], pa.string())}
+
+        def field(ordinal):
+            return {"group_ordinal": pa.array([ordinal], pa.uint32()),
+                    "handle": pa.array([30], pa.uint32()),
+                    "compatible_checksum": pa.array([CORRECTION_INDEX], pa.uint32()),
+                    "rendered_name": ["CorrectionIndex"]}
+        duplicate = ((0, INVENTORY), (0, "/Game/Y.Y_C"), (1, INVENTORY))
+        cases = {
+            "duplicate key, empty fields": (
+                dict(groups=duplicate), empty, "names more than one group"),
+            "duplicate key, unreferenced": (
+                dict(groups=duplicate), field(1), "names more than one group"),
+            "null group index, empty fields": (
+                dict(group_checkpoint_index=[None]), empty, "non-null u32"),
+            "null group index, fields": (
+                dict(group_checkpoint_index=[None]), field(0), "non-null u32"),
+            "null field index": (
+                dict(field_checkpoint_index=[None]), field(0), "non-null u32"),
+        }
+        for label, (group_kwargs, fields, expected) in cases.items():
+            with self.subTest(label):
+                d = write_export(self.root, label.replace(" ", "_"),
+                                 {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+                write_checkpoint(d, **group_kwargs, **fields)
+                self.assert_unreadable(d, expected)
 
     def test_json_lists_every_classified_identity(self):
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})

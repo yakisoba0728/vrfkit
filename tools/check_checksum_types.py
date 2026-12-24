@@ -449,17 +449,26 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
     import pyarrow as pa
     import pyarrow.compute as pc
 
+    keys = export_scan.CHECKPOINT_KEYS
     try:
         groups, fields = export_scan.read_checkpoint_declarations(groups_pq, fields_pq)
-        joined = fields.join(groups, keys=export_scan.CHECKPOINT_KEYS, join_type="left outer")
     except (pa.ArrowException, OSError) as exc:
         raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: "
                          f"{exc}") from exc
-    if joined.num_rows != fields.num_rows:
+    for source, table in ((groups_pq, groups), (fields_pq, fields)):
+        nulls = [key for key in keys if table.column(key).null_count]
+        if nulls:
+            raise TableError(f"{source}: null checkpoint declaration key(s) {', '.join(nulls)}; "
+                             f"the export schema writes them as non-null u32")
+    if groups.num_rows != groups.group_by(keys, use_threads=False).aggregate([]).num_rows:
         # Two groups under one (checkpoint, ordinal): which one a field
         # belongs to is ambiguous, and guessing would type it against either.
         raise TableError(f"{groups_pq}: a (checkpoint_index, ordinal) key names more than one group")
-    orphans = joined.num_rows - pc.sum(pc.is_valid(joined["group_path"])).as_py() if joined.num_rows else 0
+    try:
+        joined = fields.join(groups, keys=keys, join_type="left outer", use_threads=False)
+    except pa.ArrowException as exc:
+        raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: {exc}") from exc
+    orphans = joined["group_path"].null_count
     keys = ["group_path", "rendered_name", "handle", "compatible_checksum"]
     unique = joined.filter(pc.is_valid(joined["group_path"])).group_by(keys).aggregate([])
     cols = [unique.column(k).to_pylist() for k in keys]
