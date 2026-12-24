@@ -1155,12 +1155,10 @@ mod tests {
 
     fn targeting_rpc(
         group: &str,
-        parent_handle: u32,
-        parent_name: &str,
-        parent_checksum: u32,
-        child_name: &str,
-        child_checksum: u32,
+        (parent_handle, parent_name, parent_checksum): (u32, &str, u32),
+        (child_name, child_checksum): (&str, u32),
         array_bits: &[bool],
+        retain_rows: bool,
     ) -> (RecordBuffers, ExportStats) {
         let mut rig = Rig::default();
         rig.cache
@@ -1186,6 +1184,7 @@ mod tests {
         rpc_bits.int_packed(0);
         let raw = pack(&rpc_bits);
         let mut sink = rig.sink();
+        sink.retain_rows = retain_rows;
         assert!(sink.try_parse_rpc_params(
             3,
             BitReader::with_bit_len(&raw, rpc_bits.len() as u64).unwrap(),
@@ -1200,15 +1199,20 @@ mod tests {
 
     /// `targeting_rpc` with the measured parent and child declarations.
     fn valid_targeting(array_bits: &[bool]) -> (RecordBuffers, ExportStats) {
-        targeting_rpc(
-            TARGETING_GROUP,
-            0,
-            "WorldLocation",
-            2052180909,
-            "WorldLocation",
-            3965480401,
-            array_bits,
-        )
+        let run = |retain_rows| {
+            targeting_rpc(
+                TARGETING_GROUP,
+                (0, "WorldLocation", 2052180909),
+                ("WorldLocation", 3965480401),
+                array_bits,
+                retain_rows,
+            )
+        };
+        let (records, stats) = run(true);
+        let (empty, stats_only) = run(false);
+        assert_eq!(stats_only.counters(), stats.counters());
+        assert_eq!(empty.fields.capacity(), 0);
+        (records, stats)
     }
 
     fn append_world_location(bits: &mut Vec<bool>, values: [f64; 3]) {
@@ -1220,10 +1224,14 @@ mod tests {
     }
 
     fn world_locations(values: &[[f64; 3]]) -> Vec<bool> {
+        indexed_world_locations(values, |i| i)
+    }
+
+    fn indexed_world_locations(values: &[[f64; 3]], index: impl Fn(usize) -> usize) -> Vec<bool> {
         let mut bits = Vec::new();
         bits.int_packed(values.len() as u32);
-        for (index, values) in values.iter().copied().enumerate() {
-            bits.int_packed(index as u32 + 1);
+        for (i, values) in values.iter().copied().enumerate() {
+            bits.int_packed(index(i) as u32 + 1);
             append_world_location(&mut bits, values);
             bits.int_packed(0);
         }
@@ -1287,12 +1295,10 @@ mod tests {
         for (name, checksum) in [("Other", 3965480401), ("WorldLocation", 7)] {
             let (records, stats) = targeting_rpc(
                 TARGETING_GROUP,
-                0,
-                "WorldLocation",
-                2052180909,
-                name,
-                checksum,
+                (0, "WorldLocation", 2052180909),
+                (name, checksum),
                 &array,
+                true,
             );
             assert_eq!(records.fields.len(), 1);
             assert_eq!(stats.targeting_world_locations_decoded, 0);
@@ -1310,12 +1316,10 @@ mod tests {
         ] {
             let (records, stats) = targeting_rpc(
                 candidate_group,
-                handle,
-                name,
-                checksum,
-                "WorldLocation",
-                3965480401,
+                (handle, name, checksum),
+                ("WorldLocation", 3965480401),
                 &array,
+                true,
             );
             assert_eq!(records.fields.len(), 1);
             assert_eq!(stats.targeting_world_locations_decoded, 0);
@@ -1388,6 +1392,45 @@ mod tests {
             "children are emitted transactionally"
         );
         assert!(stats.array_leaf_decode_errors > 0);
+    }
+
+    /// The last element repeats index zero without changing the member count.
+    #[test]
+    fn targeting_array_duplicate_index_keeps_only_raw_parent() {
+        const PARENT: &str = "MulticastRespondToValidMapClick.WorldLocation";
+        for count in [8usize, 9] {
+            let values: Vec<[f64; 3]> = (0..count)
+                .map(|i| [i as f64 + 1.0, i as f64 + 2.0, i as f64 + 3.0])
+                .collect();
+            let array = world_locations(&values);
+            let (records, stats) = valid_targeting(&array);
+            assert_eq!(records.fields.len(), count + 1);
+            for (i, row) in records.fields[..count].iter().enumerate() {
+                let expected = format!("{PARENT}[{i}].WorldLocation");
+                assert_eq!(row.field_name.as_deref(), Some(expected.as_str()));
+                let vector = format!("({},{},{})", i + 1, i + 2, i + 3);
+                assert_eq!(row.value_str(), Some(vector.as_str()));
+            }
+            assert_eq!(stats.targeting_world_locations_decoded, count as u64);
+            assert_eq!(stats.array_leaf_decode_errors, 0);
+            let parent = records.fields.last().unwrap();
+            assert_eq!(parent.field_name.as_deref(), Some(PARENT));
+            assert_eq!(parent.raw_bits.as_deref(), Some(pack(&array).as_slice()));
+
+            let duplicate =
+                indexed_world_locations(&values, |i| if i + 1 == count { 0 } else { i });
+            let (records, stats) = valid_targeting(&duplicate);
+            assert_eq!(records.fields.len(), 1, "duplicate index {count}");
+            assert_eq!(stats.targeting_world_locations_decoded, 0);
+            assert_eq!(stats.array_leaf_decode_errors, 1);
+            let parent = &records.fields[0];
+            assert_eq!(parent.field_name.as_deref(), Some(PARENT));
+            assert_eq!(parent.bit_count, duplicate.len() as u32);
+            assert_eq!(
+                parent.raw_bits.as_deref(),
+                Some(pack(&duplicate).as_slice())
+            );
+        }
     }
 
     /// Build an RPC payload of one parameter, the zero-handle terminator, and

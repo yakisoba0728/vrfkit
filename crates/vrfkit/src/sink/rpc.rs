@@ -8,10 +8,11 @@ use std::sync::Arc;
 use smallvec::{SmallVec, smallvec};
 use vrf_bitio::BitReader;
 use vrf_decode::{
-    ArrayFieldSchema, DecodeErrorKind, EffectArrayKind, EffectBlobError, FieldType,
-    LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
-    LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
-    apply_overlay_resolved, decode_effect_blob_json, validate_effect_blob_reader,
+    ArrayDecodeStats, ArrayFieldSchema, DecodeErrorKind, DecodedValue, EffectArrayKind,
+    EffectBlobError, FieldType, FlattenedField, LIFE_CHANGE_BY_SECTION_SCHEMA,
+    LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310, LIFE_CHANGE_SECTION_SCHEMA,
+    LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, apply_overlay_resolved, decode_effect_blob_json,
+    validate_effect_blob_reader,
 };
 use vrf_schema::{FxHashSet, NetGuidCache};
 
@@ -639,10 +640,10 @@ impl ExportSink<'_> {
         rpc_handle: u32,
         (raw, bit_count): (&[u8], u32),
         declared: &[Option<&str>],
-        members: &[(u32, &[u32], &str, FieldType)],
+        members: &[ExactMember<'_>],
     ) -> u64 {
         self.with_array_decoders(|sink, arrays| {
-            let mut isolated = vrf_decode::ArrayDecodeStats::default();
+            let mut isolated = ArrayDecodeStats::default();
             let flattened = arrays
                 .outer
                 .decode_exact(raw, bit_count, declared, &mut isolated);
@@ -650,65 +651,20 @@ impl ExportSink<'_> {
             if !isolated.is_clean() {
                 return 0;
             }
-            let len = flattened.len() as u64;
-            let complete = isolated.fields_emitted == len
-                && isolated
-                    .elements_decoded
-                    .saturating_mul(members.len() as u64)
-                    == len;
-            let prior_errors = sink.stats.array_leaf_decode_errors;
-            let mut paths: FxHashSet<&str> = FxHashSet::default();
-            let mut failed = !complete;
-            let mut decoded: SmallVec<[FieldValue; 8]> = SmallVec::new();
-            if !failed {
-                decoded.reserve(flattened.len());
-                for field in flattened {
-                    let Some(&(.., kind)) = members.iter().find(|&&(handle, widths, suffix, _)| {
-                        field.handle == handle
-                            && widths.contains(&field.bit_count)
-                            && field.path.ends_with(suffix)
-                    }) else {
-                        failed = true;
-                        break;
-                    };
-                    let finite = kind != FieldType::VectorDouble
-                        || field.raw_bits.chunks_exact(8).all(|chunk| {
-                            f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"))
-                                .is_finite()
-                        });
-                    if !finite || !paths.insert(field.path.as_str()) {
-                        failed = true;
-                        break;
-                    }
-                    let value = super::blobs::decode_leaf_with_stats(
-                        kind,
-                        field,
-                        &mut sink.stats.array_leaf_decode_errors,
-                        true,
-                    );
-                    let typed = match kind {
-                        FieldType::Float => value.as_f64().is_some_and(f64::is_finite),
-                        FieldType::ObjectNetGuid => value.as_i64().is_some(),
-                        _ => value.as_str().is_some(),
-                    };
-                    if !typed {
-                        failed = true;
-                        break;
-                    }
-                    decoded.push(value);
-                }
-            }
-            if failed {
-                if sink.stats.array_leaf_decode_errors == prior_errors {
-                    sink.stats.array_leaf_decode_errors += 1;
-                }
+            let Some(values) = exact_array_values(flattened, &isolated, members, sink.retain_rows)
+            else {
+                let errors = &mut sink.stats.array_leaf_decode_errors;
+                *errors = errors.saturating_add(1);
                 return 0;
+            };
+            if sink.retain_rows {
+                for (field, value) in flattened.iter().zip(values) {
+                    sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
+                }
+            } else {
+                sink.stats.fields_emitted += isolated.fields_emitted;
             }
-            let pushed = flattened.len() as u64;
-            for (field, value) in flattened.iter().zip(decoded) {
-                sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
-            }
-            pushed
+            isolated.fields_emitted
         })
     }
 
@@ -771,6 +727,64 @@ impl ExportSink<'_> {
             .is_none()
             .then(|| Arc::from(only.path.as_str()))
     }
+}
+
+/// Handle, admitted bit widths, path suffix and type for one RPC array member.
+type ExactMember<'a> = (u32, &'a [u32], &'a str, FieldType);
+
+/// Validate the entire array before emitting any children. A stats-only
+/// walk needs the same decisions but can discard all values as it goes.
+fn exact_array_values(
+    fields: &[FlattenedField],
+    walk: &ArrayDecodeStats,
+    members: &[ExactMember<'_>],
+    retain: bool,
+) -> Option<SmallVec<[FieldValue; 8]>> {
+    let len = fields.len() as u64;
+    if walk.fields_emitted != len
+        || walk.elements_decoded.saturating_mul(members.len() as u64) != len
+    {
+        return None;
+    }
+    let mut values = SmallVec::new();
+    if retain {
+        values.reserve(fields.len());
+    }
+    // For small walks the previous paths are already at hand. Use a set
+    // above the inline capacity to bound the number of comparisons.
+    let mut paths = FxHashSet::default();
+    if fields.len() > values.inline_size() {
+        paths.reserve(fields.len());
+    }
+    for (index, field) in fields.iter().enumerate() {
+        let &(.., kind) = members.iter().find(|&&(handle, widths, suffix, _)| {
+            field.handle == handle
+                && widths.contains(&field.bit_count)
+                && field.path.ends_with(suffix)
+        })?;
+        let duplicate = if fields.len() <= values.inline_size() {
+            fields[..index].iter().any(|prior| prior.path == field.path)
+        } else {
+            !paths.insert(field.path.as_str())
+        };
+        if duplicate {
+            return None;
+        }
+        let value = if kind == FieldType::VectorDouble {
+            super::blobs::finite_vector(field, retain)?
+        } else {
+            let decoded = vrf_decode::decode_field(kind, &field.raw_bits, field.bit_count).ok()?;
+            match (kind, decoded) {
+                (FieldType::Float, DecodedValue::F64(v)) if v.is_finite() => FieldValue::F64(v),
+                (FieldType::ObjectNetGuid, DecodedValue::I64(v)) => FieldValue::I64(v),
+                _ => return None,
+            }
+        };
+        if retain {
+            values.push(value);
+        }
+    }
+    Some(values)
 }
 
 /// Copy `bit_count` bits out of `reader` into a fresh byte buffer. `None` for a

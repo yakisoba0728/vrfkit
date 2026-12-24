@@ -372,6 +372,26 @@ fn effect_locations_declared(names: &[Option<&str>], group: Option<&NetFieldExpo
         && checksum(element.0) == Some(element.1)
 }
 
+/// The measured array routes require three finite doubles. The general
+/// VectorDouble decoder also accepts non-finite values. Checking all three
+/// components here suffices when the formatted value would be discarded.
+pub(super) fn finite_vector(field: &FlattenedField, retain: bool) -> Option<FieldValue> {
+    if field.bit_count != 192 || field.raw_bits.len() != 24 {
+        return None;
+    }
+    for chunk in field.raw_bits.chunks_exact(8) {
+        if !f64::from_le_bytes(chunk.try_into().ok()?).is_finite() {
+            return None;
+        }
+    }
+    if !retain {
+        return Some(FieldValue::None);
+    }
+    let value =
+        vrf_decode::decode_field(FieldType::VectorDouble, &field.raw_bits, field.bit_count).ok()?;
+    Some(FieldValue::from_columns(value.into_columns()))
+}
+
 /// The `FVector` elements of one cast's `EffectLocations` container, all or
 /// nothing: the strict preflight, a clean exact walk, and every element a
 /// finite 192-bit window at the element handle with a unique index. A window
@@ -385,6 +405,7 @@ fn decode_effect_locations<'a>(
     array: &mut ArrayDecodeStats,
     failures: &mut u64,
     trailers: &mut u64,
+    retain: bool,
 ) -> Option<NestedMembers<'a>> {
     let (raw, bit_count) = (&container.raw_bits, container.bit_count);
     if active_blind_array_bits(raw, bit_count) != bit_count {
@@ -414,19 +435,15 @@ fn decode_effect_locations<'a>(
         };
         let word = &mut seen[index / 64];
         let bit = 1u64 << (index % 64);
-        if member.handle != EFFECT_LOCATIONS_ELEMENT.0
-            || member.bit_count != 192
-            || *word & bit != 0
-            || !member.raw_bits.chunks_exact(8).all(|chunk| {
-                f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")).is_finite()
-            })
-        {
+        if member.handle != EFFECT_LOCATIONS_ELEMENT.0 || *word & bit != 0 {
             *failures += 1;
             return None;
         }
         *word |= bit;
-        let value = decode_leaf_with_stats(FieldType::VectorDouble, member, failures, true);
-        value.as_str()?;
+        let Some(value) = finite_vector(member, retain) else {
+            *failures += 1;
+            return None;
+        };
         members.push((member, path, value));
     }
     Some(members)
@@ -981,6 +998,7 @@ impl ExportSink<'_> {
                     &mut self.stats.array,
                     &mut self.stats.array_leaf_decode_errors,
                     &mut self.stats.ability_effect_locations_empty_trailers,
+                    self.retain_rows,
                 )
             } else if let (Some(Leaf::Nested), Some(route)) = (leaf, route) {
                 decode_nested(
