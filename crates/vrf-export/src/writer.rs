@@ -289,7 +289,7 @@ mod tests {
     use arrow_schema::{DataType, Field};
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
-    /// The byte budget all four budgeted production tables declare.
+    /// The byte budget for partials and checkpoint declarations.
     const BUDGET: usize = 8 * 1024 * 1024;
 
     /// A budgeted table whose retained bytes are its payload length, so a test
@@ -347,14 +347,19 @@ mod tests {
             let mut file = Vec::new();
             let mut writer =
                 TableWriter::<Payload<BYTES>, _>::with_row_group_size(&mut file, 4).unwrap();
-            // Aligned batch, pending row before a full batch, then a packet
-            // spanning several cuts. A six-byte row exceeds the small budget.
+            // Reaching the budget closes the group before trailing empty
+            // rows, even inside an aligned batch. Then mix packets crossing
+            // multiple cuts with a six-byte row over the small budget.
             let mut next = 0_u8;
-            for count in [4, 1, 4, 0, 11, 3] {
-                let mut rows: Vec<_> = (next..next + count)
+            let packets = [4, 1, 4, 0, 11, 3].into_iter().map(|count| {
+                let rows = (next..next + count)
                     .map(|i| vec![i; usize::from(i % 6 + 1)])
                     .collect();
                 next += count;
+                rows
+            });
+            let exact = vec![vec![1; 5], Vec::new(), Vec::new(), Vec::new()];
+            for mut rows in std::iter::once(exact).chain(packets) {
                 if buffers {
                     writer.push_buffer(&mut rows).unwrap();
                     assert!(rows.is_empty());

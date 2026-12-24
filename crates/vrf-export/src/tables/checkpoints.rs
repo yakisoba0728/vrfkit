@@ -77,13 +77,16 @@ fn checkpoint_batch<'a>(
 /// shape: the two identity columns, then the columns of the wrapped record
 /// (`columns`, given the rows and returning the arrays). What differs is
 /// spelled out per table: the record, the schema, the dictionary columns and
-/// any size accounting passed through `extra`.
+/// the payload size. Even a shared id occupies its full length per row in
+/// the Arrow string column. Charge it here so every table accounts for it.
 macro_rules! checkpoint_table {
     (
         $table:ident, $row:ty, $schema:ident,
         dictionary: [$($dictionary:literal),+ $(,)?],
-        columns: |$rows:ident| $columns:expr
-        $(, extra: { $($extra:tt)* })? $(,)?
+        columns: |$rows:ident| $columns:expr,
+        budget_mib: $budget:literal,
+        bytes: |$record:ident| $bytes:expr
+        $(, initial_capacity: $capacity:literal)? $(,)?
     ) => {
         impl Table for $table {
             type Row = $row;
@@ -92,7 +95,13 @@ macro_rules! checkpoint_table {
             fn schema() -> Arc<Schema> {
                 $schema()
             }
-            $($($extra)*)?
+            const MAX_BUFFERED_BYTES: usize = $budget * 1024 * 1024;
+            fn retained_bytes($record: &Self::Row) -> usize {
+                $record.checkpoint.checkpoint_id.len().saturating_add($bytes)
+            }
+            $(fn initial_capacity(_: usize) -> usize {
+                $capacity
+            })?
             fn build_batch($rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
                 let columns = $columns?;
                 checkpoint_batch(Self::schema(), $rows.iter().map(|r| &r.checkpoint), columns)
@@ -105,43 +114,28 @@ checkpoint_table! {
     CheckpointGuidEntriesTable, CheckpointGuidEntryRecord, checkpoint_guid_entries_schema_ref,
     dictionary: ["checkpoint_id", "literal_path", "flags"],
     columns: |rows| CheckpointGuidEntryRecord::columns(rows.iter()),
-    extra: {
-        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-        fn retained_bytes(row: &Self::Row) -> usize {
-            row.checkpoint.checkpoint_id.len() + row.literal_path.as_ref().map_or(0, String::len)
-        }
-    },
+    budget_mib: 8,
+    bytes: |row| row.literal_path.as_ref().map_or(0, String::len),
 }
 
 checkpoint_table! {
     CheckpointExportGroupsTable, CheckpointExportGroupRecord, checkpoint_export_groups_schema_ref,
     dictionary: ["checkpoint_id", "group_path"],
     columns: |rows| CheckpointExportGroupRecord::columns(rows.iter()),
-    extra: {
-        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-        fn retained_bytes(row: &Self::Row) -> usize {
-            row.checkpoint.checkpoint_id.len() + row.group_path.len()
-        }
-    },
+    budget_mib: 8,
+    bytes: |row| row.group_path.len(),
 }
 
 checkpoint_table! {
     CheckpointExportFieldsTable, CheckpointExportFieldRecord, checkpoint_export_fields_schema_ref,
     dictionary: ["checkpoint_id", "rendered_name", "fname_kind", "fname_base"],
     columns: |rows| CheckpointExportFieldRecord::columns(rows.iter()),
-    extra: {
-        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-        fn retained_bytes(row: &Self::Row) -> usize {
-            row.checkpoint.checkpoint_id.len()
-                + row.rendered_name.len()
-                + row.fname_base.as_ref().map_or(0, String::len)
-        }
-    },
+    budget_mib: 8,
+    bytes: |row| row.rendered_name.len() + row.fname_base.as_ref().map_or(0, String::len),
 }
 
-// Listed numbers 0.76-0.91, unlisted 1.04-4.18. The six path columns are
-// shared `Arc`s; `retained_bytes` counts their full text regardless, which
-// bounds what the buffered rows keep alive.
+// Listed numbers 0.76-0.91, unlisted 1.04-4.18. Count all seven variable
+// paths at their full length, including those held in shared `Arc`s.
 checkpoint_table! {
     CheckpointBlocksTable, CheckpointBlockRecord, checkpoint_blocks_schema_ref,
     dictionary: [
@@ -159,22 +153,18 @@ checkpoint_table! {
         "field_row_count",
     ],
     columns: |rows| CheckpointBlockRecord::columns(rows.iter()),
-    extra: {
-        const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-        fn retained_bytes(row: &Self::Row) -> usize {
-            [
-                &row.actor_archetype_path,
-                &row.actor_archetype_outer_path,
-                &row.actor_guid_path,
-                &row.class_guid_path,
-                &row.object_guid_path,
-                &row.object_outer_path,
-            ]
-            .into_iter()
-            .map(|path| path.as_ref().map_or(0, |path| path.len()))
-            .sum()
-        }
-    },
+    budget_mib: 8,
+    bytes: |row| [
+        &row.actor_archetype_path,
+        &row.actor_archetype_outer_path,
+        &row.actor_guid_path,
+        &row.class_guid_path,
+        &row.object_guid_path,
+        &row.object_outer_path,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(row.resolved_group_path.len(), |n, path| n.saturating_add(path.len())),
 }
 
 // Listed numbers 0.51-0.91, unlisted 1.08-1.37. raw_bits and value_f64 are
@@ -196,6 +186,11 @@ checkpoint_table! {
         "value_str",
     ],
     columns: |rows| FieldRecord::columns(rows.iter().map(|r| &r.field)),
+    budget_mib: 32,
+    bytes: |row| row.field.group_path.len()
+        + row.field.field_name.as_ref().map_or(0, |name| name.len())
+        + row.field.raw_bits.as_ref().map_or(0, |raw| raw.len())
+        + row.field.value_str().map_or(0, str::len),
 }
 
 // Listed numbers 0.77-0.98, unlisted 1.07-1.93. The spawn columns are listed
@@ -215,11 +210,10 @@ checkpoint_table! {
         "spawn_yaw",
     ],
     columns: |rows| ActorRecord::columns(rows.iter().map(|r| &r.actor)),
-    extra: {
-        fn initial_capacity(_: usize) -> usize {
-            4096
-        }
-    },
+    budget_mib: 8,
+    bytes: |row| row.actor.class_path.as_ref().map_or(0, String::len)
+        + row.actor.archetype_path.as_ref().map_or(0, String::len),
+    initial_capacity: 4096,
 }
 
 // Listed number 0.92, unlisted 1.78-2.30.
@@ -227,11 +221,9 @@ checkpoint_table! {
     CheckpointNetGuidsTable, CheckpointNetGuidRecord, checkpoint_net_guids_schema_ref,
     dictionary: ["checkpoint_index", "checkpoint_id", "path"],
     columns: |rows| NetGuidRecord::columns(rows.iter().map(|r| &r.net_guid)),
-    extra: {
-        fn initial_capacity(_: usize) -> usize {
-            4096
-        }
-    },
+    budget_mib: 32,
+    bytes: |row| row.net_guid.path.len(),
+    initial_capacity: 4096,
 }
 
 #[cfg(test)]
@@ -279,10 +271,10 @@ mod tests {
     }
 
     #[test]
-    fn a_block_retains_exactly_its_owned_path_strings() {
+    fn a_block_counts_its_identity_and_every_variable_path() {
         assert_eq!(
             CheckpointBlocksTable::retained_bytes(&block_with_path(100)),
-            5 + 100 + 2
+            2 + 5 + 5 + 100 + 2
         );
     }
 
@@ -359,6 +351,10 @@ mod tests {
                 value: crate::record::FieldValue::I64(42),
             },
         };
+        assert_eq!(
+            CheckpointFieldsTable::retained_bytes(&field(a.clone())),
+            4 + 5 + 5 + 1
+        );
         let batch =
             CheckpointFieldsTable::build_batch(&[field(a.clone()), field(b.clone())]).unwrap();
         assert_eq!(u32s(&batch, "checkpoint_index"), &[3, 4]);
@@ -392,6 +388,10 @@ mod tests {
                 ..ActorRecord::default()
             },
         };
+        assert_eq!(
+            CheckpointActorsTable::retained_bytes(&actor(a.clone())),
+            4 + 5
+        );
         let actors =
             CheckpointActorsTable::build_batch(&[actor(a.clone()), actor(b.clone())]).unwrap();
         assert_eq!(u32s(&actors, "checkpoint_index"), &[3, 4]);
@@ -405,6 +405,10 @@ mod tests {
                 outer_net_guid: Some(1),
             },
         };
+        assert_eq!(
+            CheckpointNetGuidsTable::retained_bytes(&guid(a.clone())),
+            4 + 4
+        );
         let guids = CheckpointNetGuidsTable::build_batch(&[guid(a), guid(b)]).unwrap();
         assert_eq!(u32s(&guids, "checkpoint_index"), &[3, 4]);
         assert_eq!(u32s(&guids, "net_guid"), &[9, 9]);

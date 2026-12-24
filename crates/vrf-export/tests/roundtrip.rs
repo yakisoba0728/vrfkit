@@ -119,6 +119,19 @@ fn repeated_checkpoint_id_cannot_overflow_an_arrow_string_column() {
     ));
 }
 
+#[cfg(feature = "checkpoint-context")]
+#[test]
+fn streamed_checkpoint_ids_count_once_per_row_even_when_shared() {
+    use vrf_export::{CheckpointActorRecord, CheckpointActorsTable, CheckpointIdentity};
+
+    let row = CheckpointActorRecord {
+        checkpoint: CheckpointIdentity::new(0, "x".repeat(256 * 1024)),
+        actor: ActorRecord::default(),
+    };
+    let path = write_rows::<CheckpointActorsTable>("long_id", 8192, vec![row; 33], true);
+    assert_eq!(row_groups(&path), [32, 1]);
+}
+
 /// Read all record batches from a Parquet file.
 fn read_all_batches(path: &Path) -> Vec<RecordBatch> {
     let file = fs::File::open(path).unwrap();
@@ -696,6 +709,26 @@ fn make_event_record(i: u32) -> EventRecord {
         payload_name: None,
         payload_seconds: None,
     }
+}
+
+#[test]
+fn an_oversized_event_occupies_its_own_row_group_with_all_payload_bytes() {
+    let size = 8 * 1024 * 1024 + 1;
+    let mut big = make_event_record(1);
+    big.payload_size = size as i32;
+    big.raw_payload = vec![0xa5; size];
+    let rows = [make_event_record(0), big, make_event_record(2)];
+    let path = write_rows::<EventsTable>("large_event", 8192, rows, false);
+    assert_eq!(row_groups(&path), [1, 1, 1]);
+    let batches = read_all_batches(&path);
+    let payload = batches
+        .iter()
+        .flat_map(|batch| col(batch, "raw_payload").as_binary::<i32>().iter())
+        .nth(1)
+        .flatten()
+        .unwrap();
+    assert_eq!(payload.len(), size);
+    assert!(payload.iter().all(|&b| b == 0xa5));
 }
 
 /// Every row group's row count in file order, after checking that the whole

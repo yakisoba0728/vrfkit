@@ -505,6 +505,23 @@ manifest keys listed in [DATA.md](DATA.md#manifest-keys-added-in-090); `FieldVal
 is re-exported from the crate root. The 0.6.0 notes above still apply to older
 consumers. For output differences, read the [changelog](../CHANGELOG.md).
 
+## Parquet writer limits
+
+`TableWriter` converts up to 8,192 rows at a time. A smaller row-group size
+also reduces that batch size. The writer tracks variable-width payload bytes
+across batches in the open row group. Events, partials and checkpoint tables
+use an 8 MiB budget, except for `checkpoint_fields` and
+`checkpoint_net_guids`, which use 32 MiB. Each checkpoint ID counts once per
+row, even when shared in memory. A row that would exceed the budget starts
+a new group. A single oversized row occupies its own group and retains all
+its bytes. This can change row-group boundaries for unusually large values.
+These budgets exclude producer queues, encoder state and caller-owned data.
+
+Callers of `Table::build_batch` choose their own batch size. Arrow's `Utf8`
+and `Binary` columns use signed 32-bit offsets. The built-in tables return
+`ExportError::Usage` when the data in one column exceeds this range. For a
+dictionary column the limit applies to its distinct values.
+
 ## Additions after 0.9.0
 
 Existing `ReplayReader` calls still compile. Consumers matching every

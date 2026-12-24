@@ -272,11 +272,21 @@ thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 The current worker splits packets at the 8,192-row Arrow batch boundary
 and queues at most one full buffer per table. Its consumer builds a batch
 directly from a matching buffer and offers it back for reuse. A short batch,
-a byte budget or pending rows use the ordinary push path, so Parquet still
-sees the same writes and row-group cuts. The snapshot pass adds the identity
+a byte budget or pending rows use the ordinary push path, so threaded and
+serial writes share the same row-group cuts. The snapshot pass adds the identity
 as it appends each field, avoiding a second packet-sized vector.
 
 ## Columnar output (vrf-export)
+
+### Keeping large values within Arrow offsets
+
+[Writer byte budgets](RUST_API.md#parquet-writer-limits) count the expanded
+checkpoint ID because Arrow writes it into each row. A batch of 8,192 rows
+sharing a 256 KiB ID would need 2 GiB in a single string column, one byte
+beyond its offset range. The checkpoint actor writer splits this example
+into 256 groups of 32 rows when the paths are empty. Events also count the
+raw payload and all four strings. The budget applies across Arrow batches
+until the group closes.
 
 ### Sparse nullable columns vs Arrow Union
 
