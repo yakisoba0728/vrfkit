@@ -28,12 +28,13 @@ from pathlib import Path
 from typing import Iterator
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from atomic_io import atomic_write_text, refuse_input_path  # noqa: E402
-from wire_bits import read_parquet  # noqa: E402
+from wire_bits import column_rows, column_values, read_parquet  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
     CLASS_NET_CACHE_SUFFIX,
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
@@ -109,8 +110,11 @@ def compare_group_paths(cs_manifest: dict, vk_manifest: dict,
 
     if vk_parquet_path.exists():
         with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-            tbl = source.read(columns=["group_path"])
-        distinct = len(set(tbl.column("group_path").to_pylist()))
+            source.schema_arrow.field("group_path")  # required even on an empty table
+            groups = set()
+            for batch in source.iter_batches(columns=["group_path"], use_threads=False):
+                groups.update(column_values(pc.unique(batch.column("group_path"))))
+        distinct = len(groups)
         lines.append(f"vrfkit parquet distinct group_path: {distinct}")
     else:
         lines.append("(fields.parquet not found — using manifest only)")
@@ -172,6 +176,16 @@ def coverage_lines(cs_pairs: set, vk_pairs: set) -> list[str]:
     return lines + listing("vrfkit only, sample", pairs(vk_only), 30)
 
 
+def _field_pairs(path):
+    # Keep local dictionaries and row pairing intact. Python lists live for
+    # at most one batch even when the replay has millions of fields.
+    columns = ["group_path", "field_name"]
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        table = source.read(columns=columns, use_threads=False).select(columns)
+    for batch in table.to_batches(max_chunksize=65536):
+        yield from column_rows(batch)
+
+
 def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
     """Compare (group_path, field_name) pairs between C# events and vrfkit
     parquet: `(report text, problems)`."""
@@ -199,12 +213,9 @@ def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
         lines.append("  fields.parquet not found — cannot compare.")
         return "\n".join(lines), [f"fields.parquet not found at {vk_parquet_path}"]
 
-    with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-        tbl = source.read(columns=["group_path", "field_name"])
     vk_pairs: set[tuple[str, str]] = set()
     vk_unnamed = 0
-    for gp, fn in zip(tbl.column("group_path").to_pylist(),
-                      tbl.column("field_name").to_pylist()):
+    for gp, fn in _field_pairs(vk_parquet_path):
         # Neither a preserved whole-block payload nor an unnamed row is field
         # coverage vrfkit has.
         if fn == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME:
@@ -233,11 +244,8 @@ def vrfkit_rpc_names(vk_parquet_path: Path) -> Counter:
     (`ActiveGameplayEffects` on 02d4d478) counts among the functions, as the
     bundle publishes it.
     """
-    with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-        tbl = source.read(columns=["group_path", "field_name"])
     names: Counter = Counter()
-    for gp, fn in zip(tbl.column("group_path").to_pylist(),
-                      tbl.column("field_name").to_pylist()):
+    for gp, fn in _field_pairs(vk_parquet_path):
         if (gp and CLASS_NET_CACHE_SUFFIX in gp and fn
                 and fn != UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME):
             names[fn.split(".", 1)[0]] += 1
@@ -346,7 +354,7 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
                 pa.array(sorted(strong_packet_ids), type=pa.uint64()))
     vk_tbl = read_parquet(
         vk_movement_path, columns=columns, filters=candidate_filter)
-    vk = {name: vk_tbl.column(name).to_pylist() for name in columns}
+    vk = {name: column_values(vk_tbl.column(name)) for name in columns}
     vk_rows: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
     vk_identity: defaultdict[tuple, list[int]] = defaultdict(list)
     for i, key in enumerate(zip(vk["time_ms"], vk["character_net_guid"])):

@@ -86,6 +86,43 @@ class CoverageTextTests(TempDirTestCase):
         self.assertIn("vrfkit rows without a group/name: 2 (excluded)", report)
         self.assertIn("C# payload fields without a group/name: 1 (excluded)", report)
 
+    def test_chunked_sliced_dictionary_columns_keep_exact_row_pairs(self):
+        root = self.tmp()
+        events = root / "events.ndjson"
+        events.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "export_group_received", "export_group_path": PAIR_A[0],
+             "payload": {"G.P": 1}},
+            {"type": "export_group_received", "export_group_path": "H",
+             "payload": {"F": 1}},
+        ]), encoding="utf-8")
+        cnc = "/Script/ShooterGame.Thing_ClassNetCache"
+        group_path = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, 2, 0], pa.int8()), pa.array(["G", "H", "I"])
+            ).slice(1, 3),
+            pa.DictionaryArray.from_arrays(
+                pa.array([1, 0, 2, 1], pa.int8()), pa.array(["X", "G", cnc])
+            ).slice(0, 4),
+        ])
+        field_name = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(
+                pa.array([1, 0, 2, 1], pa.int8()), pa.array(["F", "G.P", "Q.R"])
+            ).slice(1, 3),
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, 2, 3], pa.int8()),
+                pa.array([guard.UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+                          "F", "Rpc.Param", "Rpc._h0"]),
+            ),
+        ])
+        parquet = root / "fields.parquet"
+        pq.write_table(pa.table({"group_path": group_path, "field_name": field_name}),
+                       parquet)
+        report, problems = guard.compare_group_field_coverage(events, parquet)
+        self.assertEqual(problems, [])
+        self.assertIn("Distinct (group, field) pairs from vrfkit: 6", report)
+        self.assertIn("vrfkit rows without a group/name: 0 (excluded)", report)
+        self.assertEqual(guard.vrfkit_rpc_names(parquet), {"Rpc": 1})
+
     def test_full_coverage_is_only_claimed_when_something_was_compared(self):
         lines = guard.coverage_lines({PAIR_A}, {PAIR_A, PAIR_B})
         self.assertIn("covers everything", " ".join(lines))
@@ -113,6 +150,16 @@ class InputLifetimeTests(TempDirTestCase):
             "group_path": [PAIR_A[0]], "field_name": [PAIR_A[1]],
         }), parquet)
         return events, parquet
+
+    def test_empty_tables_must_still_declare_the_comparison_columns(self):
+        events, parquet = self.inputs()
+        pq.write_table(pa.table({"other": pa.array([], pa.string())}), parquet)
+        with self.assertRaises(KeyError):
+            guard.compare_group_paths({}, {}, parquet)
+        with self.assertRaises(KeyError):
+            guard.compare_group_field_coverage(events, parquet)
+        with self.assertRaises(KeyError):
+            guard.vrfkit_rpc_names(parquet)
 
     def test_field_inputs_are_closed_before_comparisons_return(self):
         events, parquet = self.inputs()
