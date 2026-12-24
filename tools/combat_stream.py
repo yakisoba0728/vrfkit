@@ -9,7 +9,7 @@ import damage_calls as damage
 from effect_links import witness
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, load_net_guids, text
+from wire_bits import WireError, load_net_guids, text_mask
 
 COORDS = ("time_ms", "packet_id", "actor_net_guid", "channel_index", "object_net_guid")
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet")
@@ -29,8 +29,10 @@ def roster(export):
 def damage_mask(batch):
     # An invalid header must still reach the decoder when the route or name
     # alone identifies it. An ordinal gap also splits a call after filtering.
-    route = pc.and_(pc.equal(text(batch, "group_path"), damage.CNC), pc.less_equal(batch.column("handle"), 1))
-    name = pc.match_substring_regex(text(batch, "field_name"), r"^MulticastNotifyDamage_(?:Point|Base)\.")
+    group = text_mask(batch, "group_path", lambda s: pc.equal(s, damage.CNC))
+    route = pc.and_(group, pc.less_equal(batch.column("handle"), 1))
+    name = text_mask(batch, "field_name", lambda s: pc.or_(
+        pc.starts_with(s, damage.POINT + "."), pc.starts_with(s, damage.DIRECT + ".")))
     return pc.or_kleene(route, name)
 
 

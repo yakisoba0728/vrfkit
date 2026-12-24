@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from itertools import groupby
+from operator import itemgetter
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -23,7 +24,7 @@ import combat_stream as stream
 import damage_calls as damage
 from extract_kill_observations import GROUP as KILL_GROUP
 from extract_section_observations import FIELDS
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
 SOURCES = (*stream.SOURCES, "extract_combat.py", "combat_history.py", "combat_compare.py", "combat_kills.py",
@@ -45,23 +46,27 @@ def _source(export):
     names = pa.array([*actors.FIELDS, "Owner", actors.SPAWN])
     parents = pa.array([reports.GROUP, KILL_GROUP])
 
-    def mask(batch):
-        name, group = text(batch, "field_name"), text(batch, "group_path")
+    def field(name):
         tree = pc.match_substring_regex(name, r"^(?:KillData|Rounds)(?:\[|$)")
-        parent = pc.and_(pc.is_in(group, parents), pc.equal(batch.column("handle"), 2))
-        return pc.or_kleene(pc.or_kleene(pc.is_in(name, names), stream.damage_mask(batch)),
-                            pc.or_kleene(tree, parent))
+        return pc.or_kleene(pc.is_in(name, names), tree)
+
+    def mask(batch):
+        name = text_mask(batch, "field_name", field)
+        group = text_mask(batch, "group_path", lambda g: pc.is_in(g, parents))
+        parent = pc.and_(group, pc.equal(batch.column("handle"), 2))
+        return pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
 
     for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
-        name = (row["field_name"] or "").partition("[")[0]
         if stream.selected(row):
-            yield "damage", i, row
-        elif name == "Rounds" or row["group_path"] == reports.GROUP:
-            yield "reports", i, row
+            yield "damage", (i, row)
+            continue
+        name = (row["field_name"] or "").partition("[")[0]
+        if name == "Rounds" or row["group_path"] == reports.GROUP:
+            yield "reports", (i, row)
         elif name == "KillData" or row["group_path"] == KILL_GROUP:
-            yield "kill_updates", i, row
+            yield "kill_updates", (i, row)
         elif actors.relevant(row):
-            yield "history", i, row
+            yield "history", (i, row)
 
 
 def _array(rows):
@@ -141,8 +146,8 @@ class Combat:
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
     def read(self, export):
-        for key, block in groupby(_source(export), key=lambda p: p[0]):
-            source = ((i, row) for _, i, row in block)
+        for key, block in groupby(_source(export), key=itemgetter(0)):
+            source = map(itemgetter(1), block)
             if key == "history":
                 for i, row in source:
                     self.emit(key, self.roster.observe(i, row))
@@ -158,7 +163,7 @@ class Combat:
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
         for i, row in iter_selected(export / "events.parquet", EVENTS,
-                                    lambda b: pc.equal(text(b, "group"), "characterDeath")):
+                                    lambda b: text_mask(b, "group", lambda group: pc.equal(group, "characterDeath"))):
             self.emit("death_events", self.events.add(i, row))
 
     def compare(self):

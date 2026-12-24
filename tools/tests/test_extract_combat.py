@@ -86,6 +86,25 @@ class ExportTests(TempDirTestCase):
                 self.assertEqual(len(raw.splitlines()), doc["counts"][path.stem])
         return out, doc["counts"]
 
+    def test_dictionary_columns_match_plain_strings(self):
+        fields = records() + [field_row()]
+        plain_root, encoded_root = self.tmp(), self.tmp()
+        plain, encoded = fixture(plain_root, fields), fixture(encoded_root, fields)
+        for table, names in (("fields", ("group_path", "field_name", "value_str")), ("events", ("group",))):
+            path = encoded / f"{table}.parquet"
+            with pq.ParquetFile(path) as reader:
+                data = reader.read(use_threads=False)
+            for name in names:
+                data = data.set_column(data.schema.get_field_index(name), name, data[name].dictionary_encode())
+            pq.write_table(data, path)
+        left = tool.extract(plain, plain_root / "out")
+        right = tool.extract(encoded, encoded_root / "out")
+        self.assertEqual((left["counts"], left["rejection_reasons"]),
+                         (right["counts"], right["rejection_reasons"]))
+        for name in tool.OUTPUTS:
+            self.assertEqual((plain_root / "out" / f"{name}.ndjson").read_bytes(),
+                             (encoded_root / "out" / f"{name}.ndjson").read_bytes())
+
     def test_physical_records_and_both_report_views(self):
         out, c = self.export()
         self.assertEqual(c["selected_rows"], len(records()) - 1)

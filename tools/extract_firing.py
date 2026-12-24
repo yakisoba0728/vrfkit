@@ -25,7 +25,7 @@ from firing_motion import Motion
 from input_releases import annotate
 import location_effects as location
 import reload_evidence as gear
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "movement.parquet")
 SOURCES = (*stream.SOURCES, "extract_firing.py", "location_effects.py", "firing_geometry.py", "firing_motion.py",
@@ -51,13 +51,18 @@ def _source(export):
     names = pa.array([*STATE, gear.EQUIP, "Owner"])
     slots = pa.array([0, 2])
 
-    def mask(batch):
-        group, name = text(batch, "group_path"), text(batch, "field_name")
-        route = pc.and_(pc.equal(group, location.CNC), pc.is_in(batch.column("handle"), slots))
+    def field(name):
         command = pc.match_substring_regex(name, r"^Replay(?:Play|Stop)ContinuousEffectAtLocation\.")
-        keep = pc.or_kleene(pc.or_kleene(route, command), pc.is_in(name, names))
+        return pc.or_kleene(command, pc.is_in(name, names))
+
+    def mask(batch):
+        group = text_mask(batch, "group_path", lambda g: pc.equal(g, location.CNC))
+        route = pc.and_(group, pc.is_in(batch.column("handle"), slots))
+        keep = pc.or_kleene(route, text_mask(batch, "field_name", field))
         for g, n in ((gear.AMMO, gear.AMOUNT), (gear.MACHINE, gear.CURRENT)):
-            keep = pc.or_kleene(keep, pc.and_(pc.equal(group, g), pc.equal(name, n)))
+            matches = text_mask(batch, "group_path", lambda values: pc.equal(values, g))
+            named = text_mask(batch, "field_name", lambda values: pc.equal(values, n))
+            keep = pc.or_kleene(keep, pc.and_(matches, named))
         return pc.or_kleene(keep, stream.damage_mask(batch))
 
     for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
