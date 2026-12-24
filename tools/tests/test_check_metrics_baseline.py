@@ -177,9 +177,9 @@ class WiringTests(unittest.TestCase):
 
 #: A raw `compute_metrics.py` output shaped like the valplay JSON `extract()`
 #: reads (nested dicts, `per_player` maps), pinning the mapping into the
-#: flattened keys `HEALTHY` starts from. `extract()` indexes every nested path
-#: with `[...]`, so a renamed valplay section or key raises KeyError, and
-#: `_sum` refuses a per-player counter a player lacks or that is not a count.
+#: flattened keys `HEALTHY` starts from. `extract()` rejects a missing section
+#: or key and a wrong container type with ValueError, and `_sum` refuses a
+#: per-player counter a player lacks or that is not a count.
 RAW_METRICS = {
     "combat": {
         "per_player": {
@@ -280,6 +280,72 @@ class ExtractShapeTests(unittest.TestCase):
         self.assertEqual(got["players"], 3)
         self.assertEqual(got["combat_players"], 2)  # p3 never joined combat
         self.assertEqual(got["kills"], 7)            # unchanged
+
+
+class MalformedMetricsTests(TempDirTestCase):
+    """Malformed metrics JSON is a per-replay failure, not an exception out of
+    `run_one`; a bug inside `extract` itself still propagates."""
+
+    def setUp(self):
+        self.replay = self.tmp() / "match.vrf"
+        self.replay.write_bytes(b"fixture")
+
+    def assert_pipeline_failure(self, metrics):
+        with mock.patch.object(guard, "run_pipeline",
+                               return_value=(metrics, "ok", "")):
+            build, values, err = guard.run_one("13.02", self.replay, Path("exe"))
+        self.assertEqual((build, values), ("13.02", None))
+        self.assertTrue(err.startswith("metrics.json: "), err)
+
+    def test_missing_keys_are_per_replay_failures(self):
+        for path in (("combat",), ("rounds", "round_count"),
+                     ("combat", "per_player", "p1", "damage_dealt")):
+            metrics = copy.deepcopy(RAW_METRICS)
+            node = metrics
+            for key in path[:-1]:
+                node = node[key]
+            del node[path[-1]]
+            with self.subTest(path=path):
+                self.assert_pipeline_failure(metrics)
+
+    def test_a_non_object_section_is_a_per_replay_failure(self):
+        metrics = copy.deepcopy(RAW_METRICS)
+        metrics["combat"] = []
+        self.assert_pipeline_failure(metrics)
+
+    def test_wrong_container_types_are_per_replay_failures(self):
+        for path, value in (
+                (("combat", "per_player"), []),
+                (("combat", "per_player", "p1"), None),
+                (("players",), 3),
+                (("rounds", "round_count"), True),
+                (("objective", "round_count"), None),
+                (("objective", "team_score", "Blue"), -1),
+                (("combat", "per_player", "p1", "damage_dealt"), float("inf")),
+                (("combat", "per_player", "p1", "damage_dealt"), 10**400),
+                (("weapons", "shots_by_weapon"), []),
+                (("objective", "team_score"), []),
+                (("combat", "per_player", "p1", "damage_dealt"), "many"),
+                (("weapons", "shots_by_weapon", "Vandal"), "many")):
+            metrics = copy.deepcopy(RAW_METRICS)
+            node = metrics
+            for key in path[:-1]:
+                node = node[key]
+            node[path[-1]] = value
+            with self.subTest(path=path, value=value):
+                self.assert_pipeline_failure(metrics)
+
+    def test_zero_damage_retains_the_baseline_float_type(self):
+        raw = copy.deepcopy(RAW_METRICS)
+        raw["combat"]["per_player"].clear()
+        self.assertIs(type(guard.extract(raw)["damage_dealt"]), float)
+
+    def test_a_programmer_bug_inside_extract_is_not_masked(self):
+        with mock.patch.object(guard, "extract", side_effect=TypeError("bug")), \
+                mock.patch.object(guard, "run_pipeline",
+                                  return_value=(copy.deepcopy(RAW_METRICS), "ok", "")):
+            with self.assertRaisesRegex(TypeError, "bug"):
+                guard.run_one("13.02", self.replay, Path("exe"))
 
 
 #: Stand-ins for the three stages `run_one` shells out to: a file named

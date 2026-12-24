@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -106,50 +107,76 @@ def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
         return None, "metrics", f"metrics.json: {exc}"
 
 
-def _sum(d: dict, field: str) -> int:
-    """One per-player counter summed over `d`'s players. A player without the
-    key, or with a value that is not a count, raises: a counter valplay
-    renamed must not read as a plausible 0."""
-    total = 0
-    for player, values in d.items():
-        if field not in values:
-            raise ValueError(f"per-player counter {field!r} is missing for player {player}")
-        value = values[field]
-        if type(value) is not int:
-            raise ValueError(f"per-player counter {field!r} of player {player} is "
-                             f"{value!r}, not a count")
-        total += value
-    return total
+def _at(document, *path, kind=int):
+    """Read a known metrics path. An invalid result fails only this replay."""
+    node = document
+    for name in path:
+        if not isinstance(node, dict) or name not in node:
+            raise ValueError(f"missing metrics field {'.'.join(path)!r}")
+        node = node[name]
+    if type(node) is not kind or (kind is int and node < 0):
+        raise ValueError(f"invalid metrics field {'.'.join(path)!r}")
+    return node
+
+
+def _counts(document, section, key):
+    counts = _at(document, section, key, kind=dict)
+    if any(type(v) is not int or v < 0 for v in counts.values()):
+        raise ValueError(f"{section}.{key} must contain non-negative counts")
+    return counts
+
+
+def _sum(players: dict, field: str) -> int:
+    """Do not silently treat a renamed or mistyped player counter as zero."""
+    return sum(_at(values, field) for values in players.values())
+
+
+def _damage_total(combat: dict) -> float:
+    # Use sum, including its floating-point accuracy on Python 3.12+.
+    amounts = [player.get("damage_dealt") if isinstance(player, dict) else None
+               for player in combat.values()]
+    if any(type(v) not in (int, float) or v < 0 for v in amounts):
+        raise ValueError("missing or invalid damage_dealt")
+    try:
+        total = float(sum(amounts))
+    except OverflowError as exc:
+        raise ValueError("damage_dealt exceeds the float range") from exc
+    if not math.isfinite(total):
+        raise ValueError("non-finite damage_dealt")
+    return round(total, 2)
 
 
 def extract(m: dict) -> dict:
     """The pinned figures, all of them semantic rather than framing."""
-    combat = m["combat"]["per_player"]
-    tac = m["tactical"]["per_player"]
+    combat = _at(m, "combat", "per_player", kind=dict)
+    tac = _at(m, "tactical", "per_player", kind=dict)
+    kast = _at(m, "kast", "per_player", kind=dict)
+    players = _at(m, "players", kind=list)
+    shots_by_weapon = _counts(m, "weapons", "shots_by_weapon")
     return {
-        "rounds_rpc": m["rounds"]["round_count"],
-        "rounds_objective": m["objective"]["round_count"],
-        "client_round_starts": m["rounds"]["client_round_start_events"],
-        "team_score": m["objective"]["team_score"],
-        "plants": m["objective_detail"]["plant_count"],
-        "defuses": m["objective_detail"]["defuse_count"],
-        "players": len(m["players"]),
+        "rounds_rpc": _at(m, "rounds", "round_count"),
+        "rounds_objective": _at(m, "objective", "round_count"),
+        "client_round_starts": _at(m, "rounds", "client_round_start_events"),
+        "team_score": _counts(m, "objective", "team_score"),
+        "plants": _at(m, "objective_detail", "plant_count"),
+        "defuses": _at(m, "objective_detail", "defuse_count"),
+        "players": len(players),
         "combat_players": len(combat),
         "kills": _sum(combat, "kills"),
         "deaths": _sum(combat, "deaths"),
         "assists": _sum(combat, "assists"),
         "headshots": _sum(combat, "headshots"),
-        "damage_dealt": round(sum(p["damage_dealt"] for p in combat.values()), 2),
+        "damage_dealt": _damage_total(combat),
         "first_bloods": _sum(tac, "first_bloods"),
         "trade_kills": _sum(tac, "trade_kills"),
-        "kast_rounds": _sum(m["kast"]["per_player"], "kast_rounds"),
-        "ultimate_casts": m["ultimate"]["total_casts"],
-        "distinct_weapons": m["weapons"]["distinct_weapons"],
-        "shots": sum(m["weapons"]["shots_by_weapon"].values()),
-        "shot_rays": m["shot_rays"]["ray_count"],
-        "ability_spawns": m["ability_usage"]["ability_spawn_count"],
-        "movement_samples": m["movement_summary"]["movement_samples"],
-        "economy_rounds": m["economy_detail"]["rounds"],
+        "kast_rounds": _sum(kast, "kast_rounds"),
+        "ultimate_casts": _at(m, "ultimate", "total_casts"),
+        "distinct_weapons": _at(m, "weapons", "distinct_weapons"),
+        "shots": sum(shots_by_weapon.values()),
+        "shot_rays": _at(m, "shot_rays", "ray_count"),
+        "ability_spawns": _at(m, "ability_usage", "ability_spawn_count"),
+        "movement_samples": _at(m, "movement_summary", "movement_samples"),
+        "economy_rounds": _at(m, "economy_detail", "rounds"),
     }
 
 
