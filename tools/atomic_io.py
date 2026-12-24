@@ -470,6 +470,21 @@ def atomic_write_file(path: Path, write) -> None:
         raise
 
 
+def _backup_output(out: Path, backup: Path) -> None:
+    """Keep a recovery file outside the stage, without replacing an older one."""
+    try:
+        os.link(out, backup)
+    except FileExistsError:
+        raise
+    except OSError:
+        # FAT and some network volumes do not support hard links.
+        with (out.open("rb") as src,
+              open(backup, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as dst):
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+
+
 @contextmanager
 def staged_pair(out: Path, other: Path, *, label="output"):
     """Stage two files beside their destinations, rolling back a failed second replace.
@@ -489,40 +504,43 @@ def staged_pair(out: Path, other: Path, *, label="output"):
           tempfile.TemporaryDirectory(dir=other.parent) as second):
         staged, other_stage = Path(first) / "first", Path(second) / "second"
         yield staged, other_stage
-        # Keep a sibling backup outside the temporary directories so even a
-        # failed rollback leaves a recoverable copy.
+        # The stage names record whether each rename took effect, even if a
+        # signal arrives between the system call and its return to Python.
+        staged.stat()
+        other_stage.stat()
         backup = Path(first).with_suffix(".previous")
         had_output = out.exists()
-        if had_output:
-            try:
-                os.link(out, backup)
-            except OSError:
-                # FAT and some network volumes do not support hard links.
-                with out.open("rb") as source:
-                    atomic_write_file(backup, lambda dest: shutil.copyfileobj(source, dest))
+        discard = had_output
         try:
-            os.replace(staged, out)
-        except BaseException:
-            if had_output:
-                backup.unlink()
-            raise
-        try:
-            os.replace(other_stage, other)
-        except BaseException:
             if had_output:
                 try:
-                    os.replace(backup, out)
-                except OSError:
-                    console(f"FAILED: restore the previous {label} file from {backup}", file=sys.stderr)
+                    _backup_output(out, backup)
+                except FileExistsError:
+                    discard = False
                     raise
-            else:
-                out.unlink()
+            os.replace(staged, out)
+            os.replace(other_stage, other)
+        except BaseException:
+            if not staged.exists() and other_stage.exists():
+                # Only the first rename completed. Keep its backup outside
+                # the staging directory if the restore also fails.
+                discard = False
+                try:
+                    if had_output:
+                        os.replace(backup, out)
+                    else:
+                        out.unlink()
+                except OSError as exc:
+                    action = (f"restore the previous {label} file from {backup}"
+                              if had_output else f"remove the new {label} file at {out}")
+                    console(f"FAILED: {action}: {exc}", file=sys.stderr)
             raise
-        if had_output:
-            try:
-                backup.unlink()
-            except OSError as exc:
-                console(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
+        finally:
+            if discard:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError as exc:
+                    console(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
 
 
 def _signed_integer(token):

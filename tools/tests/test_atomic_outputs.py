@@ -30,7 +30,9 @@ class AtomicOutputTests(TempDirTestCase):
             second.write_bytes(b"other")
 
             def refuse(src, dst):
-                if Path(dst) == second or (busy and Path(src).suffix == ".previous"):
+                if busy and Path(src).suffix == ".previous":
+                    raise OSError("rollback denied")
+                if Path(dst) == second:
                     raise OSError("busy")
                 replace(src, dst)
 
@@ -49,6 +51,91 @@ class AtomicOutputTests(TempDirTestCase):
             else:
                 self.assertEqual(first.read_bytes(), b"old")
                 self.assertEqual(set(root.iterdir()), {first, second})
+
+    def test_rollback_cleanup_cannot_hide_the_publication_error(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.refuse_pair_cleanup(existing)
+
+    def refuse_pair_cleanup(self, existing):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        if existing:
+            first.write_bytes(b"old")
+        replace = os.replace
+
+        def refuse(src, dst):
+            if dst == (first if existing else second):
+                raise OSError("publication failed")
+            replace(src, dst)
+
+        with (mock.patch.object(os, "replace", side_effect=refuse),
+              mock.patch.object(Path, "unlink", side_effect=OSError("cleanup failed")),
+              mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
+              self.assertRaisesRegex(OSError, "publication failed")):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"changed")
+        self.assertIn("cleanup failed", errors.getvalue())
+        self.assertIn(str(first if not existing else next(root.glob("*.previous"))), errors.getvalue())
+
+    def test_pair_does_not_reuse_a_previous_recovery_file(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        first.write_bytes(b"old")
+        with self.assertRaises(FileExistsError):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"other")
+                backup = left.parent.with_suffix(".previous")
+                backup.write_bytes(b"recovery")
+        self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, {first: b"old", backup: b"recovery"})
+
+    def interrupt_pair(self, target, *, old_first=True, link_backup=False):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        if old_first:
+            first.write_bytes(b"old")
+        second.write_bytes(b"other")
+        real = os.link if link_backup else os.replace
+        target = first if target == "first" else second
+        fired = False
+
+        def interrupt(src, dst):
+            nonlocal fired
+            try:
+                real(src, dst)
+            except OSError:
+                if link_backup:
+                    self.skipTest("hard links unsupported")
+                raise
+            if not fired and (link_backup or Path(dst) == target):
+                fired = True
+                raise KeyboardInterrupt
+
+        with mock.patch.object(atomic_io.os, "link" if link_backup else "replace",
+                               side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            with atomic_io.staged_pair(first, second) as (left, right):
+                left.write_bytes(b"new")
+                right.write_bytes(b"changed")
+        return root, first, second
+
+    def test_pair_interrupt_after_first_replace_restores_old_files(self):
+        for old_first in (True, False):
+            with self.subTest(old_first=old_first):
+                root, first, second = self.interrupt_pair("first", old_first=old_first)
+                expected = {first: b"old", second: b"other"} if old_first else {second: b"other"}
+                self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, expected)
+
+    def test_pair_interrupt_after_second_replace_keeps_new_pair(self):
+        root, first, second = self.interrupt_pair("second")
+        self.assertEqual({p: p.read_bytes() for p in root.iterdir()},
+                         {first: b"new", second: b"changed"})
+
+    def test_pair_interrupt_after_backup_link_removes_backup(self):
+        root, first, second = self.interrupt_pair("first", link_backup=True)
+        self.assertEqual({p: p.read_bytes() for p in root.iterdir()},
+                         {first: b"old", second: b"other"})
 
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
         root = self.tmp()
