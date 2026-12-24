@@ -346,13 +346,13 @@ class CastTests(AbilityFixture):
         rows.extend([window(100, 1, COMP_1, [(0, leaves)]), *extra])
         export = self.write(rows)
         path = export / "manifest.json"
-        manifest = json.loads(path.read_text())
+        manifest = json.loads(path.read_text(encoding="utf-8"))
         manifest["replay_build"] = "++Ares-Core+release-13.01"
         decl = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in fields]
         if corrupt:
             decl[1]["compatible_checksum"] += 1
         manifest["net_field_export_groups"][0]["fields"] = decl
-        path.write_text(json.dumps(manifest))
+        path.write_text(json.dumps(manifest), encoding="utf-8")
         return export
 
     def test_two_observed_short_declarations_keep_casts_and_mark_absent_arrays(self):

@@ -196,12 +196,12 @@ class RecoveredClickTests(TargetingFixture):
                                                       (1, "WorldLocation", 3965480401)],
         }
         path = self.export / "manifest.json"
-        doc = json.loads(path.read_text())
+        doc = json.loads(path.read_text(encoding="utf-8"))
         doc["replay_build"] = "++Ares-Core+release-13.11"
         doc["net_field_export_groups"] = [
             dict(path=p, fields=[dict(handle=h, name=n, compatible_checksum=c) for h, n, c in entries])
             for p, entries in declarations.items()]
-        path.write_text(json.dumps(doc))
+        path.write_text(json.dumps(doc), encoding="utf-8")
         pq.write_table(pa.table({"actor_net_guid": [ABILITY], "event": ["open"], "class_path": [SMOKE]}),
                        self.export / "actors.parquet")
         pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
@@ -235,11 +235,11 @@ class RecoveredClickTests(TargetingFixture):
         out = self.root / "targeting.json"
         args = ["--export", self.export, "--out", out]
         self.assertEqual(run_cli(targeting.main, *args, "--recover-unresolved")[0], 0)
-        self.assertEqual(json.loads(out.read_text())["recovery"]["decoded"], 4)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["recovery"]["decoded"], 4)
         (self.export / "checkpoint_export_groups.parquet").unlink()
         self.assertEqual(run_cli(targeting.main, *args, "--recover-unresolved")[0], 1)
         self.assertEqual(run_cli(targeting.main, *args)[0], 0)
-        self.assertEqual(json.loads(out.read_text())["schema_version"], 1)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["schema_version"], 1)
 
 
 class ClickTests(TargetingFixture):

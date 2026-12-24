@@ -104,7 +104,7 @@ def no_payload(group, name, h, obj=None, packet=231):
 def run(root, rows, actors, registry, declarations, slots, build=BUILD):
     src = fixture(root, rows, declarations=declarations)
     manifest = src / "manifest.json"
-    value = json.loads(manifest.read_text())
+    value = json.loads(manifest.read_text(encoding="utf-8"))
     value["replay_build"] = build
     manifest.write_text(json.dumps(value), encoding="utf-8")
     for name, items in [

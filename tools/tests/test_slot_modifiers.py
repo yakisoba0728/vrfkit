@@ -94,7 +94,7 @@ def source(root, build, rows=None, *, corrupt_index=False):
 
 
 def result(directory):
-    return [json.loads(line) for line in (directory / "modifiers.ndjson").read_text().splitlines()]
+    return [json.loads(line) for line in (directory / "modifiers.ndjson").read_text(encoding="utf-8").splitlines()]
 
 
 class SlotTests(TempDirTestCase):

@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import check_preserved_windows as audit
 from test_gameplay_effects import GROUP, body, generate, native, row, tail
 from test_extract_ground_volumes import manifest_groups, window_row
@@ -38,7 +38,7 @@ def counters(whole, tails, pairs, width):
 def setup(root, main, checkpoints=(), **kwargs):
     source = generate(root, main, checkpoints, build=BUILD, **kwargs)
     manifest = source / "manifest.json"
-    data = json.loads(manifest.read_text())
+    data = json.loads(manifest.read_text(encoding="utf-8"))
     quality = {}
     for which, records in ((quality, main), (quality.setdefault("checkpoints", {}), checkpoints)):
         counts = Counter(r["field_name"] for r in records)
@@ -53,7 +53,7 @@ def setup(root, main, checkpoints=(), **kwargs):
 
     def extend(name, extra):
         path = source / (name + ".parquet")
-        table = pq.read_table(path)
+        table = read_parquet(path)
         pq.write_table(pa.Table.from_pylist([*table.to_pylist(), *extra], table.schema), path)
 
     extend("checkpoint_export_groups", [
@@ -200,7 +200,7 @@ class PreservedTests(TempDirTestCase):
                                   ("checkpoint_fields", "sink", "rep_layout_cnc_tails_preserved")):
             src = setup(self.tmp(), pair(), [checkpoint()])
             path = src / "manifest.json"
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             (data["quality"] if where == "fields" else data["quality"]["checkpoints"])[owner][key] += 1
             path.write_text(json.dumps(data), encoding="utf-8")
             result = audit.check(src)

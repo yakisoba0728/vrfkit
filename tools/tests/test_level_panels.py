@@ -76,9 +76,9 @@ def panels(play=False, early=False):
 def report(root, rows, *, registry=REG, declarations=DECL, build=BUILD):
     src = fixture(root, rows, declarations=declarations)
     manifest = src / "manifest.json"
-    doc = json.loads(manifest.read_text())
+    doc = json.loads(manifest.read_text(encoding="utf-8"))
     doc["replay_build"] = build
-    manifest.write_text(json.dumps(doc))
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
     actors = [(101, 200, 5, 51, None), (111, 200, 6, 61, None), (40, 0, 1, 12, GAME),
               (20, 0, 1, 3, interaction.CTRL.removesuffix("_ClassNetCache")), (90, 0, 1, 3, interaction.PS),
               (200, 0, 1, 3, PAWN)]

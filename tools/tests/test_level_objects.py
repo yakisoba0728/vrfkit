@@ -122,7 +122,7 @@ def source(root, leaf, data, *, package=None, start=9):
     world = WORLDS[leaf]
     path = package or f"/Game/Maps/{world.split('_')[0]}/{world}"
     manifest = src / "manifest.json"
-    m = json.loads(manifest.read_text())
+    m = json.loads(manifest.read_text(encoding="utf-8"))
     m["replay_build"] = PREFIX + ("12.03" if leaf == SOUND else "11.06" if leaf == DOOR_LEAF else "13.01")
     manifest.write_text(json.dumps(m), encoding="utf-8")
 

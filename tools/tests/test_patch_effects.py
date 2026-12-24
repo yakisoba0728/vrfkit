@@ -206,7 +206,7 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
         ref("Owner", item, actor_net_guid=patch), volume(3, (2, 0 if break_key else 1)), damage,
     ]
     src = effects.generate(root, rows)
-    manifest = json.loads((src / "manifest.json").read_text())
+    manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
     declarations = {**DECL, "Ability": DECL[CLASS], ground.CLASS_GROUP: cells.DECL,
                     ground.CNC_GROUP: {0: cells.CNC_IDENTITY}, patches.DAMAGE_CNC: {0: patches.DAMAGE_CALL},
                     patches.DAMAGE_ARGS: {5: patches.DAMAGE_PARAM}}
@@ -290,7 +290,7 @@ class ReportTests(TempDirTestCase):
     def test_missing_component_declaration_never_falls_back_to_the_fragment_flag(self):
         root = self.tmp()
         src = synthetic_export(root)
-        manifest = json.loads((src / "manifest.json").read_text())
+        manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
         for group in manifest["net_field_export_groups"]:
             if group["path"] == ground.CLASS_GROUP:
                 by_handle = {f["handle"]: f for f in group["fields"]}

@@ -87,11 +87,11 @@ class Scene:
         for item in verified:
             self.proxies[index, item["proxy_net_guid"]] = (row, item["index"])
 
-    def open(self, actor):
+    def opening(self, actor):
         return _single(self.opens.get((None, actor), ()))
 
     def close(self, actor):
-        opened = self.open(actor)
+        opened = self.opening(actor)
         end = _single(self.closes.get((None, actor), ()))
         if opened and end and opened["channel_index"] == end["channel_index"] and _key(end) >= _key(opened):
             return end
@@ -101,7 +101,7 @@ class Scene:
         return self.rows.get((None, actor, name), ())
 
     def live_class(self, actor, event):
-        opened = self.open(actor)
+        opened = self.opening(actor)
         if not opened or _key(opened) > _key(event):
             return ""
         if any(_key(end) < _key(event) for end in self.closes.get((None, actor), ())):
@@ -167,7 +167,7 @@ class Scene:
             return None
         stop, projectile_owner, projectile_inst = matches[0]
         projectile = stop["actor_net_guid"]
-        launched = self.open(projectile)
+        launched = self.opening(projectile)
         if _key(projectile_owner) != _key(launched) or _key(projectile_inst) != _key(launched):
             return None
         throw = _decoded([r for r in self.series(ability, "ProjectileThrown")
@@ -243,7 +243,7 @@ class Scene:
             value = _decoded(rows)
             if not value or not value["value"]:
                 continue
-            start, end = self.open(actor), self.close(actor)
+            start, end = self.opening(actor), self.close(actor)
             if not start or value["time_ms"] != start["time_ms"]:
                 continue
             result[value["value"]].append({"actor_net_guid": actor, "open": start, "close": end,
@@ -284,7 +284,7 @@ class Scene:
                               and (z["end_ms"] is None or time < z["end_ms"])]
                 associated = _single(candidates)
                 yield {"pickup_net_guid": actor, "item_net_guid": guid,
-                       "item_class": (self.open(guid) or {}).get("class_path"),
+                       "item_class": (self.opening(guid) or {}).get("class_path"),
                        "proxy_net_guid": proxy, "manager_net_guid": manager["actor_net_guid"],
                        "manager_row_ordinal": manager["physical_row_ordinal"], "proxy_index": slot,
                        "attachment_row_ordinal": parent["physical_row_ordinal"],

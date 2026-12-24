@@ -358,7 +358,7 @@ def fixture(root, rows, *, slot_count=3, outer=22, declarations=None):
 
 
 def calls(out):
-    return [json.loads(line) for line in (out / "calls.ndjson").read_text().splitlines()]
+    return [json.loads(line) for line in (out / "calls.ndjson").read_text(encoding="utf-8").splitlines()]
 
 
 class ExtractionTests(TempDirTestCase):
@@ -421,10 +421,10 @@ class ExtractionTests(TempDirTestCase):
         result = extractor.extract(src, root / "out")
         self.assertEqual(result["rejection_reasons"], {"state_reference": 1, "component_identity": 1})
         path = src / "manifest.json"
-        doc = json.loads(path.read_text())
+        doc = json.loads(path.read_text(encoding="utf-8"))
         group = doc["net_field_export_groups"][0]
         group["fields"].append(group["fields"][0])
-        path.write_text(json.dumps(doc))
+        path.write_text(json.dumps(doc), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "repeated member"):
             extractor.extract(src, root / "conflict")
         self.assertFalse((root / "conflict").exists())

@@ -38,7 +38,7 @@ def stream(moves=MOVES, middle=2):
 
 
 def report(root, name):
-    return [json.loads(line) for line in (root / (name + ".ndjson")).read_text().splitlines()]
+    return [json.loads(line) for line in (root / (name + ".ndjson")).read_text(encoding="utf-8").splitlines()]
 
 
 class InputReportTests(unittest.TestCase):
@@ -188,7 +188,7 @@ class InputReportTests(unittest.TestCase):
         status, out, err = self.cli()
         self.assertEqual((status, err), (0, ""))
         self.assertEqual(json.loads(out.splitlines()[0])["moves"], 3)
-        self.assertNotIn(str(self.root), (self.out / "receipt.json").read_text())
+        self.assertNotIn(str(self.root), (self.out / "receipt.json").read_text(encoding="utf-8"))
         before = sha256_file(self.out / "receipt.json")
         status, out, err = self.cli()
         self.assertEqual((status, out), (1, ""))

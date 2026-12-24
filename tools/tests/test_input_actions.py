@@ -163,7 +163,7 @@ def generate(root, rows, build=BUILD, checksum=2690731358):
 
 
 def actions(out):
-    return [json.loads(line) for line in (out / "actions.ndjson").read_text().splitlines()]
+    return [json.loads(line) for line in (out / "actions.ndjson").read_text(encoding="utf-8").splitlines()]
 
 
 class ExtractionTests(TempDirTestCase):
@@ -387,7 +387,7 @@ class ReleaseTests(TempDirTestCase):
         export = generate(root, rows, build)
         directory = root / "report"
         receipt = tool.extract(export, directory)
-        batches = [json.loads(s) for s in (directory / "release_batches.ndjson").read_text().splitlines()]
+        batches = [json.loads(s) for s in (directory / "release_batches.ndjson").read_text(encoding="utf-8").splitlines()]
         records = actions(directory)
         self.assertEqual([r["data_parameter"]["raw_bits_hex"] for r in records],
                          [v.hex() for v in events])

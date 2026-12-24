@@ -98,9 +98,9 @@ def example(root, *, times=(939,), path="Bonsai_Audio", channel=26, opened=939, 
     row = unresolved(ACTOR, audio(), None, actor_net_guid=101)
     src = fixture(root, [row], declarations=DECL)
     manifest = src / "manifest.json"
-    doc = json.loads(manifest.read_text())
+    doc = json.loads(manifest.read_text(encoding="utf-8"))
     doc["replay_build"] = BUILD
-    manifest.write_text(json.dumps(doc))
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
     n = 1 + int(duplicate)
     pq.write_table(pa.table({"actor_net_guid": [101] * n, "event": ["open"] * n,
                              "class_path": pa.array([None] * n, pa.string()), "time_ms": [opened] * n,

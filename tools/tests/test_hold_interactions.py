@@ -462,7 +462,7 @@ class InteractionEffectTests(TempDirTestCase):
         source, out = self.source(malformed=True)
         code, _, _ = run_cli(tool.main, "--export-dir", source, "--out-dir", out, "--with-effects")
         self.assertEqual(code, 1)
-        doc = json.loads((out / "receipt.json").read_text())
+        doc = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(doc["rejection_reasons"]["effect_window"], 1)
         self.assertEqual(len(read(out, "holds")), 1)
         rejected = read(out / "effects", "windows")[0]

@@ -263,7 +263,7 @@ def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_
 
 
 def records(out, name):
-    return [json.loads(line) for line in (out / f"{name}.ndjson").read_text().splitlines()]
+    return [json.loads(line) for line in (out / f"{name}.ndjson").read_text(encoding="utf-8").splitlines()]
 
 
 class ExportTests(TempDirTestCase):

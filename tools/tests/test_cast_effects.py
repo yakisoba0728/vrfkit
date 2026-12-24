@@ -175,7 +175,7 @@ def synthetic(root, *, first_owner=PAWN, contents=ITEM, wrong_handle=False,
                                                         raw_bits=packed(PAWN), bit_count=8),
                  effects.native(effects.body(key=4, base=2), 230)])
     src = effects.generate(root, rows, build=build)
-    manifest = json.loads((src / "manifest.json").read_text())
+    manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
     summary = {**stats.CAST_SIGNATURE, **stats.EFFECT_SIGNATURE, **tool.TARGET_SIGNATURE,
                14: ("Statistic", statistic)}
     if wrong_handle:
@@ -224,8 +224,8 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(len(effects.records(out / "effects", "windows")), 2)
         (point,) = effects.records(out, "map_points")
         self.assertEqual((point["cast_index"], point["source_row_ordinal"]), (0, 3))
-        self.assertNotIn(ability.PLAYER_1, (out / "casts.ndjson").read_text())
-        self.assertNotIn(ability.PLAYER_1, (out / "map_points.ndjson").read_text())
+        self.assertNotIn(ability.PLAYER_1, (out / "casts.ndjson").read_text(encoding="utf-8"))
+        self.assertNotIn(ability.PLAYER_1, (out / "map_points.ndjson").read_text(encoding="utf-8"))
 
     def test_owner_and_contents_must_precede_first_update_even_in_the_same_packet(self):
         for kw, reason in (({"first_owner": 0}, "owner_unverified"), ({"contents": 880}, "slot_disagreement"),

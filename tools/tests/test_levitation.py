@@ -6,7 +6,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, array, field_row, packed
 from wire_bits import WireError
 import test_gameplay_effects as gas
@@ -184,7 +184,7 @@ def export(root, actors, rows, *, declarations=DECLARED, snapshots=(), movement=
         pq.write_table(pa.Table.from_pylist(values, schema=schema), src / f"{name}.parquet")
 
     def get(name):
-        return pq.read_table(src / f"{name}.parquet").to_pylist()
+        return read_parquet(src / f"{name}.parquet").to_pylist()
 
     put("actors", actors)
     guids = get("net_guids")

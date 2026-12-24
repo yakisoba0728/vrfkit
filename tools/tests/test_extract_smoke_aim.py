@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import test_ability_resources as gear
 import test_combat_actors as people
 import test_extract_ability_outcomes as views
@@ -76,7 +76,7 @@ def sequence():
 def fixture(root, rows):
     routes = views.merge(f.roster().declared, ROUTES, gear.DECLARED)
     src = views.fixture(root, rows, declared=routes, registry=REGISTRY)
-    opened = pq.read_table(src / "actors.parquet").to_pylist()
+    opened = read_parquet(src / "actors.parquet").to_pylist()
     for r in opened:
         if r["actor_net_guid"] == 20:
             r["class_path"] = f.PC
