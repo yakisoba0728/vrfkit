@@ -331,9 +331,7 @@ def _json_scalar_column(arr, *, shorten=False):
         return arrow_json.float32_tokens(
             pa.array(arr), _JSON.encode, shorten=_f32_shortest if shorten else None)
 
-    encoded = pa.array(arr.view(numpy.uint64)).dictionary_encode()
-    uniq = encoded.dictionary.to_numpy().view(arr.dtype)
-    return pa.array(list(map(_JSON.encode, uniq.tolist())), type=pa.string()), encoded.indices
+    return arrow_json.float64_tokens(pa.array(arr), _JSON.encode)
 
 
 def _vec3(x, y, z) -> dict:

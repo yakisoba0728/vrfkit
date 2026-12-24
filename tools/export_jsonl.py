@@ -210,11 +210,9 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
     if encoding == "json_number_finite":
         if column.type == pa.float32():
             tokens, indices = arrow_json.float32_tokens(column, repr, text_type=_TEXT)
-            return tokens.take(indices)
-        # Keep -0.0 distinct, then widen as to_pylist does.
-        used = column.view(pa.uint64()).dictionary_encode()
-        values = used.dictionary.view(column.type).to_numpy(zero_copy_only=False)
-        return pa.array(list(map(repr, values.tolist())), type=_TEXT).take(used.indices)
+        else:
+            tokens, indices = arrow_json.float64_tokens(column, repr, text_type=_TEXT)
+        return tokens.take(indices)
     if encoding == "hex":
         return _hex_tokens(column)
     if encoding == "json_null":

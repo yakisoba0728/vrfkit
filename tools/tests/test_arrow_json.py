@@ -1,4 +1,4 @@
-"""float32_tokens keeps its per-value contract across slices and fallback paths."""
+"""Shared float tokenizers preserve each writer's per-value contract."""
 
 from __future__ import annotations
 
@@ -18,6 +18,24 @@ def _shorten(value):
         return value
     number = float(str(np.float32(value)))
     return int(number) if number.is_integer() else number
+
+
+class Float64TokenTests(unittest.TestCase):
+    def test_mixed_bit_patterns_keep_scalar_spelling_in_both_text_widths(self):
+        values = np.random.default_rng(19).uniform(-999999, 999999, 1024)
+        edges = [None, 0., -0., 1., 1e-4, math.nextafter(1e-4, 0.), 5e-324,
+                 math.nextafter(1e6, 0.), 1e6, 1e300, math.inf, -math.inf]
+        snan = pa.array([0x7ff0000000000001], pa.uint64()).view(pa.float64())
+        source = pa.concat_arrays([pa.array(values), snan, pa.array(edges)])
+        for column in (source.slice(1), source.slice(1024), pa.nulls(3, pa.float64()),
+                       pa.array(values * 1e20), pa.array([], pa.float64())):
+            for encode in (repr, json.dumps):
+                expected = [None if x is None else encode(x) for x in column.to_pylist()]
+                for kind in (pa.string(), pa.large_string()):
+                    with self.subTest(kind=kind, size=len(column)), np.errstate(invalid="raise"):
+                        texts, indices = arrow_json.float64_tokens(column, encode, text_type=kind)
+                        self.assertEqual(texts.type, kind)
+                        self.assertEqual(texts.take(indices).to_pylist(), expected)
 
 
 class Float32TokenTests(unittest.TestCase):
