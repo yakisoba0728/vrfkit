@@ -57,9 +57,10 @@ def _compare(batch, rows):
                 values, actual = values.view(np.uint32), actual.view("<u4")
             if not np.array_equal(values, actual):
                 raise WireError("movement_mismatch_" + name)
-    flags = rows["flags"]
-    if (np.any(flags > 15) or np.any(rows["move_type"] > 1)
-            or np.any((rows["move_type"] == 0) & ((flags & 2) != 0))
+    flags = np.ascontiguousarray(rows["flags"])
+    move_type = np.ascontiguousarray(rows["move_type"])
+    if (np.any(flags > 15) or np.any(move_type > 1)
+            or np.any((move_type == 0) & ((flags & 2) != 0))
             or np.any(((flags & 4) == 0) & (rows["optional_byte"] != 0))
             or np.any(((flags & 8) == 0) & (rows["object_net_guid"] != 0))
             or np.any(rows["initial_packet_id"] > rows["packet_id"])):
