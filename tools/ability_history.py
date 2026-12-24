@@ -23,9 +23,10 @@ def _advance(prior, array, parent=2):
     saved = {j: node for j, node in prior.items() if j < array.size}
     for j, patch in array.items.items():
         old = saved.get(j, {})
-        if parent == 2 and INITIAL_WIDTHS.keys() <= patch.keys() and 13 not in patch:
-            # The previous round may leave several occupied positions.
-            old = {k: v for k, v in old.items() if k != 13}
+        if parent == 2 and INITIAL_WIDTHS.keys() <= patch.keys():
+            # A complete initializer can reuse an occupied position. An
+            # omitted nested array starts empty even at a nonzero index.
+            old = {k: v for k, v in old.items() if k in patch}
         updated = old.copy()
         for h, write in patch.items():
             updated[h] = _advance(old.get(h, {}), write, h) if isinstance(write, Array) else write

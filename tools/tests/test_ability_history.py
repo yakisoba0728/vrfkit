@@ -156,17 +156,27 @@ class HistoryTests(unittest.TestCase):
             _, old = step(h, {0: cast(8), 1: signal(20)})
             sparse = cast(52, rnd=3)
             del sparse[omit]
+            del sparse[9]
             _, new = step(h, {1: sparse}, at=70, t=140)
             self.assertEqual(new.values["effects"], old.values["effects"], omit)
+            self.assertEqual(new.values["effect_locations"], old.values["effect_locations"], omit)
 
-    def test_effect_reset_does_not_clear_an_unwritten_location(self):
+    def test_complete_initializer_without_locations_cannot_inherit_the_prior_round(self):
         h = History()
-        old, = step(h, {0: signal()})
-        update = cast(60, rnd=3)
+        old = signal(20)
+        old[9] = array({0: {10: Write(28, (1., 2., 3.))}, 1: {10: Write(29, (3., 2., 1.))}})
+        keep, previous = step(h, {0: cast(10), 1: old})
+        update = cast(60, slot=5, rnd=3)
         del update[9]
-        new, = step(h, {0: update}, at=80, t=200)
+        first, new = step(h, {1: update}, at=80, t=200)
         self.assertEqual(new.values["effects"], [])
-        self.assertEqual(new.values["effect_locations"], old.values["effect_locations"])
+        self.assertEqual(new.values["effect_locations"], [])
+        self.assertEqual(len(previous.values["effect_locations"]), 2)
+        self.assertEqual(first.values["effect_locations"], keep.values["effect_locations"])
+        update[13] = array({0: effect(92, stat=7, key="EnemiesBlocked")})
+        with_effects, _ = step(h, {0: update}, size=2, at=100, t=250)
+        self.assertEqual(with_effects.values["effects"][0]["statistic"], 7)
+        self.assertEqual(with_effects.values["effect_locations"], [])
 
     def test_account_is_required_for_continuity(self):
         h = History()

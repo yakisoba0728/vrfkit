@@ -307,6 +307,33 @@ class CastReplacementTests(support.TempDirTestCase):
         self.assertEqual([], new["effects"])
         self.assertEqual([{"x": 2., "y": 3., "z": 4.}], new["effect_locations"])
 
+    def test_complete_initializer_without_a_location_window_clears_only_that_position(self):
+        fields = {3, 4, 5, 6, 7, 8, 12}
+        data = fixture(round_number=3, slot=5, amount=5.5)
+        for extra in (set(), {13}):
+            old, new = self.utility(subset(data, fields | extra))
+            self.assertEqual(len(old["effect_locations"]), 1)
+            self.assertEqual(new["effect_locations"], [])
+            self.assertEqual([e["value"] for e in new["effects"]], [5.5] if extra else [])
+        _, new = self.utility(subset(data, fields), crc_changed=True)
+        self.assertEqual(len(new["effect_locations"]), 1)
+        for omit in fields:
+            old, new = self.utility(subset(data, fields - {omit}))
+            self.assertEqual(new["effect_locations"], old["effect_locations"], omit)
+
+    def test_sibling_location_does_not_prevent_a_reset(self):
+        top = fixture(effects=False)[-1]
+        _, _, leaves = parse_array(top["raw_bits"], top["bit_count"])
+        full = [(h, n, raw) for _, h, n, raw in leaves]
+        for keep in (0, 1):
+            state = stats.ActorState()
+            for j in range(2):
+                state.cast(j)["locations"].append((1., 2., 3.))
+            raw = array([(j, [z for z in full if j == keep or z[0] != 9]) for j in range(2)])
+            stats._apply_counts(state, *raw, {"initial": True, "effects": 13, "targets": 18, "locations": 9})
+            self.assertEqual(state.casts[keep]["locations"], [(1., 2., 3.)])
+            self.assertEqual(state.casts[1 - keep]["locations"], [])
+
     def test_sparse_replacements_still_rely_on_the_unwritten_fields(self):
         update = fixture(round_number=3, slot=9, effects=False)
         for omit in (3, 4, 5, 6, 7, 8, 12):
@@ -353,22 +380,25 @@ class CastReplacementTests(support.TempDirTestCase):
     def test_malformed_sibling_does_not_apply_a_partial_reset(self):
         root = fixture(effects=False)[-1]
         _, _, leaves = parse_array(root["raw_bits"], root["bit_count"])
-        complete = [(h, n, raw) for _, h, n, raw in leaves]
+        complete = [(h, n, raw) for _, h, n, raw in leaves if h != 9]
         state = stats.ActorState()
         state.cast(0)["effects"].append({"value": 2.})
+        state.cast(0)["locations"].append((4., 3., 2.))
         raw = array([(0, complete), (1, [(13, 8, bytes(1))])])
         with self.assertRaises(stats.InputError):
-            stats._apply_counts(state, *raw, {"initial": True, "effects": 13, "targets": 18})
+            stats._apply_counts(state, *raw, {"initial": True, "effects": 13, "targets": 18, "locations": 9})
         self.assertEqual(state.cast(0)["effects"], [{"value": 2.}])
+        self.assertEqual(state.cast(0)["locations"], [(4., 3., 2.)])
 
     def test_one_short_window_cannot_trigger_the_reset(self):
-        rows = fixture(round_number=3, slot=9, effects=False)
+        rows = subset(fixture(round_number=3, slot=9, effects=False), {3, 4, 5, 6, 7, 8, 12})
         raw = rows[-1]
         _, _, leaves = parse_array(raw["raw_bits"], raw["bit_count"])
         for handle in (3, 4, 5, 6, 7, 8, 12):
             changed = [(h, w - int(h == handle), data) for _, h, w, data in leaves]
             _, new = self.utility(rows[:-1] + parent(rows, *array([(0, changed)])))
             self.assertEqual(new["effects"][0]["value"], 12.5)
+            self.assertEqual(new["effect_locations"], [{"x": 2., "y": 3., "z": 4.}])
 
     def test_the_new_initializer_can_supply_its_own_effects(self):
         old, new = self.utility(fixture(round_number=3, amount=7.25))
