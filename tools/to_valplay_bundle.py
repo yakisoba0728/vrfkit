@@ -295,7 +295,7 @@ _MOVEMENT_LINE = (
 #: Complete packets may extend the input window. Text joins stay bounded
 #: even on a giant packet or a file with shuffled packet ids.
 _MOVEMENT_BATCH_ROWS = 1 << 16
-_MOVEMENT_BLOCK_ROWS = 1 << 15
+_MOVEMENT_BLOCK_ROWS = 1 << 12
 
 
 def _json_scalar_column(arr, *, shorten=False):
@@ -2252,18 +2252,7 @@ _MOVEMENT_COLUMNS = ("time_ms", "packet_id", "character_net_guid",
                      "yaw", "pitch")
 
 
-def _string_bytes(arr) -> memoryview:
-    """A pa.string() array's values as one span of bytes: the data buffer
-    between its first and last offsets, not the whole buffer (a slice starts
-    earlier, and Arrow may allocate more than it fills)."""
-    if arr.type != pa.string():
-        raise RuntimeError(f"expected a string array, got {arr.type}")
-    offsets = numpy.frombuffer(arr.buffers()[1], dtype=numpy.int32,
-                               count=len(arr) + 1, offset=arr.offset * 4)
-    return memoryview(arr.buffers()[2])[offsets[0]:offsets[-1]]
-
-
-def _write_movement_window(handle, table):
+def _write_movement_window(handle, table, template):
     """Collapse and encode a sequence of complete packets in source order."""
     n_mv = table.num_rows
 
@@ -2311,18 +2300,13 @@ def _write_movement_window(handle, table):
 
     # Assembled in Arrow one block at a time, byte for byte the per-row join
     # (MovementLineAssemblyTests), in binary mode with os.linesep endings.
-    fragments = [pa.scalar(text, type=pa.string()) for text in
-                 _MOVEMENT_LINE.replace("\n", os.linesep).split("%s")]
     for start in range(0, movement_written, _MOVEMENT_BLOCK_ROWS):
         length = min(_MOVEMENT_BLOCK_ROWS, movement_written - start)
         slots = [pc.cast(values.slice(start, length), pa.string())
                  for values in int_slots]
         slots += [texts.take(inverse.slice(start, length))
                   for texts, inverse in float_texts]
-        pieces = [fragments[0]]
-        for slot, fragment in zip(slots, fragments[1:], strict=True):
-            pieces += (slot, fragment)
-        handle.write(_string_bytes(pc.binary_join_element_wise(*pieces, "")))
+        template.write(handle, slots)
 
     return movement_written, non_finite_rows
 
@@ -2343,13 +2327,15 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
           open(output_dir / "movement.ndjson", "wb") as handle):
         require_projection(source, _MOVEMENT_COLUMNS)
         n_mv = source.metadata.num_rows
+        fragments = _MOVEMENT_LINE.replace("\n", os.linesep).split("%s")
+        template = arrow_json.LineTemplate(fragments, min(n_mv, _MOVEMENT_BLOCK_ROWS))
         # Check ordering before writing anything. Even a regression in the
         # final batch can change which move survives from the first packet.
         ordered, _ = _packet_order(source, batch_size=_MOVEMENT_BATCH_ROWS)
         for batches, _ in _packet_windows(source, _MOVEMENT_COLUMNS, _MOVEMENT_BATCH_ROWS, ordered):
             if not batches:
                 continue
-            written, non_finite = _write_movement_window(handle, pa.Table.from_batches(batches))
+            written, non_finite = _write_movement_window(handle, pa.Table.from_batches(batches), template)
             movement_written += written
             non_finite_rows += non_finite
     movement_collapsed = n_mv - movement_written

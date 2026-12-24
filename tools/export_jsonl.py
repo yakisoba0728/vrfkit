@@ -153,13 +153,6 @@ def check_finite(batch: pa.RecordBatch, names, encodings, first_row: int) -> Non
         raise ValueError(f"non-finite number at row {first_row + offset}, column {name}")
 
 
-def _offsets(column: pa.Array) -> np.ndarray:
-    """The offsets for just this view of a variable-width byte array."""
-    dtype = np.int64 if column.type in (pa.large_binary(), _TEXT) else np.int32
-    return np.frombuffer(column.buffers()[1], dtype=dtype, count=len(column) + 1,
-                         offset=column.offset * np.dtype(dtype).itemsize)
-
-
 def _hex_tokens(column: pa.Array) -> pa.Array:
     """Hex-encode the whole data span once. Every byte becomes two ASCII bytes."""
     if pa.types.is_fixed_size_binary(column.type):
@@ -168,7 +161,7 @@ def _hex_tokens(column: pa.Array) -> pa.Array:
         stop = start + len(column) * width
         offsets = np.arange(len(column) + 1, dtype=np.int64) * (2 * width)
     else:
-        offsets = _offsets(column).astype(np.int64)
+        offsets = arrow_json.offsets(column).astype(np.int64)
         start, stop = int(offsets[0]), int(offsets[-1])
         offsets -= start
         offsets *= 2
@@ -220,7 +213,7 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
     raise ValueError(f"unsupported encoding: {encoding}")
 
 
-def write_block(handle, batch, prefixes, encodings, suffix, float_groups) -> None:
+def write_block(handle, batch, template, encodings, float_groups) -> None:
     """Join rows directly in Arrow and write the contiguous UTF-8 data once."""
     columns = batch.columns
     shared = {}
@@ -232,14 +225,9 @@ def write_block(handle, batch, prefixes, encodings, suffix, float_groups) -> Non
         for offset, i in enumerate(group):
             shared[i] = text.slice(offset * batch.num_rows, batch.num_rows)
 
-    parts = []
-    for i, (prefix, column, encoding) in enumerate(zip(prefixes, columns, encodings, strict=True)):
-        token = shared[i] if i in shared else column_fragments(column, encoding)
-        parts.extend((prefix, token))
-    lines = pc.binary_join_element_wise(*parts, suffix, _EMPTY, null_handling="replace",
-                                        null_replacement="null")
-    offsets = _offsets(lines)
-    handle.write(memoryview(lines.buffers()[2])[offsets[0]:offsets[-1]])
+    tokens = [shared[i] if i in shared else column_fragments(column, encoding)
+              for i, (column, encoding) in enumerate(zip(columns, encodings, strict=True))]
+    template.write(handle, tokens)
 
 
 def export_jsonl(export: Path, output: Path, *, table: str = "fields",
@@ -276,12 +264,10 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         }
         rows = 0
         encode = _ENCODER.encode
-        prefixes = [
-            pa.scalar(('{"type":"row","values":{' if index == 0 else ",")
-                      + encode(name) + ":", type=_TEXT)
-            for index, name in enumerate(names)
-        ]
-        suffix = pa.scalar("}}\n", type=_TEXT)
+        parts = [('{"type":"row","values":{' if i == 0 else ",") + encode(name) + ":"
+                 for i, name in enumerate(names)]
+        parts.append("}}\n")
+        template = arrow_json.LineTemplate(parts, min(WRITE_BLOCK_ROWS, batch_size, expected_rows), _TEXT)
 
         def write(handle):
             nonlocal rows
@@ -295,7 +281,7 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                 check_finite(batch, names, encodings, rows)
                 for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
                     write_block(handle, batch.slice(start, WRITE_BLOCK_ROWS),
-                                prefixes, encodings, suffix, float_groups)
+                                template, encodings, float_groups)
                 rows += batch.num_rows
                 del batch
             if rows != expected_rows:

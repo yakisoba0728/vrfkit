@@ -514,12 +514,6 @@ class MovementLineAssemblyTests(TempDirTestCase):
                 with self.assertRaisesRegex(ValueError, column):
                     bundle._write_movement(path, out, False)
 
-    def test_only_the_arrays_own_bytes_are_written(self):
-        """A slice shares its parent's data buffer, so the buffer holds bytes
-        before and after the slice's values; only the values are the text."""
-        sliced = pa.array(["a", "bb", "ccc", "dddd"], type=pa.string()).slice(1, 2)
-        self.assertEqual(bytes(bundle._string_bytes(sliced)), b"bbccc")
-
 
 class TransactionalConversionTests(TempDirTestCase):
     def test_event_lines_stay_lf_with_windows_text_translation(self):

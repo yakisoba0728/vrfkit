@@ -1,10 +1,12 @@
-"""Shared float tokenizers preserve each writer's per-value contract."""
+"""The streaming writers share UTF-8 assembly and float spellings."""
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 import pyarrow as pa
@@ -18,6 +20,25 @@ def _shorten(value):
         return value
     number = float(str(np.float32(value)))
     return int(number) if number.is_integer() else number
+
+
+class LineTemplateTests(unittest.TestCase):
+    def test_only_the_arrays_own_bytes_are_written(self):
+        for kind in (pa.string(), pa.large_string()):
+            sliced = pa.array(["a", "bb", "ccc", "dddd"], type=kind).slice(1, 2)
+            self.assertEqual(bytes(arrow_json.string_bytes(sliced)), b"bbccc")
+
+    def test_partial_blocks_and_large_literal_fallback_keep_identical_null_handling(self):
+        for kind in (pa.string(), pa.large_string()):
+            for n in (2, 512):
+                prefix = '{"' + "\u20ac" * n + '":'
+                with mock.patch.object(pa, "repeat", wraps=pa.repeat) as repeat:
+                    template = arrow_json.LineTemplate([prefix, "}\n"], 2048, kind)
+                self.assertEqual(repeat.called, n == 2)
+                out = io.BytesIO()
+                template.write(out, [pa.array(["1", None, "-0.0"], type=kind)])
+                expected = "".join(prefix + v + "}\n" for v in ("1", "null", "-0.0"))
+                self.assertEqual(out.getvalue(), expected.encode("utf-8"))
 
 
 class Float64TokenTests(unittest.TestCase):

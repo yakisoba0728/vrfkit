@@ -1,10 +1,49 @@
-"""JSON number tokens shared by the two streaming writers."""
+"""Arrow number tokens and line assembly shared by the two streaming writers."""
 
 from __future__ import annotations
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+
+
+def offsets(column: pa.Array) -> np.ndarray:
+    """Offsets of a variable-width UTF-8 or binary array, relative to its buffer."""
+    dtype = np.int64 if column.type in (pa.large_binary(), pa.large_string()) else np.int32
+    return np.frombuffer(column.buffers()[1], dtype=dtype, count=len(column) + 1,
+                         offset=column.offset * np.dtype(dtype).itemsize)
+
+
+def string_bytes(column: pa.Array) -> memoryview:
+    """Only the visible bytes, excluding buffer padding and other slices."""
+    span = offsets(column)
+    return memoryview(column.buffers()[2])[span[0]:span[-1]]
+
+
+class LineTemplate:
+    """Interleave constant JSON fragments and token columns into one UTF-8 block."""
+
+    def __init__(self, fragments, rows, text_type=pa.string()):
+        self._empty = pa.scalar("", type=text_type)
+        parts = [pa.scalar(part, type=text_type) for part in fragments]
+        # Array inputs avoid broadcasting a dozen scalars on every row.
+        # Fall back to scalars for unusually wide schemas or long names.
+        width = 8 if text_type == pa.large_string() else 4
+        size = sum((len(part.as_buffer()) + width) * rows + width for part in parts)
+        self._rows = rows if size <= 1 << 20 else 0
+        self._parts = [pa.repeat(part, rows) for part in parts] if self._rows else parts
+
+    def write(self, handle, columns):
+        rows = len(columns[0])
+        parts = self._parts
+        if self._rows and rows != self._rows:
+            parts = [part.slice(0, rows) for part in parts]
+        pieces = [parts[0]]
+        for column, part in zip(columns, parts[1:], strict=True):
+            pieces.extend((column, part))
+        lines = pc.binary_join_element_wise(*pieces, self._empty, null_handling="replace",
+                                            null_replacement="null")
+        handle.write(string_bytes(lines))
 
 
 # Below 2**24 all float32 integers are exact. Outside this positional band
