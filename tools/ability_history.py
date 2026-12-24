@@ -23,8 +23,8 @@ def _advance(prior, array, parent=2):
     saved = {j: node for j, node in prior.items() if j < array.size}
     for j, patch in array.items.items():
         old = saved.get(j, {})
-        if parent == 2 and array.size == 1 and INITIAL_WIDTHS.keys() <= patch.keys() and 13 not in patch:
-            # The previous round need not end with an empty array update.
+        if parent == 2 and INITIAL_WIDTHS.keys() <= patch.keys() and 13 not in patch:
+            # The previous round may leave several occupied positions.
             old = {k: v for k, v in old.items() if k != 13}
         updated = old.copy()
         for h, write in patch.items():

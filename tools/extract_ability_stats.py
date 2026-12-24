@@ -13,8 +13,8 @@ reads the nested array lengths (so a shrinking array drops its stale
 elements) from each raw window with the member handles the export declares.
 An empty AffectedTargetsArray update can carry a second zero byte after
 the capacity. Its length still bounds the previously observed targets.
-On a complete first-cast write the previous round's effects can still be
-in the same array index. A missing Effects array then starts empty.
+On a complete cast initializer the previous round's effects can still be in
+the same index. A missing Effects array then starts empty for that index.
 `EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
 decoded from its window. Newer exports also type each element as a child row
 `...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
@@ -160,10 +160,13 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
     """Apply declared lengths atomically. Return the number of target trailers."""
     capacity, _, leaves = parse_array(raw, bit_count)
     nested = []
+    initializers = defaultdict(dict)
     trailers = 0
     for index, handle, width, payload in leaves:
         if handles["targets"] is None and handle not in (3, 4, 5, 6, 7, 8, 9, 12, handles["effects"]):
             raise ValueError("undeclared cast member in short 13.01 layout")
+        if handles.get("initial") and handle in INITIAL_WIDTHS:
+            initializers[index][handle] = width
         if handle != handles["effects"]:
             continue
         effects, _, effect_leaves = parse_array(payload, width)
@@ -182,13 +185,13 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
                     target_count = parse_array(effect_payload, effect_width)[0]
                 targets.append((effect_index, target_count))
         nested.append((index, effects, targets))
-    # A fresh singleton can replace a nonempty array without an intervening
-    # zero-length update. Only the full scalar initializer distinguishes this
-    # from a sparse shift. Validate all windows before changing the state.
-    if capacity == 1 and handles.get("initial") and state.casts and not nested:
-        widths = {h: n for _, h, n, _ in leaves}
-        if all(widths.get(h) == n for h, n in INITIAL_WIDTHS.items()):
-            state.casts[0]["effects"].clear()
+    # A new round can reuse several positions without an empty array in
+    # between. A sibling's effect write or partial initializer has no bearing
+    # on this position. Validate every nested window before clearing anything.
+    explicit = {index for index, _, _ in nested}
+    for index, widths in initializers.items():
+        if index < len(state.casts) and index not in explicit and widths == INITIAL_WIDTHS:
+            state.casts[index]["effects"].clear()
     del state.casts[capacity:]
     for index, effects, targets in nested:
         if index < len(state.casts):

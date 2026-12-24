@@ -321,6 +321,46 @@ class CastReplacementTests(support.TempDirTestCase):
         self.assertEqual(old["effects"][0]["value"], 12.5)
         self.assertEqual(new["effects"], [])
 
+    def test_reuse_is_local_to_each_complete_initializer_in_one_window(self):
+        def combine(*writes):
+            children, cells = [], []
+            for rows in writes:
+                children.extend(rows[:-1])
+                _, _, leaves = parse_array(rows[-1]["raw_bits"], rows[-1]["bit_count"])
+                cells.append((leaves[0][0], [(h, w, data) for _, h, w, data in leaves]))
+            return children + parent(writes[0], *array(cells))
+
+        first = combine(*(fixture(where=j, slot=j + 1) for j in range(4)))
+        following = combine(subset(fixture(amount=7.25), {13}),
+                            fixture(where=1, slot=2, round_number=3, effects=False),
+                            fixture(where=2, slot=3, round_number=3, effects=False))
+        casts = self.utility(following, first)
+        results = {(z["round"], z["slot"]): [e["value"] for e in z["effects"]] for z in casts}
+        self.assertEqual(results, {(2, 1): [7.25], (2, 2): [12.5], (2, 3): [12.5], (2, 4): [12.5],
+                                   (3, 2): [], (3, 3): []})
+
+    def test_scalar_members_from_two_positions_cannot_form_one_initializer(self):
+        data = fixture(effects=False)
+        _, _, leaves = parse_array(data[-1]["raw_bits"], data[-1]["bit_count"])
+        parts = [(h, n, raw) for _, h, n, raw in leaves]
+        state = stats.ActorState()
+        for i in range(2):
+            state.cast(i)["effects"].append({"value": 2.})
+        stats._apply_counts(state, *array([(0, parts[:4]), (1, parts[4:])]),
+                            {"initial": True, "effects": 13, "targets": 18})
+        self.assertEqual([c["effects"] for c in state.casts], [[{"value": 2.}], [{"value": 2.}]])
+
+    def test_malformed_sibling_does_not_apply_a_partial_reset(self):
+        root = fixture(effects=False)[-1]
+        _, _, leaves = parse_array(root["raw_bits"], root["bit_count"])
+        complete = [(h, n, raw) for _, h, n, raw in leaves]
+        state = stats.ActorState()
+        state.cast(0)["effects"].append({"value": 2.})
+        raw = array([(0, complete), (1, [(13, 8, bytes(1))])])
+        with self.assertRaises(stats.InputError):
+            stats._apply_counts(state, *raw, {"initial": True, "effects": 13, "targets": 18})
+        self.assertEqual(state.cast(0)["effects"], [{"value": 2.}])
+
     def test_one_short_window_cannot_trigger_the_reset(self):
         rows = fixture(round_number=3, slot=9, effects=False)
         raw = rows[-1]

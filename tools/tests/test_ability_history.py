@@ -138,6 +138,36 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(newer.values["effect_locations"], [])
         self.assertEqual(newer.values["effects"][0]["affected_targets"], [])
 
+    def test_round_reuses_nonzero_positions_in_a_smaller_array(self):
+        h = History()
+        old = step(h, {j: cast(10 + j * 20, slot=j, effects={0: effect(19 + j * 20)}) for j in range(4)}, at=99)
+        keep, one, two = step(h, {0: {12: Write(100, 2)}, 1: cast(110, slot=1, rnd=3),
+                                  2: cast(130, slot=2, rnd=3)}, at=145, t=160)
+        self.assertEqual(keep.values["effects"], old[0].values["effects"])
+        self.assertEqual(keep.values["destroyed_count"], 2)
+        for updated in (one, two):
+            self.assertIsNone(updated.previous)
+            self.assertEqual(updated.values["effects"], [])
+        self.assertEqual([f.values["effects"][0]["value"] for f in old], [2.5] * 4)
+
+    def test_partial_initializer_uses_prior_effects_at_each_position(self):
+        for omit in (3, 4, 5, 6, 7, 8, 12):
+            h = History()
+            _, old = step(h, {0: cast(8), 1: signal(20)})
+            sparse = cast(52, rnd=3)
+            del sparse[omit]
+            _, new = step(h, {1: sparse}, at=70, t=140)
+            self.assertEqual(new.values["effects"], old.values["effects"], omit)
+
+    def test_effect_reset_does_not_clear_an_unwritten_location(self):
+        h = History()
+        old, = step(h, {0: signal()})
+        update = cast(60, rnd=3)
+        del update[9]
+        new, = step(h, {0: update}, at=80, t=200)
+        self.assertEqual(new.values["effects"], [])
+        self.assertEqual(new.values["effect_locations"], old.values["effect_locations"])
+
     def test_account_is_required_for_continuity(self):
         h = History()
         first, = step(h, {0: cast(10, source=None)})
