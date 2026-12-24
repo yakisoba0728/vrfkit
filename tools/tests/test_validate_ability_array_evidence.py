@@ -173,6 +173,27 @@ def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"),
 
 
 class MainTests(unittest.TestCase):
+    def test_relevant_rows_reads_dictionary_columns_in_physical_order(self):
+        parent = path_point()
+        child = PATH_KEY[1] + "[0].ElapsedSeconds"
+        with tempfile.TemporaryDirectory() as directory:
+            export = Path(directory)
+            pq.write_table(pa.table({
+                "group_path": pa.array([PATH_KEY[0]] * 4, pa.string()).dictionary_encode(),
+                "field_name": pa.array([child, None, "Other", parent["field_name"]], pa.string()).dictionary_encode(),
+                "compatible_checksum": pa.array([None, None, None, PATH_KEY[2]], pa.uint32()),
+                "bit_count": pa.array([parent["bit_count"]] * 4, pa.uint32()),
+                "raw_bits": pa.array([parent["raw_bits"]] * 4, pa.binary()),
+                "handle": pa.array([1] * 4, pa.uint32()),
+            }), export / "fields.parquet")
+            base = ["group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits"]
+            plain = list(evidence.relevant_rows(export, False))
+            self.assertEqual([row["field_name"] for row in plain], [parent["field_name"]])
+            self.assertEqual(list(plain[0]), base)
+            typed = list(evidence.relevant_rows(export, True))
+            self.assertEqual([row["field_name"] for row in typed], [child, parent["field_name"]])
+            self.assertEqual(list(typed[0]), base + ["handle"])
+
     def test_children_pair_with_the_parent_after_them(self):
         rows = export_rows(path_point())
         code, out = run_main(rows)

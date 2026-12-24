@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from validate_type_evidence import Bits, fname
+from wire_bits import iter_selected, text_mask
 
 BLINDS = ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3853965310)
 PATH = ("/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache",
@@ -194,14 +194,20 @@ def relevant_rows(export: Path, compare_typed: bool):
             "handle", "value_i64", "value_f64", "value_bool", "value_str",
         ]
     parents = [key[1] for key in ROUTES]
-    with pq.ParquetFile(export / "fields.parquet", pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=65536, columns=columns):
-            names = pc.cast(batch["field_name"], pa.string())
-            mask = pc.is_in(names, value_set=pa.array(parents))
-            if compare_typed:
-                for parent in parents:
-                    mask = pc.or_(mask, pc.starts_with(names, parent + "["))
-            yield from batch.filter(pc.fill_null(mask, False)).to_pylist()
+    parent_names = pa.array(parents)
+
+    def selected_names(names):
+        mask = pc.is_in(names, value_set=parent_names)
+        if compare_typed:
+            for parent in parents:
+                mask = pc.or_(mask, pc.starts_with(names, parent + "["))
+        return mask
+
+    def select(batch):
+        return text_mask(batch, "field_name", selected_names)
+
+    for _, row in iter_selected(export / "fields.parquet", columns, select):
+        yield row
 
 
 def main(argv=None) -> int:
