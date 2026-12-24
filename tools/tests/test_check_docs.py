@@ -443,6 +443,17 @@ class SuiteMeasurementTests(unittest.TestCase):
                 self.assertTrue(result[2], result)
                 self.assertIn(diagnostic, " ".join(result[2]))
 
+    def test_job_limit_includes_cargo_and_defaults_for_invalid_values(self):
+        pool = guard.ThreadPoolExecutor
+        for jobs, expected in ((None, 9), ("", 9), ("0", 9), ("-2", 9), ("bad", 9),
+                               ("6", 6), ("1", 1), ("99", 16)):
+            env = {} if jobs is None else {"VRFKIT_JOBS": jobs}
+            with self.subTest(jobs=jobs), patch.dict("os.environ", env, clear=True), \
+                    patch.object(guard.os, "cpu_count", return_value=16), \
+                    patch.object(guard, "ThreadPoolExecutor", wraps=pool) as executor:
+                self.assertEqual(self.measure()[0], (3, 8, []))
+                executor.assert_called_once_with(max_workers=expected)
+
 
 class TestCountTests(unittest.TestCase):
     """A doc may not carry a stale suite size beside a live one."""

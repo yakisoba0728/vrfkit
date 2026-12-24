@@ -957,6 +957,17 @@ def _run(cmd: list[str], timeout: int, *, stdout_only=False) -> tuple[int, str]:
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
+def pool_workers() -> int:
+    """Pool size for `measure_tests`: an explicit positive VRFKIT_JOBS (capped
+    at 16) replaces the default; invalid or non-positive values use the default."""
+    default = min(8, os.cpu_count() or 1) + 1
+    try:
+        jobs = int(os.environ.get("VRFKIT_JOBS", "").strip())
+    except ValueError:
+        return default
+    return min(jobs, 16) if jobs > 0 else default
+
+
 def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]]:
     """`(rust passed, tools ran, problems)`: `cargo test --workspace` beside the
     tools suite, one process per test module (run serially the suite takes
@@ -964,7 +975,7 @@ def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]
     Python test is a problem, so a passing summary cannot hide a failure."""
     if modules is None:
         modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1) + 1) as pool:
+    with ThreadPoolExecutor(max_workers=pool_workers()) as pool:
         # CI's toolchain and lockfile: a newer default toolchain could measure
         # code that 1.86 rejects.
         rust_run = pool.submit(_run, ["cargo", *cargo_toolchain(), "test", "--workspace",
