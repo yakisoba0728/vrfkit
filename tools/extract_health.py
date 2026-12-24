@@ -19,7 +19,7 @@ from extract_section_observations import FIELDS
 import health_calls as health
 from health_history import Intervals, Sections
 from health_sources import BODY, TIME, Sources
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = stream.INPUTS
 SOURCES = (*stream.SOURCES, "extract_health.py", "health_calls.py", "health_history.py", "health_sources.py",
@@ -49,8 +49,10 @@ def _groups(export, roster):
     pattern = "^(" + "|".join(FUNCTIONS) + r")(\.|$)"
 
     def mask(batch):
-        route = pc.and_(pc.equal(text(batch, "group_path"), health.CNC), pc.is_in(batch.column("handle"), slots))
-        return pc.or_kleene(route, pc.match_substring_regex(text(batch, "field_name"), pattern))
+        group = text_mask(batch, "group_path", lambda value: pc.equal(value, health.CNC))
+        route = pc.and_(group, pc.is_in(batch.column("handle"), slots))
+        return pc.or_kleene(route, text_mask(batch, "field_name",
+                                             lambda name: pc.match_substring_regex(name, pattern)))
 
     yield from split_calls(iter_selected(export / "fields.parquet", FIELDS, mask), HEADS)
 
@@ -64,9 +66,10 @@ def _history(export, reader):
     times = pa.array(sorted({t for _, t in reader.calls if t is not None}), pa.uint32())
 
     def mask(batch):
-        name = text(batch, "field_name")
-        refs = pc.and_(pc.is_in(name, names), pc.is_in(batch.column("actor_net_guid"), actors))
-        clocks = pc.and_(pc.equal(name, TIME), pc.is_in(batch.column("time_ms"), times))
+        refs = pc.and_(text_mask(batch, "field_name", lambda name: pc.is_in(name, names)),
+                       pc.is_in(batch.column("actor_net_guid"), actors))
+        clocks = pc.and_(text_mask(batch, "field_name", lambda name: pc.equal(name, TIME)),
+                         pc.is_in(batch.column("time_ms"), times))
         return pc.or_kleene(refs, clocks)
 
     for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):

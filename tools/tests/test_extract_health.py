@@ -108,6 +108,24 @@ class HealthTests(TempDirTestCase):
                 self.assertEqual(part["raw_bits_hex"], row["raw_bits"].hex() if row["raw_bits"] is not None else None)
         return dst, doc
 
+    def test_dictionary_columns_match_plain_strings(self):
+        rows = sequence() + [field_row()]
+        plain_root, encoded_root = self.tmp(), self.tmp()
+        plain, encoded = fixture(plain_root, rows), fixture(encoded_root, rows)
+        path = encoded / "fields.parquet"
+        with pq.ParquetFile(path) as reader:
+            data = reader.read(use_threads=False)
+        for name in ("group_path", "field_name"):
+            data = data.set_column(data.schema.get_field_index(name), name, data[name].dictionary_encode())
+        pq.write_table(data, path, row_group_size=3)
+        left = tool.extract(plain, plain_root / "out")
+        right = tool.extract(encoded, encoded_root / "out")
+        self.assertEqual((left["counts"], left["rejection_reasons"]),
+                         (right["counts"], right["rejection_reasons"]))
+        for name in tool.OUTPUTS:
+            self.assertEqual((plain_root / "out" / f"{name}.ndjson").read_bytes(),
+                             (encoded_root / "out" / f"{name}.ndjson").read_bytes())
+
     def test_damage_heal_decay_section_cycles_and_all_raw_windows(self):
         rows = sequence()
         dst, doc = self.export(rows)
