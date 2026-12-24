@@ -262,6 +262,24 @@ class CastTests(AbilityFixture):
         self.assertEqual(document["counts"]["EffectLocations windows that did not decode"], 1)
         self.assertEqual(document["casts"][0]["effect_locations"], [None])  # a visible absence
 
+    def test_a_rejected_locations_delta_clears_only_its_changed_points(self):
+        good = [(1., 2., 3.), (4., 5., 6.), (7., 8., 9.), (10., 11., 12.)]
+        updates = [(0, [(LOCATIONS_ELEMENT, 192, struct.pack("<ddd", 90., 80., 70.))]),
+                   (2, [(LOCATIONS_ELEMENT, 64, struct.pack("<d", 1.))])]
+        for leaves in (updates, updates[::-1]):
+            with self.subTest(first=leaves[0][0]):
+                raw, width = array(leaves)
+                document = self.build([
+                    *cast_rows(100, 1, COMP_1, 0),
+                    *locations_rows(100, 1, COMP_1, 0, *good),
+                    window(100, 1, COMP_1, [(0, [])]),
+                    row(500, 2, COMP_1, child(0, "EffectLocations"), handle=LOCATIONS_ARRAY,
+                        bit_count=width, raw_bits=raw)])
+                self.assertEqual(document["counts"]["EffectLocations windows"], 2)
+                self.assertEqual(document["counts"]["EffectLocations windows that did not decode"], 1)
+                self.assertEqual(document["casts"][0]["effect_locations"],
+                                 [None, {"x": 4., "y": 5., "z": 6.}, None])
+
     def test_the_spared_empty_delta_trailer_decodes_as_an_empty_update(self):
         trailer = row(100, 1, COMP_1, child(0, "EffectLocations"), handle=LOCATIONS_ARRAY,
                       bit_count=24, raw_bits=bytes([2, 0, 0]))

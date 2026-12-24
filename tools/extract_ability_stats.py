@@ -229,9 +229,15 @@ def _apply_locations(state: ActorState, index: int, raw: bytes, bit_count: int, 
     del locations[capacity:]
     while len(locations) < capacity:
         locations.append(None)
-    for element, _, width, payload in leaves:
+    # The parsed capacity and changed indices are known. On a malformed
+    # delta, expose every changed position as missing, including positions
+    # that used to have a value. Never apply a prefix of the new points.
+    for _, _, width, _ in leaves:
         if width != VECTOR_WIDTH:
+            for element, _, _, _ in leaves:
+                locations[element] = None
             raise InputError(f"EffectLocations element is {width} bits wide")
+    for element, _, _, payload in leaves:
         locations[element] = struct.unpack("<ddd", payload)
 
 
