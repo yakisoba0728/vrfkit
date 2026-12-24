@@ -185,8 +185,8 @@ class SignalStream(support.TempDirTestCase):
                 rows = [field_row(group_path="other"), respawn(50, 0, 5), respawn(**change)]
                 pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA),
                                export / "fields.parquet", row_group_size=1)
-                stream = lives.Signals(setup()).records(export, [])
-                kind, row = next(stream)
-                self.assertEqual((kind, row["physical_row_ordinal"]), ("respawns", 1))
-                with self.assertRaises(InputError):
+                with self.assert_parquet_error(InputError):
+                    stream = lives.Signals(setup()).records(export, [])
+                    kind, row = next(stream)
+                    self.assertEqual((kind, row["physical_row_ordinal"]), ("respawns", 1))
                     next(stream)

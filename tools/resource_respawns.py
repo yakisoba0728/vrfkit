@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing, nullcontext
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -127,9 +128,13 @@ class BodySignals:
                 yield "ultimates", item
         if rows is None:
             probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
-            rows = iter_selected(export / "fields.parquet", FIELDS, self.life_mask(), probe_columns=probe)
-        for i, row in rows:
-            yield "respawns", self.observe(i, row)
+            source = closing(iter_selected(export / "fields.parquet", FIELDS, self.life_mask(),
+                                           probe_columns=probe))
+        else:
+            source = nullcontext(rows)
+        with source as selected:
+            for i, row in selected:
+                yield "respawns", self.observe(i, row)
 
 
 class Signals(BodySignals):

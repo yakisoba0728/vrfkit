@@ -18,6 +18,16 @@ class TempDirTestCase(unittest.TestCase):
         """A fresh directory removed when the test ends."""
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    @contextlib.contextmanager
+    def assert_parquet_error(self, expected):
+        """Check reader closure before assertRaises clears the error traceback."""
+        with self.assertRaises(expected), retained_parquet_readers() as readers:
+            try:
+                yield
+            finally:
+                self.assertTrue(readers)
+                self.assertTrue(all(reader.closed for reader in readers))
+
 
 def read_parquet(path):
     """Materialize one fixture file and close its input before returning."""

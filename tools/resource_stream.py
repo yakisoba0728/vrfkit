@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -76,7 +77,8 @@ class Resources:
 def main(export, roster, context, emit):
     resources = Resources(roster)
     rows = iter_selected(export / "fields.parquet", FIELDS, resources.mask, probe_columns=PROBE)
-    yield from resources.records(rows, context, emit)
+    with closing(rows):
+        yield from resources.records(rows, context, emit)
 
 
 def _scopes(export):

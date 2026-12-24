@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import io
 import json
 import struct
+from types import SimpleNamespace
 from unittest import mock
 
 import pyarrow as pa
@@ -447,6 +448,21 @@ class Extract(TempDirTestCase):
             with self.subTest(chunk=chunk), self.assertRaisesRegex(
                     stream.WireError, "resource_checkpoint_identity"):
                 scope(first, chunk)
+
+    def test_resource_stream_closes_input_when_consumer_fails_with_exception_retained(self):
+        stream = tool.resource_stream
+        export = self.tmp()
+        row = field_row(group_path=stream.SCORES, field_name=stream.KILLS,
+                        handle=stream.COUNTERS[stream.KILLS][0], time_ms=100, packet_id=1)
+        pq.write_table(pa.Table.from_pylist([row], schema=FIELD_SCHEMA), export / "fields.parquet")
+
+        def fail(*args):
+            raise RuntimeError("consumer failed")
+
+        roster = SimpleNamespace(build="", declared={}, registry={}, actors=None)
+        context = SimpleNamespace(score=fail, owner=fail)
+        with self.assert_parquet_error(RuntimeError):
+            next(stream.main(export, roster, context, fail))
 
     def test_population_mismatch_and_input_failures_do_not_publish(self):
         rows = sequence()

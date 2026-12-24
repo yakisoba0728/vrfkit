@@ -43,7 +43,7 @@ class ReportTests(support.TempDirTestCase):
             ("single", [route], set()),
             ("parent_packet", [dict(rows[-1], packet_id=None)], None),
         ):
-            with self.subTest(name), self.assertRaises(InputError):
+            with self.subTest(name), self.assert_parquet_error(InputError):
                 self.read(r, base, times)
 
     def test_round_number_and_resolution_both_matter(self):
