@@ -531,6 +531,12 @@ flags, absent rotation axes and zero velocity. Handle the new
 `vrf_decode::DecodeError::UnsupportedStationaryMovement` variant and
 keep the raw window on rejection.
 
+When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
+existing buckets. If the 4,096-bucket cap leaves room for only some new
+buckets, it admits them in the incoming report's `top_n` order. Other
+failures still count toward `overflow_errors()` and `total_errors()`.
+For reproducible attribution, merge reports in the same order.
+
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
 or check values it has no reason to retain.
