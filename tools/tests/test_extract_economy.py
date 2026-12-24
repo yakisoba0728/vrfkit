@@ -395,6 +395,13 @@ class PurchaseTests(EconomyFixture):
         by_actor = {p["equippable_net_guid"]: p["round_number"] for p in document["purchases"]}
         self.assertEqual(by_actor, {500: 0, 501: 1})
 
+    def test_purchase_log_breaks_time_ties_by_actor_guid(self):
+        rows = [*self.purchase(1100, 501), *self.purchase(1100, 500)]
+        for row in rows:
+            row["packet_id"] = 10 if row["actor_net_guid"] == 501 else 20
+        purchases = self.purchases(rows)["purchases"]
+        self.assertEqual([p["equippable_net_guid"] for p in purchases], [500, 501])
+
     def test_a_purchase_for_a_teammate_is_flagged_and_checked_against_its_source(self):
         rows = self.purchase(2100, 500, buyer=A, owner=B, source=2) + self.purchase(2200, 501, source=12)
         document = self.purchases(rows)
