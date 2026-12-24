@@ -168,6 +168,11 @@ fn elements<'a>(frame: &Frame<'a>) -> BTreeMap<usize, Vec<Row<'a>>> {
 fn split_index(rest: &str) -> Option<(usize, &str)> {
     let inner = rest.strip_prefix('[')?;
     let (index, member) = inner.split_once("].")?;
+    // Members are compared by spelling before grouping by index. Accept
+    // only the emitted spelling so [00] or [+0] cannot overwrite [0].
+    if index.starts_with('+') || (index.starts_with('0') && index.len() > 1) {
+        return None;
+    }
     Some((index.parse().ok()?, member))
 }
 

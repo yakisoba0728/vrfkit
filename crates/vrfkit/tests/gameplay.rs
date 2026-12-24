@@ -868,6 +868,34 @@ fn unknown_nested_members_do_not_create_empty_array_elements() {
 }
 
 #[test]
+fn noncanonical_indices_cannot_overwrite_array_members() {
+    for index in ["00", "+0"] {
+        let outer = [
+            int_row(DAMAGE_AT, OWNER_INFO, "RoundInfos[0].RoundNumber", 3),
+            int_row(
+                DAMAGE_AT,
+                OWNER_INFO,
+                &format!("RoundInfos[{index}].RoundNumber"),
+                7,
+            ),
+        ];
+        let found = round_info_events(&outer);
+        assert_eq!((found.items.len(), found.refused), (1, 0));
+        assert_eq!(found.items[0].round_number, Some(3));
+
+        let nested = ["0", index].map(|i| {
+            let name = format!("RoundResults[0].TeamResults[{i}].TeamNumber");
+            int_row(DAMAGE_AT, BOMB_STATE, &name, if i == "0" { 1 } else { 2 })
+        });
+        let found = round_result_events(&nested);
+        assert_eq!((found.items.len(), found.refused), (1, 0));
+        let teams = &found.items[0].teams;
+        assert_eq!(teams.len(), 1);
+        assert_eq!(teams[0].team_number, Some(1));
+    }
+}
+
+#[test]
 fn an_unrelated_row_of_the_same_group_ends_the_frame() {
     let rows = vec![
         row(
