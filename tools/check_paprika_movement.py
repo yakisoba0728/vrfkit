@@ -42,6 +42,7 @@ COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_ne
            "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits", "value_str"]
 SCALES = (1, 10, 100)
 COUNTS = ("rows", "one_width", "compared", "typed_mismatches", "tracks", "aims", "anchors", "older_pickups",
+          "pairs", "pair_1", "pair_10", "pair_100", "segments", "segment_1", "segment_10", "segment_100", "overlap_1",
           "aim_1", "aim_10", "aim_100", "anchor_1", "anchor_10", "anchor_100", "contradictions")
 
 
@@ -68,6 +69,28 @@ def impact_fit(p, velocity, indicator, scale, gap_ms):
     return low <= high
 
 
+def segment_fit(start, end, indicator, scale):
+    """Does one fraction of the last segment fit every coordinate?
+
+    Each packed endpoint can be off by half a unit. A convex combination
+    has the same bound, including at the endpoints. Intersect the three
+    allowed intervals to rule out separate fractions for different axes.
+    """
+    if start == end:
+        return False
+    low, high = 0., 1.
+    for a, b, target in zip(start, end, indicator, strict=True):
+        offset = scale * target - a
+        if a == b:
+            if abs(offset) > .5:
+                return False
+            continue
+        u, v = (offset - .5) / (b - a), (offset + .5) / (b - a)
+        low = max(low, min(u, v))
+        high = min(high, max(u, v))
+    return low <= high
+
+
 def aim_fit(p, velocity, target, scale):
     diff = tuple(t - x / scale for t, x in zip(target, p))
     time = sum(v * x for v, x in zip(velocity, diff)) / sum(v * v for v in velocity)
@@ -84,6 +107,7 @@ def _measure(counts, predicate, kind="anchor"):
     for scale in matches:
         counts[f"{kind}_{scale}"] += 1
     counts["contradictions"] += bool(matches and 1 not in matches)
+    return matches
 
 
 def _track(group, rows, counts):
@@ -99,16 +123,27 @@ def _track(group, rows, counts):
         _measure(counts, lambda s: aim_fit(p, v, rows[POINT][0][2], s), "aim")
     if len(rows[STOP]) != 1 or len(rows[HIT]) != 1:
         return
-    stop, _, point = rows[HIT][0]
+    stop, marker, point = rows[HIT][0]
     if rows[STOP][0][0] != stop:
         return
-    last, _, (p, v) = track[-1]
+    last, packet, (p, v) = track[-1]
     if group == FLASH:
         # The final position may be sent after the indicator.
         if 0 <= last - stop <= 200:
             _measure(counts, lambda s: point_fit(p, point, s))
     elif 0 <= stop - last <= 200 and any(v):
-        _measure(counts, lambda s: impact_fit(p, v, point, s, stop - last))
+        final = _measure(counts, lambda s: impact_fit(p, v, point, s, stop - last))
+        # An indicator can lie behind the final moving sample. Test the
+        # previous motion independently, even when the final sample fits.
+        if len(track) < 2:
+            return
+        earlier, prior, (q, u) = track[-2]
+        if (not earlier < last < stop or stop - earlier > 200 or u != v
+                or not prior < packet < min(marker, rows[STOP][0][1])):
+            return
+        pair = _measure(counts, lambda s: impact_fit(q, u, point, s, stop - earlier), "pair")
+        segment = _measure(counts, lambda s: s in pair and segment_fit(q, p, point, s), "segment")
+        counts["overlap_1"] += 1 in segment and 1 in final
 
 
 def _movement(group, row, counts, compare):

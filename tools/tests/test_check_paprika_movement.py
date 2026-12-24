@@ -188,6 +188,81 @@ class AnchorTests(TempDirTestCase):
         self.assertEqual(self.run_check(rows, "--compare-typed")[0], 1)
         self.assertEqual(self.run_check(pickup(), "--require-all")[0], 1)
 
+    def test_pull_indicator_can_precede_the_final_position(self):
+        rows = launch()
+        rows.insert(3, movement(E, 100, 92, (1147, -2000, 350), (3500, 0, 0)))
+        rows[-1].update(raw_bits=point(1140.25))
+        keys = ("anchors", "anchor_1", "pairs", "pair_1", "pair_10", "pair_100",
+                "segments", "segment_1", "segment_10", "segment_100", "overlap_1")
+        status, doc = self.run_check(rows, "--compare-typed")
+        self.assertEqual(status, 0, doc)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0])
+        # Both projections can fit a point in the last rounded position.
+        rows[-1].update(raw_bits=point(1147.25))
+        status, doc = self.run_check(rows)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1])
+        rows[-1].update(raw_bits=point(1175.25))
+        _, doc = self.run_check(rows)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0])
+        # Inside the segment but far too early for the stop clock.
+        rows[-1].update(raw_bits=point(1010))
+        _, doc = self.run_check(rows)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0])
+
+    def test_pull_needs_adjacent_ordered_packets_with_equal_velocity(self):
+        for change in ("same_packet", "same_time", "different_speed", "too_old", "intervening",
+                       "stop_packet", "marker_packet", "stop_time"):
+            rows = launch()
+            rows.insert(3, movement(E, 100, 92, (1147, -2000, 350), (3500, 0, 0)))
+            rows[-1].update(raw_bits=point(1140.25))
+            if change == "same_packet":
+                rows[1]["packet_id"] = rows[3]["packet_id"]
+            elif change == "same_time":
+                rows[1]["time_ms"] = rows[3]["time_ms"]
+            elif change == "different_speed":
+                rows[1] = movement(E, 100, 50, (1000, -2000, 350), (3499, 0, 0))
+            elif change == "too_old":
+                rows[3].update(time_ms=246, packet_id=251)
+                for r in rows[-2:]:
+                    r.update(time_ms=255, packet_id=260)
+            elif change == "intervening":
+                rows.insert(3, movement(E, 100, 65, (1052, -2000, 350), (3499, 0, 0)))
+            elif change == "stop_time":
+                rows[3]["time_ms"] = rows[-1]["time_ms"]
+            else:
+                rows[-2 if change == "stop_packet" else -1]["packet_id"] = rows[3]["packet_id"]
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][E]["pairs"], 0, change)
+            self.assertEqual(doc["classes"][E]["segments"], 0, change)
+
+    def test_boundary_and_wrong_scale_on_the_previous_motion(self):
+        for scale in (1, 10, 100):
+            rows = launch()
+            for i in (-2, -1):
+                rows[i].update(time_ms=250, packet_id=255)
+            rows[-1].update(raw_bits=point(1690, -2000))
+            rows[1] = movement(E, 100, 50, (1000 * scale, -2000 * scale, 350 * scale), (3500, 0, 0))
+            rows.insert(3, movement(E, 100, 248, (1693 * scale, -2000 * scale, 350 * scale), (3500, 0, 0)))
+            del rows[2]  # Isolate the indicator checks from the launch aim.
+            status, doc = self.run_check(rows)
+            counts = doc["classes"][E]
+            self.assertEqual(status, int(scale != 1))
+            self.assertEqual(counts["pair_" + str(scale)], 1)
+            self.assertEqual(counts["segment_" + str(scale)], 1)
+            self.assertEqual(counts["overlap_1"], 0)
+            self.assertEqual(counts["contradictions"], 2 * int(scale != 1))
+
+    def test_one_segment_fraction_has_to_fit_all_three_packed_axes(self):
+        start, end = (10, 110, 0), (110, 10, 0)
+        for p, scale, ok in [((25., 96., .5), 1, True), ((25., 96.01, .5), 1, False),
+                             ((25., 94., -.5), 1, True), ((25., 93.99, -.5), 1, False),
+                             ((25., 95., .5001), 1, False), ((2.5, 9.5, 0), 10, True),
+                             ((2.5, 9.5, 0), 100, False), ((9.49, 110, 0), 1, False),
+                             ((111, 9, 0), 1, False), ((20, 90, 0), 1, False)]:
+            self.assertEqual(check.segment_fit(start, end, p, scale), ok, p)
+            self.assertEqual(check.segment_fit(end, start, p, scale), ok, p)
+        self.assertFalse(check.segment_fit(start, start, start, 1))
+
     def test_timed_line_fit_requires_one_common_flight_time_and_a_nonzero_velocity(self):
         p = (1000, -2000, 350)
         for v, d, gap, expected in (
