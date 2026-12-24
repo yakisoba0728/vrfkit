@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import mock
 import pyarrow as pa, pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_kill_observations as tool
 from wire_fixtures import (EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row,
                            write_checkpoint_declarations, write_empty_tables)
@@ -191,8 +191,7 @@ class HashingAndDeclarationTests(unittest.TestCase):
             export = build_export(Path(t) / "export", self.BUILD)
             write_checkpoint_declarations(export, [group], [])
             path = export / "checkpoint_export_fields.parquet"
-            schema = pq.read_schema(path)
-            pq.write_table(schema.remove(schema.get_field_index("handle")).empty_table(), path)
+            pq.write_table(read_parquet(path).drop(["handle"]), path)
             with self.assertRaises(ValueError):
                 tool.declarations(export)
 
