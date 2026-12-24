@@ -357,12 +357,16 @@ def _vec3(x, y, z) -> dict:
     }
 
 
+def _finite_coordinates(value):
+    return all(not isinstance(v, float) or math.isfinite(v) for v in value.values())
+
+
 def _parse_vector_or_none(val):
     """A "(x,y,z)" vector at full precision (the reference's damage direction
     is 0.055482650227362894), integral components as ints; None, never a zero
-    vector, if unparseable. A dict passes through."""
+    vector, if unparseable. A finite dict passes through."""
     if isinstance(val, dict):
-        return val
+        return val if _finite_coordinates(val) else None
     if not isinstance(val, str):
         return None
     parts = val.strip("()").split(",")
@@ -372,7 +376,7 @@ def _parse_vector_or_none(val):
         nums = [float(p) for p in parts]
     except ValueError:
         return None
-    return _vec3(*nums)
+    return _vec3(*nums) if all(map(math.isfinite, nums)) else None
 
 
 def _parse_vector_or_zero(val, tally=None) -> dict:
@@ -390,10 +394,7 @@ def _parse_vector_or_zero(val, tally=None) -> dict:
 def _parse_rotation(val, tally=None) -> dict:
     """A Rotation as {pitch, yaw, roll}; the (0,0,0) fallback is counted as
     `fabricated_shot_rotations`: spray_control reads it as the real aim."""
-    if val is None:
-        _bump(tally, "fabricated_shot_rotations")
-        return {"pitch": 0, "yaw": 0, "roll": 0}
-    if isinstance(val, dict):
+    if isinstance(val, dict) and _finite_coordinates(val):
         return val
     if isinstance(val, str):
         # Compact rotator format: "rot(pitch,yaw,roll)"
@@ -411,10 +412,9 @@ def _parse_rotation(val, tally=None) -> dict:
                     _struct.unpack("<f", _struct.pack("<f", float(part)))[0]
                     for part in parts
                 ]
-                return {"pitch": components[0],
-                        "yaw": components[1],
-                        "roll": components[2]}
-            except ValueError:
+                if all(map(math.isfinite, components)):
+                    return dict(zip(("pitch", "yaw", "roll"), components))
+            except (ValueError, OverflowError):
                 pass
     _bump(tally, "fabricated_shot_rotations")
     return {"pitch": 0, "yaw": 0, "roll": 0}
@@ -541,7 +541,10 @@ class _BitReader(Bits):
             raise
 
     def read_f32(self) -> float:
-        return _struct.unpack('<f', _struct.pack('<I', self.read_bits(32)))[0]
+        value = _struct.unpack('<f', _struct.pack('<I', self.read_bits(32)))[0]
+        if not math.isfinite(value):
+            raise ValueError("non-finite effect scalar")
+        return value
 
     def read_f64(self) -> float:
         return _struct.unpack('<d', _struct.pack('<Q', self.read_bits(64)))[0]
@@ -552,7 +555,10 @@ class _BitReader(Bits):
 
 def _read_effect_vector(r: _BitReader):
     # Left to right: a short read on y or z stops where sequential reads would.
-    return (r.read_f64(), r.read_f64(), r.read_f64())
+    vector = (r.read_f64(), r.read_f64(), r.read_f64())
+    if not all(map(math.isfinite, vector)):
+        raise ValueError("non-finite effect vector")
+    return vector
 
 
 class _EffectArraySpec(NamedTuple):

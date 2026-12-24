@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import tempfile
 import unittest
@@ -670,6 +671,24 @@ class DefaultOutputTests(TempDirTestCase):
 
 
 class ShotEventTests(unittest.TestCase):
+    def test_nonfinite_effect_scalars_and_vectors_are_counted_as_unreadable(self):
+        tags = {1: "FiringState.AmmoRemaining", 2: "FiringState.AttackVector.1"}
+        for value in (math.nan, math.inf, -math.inf):
+            with self.subTest(value=value):
+                scalar = bytes.fromhex("02021010021240") + struct.pack("<f", value) + b"\0\0"
+                vector = bytes.fromhex("02021810041a8102") + struct.pack("<3d", 1, value, 3) + b"\0\0"
+                blobs = bundle._EffectBlobs(floats=bundle._EffectBlob(scalar, len(scalar) * 8),
+                                            vectors=bundle._EffectBlob(vector, len(vector) * 8))
+                tally = bundle._Tally()
+                event = bundle._build_shot_event(bundle._ShotContext(tags), 1, 2, 3, 4, 5,
+                                                 {"EffectID": 9}, blobs, tally)
+                self.assertEqual(event["shot"]["effect_id"], 9)
+                self.assertIsNone(event["shot"]["ammo_remaining"])
+                self.assertEqual(event["shot"]["attack_vectors"], [])
+                self.assertEqual(tally["effect_half_read_pairs"], 2)
+                self.assertEqual(tally["effect_array_residual_bits"], 0)
+                json.dumps(event, allow_nan=False)
+
     def build_shot(self, scalar_params: dict) -> dict:
         return bundle._build_shot_event(
             bundle._ShotContext({}),
@@ -1695,10 +1714,17 @@ class FabricatedShotGeometryTests(unittest.TestCase):
         for key, value, published, fabricated in (
             ("248", None, origin, 1),
             ("248", "(1,2)", origin, 1),
+            ("248", "(1,NaN,3)", origin, 1),
+            ("248", "(1,2,1e400)", origin, 1),
+            ("248", {"BitCount": 192, "Data": base64.b64encode(
+                struct.pack("<3d", -math.inf, 2, 3)).decode("ascii")}, origin, 1),
             ("248", "(1,2,3)", {"x": 1, "y": 2, "z": 3}, 0),
             ("248", "(0,0,0)", origin, 0),
             ("249", {"BitCount": 35, "Data": self.ROTATION}, pitch_yaw, 0),
             ("249", {"BitCount": 17, "Data": self.ROTATION}, zero, 1),
+            ("249", "rot(1,2,-Infinity)", zero, 1),
+            ("249", "rot(1e300,2,3)", zero, 1),
+            ("249", {"pitch": 0.0, "yaw": math.nan, "roll": 0.0}, zero, 1),
         ):
             with self.subTest(key=key, value=value):
                 tally = bundle._Tally()
