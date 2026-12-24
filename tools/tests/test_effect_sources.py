@@ -10,7 +10,9 @@ import test_effect_snapshots as states
 import test_effect_updates as updates
 import test_location_effects as loc
 from wire_fixtures import FIELD_SCHEMA, field_row
+import charge_fields as charge
 import effect_sources as source
+import effect_stream as stream
 
 
 def batches(chunks, build=fx.BUILD):
@@ -62,3 +64,31 @@ class SourceTests(unittest.TestCase):
         batch = pa.RecordBatch.from_pylist(roots + parts + others, schema=FIELD_SCHEMA)
         self.assertEqual(batch.filter(source.selected(batch, checkpoint=False)).to_pylist(), roots + parts)
         self.assertEqual(batch.filter(source.selected(batch, checkpoint=True)).to_pylist(), roots)
+
+    def test_dictionary_masks_keep_declared_routes_nulls_and_charge_fields(self):
+        rows = [
+            field_row(group_path=fx.CNC, handle=7, field_name="unknown"),
+            field_row(group_path=fx.CNC, handle=6, field_name="unknown"),
+            field_row(group_path=fx.CNC, handle=7, field_name=None),
+            field_row(group_path="/Other", field_name=stream.CALL_NAMES[0] + ".X"),
+            field_row(group_path="/Other", field_name="Owner"),
+            field_row(group_path=fx.CNC, handle=8, field_name="unknown", actor_net_guid=20),
+            field_row(group_path=charge.CHARACTER, field_name=charge.TIME),
+            field_row(group_path=charge.STATS, field_name="unknown", actor_net_guid=30),
+            field_row(group_path=None, field_name=None),
+            field_row(group_path=fx.BASE, field_name=None),
+            field_row(group_path=fx.CNC, handle=0, field_name=None),
+            field_row(group_path="/Other", field_name=source.FUNCTIONS[0] + ".Anything"),
+        ]
+        plain = pa.RecordBatch.from_pylist([rows[1], *rows], schema=FIELD_SCHEMA)
+        encoded = pa.record_batch([c.dictionary_encode() if pa.types.is_string(c.type) else c
+                                   for c in plain.columns], names=plain.schema.names)
+        mask = stream._mask({(fx.CNC, 7): "commands"}, {20}, {30})
+        for batch in (plain.slice(1), encoded.slice(1)):
+            with self.subTest(dtype=batch.column("field_name").type):
+                self.assertEqual(mask(batch).to_pylist(),
+                                 [True, False, True, True, True, False, True, True, None, True, True, True])
+                self.assertEqual(source.selected(batch, checkpoint=False).to_pylist()[-4:],
+                                 [None, True, True, True])
+                self.assertEqual(source.selected(batch, checkpoint=True).to_pylist()[-4:],
+                                 [None, True, None, False])

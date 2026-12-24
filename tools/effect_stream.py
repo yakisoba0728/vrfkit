@@ -24,12 +24,13 @@ from reload_evidence import CURRENT, EQUIP
 from replication_schema import read_declarations
 import spike_calls as spike
 import team_state as teams
-from wire_bits import iter_selected, text
+from wire_bits import iter_selected, text, text_mask
 
 BODY = ("PlayerState", combat_actors.SPAWN)
 HISTORY = ("Owner", "Instigator", EQUIP, *BODY, *teams.BASE_NAMES, *teams.GAME_NAMES,
            "AssignedTeamState", "TeamState")
 CALL_NAMES = (*voice.ROUTES, *spike.ARGS, spike.STOP)
+CALL_PATTERN = "^(" + "|".join(CALL_NAMES) + r")(\.|$)"
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_net_guids.parquet", "checkpoint_actors.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
 
@@ -54,18 +55,26 @@ def _mask(routes, items, characters):
 
     def mask(batch):
         keep = src.selected(batch, checkpoint=False)
-        path, name = text(batch, "group_path"), text(batch, "field_name")
-        keep = pc.or_kleene(keep, pc.is_in(path, groups))
-        keep = pc.or_kleene(keep, pc.is_in(name, names))
-        keep = pc.or_kleene(keep, pc.match_substring_regex(name, "^(" + "|".join(CALL_NAMES) + r")(\.|$)"))
+        keep = pc.or_kleene(keep, text_mask(batch, "group_path",
+                                            lambda path: pc.is_in(path, groups)))
+        keep = pc.or_kleene(keep, text_mask(batch, "field_name", lambda name: pc.or_kleene(
+            pc.is_in(name, names), pc.match_substring_regex(name, CALL_PATTERN))))
         for h, paths in caches:
-            keep = pc.or_kleene(keep, pc.and_(pc.equal(batch.column("handle"), h), pc.is_in(path, paths)))
+            keep = pc.or_kleene(keep, pc.and_(
+                pc.equal(batch.column("handle"), h),
+                text_mask(batch, "group_path", lambda path: pc.is_in(path, paths))))
         actor = batch.column("actor_net_guid")
         if len(charged):
-            keep = pc.or_kleene(keep, pc.and_(pc.is_in(actor, charged), pc.is_in(name, charge_names)))
-        keep = pc.or_kleene(keep, pc.and_(pc.equal(path, charge.CHARACTER), pc.equal(name, charge.TIME)))
+            keep = pc.or_kleene(keep, pc.and_(
+                pc.is_in(actor, charged),
+                text_mask(batch, "field_name", lambda name: pc.is_in(name, charge_names))))
+        keep = pc.or_kleene(keep, pc.and_(
+            text_mask(batch, "group_path", lambda path: pc.equal(path, charge.CHARACTER)),
+            text_mask(batch, "field_name", lambda name: pc.equal(name, charge.TIME))))
         if len(players):
-            keep = pc.or_kleene(keep, pc.and_(pc.is_in(actor, players), pc.equal(path, charge.STATS)))
+            keep = pc.or_kleene(keep, pc.and_(
+                pc.is_in(actor, players),
+                text_mask(batch, "group_path", lambda path: pc.equal(path, charge.STATS))))
         return keep
     return mask
 
