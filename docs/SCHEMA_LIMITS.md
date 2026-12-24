@@ -37,6 +37,11 @@ the configured limits. Mutable access to a group's public fields invalidates
 the cached count, so the next admission recomputes it; wire field updates do
 not take that path.
 
+`release_group_lookup_tables` and `release_lookup_tables` retain the groups
+and their slot charges. Group lookups miss until the next successful
+registration restores the indexes, including aliases. A refused registration
+leaves the indexes released. Use `clear` to discard the declarations too.
+
 A refusal returns `SchemaError::ResourceLimit` through the existing frame or
 checkpoint error path. It never reports a successful parse with a silently
 dropped declaration. Previously accepted groups remain intact. Checkpoint group

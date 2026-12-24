@@ -218,6 +218,26 @@ impl NetGuidCache {
         path_name_index: u32,
         slots: usize,
     ) -> Result<GroupAdmission> {
+        // Every registered group contributes an index. Only an explicit
+        // release can leave groups behind with no index at all.
+        let released = self.by_index.is_empty() && !self.groups.is_empty();
+        if released {
+            self.rebuild_group_indexes();
+        }
+        let admission = self.check_admission(path, path_name_index, slots);
+        if released && admission.is_err() {
+            // A refusal must leave lookup results and the generation intact.
+            self.drop_group_indexes();
+        }
+        admission
+    }
+
+    fn check_admission(
+        &mut self,
+        path: &str,
+        path_name_index: u32,
+        slots: usize,
+    ) -> Result<GroupAdmission> {
         let existing_by_path = self.by_path.get(path).copied();
         let existing_by_index = self.by_index.get(&path_name_index).copied();
 
@@ -586,12 +606,17 @@ impl NetGuidCache {
 
     /// Drop the path-to-group lookup indexes while keeping the declared
     /// groups, GUID map and counters. Bumps [`Self::schema_generation`], since
-    /// every group-path lookup now misses.
+    /// every group-path lookup now misses. The next successful group
+    /// registration restores the indexes for all retained groups.
     pub fn release_group_lookup_tables(&mut self) {
+        self.drop_group_indexes();
+        self.schema_generation = self.schema_generation.wrapping_add(1);
+    }
+
+    fn drop_group_indexes(&mut self) {
         self.by_path = FxHashMap::default();
         self.by_index = FxHashMap::default();
         self.by_leaf = FxHashMap::default();
-        self.schema_generation = self.schema_generation.wrapping_add(1);
     }
 
     /// Drop the NetGUID-to-path table while keeping groups and counters. Bumps
