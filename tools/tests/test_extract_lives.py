@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -19,7 +20,7 @@ from test_life_reports import setup
 from test_life_snapshots import checkpoint
 from test_life_stream import body_calls, write as write_fields
 from test_resource_respawns import CRC, INVENTORY, respawn
-from wire_bits import InputError
+from wire_bits import InputError, PendingTuples
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 
 
@@ -110,6 +111,28 @@ class LifeReport(TempDirTestCase):
                 pq.write_table(table, root / "fields.parquet")
                 with self.assertRaisesRegex(InputError, "fields row 0 has invalid time_ms"):
                     tool.Report({})._scan(root, tool.Stream(roster))
+
+    def test_deferred_damage_filter_error_follows_earlier_evidence(self):
+        root = self.tmp()
+        src = fixture(root)
+        files = {name: io.StringIO() for name in tool.OUTPUTS}
+        pending = PendingTuples(lambda batch: batch.column("damage_mask"), ["field_name"], limit_bytes=1)
+        with mock.patch.object(tool.life_damage, "pending_rows", lambda *args, **kwargs: pending):
+            with self.assert_parquet_error(KeyError, "damage_mask"):
+                tool.Report(files).run(src, False)
+        self.assertEqual({name for name, handle in files.items() if handle.getvalue()},
+                         {"events", "references", "inventory", "reports"})
+
+    def test_one_fields_scan_and_cap_fallback_preserve_decoded_damage(self):
+        root = self.tmp()
+        src = fixture(root)
+        save(src)
+        receipt, out = self.assert_fields_passes_and_fallback(
+            lambda source, out: tool.extract(source, out, with_checkpoints=True),
+            src, 2, 3, limit="life_damage.PENDING_LIMIT")
+        hit, = map(json.loads, (out / "damage.ndjson").read_bytes().splitlines())
+        self.assertEqual((hit["status"], receipt["counts"]["full_damage"]), ("decoded", 1))
+        self.assertTrue(hit["temporary_full_rows"])
 
     def test_shared_scan_keeps_independent_calls_inventory_and_report_times(self):
         roster, refs = body_calls()

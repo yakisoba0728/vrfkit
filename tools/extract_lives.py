@@ -83,9 +83,9 @@ class Report:
                 counts["temporary_deaths_nearby"] += bool(row["events"]["death_rows"])
             self.emit("calls", row)
 
-    def _damage(self, export, roster, index, temporary, links, events):
+    def _damage(self, export, roster, index, temporary, links, events, pending):
         counts = self.counts
-        for hit in life_damage.read(export, roster, index, temporary):
+        for hit in life_damage.read(export, roster, index, temporary, pending=pending):
             counts["damage_rows"] += len(hit["row_ordinals"])
             if hit["status"] == "decoded":
                 links.match(hit)
@@ -100,12 +100,12 @@ class Report:
                 counts["partial_damage"] += len(hit["temporary_partial_rows"])
             self.emit("damage", hit)
 
-    def _scan(self, export, stream):
-        """Discover report times, body writes and life calls in one fields pass."""
+    def _scan(self, export, stream, *collect):
+        """Find report times, body writes and life calls while collecting later evidence."""
         signals = BodySignals(stream.roster)
         inventory = PendingRows(signals.life_mask())
         reports = PendingRows(life_reports.time_mask(stream.roster.build))
-        for record in stream.references(export, inventory, reports):
+        for record in stream.references(export, inventory, reports, *collect):
             self.emit("references", record)
         calls = list(stream.calls())
         writes = [signals.observe(i, row) for i, row in inventory]
@@ -119,7 +119,9 @@ class Report:
         for row in events.records:
             self.emit("events", row)
         stream = Stream(roster)
-        calls, inventory, discovered = self._scan(export, stream)
+        # Save candidate rows now. Decode only once reference and report evidence is complete.
+        pending = life_damage.pending_rows()
+        calls, inventory, discovered = self._scan(export, stream, pending)
         resets = [r for r in calls if r["function"] == RESET]
         times = {TIME(r) for r in calls if r["function"] == RAISE}
         temporary = [r for r in calls if (r["function"] or "").startswith(OLD)]
@@ -135,7 +137,7 @@ class Report:
         for row in reports:
             self.emit("reports", row)
         links = Links(calls, inventory, reports, index, events)
-        self._damage(export, roster, index, temporary, links, events)
+        self._damage(export, roster, index, temporary, links, events, pending)
         self._calls(calls, life_motion.Motion.read(export, resets))
         for episode in links.episodes():
             self.counts["follow_ups"] += episode["follow_up_ms"] is not None
