@@ -335,6 +335,38 @@ fn conflicting_states_are_explicit_and_preserve_both_source_declarations() {
 }
 
 #[test]
+fn ambiguity_orders_live_states_and_excludes_earlier_ended_or_retired_writes() {
+    let mut timeline = known();
+    let states = [19, 7, 30, 40];
+    let opens = states.map(|g| actor(2, g, g, "open"));
+    let writes = states.map(|s| declaration(2, s, BODY));
+    timeline.observe_packet(2, &opens, &writes).unwrap();
+    assert_eq!(status(&timeline, BODY, 2), "resolved");
+    let order = |timeline: &MainIdentityTimeline, packet| {
+        let IdentityResolution::Ambiguous { declarations } =
+            timeline.resolve_before_packet(ActorReference { net_guid: BODY }, packet)
+        else {
+            panic!()
+        };
+        declarations
+            .iter()
+            .map(|row| (row.actor_net_guid, row.packet_id))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(&timeline, 3),
+        [(7, 2), (STATE, 1), (19, 2), (30, 2), (40, 2)]
+    );
+    let closes = [30, 40].map(|g| actor(3, g, g, "close"));
+    timeline.observe_packet(3, &closes, &[]).unwrap();
+    timeline
+        .observe_packet(4, &[actor(4, 40, 40, "open")], &[])
+        .unwrap();
+    assert_eq!(order(&timeline, 5), [(7, 2), (STATE, 1), (19, 2)]);
+    assert_eq!(status(&timeline, BODY, 2), "resolved");
+}
+
+#[test]
 fn dormancy_and_dormant_channel_reuse_do_not_destroy_identity() {
     let mut timeline = known();
     timeline
