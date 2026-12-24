@@ -981,10 +981,11 @@ the same export to find the source. Keep output private like the export.
 ### Following state changes
 
 The following readers use the same `--export-dir <export> --out-dir <new-dir>`
-arguments. Armor and force modules require a checkpoint export. Aim targets
-and effect states read the main stream by default. Give either one
-`--with-checkpoints` to read snapshots as well. A snapshot can corroborate
-an earlier registration. Its contents never advance a main-stream history.
+arguments. Armor and force modules require a checkpoint export. Aim targets,
+effect states, ability resources and smoke aim read the main stream by
+default. Give any of these four `--with-checkpoints` to read snapshots as
+well. A snapshot can corroborate an earlier observation. Its contents
+never advance a main-stream history.
 
 For example, to examine a heal, start with the cast's target updates in
 `changes.ndjson`. Follow the call references in `heals.ndjson` into
@@ -996,12 +997,23 @@ the section, and `clocks.ndjson` to look up a sampled game time.
 python tools/extract_ability_outcomes.py --export-dir <export> --out-dir <outcomes>
 python tools/extract_effect_states.py --export-dir <export> --out-dir <timeline> --with-checkpoints
 python tools/extract_aim_targets.py --export-dir <export> --out-dir <targets> --with-checkpoints
+python tools/extract_ability_resources.py --export-dir <export> --out-dir <resources> --with-checkpoints
+python tools/extract_smoke_aim.py --export-dir <export> --out-dir <smokes> --with-checkpoints
 ```
+
+For a smoke release, start with `releases.ndjson` and follow its
+`physical_row_ordinal` to `release_row` in `aim.ndjson`. Use the first
+matching placement's parent and lag to see when a location became
+observable. Use `projectile_net_guid` and `zone_net_guid` to follow the
+flight and deployment. The smoke command includes the whole resource
+report under `resources/`, so it needs just one invocation.
 
 | Script | Where to start in the report |
 |---|---|
 | `extract_health.py` | `calls.ndjson` for damage, healing, decay and section changes, `links.ndjson` for sources, `balances.ndjson` and `intervals.ndjson` for consecutive section observations |
 | `extract_ability_outcomes.py` | `casts.ndjson` and `changes.ndjson` for sparse ability statistics, `heals.ndjson` for target totals compared with ordered heal calls. Includes the health report |
+| `extract_ability_resources.py` | `resources.ndjson` for signed counter changes and cooldown writes, `spending.ndjson` for both cast clocks, `placements.ndjson` for successive cast locations and `cooldowns.ndjson` for renewals and gains. Check `snapshots.ndjson` and `missing.ndjson` together |
+| `extract_smoke_aim.py` | `states.ndjson` and `controls.ndjson` for Wraith and Mage targeting and input observations, `steps.ndjson` for charge coordinates, `paths.ndjson` for motion residuals and `shields.ndjson` for reactivation and timing |
 | `extract_combat.py` | `damage.ndjson` for point and base damage, `comparisons.ndjson` for both combat reports, `deaths.ndjson` and `scores.ndjson` for independent kill, assist and scoreboard evidence |
 | `extract_firing.py` | `shots.ndjson` for firing commands, equipment, button and movement evidence. `points.ndjson` retains the damage-side alternatives even for an ambiguous match |
 | `extract_armor.py` | `ownership.ndjson` for transfers, `changes.ndjson` for section life, `pool_steps.ndjson` and `markers.ndjson` for plasma regeneration, depletion and break observations |
@@ -1023,6 +1035,8 @@ observations were available before it.
 | Which section changed? | `health_calls.py` reads whole calls. `health_sources.py` checks source evidence. `health_history.py` compares successive balances. `armor_wire.py` reads armor fields, `armor_history.py` tracks ownership and `armor_sections.py` selects the corresponding damage-array element |
 | Which cast changed? | `ability_stream.py` gathers the observations. `ability_updates.py` verifies the arrays, `ability_history.py` replays changes and `ability_views.py` attaches prior evidence. `ability_bindings.py` checks rounds and slots. `ability_totals.py` and `ability_healing.py` compare ordered call prefixes to target counters |
 | Which resource changed? | `ability_resources.py` verifies the component owner and declaration, then checks each purchase, amount, targeting and cooldown write. Undeclared Nox wall words stay separate from named counters |
+| What coincided with the change? | `resource_stream.py` selects the rows. `resource_history.py` compares snapshots in both directions. `resource_links.py` checks earlier inventory and owner evidence, deaths and scores. `resource_timing.py` compares two cast clocks and `resource_intervals.py` follows cooldown timestamps |
+| How was a smoke placed? | `smoke_stream.py` selects movement and state witnesses. `smoke_fields.py` checks their wire values, `smoke_links.py` pairs the targeting machines, `smoke_inputs.py` checks controller edges and `smoke_steps.py` recovers charge coordinates. `smoke_flights.py` links actors independently of location. `smoke_aim.py` compares the observed placements using the models in `smoke_geometry.py` |
 | Which time was sampled? | `phase_clocks.py` pairs controller and game-state phase changes and separates repeats. `phase_samples.py` compares timestamps to game clocks observed at the same tick |
 | Did a force persist? | `force_modules.py` reads both array formats and the calls. `force_tracks.py` checks handle lifetimes and replacements. `force_motion.py`, `force_damage.py` and `rope_evidence.py` check movement, damage and rope evidence independently |
 | Which actor emitted a sound or registered a target? | `movement_effects.py` checks sound calls. `movement_evidence.py` indexes actors and movement. `aim_targets.py` reads opening target fields. `aim_history.py` compares allocation order, closes and checkpoint identities |
