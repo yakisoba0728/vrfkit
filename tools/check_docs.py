@@ -380,6 +380,7 @@ def stale_entry_phrases(text: str, live: set[str]) -> list[tuple[int, str]]:
     which holds both spellings (1188 and 1,188 are the same claim)."""
     return [(i, quoted)
             for i, line in enumerate(text.splitlines(), 1)
+            if "-entry " in line
             for quoted in ENTRY_PHRASE_RE.findall(line)
             if quoted not in live]
 
@@ -666,6 +667,8 @@ def broken_code_anchors(name: str, text: str, lookup=anchors_of,
     are repository-relative."""
     problems = []
     for i, line in enumerate(text.splitlines(), 1):
+        if "docs/" not in line:
+            continue
         for doc, fragment in CODE_ANCHOR_RE.findall(line):
             cite = f"{doc}#{fragment}" if fragment else doc
             if checked is not None:
@@ -843,18 +846,23 @@ def stale_overlay_counters(docs: dict[str, str],
     (README's "most of `Not in table` is RPC parameters") is not a quote.
     """
     problems = []
+    label_patterns = [
+        (label, key, re.compile(rf"{re.escape(label)}:\s*([\d,]+)"))
+        for label, key in OVERLAY_COUNTER_KEYS.items()
+        if key in counters
+    ]
+    check_typed = "overlay_decoded_ok" in counters
     for name, text in docs.items():
         for i, line in enumerate(text.splitlines(), 1):
-            for label, key in OVERLAY_COUNTER_KEYS.items():
-                if key not in counters:
+            for label, key, pattern in label_patterns:
+                if f"{label}:" not in line:
                     continue
-                for quoted in re.findall(
-                        rf"{re.escape(label)}:\s*([\d,]+)", line):
+                for quoted in pattern.findall(line):
                     if int(quoted.replace(",", "")) != counters[key]:
                         problems.append(
                             f"{name}:{i}: says {label} {quoted}, but "
                             f"counters.{key} is {counters[key]:,}")
-            if "overlay_decoded_ok" not in counters:
+            if not check_typed or "Typed:" not in line:
                 continue
             for quoted in TYPED_RE.findall(line):
                 # Compared at the precision the doc chose, so 75.1 and 75.10
