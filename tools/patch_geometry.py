@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 from statistics import median
+import struct
 
 from fragment_paths import DIAGONAL, GridPaths
 from wire_bits import WireError
@@ -16,6 +17,20 @@ from wire_bits import WireError
 GRID_EPS = 1e-5
 RAY_EPS = .01
 RADIUS_EPS = .1
+
+
+def _point_mean(distances):
+    """Round after each addition and the final division, in transmitted order."""
+    def single(x):
+        try:
+            return struct.unpack("<f", struct.pack("<f", x))[0]
+        except OverflowError as exc:
+            raise WireError("fragment_mean_overflow") from exc
+
+    total = 0.
+    for d in distances:
+        total = single(total + d)
+    return single(total / len(distances))
 
 
 def _frame(fields, spawn, step):
@@ -131,6 +146,8 @@ def compare(items, spawn, radius, *, box=False, yaw=None):
         points = f["ConvexHullPoints"]
         ds = f.get("ConvexHullTravelDistances")
         mean_error = f["TravelDistance"] - math.fsum(ds) / len(ds) if ds else None
+        average = _point_mean(ds) if ds else None
+        same_mean = (struct.pack("<f", average) == struct.pack("<f", f["TravelDistance"]) if ds else None)
         circle, errors = (None, None) if box else _circle(f, center, step, spawn, radius)
         vertices = []
         for i, node in enumerate(nodes):
@@ -149,6 +166,7 @@ def compare(items, spawn, radius, *, box=False, yaw=None):
                 "radius_error": radial, "path": path, "rays": rays,
                 "matching_rays": sum(r["fit"] is not None for r in rays) if rays is not None else None,
             })
-        rows.append({"circle": circle, "mean_error": mean_error, "vertices": vertices})
+        rows.append({"circle": circle, "mean_error": mean_error, "point_mean_f32": average,
+                     "matches_point_mean_f32": same_mean, "vertices": vertices})
     paths.link()
     return frame, rows

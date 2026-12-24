@@ -2,6 +2,8 @@
 import math
 import unittest
 
+import numpy as np
+
 import patch_geometry as geo
 from wire_bits import WireError
 
@@ -33,6 +35,8 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(grid["runner_up_votes"], 0)
         self.assertEqual(grid["rotation_scores"][0], 4)
         self.assertIsNone(cells[0]["mean_error"])
+        self.assertIsNone(cells[0]["point_mean_f32"])
+        self.assertIsNone(cells[0]["matches_point_mean_f32"])
         for v in cells[0]["vertices"]:
             self.assertTrue(v["in_named_square"])
             self.assertIsNone(v["path"])
@@ -85,6 +89,25 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(v["rays"][0]["advance"], 120.)
         self.assertEqual(v["rays"][0]["offset"], 0.)
         self.assertIsNone(v["node"])
+
+    def test_mean_rounds_each_addition_in_wire_order_then_divides_once(self):
+        # This order distinguishes reducing in f64, reversing the sum and
+        # multiplying by a rounded reciprocal.
+        ds = np.array([1., .3, math.sqrt(2)], dtype=np.float32)
+        total = np.cumsum(ds, dtype=np.float32)[-1]
+        mean = float(total / np.float32(3))
+        self.assertNotEqual(mean, float(np.float32(sum(ds.tolist()) / 3)))
+        self.assertNotEqual(mean, float(np.cumsum(ds[::-1])[-1] / np.float32(3)))
+        self.assertNotEqual(mean, float(total * np.float32(1 / 3)))
+        a = point_item(0, 0, [[0., 0., 0.], [40., 0., 0.], [0., 160., 0.]], ds.tolist(), mean=mean)
+        item = geo.compare([a], (0., 0.), 415.)[1][0]
+        self.assertEqual(item["point_mean_f32"], mean)
+        self.assertTrue(item["matches_point_mean_f32"])
+        a["fields"]["TravelDistance"] = float(np.float32(sum(ds.tolist()) / 3))
+        self.assertFalse(geo.compare([a], (0., 0.), 415.)[1][0]["matches_point_mean_f32"])
+        a["fields"]["ConvexHullTravelDistances"] = [3e38] * 3
+        with self.assertRaises(WireError):
+            geo.compare([a], (0., 0.), 415.)
 
     def test_clipped_axis_diagonal_and_minimum_compared_to_the_sent_cost(self):
         for x, y, distance, label in (
