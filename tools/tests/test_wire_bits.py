@@ -404,6 +404,42 @@ class LeafDecoderTests(unittest.TestCase):
 
 
 class ParquetHelperTests(TempDirTestCase):
+    def test_shared_filters_keep_overlap_nulls_and_original_ordinals(self):
+        path = self.tmp() / "rows.parquet"
+        table = pa.table({"a": [False, None, True, None, True, False],
+                          "b": [False, False, None, True, True, False],
+                          "name": pa.array(["z", "a", None, "b", "c", "c"]).dictionary_encode()})
+        pq.write_table(table, path, row_group_size=3)
+        second = wire.PendingRows(lambda batch: batch.column("b"))
+        named = wire.PendingRows(lambda batch: wire.text_mask(batch, "name", pa.compute.equal, "c"))
+        with retained_parquet_readers() as readers:
+            rows = list(wire.iter_selected(path, table.column_names, lambda batch: batch.column("a"),
+                                           batch_size=2, collect=(second, named)))
+            self.assertEqual(len(readers), 1)
+            self.assertTrue(readers[0].closed)
+        other, labels = list(second), list(named)
+        self.assertEqual([[(i, r["name"]) for i, r in group] for group in (rows, other, labels)],
+                         [[(2, None), (4, "c")], [(3, "b"), (4, "c")], [(4, "c"), (5, "c")]])
+        self.assertIs(rows[-1][1], other[-1][1])
+        self.assertIs(rows[-1][1], labels[0][1])
+        self.assertEqual(list(second), [])
+
+    def test_secondary_filter_errors_are_raised_when_drained(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"a": [True, False, True]}), path)
+        primary = lambda batch: batch.column("a")
+        missing = wire.PendingRows(lambda batch: batch.column("absent"))
+        rows = list(wire.iter_selected(path, ["a"], primary, batch_size=1, collect=(missing,)))
+        self.assertEqual([i for i, _ in rows], [0, 2])
+        with self.assertRaisesRegex(KeyError, "absent"):
+            list(missing)
+        for malformed in (pa.scalar(True), pa.array([False]), pa.array([1, 2, 3])):
+            with self.assertRaisesRegex(ValueError, "one boolean per input row"):
+                bad = wire.PendingRows(lambda batch: malformed)
+                list(wire.iter_selected(path, ["a"], primary, collect=(bad,)))
+        with self.assertRaisesRegex(ValueError, "full scan"):
+            list(wire.iter_selected(path, ["a"], primary, collect=(missing,), probe_columns=["a"]))
+
     def test_sparse_labels_probe_without_renumbering_or_losing_projection(self):
         path = self.tmp() / "rows.parquet"
         table = pa.table({"label": pa.array(["skip", "skip", "x", None, "y", "x"]).dictionary_encode(),

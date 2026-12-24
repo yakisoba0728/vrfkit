@@ -1,6 +1,7 @@
 """Bit and Parquet row readers shared by the research extractors."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from io import BytesIO
 import math
@@ -705,6 +706,55 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
         yield ordinal + at, row
 
 
+class PendingRows:
+    """A sparse filter to collect during a wider scan, then drain once.
+
+    Rows matching multiple filters share a dict and must be treated as
+    read-only. A malformed column used only by a later filter must not
+    preempt errors in the primary stream.
+    """
+    def __init__(self, mask):
+        self._mask = mask
+        self._error = None
+        self._rows = deque()
+
+    def _select(self, batch):
+        if self._error is None:
+            try:
+                return self._mask(batch)
+            except (KeyError, pa.ArrowException) as exc:
+                self._error = exc.with_traceback(None)
+        return pa.repeat(False, batch.num_rows)
+
+    def __iter__(self):
+        while self._rows:
+            yield self._rows.popleft()
+        if self._error is not None:
+            raise self._error
+
+
+def _collect_rows(batch, ordinal, primary, collect):
+    masks = [primary, *(pending._select(batch) for pending in collect)]
+    if any(not isinstance(m, (pa.Array, pa.ChunkedArray)) or m.type != pa.bool_()
+           or len(m) != batch.num_rows for m in masks):
+        raise ValueError("expected one boolean per input row")
+    union = primary
+    for mask in masks[1:]:
+        union = pc.or_kleene(union, mask)
+    positions = pc.indices_nonzero(union)
+    if not len(positions):
+        return
+    # Null misses just this filter, even when another filter selects the row.
+    hits = (pc.take(m, positions) for m in masks)
+    flags = [column_values(pc.fill_null(m, False) if m.null_count else m) for m in hits]
+    for item, selected in zip(rows_at(batch, positions, ordinal), zip(*flags, strict=True), strict=True):
+        for n, pending in enumerate(collect, 1):
+            if selected[n]:
+                pending._rows.append(item)
+        if selected[0]:
+            yield item
+
+
 def iter_text_matches(path, columns, **labels):
     """Probe sparse row groups by label before reading the payload columns.
 
@@ -736,7 +786,7 @@ def require_projection(source, columns):
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False, require_columns=False):
+                  as_tuple=False, require_columns=False, collect=()):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -753,7 +803,13 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     the requested column order. A missing column on a selected batch is an
     error in this mode because it would shift every following value.
     Set `require_columns` to check the projection even for an empty result.
-    Other readers may deliberately request optional fields for old exports."""
+    Other readers may deliberately request optional fields for old exports.
+
+    For a full scan, pass PendingRows filters in collect to gather sparse
+    independent populations. Drain them after consuming this iterator.
+    """
+    if collect and (window is not None or probe_columns is not None or as_tuple):
+        raise ValueError("collect requires a full scan yielding dicts")
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
@@ -788,7 +844,11 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
                 options["row_groups"] = [group]
             for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                              use_threads=False, **options):
-                # indices_nonzero ignores nulls, like filter's default drop.
-                positions = pc.indices_nonzero(mask(batch))
-                yield from rows_at(batch, positions, ordinal, tuple_columns=order)
+                selected = mask(batch)
+                if collect:
+                    yield from _collect_rows(batch, ordinal, selected, collect)
+                else:
+                    # indices_nonzero ignores nulls, like filter's default drop.
+                    positions = pc.indices_nonzero(selected)
+                    yield from rows_at(batch, positions, ordinal, tuple_columns=order)
                 ordinal += batch.num_rows
