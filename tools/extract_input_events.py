@@ -45,7 +45,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, WireError, iter_selected, text_mask, valid_window
+from wire_bits import Bits, WireError, iter_selected, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -104,16 +104,16 @@ def decode_window(raw, bit_count):
 
 
 def _player_id(typed, width, raw, counts):
-    if typed is not None:
-        return typed
-    if width == 32 and raw is not None:
-        try:
-            value = Bits(raw, 32).i32()
-        except InputError:
-            counts["PlayerID rows without a usable value"] += 1
-            return None
-        counts["PlayerID rows read from raw bits"] += 1
-        return value
+    if width == 32:
+        if raw is None and type(typed) is int and -(2**31) <= typed < 2**31:
+            return typed
+        if valid_window(raw, width):
+            value = int.from_bytes(raw, "little", signed=True)
+            if typed is None:
+                counts["PlayerID rows read from raw bits"] += 1
+                return value
+            if type(typed) is int and typed == value:
+                return value
     counts["PlayerID rows without a usable value"] += 1
     return None
 

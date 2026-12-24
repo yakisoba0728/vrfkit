@@ -299,6 +299,36 @@ class PairingTests(EventsFixture):
         document = self.build(pid_row(1000, 1, -3, typed=False), data_row(1000, 1, window(41, 1, 0, 1)))
         self.assertEqual(document["players"][0]["player_id"], -3)
 
+    def test_a_typed_player_id_must_agree_with_its_signed_raw_bits(self):
+        win = window(41, 1, 0, 1)
+        rows = []
+        for i, (typed, raw) in enumerate(((256, struct.pack("<i", 256)),
+                                          (256, struct.pack("<i", 257)),
+                                          (-3, struct.pack("<i", -3)),
+                                          (-3, struct.pack("<i", 3)))):
+            row = pid_row(1000 + i, i + 1, typed)
+            row.update(raw_bits=raw, bit_count=32)
+            rows += [row, data_row(1000 + i, i + 1, win)]
+        document = self.build(rows, include_events=True)
+        self.assertEqual([e["player_id"] for e in document["events"]], [256, None, -3, None])
+        c = document["counts"]
+        self.assertEqual((c["PlayerID rows without a usable value"],
+                          c["PlayerID rows read from raw bits"]), (2, 0))
+
+    def test_invalid_player_id_width_range_or_raw_length_leaves_a_null_identity(self):
+        cases = [(256, b"\x00\x01", 16), (256, None, 16), (256, b"\x01", 32),
+                 (2**31, None, 32), (-(2**31) - 1, None, 32)]
+        for value, raw, width in cases:
+            with self.subTest(value=value, raw=raw, width=width):
+                row = dict(pid_row(1000, 1, value), raw_bits=raw, bit_count=width)
+                document = self.build(row, data_row(1000, 1, window(41, 1, 0, 1)), include_events=True)
+                self.assertIsNone(document["events"][0]["player_id"])
+                self.assertEqual(self.player(document, None)["events"], 1)
+                c = document["counts"]
+                self.assertEqual((c["PlayerID rows without a usable value"],
+                                  c["PlayerID rows read from raw bits"],
+                                  c["input events without a PlayerID"]), (1, 0, 0))
+
     def test_an_unusable_player_id_is_null_and_counted_not_zero(self):
         broken = pid_row(1000, 1, 0)
         broken.update(value_i64=None, raw_bits=None)
