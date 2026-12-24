@@ -116,21 +116,22 @@ PASSES = {False: (FAILURES + NET_FAILURES, MUST_MOVE + NET_MUST_MOVE, UNBACKED),
 
 
 def read_counters(
-    text: str, returncode: int, require_checkpoints: bool = False,
+    text: str, returncode: int, require_checkpoints: bool = False, *, redact: bool = False,
 ) -> tuple[dict[str, int] | None, str]:
     """`(counters, error)` for one export's output; `counters` is None on failure.
 
     A nonzero exit fails even when the summary parsed: the exporter prints it
     before it finalises the Parquet files.
     """
-    tail = sc.tail(text)
     if returncode != 0:
-        return None, f"exit {returncode}: {tail}"
+        return None, f"exit {returncode}" if redact else f"exit {returncode}: {sc.tail(text)}"
     wanted = sc.keys("G", False) + (sc.keys("G", True) if require_checkpoints else ())
     counters = sc.read(text, wanted)
     missing = [key for key, value in counters.items() if value is None]
     if missing:
-        return None, f"no {sc.WHERE[missing[0]][0].fmt!r} line: {tail}"
+        if redact:
+            return None, f"missing summary line {sc.label(missing[0])!r}"
+        return None, f"no {sc.WHERE[missing[0]][0].fmt!r} line: {sc.tail(text)}"
     for prefix in (("", "cp_") if require_checkpoints else ("",)):
         problems = sc.movement_contract_errors(counters, prefix)
         if problems:
@@ -184,7 +185,7 @@ def reconcile(totals: dict[str, int]) -> str | None:
 
 
 def _export_one(
-    exe: Path, replay: Path, with_checkpoints: bool = False,
+    exe: Path, replay: Path, with_checkpoints: bool = False, *, redact: bool = False,
 ) -> tuple[dict[str, int] | None, str]:
     """Export one replay to a scratch dir and return its counters."""
     try:
@@ -193,7 +194,7 @@ def _export_one(
         return None, f"could not create temporary directory: {exc}"
     try:
         code, text = sc.vrfkit(exe, "export", replay, out, with_checkpoints, timeout=600)
-        return read_counters(text, code, require_checkpoints=with_checkpoints)
+        return read_counters(text, code, require_checkpoints=with_checkpoints, redact=redact)
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except OSError as exc:
@@ -258,7 +259,8 @@ def main() -> int:
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for counters, err in pool.map(
-            lambda f: _export_one(args.exe, f, with_checkpoints=args.checkpoints),
+            lambda f: _export_one(args.exe, f, with_checkpoints=args.checkpoints,
+                                  redact=args.redact_identifiers),
             files,
         ):
             done += 1

@@ -586,6 +586,14 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn(expected, output)
 
+    def test_redaction_keeps_a_complete_counter_name_and_drops_the_exporter_tail(self):
+        text = LIVE_EXPORT.replace("No field name:", "Other:") + "\nprivate-replay.vrf"
+        with mock.patch.object(guard.sc, "vrfkit", return_value=(0, text)):
+            code, output = self.run_main("a.vrf", extra_args=["--redact-identifiers"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("replay-0001: missing summary line 'No field name'", output)
+        self.assertNotIn("private-replay.vrf", output)
+
     def test_a_spawn_oserror_is_a_per_replay_error_and_redacts_its_path(self):
         secret = "/private/player/session-identifier.vrf"
         with mock.patch.object(guard.sc, "vrfkit",

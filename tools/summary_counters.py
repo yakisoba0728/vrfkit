@@ -414,8 +414,10 @@ def render(line: Line, values: dict[str, int]) -> str:
 
 
 def tail(text: str, lines: int = 3, width: int = 200) -> str:
-    """The last non-blank lines of a process's output, for an error message."""
-    return " | ".join([line for line in text.splitlines() if line.strip()][-lines:])[:width]
+    """Keep the last non-blank lines, including the end of a long final error."""
+    if lines <= 0 or width <= 0:
+        return ""
+    return " | ".join([line for line in text.splitlines() if line.strip()][-lines:])[-width:]
 
 
 def run(cmd, timeout: float | None = None) -> tuple[int, str]:

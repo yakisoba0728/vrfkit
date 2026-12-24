@@ -129,6 +129,16 @@ class SpecTests(unittest.TestCase):
     def test_diagnostic_tail_counts_only_nonblank_lines(self):
         self.assertEqual(sc.tail("one\n\t\ntwo\r\nthree\n\n \n", 2), "two | three")
 
+    def test_tail_keeps_the_final_failure_and_last_characters_when_truncated(self):
+        for text in ("A" * 300 + "\nFATAL\n", "x" * 300 + "FATAL\n"):
+            tail = sc.tail(text, width=40)
+            self.assertTrue(tail.endswith("FATAL"), tail)
+            self.assertLessEqual(len(tail), 40)
+
+    def test_tail_with_zero_width_or_lines_is_empty(self):
+        for lines, width in ((0, 200), (3, 0)):
+            self.assertEqual(sc.tail("a\nb\n", lines, width), "")
+
     def test_every_line_is_printed_and_each_key_names_its_argument(self):
         printed = {fmt: (args, checkpoint) for fmt, args, checkpoint in printed_lines()}
         for line in sc.SPEC:
