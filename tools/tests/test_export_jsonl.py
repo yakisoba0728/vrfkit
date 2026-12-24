@@ -183,6 +183,21 @@ class ExportJsonlTests(TempDirTestCase):
         self.assertTrue(all(reader.closed for reader in readers))
         self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
 
+    def test_cli_reports_arrow_read_and_write_failures_atomically(self):
+        _, export, output = self.fixture()
+        targets = [(pq.ParquetFile, "iter_batches"), (export_jsonl, "write_block")]
+        for target, attribute in targets:
+            with self.subTest(attribute=attribute):
+                output.write_bytes(b"old")
+                error = pa.ArrowNotImplementedError("unsupported Arrow operation")
+                with mock.patch.object(target, attribute, side_effect=error):
+                    code, out, err = run_cli(export_jsonl.main, "--export", export,
+                                             "--out", output)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(err, "FAILED: unsupported Arrow operation\n")
+                self.assertEqual(output.read_bytes(), b"old")
+                self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+
     def test_incomplete_batch_iterator_cannot_publish_a_truncated_success(self):
         _, export, output = self.fixture()
         output.write_bytes(b"old")
@@ -262,11 +277,13 @@ class ExportJsonlTests(TempDirTestCase):
         root, export, output = self.fixture()
         other_table = export / "movement.parquet"
         other_table.write_bytes(b"other table")
+        upper_table = export / "actors.PARQUET"
+        upper_table.write_bytes(b"upper table")
         replay = root / "original.data"
         replay.write_bytes(b"original replay")
         manifest = export / "manifest.json"
         manifest.write_text(json.dumps({"source_file": str(replay)}), encoding="utf-8")
-        for target in (export / "fields.parquet", other_table, manifest, replay,
+        for target in (export / "fields.parquet", other_table, upper_table, manifest, replay,
                        root / "match.vrf", root / "match.REPLAY"):
             with self.subTest(target=target.name):
                 before = target.read_bytes() if target.exists() else None

@@ -68,8 +68,9 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
     if output.suffix.lower() in (".vrf", ".replay") or resolved.suffix.lower() in (".vrf", ".replay"):
         raise ValueError("output must not be a replay path")
     manifest = export / "manifest.json"
+    parquet_files = [path for path in export.iterdir() if path.suffix.lower() == ".parquet"]
     protected = [source, manifest, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
-                 *export.glob("*.parquet")]
+                 *parquet_files]
     if manifest.exists():
         document = json.loads(manifest.read_text(encoding="utf-8"))
         if not isinstance(document, dict):
@@ -319,7 +320,7 @@ def main(argv=None) -> int:
     try:
         result = export_jsonl(args.export, args.out, table=args.table,
                               columns=args.columns, batch_size=args.batch_size)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, pa.ArrowException) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"OK: {result['rows']} rows, {result['columns']} columns")
