@@ -6,7 +6,7 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import reference
-from wire_bits import ExactBits, WireError
+from wire_bits import ExactBits, WireError, check_effect_pairs, same_number, vector_text_matches
 
 SERVER = "DedicatedServerWorldSourceID"
 PAIR = {"FloatValues": 3, "VectorValues": 7, "ObjectValues": 11}
@@ -63,7 +63,7 @@ def scalar(row, fmt, typed):
     if row["bit_count"] != size * 8 or raw is None or len(raw) != size:
         raise WireError("effect_scalar_width")
     value, = struct.unpack(fmt, raw)
-    if not math.isfinite(value) or (row[typed] is not None and row[typed] != value):
+    if not math.isfinite(value) or (row[typed] is not None and not same_number(row[typed], value)):
         raise WireError("effect_scalar_value")
     return value
 
@@ -92,37 +92,16 @@ def transform(row):
 
 def checked_vector(row, xyz):
     text = row["value_str"]
-    if text is not None:
-        try:
-            if not (text.startswith("(") and text.endswith(")")):
-                raise ValueError
-            if tuple(map(float, text[1:-1].split(","))) != xyz:
-                raise ValueError
-        except ValueError as error:
-            raise WireError("effect_transform_text") from error
+    if text is not None and not vector_text_matches(text, xyz):
+        raise WireError("effect_transform_text")
     return xyz
 
 
-def _same_value(kind, value, typed):
-    if kind == "ObjectValues":
-        return type(typed) is int and typed == value
-    if kind == "VectorValues":
-        return (isinstance(typed, dict) and typed.keys() == set("xyz")
-                and all(type(typed[k]) in (float, int) and typed[k] == v for k, v in zip("xyz", value)))
-    return type(typed) in (int, float) and struct.pack("<f", typed) == struct.pack("<f", value)
-
-
-def _check_values(text, kind, pairs):
+def _check_values(text, pairs):
     if text is None:
         return
     try:
-        typed = strict_json_loads(text)
-        if not isinstance(typed, list) or len(typed) != len(pairs):
-            raise ValueError
-        for row, (tag, value) in zip(typed, pairs):
-            if (not isinstance(row, dict) or row.keys() != {"tag", "value"} or type(row["tag"]) is not int
-                    or row["tag"] != tag or not _same_value(kind, value, row["value"])):
-                raise ValueError
+        check_effect_pairs(strict_json_loads(text, preserve_negative_zero=True), pairs)
     except (ValueError, OverflowError, RecursionError, struct.error) as error:
         raise WireError("effect_values_text") from error
 
@@ -164,7 +143,7 @@ def pairs(kind, raw, width, text, *, head, limit, allow_empty=False):
     if bits.packed():
         raise WireError("effect_values_extra_item")
     bits.finish()
-    _check_values(text, kind, data_pairs)
+    _check_values(text, data_pairs)
     return data_pairs
 
 

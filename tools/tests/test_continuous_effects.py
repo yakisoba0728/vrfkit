@@ -13,6 +13,7 @@ from support import TempDirTestCase, run_cli
 from wire_bits import WireError
 from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, packed
 import continuous_effects as wire
+import continuous_values
 import extract_continuous_effects as tool
 
 BASE = "/Script/ShooterGame.EffectManagerComponent"
@@ -309,6 +310,55 @@ class CommandTests(unittest.TestCase):
             decode(rows(CLIENT), events=actors()[:2])
         with self.assertRaises(WireError):
             decode(rows(CLIENT), events=[*actors(), dict(actors()[2], event="close", packet_id=9)])
+
+
+class SignedZeroTests(unittest.TestCase):
+    @staticmethod
+    def float_play(raw, token):
+        source = rows()
+        bits, count = packed_pair(3, 203, struct.pack("<f", raw))
+        item(source, "FloatValues").update(
+            raw_bits=bits, bit_count=count, value_str='[{"tag":203,"value":%s}]' % token)
+        return source
+
+    @staticmethod
+    def vector_play(x, token):
+        source = rows()
+        bits, count = packed_pair(7, 207, struct.pack("<ddd", x, -9., 11.5))
+        item(source, "VectorValues").update(
+            raw_bits=bits, bit_count=count,
+            value_str='[{"tag":207,"value":{"x":%s,"y":-9,"z":11.5}}]' % token)
+        return source
+
+    def test_json_negative_zero_keeps_the_raw_sign(self):
+        for play in (self.float_play, self.vector_play):
+            for raw, token in ((0., "-0"), (-0., "0")):
+                with self.subTest(kind=play.__name__, raw=raw, token=token):
+                    with self.assertRaisesRegex(WireError, "effect_values_text"):
+                        decode(play(raw, token))
+        scalar = decode(self.float_play(-0., "-0"))["floats"]["FXC.TimedStateDuration"]
+        vector = decode(self.vector_play(-0., "-0"))["vectors"]["FXC.FinalLocation"]
+        self.assertEqual(struct.pack("<2d", scalar, vector[0]), struct.pack("<2d", -0., -0.))
+
+    def test_scalar_and_transform_text_reject_signed_zero_mismatch(self):
+        for raw, typed in ((-0.0, 0.0), (0.0, -0.0)):
+            with self.subTest(raw=raw, typed=typed), self.assertRaises(WireError):
+                row = field_row(raw_bits=struct.pack("<f", raw), bit_count=32, value_f64=typed)
+                continuous_values.scalar(row, "<f", "value_f64")
+        for raw, typed in ((-0.0, -0.0), (-0.0, None)):
+            with self.subTest(raw=raw, typed=typed):
+                row = field_row(raw_bits=struct.pack("<f", raw), bit_count=32, value_f64=typed)
+                self.assertEqual(struct.pack("<d", continuous_values.scalar(row, "<f", "value_f64")),
+                                 struct.pack("<d", -0.0))
+        with self.subTest("vector mismatch"), self.assertRaises(WireError):
+            continuous_values.checked_vector(field_row(value_str="(-0,0,0)"), (0.0, 0.0, 0.0))
+        row = field_row(value_str="(-0,0,0)")
+        self.assertEqual(struct.pack("<d", continuous_values.checked_vector(row, (-0.0, 0.0, 0.0))[0]),
+                         struct.pack("<d", -0.0))
+        with self.subTest("vector arity"), self.assertRaises(WireError):
+            continuous_values.checked_vector(field_row(value_str="(0,0)"), (0.0, 0.0, 0.0))
+        self.assertEqual(continuous_values.checked_vector(field_row(), (0.0, 0.0, 0.0)),
+                         (0.0, 0.0, 0.0))
 
 
 INVENTORY = "/Script/ShooterGame.AresInventory"

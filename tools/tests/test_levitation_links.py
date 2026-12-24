@@ -57,6 +57,33 @@ def forces():
 class ForceTests(TempDirTestCase):
     read = base.ReaderTests.read
 
+    def test_force_zero_sign_must_match_raw(self):
+        location = struct.pack("<ddd", -0., -200., 480.)
+        zero = struct.pack("<f", -0.)
+        for name, change, reason in (
+            ("SourceLocation", dict(raw_bits=location, value_str="(0,-200,480)"), "force_vector_text"),
+            ("Duration", dict(raw_bits=zero, value_f64=0.), "force_disagreement"),
+            ("NetTimestamp", dict(raw_bits=zero, value_f64=0.), "force_disagreement"),
+            ("valid", {}, None),
+        ):
+            with self.subTest(name=name):
+                actors, rows = forces()
+                next(a for a in actors if a["actor_net_guid"] == 300)["spawn_x"] = 0.
+                fields = {r["field_name"]: r for r in rows if r["field_name"].startswith(APPLY)}
+                fields[APPLY + ".SourceLocation"].update(raw_bits=location, value_str="(-0,-200,480)")
+                fields[APPLY + ".NetTimestamp"].update(raw_bits=zero, value_f64=-0.)
+                if change:
+                    fields[APPLY + "." + name].update(change)
+                code, rec, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+                if reason:
+                    status = {r["status"] for r in out["windows"] if r["field_name"] in fields}
+                    self.assertEqual((code, rec["counts"]["force_applies"], status), (1, 0, {reason}))
+                else:
+                    self.assertEqual(code, 0, rec)
+                    force = out["zones"][0]["players"][0]["force"]
+                    self.assertEqual(struct.pack("<3d", *force["source_location"]), location)
+                    self.assertEqual(struct.pack("<f", force["net_timestamp"]), zero)
+
     def test_concurrent_lists_do_not_duplicate_one_physical_call(self):
         actors, rows = forces()
         actors.append(base.actor(302, base.ZONE, 250, 61))

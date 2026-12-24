@@ -11,7 +11,7 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, parse_array
+from wire_bits import InputError, WireError, check_effect_pairs, parse_array
 
 BASE = "/Script/ShooterGame.LocationalEffectManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -94,19 +94,7 @@ def _check_array(text, pairs):
     if text is None:
         return
     try:
-        typed = strict_json_loads(text)
-        if not isinstance(typed, list) or len(typed) != len(pairs):
-            raise ValueError
-        for item, (tag, value) in zip(typed, pairs):
-            if (not isinstance(item, dict) or item.keys() != {"tag", "value"}
-                    or type(item["tag"]) is not int or item["tag"] != tag
-                    or type(item["value"]) not in (int, float)):
-                raise ValueError
-            if isinstance(value, float):
-                if struct.pack("<f", item["value"]) != struct.pack("<f", value):
-                    raise ValueError
-            elif type(item["value"]) is not int or item["value"] != value:
-                raise ValueError
+        check_effect_pairs(strict_json_loads(text, preserve_negative_zero=True), pairs)
     except (ValueError, OverflowError, RecursionError, struct.error) as error:
         raise WireError("effect_array_text") from error
 

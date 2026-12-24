@@ -508,8 +508,13 @@ def staged_pair(out: Path, other: Path, *, label="output"):
                 print(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
 
 
+def _signed_integer(token):
+    # Rust renders a negative-zero float as -0. Python's int loses the sign.
+    return -0.0 if token == "-0" else int(token)
+
+
 def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
-                      constant="nonfinite JSON value"):
+                      constant="nonfinite JSON value", *, preserve_negative_zero=False):
     """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
     def unique(pairs):
         result = {}
@@ -530,7 +535,8 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
         return value
 
     try:
-        return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite)
+        return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite,
+                          parse_int=_signed_integer if preserve_negative_zero else None)
     except RecursionError as exc:
         raise error("JSON nesting is too deep") from exc
 

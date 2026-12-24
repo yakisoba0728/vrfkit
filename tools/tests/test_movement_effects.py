@@ -247,6 +247,29 @@ class MovementEffectTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 decoded(bad)
 
+    def test_signed_zero_float_json_matches_rust_writer(self):
+        # Rust push_f64 renders -0.0 as the JSON token "-0".
+        for raw, token, agrees in ((-0., "-0", True), (0., "-0", False), (-0., "0", False)):
+            source = rows(floats=((223, raw), (225, 7)))
+            source[2]["value_str"] = '[{"tag":223,"value":%s},{"tag":225,"value":7}]' % token
+            if agrees:
+                self.assertEqual(struct.pack("<f", decoded(source)["intensity"]), struct.pack("<f", -0.))
+            else:
+                with self.assertRaisesRegex(WireError, "effect_array_text"):
+                    decoded(source)
+
+    def test_json_object_tags_and_guids_require_integers(self):
+        objects = '[{"tag":220,"value":40},{"tag":221,"value":42},{"tag":222,"value":44},{"tag":65535,"value":55}]'
+        source = rows()
+        source[3]["value_str"] = objects
+        self.assertEqual(decoded(source)["actor_net_guid"], 40)
+        for text in (objects.replace('"tag":220', '"tag":220.0'),
+                     objects.replace('"value":40', '"value":40.0')):
+            bad = rows()
+            bad[3]["value_str"] = text
+            with self.assertRaisesRegex(WireError, "effect_array_text"):
+                decoded(bad)
+
 
 def sample(packet, tick, timestamp, vertical, *, actor=40, yaw=90., x=8.25, z=76.):
     return dict(character_net_guid=actor, time_ms=tick, packet_id=packet, timestamp=timestamp,

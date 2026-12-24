@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, read_parquet, text_mask
+from wire_bits import WireError, iter_selected, read_parquet, same_number, text_mask, vector_text_matches
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -43,13 +43,8 @@ def _parameter(row, name):
         value = struct.unpack("<ddd", raw)
         if not all(math.isfinite(v) for v in value):
             raise WireError("force_vector")
-        if row["value_str"] is not None:
-            try:
-                text_value = tuple(map(float, row["value_str"].strip("()").split(",")))
-            except ValueError as error:
-                raise WireError("force_vector_text") from error
-            if text_value != value:
-                raise WireError("force_vector_text")
+        if row["value_str"] is not None and not vector_text_matches(row["value_str"], value):
+            raise WireError("force_vector_text")
         return value
     if name == "ModuleType":
         if width != 3 or raw != b"\0":
@@ -63,7 +58,7 @@ def _parameter(row, name):
         if not math.isfinite(value):
             raise WireError("force_scalar")
     typed = row["value_f64"] if isinstance(value, float) else row["value_i64"]
-    if typed is not None and value != typed:
+    if typed is not None and not same_number(value, typed):
         raise WireError("force_disagreement")
     return value
 

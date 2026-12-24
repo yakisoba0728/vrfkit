@@ -73,6 +73,38 @@ def vector_text(text):
     return x, y, z
 
 
+def same_number(left, right):
+    """Compare decoded numbers exactly, including the sign of zero."""
+    return left == right and (left != 0 or math.copysign(1., left) == math.copysign(1., right))
+
+
+def vector_text_matches(text, xyz):
+    shown = vector_text(text)
+    return shown is not None and struct.pack("<3d", *shown) == struct.pack("<3d", *xyz)
+
+
+def check_effect_pairs(typed, pairs):
+    """Check ordered JSON effect tags and their GUID, float32 or VectorDouble values."""
+    if not isinstance(typed, list) or len(typed) != len(pairs):
+        raise ValueError("effect array length")
+    for item, (tag, value) in zip(typed, pairs):
+        if (not isinstance(item, dict) or item.keys() != {"tag", "value"}
+                or type(item["tag"]) is not int or item["tag"] != tag):
+            raise ValueError("effect tag")
+        shown = item["value"]
+        if isinstance(value, tuple):
+            matches = (isinstance(shown, dict) and shown.keys() == {"x", "y", "z"}
+                       and all(type(shown[k]) in (float, int) and same_number(shown[k], v)
+                               for k, v in zip("xyz", value)))
+        elif isinstance(value, float):
+            matches = (type(shown) in (float, int)
+                       and struct.pack("<f", shown) == struct.pack("<f", value))
+        else:
+            matches = type(shown) is int and shown == value
+        if not matches:
+            raise ValueError("effect value")
+
+
 def vector_double(text, raw, bit_count):
     """Return a finite VectorDouble and its source, or a rejection reason.
 
