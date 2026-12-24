@@ -157,6 +157,8 @@ class HaloTests(unittest.TestCase):
         a, b = h.changes()
         self.assertEqual(a["halo_rows"], [10, 11])
         self.assertEqual(b["halo_rows"], [])
+        self.assertEqual(list(h.unmatched(set(a["halo_rows"]))), list(h.unmatched()))
+        self.assertEqual(len(list(h.unmatched(set()))), 4)
         self.assertEqual(sorted(i for r in h.unmatched() for i in r["halo_rows"]), [12, 13, 14])
         self.assertEqual([r["halo_value"] for r in h.unmatched()], [2., 1., 2.])
 

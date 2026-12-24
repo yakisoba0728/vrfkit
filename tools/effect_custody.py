@@ -113,8 +113,9 @@ class Custody:
                     and prev["packet_id"] <= close["packet_id"] and prev["time_ms"] <= close["time_ms"]):
                 yield self._change(item, "closed", prev, close=close)
 
-    def unmatched(self):
-        matched = {i for change in self.changes() for i in change["halo_rows"]}
+    def unmatched(self, matched=None):
+        if matched is None:
+            matched = {i for change in self.changes() for i in change["halo_rows"]}
         for (time, who, value), rows in self.haloes.items():
             if not matched.intersection(rows):
                 yield {"time_ms": time, "character_net_guid": who, "halo_value": value, "halo_rows": rows}

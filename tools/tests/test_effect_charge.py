@@ -211,3 +211,52 @@ class ChargeTests(unittest.TestCase):
         line.observe(timeline, line.UPDATE, 20, time=100, packet=52, target_class=f.PC)
         h.update(next(timeline.links()), {"floats": {"FXC.Percentage": .5}})
         self.assertIsNone(next(h.releases())["evidence"])
+
+    def test_machine_conflict_ambiguity_follows_later_history(self):
+        reg = f.REG | {56: ("EquippableStateMachine", 40)}
+        h = prepare(decoder=f.reader(reg=reg))
+        add(h)
+        first = next(h.releases())["evidence"]
+        self.assertEqual((first["charge_row_ordinal"], first["unequip_row_ordinal"]), (15, 44))
+        h.gear.observe(70, f.row(f.MACHINE, 2, packed(50), time=100, packet=55) | {"object_net_guid": 56})
+        conflict = next(h.releases())["evidence"]
+        self.assertIsNotNone(conflict)
+        self.assertIsNone(conflict["charge_row_ordinal"])
+        self.assertIsNone(conflict["unequip_row_ordinal"])
+        del h.gear.states[40, 56]
+        restored = next(h.releases())["evidence"]
+        self.assertEqual((restored["charge_row_ordinal"], restored["unequip_row_ordinal"]), (15, 44))
+
+    def test_state_bisect_ties_and_rejected_predecessor_are_preserved(self):
+        h = prepare()
+        add(h)
+        h.gear.states[40, 46][-1]["physical_row_ordinal"] = 36
+        tied = next(h.releases())["evidence"]
+        self.assertEqual((tied["charge_row_ordinal"], tied["unequip_row_ordinal"]), (15, 36))
+
+        h = prepare()
+        add(h)
+        seq = h.gear.states[40, 46]
+        seq.insert(1, dict(seq[1], state_path="StateComponent_Charge"))
+        first_tie = next(h.releases())["evidence"]
+        self.assertEqual((first_tie["charge_row_ordinal"], first_tie["unequip_row_ordinal"]), (15, None))
+
+        h = prepare(skip=(44,))
+        h.gear.observe(20, f.row(f.MACHINE, 2, packed(99), time=20, packet=11))
+        add(h)
+        rejected = next(h.releases())["evidence"]
+        self.assertIsNone(rejected["charge_row_ordinal"])
+        self.assertEqual(h.gear.states[40, 46][-1]["status"], "equipment_state")
+
+    def test_repeated_updates_and_series_accepts_precomputed_releases(self):
+        h = prepare()
+        add(h, ((18, 22, 0.), (20, 22, .1), (23, 100, .2), (28, 100, .3)))
+        releases = list(h.releases())
+        series, = h.series()
+        self.assertEqual(series["update_rows"], [18, 20, 23, 28])
+        self.assertEqual((series["first_percentage"], series["last_percentage"]), (0., .3))
+        self.assertEqual(series["release_rows"], [36])
+        self.assertEqual(list(h.series(releases)), [series])
+        self.assertEqual(list(h.series(iter(releases))), [series])
+        self.assertEqual(releases, list(h.releases()))
+        self.assertEqual(next(h.series([dict(releases[0], source_row_ordinal=99)]))["release_rows"], [99])

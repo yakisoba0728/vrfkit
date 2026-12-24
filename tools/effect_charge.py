@@ -73,13 +73,12 @@ class Charges:
         self.updates[play["effect_id"]].append(item)
         self.samples[play["target_net_guid"], obs["time_ms"]].append(item)
 
-    def _state(self, item, at):
-        states = [seq for (a, _), seq in self.gear.states.items() if a == item]
-        if len(states) != 1:
+    @staticmethod
+    def _state(seq, at):
+        if seq is None:
             return None, None
-        seq, = states
-        prev = _prior(seq, at)
         idx = bisect_left(seq, ORDER(at), key=ORDER)
+        prev = _prior(seq, at, index=idx)
         after = seq[idx] if idx < len(seq) else None
         return (ORDER(prev) if prev and prev.get("state_path") == "StateComponent_Charge" else None,
                 ORDER(after) if after and after.get("state_path") == "UnequipDelayState"
@@ -95,7 +94,7 @@ class Charges:
                       and ORDER(s) > ORDER(slot)])
         return slot, point
 
-    def _link(self, call):
+    def _link(self, call, machines):
         actor, time = call["actor_net_guid"], call["time_ms"]
         opening = self.decoder.actors.at(actor, call)
         owner = _one(self.by_actor[actor, "Owner"])
@@ -115,7 +114,7 @@ class Charges:
             return None
 
         held = _prior(self.gear.held.get(who, ()), call)
-        before, after = self._state(item, call)
+        before, after = self._state(machines.get(item), call)
         slot, point = self._statistics(who, time)
         position = _one(self.by_actor[actor, fields.LOCATION])
         if position and (position["time_ms"] != time or position["packet_id"] != owner["packet_id"]
@@ -144,6 +143,13 @@ class Charges:
         }
 
     def releases(self):
+        if not self.calls:
+            return
+        # Multiple state machines on one item are ambiguous. Rebuild on each
+        # pass so a subsequent observation can still disqualify a machine.
+        machines = {}
+        for (item, _), seq in self.gear.states.items():
+            machines[item] = None if item in machines else seq
         for call in self.calls:
             actor = call["actor_net_guid"]
             end = _one(self.by_actor[actor, fields.DETONATE])
@@ -153,11 +159,12 @@ class Charges:
             yield {"source_row_ordinal": ORDER(call), "time_ms": call["time_ms"], "actor_net_guid": actor,
                    "charge_percent": call["value"], "detonate_row_ordinal": _index(end),
                    "detonate_delay_ms": end["time_ms"] - call["time_ms"] if end else None,
-                   "evidence": self._link(call)}
+                   "evidence": self._link(call, machines)}
 
-    def series(self):
+    def series(self, releases=None):
+        """Group the supplied release stream by effect without retaining its evidence."""
         calls = defaultdict(list)
-        for r in self.releases():
+        for r in self.releases() if releases is None else releases:
             if r["evidence"]:
                 calls[r["evidence"]["effect_id"]].append(r["source_row_ordinal"])
         for key, samples in self.updates.items():

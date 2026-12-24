@@ -180,16 +180,21 @@ class States:
                 self.charges.update(link, self.percentages[obs["first_row_ordinal"]])
             self.emit("links", dict(link, transfer=transfer, projectile=projectile))
 
-    def compare(self):
-        self._links()
-        for rec in self.custody.changes():
-            self.emit("custody", rec)
-        for rec in self.custody.unmatched():
-            self.emit("unmatched_haloes", rec)
+    def _releases(self):
         for rec in self.charges.releases():
             self.counts["release_evidence"] += rec["evidence"] is not None
             self.emit("releases", rec)
-        for rec in self.charges.series():
+            yield rec
+
+    def compare(self):
+        self._links()
+        matched = set()
+        for rec in self.custody.changes():
+            self.emit("custody", rec)
+            matched.update(rec["halo_rows"])
+        for rec in self.custody.unmatched(matched):
+            self.emit("unmatched_haloes", rec)
+        for rec in self.charges.series(self._releases()):
             self.emit("charges", rec)
         for rec in self.records.plants():
             self.counts["plant_events"] += rec["plant_event_ordinal"] is not None

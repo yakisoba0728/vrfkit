@@ -28,8 +28,8 @@ PROPERTIES = {CURRENT: (MACHINE, 2, 4056670932), AMOUNT: (AMMO, 2, 4065072363)}
 ORDER = itemgetter("physical_row_ordinal")
 
 
-def _prior(series, at):
-    i = bisect_left(series, ORDER(at), key=ORDER)
+def _prior(series, at, *, index=None):
+    i = bisect_left(series, ORDER(at), key=ORDER) if index is None else index
     if not i:
         return None
     prev = series[i - 1]
