@@ -5,6 +5,7 @@ cache holds only the small (flagged lines, checked count) results, never a sourc
 or an AST.
 """
 import ast
+from collections import deque
 from functools import cache
 from pathlib import Path
 
@@ -118,8 +119,13 @@ def _scan(source: str, filename: str) -> dict:
     owned: set[ast.Call] = set()
     calls: list[ast.Call] = []
 
-    for node in ast.walk(ast.parse(source, filename)):
-        if isinstance(node, ast.Import):
+    # Walking every file dominates these checks. Keep ast.walk's breadth-first
+    # order without constructing child iterators at each node.
+    todo = deque([ast.parse(source, filename)])
+    while todo:
+        node = todo.popleft()
+        node_type = type(node)
+        if node_type is ast.Import:
             for alias in node.names:
                 modules.add(alias.asname or alias.name.split(".")[0])
                 if alias.name == "subprocess":
@@ -129,7 +135,7 @@ def _scan(source: str, filename: str) -> dict:
                 else:
                     head = alias.name.split(".")[0]
                     imports[head] = head
-        elif isinstance(node, ast.ImportFrom):
+        elif node_type is ast.ImportFrom:
             if node.module and node.level == 0:
                 for alias in node.names:
                     imports[alias.asname or alias.name] = f"{node.module}.{alias.name}"
@@ -137,7 +143,7 @@ def _scan(source: str, filename: str) -> dict:
                 for alias in node.names:
                     if alias.name in SUBPROCESS_CALLS:
                         subprocess_functions.add(alias.asname or alias.name)
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
+        elif node_type is ast.With or node_type is ast.AsyncWith:
             handles: set[str] = set()
             for item in node.items:
                 owned.update(_eager_calls(item.context_expr))
@@ -149,8 +155,16 @@ def _scan(source: str, filename: str) -> dict:
             if handles:
                 for statement in node.body:
                     owned.update(n for n in _eager_calls(statement) if _references_handle(n, handles))
-        elif isinstance(node, ast.Call):
+        elif node_type is ast.Call:
             calls.append(node)
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, ast.AST):
+                todo.append(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        todo.append(item)
 
     flagged_text, checked_text = [], 0
     flagged_subprocess, checked_subprocess = [], 0
