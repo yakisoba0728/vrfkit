@@ -391,7 +391,7 @@ fn read_string(r: &mut BitReader<'_>) -> Result<String, FTextTreeError> {
     };
     text.ok_or_else(|| BitError::InvalidString { position: start }.into())
 }
-fn json_string(s: &mut String, value: &str) -> fmt::Result {
+pub(crate) fn json_string(s: &mut String, value: &str) -> fmt::Result {
     s.push('"');
     for c in value.chars() {
         match c {

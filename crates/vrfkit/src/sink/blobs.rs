@@ -8,25 +8,24 @@
 //! - **Struct blobs.** `RoundResults`, `TeamEconomy` and `RoundInfos`, opaque
 //!   to the overlay, have dedicated decoders in `vrf-decode`.
 
-use std::fmt::Write as _;
-
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 use vrf_decode::{
     ABILITY_CASTS_SCHEMA, ArrayDecodeStats, COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310,
     EffectArrayKind, FieldType, FlattenedField, GroupHashState, structs,
 };
-use vrf_schema::NetGuidCache;
+use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 use vrf_export::FieldValue;
 
-use super::intern::put;
+use super::intern::push_u32;
 use super::{ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
 
 /// The four typed columns a decoded value lands in. At most one is ever
 /// populated; `vrf_export`'s crate doc ("sparse value columns vs. Union") says
 /// why this is four nullable columns rather than a union.
 type DecodedColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
+type NestedMembers = Vec<(FlattenedField, DecodedColumns)>;
 
 /// What the replay declares at `handle`.
 fn declared_at<T: Copy>(slots: &[Option<T>], handle: u32) -> Option<T> {
@@ -72,12 +71,13 @@ type LeafRule = (
 /// corpus, not the values' meaning or units.
 #[rustfmt::skip]
 const LEAF_RULES: &[LeafRule] = {
-    use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UInt32, VectorDouble};
+    use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UInt32, UniqueNetIdRepl, VectorDouble};
     use EffectArrayKind::{Float as Floats, Object as Objects};
     use Leaf::{Effect, Field, Nested, WeaponTheme};
     use MeasuredArrayRoute::*;
     use Overlay::*;
     &[
+        (AllPlayersObfuscatedPlayerInformation, 48, Some("SubjectUniqueId"), Some(436_080_552), Field(UniqueNetIdRepl), NoneOrSame, &[408]),
         (AllPlayersObfuscatedPlayerInformation, 49, None, None, Field(Bool), SameType, &[]),
         (AllPlayersObfuscatedPlayerInformation, 50, None, None, Field(EnumByte), SameType, &[]),
         (TrackedRewards, 28, Some("RewardName"), Some(1_337_472_711), Field(FName), SameType, &[]),
@@ -265,7 +265,7 @@ fn decode_nested(
     route: MeasuredArrayRoute,
     container: &FlattenedField,
     names: &[Option<&str>],
-    checksums: &[Option<u32>],
+    group: Option<&NetFieldExportGroup>,
     group_path: &str,
     group_hash: GroupHashState,
     array: &mut ArrayDecodeStats,
@@ -293,7 +293,9 @@ fn decode_nested(
             Some(leaf.handle),
             None,
         );
-        let checksum = declared_at(checksums, leaf.handle);
+        let checksum = group
+            .and_then(|group| group.get_field(leaf.handle))
+            .map(|field| field.compatible_checksum);
         let rule = leaf_rule(
             NESTED_RULES,
             route,
@@ -333,14 +335,19 @@ const EFFECT_LOCATIONS_ELEMENT: (u32, u32) = (10, 157_437_919);
 
 /// Whether the replay declares `EffectLocations` as measured: both handles
 /// carry the one measured `EffectLocations_<n>_<GUID>` name at its checksums.
-fn effect_locations_declared(names: &[Option<&str>], checksums: &[Option<u32>]) -> bool {
+fn effect_locations_declared(names: &[Option<&str>], group: Option<&NetFieldExportGroup>) -> bool {
     let (array, element) = (EFFECT_LOCATIONS_ARRAY, EFFECT_LOCATIONS_ELEMENT);
+    let checksum = |handle| {
+        group
+            .and_then(|group| group.get_field(handle))
+            .map(|field| field.compatible_checksum)
+    };
     let name = declared_at(names, array.0);
     name == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.1)
         && declared_at(names, element.0) == name
-        && declared_at(checksums, array.0) == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.2)
+        && checksum(array.0) == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.2)
         && array.1 == ABILITY_EFFECT_LOCATIONS_ROUTE.2
-        && declared_at(checksums, element.0) == Some(element.1)
+        && checksum(element.0) == Some(element.1)
 }
 
 /// The `FVector` elements of one cast's `EffectLocations` container, all or
@@ -416,7 +423,9 @@ fn decode_effect_locations(
         );
         columns.3.as_ref()?;
         member.path.clear();
-        let _ = write!(&mut member.path, "[{index}]");
+        member.path.push('[');
+        push_u32(&mut member.path, index);
+        member.path.push(']');
         members.push((member, columns));
     }
     Some(members)
@@ -476,6 +485,20 @@ fn single_object_array_spec(route: MeasuredArrayRoute) -> Option<SingleObjectArr
             member_checksum: 2_423_962_200,
             layouts: &[(2, 3)],
         },
+        MeasuredArrayRoute::AttachChildren => SingleObjectArraySpec {
+            route,
+            name: "AttachChildren",
+            parent_checksum: 810_359_350,
+            member_checksum: 204_961_225,
+            layouts: &[(4, 5)],
+        },
+        MeasuredArrayRoute::AttachmentDataAssets => SingleObjectArraySpec {
+            route,
+            name: "AttachmentDataAssets",
+            parent_checksum: 1_096_870_928,
+            member_checksum: 412_140_949,
+            layouts: &[(18, 19), (19, 20)],
+        },
         _ => return None,
     };
     Some(spec)
@@ -494,18 +517,29 @@ fn single_object_array_bits(raw: &[u8], bit_count: u32, member_encoded: u32) -> 
     if capacity > vrf_decode::MAX_ELEMENTS {
         return None;
     }
-    let mut seen = std::collections::BTreeSet::new();
+    // Indices are 1..=capacity <= MAX_ELEMENTS, so a 4096-bit stack set
+    // replaces a heap hash table for every routed parent.
+    let mut seen = [0u64; 64];
+    let mut elements = 0u32;
     loop {
         let encoded_index = reader.read_int_packed().ok()?;
         if encoded_index == 0 {
-            if seen.is_empty() && reader.bits_remaining() == 8 {
+            if elements == 0 && reader.bits_remaining() == 8 {
                 return (reader.read_int_packed().ok()? == 0).then_some(bit_count - 8);
             }
             return reader.at_end().then_some(bit_count);
         }
-        if encoded_index > capacity || !seen.insert(encoded_index) {
+        if encoded_index > capacity {
             return None;
         }
+        let bit = encoded_index - 1;
+        let word = &mut seen[(bit / 64) as usize];
+        let mask = 1u64 << (bit % 64);
+        if *word & mask != 0 {
+            return None;
+        }
+        *word |= mask;
+        elements += 1;
         if reader.read_int_packed().ok()? != member_encoded {
             return None;
         }
@@ -608,6 +642,14 @@ fn measured_array_route(
         }
         ("/Script/ShooterGame.PlayspaceComponent", "AuthPlayspaces", Some(3_019_321_445)) => {
             MeasuredArrayRoute::PlayspaceAuthPlayspaces
+        }
+        (
+            "/Script/InputTooling.AimToolingPointsTargetComponent",
+            "AttachChildren",
+            Some(810_359_350),
+        ) => MeasuredArrayRoute::AttachChildren,
+        (_, "AttachmentDataAssets", Some(1_096_870_928)) => {
+            MeasuredArrayRoute::AttachmentDataAssets
         }
         (
             "/Script/ShooterGame.ShooterCharacterVisionComponent",
@@ -729,24 +771,23 @@ pub(super) enum StructBlob {
 }
 
 impl ExportSink<'_> {
-    /// The replay's declared name and checksum for every handle of
-    /// `group_path` (empty for an unknown group), borrowed from `cache` alone so
-    /// `&mut self.stats` stays free.
-    fn declared_handles<'g>(
+    /// The group and its declared names by handle (empty for an unknown group),
+    /// borrowed from `cache` alone so `&mut self.stats` stays free. Checksums
+    /// are read from the same group where a rule needs them, instead of a
+    /// second Vec per array parent.
+    fn declared_names<'g>(
         cache: &'g NetGuidCache,
         group_path: &str,
-    ) -> (Vec<Option<&'g str>>, Vec<Option<u32>>) {
+    ) -> (Option<&'g NetFieldExportGroup>, Vec<Option<&'g str>>) {
         let Some(group) = cache.get_group_by_path(group_path) else {
-            return Default::default();
+            return (None, Vec::new());
         };
-        group
+        let names = group
             .fields
             .iter()
-            .map(|slot| match slot {
-                Some(field) => (Some(field.name.as_str()), Some(field.compatible_checksum)),
-                None => (None, None),
-            })
-            .unzip()
+            .map(|slot| slot.as_ref().map(|field| field.name.as_str()))
+            .collect();
+        (Some(group), names)
     }
 
     /// The array a field is on this replay: its cached route, minus a measured
@@ -781,11 +822,12 @@ impl ExportSink<'_> {
                 return;
             }
         }
-        let (names, checksums) = Self::declared_handles(self.cache, &self.current_group_path);
+        let (group, names) = Self::declared_names(self.cache, &self.current_group_path);
         let route = match kind {
             ArrayKind::Measured(route) => Some(route),
             ArrayKind::Rounds | ArrayKind::AbilityCasts => None,
         };
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
         let flattened = match route {
             None => {
                 let schema = match kind {
@@ -794,13 +836,7 @@ impl ExportSink<'_> {
                     ArrayKind::AbilityCasts => &ABILITY_CASTS_SCHEMA,
                     ArrayKind::Measured(_) => unreachable!("measured route handled separately"),
                 };
-                vrf_decode::decode_struct_array(
-                    raw,
-                    bit_count,
-                    Some(schema),
-                    &names,
-                    &mut self.stats.array,
-                )
+                decoder.decode(raw, bit_count, Some(schema), &names, &mut self.stats.array)
             }
             Some(route) => {
                 let blinds = route == MeasuredArrayRoute::ActiveBlinds;
@@ -845,8 +881,7 @@ impl ExportSink<'_> {
                     return;
                 }
                 let mut walk = ArrayDecodeStats::default();
-                let flattened =
-                    vrf_decode::decode_struct_array_exact(raw, array_bits, &names, &mut walk);
+                let flattened = decoder.decode_exact(raw, array_bits, &names, &mut walk);
                 self.stats.array.merge_from(&walk);
                 if !walk.is_clean() {
                     return;
@@ -861,18 +896,19 @@ impl ExportSink<'_> {
         // none of the untyped array leaves measured.
         let effect_locations = kind == ArrayKind::AbilityCasts
             && self.admits(MeasuredArrayRoute::AbilityEffectLocations)
-            && effect_locations_declared(&names, &checksums);
+            && effect_locations_declared(&names, group);
         let group_path = &*self.current_group_path;
         let group_hash = self.current_group_hash;
-        let (array, leaf_errors, location_trailers) = (
-            &mut self.stats.array,
-            &mut self.stats.array_leaf_decode_errors,
-            &mut self.stats.ability_effect_locations_empty_trailers,
-        );
+        let mut leaves: SmallVec<[Option<Leaf>; 16]> = SmallVec::new();
+        let mut nested: SmallVec<[(usize, NestedMembers); 2]> = SmallVec::new();
         let mut resolved_cache: SmallVec<[(u32, Option<FieldType>); 16]> = SmallVec::new();
-        let leaves: Vec<_> = flattened
-            .iter()
-            .map(|f| {
+        {
+            let (array, leaf_errors, location_trailers) = (
+                &mut self.stats.array,
+                &mut self.stats.array_leaf_decode_errors,
+                &mut self.stats.ability_effect_locations_empty_trailers,
+            );
+            for (index, f) in flattened.iter().enumerate() {
                 let name = declared_at(&names, f.handle);
                 let resolved = match resolved_cache.iter().find(|(h, _)| *h == f.handle) {
                     Some((_, resolved)) => *resolved,
@@ -889,66 +925,91 @@ impl ExportSink<'_> {
                         resolved
                     }
                 };
-                let Some(route) = route else {
-                    let typed = resolved.filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip));
-                    let locations = (effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0)
-                        .then(|| {
-                            decode_effect_locations(
+                // Treat a placeholder Raw overlay entry for this measured
+                // leaf as no entry: the route's exact checksum and 408-bit
+                // width are the evidence.
+                let resolved = match route {
+                    Some(MeasuredArrayRoute::AllPlayersObfuscatedPlayerInformation)
+                        if f.handle == 48 =>
+                    {
+                        resolved.filter(|t| *t != FieldType::Raw)
+                    }
+                    _ => resolved,
+                };
+                let (leaf, nested_members) = match route {
+                    None => {
+                        let typed =
+                            resolved.filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip));
+                        let locations = (effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0)
+                            .then(|| {
+                                decode_effect_locations(
+                                    f,
+                                    &names,
+                                    array,
+                                    leaf_errors,
+                                    location_trailers,
+                                )
+                            })
+                            .flatten();
+                        (typed.map(Leaf::Field), locations)
+                    }
+                    Some(route) => {
+                        let checksum = group
+                            .and_then(|group| group.get_field(f.handle))
+                            .map(|field| field.compatible_checksum);
+                        let leaf = leaf_rule(
+                            LEAF_RULES,
+                            route,
+                            f.handle,
+                            f.bit_count,
+                            name,
+                            checksum,
+                            resolved,
+                        );
+                        let nested_members = if leaf == Some(Leaf::Nested) {
+                            decode_nested(
+                                route,
                                 f,
                                 &names,
+                                group,
+                                group_path,
+                                group_hash,
                                 array,
                                 leaf_errors,
-                                location_trailers,
                             )
-                        })
-                        .flatten();
-                    return (typed.map(Leaf::Field), locations);
+                        } else {
+                            None
+                        };
+                        (leaf, nested_members)
+                    }
                 };
-                let checksum = declared_at(&checksums, f.handle);
-                let leaf = leaf_rule(
-                    LEAF_RULES,
-                    route,
-                    f.handle,
-                    f.bit_count,
-                    name,
-                    checksum,
-                    resolved,
-                );
-                let nested = if leaf == Some(Leaf::Nested) {
-                    decode_nested(
-                        route,
-                        f,
-                        &names,
-                        &checksums,
-                        group_path,
-                        group_hash,
-                        array,
-                        leaf_errors,
-                    )
-                } else {
-                    None
-                };
-                (leaf, nested)
-            })
-            .collect();
+                leaves.push(leaf);
+                if let Some(members) = nested_members {
+                    nested.push((index, members));
+                }
+            }
+        }
         if route.is_some_and(|route| route.is_all_or_nothing())
-            && leaves.iter().any(|(leaf, _)| leaf.is_none())
+            && leaves.iter().any(|leaf| leaf.is_none())
         {
             self.stats.array_leaf_decode_errors += 1;
             return;
         }
 
         let rows_before = self.stats.fields_emitted;
-        for (f, (leaf, nested)) in flattened.iter().zip(leaves) {
-            let errors = &mut self.stats.array_leaf_decode_errors;
-            let columns = match leaf {
-                Some(leaf) => decode_leaf(leaf, &f.raw_bits, f.bit_count, errors),
-                // CombatReport-only: handle 3 is Int32 there and an FString in
-                // AbilityCastsThisRound.
-                None if kind == ArrayKind::Rounds => {
-                    decode_array_leaf(f.handle, &f.raw_bits, f.bit_count, errors)
+        let mut nested_iter = nested.into_iter().peekable();
+        for (index, (f, leaf)) in flattened.iter().zip(leaves).enumerate() {
+            let columns = {
+                let errors = &mut self.stats.array_leaf_decode_errors;
+                match leaf {
+                    Some(leaf) => decode_leaf(leaf, &f.raw_bits, f.bit_count, errors),
+                    // CombatReport-only: handle 3 is Int32 there and an FString in
+                    // AbilityCastsThisRound.
+                    None if kind == ArrayKind::Rounds => {
+                        decode_array_leaf(f.handle, &f.raw_bits, f.bit_count, errors)
+                    }
+                    None => (None, None, None, None),
                 }
-                None => (None, None, None, None),
             };
             // `f.path` carries its own leading separator: "Rounds[0].RoundNumber".
             self.push_child(
@@ -958,15 +1019,22 @@ impl ExportSink<'_> {
                 &f.raw_bits,
                 columns,
             );
-            for (member, columns) in nested.into_iter().flatten() {
-                let (handle, bits) = (member.handle, member.bit_count);
-                let name: [&str; 3] = [parent, &f.path, &member.path];
-                self.push_child(handle, &name, bits, &member.raw_bits, columns);
-                if kind == ArrayKind::AbilityCasts {
-                    self.stats.route_children_ability_effect_locations += 1;
+            if nested_iter
+                .peek()
+                .is_some_and(|(nested_index, _)| *nested_index == index)
+            {
+                let (_, members) = nested_iter.next().expect("peeked nested members");
+                for (member, columns) in members {
+                    let (handle, bits) = (member.handle, member.bit_count);
+                    let name: [&str; 3] = [parent, &f.path, &member.path];
+                    self.push_child(handle, &name, bits, &member.raw_bits, columns);
+                    if kind == ArrayKind::AbilityCasts {
+                        self.stats.route_children_ability_effect_locations += 1;
+                    }
                 }
             }
         }
+        self.channel_state.recycle_fields(decoder);
         if let Some(route) = route {
             *self.stats.route_children(route) += self.stats.fields_emitted - rows_before;
         }
@@ -988,7 +1056,7 @@ impl ExportSink<'_> {
         bit_count: u32,
         spec: SingleObjectArraySpec,
     ) {
-        let (names, checksums) = Self::declared_handles(self.cache, &self.current_group_path);
+        let (group, names) = Self::declared_names(self.cache, &self.current_group_path);
         let Some((parent, member)) = spec
             .layouts
             .iter()
@@ -998,11 +1066,14 @@ impl ExportSink<'_> {
             self.note_single_object_array_refusal(spec.route);
             return;
         };
-        if declared_at(&names, parent) != Some(spec.name)
-            || declared_at(&checksums, parent) != Some(spec.parent_checksum)
-            || declared_at(&names, member) != Some(spec.name)
-            || declared_at(&checksums, member) != Some(spec.member_checksum)
-        {
+        let matches = |handle: u32, checksum: u32| {
+            group
+                .and_then(|group| group.get_field(handle))
+                .is_some_and(|field| {
+                    field.name.as_str() == spec.name && field.compatible_checksum == checksum
+                })
+        };
+        if !matches(parent, spec.parent_checksum) || !matches(member, spec.member_checksum) {
             self.note_single_object_array_refusal(spec.route);
             return;
         }
@@ -1011,23 +1082,24 @@ impl ExportSink<'_> {
             return;
         };
         let mut walk = ArrayDecodeStats::default();
-        let flattened = vrf_decode::decode_struct_array_exact(raw, array_bits, &names, &mut walk);
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let flattened = decoder.decode_exact(raw, array_bits, &names, &mut walk);
         self.stats.array.merge_from(&walk);
         if !walk.is_clean() {
             return;
         }
-        let mut decoded = Vec::with_capacity(flattened.len());
-        for field in &flattened {
+        let mut decoded: SmallVec<[i64; 16]> = SmallVec::with_capacity(flattened.len());
+        for field in flattened {
             let columns = decode_leaf_with_stats(
                 FieldType::ObjectNetGuid,
                 &field.raw_bits,
                 field.bit_count,
                 &mut self.stats.array_leaf_decode_errors,
             );
-            if columns.0.is_none() {
+            let Some(value) = columns.0 else {
                 return;
-            }
-            decoded.push(columns);
+            };
+            decoded.push(value);
         }
         match spec.route {
             MeasuredArrayRoute::FocusProjectiles => {
@@ -1040,18 +1112,26 @@ impl ExportSink<'_> {
                 self.stats.playspace_auth_playspaces_empty_trailers +=
                     u64::from(array_bits != bit_count);
             }
+            MeasuredArrayRoute::AttachChildren => {
+                self.stats.attach_children_empty_trailers += u64::from(array_bits != bit_count);
+            }
+            MeasuredArrayRoute::AttachmentDataAssets => {
+                self.stats.attachment_data_assets_empty_trailers +=
+                    u64::from(array_bits != bit_count);
+            }
             _ => unreachable!("not a single-object array route"),
         }
         *self.stats.route_children(spec.route) += flattened.len() as u64;
-        for (field, columns) in flattened.iter().zip(decoded) {
+        for (field, value) in flattened.iter().zip(decoded) {
             self.push_child(
                 field.handle,
                 &[spec.name, &field.path],
                 field.bit_count,
                 &field.raw_bits,
-                columns,
+                (Some(value), None, None, None),
             );
         }
+        self.channel_state.recycle_fields(decoder);
     }
 
     fn note_single_object_array_refusal(&mut self, route: MeasuredArrayRoute) {
@@ -1064,6 +1144,12 @@ impl ExportSink<'_> {
             }
             MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
                 self.stats.playspace_auth_playspaces_declaration_refusals += 1;
+            }
+            MeasuredArrayRoute::AttachChildren => {
+                self.stats.attach_children_declaration_refusals += 1;
+            }
+            MeasuredArrayRoute::AttachmentDataAssets => {
+                self.stats.attachment_data_assets_declaration_refusals += 1;
             }
             _ => unreachable!("not a single-object array route"),
         }
@@ -1107,7 +1193,11 @@ impl ExportSink<'_> {
             vrf_decode::decode_object_ref_array_with_stats(raw, bit_count, &mut self.stats.array);
         for (index, guid) in &guids {
             self.emit_struct_sub_field(
-                |out| put(out, format_args!("MultiContents[{index}]")),
+                |out| {
+                    out.push_str("MultiContents[");
+                    push_u32(out, *index);
+                    out.push(']');
+                },
                 Some(i64::from(*guid)),
                 None,
             );
@@ -1235,7 +1325,13 @@ impl ExportSink<'_> {
         for (member, value_i64, value_str) in members {
             if value_i64.is_some() || value_str.is_some() {
                 self.emit_struct_sub_field(
-                    |out| put(out, format_args!("{name}[{index}].{member}")),
+                    |out| {
+                        out.push_str(name);
+                        out.push('[');
+                        push_u32(out, index);
+                        out.push_str("].");
+                        out.push_str(member);
+                    },
                     value_i64,
                     value_str,
                 );
@@ -1251,10 +1347,13 @@ impl ExportSink<'_> {
             let ti = team.index;
             let row = |member: &'static str| {
                 move |out: &mut String| {
-                    put(
-                        out,
-                        format_args!("{name}[{index}].TeamResults[{ti}].{member}"),
-                    )
+                    out.push_str(name);
+                    out.push('[');
+                    push_u32(out, index);
+                    out.push_str("].TeamResults[");
+                    push_u32(out, ti);
+                    out.push_str("].");
+                    out.push_str(member);
                 }
             };
             if let Some(value) = team.team_name {
@@ -1296,7 +1395,7 @@ impl ExportSink<'_> {
         };
         // The decoded elements own their strings, so once `decode` returns
         // nothing borrows `self.cache` and a failure can be recorded.
-        let (names, _) = Self::declared_handles(self.cache, &self.current_group_path);
+        let (_, names) = Self::declared_names(self.cache, &self.current_group_path);
         match decode(&mut reader, &names) {
             Ok(results) => Some(results),
             Err(err) => {
@@ -1543,6 +1642,8 @@ mod tests {
             "FocusProjectiles" => 45,
             "Actors" => 1,
             "AuthPlayspaces" => 2,
+            "AttachChildren" => 4,
+            "AttachmentDataAssets" => 19,
             _ => 0,
         };
         export_array_at(parent_handle, identity, leaves, bits, branch)
@@ -1960,6 +2061,178 @@ mod tests {
             assert_eq!(stats.route_children_actor_list_actors, 0, "{raw:?}");
             assert_eq!(stats.array.errors, 1, "{raw:?}");
             assert_eq!(stats.actor_list_actors_empty_trailers, 0, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn attach_children_and_attachment_data_assets_routes_emit_single_object_children() {
+        let mut reference = Vec::new();
+        reference.int_packed(5);
+        const ATTACH: (&str, &str, u32) = (
+            "/Script/InputTooling.AimToolingPointsTargetComponent",
+            "AttachChildren",
+            810_359_350,
+        );
+        const ATTACH_MEMBER: (u32, &str, u32) = (5, "AttachChildren", 204_961_225);
+        const ASSETS: (&str, &str, u32) = (
+            "/Script/ShooterGame.EquippableComponent",
+            "AttachmentDataAssets",
+            1_096_870_928,
+        );
+        const ASSETS_MEMBER_20: (u32, &str, u32) = (20, "AttachmentDataAssets", 412_140_949);
+        const ASSETS_MEMBER_19: (u32, &str, u32) = (19, "AttachmentDataAssets", 412_140_949);
+
+        // AttachChildren: 13.05 layout 4/5, typed child at handle 5.
+        let (records, stats) = export_array(
+            ATTACH,
+            &[ATTACH_MEMBER],
+            &one_leaf(5, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 5);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AttachChildren[0].AttachChildren")
+        );
+        assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+        assert_eq!(stats.route_children_attach_children, 1);
+        assert_eq!(stats.attach_children_declaration_refusals, 0);
+        assert_eq!(stats.route_children_attachment_data_assets, 0);
+
+        // AttachmentDataAssets: both measured layouts, 19/20 and 18/19.
+        let (records, stats) = export_array(
+            ASSETS,
+            &[ASSETS_MEMBER_20],
+            &one_leaf(20, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 20);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AttachmentDataAssets[0].AttachmentDataAssets")
+        );
+        assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+        assert_eq!(stats.route_children_attachment_data_assets, 1);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+        let (records, stats) = export_array_at(
+            18,
+            ASSETS,
+            &[ASSETS_MEMBER_19],
+            &one_leaf(19, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(stats.route_children_attachment_data_assets, 1);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+
+        // Empty deltas spare and count exactly one final zero byte.
+        let (records, stats) = export_array(
+            ATTACH,
+            &[ATTACH_MEMBER],
+            &unpack(&[2, 0, 0]),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.attach_children_empty_trailers, 1);
+        assert!(stats.array.is_clean());
+        let (records, stats) = export_array(
+            ASSETS,
+            &[ASSETS_MEMBER_20],
+            &unpack(&[2, 0, 0]),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.attachment_data_assets_empty_trailers, 1);
+        assert!(stats.array.is_clean());
+
+        // A mismatched declaration refuses the route and keeps the raw parent.
+        let (records, stats) = export_array(
+            ATTACH,
+            &[(5, "AttachChildren", 204_961_224)],
+            &one_leaf(5, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_attach_children, 0);
+        assert_eq!(stats.attach_children_declaration_refusals, 1);
+        assert!(stats.array.is_clean());
+        let (records, stats) = export_array(
+            ASSETS,
+            &[(20, "WrongName", 412_140_949)],
+            &one_leaf(20, &reference),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.route_children_attachment_data_assets, 0);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 1);
+        assert!(stats.array.is_clean());
+
+        // Non-admitting branch: raw parent, no child, no refusal.
+        for (identity, member) in [(ATTACH, ATTACH_MEMBER), (ASSETS, ASSETS_MEMBER_20)] {
+            let (records, stats) = export_array(
+                identity,
+                &[member],
+                &one_leaf(member.0, &reference),
+                Some("++Ares-Core+release-12.10"),
+            );
+            assert_eq!(records.fields.len(), 1, "{identity:?}");
+            assert_eq!(stats.route_children_attach_children, 0);
+            assert_eq!(stats.route_children_attachment_data_assets, 0);
+            assert_eq!(stats.attach_children_declaration_refusals, 0);
+            assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+        }
+    }
+
+    #[test]
+    fn subject_unique_id_route_types_exact_identity_and_width() {
+        let mut subject = Vec::new();
+        subject.u8(248);
+        subject.fstring("Riot");
+        subject.fstring("12345678-1234-1234-1234-123456789abc");
+        assert_eq!(subject.len(), 408);
+        let want = r#"{"prefix":248,"type":"Riot","id":"12345678-1234-1234-1234-123456789abc"}"#;
+
+        let (records, stats) = export_array(
+            (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
+            &[(48, "SubjectUniqueId", 436_080_552)],
+            &one_leaf(48, &subject),
+            Some(MEASURED_BUILD),
+        );
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(records.fields[0].handle, 48);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("AllPlayersObfuscatedPlayerInformation[0].SubjectUniqueId")
+        );
+        assert_eq!(values(&records.fields[0]), (None, None, None, Some(want)));
+        assert_eq!(stats.route_children_player_information, 1);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+
+        // Wrong checksum, name or width leaves the child untyped but raw.
+        for (member, payload) in [
+            ((48, "SubjectUniqueId", 436_080_551), one_leaf(48, &subject)),
+            ((48, "Other", 436_080_552), one_leaf(48, &subject)),
+            (
+                (48, "SubjectUniqueId", 436_080_552),
+                one_leaf(48, &subject[..407]),
+            ),
+        ] {
+            let (records, stats) = export_array(
+                (OWNER, OWNER_PARENT, OWNER_CHECKSUM),
+                &[member],
+                &payload,
+                Some(MEASURED_BUILD),
+            );
+            assert_eq!(records.fields.len(), 2, "{member:?}");
+            assert_eq!(
+                values(&records.fields[0]),
+                (None, None, None, None),
+                "{member:?}"
+            );
+            assert_eq!(stats.route_children_player_information, 1, "{member:?}");
+            assert_eq!(stats.array_leaf_decode_errors, 0, "{member:?}");
         }
     }
 
@@ -3060,6 +3333,24 @@ mod tests {
                 (3, "AuthPlayspaces", 2_423_962_200),
                 one_leaf(3, &reference),
             ),
+            MeasuredArrayRoute::AttachChildren => (
+                (
+                    "/Script/InputTooling.AimToolingPointsTargetComponent",
+                    "AttachChildren",
+                    810_359_350,
+                ),
+                (5, "AttachChildren", 204_961_225),
+                one_leaf(5, &reference),
+            ),
+            MeasuredArrayRoute::AttachmentDataAssets => (
+                (
+                    "/Script/ShooterGame.EquippableComponent",
+                    "AttachmentDataAssets",
+                    1_096_870_928,
+                ),
+                (20, "AttachmentDataAssets", 412_140_949),
+                one_leaf(20, &reference),
+            ),
             MeasuredArrayRoute::VisibleCharacterOverrides => {
                 (VISIBLE.0, VISIBLE.1, one_leaf(VISIBLE.1.0, &wide))
             }
@@ -3136,6 +3427,8 @@ mod tests {
                     stats.route_children_ability_effect_locations,
                     stats.route_children_actor_list_actors,
                     stats.route_children_playspace_auth_playspaces,
+                    stats.route_children_attach_children,
+                    stats.route_children_attachment_data_assets,
                 ];
                 let want = MeasuredArrayRoute::ALL
                     .map(|r| u64::from(r == route && admitted.admits(route)));
@@ -3162,9 +3455,9 @@ mod tests {
                 }
             }
         }
-        // Not vacuous: each of the thirteen flattened routes expanded on some
+        // Not vacuous: each of the fifteen flattened routes expanded on some
         // branch, and the run with no branch kept every one of them raw.
-        assert_eq!(expanded.len(), 13, "{expanded:?}");
+        assert_eq!(expanded.len(), 15, "{expanded:?}");
     }
 
     /// Every flattened route keeps only its raw parent when the group, parent

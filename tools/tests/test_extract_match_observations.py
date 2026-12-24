@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, read_parquet
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_match_observations as observations
 
 
@@ -493,6 +493,46 @@ class MatchObservationTests(TempDirTestCase):
 
         self.assertEqual(result["money_decreases_in_team_switch_window"], [])
         self.assertIn(199, [row["time_ms"] for row in result["money_decreases"]])
+
+    def test_a_non_finite_defuse_progress_is_an_unknown_boundary_and_counted(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (45, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C",
+             "DefuseProgress", None, float("nan")),
+            (55, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C",
+             "DefuseProgress", None, 1.0),
+        ])
+        result = observations.build(root)
+
+        self.assertEqual(result["nonfinite_value_counts"], {"defuse_progress": 1})
+        self.assertEqual([row["time_ms"] for row in result["defuse_progress_transitions"]],
+                         [60])
+        self.assertEqual(result["defuse_progress_transitions"][0]["delta_seconds"], -1.0)
+
+    def test_conflicting_owner_values_in_one_packet_are_counted(self):
+        root = self.tmp()
+        write_export(root)
+        append_field_rows(root, [
+            (69, 2, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 43, None),
+            (69, 1, 600, 0, "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
+             "Owner", 43, None),
+        ])
+        result = observations.build(root)
+
+        counts = result["ambiguous_same_packet_counts"]
+        self.assertEqual((counts["owner_info"], counts["player_owner"]), (1, 1))
+
+    def test_summary_prints_every_list_and_ambiguous_counter_even_at_zero(self):
+        root = self.tmp()
+        write_export(root)
+        out = root / "observations.json"
+        code, stdout, _ = run_cli(observations.main, "--export", root, "--out", out)
+        self.assertEqual(code, 0)
+        self.assertIn("  reload_magazine_increases: 0", stdout)
+        self.assertIn("  ambiguous same-packet owner_info: 0", stdout)
+        self.assertIn("  ambiguous same-packet purchased_item: 0", stdout)
+        self.assertIn("  non-finite defuse_progress: 0", stdout)
 
 
 class StableRowsTests(unittest.TestCase):

@@ -13,12 +13,70 @@ use crate::overlay::{
 use crate::scoped_types::SCOPED_TYPES;
 use crate::types::{RotatorQuantization, VectorQuantization};
 use crate::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};
-use vrf_testkit::{BitWrite, BitWriter};
+use vrf_bitio::BitReader;
+use vrf_testkit::{BitWrite, BitWriter, unpack};
 
 /// The table production resolves through: every entry and the explicit-handle
 /// fallback. One static, so its hash index is built once for the suite.
 pub(super) static TABLE: OverlayTable =
     OverlayTable::with_handles(&OVERLAY_TABLE, &OVERLAY_HANDLE_TABLE);
+
+/// Compare a copied field with a view starting at each bit offset. A
+/// shorter view models copy_raw_bits declining a width the reader lacks.
+fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, available: u32) {
+    let resolved = crate::resolve_overlay(
+        table,
+        "/test",
+        group_hash_state("/test"),
+        Some(name),
+        77,
+        None,
+    );
+    let mut expected = OverlayStats::default();
+    crate::apply_overlay_resolved(
+        resolved,
+        "/test",
+        Some(name),
+        (available >= bits).then_some(data),
+        bits,
+        &mut expected,
+    );
+    for start in 0..8 {
+        let (raw, len) = BitWriter::new()
+            .repeat(true, start)
+            .extend_bits(&unpack(data)[..available as usize])
+            .finish();
+        let mut reader = BitReader::with_bit_len(&raw, u64::from(len)).unwrap();
+        reader.skip_bits(start as u64).unwrap();
+        let mut actual = OverlayStats::default();
+        crate::validate_overlay_resolved(resolved, "/test", Some(name), reader, bits, &mut actual);
+        assert_eq!(actual, expected, "{name}, {start} + {bits} of {available}");
+    }
+}
+
+#[test]
+fn borrowed_overlay_respects_field_boundaries_and_zero_bit_enums() {
+    const ENTRIES: &[OverlayEntry] = &[
+        entry("Enum", FieldType::EnumRemainingBits),
+        entry("Position", FieldType::VectorFloat),
+        entry("Raw", FieldType::Raw),
+    ];
+    let table = OverlayTable::new(ENTRIES);
+    let (raw, len) = BitWriter::new()
+        .f32(-1.0)
+        .f32(0.0)
+        .f32(17.5)
+        .u8(255)
+        .finish();
+    for bits in [0, 1, 95, 96, 97] {
+        assert_in_place(&table, "Position", &raw, bits, len);
+    }
+    assert_in_place(&table, "Position", &raw, 96, 95);
+    assert_in_place(&table, "Enum", &[], 0, 0);
+    assert_in_place(&table, "Enum", &raw, 1, 0);
+    assert_in_place(&table, "Raw", &raw, 8, len);
+    assert_in_place(&table, "Unknown", &raw, 8, len);
+}
 
 /// The table entry for `(group, field)`, reported at the caller's line.
 #[track_caller]
@@ -896,6 +954,7 @@ fn the_error_report_names_the_cause_of_each_failure() {
             .expect_err(&format!("{field}: the fixture must not decode"));
         assert_eq!(variant_of(&err), *variant, "{field}: {err:?}");
 
+        assert_in_place(&table, field, data, *bits, *bits);
         let (result, stats) = run(&table, "/test", Some(field), None, None, Some(data), *bits);
         let columns = result.map(OverlayResult::into_columns);
         assert_eq!(

@@ -124,12 +124,20 @@ fn parse_rep_layout_impl<S: FieldSink + ?Sized>(
             // The handle and length bits die with an overrunning record, so an
             // abandon is charged from here, not from `bits_remaining`.
             let record_start = reader.position();
-            if let Some(ctx) = ctx.as_deref_mut() {
+            let header = if let Some(ctx) = ctx.as_deref_mut() {
+                // Diagnostics need a successfully read handle even if only
+                // the length is malformed. Record the two reads separately.
                 ctx.record_offset = record_start;
                 ctx.last_handle = None;
-            }
-            let encoded_handle = reader.read_int_packed()?;
-            if encoded_handle == 0 {
+                ctx.last_handle = reader.read_int_packed()?.checked_sub(1);
+                match ctx.last_handle {
+                    Some(handle) => Some((handle, reader.read_int_packed()?)),
+                    None => None,
+                }
+            } else {
+                reader.read_packed_field_header()?
+            };
+            let Some((handle, payload_bits)) = header else {
                 // `FObjectReplicator::ReceivedBunch` may place a ClassNetCache
                 // stream after the RepLayout terminator in this same window.
                 let leftover = reader.bits_remaining();
@@ -140,22 +148,14 @@ fn parse_rep_layout_impl<S: FieldSink + ?Sized>(
                     }
                 }
                 break;
-            }
+            };
 
-            let handle = encoded_handle - 1;
-            if let Some(ctx) = ctx.as_deref_mut() {
-                ctx.last_handle = Some(handle);
-            }
             // A zero-bit payload is a valid empty field and needs no special
             // case: `sub_reader(0)` is an empty window that cannot overrun.
-            let payload_bits = reader.read_int_packed()?;
-
-            if payload_bits as u64 > reader.bits_remaining() {
+            let Ok(sub) = reader.sub_reader(payload_bits as u64) else {
                 remainder = RepLayoutRemainder::Malformed(abandon(reader, record_start));
                 break;
-            }
-
-            let sub = reader.sub_reader(payload_bits as u64)?;
+            };
             sink.on_field(handle, payload_bits, sub);
             *field_count += 1;
         }
@@ -220,12 +220,10 @@ pub(crate) fn parse_class_net_cache_content_block<S: FieldSink + ?Sized>(
                 break;
             }
             let payload_bits = reader.read_int_packed()?;
-            if payload_bits as u64 > reader.bits_remaining() {
+            let Ok(sub) = reader.sub_reader(payload_bits as u64) else {
                 abandoned_bits = abandon(reader, record_start);
                 break;
-            }
-
-            let sub = reader.sub_reader(payload_bits as u64)?;
+            };
             sink.on_rpc(handle, payload_bits, sub);
             *rpc_count += 1;
         }
@@ -275,6 +273,35 @@ mod tests {
             Some(count) => parse_class_net_cache(&mut reader, count, &mut sink),
         };
         (result, sink)
+    }
+
+    #[test]
+    fn diagnostic_and_ordinary_headers_agree_at_every_cut() {
+        let mut bits = vec![false];
+        bits.int_packed(1).int_packed(0);
+        let start = bits.len() as u64;
+        bits.int_packed(19).int_packed(137).repeat(true, 137);
+        bits.int_packed(257).int_packed(3).repeat(true, 3);
+        bits.int_packed(0).repeat(false, 9);
+        let data = pack(&bits);
+        for cut in 0..=bits.len() as u64 {
+            let mut normal = BitReader::with_bit_len(&data, cut).unwrap();
+            let mut diagnostic = normal.clone();
+            let mut first = RecordingSink::default();
+            let mut second = RecordingSink::default();
+            let mut context = WalkContext::default();
+            assert_eq!(
+                parse_rep_layout_content_block(&mut normal, &mut first, None),
+                parse_rep_layout_content_block(&mut diagnostic, &mut second, Some(&mut context)),
+                "cut at {cut}"
+            );
+            assert_eq!(first.fields, second.fields);
+            assert_eq!(normal.position(), diagnostic.position());
+            if (start..start + 24).contains(&cut) {
+                assert_eq!(context.record_offset, start);
+                assert_eq!(context.last_handle, (cut >= start + 8).then_some(18));
+            }
+        }
     }
 
     #[test]

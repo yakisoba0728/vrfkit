@@ -134,6 +134,7 @@ type BucketKey = (FieldType, u32, DecodeErrorKind);
 /// failures that would open another are tallied in [`Self::overflow_errors`],
 /// so [`Self::total_errors`] stays exact.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct OverlayErrorReport {
     /// Group path, then field name, then bucket key; value: occurrence count.
     /// Nested so an existing bucket is found from borrowed `&str`s without
@@ -270,6 +271,7 @@ impl OverlayErrorReport {
 
 /// Statistics from an overlay pass.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct OverlayStats {
     /// Fields where the type was known and decoding succeeded.
     pub decoded_ok: u64,

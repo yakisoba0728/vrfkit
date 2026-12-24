@@ -378,11 +378,11 @@ member and handle.
 #### Reading the `Typed` ratio
 
 ```
-  Typed:            84.4% (properties + RPC parameters)
+  Typed:            85.3% (properties + RPC parameters)
 ```
 
 That figure is `02d4d478`'s, `overlay_decoded_ok / overlay_rows_offered` =
-834,439 / 988,995 (`tools/baselines/export_02d4d478.json`); it moves as overlay
+843,283 / 988,995 (`tools/baselines/export_02d4d478.json`); it moves as overlay
 entries are added, so re-measure before quoting it. The denominator is **every
 row offered** to the overlay, replicated properties and RPC parameters alike,
 two populations with very different coverage (the descriptor set grew up
@@ -398,16 +398,16 @@ Measured on `02d4d478` (48,215,213 bytes):
 
 | File | Rows | Bytes | Notes |
 |---|---|---|---|
-| `fields.parquet` | 1,298,852 | 12,735,971 | |
+| `fields.parquet` | 1,299,168 | 12,747,377 | |
 | `movement.parquet` | 1,844,147 | 19,984,802 | |
 | `actors.parquet` | 3,827 | 76,830 | |
 | `net_guids.parquet` | 16,167 | 114,423 | |
 | `events.parquet` | 195 | 12,455 | |
 | `partials.parquet` | 0 | 2,505 | main-only; with checkpoints: 0 rows, 2,505 bytes |
-| `checkpoint_fields.parquet` | 353,255 | 1,240,643 | requires `--checkpoints` |
+| `checkpoint_fields.parquet` | 353,300 | 1,251,457 | requires `--checkpoints` |
 | `checkpoint_actors.parquet` | 3,014 | 25,848 | requires `--checkpoints` |
 | `checkpoint_net_guids.parquet` | 74,270 | 175,916 | requires `--checkpoints` |
-| `checkpoint_blocks.parquet` | 22,247 | 112,788 | requires `--checkpoints` |
+| `checkpoint_blocks.parquet` | 22,247 | 112,798 | requires `--checkpoints` |
 | `checkpoint_guid_entries.parquet` | 74,270 | 219,662 | requires `--checkpoints` |
 | `checkpoint_export_groups.parquet` | 8,307 | 16,481 | requires `--checkpoints` |
 | `checkpoint_export_fields.parquet` | 49,314 | 106,370 | requires `--checkpoints` |
@@ -794,7 +794,7 @@ metadata` ([`CONTRIBUTING.md`](../CONTRIBUTING.md#before-you-open-a-pr)).
 ### Generators
 
 **Never hand-edit the output.** The overlay table `crates/vrf-decode/src/table.rs`
-(1,143 + 96 handles) and `equippable_table.py` are not generated: they are
+(1,234 + 96 handles) and `equippable_table.py` are not generated: they are
 maintained in the repository.
 
 | Script | Produces |
@@ -809,13 +809,13 @@ applying would change `table.rs` at all (a type, a missing entry, the order or
 the declared length) and prints the difference. CI runs the `--check` line.
 
 ```bash
-python tools/apply_type_corrections.py           # apply (246 corrections)
+python tools/apply_type_corrections.py           # apply (346 corrections)
 python tools/apply_type_corrections.py --check   # fail unless applying changes nothing
 ```
 
-Those 246 corrections are the live expectation set the script re-verifies.
+Those 346 corrections are the live expectation set the script re-verifies.
 `ADDITIONS` pins types nothing else declares:
-currently 169 of them, each on complete wire evidence (one width on every row
+currently 269 of them, each on complete wire evidence (one width on every row
 and a value distribution a wrong type cannot produce) or a checksum or
 sibling that fixes the type, recorded at its entry under the bar stated above
 the list. `check_docs.py` checks both figures.
@@ -1095,8 +1095,9 @@ actor identities, related commands and panel state.
 
 | Script | What it does |
 |---|---|
-| `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Streams `fields.parquet` in batches without the unused `compatible_checksum` column and keeps `raw_bits` only on rows a blob can be built from (peak RSS 1,325 -> 473 MB on a 61 MB 13.11 export) |
+| `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Checks packet order from the sort keys, then processes complete packets in windows. Shuffled inputs use one window so later rows can still join earlier groups. Only rows that can supply a blob retain `raw_bits`. |
 | `equippable_table.py` | Weapon class path -> display name and category, maintained in the repository (`CompactPistol_C` stays "Compact Pistol", though the 13.06 game calls it "Bandit") |
+| `arrow_json.py` | Internal JSON number formatting shared by the bundle and JSONL writers. Float32 values are grouped by their bit patterns so positive and negative zero remain distinct. |
 | `export_jsonl.py` | Streams a selected main/checkpoint Parquet table to atomic, schema-described JSONL: exact integers, raw bytes as hex, explicit nulls, projected columns, bounded row batches. See [JSONL](JSONL.md) |
 
 #### What the bundle manifest carries
@@ -1160,6 +1161,7 @@ python tools/extract_rounds.py --export <export-directory> --out rounds.parquet
 python tools/extract_economy.py --export <export-directory> --out economy.json
 python tools/extract_ability_stats.py --export <export-directory> --out ability_stats.json
 python tools/extract_player_profiles.py --export <export-directory> --out player_profiles.json
+python tools/extract_unique_ids.py --export <export-directory> --out unique_ids.json
 python tools/extract_gunfight_state.py --export <export-directory> --out gunfight_state.json
 python tools/extract_spike_interactions.py --export <export-directory> --out spike_interactions.json
 python tools/extract_map_targeting.py --export <export-directory> --out map_targeting.json [--recover-unresolved]
@@ -1182,11 +1184,19 @@ python tools/minimap.py --export <export-directory> --maps maps.json
 
 **JSON observation documents.**
 
+The section observations, section timeline, healing, player effects and
+`extract_input_events.py --include-events` commands stage large JSON arrays as
+they go. Each array spills beyond 1 MiB to Python's temporary directory.
+Allow room there for the encoded arrays as well as room beside the destination
+for the complete new file. An extraction or write error leaves the old file in
+place. Calls to the Python library functions still return lists in memory.
+
 | Script | What it retains |
 |---|---|
 | `extract_economy.py` (new) | `economy.json`: one snapshot per player and round from the `RoundInfos` windows of `OwnerExclusivePlayerInfo` (read from the exporter's child rows and independently from the raw window; they must agree or the run exits 1) joined to the player's money, plus the purchase log of every `PurchasedItemComponent` actor with buyer, item and transaction source. A member not on the wire is null. Streams `fields.parquet` in batches |
 | `extract_ability_stats.py` (new) | `ability_stats.json`: Riot's per-cast utility table (`AbilityCastsThisRound` of `Comp_AbilityStatisticsReplicator_C`): player, slot, round, cast time and location, effects with statistic, value and affected targets, and effect locations (from typed `EffectLocations` child rows when present, cross-checked against the raw window; the spared empty-delta trailer is decoded as an empty update and counted). Replays the array's delta writes per component and cuts nested arrays to their declared lengths; a build without the component yields no casts and says so |
 | `extract_player_profiles.py` (new) | `player_profiles.json`: per player the manifest loadout (opaque asset ids), competitive tier, crosshair profile, ultimate points and activations, ping, spectated players and callout regions, every force-module apply/remove (module and source named through `net_guids`), and the server frame-time distribution (`ServerFrameTimeMs`: min/median/p99/max). Null where a build does not replicate a member |
+| `extract_unique_ids.py` (new) | `unique_ids.json`: the decoded `FUniqueNetIdRepl` evidence of `UniqueId` and `*SubjectUniqueId` rows from main `fields.parquet` and optional `checkpoint_fields.parquet`, streamed in batches. Each raw window must be exactly 408 bits: one u8 prefix byte and two FStrings (UTF-8 or UTF-16-LE, null-terminated, exact consumption). Malformed windows are counted by reason (wrong width, invalid raw window, truncated, missing terminator, residual bits, bad UTF-8) and never decoded. Typed `value_str` compact JSON (`{"prefix":248,"type":"Riot","id":"<uuid>"}`) is parsed and compared, with malformed JSON counted rather than fatal; decoded ids are compared with `manifest.players.subject` (matched/unmatched rows, distinct ids, duplicate subject/id counts). Tallies prefix bytes, type strings, group paths, field names and main/checkpoint rows; prints every counter including zeros. Ids are identity evidence only, never a player name or team; a readable export exits 0 and unusable input exits 1 |
 | `extract_gunfight_state.py` (new) | `gunfight_state.json`: per-weapon magazine and reserve ammo changes (`AmmoComponent` `AuthResourceAmount`, component named through `net_guids`: `MagazineAmmo`, `ReserveAmmo`), `ZoomMultiplierComponent` writes (`TargetFov`, `TargetZoomLevel`, `TotalTransitionTimeDuration`, plus `TransitionState` and `CooldownOption` as raw integers with no enum names), and `EquippableStateMachineComponent` transitions with the `ClientResetStateMachine` resets. The holder is the time-aware `Owner` at or before the packet, joined to a subject through `SpawnedCharacter`; a null, zero or non-player owner stays null and is counted. Same-packet writes stay separate records; per-player summaries |
 | `extract_spike_interactions.py` (new) | `spike_interactions.json`: plant attempts (`BombPlantStartRPC`, `BombPlantCancelRPC`, `BombPlantedRPC`) and defuse attempts (`TimedBomb_C` `BombDefuseState` 1/0/2, `CurrentDefuser`, `CurrentDefuseSection`, `DefuseProgress`, `TimeRemainingToExplode`, `BombHasBeenDefused`), each paired with its cancel or completion and carrying duration, round and subject. The site letter comes from the replicated `PlantedAtSite`/`PlantSite` values (omitted default = A), with a `BombDestination_<letter>` name matched on the same `time_ms` and exact `x,y,z` only as diagnostic path evidence; a differing name and conflicting replicated values are counted, never used to pick a wrong site. The defuse RPCs are cross-checked against the property path and the agreement is counted. Attempts whose player has no named body, and ambiguous site names, are tallied |
 | `extract_map_targeting.py` (new) | `map_targeting.json`: `MapTargetingStateComponent.CursorWorldLocation` samples (builds that name no member read the bare group's 192-bit handle-2 row as three little-endian doubles and say so in `source`), `MulticastRespondToValidSingleMapClick.ClickedLocation` and `MulticastRespondToValidMapClick.WorldLocation` clicks with exact x/y/z, the caster from the ability's `Owner`, and per-player summaries. A multi-click is read from its child rows and from its raw array window; disagreements are counted and the child rows kept. The default counts unresolved payloads. `--recover-unresolved` on a checkpoint export adds declaration-checked [map and teleport calls](RECOVERED_RPCS.md), their raw evidence and rejection counts in schema 2 |
@@ -1307,7 +1317,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1080 Rust tests (Windows), 1079 Rust tests (non-Windows), and 2981 Python tests.
+1121 Rust tests (Windows), 1120 Rust tests (non-Windows), and 3091 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
@@ -1477,7 +1487,7 @@ Build acceptance and preservation are separate from semantic completeness; the
 historical corpus audits, current public checks, raw-window availability and
 the gameplay layer's deliberately unresolved identities.
 
-- **Untyped residual** -- the [`export`](#export) `Typed` is ~84.4% (denominator
+- **Untyped residual** -- the [`export`](#export) `Typed` is 85.3% on the reference export (denominator
   including RPC parameters). **Untyped != lost** (`raw_bits` preserved); each
   remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
   corrections are conservative").

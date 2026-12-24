@@ -7,6 +7,7 @@ heal-name gates, the heal source and recipient corroboration and the summaries."
 from __future__ import annotations
 import bisect, collections, json, re
 from contextlib import closing
+from operator import itemgetter
 from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -14,7 +15,7 @@ import pyarrow.compute as pc
 import extract_section_observations as sections
 from atomic_io import run_json_cli, sha256_file as sha
 from player_identity import load_player_bodies
-from wire_bits import InputError, iter_selected, load_net_guids, text
+from wire_bits import InputError, iter_selected, load_net_guids, text_mask
 IntegrityError = sections.IntegrityError
 SCHEMA_VERSION = 1
 ROUTE = "MulticastNotifyHeal"
@@ -44,10 +45,10 @@ CHECKPOINT_FIELD_COLS = sections.CP_FIELDS
 EDGE_STATUSES = ("present", "null", "absent", "duplicate", "invalid")
 #: Every status `active_instance()` can return.
 LIFECYCLE_STATUSES = (
-    "active", "lifecycle_time_regression", "ambiguous_actor_lifecycle",
-    "lifecycle_boundary_same_time", "no_prior_actor_open",
-    "actor_reopened_without_unique_active_instance", "actor_close_without_open",
-    "actor_close_identity_mismatch", "actor_closed",
+    "active", "missing_lifecycle_clock", "lifecycle_time_regression",
+    "ambiguous_actor_lifecycle", "lifecycle_boundary_same_time",
+    "no_prior_actor_open", "actor_reopened_without_unique_active_instance",
+    "actor_close_without_open", "actor_close_identity_mismatch", "actor_closed",
 )
 #: Every final source status: a non-present causer edge, a non-active causer
 #: lifecycle, or the reference outcome of an active one.
@@ -70,16 +71,17 @@ SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
     def mask(batch):
-        names = text(batch, "field_name")
-        heal = pc.starts_with(names, pattern="MulticastNotifyHeal.")
+        heal = text_mask(batch, "field_name", lambda names: pc.starts_with(names, ROUTE + "."))
         if not include_references:
             return heal
         refs = pc.and_(
-            pc.is_in(names, value_set=pa.array(["Owner", "Instigator"])),
+            text_mask(batch, "field_name",
+                      lambda names: pc.is_in(names, value_set=pa.array(["Owner", "Instigator"]))),
             pc.is_null(batch.column("object_net_guid")),
         )
         return pc.or_(heal, refs)
-    return iter_selected(path, columns, mask)
+    return iter_selected(path, columns, mask, batch_size=16384,
+                         probe_columns=None if include_references else ["field_name"])
 
 
 def typed_ref(r):
@@ -147,7 +149,9 @@ class _Lifecycle(list):
     def _index(self):
         if self._built is None or self._built[0] != len(self):
             clocks = [(x["time_ms"], x["packet_id"]) for x in self]
-            if any(b < a for a, b in zip(clocks, clocks[1:])):
+            if any(t is None or p is None for t, p in clocks):
+                error = "missing_lifecycle_clock"
+            elif any(b < a for a, b in zip(clocks, clocks[1:])):
                 error = "lifecycle_time_regression"
             elif len(set(clocks)) != len(clocks):
                 error = "ambiguous_actor_lifecycle"
@@ -187,7 +191,11 @@ class _Lifecycle(list):
 
     def upto(self, event):
         """The rows at or before `event`, in order."""
+        if event[0] is None or event[1] is None:
+            return []
         _, error, clocks = self._index()[:3]
+        if error == "missing_lifecycle_clock":
+            return []
         if error is not None and error != "ambiguous_actor_lifecycle":
             return [x for x in self if (x["time_ms"], x["packet_id"]) <= event]
         # Non-decreasing clocks: the rows at or before an event are a prefix.
@@ -195,6 +203,8 @@ class _Lifecycle(list):
 
 
 def active_instance(rows, guid, event):
+    if event[0] is None or event[1] is None:
+        return None, "missing_lifecycle_clock"
     seq = rows.get(guid, [])
     if not isinstance(seq, _Lifecycle):
         seq = _Lifecycle(seq)
@@ -261,7 +271,16 @@ def amount_of(group):
     return {"status": "invalid", "error": error, "heal_taken": None, "sections": []}
 
 
-def parse_observation(key, items, guid_paths, actors, refs, players, segments, declared):
+def _coordinate_sort_key(key):
+    return tuple((value is None, value) for value in key)
+
+
+def _reference_row(ordinal, row):
+    return sections.raw(row, ordinal, "main_reference_evidence")
+
+
+def parse_observation(key, items, guid_paths, actors, refs, players, segments, declared,
+                      *, evidence=_reference_row):
     group = sections.parse_group(ROUTE, key, items, guid_paths, segments, declared)
     # The section parser keeps a declared extra parameter raw; here it is a changed schema.
     reported = {e["source_row"] for e in group["schema_errors"]}
@@ -324,9 +343,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                 <= (x[1]["time_ms"], x[1]["packet_id"])
                 < event
             ]
-            source["reference_history"] = [
-                sections.raw(row, o, "main_reference_evidence") for o, row in scoped
-            ]
+            source["reference_history"] = [evidence(o, row) for o, row in scoped]
             relevant_refs = [
                 x for x in refs.get(causer["value"], [])
                 if x[1]["channel_index"] == inst["channel_index"]
@@ -353,10 +370,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
                         "status": ("conflict" if len(vals) != 1 else
                                    "null" if value == 0 else "present"),
                         "value": value,
-                        "source_rows": [
-                            sections.raw(row, o, "main_reference_evidence")
-                            for o, row in q
-                        ],
+                        "source_rows": [evidence(o, row) for o, row in q],
                     }
                 candidates = {
                     e["value"]
@@ -406,20 +420,21 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
     }
 
 
-def extract(export):
+def extract(export, *, array=list):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
     manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
     declared, outer_handle = declarations(manifest)
-    section_declarations = None
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects
     paths = load_net_guids(export, "path")
     actors = collections.defaultdict(_Lifecycle)
+    events = pa.array(["open", "close", "dormant"])
     with closing(iter_selected(
         export / "actors.parquet",
         ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        lambda b: pc.is_in(text(b, "event"), value_set=pa.array(["open", "close", "dormant"])),
+        lambda b: text_mask(b, "event", lambda e: pc.is_in(e, value_set=events)),
+        batch_size=16384,
     )) as lifecycle_rows:
         for o, r in lifecycle_rows:
             r["_ordinal"] = o
@@ -430,6 +445,7 @@ def extract(export):
     segments = collections.Counter()
     last_key = None
     last_selected_ordinal = None
+    coordinate = itemgetter(*sections.COORDINATE_COLUMNS)
     for o, r in iter_selected_fields(export / "fields.parquet", True):
         n = r["field_name"] or ""
         if n in ("Owner", "Instigator"):
@@ -445,7 +461,7 @@ def extract(export):
             ):
                 raise IntegrityError("observed optional heal row lacks its declaration")
             selected += 1
-            k = tuple(r[c] for c in sections.COORDINATE_COLUMNS)
+            k = coordinate(r)
             groups[k].append((o, r))
             if (
                 k != last_key
@@ -458,7 +474,7 @@ def extract(export):
         else:
             last_key = None
             last_selected_ordinal = o
-    cp = []
+    cp = array()
     for o, r in iter_selected_fields(
         export / "checkpoint_fields.parquet", False, CHECKPOINT_FIELD_COLS
     ):
@@ -472,19 +488,18 @@ def extract(export):
             record["schema_status"] = "foreign_or_invalid"
             record["schema_error"] = str(e)
         cp.append(record)
-    if groups:
-        section_declarations = sections.declarations(manifest, (ROUTE,))
-        observations = [
-            parse_observation(k, v, paths, actors, refs, players, segments[k], section_declarations)
-            for k, v in sorted(groups.items())
-        ]
-    else:
-        observations = []
-    valid = [
-        x
-        for x in observations
-        if x["amount"]["status"] == "validated" and not x["ambiguity_reasons"]
-    ]
+    section_declarations = sections.declarations(manifest, (ROUTE,)) if groups else None
+    # Each ordinal identifies one main-stream row. Many heals repeat
+    # the same evidence in their histories and current reference edges.
+    reference_cache = {}
+
+    def evidence(ordinal, row):
+        if ordinal not in reference_cache:
+            reference_cache[ordinal] = _reference_row(ordinal, row)
+        return reference_cache[ordinal]
+
+    observations = array()
+    valid_count = amount_validated = ambiguous_groups = 0
     # Zeros included: an "invalid" edge leaves the amount validated, so only
     # this tally brings it to the summary.
     edge_status = {
@@ -493,14 +508,22 @@ def extract(export):
     }
     source_status = dict.fromkeys(SOURCE_STATUSES, 0)
     recipient_status = dict.fromkeys(LIFECYCLE_STATUSES, 0)
-    for x in observations:
+    by_section = collections.Counter()
+    by_recipient = collections.Counter()
+    for key in sorted(groups, key=_coordinate_sort_key):
+        x = parse_observation(key, groups.pop(key), paths, actors, refs, players, segments[key],
+                              section_declarations, evidence=evidence)
+        observations.append(x)
         for k, tally in edge_status.items():
             tally[x["source_corroboration"][k]["status"]] += 1
         source_status[x["source_corroboration"]["status"]] += 1
         recipient_status[x["recipient_corroboration"]["lifecycle_status"]] += 1
-    by_section = collections.Counter()
-    by_recipient = collections.Counter()
-    for x in valid:
+        validated = x["amount"]["status"] == "validated"
+        amount_validated += validated
+        ambiguous_groups += bool(x["ambiguity_reasons"])
+        if not validated or x["ambiguity_reasons"]:
+            continue
+        valid_count += 1
         for s in x["amount"]["sections"]:
             by_section[s["changed_component_path"] or "<unresolved>"] += s["delta_life"]
             by_recipient[str(x["identity"]["actor_net_guid"])] += s["delta_life"]
@@ -524,7 +547,7 @@ def extract(export):
         "checkpoint_observations": cp,
         "summaries": {
             "population": "main validated unambiguous serialized HealTaken/DeltaLife observations; no effective-HP or player-credit semantics",
-            "validated_observations": len(valid),
+            "validated_observations": valid_count,
             "serialized_heal_amount_sum_by_recipient_actor_net_guid": dict(
                 by_recipient
             ),
@@ -534,13 +557,9 @@ def extract(export):
             "main_coordinate_groups": len(observations),
             "main_selected_rows": selected,
             "checkpoint_selected_rows": len(cp),
-            "amount_validated": sum(
-                x["amount"]["status"] == "validated" for x in observations
-            ),
-            "amount_invalid": sum(
-                x["amount"]["status"] != "validated" for x in observations
-            ),
-            "ambiguous_groups": sum(bool(x["ambiguity_reasons"]) for x in observations),
+            "amount_validated": amount_validated,
+            "amount_invalid": len(observations) - amount_validated,
+            "ambiguous_groups": ambiguous_groups,
             "source_edge_status": edge_status,
             "source_status": source_status,
             "recipient_lifecycle_status": recipient_status,
@@ -555,7 +574,7 @@ def summary(d, out):
 
 
 def main(argv=None):
-    return run_json_cli(__doc__, extract, summary, argv, sources=SOURCES,
+    return run_json_cli(__doc__, extract, summary, argv, sources=SOURCES, spool_arrays=True,
                         indent=2, sort_keys=True, allow_nan=False)
 
 

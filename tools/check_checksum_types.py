@@ -189,6 +189,7 @@ CPP_TYPES = {
     "Float": FieldTypeSpec(("float",), NOT_REPRODUCED),
     "Double": FieldTypeSpec(("double",), NOT_REPRODUCED),
     "FString": FieldTypeSpec(("FString",), NOT_REPRODUCED),
+    "UniqueNetIdRepl": FieldTypeSpec(("FUniqueNetIdRepl",), NOT_REPRODUCED),
     "FText": FieldTypeSpec(("FText",), NOT_REPRODUCED),
     # The same C++ type as `FText`: which reader vrfkit uses -- the string-table
     # key reader or the whole history tree -- is not part of the checksum.

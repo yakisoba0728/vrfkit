@@ -234,6 +234,25 @@ class TimelineTests(TempDirTestCase):
         self.assertTrue(node["packet_view"]["eligible"])
         self.assertEqual(result["packet_counts"]["resolved_from_strict_ineligible"], 1)
 
+    def test_packet_view_ties_follow_each_component_across_a_schema_barrier(self):
+        invalid = observation(3, 10, packet=2)
+        invalid["schema_errors"] = [{"error": "unknown member"}]
+        result = run([observation(1, 10, packet=2), observation(2, 10, packet=2, ref=8),
+                      invalid, observation(4, 10, packet=4), observation(5, 11, packet=4),
+                      observation(6, 12, packet=5)])
+        first, other, current, tied, after = [n["packet_view"] for n in result["nodes"]]
+        self.assertEqual(first["same_time_group"], {"group_size": 2, "same_packet": False,
+                                                     "packets": [2, 4]})
+        self.assertEqual(other["same_time_group"]["packets"], [2])
+        self.assertFalse(first["same_packet_tie"])
+        self.assertTrue(current["same_packet_tie"])
+        self.assertTrue(tied["same_packet_tie"])
+        self.assertEqual(current["predecessor_same_time_group"], first["same_time_group"])
+        self.assertIn("persistent_barrier_epoch", current["reasons"])
+        self.assertIn("prior_packet_tie_censor", after["reasons"])
+        self.assertEqual(result["packet_counts"]["ineligible"], 5)
+        self.assertEqual(result["counts"]["barriers"], 1)
+
     def test_same_packet_states_remain_unresolved(self):
         nodes = run([observation(1, 10, 75.0, packet=2), observation(2, 11, packet=2)])["nodes"]
         self.assertTrue(all("same_packet_tie" in n["packet_view"]["reasons"] for n in nodes))
@@ -468,7 +487,7 @@ class HashingTests(unittest.TestCase):
              mock.patch.object(tool, "build", return_value={}), \
              mock.patch.object(tool, "sha", side_effect=lambda p: "h") as sha:
             tool.extract(Path("e"))
-        self.assertEqual(calls, [{"hash_inputs": False}])
+        self.assertEqual(calls, [{"hash_inputs": False, "timeline_only": True}])
         hashed = [c.args[0].name for c in sha.call_args_list]
         self.assertEqual(sorted(hashed), sorted(
             [*tool.INPUT_NAMES, *tool.INPUT_NAMES, *(p.name for p in tool.SOURCES)]))

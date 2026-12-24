@@ -114,13 +114,15 @@ impl<W: Write + Send + 'static> CheckpointWriters<W> {
     }
 
     pub fn finish(self) -> Result<(), CliError> {
-        self.fields.finish()?;
+        // Close the small inline tables first so their buffers are released
+        // before the large fields writer encodes its final row group.
         self.actors.finish()?;
         self.net_guids.finish()?;
         self.blocks.finish()?;
         self.guid_entries.finish()?;
         self.export_groups.finish()?;
         self.export_fields.finish()?;
+        self.fields.finish()?;
         Ok(())
     }
 }
@@ -142,19 +144,15 @@ pub(super) fn run<W: Write + Send + 'static>(
     chunks: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), CliError>) -> Result<(), CliError>,
 ) -> Result<CheckpointPass, CliError> {
     let mut out = CheckpointPass::default();
-    // One decompressed snapshot and one field-row batch at a time, in buffers
-    // every snapshot reuses.
-    let mut scratch = Scratch::default();
+    // Reuse one decompression buffer. Field rows acquire their checkpoint
+    // identity directly as they enter the writer's batch.
+    let mut scratch = Vec::new();
     chunks(&mut |payload| process_chunk(payload, replay, &mut writers, &mut out, &mut scratch))?;
+    // Release the last decompressed snapshot before the writers encode their
+    // final row groups.
+    drop(scratch);
     writers.finish()?;
     Ok(out)
-}
-
-/// Buffers [`process_chunk`] reuses from one snapshot to the next.
-#[derive(Default)]
-struct Scratch {
-    plain: Vec<u8>,
-    field_records: Vec<CheckpointFieldRecord>,
 }
 
 /// Decode one Checkpoint chunk and write its rows.
@@ -163,15 +161,11 @@ fn process_chunk<W: Write + Send>(
     replay: &Replay<'_>,
     writers: &mut CheckpointWriters<W>,
     out: &mut CheckpointPass,
-    scratch: &mut Scratch,
+    plain: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     let CheckpointPass { stats, partials } = out;
     let checkpoint_index = u32::try_from(stats.chunks)
         .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
-    let Scratch {
-        plain,
-        field_records,
-    } = scratch;
     let decoded = decode_checkpoint(
         payload,
         replay,
@@ -194,13 +188,12 @@ fn process_chunk<W: Write + Send>(
                     writers
                         .blocks
                         .push_batch(buffers.checkpoint_blocks.drain(..))?;
-                    field_records.extend(buffers.fields.drain(..).map(|field| {
-                        CheckpointFieldRecord {
+                    writers
+                        .fields
+                        .extend(buffers.fields.drain(..).map(|field| CheckpointFieldRecord {
                             checkpoint: metadata.identity.clone(),
                             field,
-                        }
-                    }));
-                    writers.fields.append(field_records)?;
+                        }))?;
                     writers
                         .actors
                         .push_batch(buffers.actors.drain(..).map(|actor| {
@@ -216,7 +209,7 @@ fn process_chunk<W: Write + Send>(
         },
     )?;
     let checkpoint = decoded.metadata.identity;
-    let pass = decoded.pass;
+    let mut pass = decoded.pass;
     let tables = decoded.tables;
     stats.trailing_bytes += decoded.metadata.trailing_bytes;
     stats.guid_entry_rows_written += u64::from(tables.guid_count);
@@ -227,6 +220,9 @@ fn process_chunk<W: Write + Send>(
     stats.actor_rows_written += decoded.rows.actors;
     stats.movement_rows_dropped += decoded.rows.movement;
     stats.absorb_chunk_net(&mut pass.reader.stats().clone(), decoded.rows.actors);
+    // The snapshot's group declarations are no longer needed; release their
+    // lookup tables before building and writing the final GUID rows.
+    pass.cache.release_group_lookup_tables();
 
     let net_guids = sorted_net_guid_entries(&pass.cache);
     stats.net_guid_rows_written += net_guids.len() as u64;
@@ -236,6 +232,7 @@ fn process_chunk<W: Write + Send>(
             checkpoint: checkpoint.clone(),
             net_guid: net_guid_record(entry),
         }))?;
+    drop(net_guids);
 
     stats.chunks += 1;
     stats.guid_entries += u64::from(tables.guid_count);

@@ -268,6 +268,28 @@ class PlantTests(SpikeFixture):
         document = self.build(start(2000, 10, A["pawn"]), bad)
         self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 1)
 
+    def test_a_non_finite_vector_is_counted_and_not_used(self):
+        nan = float("nan")
+        document = self.build(start(2000, 10, A["pawn"]),
+                              planted(6000, 31, A["pawn"], location=(nan, nan, nan)))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["plant_x"], plant["plant_y"], plant["plant_z"]), (None, None, None))
+        c = document["counts"]
+        self.assertEqual((c["vector rows with a non-finite value"],
+                          c["vector rows where typed and raw disagree"],
+                          c["vector rows read from raw bits"]), (1, 0, 0))
+
+    def test_a_non_finite_raw_vector_without_a_typed_value_is_counted(self):
+        raw = rpc(6000, 31, "BombPlantedRPC.PlantLocation", bit_count=192,
+                  raw_bits=struct.pack("<3d", float("inf"), 0.0, 0.0))
+        document = self.build(start(2000, 10, A["pawn"]), raw,
+                              rpc(6000, 31, "BombPlantedRPC.BombPlanter", value_i64=A["pawn"], bit_count=16))
+        plant = document["plant_attempts"][0]
+        self.assertEqual((plant["plant_x"], plant["plant_y"], plant["plant_z"]), (None, None, None))
+        c = document["counts"]
+        self.assertEqual((c["vector rows with a non-finite value"],
+                          c["vector rows read from raw bits"]), (1, 0))
+
     def test_a_reference_that_is_no_body_has_a_null_subject_and_is_counted(self):
         document = self.build(start(2000, 10, 777), cancel(2450, 20))
         self.assertIsNone(document["plant_attempts"][0]["subject"])
@@ -450,6 +472,21 @@ class DefuseTests(SpikeFixture):
         document = self.build(bomb(6000, 50, BOMB_1, "BombDefuseState", bit_count=16, raw_bits=b"\x01\x00"))
         self.assertEqual(document["defuse_attempts"], [])
         self.assertEqual(document["counts"]["TimedBomb rows without a usable value"], 1)
+
+    def test_non_finite_defuse_progress_and_time_remaining_are_counted_and_ignored(self):
+        document = self.build(
+            defuse_state(6000, 50, 1, defuser=A["pawn"]),
+            bomb(6100, 51, BOMB_1, "DefuseProgress", value_f64=float("nan"), bit_count=64),
+            bomb(6200, 52, BOMB_1, "DefuseProgress", bit_count=64,
+                 raw_bits=struct.pack("<d", float("inf"))),
+            bomb(6300, 53, BOMB_1, "TimeRemainingToExplode", value_f64=float("inf"), bit_count=64),
+            defuse_state(6400, 54, 0))
+        attempt = document["defuse_attempts"][0]
+        self.assertEqual((attempt["progress_writes"], attempt["progress_first"],
+                          attempt["progress_last"], attempt["progress_max"]), (0, None, None, None))
+        self.assertEqual((attempt["time_remaining_at_start"], attempt["time_remaining_at_end"]),
+                         (None, None))
+        self.assertEqual(document["counts"]["TimedBomb rows with a non-finite value"], 3)
 
 
 class DefuseRpcTests(SpikeFixture):

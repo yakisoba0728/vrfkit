@@ -10,6 +10,7 @@ pub(crate) mod scalar;
 use vrf_bitio::BitReader;
 
 use crate::ftext::{FTextTree, decode_ftext_tree_from};
+use crate::types::{FRepMovement, FRotator, FTransform, FVector};
 
 /// Every primitive type the overlay can decode. Parametric variants carry
 /// their configuration inline, so the overlay table needs no side data.
@@ -34,6 +35,11 @@ pub enum FieldType {
     /// properties that send histories other than 11 (the empty 255 most often).
     FTextTree,
     FName,
+    /// `FUniqueNetIdRepl` as replicated on `BombPlayerState.UniqueId` and
+    /// `OwnerExclusivePlayerInfo.SubjectUniqueId`: one prefix byte, then two
+    /// FStrings (type and id), rendered as compact JSON. Every measured row is
+    /// 408 bits with prefix 248 (`0xF8`), type `Riot` and a UUID id.
+    UniqueNetIdRepl,
     ObjectNetGuid,
     Guid,
     SerializedInt {
@@ -136,8 +142,44 @@ pub fn decode_field(
     data: &[u8],
     bit_count: u32,
 ) -> Result<DecodedValue, DecodeError> {
-    let mut reader = BitReader::with_bit_len(data, u64::from(bit_count))?;
-    let value = dispatch_decode(field_type, &mut reader)?;
+    decode_exact(
+        field_type,
+        BitReader::with_bit_len(data, u64::from(bit_count))?,
+    )
+}
+
+#[cfg(feature = "overlay")]
+pub(crate) fn check_field(ft: FieldType, reader: BitReader<'_>) -> Result<(), DecodeError> {
+    decode_exact(ft, reader)
+}
+
+// The same reader and exact-consumption check serve both modes. A stats-only
+// walk still validates geometry, including every component and scale, but
+// never formats a discarded vector, rotator, transform or movement string.
+trait FieldOutput {
+    fn scalar(value: DecodedValue) -> Self;
+    fn geometry(value: impl RenderValue) -> Self;
+}
+
+impl FieldOutput for DecodedValue {
+    fn scalar(value: DecodedValue) -> Self {
+        value
+    }
+    fn geometry(value: impl RenderValue) -> Self {
+        Self::Str(value.render_string())
+    }
+}
+
+impl FieldOutput for () {
+    fn scalar(_: DecodedValue) {}
+    fn geometry(_: impl RenderValue) {}
+}
+
+fn decode_exact<T: FieldOutput>(
+    field_type: FieldType,
+    mut reader: BitReader<'_>,
+) -> Result<T, DecodeError> {
+    let value = dispatch_decode::<T>(field_type, &mut reader)?;
     // No exemption, not even for `EnumRemainingBits`: leftover bits are an error.
     match reader.bits_remaining() {
         0 => Ok(value),
@@ -145,9 +187,9 @@ pub fn decode_field(
     }
 }
 
-fn dispatch_decode(ft: FieldType, r: &mut BitReader<'_>) -> Result<DecodedValue, DecodeError> {
+fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Result<T, DecodeError> {
     use DecodedValue::{Bool, F64, I64, Str};
-    Ok(match ft {
+    let value = match ft {
         FieldType::Bool => Bool(r.read_bit()?),
         FieldType::Byte | FieldType::EnumByte => scalar::decode_byte(r)?,
         FieldType::Int32 => I64(i64::from(r.read_i32()?)),
@@ -170,33 +212,59 @@ fn dispatch_decode(ft: FieldType, r: &mut BitReader<'_>) -> Result<DecodedValue,
             .map_err(DecodeError::FTextTree)?
             .to_json()),
         FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024)?),
+        FieldType::UniqueNetIdRepl => scalar::decode_unique_net_id_repl(r)?,
         // Both are wire IntPacked values; only the declared type tells them apart.
         FieldType::ObjectNetGuid | FieldType::GameplayTag => I64(i64::from(r.read_int_packed()?)),
         FieldType::Guid => Str(scalar::read_guid(r)?),
         FieldType::SerializedInt { max } => I64(i64::from(r.read_serialized_int(max)?)),
         FieldType::EnumRemainingBits => scalar::decode_enum_remaining_bits(r)?,
         FieldType::ByteArray { max_bytes } => Str(scalar::read_byte_array_hex(r, max_bytes)?),
-        FieldType::VectorFloat => render(geometry::read_float_vector(r)?),
-        FieldType::VectorDouble => render(geometry::read_double_vector(r)?),
+        FieldType::VectorFloat => return Ok(T::geometry(geometry::read_float_vector(r)?)),
+        FieldType::VectorDouble => return Ok(T::geometry(geometry::read_double_vector(r)?)),
         FieldType::VectorNetQuantize { scale } => {
-            render(geometry::read_vector_net_quantize(r, scale)?)
+            return Ok(T::geometry(geometry::read_vector_net_quantize(r, scale)?));
         }
-        FieldType::VectorNetQuantizeNormal => render(geometry::read_fixed_vector_normal(r)?),
-        FieldType::RotationShort => render(geometry::read_rotation(r, 16)?),
-        FieldType::RotationByte => render(geometry::read_rotation(r, 8)?),
-        FieldType::Transform => render(geometry::read_transform(r)?),
+        FieldType::VectorNetQuantizeNormal => {
+            return Ok(T::geometry(geometry::read_fixed_vector_normal(r)?));
+        }
+        FieldType::RotationShort => return Ok(T::geometry(geometry::read_rotation(r, 16)?)),
+        FieldType::RotationByte => return Ok(T::geometry(geometry::read_rotation(r, 8)?)),
+        FieldType::Transform => return Ok(T::geometry(geometry::read_transform(r)?)),
         FieldType::RepMovement { rotation, location } => {
-            render(geometry::read_rep_movement(r, rotation, location)?)
+            return Ok(T::geometry(geometry::read_rep_movement(
+                r, rotation, location,
+            )?));
         }
         FieldType::StationaryRepMovement { location } => {
-            render(geometry::read_stationary_rep_movement(r, location)?)
+            return Ok(T::geometry(geometry::read_stationary_rep_movement(
+                r, location,
+            )?));
         }
         FieldType::Raw | FieldType::Skip => return Err(DecodeError::RawOrSkip),
-    })
+    };
+    Ok(T::scalar(value))
 }
 
-/// Plain `to_string()` on purpose: pre-reserving 32 or 256 bytes measured no
-/// faster end to end and raised peak RSS by ~3 MB of dead row-buffer space.
-fn render(value: impl core::fmt::Display) -> DecodedValue {
-    DecodedValue::Str(value.to_string())
+/// Render through the model type's direct writer, preserving the exact
+/// `Display` bytes without `Formatter` dispatch. Not pre-reserved: sizing from
+/// the type measured no faster end to end and raised peak RSS by ~3 MB of dead
+/// row-buffer space.
+trait RenderValue {
+    fn render_string(self) -> String;
 }
+
+macro_rules! render_via_write_to {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl RenderValue for $ty {
+                fn render_string(self) -> String {
+                    let mut out = String::new();
+                    self.write_to(&mut out);
+                    out
+                }
+            }
+        )*
+    };
+}
+
+render_via_write_to!(FVector, FRotator, FTransform, FRepMovement);

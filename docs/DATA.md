@@ -294,10 +294,12 @@ emits its additive children before the retained raw parent.
 `tools/extract_checksum_types.py` was regenerated against all 1,073 manifests
 with the checksums of scoped identities excluded, so a scoped type never
 becomes reachable by checksum alone (the scoped invariant test enforces this).
-That added 154 checksum mappings from existing table donors; the one
-conflicting `ReplicatedMovement` checksum was excluded; `checksum_table.rs` now holds
-620 mappings. The scoped evidence file keeps 260 scoped identities (the eight
-`bInPersistentData` identities moved to the global checksum mapping).
+That added 154 checksum mappings from existing table donors and 96 more in
+Round 2; the one conflicting `ReplicatedMovement` checksum was excluded;
+`checksum_table.rs` now holds 716 mappings. The scoped evidence file keeps 258
+scoped identities including seven additional movement classes (the eight `bInPersistentData` identities and the nine
+`AttachComponent`/`CosmeticRandomSeed` identities moved to the global checksum
+mapping).
 
 ### Structured-array routes
 
@@ -330,7 +332,7 @@ conflicting `ReplicatedMovement` checksum was excluded; `checksum_table.rs` now 
   3019321445 reproduces as `TArray`, the member checksum 2423962200 is exact
   identity only.
 
-### Reading fields outside the overlay
+### Additional wire readers
 
 The following fields have separate readers. Their source windows stay
 in the export. The readers check the source declaration before using
@@ -371,9 +373,188 @@ same actor and class within the same stream and checkpoint index, then
 check the manifest's player entry. All 10,673 main and 199,834 checkpoint
 IDs matched the separate Rust and Python readings and passed their
 identity checks. This includes two main and 32 snapshot observations
-of `BaseObserverPlayerState` on 13.04. An observer's subject must agree
+of `BaseObserverPlayerState` on 13.04. The checker also compares the
+compact JSON in `value_str` when present. An observer's subject must agree
 with its own field and be absent from the player roster. The
 [Rust API](RUST_API.md#additions-after-090) redacts debug formatting.
+
+### Raw arrays with separate readers
+
+* `DamageableComponent:MulticastNotifyDamage_{Point,Base}.AssistsList`
+  (checksum 785905880) is a `TArray`. The [combat report](REPLAY_EVIDENCE.md)
+  and the [Rust reader](RUST_API.md#additions-after-090) distinguish
+  `AssistingEquippableClass` from `AssistingEquippable` and retain omitted
+  fields. Each entry also has a five-bit `AssistType` and an IntPacked
+  `Assister`. The measured `AssistTag` windows are 16 or 24 bits.
+* `ForceModuleManagerComponent:NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer`
+  (checksum 3644336026) is a `TArray`. The [force report](USAGE.md#following-state-changes)
+  reads `HandleNumber` (checksum 1457545067, 32 bits) and `ModuleType`
+  (checksum 2697682273, three bits).
+* `BaseReplayPlayerState.AllPlayersObfuscatedPlayerInformation` remains raw.
+  It shares checksum 1349268968 with the `OwnerExclusivePlayerInfo` array
+  but declares parent 29 and members 30 through 32. The latter route uses
+  parent 47 and members 48 through 50.
+
+### Round 2 data typing
+
+Measured on all 1,073 corpus replays (29 builds, main and checkpoint;
+1,887,601,857 field rows): every export passed the full manifest counter set
+with zero decode, array, truncation, residual-bit and array-leaf errors, and an
+independent Python reader of the raw windows agreed value-for-value with every
+exported typed value of the new identities: 13,706,052 rows across the 95
+checksum-typed identities, 2,247,688 `UniqueId`/`SubjectUniqueId` rows, and
+503,900 route children, with 0 untyped, 0 mismatches and 0 decode failures.
+
+**New `UniqueNetIdRepl` type.** `BombPlayerState.UniqueId` (checksum
+1496955607) and
+`OwnerExclusivePlayerInfo.AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId`
+(route handle 48, checksum 436080552) are 408-bit `FUniqueNetIdRepl` windows:
+one u8 prefix byte, then two FStrings (type and id). On all 1,073 replays every
+row is exactly 408 bits: 210,507 `UniqueId` rows on all 29 builds and
+2,037,181 `SubjectUniqueId` child rows on 19 builds (12.04-13.11 and
+china-13.11); the prefix is always 248, the type `Riot`, and the id a UUID. On
+the 77-replay 29-build sample all 96,657 decoded rows matched a manifest
+subject (0 mismatches). `value_str` is compact JSON with no spaces:
+`{"prefix":248,"type":"Riot","id":"<uuid>"}`. The id is an account UUID, not
+a display name or Riot ID. `tools/extract_unique_ids.py` independently decodes
+the raw window and cross-checks the typed JSON and manifest subjects.
+
+**New structured-array routes.**
+
+| Array | Members | Column | Admitted |
+|---|---|---|---|
+| `AimToolingPointsTargetComponent.AttachChildren` (parent 4 / member 5, checksums 810359350 / 204961225) | `AttachChildren` (packed NetGUID) | `value_i64` | 11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.11, china-13.11 (26 builds; 12.10, 12.11 and 13.00 fixtures declare no such parent update) |
+| `AttachmentDataAssets` on equippable groups (parent/member 18/19 on 11.06-11.08, 19/20 on 11.09+; checksums 1096870928 / 412140949) | `AttachmentDataAssets` (packed NetGUID) | `value_i64` | the same 26 builds |
+
+- **`AttachChildren`**: 134,599 children on the 26 builds, every one an exact
+  IntPacked NetGUID and agreeing with the independent decoder; 0 empty-delta
+  trailers and 0 declaration refusals in the full sweep, and the manifest route
+  counter equals the emitted child rows.
+- **`AttachmentDataAssets`**: 369,301 children on the 26 builds, every one an
+  exact IntPacked NetGUID and agreeing with the independent decoder; 0 trailers
+  and 0 declaration refusals, and the manifest counter equals the child rows.
+
+**New component remaps.** Each pair is RepLayout-only and the target class is
+declared in every replay carrying the bare instance on the 29-build sample:
+
+| Instance | Target class | Evidence |
+|---|---|---|
+| `DashStateMachine` | `/Script/ShooterGame.EquippableStateMachineComponent` | 14 builds: handles 2 (`CurrentState`, 8/16/24 bits) and 4 (`AuthStartWorldTime`, 32 bits) |
+| `SlowRoundStateMachine` | `/Script/ShooterGame.EquippableStateMachineComponent` | 13 builds: handles 2 (8/16/24), 3 (`TransitionContext`, 8/16/24), 4 (32) |
+| `ReclaimStateMachine` | `/Script/ShooterGame.EquippableStateMachineComponent` | 7 builds: handles 2 (8/16/24), 3 (8/16/24), 4 (32) |
+| `EquippableStateMachine_FireLaser` | `/Script/ShooterGame.EquippableStateMachineComponent` | 9 builds: handles 2 (8/16/24), 3 (8/16/24), 4 (32) |
+| `EquipmentChargeComp` | `/Script/ShooterGame.EquipmentChargeComponent` | 5 builds: handles 2, 5 and 7 all 32 bits (`AuthResourceAmount`, `ChargesBoughtThisRound`, `TotalChargesAllowedToPurchaseThisRound`) |
+
+`check_component_remaps.py` on the 29-build sample reads 55 ok, 4 absent and 0
+broken (the five new pairs included in the 55); the full sweep found 0 rows
+left under the five bare groups and 0 target rows without a field name.
+
+**New checksum-typed fields.** 93 new checksum donors plus `AttachComponent`
+(checksum 924082277), `CosmeticRandomSeed` (2863861815) and `UniqueId`
+(1496955607) teach `checksum_table.rs` 96 new mappings (620 -> 716); the nine
+superseded scoped entries for `AttachComponent` and `CosmeticRandomSeed` were
+removed (260 -> 251 scoped identities before the seven movement additions). Every row below was independently
+decoded from `raw_bits` on all 1,073 replays; Rows is main plus checkpoint,
+Builds is the number of corpus builds declaring the identity.
+
+| Field | Type | Checksum | Rows | Builds |
+|---|---|---:|---:|---:|
+| `AttachComponent` | `ObjectNetGuid` | 924082277 | 3,337,764 | 29 |
+| `CosmeticRandomSeed` | `Int32` | 2863861815 | 2,308,049 | 29 |
+| `RandomSeed` | `Int32` | 421145256 | 1,466,120 | 29 |
+| `ToAllies` | `Bool` | 1572189330 | 1,356,626 | 29 |
+| `ToSelf` | `Bool` | 733345932 | 1,196,134 | 29 |
+| `MustBeInRangeToStart` | `Double` | 1715502639 | 509,116 | 27 |
+| `ToEnemies` | `Bool` | 58381699 | 439,054 | 29 |
+| `Must Be in Range to Start` | `Double` | 1691631813 | 269,725 | 26 |
+| `InitialDelay` | `Double` | 591136853 | 210,823 | 10 |
+| `UniqueId` | `UniqueNetIdRepl` | 1496955607 | 210,507 | 29 |
+| `ShooterCharacter` | `ObjectNetGuid` | 3160740819 | 191,234 | 29 |
+| `PlayspaceComponent` | `ObjectNetGuid` | 1862267368 | 191,191 | 29 |
+| `AssignedTeamState` | `ObjectNetGuid` | 2746033454 | 157,624 | 9 |
+| `RandomInt` | `Int32` | 1312762680 | 152,709 | 25 |
+| `LastKnownDamageOwner` | `ObjectNetGuid` | 205313645 | 148,845 | 26 |
+| `CallingCharacter` | `ObjectNetGuid` | 2073560626 | 147,945 | 26 |
+| `ComponentReference` | `ObjectNetGuid` | 452474960 | 129,782 | 10 |
+| `TimeDilation` | `Float` | 2589039588 | 86,563 | 29 |
+| `InControlRotation` | `RotationShort` | 740084253 | 76,388 | 26 |
+| `OriginalPawn` | `ObjectNetGuid` | 3611687831 | 76,388 | 26 |
+| `PossessingController` | `ObjectNetGuid` | 631909918 | 76,388 | 26 |
+| `ServerPosition` | `Float` | 4166588428 | 67,711 | 15 |
+| `bShouldPerformanceInstabilityTrackingBeEnabled` | `Bool` | 2431377823 | 60,909 | 29 |
+| `WaitsOnAnnouncer` | `Bool` | 277614815 | 56,336 | 29 |
+| `bStealthIsActive` | `Bool` | 2156076087 | 44,880 | 22 |
+| `ProjectileGravityScale` | `Float` | 1122087800 | 40,007 | 26 |
+| `ClearPossessingController` | `Bool` | 546531464 | 37,890 | 26 |
+| `NewBombHolder` | `ObjectNetGuid` | 143321527 | 37,680 | 26 |
+| `NewCharacter` | `ObjectNetGuid` | 1059266951 | 37,680 | 26 |
+| `OldBombHolder` | `ObjectNetGuid` | 2540096549 | 37,366 | 26 |
+| `QueueTimeout` | `Double` | 2140361407 | 37,132 | 29 |
+| `TeamExclusiveTeamInfo` | `ObjectNetGuid` | 2223100799 | 31,506 | 9 |
+| `bIsUsable` | `Bool` | 953593237 | 30,216 | 13 |
+| `Icon` | `ObjectNetGuid` | 1854721878 | 30,167 | 26 |
+| `bReplicates` | `Bool` | 1099658017 | 28,259 | 23 |
+| `ProjectileHasBeenDestroyed` | `Bool` | 3803359993 | 25,258 | 18 |
+| `bCanBeConcealed` | `Bool` | 3316077419 | 23,863 | 19 |
+| `TeamState` | `ObjectNetGuid` | 3819052822 | 22,990 | 8 |
+| `RuntimeRadius` | `Float` | 3152283665 | 21,205 | 9 |
+| `WorldGravityZ` | `Float` | 1726438979 | 21,082 | 29 |
+| `bBotDesiredCharactersReady` | `Bool` | 3681717420 | 21,082 | 29 |
+| `bMegapacketApplied` | `Bool` | 3049098969 | 21,082 | 29 |
+| `bReplicatedHasBegunPlay` | `Bool` | 2622764780 | 21,082 | 29 |
+| `bCurrentWasDropped` | `Bool` | 2730324422 | 19,637 | 26 |
+| `ElapsedTime` | `Int32` | 1053591435 | 19,116 | 10 |
+| `NewPoint` | `VectorDouble` | 2909398189 | 17,990 | 18 |
+| `NewNetExpireTime` | `Float` | 1476346269 | 17,922 | 29 |
+| `Planter` | `ObjectNetGuid` | 3204108415 | 17,850 | 26 |
+| `Votes` | `Int32` | 3299783730 | 17,600 | 28 |
+| `Inventory` | `ObjectNetGuid` | 1959830 | 16,796 | 10 |
+| `bHidden` | `Bool` | 4123802426 | 16,105 | 26 |
+| `Pulsate` | `Bool` | 3211685722 | 14,790 | 25 |
+| `Defuser` | `ObjectNetGuid` | 1324040165 | 12,681 | 25 |
+| `StartOfRoundMoneyCache` | `Int32` | 2290153656 | 11,939 | 10 |
+| `OldCarrier` | `ObjectNetGuid` | 3650253119 | 11,656 | 26 |
+| `StartOfRoundLoadoutValueCache` | `Int32` | 3549149446 | 11,355 | 10 |
+| `SpawnedActor` | `ObjectNetGuid` | 944466432 | 11,102 | 24 |
+| `VotesNeeded` | `Int32` | 636732861 | 10,941 | 28 |
+| `bValidActor` | `Bool` | 1422349623 | 10,191 | 24 |
+| `TotalTimeForCurrentState` | `Float` | 2140525032 | 10,123 | 28 |
+| `DaggersRemaining` | `Int32` | 4033540970 | 9,892 | 25 |
+| `SubscribedToComponent` | `ObjectNetGuid` | 3385325008 | 9,505 | 14 |
+| `ContextActor` | `ObjectNetGuid` | 2032464971 | 9,160 | 26 |
+| `MaxFlashDuration` | `Double` | 3938467084 | 8,485 | 18 |
+| `bShouldUseMeshMaterialManager` | `Bool` | 962048367 | 8,398 | 10 |
+| `bIsRecording` | `Bool` | 281549743 | 7,595 | 14 |
+| `PlayerMovingInSlowField` | `Bool` | 2424469202 | 7,062 | 23 |
+| `HitCharacter` | `ObjectNetGuid` | 2752856521 | 6,287 | 24 |
+| `bAllowCorpseMovement` | `Bool` | 4078173117 | 6,240 | 14 |
+| `DamageCauser` | `ObjectNetGuid` | 60302591 | 6,148 | 14 |
+| `AbilitySystem` | `ObjectNetGuid` | 770468446 | 5,914 | 26 |
+| `CurrentlyAttachedActor` | `ObjectNetGuid` | 181589433 | 5,697 | 22 |
+| `Is Placed In World` | `Bool` | 2433885202 | 5,534 | 11 |
+| `IsOwnerAlive` | `Bool` | 3186661938 | 5,318 | 11 |
+| `RewindEndPointLocation` | `VectorDouble` | 2110657263 | 5,035 | 14 |
+| `bWasBackstab` | `Bool` | 1816745053 | 4,918 | 26 |
+| `bAlwaysFastEquipNormalSpeed` | `Bool` | 2087295095 | 4,902 | 14 |
+| `bIsRewinding` | `Bool` | 689322255 | 4,539 | 14 |
+| `SpawnedTargetingForm` | `ObjectNetGuid` | 3647856333 | 4,084 | 11 |
+| `KilledActor` | `ObjectNetGuid` | 883078002 | 3,981 | 26 |
+| `CheckpointNumber` | `Int32` | 4019761052 | 3,872 | 25 |
+| `Progress` | `Double` | 1974666688 | 3,872 | 25 |
+| `Position` | `VectorDouble` | 3030909687 | 3,695 | 20 |
+| `RegenPool` | `Double` | 3985044800 | 3,403 | 25 |
+| `RewindPathSplineLength` | `Double` | 4122439715 | 3,360 | 14 |
+| `TrackedActor` | `ObjectNetGuid` | 3754994936 | 3,240 | 18 |
+| `bHasTrackedSubobjects` | `Bool` | 2038623359 | 3,150 | 1 |
+| `NewValue` | `Float` | 2895311715 | 2,958 | 26 |
+| `OldValue` | `Float` | 190841973 | 2,956 | 26 |
+| `UsingAltAnims` | `Bool` | 1985392790 | 2,856 | 13 |
+| `DEPRECATED_CooldownSeconds` | `Double` | 948235221 | 2,790 | 6 |
+| `Time to Expand` | `Double` | 1277509774 | 2,713 | 17 |
+| `FlashTrap` | `ObjectNetGuid` | 108597674 | 2,269 | 11 |
+| `OptionalID` | `Int32` | 1794649802 | 2,150 | 18 |
+| `ChargePercent` | `Double` | 1228278361 | 1,379 | 17 |
+| `Turret` | `ObjectNetGuid` | 3052165368 | 1,050 | 7 |
 
 ## Player identity
 
@@ -386,6 +567,7 @@ with its own field and be absent from the player roster. The
 | Two players on the same agent | disambiguated by `subject` (characterId alone can't) | ✅ |
 | Display name / Riot ID | — | ❌ not established by the available evidence |
 | `ProfileName` | PlayerState replicated FString | ✅ exact string decoded; its purpose is not established as a display name or Riot ID |
+| `BombPlayerState.UniqueId`, `OwnerExclusivePlayerInfo.AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId` | `FUniqueNetIdRepl` (checksum 1496955607 for `UniqueId`) | ✅ 408-bit window: one u8 prefix byte, then two FStrings (type and id); `value_str` compact JSON `{"prefix":248,"type":"Riot","id":"<uuid>"}`; decoded id equals `manifest.players.subject` (10/10 on a 13.11 export; 14,356 `UniqueId` rows across 28 builds main+checkpoint and 82,001 `SubjectUniqueId` rows across 19 builds). An account UUID, not a display name |
 
 `SpawnedCharacter` is replicated again as 0 when a player disconnects, so the
 rule is **last non-zero write wins** -- 0 is not a NetGUID. Last-write-wins lost

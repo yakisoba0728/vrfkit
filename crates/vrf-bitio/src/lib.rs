@@ -175,9 +175,16 @@ fn decode_fstring_bytes(bytes: &[u8], utf16: bool, bad: BitError) -> Result<Stri
         let units = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]));
-        char::decode_utf16(units)
-            .collect::<core::result::Result<_, _>>()
-            .map_err(|_| bad)
+        // Checkpoint paths are usually ASCII. Decode into one allocation in
+        // that case; multi-byte scalars can still grow the string as needed.
+        let mut text = String::with_capacity(bytes.len() / 2);
+        for scalar in char::decode_utf16(units) {
+            let Ok(ch) = scalar else {
+                return Err(bad);
+            };
+            text.push(ch);
+        }
+        Ok(text)
     } else {
         let bytes = if bytes.last() == Some(&0) {
             &bytes[..bytes.len() - 1]
@@ -361,6 +368,42 @@ impl<'a> BitReader<'a> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
+    /// Read a RepLayout field header: handle plus one, then its payload bit
+    /// count. A zero encoded handle ends the list with no length. This only
+    /// consumes the header; the caller still checks the declared payload.
+    /// Same errors and final position as the individual packed reads.
+    #[inline]
+    pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>> {
+        // One load covers a one-byte handle and a one- or two-byte width.
+        // Bytes after a short header can be anything, including payload bits.
+        if self.bits_remaining() >= 24 {
+            let abs = self.start_bit + self.pos;
+            let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
+            let first = word as u8;
+            if first & 1 == 0 {
+                if first == 0 {
+                    self.pos += 8;
+                    return Ok(None);
+                }
+                let handle = u32::from(first >> 1) - 1;
+                let width = (word >> 9) as u32 & 127;
+                if word & 0x100 == 0 {
+                    self.pos += 16;
+                    return Ok(Some((handle, width)));
+                }
+                if word & 0x1_0000 == 0 {
+                    self.pos += 24;
+                    let high = (word >> 17) as u32 & 127;
+                    return Ok(Some((handle, width | (high << 7))));
+                }
+            }
+        }
+        let Some(handle) = self.read_int_packed()?.checked_sub(1) else {
+            return Ok(None);
+        };
+        Ok(Some((handle, self.read_int_packed()?)))
+    }
+
     /// Read Unreal's `SerializeIntPacked`: per byte, 7 payload bits above a
     /// continuation bit, chunks little-endian. One register load when the
     /// window holds all five possible bytes, a byte loop otherwise, with the
@@ -482,24 +525,64 @@ impl<'a> BitReader<'a> {
         if scale == 0 {
             return Err(BitError::InvalidVectorScale { scale });
         }
-        let info = u64::from(self.read_serialized_int(128)?);
-        let component_bits = (info & 63) as u32;
-        let extra_info = info >> 6;
-
-        if component_bits > 0 {
-            let [x, y, z] = self.read_quantized_components(component_bits)?;
-            if extra_info > 0 {
-                let divisor = f64::from(scale);
-                Ok([x as f64 / divisor, y as f64 / divisor, z as f64 / divisor])
-            } else {
-                Ok([x as f64, y as f64, z as f64])
-            }
-        } else if extra_info == 0 {
-            let mut f32_component = || self.read_f32().map(f64::from);
-            Ok([f32_component()?, f32_component()?, f32_component()?])
+        let (components, scaled) = if let Some(vector) = self.try_small_vector() {
+            vector
         } else {
-            Ok([self.read_f64()?, self.read_f64()?, self.read_f64()?])
+            let info = self.read_serialized_int(128)?;
+            let bits = info & 63;
+            let scaled = info & 64 != 0;
+            if bits == 0 {
+                if scaled {
+                    return Ok([self.read_f64()?, self.read_f64()?, self.read_f64()?]);
+                }
+                let mut component = || self.read_f32().map(f64::from);
+                return Ok([component()?, component()?, component()?]);
+            }
+            (self.read_quantized_components(bits)?, scaled)
+        };
+        if scaled {
+            Ok(components.map(|x| x as f64 / f64::from(scale)))
+        } else {
+            Ok(components.map(|x| x as f64))
         }
+    }
+
+    /// Most movement positions and velocities fit in the low 63 bits of
+    /// one word after the 7-bit header. Ten input bytes cover any alignment.
+    /// A short logical window must still take the ordinary reads for their
+    /// exact EOF positions, even with more bytes in the backing slice.
+    #[inline]
+    fn try_small_vector(&mut self) -> Option<([i64; 3], bool)> {
+        let abs = self.start_bit + self.pos;
+        let (low, rest) = self
+            .data
+            .get((abs >> 3) as usize..)?
+            .split_first_chunk::<8>()?;
+        let high = rest.first_chunk::<2>()?;
+        let offset = (abs & 7) as u32;
+        let low = u64::from_le_bytes(*low);
+        let header = (low >> offset) as u32;
+        let bits = header & 63;
+        let width = 7 + 3 * bits;
+        if !(1..=21).contains(&bits) || u64::from(width) > self.bits_remaining() {
+            return None;
+        }
+        let shift = offset + 7;
+        let packed = (low >> shift) | (u64::from(u16::from_le_bytes(*high)) << (64 - shift));
+        self.pos += u64::from(width);
+        Some((Self::unpack_components(packed, bits), header & 64 != 0))
+    }
+
+    #[inline]
+    fn unpack_components(raw: u64, bits: u32) -> [i64; 3] {
+        let sign = 1u64 << (bits - 1);
+        let mask = (1u64 << bits) - 1;
+        let component = |word: u64| ((word & mask) ^ sign).wrapping_sub(sign) as i64;
+        [
+            component(raw),
+            component(raw >> bits),
+            component(raw >> (bits * 2)),
+        ]
     }
 
     /// Three two's-complement components of `bits` bits each: one read when
@@ -512,18 +595,11 @@ impl<'a> BitReader<'a> {
             (1..=63).contains(&bits),
             "component_bits must be 1..=63, got {bits}"
         );
-        let sign_bit = 1u64 << (bits - 1);
-        let sign_extend = |raw: u64| (raw ^ sign_bit).wrapping_sub(sign_bit) as i64;
-
         if bits * 3 <= 64 {
-            let raw = self.read_bits(bits * 3)?;
-            let mask = (1u64 << bits) - 1;
-            Ok([
-                sign_extend(raw & mask),
-                sign_extend((raw >> bits) & mask),
-                sign_extend((raw >> (bits * 2)) & mask),
-            ])
+            Ok(Self::unpack_components(self.read_bits(bits * 3)?, bits))
         } else {
+            let sign_bit = 1u64 << (bits - 1);
+            let sign_extend = |raw: u64| (raw ^ sign_bit).wrapping_sub(sign_bit) as i64;
             let mut component = || self.read_bits(bits).map(sign_extend);
             Ok([component()?, component()?, component()?])
         }
@@ -588,15 +664,7 @@ impl<'a> BitReader<'a> {
         let mut bytes = alloc::vec![0; byte_len as usize];
         self.copy_bits_to(&mut bytes, byte_len * 8)?;
         if utf16 {
-            if bytes.ends_with(&[0, 0]) {
-                bytes.truncate(bytes.len() - 2);
-            }
-            let units = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]));
-            char::decode_utf16(units)
-                .collect::<core::result::Result<_, _>>()
-                .map_err(|_| bad)
+            decode_fstring_bytes(&bytes, true, bad)
         } else {
             if bytes.last() == Some(&0) {
                 bytes.pop();
@@ -717,14 +785,12 @@ fn load_u64_padded(data: &[u8], byte: usize) -> u64 {
             .enumerate()
             .fold(0, |word, (i, &b)| word | u64::from(b) << (8 * i));
     };
-    // `byte` is past `data.len() - 8` here, so the shift is at least 8; it
-    // reaches 64 only when no byte is left.
-    let shift = byte.saturating_sub(data.len() - 8).saturating_mul(8);
-    if shift >= 64 {
-        0
-    } else {
-        u64::from_le_bytes(*last) >> shift
+    if byte >= data.len() {
+        return 0;
     }
+    // `byte` is past `data.len() - 8` here, so the shift is 8..=56.
+    let shift = (byte + 8 - data.len()) * 8;
+    u64::from_le_bytes(*last) >> shift
 }
 
 /// The low `count` bits set, `count` in `1..=64`: a right shift is defined at 64,
@@ -1038,6 +1104,50 @@ mod tests {
     }
 
     #[test]
+    fn packed_field_headers_match_two_reads_at_every_alignment_and_truncation() {
+        fn reference(reader: &mut BitReader<'_>) -> Result<Option<(u32, u32)>> {
+            match reference_int_packed(reader)? {
+                0 => Ok(None),
+                encoded => Ok(Some((encoded - 1, reference_int_packed(reader)?))),
+            }
+        }
+
+        let mut headers = vec![
+            vec![3, 0, 1, 0], // Noncanonical one and zero.
+            vec![0xff; 5],
+            vec![2, 0xff, 0xff, 0xff, 0xff, 32],
+        ];
+        for handle in [0, 1, 127, 128, u32::MAX] {
+            for width in [0, 1, 127, 128, 341, 16_383, 16_384, u32::MAX] {
+                let mut header = encode_int_packed(handle);
+                header.extend(encode_int_packed(width));
+                header.extend([0xff, 0x85, 0]);
+                headers.push(header);
+            }
+        }
+        for header in headers {
+            for offset in 0..8 {
+                let mut data = vec![0; header.len() + 1];
+                for (i, &byte) in header.iter().enumerate() {
+                    put_bits(&mut data, offset + 8 * i as u64, u64::from(byte), 8);
+                }
+                for bits in 0..=header.len() as u64 * 8 {
+                    let mut parent = BitReader::new(&data);
+                    parent.skip_bits(offset).unwrap();
+                    let mut fast = parent.sub_reader(bits).unwrap();
+                    let mut slow = fast.clone();
+                    assert_eq!(
+                        fast.read_packed_field_header(),
+                        reference(&mut slow),
+                        "{header:?} offset {offset} length {bits}"
+                    );
+                    assert_eq!(fast.position(), slow.position());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn int_packed_register_path_decodes_every_length_at_every_bit_offset() {
         let values = [
             0u32,
@@ -1216,6 +1326,78 @@ mod tests {
     }
 
     #[test]
+    fn vectors_match_the_wire_and_stop_at_every_truncated_window() {
+        for offset in 0..8u64 {
+            for header in 0..128u32 {
+                let mut data = pattern(32);
+                for i in 0..7 {
+                    let at = offset as usize + i;
+                    let mask = 1 << (at % 8);
+                    data[at / 8] &= !mask;
+                    if header & (1 << i) != 0 {
+                        data[at / 8] |= mask;
+                    }
+                }
+                let width = match header {
+                    0 => 32,
+                    64 => 64,
+                    _ => header & 63,
+                };
+                let size = 7 + 3 * u64::from(width);
+                let expected = [0, 1, 2].map(|i| {
+                    let raw = reference_bits(&data, offset + 7 + i * u64::from(width), width);
+                    match header {
+                        0 => f64::from(f32::from_bits(raw as u32)),
+                        64 => f64::from_bits(raw),
+                        _ => {
+                            let shift = 64 - width;
+                            let signed = ((raw << shift) as i64) >> shift;
+                            signed as f64 / if header < 64 { 1.0 } else { 100.0 }
+                        }
+                    }
+                });
+                // Exercise both the full backing slice and a physical tail.
+                let end = (offset + size).div_ceil(8) as usize;
+                for bytes in [&data[..], &data[..end]] {
+                    let mut parent = BitReader::new(bytes);
+                    parent.skip_bits(offset).unwrap();
+                    let mut r = parent.sub_reader(size).unwrap();
+                    let got = r.read_quantized_vector(100).unwrap();
+                    assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
+                    assert_eq!(r.position(), size);
+                }
+                // A short packed triple fails atomically. Wide vectors
+                // retain the preceding complete components on failure.
+                let step = if width <= 21 {
+                    size - 7
+                } else {
+                    u64::from(width)
+                };
+                let mut parent = BitReader::new(&data);
+                parent.skip_bits(offset).unwrap();
+                for length in 0..size {
+                    let mut r = parent.clone().sub_reader(length).unwrap();
+                    let (position, requested) = if length < 7 {
+                        (0, 7)
+                    } else {
+                        (7 + (length - 7) / step * step, step)
+                    };
+                    assert_eq!(
+                        r.read_quantized_vector(100),
+                        Err(BitError::Eof {
+                            position,
+                            length,
+                            requested
+                        }),
+                        "header={header} offset={offset} length={length}",
+                    );
+                    assert_eq!(r.position(), position);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn component_bits_of_63_reads_all_189_declared_bits() {
         // Header 63 (the widest width), then 1, -1 and -2^62 from bits 7, 70
         // and 133, each 63 bits.
@@ -1274,6 +1456,41 @@ mod tests {
         }
         let mut r = BitReader::new(&data);
         assert_eq!(r.read_fstring(1024).unwrap(), "hi");
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn utf16_alignment_preserves_surrogates_terminators_and_error_positions() {
+        for (units, expected) in [
+            (
+                &[0xd83d_u16, 0xde03, 0, 0x20ac, 0][..],
+                Some("\u{1f603}\0\u{20ac}"),
+            ),
+            (&[0xd83d, 0xde03, 0, 0], Some("\u{1f603}\0")),
+            (&[0x20ac, 0x20ac], Some("\u{20ac}\u{20ac}")),
+            (&[0xd83d, 0], None),
+            (&[0xdc00], None),
+        ] {
+            let mut bytes = (-(units.len() as i32)).to_le_bytes().to_vec();
+            bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            let width = bytes.len() as u64 * 8;
+            for offset in 0..8 {
+                let mut data = vec![0; bytes.len() + 1];
+                for pos in 0..width {
+                    let at = pos + offset;
+                    data[(at >> 3) as usize] |= bit(&bytes, pos) << (at & 7);
+                }
+                let mut reader = BitReader::with_bit_len(&data, offset + width).unwrap();
+                reader.skip_bits(offset).unwrap();
+                assert_eq!(
+                    reader.read_fstring(1024),
+                    expected
+                        .map(String::from)
+                        .ok_or(BitError::InvalidString { position: offset })
+                );
+                assert!(reader.at_end());
+            }
+        }
     }
 
     #[cfg(feature = "alloc")]

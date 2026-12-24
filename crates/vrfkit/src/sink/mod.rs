@@ -8,8 +8,9 @@
 //! emitted whole as one marked preservation row, never as fabricated fields, so
 //! the Parquet output stays a **lossless** representation of the stream.
 //!
-//! `vrfkit validate` runs this whole path and writes no file, so it times the
-//! sink alone: docs/PERFORMANCE_NOTES.md#what-the-whole-sink-costs.
+//! Validation performs the same walks and counts the same rows. Where no
+//! other pass consumes a field, it checks the original bits in place and
+//! omits the row and its display text.
 
 mod blobs;
 mod failure_stats;
@@ -26,8 +27,8 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use vrf_decode::{
-    ArrayDecodeStats, GroupHashState, OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayStats,
-    OverlayTable, group_hash_state,
+    ArrayDecodeStats, GroupHashState, OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayResolution,
+    OverlayStats, OverlayTable, group_hash_state, validate_overlay_resolved,
 };
 use vrf_export::{
     ActorRecord, CheckpointBlockRecord, CheckpointIdentity, FieldRecord, FieldValue,
@@ -63,15 +64,19 @@ pub struct PlayerIdentity {
 }
 
 /// State that must outlive a packet. `ExportSink` is rebuilt for every packet
-/// (it borrows the `NetGuidCache` mutably), so the channel archetypes, the two
-/// memos and the name pool live here, or they would never warm up.
+/// (it borrows the `NetGuidCache` mutably), so persistent state and warm caches
+/// live here.
 #[derive(Debug, Clone, Default)]
 pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
     archetypes: FxHashMap<u32, ChannelArchetype>,
     block_paths: BlockPathMemo,
     field_names: FieldNameMemo,
+    /// Temporarily taken out while a caller pushes the decoded children.
+    /// An early refusal just drops the scratch and leaves an empty decoder.
+    array_fields: vrf_decode::StructArrayDecoder,
     names: NameInterner,
+    effects: rpc::EffectMemo,
     /// One line per block whose inner stream did not walk, capped at
     /// [`MAX_STREAM_FAILURE_RECORDS`]: a wrong transform fails nearly every
     /// block and the first few dozen say it all; the population is in `failures`.
@@ -83,6 +88,11 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
+    fn recycle_fields(&mut self, mut decoder: vrf_decode::StructArrayDecoder) {
+        decoder.trim();
+        self.array_fields = decoder;
+    }
+
     /// Record one stream failure, up to the cap.
     pub fn push_stream_failure(&mut self, line: String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
@@ -173,6 +183,18 @@ pub struct ExportStats {
     /// PlayspaceComponent.AuthPlayspaces parents routed on the observed build
     /// whose parent/member declarations differ: raw parent kept, no children.
     pub playspace_auth_playspaces_declaration_refusals: u64,
+    /// Empty AttachChildren deltas carrying exactly one final zero byte. The
+    /// measured route keeps that byte in its raw parent.
+    pub attach_children_empty_trailers: u64,
+    /// AttachChildren parents routed on the observed build whose parent/member
+    /// declarations differ: raw parent kept, no children.
+    pub attach_children_declaration_refusals: u64,
+    /// Empty AttachmentDataAssets deltas carrying exactly one final zero byte.
+    /// The measured route keeps that byte in its raw parent.
+    pub attachment_data_assets_empty_trailers: u64,
+    /// AttachmentDataAssets parents routed on the observed build whose
+    /// parent/member declarations differ: raw parent kept, no children.
+    pub attachment_data_assets_declaration_refusals: u64,
     /// EffectContainer RPC parameters turned into a `value_str` JSON array:
     /// the decoder's only success signal there, as the overlay buckets are
     /// filled first. Failures land in `overlay.decoded_err`; the
@@ -289,6 +311,8 @@ pub struct ExportStats {
     pub route_children_ability_effect_locations: u64,
     pub route_children_actor_list_actors: u64,
     pub route_children_playspace_auth_playspaces: u64,
+    pub route_children_attach_children: u64,
+    pub route_children_attachment_data_assets: u64,
 }
 
 /// `counters` and `counters_mut` over one list per struct. Each destructure
@@ -329,6 +353,8 @@ export_counters! {
         visible_character_overrides_empty_trailers, focus_projectiles_empty_trailers, focus_projectiles_declaration_refusals,
         actor_list_actors_empty_trailers, actor_list_actors_declaration_refusals,
         playspace_auth_playspaces_empty_trailers, playspace_auth_playspaces_declaration_refusals,
+        attach_children_empty_trailers, attach_children_declaration_refusals,
+        attachment_data_assets_empty_trailers, attachment_data_assets_declaration_refusals,
         ability_effect_locations_empty_trailers,
         effect_blobs_decoded,
         struct_blobs_decoded, multi_contents_items_emitted, cnc_rpcs_emitted,
@@ -347,7 +373,8 @@ export_counters! {
         route_children_visible_character_overrides, route_children_auth_using_characters,
         route_children_spawned_attributes, route_children_spotted_characters,
         route_children_ability_effect_locations, route_children_actor_list_actors,
-        route_children_playspace_auth_playspaces
+        route_children_playspace_auth_playspaces, route_children_attach_children,
+        route_children_attachment_data_assets
     } except { overlay, array, struct_blob_first_error, movement_first_error }
     "overlay_" OverlayStats.overlay {
         decoded_ok, decoded_err, raw_or_skip, not_in_table, no_field_name, handle_conflicts_refused
@@ -359,6 +386,27 @@ export_counters! {
 }
 
 impl ExportStats {
+    /// Count a plain field during validation or diagnostics. There is no
+    /// additive pass, identity lookup or output row that needs its value.
+    fn check_plain_field(
+        &mut self,
+        resolution: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        reader: vrf_bitio::BitReader<'_>,
+        bit_count: u32,
+    ) {
+        validate_overlay_resolved(
+            resolution,
+            group,
+            name,
+            reader,
+            bit_count,
+            &mut self.overlay,
+        );
+        self.fields_emitted += 1;
+    }
+
     /// `route`'s child-row counter; no wildcard, so a new route does not
     /// compile until it has one.
     fn route_children(&mut self, route: MeasuredArrayRoute) -> &mut u64 {
@@ -394,6 +442,10 @@ impl ExportStats {
             MeasuredArrayRoute::ActorListActors => &mut self.route_children_actor_list_actors,
             MeasuredArrayRoute::PlayspaceAuthPlayspaces => {
                 &mut self.route_children_playspace_auth_playspaces
+            }
+            MeasuredArrayRoute::AttachChildren => &mut self.route_children_attach_children,
+            MeasuredArrayRoute::AttachmentDataAssets => {
+                &mut self.route_children_attachment_data_assets
             }
         }
     }
@@ -631,6 +683,9 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
+    /// Only the validation and diagnostic main passes turn this off.
+    /// Both still run every decoder, including overlay error reporting.
+    pub(crate) retain_fields_and_movement: bool,
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
@@ -680,8 +735,7 @@ impl<'a> ExportSink<'a> {
         records.actors.clear();
         records.partials.clear();
         records.checkpoint_blocks.clear();
-        let current_group_path = empty_group_path();
-        let current_group_hash = group_hash_state(&current_group_path);
+        let (current_group_path, current_group_hash) = empty_group();
         Self {
             cache,
             channel_state,
@@ -689,6 +743,7 @@ impl<'a> ExportSink<'a> {
             packet_id: 0,
             records,
             stats,
+            retain_fields_and_movement: true,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -756,9 +811,13 @@ impl<'a> ExportSink<'a> {
 
     /// Push one field row, stamped with the current block context. Every
     /// `FieldRecord` this crate produces is built and counted here, so no call
-    /// site can get the six block-context columns or `fields_emitted` wrong.
+    /// site can get the six block-context columns wrong. A stats-only walk
+    /// counts plain fields directly in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, row: FieldValues) {
         self.stats.fields_emitted += 1;
+        if !self.retain_fields_and_movement {
+            return;
+        }
         self.records.fields.push(FieldRecord {
             time_ms: self.time_ms,
             packet_id: self.packet_id,
@@ -795,13 +854,18 @@ struct FieldValues {
     value: FieldValue,
 }
 
-/// The group path a sink starts with: one process-wide empty `Arc`, not an
-/// allocation per packet. Observable only if a field arrived before its
-/// content block, which the framer never does.
-fn empty_group_path() -> Arc<str> {
+/// The group path and hash state a sink starts with: one process-wide empty
+/// `Arc`, not an allocation or a hash per packet. Observable only if a field
+/// arrived before its content block, which the framer never does.
+fn empty_group() -> (Arc<str>, GroupHashState) {
     use std::sync::OnceLock;
-    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
+    static EMPTY: OnceLock<(Arc<str>, GroupHashState)> = OnceLock::new();
+    let (path, hash) = EMPTY.get_or_init(|| {
+        let path: Arc<str> = Arc::from("");
+        let hash = group_hash_state(&path);
+        (path, hash)
+    });
+    (Arc::clone(path), *hash)
 }
 
 impl GuidPathSink for ExportSink<'_> {

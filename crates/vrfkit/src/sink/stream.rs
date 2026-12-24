@@ -1,7 +1,7 @@
 //! The `vrf-net` callbacks: `FieldSink` takes replicated properties and RPCs,
 //! `ReplicationSink` actor lifecycle, content-block framing and the failure
-//! paths. Every row goes through `ExportSink::push_field`, so the six
-//! block-context columns are stamped in exactly one place.
+//! paths. Every retained field row goes through `ExportSink::push_field`,
+//! so the six block-context columns are stamped in exactly one place.
 
 use std::sync::Arc;
 
@@ -21,9 +21,9 @@ use vrf_net::pipeline::{
 };
 use vrf_net::types::{FVector, NetworkGuid};
 
-use super::blobs::PlayerField;
+use super::blobs::{FieldRoute, PlayerField};
 use super::field_names::FieldInfo;
-use super::intern::put;
+use super::intern::push_u32;
 use super::paths::{
     channel_archetype, combined_candidate, retire_channel_archetype, set_channel_archetype,
 };
@@ -145,6 +145,17 @@ impl FieldSink for ExportSink<'_> {
             route,
             overlay,
         } = self.resolve_field_info(handle);
+        // A plain property has no other consumer, including player tracking.
+        if !self.retain_fields_and_movement && route == FieldRoute::PLAIN {
+            self.stats.check_plain_field(
+                overlay,
+                &self.current_group_path,
+                field_name.as_deref(),
+                reader,
+                bit_count,
+            );
+            return;
+        }
         let raw_bits = copy_raw_bits(reader, bit_count);
 
         // Additive passes, each a no-op unless it owns the field; the parent row
@@ -202,16 +213,19 @@ impl FieldSink for ExportSink<'_> {
                 ..FieldValues::default()
             });
         } else if bit_count > 0 {
-            let fallback_reader = reader.clone();
-            let parsed = self.try_parse_rpc_params(handle, reader, field_name.as_deref());
-            if !parsed {
+            if let Err(reader) =
+                self.try_parse_rpc_params_retaining(handle, reader, field_name.as_deref())
+            {
                 // Nothing walked (no function name, or no parameter before the
                 // stream ended): one raw row for the whole payload.
                 self.push_field(FieldValues {
                     handle,
                     field_name,
                     bit_count,
-                    raw_bits: copy_raw_bits(fallback_reader, bit_count),
+                    raw_bits: self
+                        .retain_fields_and_movement
+                        .then(|| copy_raw_bits(reader, bit_count))
+                        .flatten(),
                     ..FieldValues::default()
                 });
             }
@@ -265,7 +279,9 @@ impl ExportSink<'_> {
         let time_ms = self.time_ms;
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
-        let result = if self.records.movement_capture != MovementCapture::Rows {
+        let result = if !self.retain_fields_and_movement {
+            vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
+        } else if self.records.movement_capture != MovementCapture::Rows {
             // A negative wire packet ID has no u32 identity: the source is
             // absent, never a wrapped plausible packet number.
             let source = self.current_movement_context.and_then(|context| {
@@ -408,7 +424,8 @@ impl ExportSink<'_> {
             });
 
             let field_name = self.channel_state.names.intern_fmt(|out| {
-                put(out, format_args!("_cnc_h{}", rpc.handle));
+                out.push_str("_cnc_h");
+                push_u32(out, rpc.handle);
             });
 
             self.push_field(FieldValues {
@@ -1377,6 +1394,47 @@ mod tests {
         bits
     }
 
+    #[test]
+    fn stats_only_fields_keep_identity_errors_and_rpc_fallback_counts() {
+        const AMMO: &str = "/Script/ShooterGame.AmmoComponent";
+        let mut rig = Rig::default();
+        for (id, path, name) in [
+            (1, BOMB_PLAYER_STATE, "SpawnedCharacter"),
+            (2, AMMO, "AuthResourceAmount"),
+        ] {
+            rig.cache
+                .add_export_group(vrf_schema::NetFieldExportGroup::new(path.into(), id, 1))
+                .unwrap();
+            assert!(rig.cache.set_field_on_group(
+                id,
+                vrf_schema::NetFieldExport {
+                    handle: 0,
+                    compatible_checksum: 0,
+                    name: name.into(),
+                }
+            ));
+        }
+        let mut sink = rig.sink();
+        sink.retain_fields_and_movement = false;
+        sink.current_actor_guid = 50;
+        sink.set_current_group_path(Arc::from(BOMB_PLAYER_STATE));
+        sink.on_field(0, 8, BitReader::new(&[84]));
+        assert_eq!(sink.channel_state.players[&50].character_net_guids, [42]);
+
+        sink.set_current_group_path(Arc::from(AMMO));
+        sink.on_field(0, 32, BitReader::new(&[0; 4]));
+        sink.on_field(0, 31, BitReader::new(&[0; 4]));
+        assert_eq!(sink.stats.overlay.decoded_ok, 2);
+        assert_eq!(sink.stats.overlay.error_report.total_errors(), 1);
+
+        let (bytes, bits) = rpc_payload_with_suffix(4).finish();
+        let rpc = BitReader::with_bit_len(&bytes, u64::from(bits)).unwrap();
+        assert!(sink.try_parse_rpc_params(7, rpc, Some("SomeFunction")));
+        assert_eq!(sink.stats.rpc_suffix_bits_dropped, 4);
+        assert_eq!(sink.stats.fields_emitted, 5);
+        assert!(sink.records.fields.is_empty());
+    }
+
     /// Bits after the zero-handle terminator are counted, not rejected, and the
     /// rows already parsed stay (see `ExportStats::rpc_suffix_bits_dropped`).
     #[test]
@@ -1517,6 +1575,36 @@ mod tests {
             .extend_bits(&array)
             .int_packed(0);
         rpc
+    }
+
+    #[test]
+    fn stats_only_movement_counts_partial_and_complete_rpcs_without_materializing_rows() {
+        let mut totals = Vec::new();
+        for retain in [true, false] {
+            let mut rig = movement_test_rig();
+            let mut sink = rig.sink();
+            sink.retain_fields_and_movement = retain;
+            sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
+            for (count, fail) in [(2, false), (3, true)] {
+                let bits = movement_rpc_fixture(count, fail);
+                sink.on_rpc(
+                    0,
+                    bits.len() as u32,
+                    BitReader::with_bit_len(&pack(&bits), bits.len() as u64).unwrap(),
+                );
+            }
+            assert_eq!(sink.stats.movement_rpc_errors, 1);
+            assert_eq!(sink.stats.fields_emitted, 2);
+            if retain {
+                assert_eq!(sink.records.movement.len(), 4);
+                assert_eq!(sink.records.fields.len(), 2);
+            } else {
+                assert_eq!(sink.records.movement.capacity(), 0);
+                assert_eq!(sink.records.fields.capacity(), 0);
+            }
+            totals.push(sink.stats.counters());
+        }
+        assert_eq!(totals[0], totals[1]);
     }
 
     #[test]

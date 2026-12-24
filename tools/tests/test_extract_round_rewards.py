@@ -120,9 +120,10 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def setUp(self):
         self.export = self.tmp()
 
-    def write(self, rows, *, rewards=REWARDS):
-        fields = [{"handle": h, "name": n, "compatible_checksum": 0} for n, h in H.items()]
-        fields += [{"handle": h, "name": "Rewards", "compatible_checksum": 0} for h in rewards]
+    def write(self, rows, *, rewards=REWARDS, suffix=""):
+        fields = [{"handle": h, "name": n + suffix, "compatible_checksum": 0} for n, h in H.items()]
+        fields += [{"handle": h, "name": "Rewards" + suffix, "compatible_checksum": 0}
+                   for h in rewards]
         (self.export / "manifest.json").write_text(json.dumps({
             "players": [{"actor_net_guid": STATE_GUID, "subject": SUBJECT}],
             "net_field_export_groups": [{"path": OEPI, "fields": fields}]}), encoding="utf-8")
@@ -164,6 +165,28 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(counts["round ends"], 1)
         self.assertEqual(counts["round ends: no TrackedRewards window yet"], 1)
         self.assertEqual(counts["round ends: equal"], 0)
+
+    def test_a_round_end_after_the_last_money_write_is_unchanged_not_missing(self):
+        _, counts, problems = self.build([
+            rewards_window(10, 1, [(0, element("WinRound", 1, 3000))]),
+            money(20, 3800), end_of_round(30, 800)])
+        self.assertEqual(problems, [])
+        self.assertEqual(counts["round ends: balance already the expected value, no Money row"], 1)
+        self.assertEqual(counts["round ends: no Money at or after E"], 0)
+        _, counts, problems = self.build([
+            rewards_window(10, 1, [(0, element("WinRound", 1, 3000))]),
+            money(20, 1000), end_of_round(30, 800)])
+        self.assertEqual(problems, [])
+        self.assertEqual(counts["round ends: balance already the expected value, no Money row"], 0)
+        self.assertEqual(counts["round ends: no Money at or after E"], 1)
+
+    def test_property_guid_suffixed_declarations_and_rows_are_read(self):
+        suffix = "_0_" + "B" * 32
+        rows = [dict(r, field_name=r["field_name"] + suffix) for r in won_round()]
+        rows, counts, problems = self.build(rows, suffix=suffix)
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["reward_name"], r["credits"]) for r in rows], [("WinRound", 3000)])
+        self.assertEqual(counts["round ends: equal"], 1)
 
     def test_same_packet_money_and_truncation_respect_physical_order(self):
         _, counts, problems = self.build([

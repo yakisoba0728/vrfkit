@@ -109,6 +109,18 @@ class BuildScopeTests(unittest.TestCase):
                     tool.extract(export)
 
 
+    def test_cli_prints_every_counter_with_its_zero(self):
+        with tempfile.TemporaryDirectory() as t:
+            export = build_export(Path(t) / "export", "++Ares-Core+release-13.11")
+            out = Path(t) / "observations.json"
+            code, printed, _ = run_cli(tool.main, "--export", export, "--out", out, merged=True)
+            self.assertEqual(code, 0, printed)
+            result = json.loads(out.read_text(encoding="utf-8"))
+            for table, counts in result["counts"].items():
+                for key in counts:
+                    self.assertIn(f"  {table}.{key}: ", printed)
+
+
 class HashingAndDeclarationTests(unittest.TestCase):
     BUILD = "++Ares-Core+release-13.11"
 
@@ -165,6 +177,15 @@ class ExtractionTests(TempDirTestCase):
         return tool.extract_table(
             root, "fields", decl, refs or {None: ({4}, set())}
         )
+
+    def test_reference_sets_keep_checkpoint_and_column_scope(self):
+        root = self.tmp()
+        actors = pa.table({"checkpoint_index": [1, 2, 1], "actor_net_guid": [50, 70, 50]})
+        guids = pa.table({"checkpoint_index": [2, 1, 3], "net_guid": [50, 0, 90]})
+        pq.write_table(actors, root / "checkpoint_actors.parquet", row_group_size=1)
+        pq.write_table(guids, root / "checkpoint_net_guids.parquet", row_group_size=1)
+        self.assertEqual(tool.scoped_refs(root, "checkpoint_fields"),
+                         {1: ({50}, {0}), 2: ({70}, {50}), 3: (set(), {90})})
 
     def test_partial_stays_null_and_repeated_parents_keep_ordinals(self):
         got, counts = self.run_rows(fixture(True))

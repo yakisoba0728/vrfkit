@@ -1,6 +1,9 @@
 """Bit and Parquet row readers shared by the research extractors."""
 from __future__ import annotations
 
+from io import BytesIO
+
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -65,6 +68,17 @@ class Bits:
         self.pos += width
         return (value >> shift) & ((1 << width) - 1)
 
+    def _next_byte(self) -> int:
+        """One byte after the caller checked its own bit limit."""
+        pos = self.pos
+        index = pos >> 3
+        shift = pos & 7
+        byte = self.raw[index]
+        if shift:
+            byte = ((byte | self.raw[index + 1] << 8) >> shift) & 0xff
+        self.pos = pos + 8
+        return byte
+
     def read(self, width: int) -> int:
         if width < 0 or width > 64 or width > self.remaining():
             raise WireError(self.TRUNCATED)
@@ -83,7 +97,27 @@ class Bits:
         """The next `width` bits as bytes, LSB first from bit 0."""
         if width < 0 or width > self.remaining():
             raise WireError(self.OVERRUN)
-        return self._next(width).to_bytes((width + 7) // 8, "little")
+        start = self.pos
+        if (start | width) & 7 == 0:
+            self.pos += width
+            return self.raw[start >> 3:self.pos >> 3]
+        # Whole-payload integers, shifted copies and masks can each be
+        # as large as the wire field. Keep them local to one 32 KiB chunk.
+        chunk = 32 * 1024
+        if width <= chunk * 8:
+            return self._next(width).to_bytes((width + 7) // 8, "little")
+        out = BytesIO()
+        while width:
+            part = min(width, chunk * 8)
+            out.write(self._next(part).to_bytes((part + 7) // 8, "little"))
+            width -= part
+        return out.getvalue()
+
+    def take_int(self, width: int) -> int:
+        """The next `width` bits as an unsigned integer, LSB first."""
+        if width < 0 or width > self.remaining():
+            raise WireError(self.OVERRUN)
+        return self._next(width)
 
     def i32(self) -> int:
         value = self.read(32)
@@ -93,7 +127,9 @@ class Bits:
         """Unreal SerializeIntPacked: 7 value bits and a continue bit per byte."""
         value = 0
         for index in range(5):
-            byte = self.read(8)
+            if self.pos + 8 > self.end:
+                raise WireError(self.TRUNCATED)
+            byte = self._next_byte()
             if index == 4 and byte >> 1 > 15:
                 raise WireError(self.PACKED_OVERFLOW)
             value |= (byte >> 1) << (7 * index)
@@ -224,12 +260,58 @@ def weapon_theme(raw, width):
     return payload[:-1].decode("utf-8")
 
 
+def _flat_array(column):
+    return column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+
+
+def dictionary_column_to_pylist(column):
+    """A column as a Python list, sharing a dictionary column's string objects."""
+    if not pa.types.is_dictionary(column.type):
+        return column.to_pylist()
+    arr = _flat_array(column)
+    values = arr.dictionary.to_pylist()
+    return [values[i] if i is not None else None for i in arr.indices.to_pylist()]
+
+
+def string_flags(column, predicate):
+    """A `pa.bool_()` mask applying `predicate(value)` to each row's string.
+
+    A dictionary-encoded column evaluates the predicate once per dictionary
+    entry and maps rows through the indices, avoiding a full string decode;
+    null rows pass None to the predicate."""
+    if not pa.types.is_dictionary(column.type):
+        return pa.array([bool(predicate(v)) for v in column.to_pylist()],
+                        type=pa.bool_())
+    arr = _flat_array(column)
+    values = arr.dictionary.to_pylist()
+    if not values:
+        return pa.array([bool(predicate(None))] * len(arr), type=pa.bool_())
+    flags = pa.array([bool(predicate(v)) for v in values], type=pa.bool_())
+    taken = pc.take(flags, arr.indices)
+    return pc.fill_null(taken, bool(predicate(None)))
+
+
+def string_codes(column, encode, code_type=pa.int32()):
+    """An integer code per row: `encode(value)` on a dictionary once per entry
+    and mapped through its indices; null rows use `encode(None)`."""
+    null_code = encode(None)
+    if not pa.types.is_dictionary(column.type):
+        return pa.array([encode(v) for v in column.to_pylist()], type=code_type)
+    arr = _flat_array(column)
+    values = arr.dictionary.to_pylist()
+    if not values:
+        return pa.array([null_code] * len(arr), type=code_type)
+    codes = pa.array([encode(v) for v in values], type=code_type)
+    taken = pc.take(codes, arr.indices)
+    return pc.fill_null(taken, null_code)
+
+
 def read_net_guids(export, *columns):
     """`(net_guids, [each column's values])` of net_guids.parquet, one entry per
     physical row and nothing deduplicated: the callers differ on what a repeated
     GUID means."""
     table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns])
-    return table.column("net_guid").to_pylist(), [table.column(c).to_pylist() for c in columns]
+    return column_values(table.column("net_guid")), [column_values(table.column(c)) for c in columns]
 
 
 def load_net_guids(export, *columns):
@@ -247,6 +329,80 @@ def text(batch, name):
     return pc.cast(batch.column(name), pa.string())
 
 
+def _string_dictionary(column):
+    return (pa.types.is_dictionary(column.type)
+            and (pa.types.is_string(column.type.value_type)
+                 or pa.types.is_large_string(column.type.value_type)))
+
+
+def text_mask(batch, name, predicate):
+    """Evaluate a string predicate once per dictionary entry, then gather.
+
+    A null index never visits the dictionary. Apply the same predicate to
+    null explicitly, since equality, membership and Kleene combinations can
+    give different answers there.
+    """
+    column = batch.column(name)
+    if not _string_dictionary(column):
+        return predicate(text(batch, name))
+    matches = predicate(pc.cast(column.dictionary, pa.string()))
+    mask = matches.take(column.indices)
+    if column.indices.null_count:
+        missing = predicate(pa.nulls(1, type=pa.string()))[0]
+        if missing.is_valid:
+            mask = pc.if_else(column.indices.is_null(), missing, mask)
+    return mask
+
+
+def column_values(column, intern=None):
+    """As Arrow's to_pylist, sharing dictionary strings without a scalar per row.
+
+    An optional dict shares strings across separate calls, e.g. the batches
+    of a packet window. Process chunks separately as their dictionaries can
+    assign different indices to the same text.
+    """
+    if not len(column):
+        return []
+    if isinstance(column, pa.ChunkedArray):
+        if column.num_chunks == 1:
+            return column_values(column.chunk(0), intern)
+        result = []
+        for chunk in column.chunks:
+            result.extend(column_values(chunk, intern))
+        return result
+    if _string_dictionary(column):
+        indices, values = column.indices, column.dictionary
+        # A few hits can point into a large dictionary from the whole row
+        # group. Only materialize the selected strings, sharing repetitions.
+        if len(indices) < len(values):
+            used = indices.dictionary_encode()
+            values, indices = values.take(used.dictionary), used.indices
+        words = values.to_pylist()
+        if intern is not None:
+            words = [intern.setdefault(word, word) for word in words]
+        # The signed index leaves -1 free even for a full int8 dictionary.
+        lookup = np.asarray(words + [None], dtype=object)
+        ids = pc.fill_null(pc.cast(indices, pa.int64()), -1).to_numpy()
+        return lookup[ids].tolist()
+    if (pa.types.is_integer(column.type) or pa.types.is_boolean(column.type)
+            or column.type in (pa.float32(), pa.float64())):
+        if not column.null_count:
+            return column.to_numpy(zero_copy_only=False).tolist()
+        if column.null_count == len(column):
+            return [None] * len(column)
+        # Fill before conversion to preserve 64-bit integers exactly, then
+        # restore the validity mask in the Python object array.
+        fill = False if pa.types.is_boolean(column.type) else 0
+        dense = pc.fill_null(column, fill).to_numpy(zero_copy_only=False)
+        # Like to_pylist, widen a signaling float32 NaN to a Python NaN.
+        # Some NumPy versions signal invalid during this object conversion.
+        with np.errstate(invalid="ignore"):
+            values = dense.astype(object)
+        values[column.is_null().to_numpy(zero_copy_only=False)] = None
+        return values.tolist()
+    return column.to_pylist()
+
+
 def read_selected(path, columns, mask):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
@@ -256,7 +412,7 @@ def read_selected(path, columns, mask):
         for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
             hits = batch.filter(pc.fill_null(mask(batch), False))
             for name in columns:
-                out[name] += hits.column(name).to_pylist()
+                out[name] += column_values(hits.column(name))
     return out
 
 
@@ -269,7 +425,28 @@ def _row_group_outside(group, index, low, high):
     return (high is not None and stats.min >= high) or (low is not None and stats.max < low)
 
 
-def iter_selected(path, columns, mask, window=None, probe_columns=None):
+def rows_at(batch, positions, ordinal, *, tuple_columns=None):
+    """Materialize only selected rows, numbered relative to the file start.
+
+    `positions` are indices in this batch. `ordinal` counts all preceding
+    physical rows, including batches and row groups that did not match.
+    Supply `tuple_columns` to return tuples in that order instead of dicts.
+    """
+    if not len(positions):
+        return
+    hits = batch.take(positions)
+    names = hits.schema.names
+    if tuple_columns is not None and names != tuple_columns:
+        hits = hits.select(tuple_columns)
+    rows = zip(*(column_values(column) for column in hits.columns), strict=True)
+    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
+        if tuple_columns is None:
+            row = dict(zip(names, row, strict=True))
+        yield ordinal + at, row
+
+
+def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
+                  as_tuple=False):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -281,9 +458,15 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None):
     `probe_columns` first reads only those columns per row group and skips a
     group whose `mask` matches no row there; `mask` must only read those
     columns in that pass. It halves work for a selective predicate on a large
-    table with one column dictionary."""
+    table with one column dictionary. Smaller `batch_size` limits the live
+    projected columns for wide rows. `as_tuple` yields each row as a tuple in
+    the requested column order. A missing column on a selected batch is an
+    error in this mode because it would shift every following value."""
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        order = None
+        if as_tuple:
+            order = list(columns) if columns is not None else source.schema_arrow.names
         if window is None and probe_columns is None:
             plan = [None]  # one stream over every row group
         else:
@@ -309,9 +492,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None):
                         ordinal += meta.num_rows
                         continue
                 options["row_groups"] = [group]
-            for batch in source.iter_batches(batch_size=65536, columns=columns,
+            for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                              use_threads=False, **options):
                 positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
-                for at, row in zip(positions.to_pylist(), batch.take(positions).to_pylist()):
-                    yield ordinal + at, row
+                yield from rows_at(batch, positions, ordinal, tuple_columns=order)
                 ordinal += batch.num_rows

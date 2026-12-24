@@ -11,7 +11,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli, sha256_file as sha
-from wire_bits import InputError, exact_ref, iter_selected, parse_array, read_parquet, text, weapon_theme
+from wire_bits import (InputError, column_values, exact_ref, iter_selected, parse_array,
+                       read_parquet, text_mask, weapon_theme)
 
 SCHEMA_VERSION = 1
 GROUP = "/Script/ShooterGame.PlayerMatchStatsComponent"
@@ -157,25 +158,23 @@ def scoped_refs(export, table):
     from collections import defaultdict
 
     out = defaultdict(lambda: (set(), set()))
-    for r in read_parquet(
-        export / "checkpoint_actors.parquet",
-        columns=["checkpoint_index", "actor_net_guid"],
-        use_threads=False,
-    ).to_pylist():
-        out[r["checkpoint_index"]][0].add(r["actor_net_guid"])
-    for r in read_parquet(
-        export / "checkpoint_net_guids.parquet",
-        columns=["checkpoint_index", "net_guid"],
-        use_threads=False,
-    ).to_pylist():
-        out[r["checkpoint_index"]][1].add(r["net_guid"])
+    sources = (("checkpoint_actors", "actor_net_guid"), ("checkpoint_net_guids", "net_guid"))
+    for i, (file, name) in enumerate(sources):
+        data = read_parquet(export / f"{file}.parquet", columns=["checkpoint_index", name])
+        for scope, value in zip(column_values(data["checkpoint_index"]), column_values(data[name]),
+                                strict=True):
+            out[scope][i].add(value)
     return out
 
 
 def selected(path):
-    return iter_selected(path, None, lambda batch: pc.and_(
-        pc.equal(text(batch, "group_path"), GROUP),
-        pc.match_substring_regex(text(batch, "field_name"), r"^KillData(?:\[[0-9]+\](?:\..*)?)?$")))
+    def mask(batch):
+        group = text_mask(batch, "group_path", lambda g: pc.equal(g, GROUP))
+        field = text_mask(batch, "field_name", lambda f: pc.match_substring_regex(
+            f, r"^KillData(?:\[[0-9]+\](?:\..*)?)?$"))
+        return pc.and_(group, field)
+    return iter_selected(path, None, mask, probe_columns=["group_path", "field_name"],
+                         batch_size=16384)
 
 
 #: Typed column of each directly decoded member; handle 6 (the assistant
@@ -478,9 +477,15 @@ def extract(export, *, hashes=None):
     }
 
 
+def summarize(document, out):
+    yield f"wrote {out}: {len(document['observations'])} serialized updates"
+    for table, counts in document["counts"].items():
+        for key, value in counts.items():
+            yield f"  {table}.{key}: {value}"
+
+
 def main(argv=None):
-    return run_json_cli(__doc__, extract, lambda d, out: [
-        f"wrote {out}: {len(d['observations'])} serialized updates"],
+    return run_json_cli(__doc__, extract, summarize,
         argv, sources=[Path(__file__)], ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 

@@ -122,8 +122,7 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
             Chunk::Checkpoint(_) => checkpoint_chunks += 1,
             Chunk::ReplayData(frames, unread) => {
                 replay_data_trailing_bytes += unread as u64;
-                // Never drained: each packet's sink clears them.
-                pass.walk(frames, &mut sink, |_| Ok(()))?;
+                pass.walk_for_stats(frames, &mut sink)?;
             }
             Chunk::Event(_) => {}
         }

@@ -177,6 +177,31 @@ impl<'a> Pass<'a> {
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
+        drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        self.walk_inner(frames, stats, true, drain)
+    }
+
+    /// The validation and diagnostic main passes consume every decode and
+    /// counter, but no fields or movement records leave the packet.
+    pub fn walk_for_stats(
+        &mut self,
+        frames: &[u8],
+        stats: &mut ExportStats,
+    ) -> Result<(), CliError> {
+        debug_assert!(self.block_scope.is_none());
+        debug_assert_eq!(
+            self.buffers.movement_capture,
+            crate::sink::MovementCapture::Rows
+        );
+        self.walk_inner(frames, stats, false, |_| Ok(()))
+    }
+
+    fn walk_inner(
+        &mut self,
+        frames: &[u8],
+        stats: &mut ExportStats,
+        retain_fields_and_movement: bool,
         mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let array_routes = self.array_routes;
@@ -197,6 +222,7 @@ impl<'a> Pass<'a> {
             // Lent, not folded: the totals are counted in place.
             let mut packet = ExportSink::new(cache, channels, buffers, stats);
             packet.set_array_routes(array_routes);
+            packet.retain_fields_and_movement = retain_fields_and_movement;
             if let Some((checkpoint, fields, blocks)) = block_scope {
                 packet.enable_checkpoint_block_context(checkpoint.clone(), *fields, *blocks);
             }
@@ -314,14 +340,15 @@ mod tests {
     use super::replay_fixtures::frame;
     use super::*;
 
-    /// One reliable bunch opening static actor 3 on `channel`, then an empty
-    /// actor RepLayout block.
+    /// An unresolved actor ClassNetCache block emits one opaque field,
+    /// regardless of how the branch interprets the byte of payload.
     fn open_packet(channel: u32) -> Vec<u8> {
         let mut payload = BitWriter::new();
         payload
             .int_packed(3)
-            .extend_bits(&[true, true])
-            .int_packed(0);
+            .extend_bits(&[false, true])
+            .int_packed(8)
+            .bits(42, 8);
         let mut bits = BitWriter::new();
         bits.extend_bits(&[true, true, false, false, true]) // control, open, close, paused, reliable
             .int_packed(channel)
@@ -343,15 +370,25 @@ mod tests {
         let preamble = parse_preamble(&data).unwrap();
         let replay = Replay::new(&preamble);
         let mut pass = Pass::new(&replay).unwrap();
+        let mut counts = Pass::new(&replay).unwrap();
         let mut stats = ExportStats::default();
+        let mut counters = ExportStats::default();
         for channels in [[2, 4], [6, 8]] {
             let packets = channels.map(open_packet);
             let frames = frame(1.0, &[], 0, &[&packets[0], &packets[1]]);
-            pass.walk(&frames, &mut stats, |_| Ok(())).unwrap();
+            pass.walk(&frames, &mut stats, |rows| {
+                assert_eq!(rows.fields.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+            counts.walk_for_stats(&frames, &mut counters).unwrap();
+            assert_eq!(counts.buffers.fields.capacity(), 0);
+            assert_eq!(counters.counters(), stats.counters());
         }
         let net = pass.reader.stats();
         assert_eq!((net.actor_opens, net.content_blocks), (4, 4));
         assert_eq!((stats.actor_opens, stats.content_blocks), (4, 4));
+        assert_eq!(counters.fields_emitted, 4);
     }
 
     /// An uncompressed ReplayData chunk of 4 frame bytes declaring

@@ -81,7 +81,7 @@ to expect (0.0031 on the corpus run below).
 It checks `checksum_table.rs` too. The table maps a checksum to a type with no
 name, so each entry is recomputed under every name that declares its checksum.
 After this branch's regeneration against all 1,073 manifests (29 builds), the
-table holds 620 checksums, with 105 scoped checksums excluded and the one
+table holds 716 checksums, with 103 scoped checksums excluded and the one
 `ReplicatedMovement` conflict excluded; the corpus result below is the earlier
 1,018-replay measurement.
 Last, it sorts every mismatch by the [expected-mismatch list](#expected-mismatches):

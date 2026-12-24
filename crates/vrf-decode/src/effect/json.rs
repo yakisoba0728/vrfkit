@@ -1,13 +1,12 @@
 //! Export wiring: one effect blob in, one JSON array out.
 
-use core::fmt::Write as _;
-
 use super::elements::{
     EffectData, decode_effect_floats_at, decode_effect_objects_at, decode_effect_vectors_at,
 };
 use super::framing::{new_blob_reader, scan_element_handles};
 use super::{EffectArrayKind, EffectBlobError, EffectHandles, Result};
-use crate::types::VectorJson;
+use crate::format::{push_f64, push_u32};
+use crate::types::push_vector_json;
 
 /// Decode one effect-array blob and render it as a JSON array.
 ///
@@ -43,14 +42,14 @@ pub fn decode_effect_blob_json(
                     return Err(EffectBlobError::NonFiniteFloat { index });
                 }
                 // Widened first: the f64 text is what the export pins.
-                let _ = write!(out, "{}", f64::from(v));
+                push_f64(out, f64::from(v));
                 Ok(())
             })?;
         }
         EffectArrayKind::Object => {
             let elements = decode_effect_objects_at(&mut reader, handles)?;
             push_elements(&mut out, &elements, |out, _, v| {
-                let _ = write!(out, "{v}");
+                push_u32(out, v);
                 Ok(())
             })?;
         }
@@ -60,7 +59,7 @@ pub fn decode_effect_blob_json(
                 if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
                     return Err(EffectBlobError::NonFiniteFloat { index });
                 }
-                let _ = write!(out, "{}", VectorJson(&v));
+                push_vector_json(out, &v);
                 Ok(())
             })?;
         }
@@ -79,10 +78,10 @@ pub fn decode_effect_blob_json(
 
 /// Write `elements` as comma-separated `{"tag":..,"value":..}` objects in a
 /// JSON array; `push_value` renders a present value, an absent one is `null`.
-/// Floats go through `Display`, the shortest round-trip form: faster printers
-/// write `1E20` where Rust writes `100000000000000000000`, and the export
-/// oracle pins these bytes. A hand-written `u32` writer for the ~128,000 tags
-/// a replay measured neutral.
+/// Floats use an exact-integer fast path and otherwise go through `Display`,
+/// the shortest round-trip form: faster printers write `1E20` where Rust
+/// writes `100000000000000000000`, and the export oracle pins these bytes.
+/// Tags and object values use the direct `u32` writer, avoiding `Formatter`.
 fn push_elements<V: Copy>(
     out: &mut String,
     elements: &[EffectData<V>],
@@ -95,7 +94,9 @@ fn push_elements<V: Copy>(
         }
         match element.tag_index {
             Some(t) => {
-                let _ = write!(out, "{{\"tag\":{t},\"value\":");
+                out.push_str("{\"tag\":");
+                push_u32(out, t);
+                out.push_str(",\"value\":");
             }
             None => out.push_str("{\"tag\":null,\"value\":"),
         }

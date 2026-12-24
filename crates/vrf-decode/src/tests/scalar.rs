@@ -313,3 +313,96 @@ fn ftext_yields_only_a_string_table_key() {
         "got {err:?}"
     );
 }
+
+/// The measured `FUniqueNetIdRepl` framing: prefix byte, type FString, id
+/// FString, each FString NUL-terminated.
+fn unique_net_id_bits(prefix: u8, kind: &str, id: &str) -> (Vec<u8>, u32) {
+    BitWriter::new()
+        .u8(prefix)
+        .fstring(kind)
+        .fstring(id)
+        .finish()
+}
+
+#[test]
+fn unique_net_id_repl_reads_measured_framing_and_json() {
+    let (data, bit_count) = unique_net_id_bits(248, "Riot", "12345678-1234-1234-1234-123456789abc");
+    assert_eq!(bit_count, 408);
+    let result = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap();
+    assert_eq!(
+        result,
+        str_value(r#"{"prefix":248,"type":"Riot","id":"12345678-1234-1234-1234-123456789abc"}"#)
+    );
+}
+
+#[test]
+fn unique_net_id_repl_accepts_a_non_248_prefix_unchanged() {
+    let (data, bit_count) = unique_net_id_bits(7, "Riot", "abc");
+    let result = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap();
+    assert_eq!(
+        result,
+        str_value(r#"{"prefix":7,"type":"Riot","id":"abc"}"#)
+    );
+}
+
+#[test]
+fn unique_net_id_repl_rejects_residual_bits() {
+    let (data, bit_count) = BitWriter::new()
+        .u8(248)
+        .fstring("Riot")
+        .fstring("abc")
+        .bit(false)
+        .finish();
+    let err = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap_err();
+    assert!(
+        matches!(err, DecodeError::NotFullyConsumed { remaining: 1 }),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn unique_net_id_repl_rejects_truncated_payloads() {
+    let (data, bit_count) = unique_net_id_bits(248, "Riot", "abc");
+    for width in 0..bit_count {
+        assert!(
+            decode_field(FieldType::UniqueNetIdRepl, &data, width).is_err(),
+            "width {width} should fail"
+        );
+    }
+}
+
+#[test]
+fn unique_net_id_repl_rejects_missing_string_terminator() {
+    // Prefix, then length 4 and "Riot" with no NUL, then a valid id string.
+    let (data, bit_count) = BitWriter::new()
+        .u8(248)
+        .i32(4)
+        .bytes(b"Riot")
+        .fstring("abc")
+        .finish();
+    let err = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap_err();
+    assert!(
+        matches!(err, DecodeError::BitIo(_)),
+        "missing terminator must fail, got {err:?}"
+    );
+    // Same for the id string.
+    let (data, bit_count) = BitWriter::new()
+        .u8(248)
+        .fstring("Riot")
+        .i32(3)
+        .bytes(b"abc")
+        .finish();
+    assert!(decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).is_err());
+}
+
+#[test]
+fn unique_net_id_repl_json_escapes_both_strings() {
+    let kind = "a\"b\\c\n\r\t\u{1}";
+    let id = "id\"\\";
+    let (data, bit_count) = unique_net_id_bits(7, kind, id);
+    let result = decode_field(FieldType::UniqueNetIdRepl, &data, bit_count).unwrap();
+    assert_eq!(
+        result,
+        str_value(r#"{"prefix":7,"type":"a\"b\\c\n\r\t\u0001","id":"id\"\\"}"#)
+    );
+}

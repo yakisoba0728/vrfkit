@@ -367,7 +367,7 @@ def owner_classes(export_dir: Path) -> dict:
     owners = {}
     table = read_parquet(export_dir / "actors.parquet", columns=["actor_net_guid", "event", "class_path"])
     for row in table.to_pylist():
-        if row["event"] == "open":
+        if row["event"] == "open" and row["class_path"]:
             owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"])
     return owners
 

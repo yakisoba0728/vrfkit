@@ -25,13 +25,14 @@ ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {
                   "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
                   "{} visible overrides / {} using characters / {} spawned attributes / "
                   "{} spotted characters / {} effect locations / {} actor list actors / "
-                  "{} playspace auth playspaces")
+                  "{} playspace auth playspaces / {} attach children / {} attachment data assets")
 ROUTES = tuple(f"route_children_{name}" for name in (
     "player_information", "tracked_rewards", "selected_v2", "kill_data",
     "server_active_effects", "requested_ignore_actors", "active_blinds", "projectile_path",
     "focus_projectiles", "visible_character_overrides", "auth_using_characters",
     "spawned_attributes", "spotted_characters", "ability_effect_locations",
-    "actor_list_actors", "playspace_auth_playspaces"))
+    "actor_list_actors", "playspace_auth_playspaces", "attach_children",
+    "attachment_data_assets"))
 
 # Added with the exact 12.05 FocusProjectiles route. A summary or manifest
 # without them is from an older executable; their absence is never a zero.
@@ -47,6 +48,8 @@ ABILITY_EFFECT_LOCATIONS_COUNTERS = ("ability_effect_locations_empty_trailers",)
 SINGLE_OBJECT_ARRAY_COUNTERS = (
     "actor_list_actors_empty_trailers", "actor_list_actors_declaration_refusals",
     "playspace_auth_playspaces_empty_trailers", "playspace_auth_playspaces_declaration_refusals",
+    "attach_children_empty_trailers", "attach_children_declaration_refusals",
+    "attachment_data_assets_empty_trailers", "attachment_data_assets_declaration_refusals",
 )
 
 # Current native ComponentDataStream counters. A baseline, summary or manifest
@@ -168,6 +171,13 @@ LINES = (
      "actor_list_actors_declaration_refusals", "PG"),
     ("PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
      "playspace_auth_playspaces_declaration_refusals", "PG"),
+    ("AttachChildren trailers: {} empty deltas", "attach_children_empty_trailers", "PG"),
+    ("AttachmentDataAssets trailers: {} empty deltas",
+     "attachment_data_assets_empty_trailers", "PG"),
+    ("AttachChildren refused: {} parent updates with a mismatched declaration",
+     "attach_children_declaration_refusals", "PG"),
+    ("AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
+     "attachment_data_assets_declaration_refusals", "PG"),
     ("Truncated RPCs: {}", "truncated_rpcs", "G"),
     ("RPC param walks: {}", "rpc_param_walks", "PG"),
     # Legitimately nonzero (ActiveGameplayEffects custom delta): pinned, not gated.
@@ -243,6 +253,14 @@ LINES = (
      "cp_actor_list_actors_declaration_refusals", "PG"),
     ("Checkpoint PlayspaceAuthPlayspaces refused: {} parent updates with a mismatched declaration",
      "cp_playspace_auth_playspaces_declaration_refusals", "PG"),
+    ("Checkpoint AttachChildren trailers: {} empty deltas",
+     "cp_attach_children_empty_trailers", "PG"),
+    ("Checkpoint AttachmentDataAssets trailers: {} empty deltas",
+     "cp_attachment_data_assets_empty_trailers", "PG"),
+    ("Checkpoint AttachChildren refused: {} parent updates with a mismatched declaration",
+     "cp_attach_children_declaration_refusals", "PG"),
+    ("Checkpoint AttachmentDataAssets refused: {} parent updates with a mismatched declaration",
+     "cp_attachment_data_assets_declaration_refusals", "PG"),
     ("Checkpoint movement components: {} attempted / {} complete / {} errors / {} empty",
      "cp_movement_component_streams cp_movement_component_complete "
      "cp_movement_component_errors cp_movement_component_empty", "PG"),

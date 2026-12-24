@@ -249,6 +249,80 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(len(document["round_snapshots"]), 2)
 
 
+    def test_a_round_start_without_a_round_number_keeps_its_time_boundary(self):
+        rows = [*self.base_rows(),
+                *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0,
+                           StartOfRoundLoadoutValue=0, EndOfRoundMoney=100,
+                           EndOfRoundLoadoutValue=0),
+                *info_rows(A, 3900, 12, 1, RoundNumber=2, StartOfRoundMoney=0,
+                           StartOfRoundLoadoutValue=0, EndOfRoundMoney=200,
+                           EndOfRoundLoadoutValue=0),
+                self.money(A, 1010, "StartOfRoundMoney", 800),
+                self.money(A, 1500, "Money", 100),
+                self.money(A, 2500, "Money", 5),
+                self.money(A, 3100, "Money", 50)]
+        document, snaps = self.snapshots(rows, events=[(1000, 0), (2000, None), (3000, 2)])
+        self.assertEqual(document["counts"]["roundStarted events without a round number"], 1)
+        by_number = {r["round_number"]: r for r in document["round_snapshots"]}
+        self.assertEqual((by_number[0]["money_low"], by_number[0]["round_number"]), (100, 0))
+        self.assertEqual(by_number[2]["money_low"], 50)
+
+    def test_a_round_start_without_a_time_fails_loudly(self):
+        self.write(self.rows(), events=[(None, 0)])
+        with self.assertRaisesRegex(ValueError, "roundStarted event has no usable time"):
+            economy.build(self.export)
+
+    def test_same_time_component_writes_are_ordered_by_packet_not_by_value(self):
+        rows = [*self.base_rows(),
+                *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0,
+                           StartOfRoundLoadoutValue=0, EndOfRoundMoney=100,
+                           EndOfRoundLoadoutValue=0),
+                *info_rows(A, 2900, 20, 1, RoundNumber=1, StartOfRoundMoney=0,
+                           StartOfRoundLoadoutValue=0, EndOfRoundMoney=200,
+                           EndOfRoundLoadoutValue=0),
+                self.money(A, 1010, "StartOfRoundMoney", 800, packet=5),
+                self.money(A, 1010, "StartOfRoundMoney", 700, packet=6),
+                self.money(A, 1010, "TotalMoneyGranted", 3000, packet=5),
+                self.money(A, 1010, "TotalMoneyGranted", 2500, packet=6)]
+        document, snaps = self.snapshots(rows)
+        second = snaps["subject-a"]
+        self.assertEqual(second["start_money"], 700)
+        self.assertEqual(second["total_money_granted"], 2500)
+        self.assertEqual(document["counts"]["start money carried from an earlier round"], 1)
+
+    def test_an_untyped_money_write_is_counted_and_keeps_the_minimum_null(self):
+        rows = [*self.base_rows(),
+                *info_rows(A, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0,
+                           StartOfRoundLoadoutValue=0, EndOfRoundMoney=100,
+                           EndOfRoundLoadoutValue=0),
+                self.money(A, 1010, "StartOfRoundMoney", 800),
+                self.money(A, 1500, "Money", 100, packet=50),
+                row(1600, 51, A["ps"], economy.MONEY_GROUP, "Money", value_i64=None)]
+        document, snaps = self.snapshots(rows)
+        self.assertEqual(document["counts"]["money component rows without a value"], 1)
+        self.assertIsNone(snaps["subject-a"]["money_low"])
+        self.assertEqual(document["counts"]["end money with an untyped last Money write"], 1)
+
+    def test_an_untyped_round_infos_child_row_is_counted(self):
+        rows = [*self.base_rows(),
+                row(1900, 10, A["info"], economy.OEPI_GROUP, "RoundInfos[0].RoundNumber",
+                    value_i64=0, handle=0, bit_count=0),
+                row(1900, 10, A["info"], economy.OEPI_GROUP, "RoundInfos[0].EndOfRoundMoney",
+                    value_i64=None, handle=0, bit_count=0)]
+        document, snaps = self.snapshots(rows)
+        self.assertEqual(document["counts"]["RoundInfos child rows without a value"], 1)
+        self.assertIsNone(snaps["subject-a"]["end_money"])
+
+    def test_one_checkpoint_declaration_table_alone_fails(self):
+        export = self.write(self.rows())
+        pq.write_table(pa.table({"checkpoint_index": pa.array([0], pa.uint32()),
+                                 "ordinal": pa.array([4], pa.uint32()),
+                                 "group_path": [economy.OEPI_GROUP]}),
+                       export / "checkpoint_export_groups.parquet")
+        with self.assertRaisesRegex(ValueError, "must exist together"):
+            economy.build(export)
+
+
 class PurchaseTests(EconomyFixture):
     def purchase(self, t, actor, *, buyer=A, owner=A, source=None, item=7001, session=True):
         rows = [row(t, 60 + actor, actor, economy.PURCHASED_GROUP, "Purchaseable", value_i64=item),
@@ -319,6 +393,24 @@ class PurchaseTests(EconomyFixture):
     def test_actors_with_only_an_owner_are_not_purchases(self):
         document = self.purchases([row(1100, 80, 500, GUN_GROUP, "Owner", value_i64=A["pawn"])])
         self.assertEqual((document["purchases"], document["counts"]["purchase actors"]), ([], 0))
+
+
+    def test_a_component_row_without_purchaseable_is_kept_with_a_null_item(self):
+        rows = self.purchase(1100, 500)
+        rows = [r for r in rows if r["field_name"] != "Purchaseable"]
+        document = self.purchases(rows)
+        (p,) = document["purchases"]
+        self.assertIsNone(p["purchaseable_net_guid"])
+        self.assertIsNone(p["purchaseable"])
+        self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
+        self.assertEqual(p["buyer_subject"], "subject-a")
+
+    def test_a_null_purchaseable_reference_is_null_not_guid_zero(self):
+        document = self.purchases(self.purchase(1100, 500, item=0))
+        (p,) = document["purchases"]
+        self.assertIsNone(p["purchaseable_net_guid"])
+        self.assertIsNone(p["purchaseable"])
+        self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
 
 
 class CliTests(EconomyFixture):

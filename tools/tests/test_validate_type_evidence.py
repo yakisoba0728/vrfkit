@@ -639,6 +639,47 @@ class DecodeExactTests(TempDirTestCase):
             with self.subTest(wrong=wrong):
                 self.assertFalse(exported_matches("FTextTree", wrong, decoded))
 
+    #: A 408-bit FUniqueNetIdRepl payload: prefix 248, type "Riot", UUID.
+    UNIQUE_ID = "12345678-1234-1234-1234-123456789abc"
+
+    def unique_payload(self):
+        raw, bits = pack_bits((248, 8), *fstring_fields("Riot"),
+                              *fstring_fields(self.UNIQUE_ID))
+        self.assertEqual(bits, 408)
+        return raw, bits
+
+    def test_unique_net_id_repl_reads_prefix_and_fstrings(self):
+        raw, bits = self.unique_payload()
+        decoded = decode_exact(raw, bits, "UniqueNetIdRepl")
+        self.assertEqual(decoded, {"prefix": 248, "type": "Riot", "id": self.UNIQUE_ID})
+        self.assertTrue(exported_matches("UniqueNetIdRepl", json.dumps(decoded), decoded))
+
+    def test_unique_net_id_repl_refuses_malformed_payloads(self):
+        raw, bits = self.unique_payload()
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            decode_exact(raw[:20], 160, "UniqueNetIdRepl")
+        terminated = raw[:-1] + b"x"
+        with self.assertRaisesRegex(ValueError, "terminator"):
+            decode_exact(terminated, bits, "UniqueNetIdRepl")
+        with self.assertRaisesRegex(ValueError, "residual"):
+            decode_exact(raw + b"\0", bits + 8, "UniqueNetIdRepl")
+
+    def test_unique_net_id_repl_compares_the_exported_json_exactly(self):
+        raw, bits = self.unique_payload()
+        decoded = decode_exact(raw, bits, "UniqueNetIdRepl")
+        exported = json.dumps(decoded)
+        for wrong in (
+            exported.replace("248", "249"),
+            exported.replace(self.UNIQUE_ID, self.UNIQUE_ID[:-1] + "d"),
+            exported.replace('"Riot"', '"Steam"'),
+            json.dumps({"prefix": 248, "type": "Riot"}),
+            json.dumps({**decoded, "extra": 1}),
+            "{not json",
+            None,
+        ):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(exported_matches("UniqueNetIdRepl", wrong, decoded))
+
     def test_non_finite_float_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "non-finite"):
             decode_exact(struct.pack("<f", float("nan")), 32, "Float")

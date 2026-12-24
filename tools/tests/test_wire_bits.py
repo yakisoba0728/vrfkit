@@ -6,6 +6,7 @@ test, so a reader that is wrong in the same way as its writer would still fail.
 import unittest
 import unittest.mock
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -88,6 +89,22 @@ class ReadTests(unittest.TestCase):
 
 
 class TakeTests(unittest.TestCase):
+    def test_large_byte_windows_keep_their_edges_and_the_following_bits(self):
+        whole = bytes(range(256)) * 257
+        for offset in range(8):
+            for tail in (0, 3):
+                width = len(whole) * 8 + tail
+                expected = whole + (b"\x05" if tail else b"")
+                wire_value = ((int.from_bytes(expected, "little") << offset)
+                              | (0b11101 << (offset + width)) | ((1 << offset) - 1))
+                length = offset + width + 5
+                raw = wire_value.to_bytes((length + 7) // 8, "little")
+                with self.subTest(offset=offset, tail=tail):
+                    bits = wire.Bits(raw, length)
+                    bits.read(offset)
+                    self.assertEqual(bits.take_bytes(width), expected)
+                    self.assertEqual(bits.read(5), 0b11101)
+
     def test_take_returns_a_bounded_reader_and_skips_the_parent(self):
         parent = bits_of((0b1011, 4), (0xAB, 8), (0b1, 1))
         parent.read(4)
@@ -122,8 +139,31 @@ class TakeTests(unittest.TestCase):
         with self.assertRaises(wire.WireError):
             bits_of((0, 8)).take_bytes(9)
 
+    def test_take_int_reads_wide_bits_lsb_first_with_the_overrun_reason(self):
+        bits = bits_of((0b101, 3), (0x1FF, 9))
+        bits.read(3)
+        self.assertEqual(bits.take_int(9), 0x1FF)
+        self.assertEqual(bits_of((0, 8)).take_int(0), 0)
+        with self.assertRaises(wire.WireError) as raised:
+            bits_of((0, 8)).take_int(9)
+        self.assertEqual(str(raised.exception), wire.Bits.OVERRUN)
+
 
 class PackedTests(unittest.TestCase):
+    def test_an_unaligned_packed_int_ends_at_the_child_window(self):
+        for offset in range(8):
+            with self.subTest(offset=offset):
+                parent = bits_of((0, offset), (0xff, 8), (0x02, 8), (0x7f, 7))
+                parent.read(offset)
+                self.assertEqual(parent.take(16).packed(), 255)
+                self.assertEqual(parent.read(7), 0x7f)
+                parent = bits_of((0, offset), (0xff, 8), (0x02, 8))
+                parent.read(offset)
+                child = parent.take(15)
+                with self.assertRaisesRegex(wire.WireError, "truncated"):
+                    child.packed()
+                self.assertEqual(child.remaining(), 7)
+
     def test_guid_selection_uses_minimal_uint32_windows(self):
         for v in (0, 1, 127, 128, 129, 16383, 16384, 2**21 - 1, 2**21, 2**28 - 1, 2**28, 0xFFFFFFFF):
             self.assertEqual(wire.packed_guid(v), packed(v))
@@ -384,6 +424,18 @@ class ParquetHelperTests(TempDirTestCase):
                                        lambda batch: wire.pa.nulls(batch.num_rows, wire.pa.bool_())))
         self.assertEqual(none, [])
 
+    def test_tuple_projection_keeps_order_and_nulls_across_skipped_groups(self):
+        path = self.tmp() / "ordered.parquet"
+        pq.write_table(pa.table({"i": [0, 1, 2, 3, 4],
+                                "v": pa.array(["a", "b", "c", None, "a"]).dictionary_encode()}),
+                       path, row_group_size=2)
+        mask = lambda b: wire.pc.greater(b["i"], 1)
+        options = dict(probe_columns=["i"], batch_size=1, as_tuple=True)
+        rows = list(wire.iter_selected(path, ["v", "i"], mask, **options))
+        self.assertEqual(rows, [(2, ("c", 2)), (3, (None, 3)), (4, ("a", 4))])
+        with self.assertRaises(KeyError):
+            list(wire.iter_selected(path, ["v", "missing", "i"], mask, **options))
+
     def test_iter_selected_probe_columns_keeps_ordinals_and_skips_unmatched_groups(self):
         path = self.window_file(self.tmp())
         mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))
@@ -471,6 +523,79 @@ class ParquetHelperTests(TempDirTestCase):
         batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])
         self.assertEqual(wire.text(batch, "n").to_pylist(), ["a", "b", "a"])
         self.assertEqual(wire.text(batch, "n").type, pa.string())
+
+    def test_string_flags_and_codes_share_dictionary_and_null_semantics(self):
+        dictionary = pa.array(["a", "b", None, "a"]).dictionary_encode()
+        plain = pa.array(["a", None, "b"])
+        self.assertEqual(
+            wire.string_flags(dictionary, lambda value: value in ("a", None)).to_pylist(),
+            [True, False, True, True],
+        )
+        self.assertEqual(
+            wire.string_flags(plain, lambda value: value in ("a", None)).to_pylist(),
+            [True, True, False],
+        )
+        codes = wire.string_codes(
+            dictionary,
+            lambda value: 1 if value == "a" else 2 if value is None else 0,
+        )
+        self.assertEqual(codes.to_pylist(), [1, 0, 2, 1])
+        self.assertEqual(
+            wire.string_codes(plain, lambda value: 1 if value == "b" else 0).to_pylist(),
+            [0, 0, 1],
+        )
+
+    def test_text_predicates_distinguish_null_indices_from_null_words(self):
+        words = pa.array(["alpha", "beta", None])
+        indices = pa.array([None, 2, 1, 0] * 20, pa.int8())
+        names = pa.DictionaryArray.from_arrays(indices, words)
+        for column in (names, pa.array(names.to_pylist())):
+            batch = pa.record_batch([column], names=["n"])
+            for predicate in (
+                lambda a: wire.pc.starts_with(a, "a"),
+                lambda a: wire.pc.is_in(a, value_set=pa.array(["alpha"])),
+                lambda a: wire.pc.is_in(a, value_set=pa.array(["alpha", None])),
+            ):
+                calls = []
+
+                def observed(values):
+                    calls.append(len(values))
+                    return predicate(values)
+
+                actual = wire.text_mask(batch, "n", observed)
+                self.assertEqual(actual.to_pylist(), predicate(wire.text(batch, "n")).to_pylist())
+                self.assertEqual(calls, [3, 1] if column is names else [80])
+
+    def test_selected_strings_use_local_dictionary_indices_even_after_slicing(self):
+        for kind in (pa.string(), pa.large_string()):
+            words = pa.array([f"value-{n}" for n in range(128)], kind)
+            chunks = [pa.DictionaryArray.from_arrays(
+                pa.array([1, 127, None, 0, 127, 3], pa.int8()), values).slice(1, 4)
+                      for values in (words, words.take(pa.array(list(reversed(range(128))))))]
+            data = pa.chunked_array(chunks)
+            result = wire.column_values(data, intern={})
+            self.assertEqual(result, data.to_pylist())
+            self.assertIs(result[0], result[-2])
+            self.assertIs(result[2], result[-1])
+
+    def test_selected_nullable_numbers_keep_width_sign_and_validity(self):
+        for kind, values in (
+            (pa.int64(), [-(2**63), None, 2**63 - 1]),
+            (pa.uint64(), [2**64 - 1, None, 2**53 + 1]),
+            (pa.float32(), [1.125, None, -0.0]),
+            (pa.bool_(), [True, False, None]),
+        ):
+            with self.subTest(kind=kind):
+                column = pa.array([None, *values, None], kind).slice(1, 3)
+                result = wire.column_values(column)
+                self.assertEqual(repr(result), repr(column.to_pylist()))
+                self.assertEqual(wire.column_values(pa.nulls(3, kind)), [None] * 3)
+
+    def test_nullable_signaling_nan_is_a_value_even_with_strict_numpy(self):
+        column = pa.array([0x7F800001, None, 0xFF800001], pa.uint32()).view(pa.float32())
+        with np.errstate(invalid="raise"):
+            result = wire.column_values(column)
+        self.assertEqual(repr(result), repr(column.to_pylist()))
 
 
 if __name__ == "__main__":

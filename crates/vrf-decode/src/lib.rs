@@ -56,6 +56,7 @@
 #![forbid(unsafe_code)]
 
 mod decode;
+mod format;
 mod ftext;
 mod types;
 
@@ -115,7 +116,7 @@ pub use array::{
     COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310, FlattenedField, LIFE_CHANGE_BY_SECTION_SCHEMA,
     LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310, LIFE_CHANGE_SECTION_SCHEMA,
     LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, MAX_ELEMENTS, MAX_FIELDS_PER_ELEMENT,
-    MAX_RECURSION_DEPTH, MAX_TOTAL_LEAVES, decode_object_ref_array,
+    MAX_RECURSION_DEPTH, MAX_TOTAL_LEAVES, StructArrayDecoder, decode_object_ref_array,
     decode_object_ref_array_with_stats, decode_struct_array, decode_struct_array_exact,
 };
 #[cfg(feature = "overlay")]
@@ -129,7 +130,7 @@ pub use overlay::{
     OverlayTable, apply_overlay, apply_overlay_resolved, apply_overlay_with_checksum,
     apply_overlay_with_handle, canonical_group, group_hash_state, lookup_checksum,
     resolve_field_type, resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed,
-    resolve_overlay,
+    resolve_overlay, validate_overlay_resolved,
 };
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};

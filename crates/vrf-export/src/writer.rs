@@ -28,9 +28,9 @@ pub const PARQUET_WRITE_BATCH_SIZE: usize = 1_024;
 /// Rows held as records before conversion to one Arrow batch; not the
 /// row-group size, which `ArrowWriter` cuts across batches. A multiple of
 /// [`PARQUET_WRITE_BATCH_SIZE`], or a batch ending inside a mini-batch moves a
-/// page boundary (3,000 rows moved bytes; 8,192 and 3,072 did not). Smaller
-/// than a row group, so a whole group (~20 MB of `FieldRecord`) is never held
-/// as records while its arrays are built.
+/// page boundary. Alignment alone does not pin bytes: even 4,096 changed
+/// the field tables. Smaller than a row group, so a whole group (~20 MB
+/// of `FieldRecord`) is never held as records while its arrays are built.
 pub const MAX_BUFFERED_ROWS: usize = 8_192;
 
 const _: () = assert!(
@@ -179,6 +179,20 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         Ok(())
     }
 
+    /// Drain a recyclable row buffer in stream order. An aligned full batch
+    /// can be converted in place, without copying rows into another buffer.
+    /// Any pending rows, batch-size mismatch or byte budget takes the same
+    /// path as individual pushes, preserving every row-group boundary.
+    pub fn push_buffer(&mut self, rows: &mut Vec<T::Row>) -> Result<(), ExportError> {
+        if T::MAX_BUFFERED_BYTES != 0 || !self.buffer.is_empty() || rows.len() != self.batch_rows {
+            return self.push_batch(rows.drain(..));
+        }
+        std::mem::swap(rows, &mut self.buffer);
+        let result = self.flush_buffer();
+        std::mem::swap(rows, &mut self.buffer);
+        result
+    }
+
     /// Flush any remaining buffered rows and finalise the Parquet file. This
     /// **must** be called: a writer dropped without it leaves a truncated,
     /// unreadable file.
@@ -281,13 +295,14 @@ mod tests {
     /// A budgeted table whose retained bytes are its payload length, so a test
     /// can compute the row that crosses the budget. Budget and row-group size
     /// match partials and the three checkpoint declaration tables.
-    struct Budgeted;
+    struct Payload<const BYTES: usize>;
+    type Budgeted = Payload<BUDGET>;
 
-    impl Table for Budgeted {
+    impl<const BYTES: usize> Table for Payload<BYTES> {
         type Row = Vec<u8>;
         const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
         const DICTIONARY_COLUMNS: &'static [&'static str] = &[];
-        const MAX_BUFFERED_BYTES: usize = BUDGET;
+        const MAX_BUFFERED_BYTES: usize = BYTES;
 
         fn retained_bytes(row: &Self::Row) -> usize {
             row.len()
@@ -310,6 +325,50 @@ mod tests {
             )
             .map_err(|e| ExportError::Parquet(e.into()))
         }
+    }
+
+    #[test]
+    fn an_aligned_buffer_is_returned_empty_without_growing_another_row_vector() {
+        let mut writer = TableWriter::<Payload<0>, _>::with_row_group_size(Vec::new(), 4).unwrap();
+        writer.buffer = Vec::new();
+        let mut rows = vec![vec![1], vec![2], vec![3], vec![4]];
+        let allocation = rows.as_ptr();
+        writer.push_buffer(&mut rows).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(rows.as_ptr(), allocation);
+        assert_eq!(writer.buffered_rows(), 0);
+        assert_eq!(writer.buffer.capacity(), 0);
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn mixed_buffers_preserve_row_order_group_cuts_and_bytes() {
+        fn encode<const BYTES: usize>(buffers: bool) -> Vec<u8> {
+            let mut file = Vec::new();
+            let mut writer =
+                TableWriter::<Payload<BYTES>, _>::with_row_group_size(&mut file, 4).unwrap();
+            // Aligned batch, pending row before a full batch, then a packet
+            // spanning several cuts. A six-byte row exceeds the small budget.
+            let mut next = 0_u8;
+            for count in [4, 1, 4, 0, 11, 3] {
+                let mut rows: Vec<_> = (next..next + count)
+                    .map(|i| vec![i; usize::from(i % 6 + 1)])
+                    .collect();
+                next += count;
+                if buffers {
+                    writer.push_buffer(&mut rows).unwrap();
+                    assert!(rows.is_empty());
+                } else {
+                    for row in rows {
+                        writer.push(row).unwrap();
+                    }
+                }
+            }
+            writer.finish().unwrap();
+            file
+        }
+        assert_eq!(encode::<0>(true), encode::<0>(false));
+        assert_eq!(encode::<5>(true), encode::<5>(false));
     }
 
     /// Every row group's row count in file order, after pushing `rows`: only

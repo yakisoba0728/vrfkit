@@ -145,16 +145,16 @@ effective health calculations.
 
 ## Follow a reusable ID
 
-`extract_aim_targets.py` read 145,886 registrations, including 133,035
+`extract_aim_targets.py` read 147,755 registrations, including 134,599
 point attachments. The expanded attachment child, when present, must
-repeat the original array member exactly. All 185,484 checkpoint records
+repeat the original array member exactly. All 188,386 checkpoint records
 agreed with the main actor, component, attachment, target ID and lifetime.
 
 Order registrations by open time and actor NetGUID. After the previous
 transmitted ID, try the next byte in 0 through 254, skipping values whose
-prior actor has no strictly earlier close packet. This predicted 145,851
-registrations. Without skips it predicted 145,786. Arrival order modulo
-256 predicted 143,632. All 1,782 observed reuses followed a close. The
+prior actor has no strictly earlier close packet. This predicted 147,720
+registrations. Without skips it predicted 147,655. Arrival order modulo
+256 predicted 145,488. All 1,782 observed reuses followed a close. The
 35 prediction disagreements remain visible in `allocations.ndjson`.
 Always use the transmitted byte.
 

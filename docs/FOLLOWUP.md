@@ -12,6 +12,18 @@ fix, the failing-before regressions and the remaining Windows and
 private-corpus limits) and the
 [`FocusProjectiles` route evidence](archive/PHASE_C_FOCUS_PROJECTILES.md).
 
+`BombPlayerState.UniqueId` and
+`OwnerExclusivePlayerInfo.AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId`
+are typed `FUniqueNetIdRepl` (408 bits: one u8 prefix byte then two FStrings;
+`value_str` compact JSON `{"prefix":248,"type":"Riot","id":"<uuid>"}`). The
+full scan of 1,073 replays yielded 210,507 `UniqueId` rows on 29 builds
+and 2,037,181 `SubjectUniqueId` rows on 19 builds. All 96,657 rows in a
+29-build sample matched a manifest subject. The full scan also identified
+[34 observer records](DATA.md#checking-playerstate-account-identity)
+outside the player roster. `tools/extract_unique_ids.py` compares typed
+values and subjects. `tools/check_unique_ids.py` checks the PlayerState
+and observer identities and reports counts only.
+
 ## Remaining work
 
 - Resolve the remaining [input](INPUT_EVENTS.md) ambiguities. In particular,

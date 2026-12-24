@@ -50,7 +50,7 @@ from extract_recovered_rpcs import observation, schema_for
 from player_identity import load_player_bodies
 from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
-from wire_bits import InputError, iter_selected, parse_array, read_parquet, read_selected, text
+from wire_bits import InputError, iter_selected, parse_array, read_parquet, read_selected, string_flags
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -90,23 +90,29 @@ COUNT_KEYS = (
 def _round_starts(export: Path):
     """([start times], [round numbers]) from the roundStarted events, by time."""
     table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    rows = sorted((t, n) for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
-                                            table.column("time1").to_pylist(),
-                                            table.column("word0").to_pylist())
-                  if g == "roundStarted" and n is not None)
+    selected = table.filter(pc.and_(
+        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
+        pc.is_valid(table.column("word0"))))
+    rows = sorted(zip(selected.column("time1").to_pylist(),
+                      selected.column("word0").to_pylist()))
     return [t for t, _ in rows], [n for _, n in rows]
 
 
+_GROUPS = frozenset((COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP))
+
+
 def _mask(batch, recover=False):
-    group, field = text(batch, "group_path"), text(batch, "field_name")
     # A null field name (an unnamed handle) must not turn the whole test null.
-    owner = pc.and_(pc.fill_null(pc.equal(field, "Owner"), False),
-                    pc.is_null(batch.column("object_net_guid")))
-    mask = pc.or_(owner, pc.is_in(group, value_set=pa.array([COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP])))
+    owner = pc.and_(
+        string_flags(batch.column("field_name"), lambda name: name == "Owner"),
+        pc.is_null(batch.column("object_net_guid")))
+    groups = string_flags(batch.column("group_path"), lambda group: group in _GROUPS)
+    keep = pc.or_(owner, groups)
     if recover:
-        teleport = pc.and_(pc.equal(group, TELEPORT), pc.equal(field, UNRESOLVED_PAYLOAD))
-        mask = pc.or_kleene(mask, teleport)
-    return mask
+        teleport = pc.and_(string_flags(batch.column("group_path"), lambda g: g == TELEPORT),
+                           string_flags(batch.column("field_name"), lambda n: n == UNRESOLVED_PAYLOAD))
+        keep = pc.or_(keep, teleport)
+    return keep
 
 
 def _vector(value_str, raw, width, counts):
@@ -116,10 +122,11 @@ def _vector(value_str, raw, width, counts):
     typed = decoded = None
     if value_str is not None:
         try:
-            typed = tuple(float(v) for v in value_str.strip("()").split(","))
+            parts = value_str.strip("()").split(",")
+            if len(parts) == 3:
+                typed = tuple(float(v) for v in parts)
         except ValueError:
             typed = None
-        typed = typed if typed is not None and len(typed) == 3 else None
     if width == VECTOR_WIDTH and raw is not None and len(raw) == VECTOR_WIDTH // 8:
         decoded = struct.unpack("<3d", raw)
     if typed is not None and decoded is not None and typed != decoded:
@@ -127,7 +134,8 @@ def _vector(value_str, raw, width, counts):
     if typed is None and decoded is not None:
         counts["vector rows read from raw bits"] += 1
     value = typed or decoded
-    if value is not None and not all(math.isfinite(v) for v in value):
+    if value is not None and not (math.isfinite(value[0]) and math.isfinite(value[1])
+                                  and math.isfinite(value[2])):
         counts["vector rows that are not finite"] += 1
         return None
     return value
@@ -181,14 +189,14 @@ def build(export: Path, *, recover_unresolved=False, include_ordinals=False) -> 
             counts["rows out of packet order"] += 1
         last_packet = max(last_packet, packet)
         actor, component = row["actor_net_guid"], row["object_net_guid"]
-        base = {"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
-                "actor_net_guid": actor, "component_net_guid": component}
         if name == "Owner":
             owner_writes[actor].append(((packet, ordinal), row["value_i64"]))
         elif recover_unresolved and group in MAP_CLASSES and name == UNRESOLVED_PAYLOAD:
             counts["unresolved map targeting RPC payloads"] += 1
             record = observation(row, ordinal, schema, guids[None], classes[None])
             windows.append(record)
+            base = {"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
+                    "actor_net_guid": actor, "component_net_guid": component}
             _recover(record, base, recovered, rpcs, counts)
         elif group == UNNAMED_GROUP:
             if name == UNRESOLVED_PAYLOAD:
@@ -198,14 +206,18 @@ def build(export: Path, *, recover_unresolved=False, include_ordinals=False) -> 
                 counts["cursor rows from an unnamed group"] += 1
                 value = _vector(None, row["raw_bits"], row["bit_count"], counts)
                 counts["cursor rows without a usable vector"] += value is None
-                cursor.append({**base, "source": "unnamed group", **_point(value)})
+                cursor.append({"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
+                               "actor_net_guid": actor, "component_net_guid": component,
+                               "source": "unnamed group", **_point(value)})
             else:
                 counts["unnamed group rows not read"] += 1
         elif group == COMPONENT_GROUP and name == CURSOR:
             counts["cursor rows"] += 1
             value = _vector(row["value_str"], row["raw_bits"], row["bit_count"], counts)
             counts["cursor rows without a usable vector"] += value is None
-            cursor.append({**base, "source": "named", **_point(value)})
+            cursor.append({"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
+                           "actor_net_guid": actor, "component_net_guid": component,
+                           "source": "named", **_point(value)})
         elif group == RPC_GROUP and name == SINGLE:
             counts["single click rows"] += 1
             key = (actor, component, packet, row["time_ms"], row["channel_index"])
@@ -213,18 +225,28 @@ def build(export: Path, *, recover_unresolved=False, include_ordinals=False) -> 
             shared_singles.add(key)
             value = _vector(row["value_str"], row["raw_bits"], row["bit_count"], counts)
             counts["single click rows without a usable vector"] += value is None
-            singles.append({**base, "kind": "single", "locations": [_point(value)],
+            singles.append({"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
+                            "actor_net_guid": actor, "component_net_guid": component,
+                            "kind": "single", "locations": [_point(value)],
                             "locations_source": "typed row"})
         elif group == RPC_GROUP and (name == MULTI or (name or "").startswith(ELEMENT)):
+            base = {"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
+                    "actor_net_guid": actor, "component_net_guid": component}
             _multi_row(row, base, name, open_call, calls, counts)
         elif group == RPC_GROUP and name in RPC_COUNTED:
             counts[RPC_COUNTED[name]] += 1
-            rpcs.append({**base, "rpc": name})
+            rpcs.append({"_order": ordinal, "time_ms": row["time_ms"], "packet_id": packet,
+                         "actor_net_guid": actor, "component_net_guid": component, "rpc": name})
         else:
             counts["map targeting unrecognised rows"] += 1
 
-    clicks = singles + [_finish_call(call, counts) for call in calls] + recovered
-    actors = _classes(export, {r["actor_net_guid"] for r in (*cursor, *clicks, *rpcs)}, counts)
+    clicks = singles
+    clicks.extend(_finish_call(call, counts) for call in calls)
+    clicks.extend(recovered)
+    guids = {r["actor_net_guid"] for r in cursor}
+    guids.update(r["actor_net_guid"] for r in clicks)
+    guids.update(r["actor_net_guid"] for r in rpcs)
+    actors = _classes(export, guids, counts)
     histories = {}
     for actor, writes in owner_writes.items():
         ordered = sorted(writes, key=lambda x: x[0])

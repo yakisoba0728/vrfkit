@@ -9,8 +9,9 @@ mod stats;
 
 use std::sync::OnceLock;
 
-use crate::decode::{DecodedValue, FieldType, decode_field};
+use crate::decode::{DecodeError, DecodedValue, FieldType, check_field, decode_field};
 use index::{OverlayIndex, handle_hash, handle_hash_from_group, name_hash, name_hash_from_group};
+use vrf_bitio::BitReader;
 
 pub use index::{GroupHashState, group_hash_state};
 pub use stats::{
@@ -201,7 +202,9 @@ impl OverlayTable {
     }
 }
 
-/// Result of applying the overlay to a single field.
+/// Result of applying the overlay to a single field. The default is the
+/// all-null row used when a decode was attempted but failed.
+#[derive(Default)]
 pub struct OverlayResult {
     pub value_i64: Option<i64>,
     pub value_f64: Option<f64>,
@@ -210,15 +213,6 @@ pub struct OverlayResult {
 }
 
 impl OverlayResult {
-    /// The all-null result: a decode was attempted and did not produce a value.
-    /// The caller keeps `raw_bits`; nothing is ever fabricated in its place.
-    const NONE: Self = Self {
-        value_i64: None,
-        value_f64: None,
-        value_bool: None,
-        value_str: None,
-    };
-
     fn from_decoded(value: DecodedValue) -> Self {
         let (value_i64, value_f64, value_bool, value_str) = value.into_columns();
         Self {
@@ -650,6 +644,55 @@ pub fn apply_overlay_resolved(
     bit_count: u32,
     stats: &mut OverlayStats,
 ) -> Option<OverlayResult> {
+    // Even absent bytes represent zero for a zero-bit EnumRemainingBits.
+    let data = if bit_count == 0 {
+        Some(&[][..])
+    } else {
+        raw_bits
+    };
+    apply_resolved(
+        resolution,
+        group_path,
+        field_name,
+        data,
+        bit_count,
+        stats,
+        |ft, bytes| decode_field(ft, bytes, bit_count).map(OverlayResult::from_decoded),
+    )
+}
+
+/// Check a field in place, recording the same tallies and diagnostics as
+/// [`apply_overlay_resolved`] after copying the next `bit_count` bits. A short
+/// reader is a missing payload. Use only where no decoded value is needed.
+pub fn validate_overlay_resolved(
+    resolution: OverlayResolution,
+    group_path: &str,
+    field_name: Option<&str>,
+    mut reader: BitReader<'_>,
+    bit_count: u32,
+    stats: &mut OverlayStats,
+) {
+    let data = reader.sub_reader(u64::from(bit_count)).ok();
+    apply_resolved(
+        resolution,
+        group_path,
+        field_name,
+        data,
+        bit_count,
+        stats,
+        check_field,
+    );
+}
+
+fn apply_resolved<I, O: Default>(
+    resolution: OverlayResolution,
+    group_path: &str,
+    field_name: Option<&str>,
+    data: Option<I>,
+    bit_count: u32,
+    stats: &mut OverlayStats,
+    decode: impl FnOnce(FieldType, I) -> Result<O, DecodeError>,
+) -> Option<O> {
     let OverlayResolution { entry, refused } = resolution;
     let (field_type, diagnostic_name) = match entry {
         Some((field_type, DiagnosticName::Wire)) => (field_type, field_name.unwrap_or_default()),
@@ -674,10 +717,8 @@ pub fn apply_overlay_resolved(
         return None;
     }
 
-    let data = match raw_bits {
-        Some(d) if bit_count > 0 => d,
-        // Zero bits is this type's value 0; `decode_enum_remaining_bits` says why.
-        _ if bit_count == 0 && field_type == FieldType::EnumRemainingBits => &[],
+    let data = match data {
+        Some(d) if bit_count > 0 || field_type == FieldType::EnumRemainingBits => d,
         _ => {
             stats.decoded_err += 1;
             stats.error_report.record(
@@ -687,14 +728,14 @@ pub fn apply_overlay_resolved(
                 bit_count,
                 DecodeErrorKind::ZeroBits,
             );
-            return Some(OverlayResult::NONE);
+            return Some(O::default());
         }
     };
 
-    match decode_field(field_type, data, bit_count) {
+    match decode(field_type, data) {
         Ok(value) => {
             stats.decoded_ok += 1;
-            Some(OverlayResult::from_decoded(value))
+            Some(value)
         }
         Err(e) => {
             stats.decoded_err += 1;
@@ -702,7 +743,7 @@ pub fn apply_overlay_resolved(
             stats
                 .error_report
                 .record(group_path, diagnostic_name, field_type, bit_count, kind);
-            Some(OverlayResult::NONE)
+            Some(O::default())
         }
     }
 }

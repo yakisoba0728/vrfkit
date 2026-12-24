@@ -223,13 +223,18 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
                             fields.append(&mut buffers.fields)?;
                             totals.movement_rows += buffers.movement.len() as u64;
                             movement.append(&mut buffers.movement)?;
-                            actor_writer.push_batch(buffers.actors.drain(..))?;
-                            push_partials(
-                                &mut partial_writer,
-                                buffers.partials.drain(..),
-                                &mut totals.partial_rows,
-                                &mut totals.partial_bits,
-                            )
+                            if !buffers.actors.is_empty() {
+                                actor_writer.push_batch(buffers.actors.drain(..))?;
+                            }
+                            if !buffers.partials.is_empty() {
+                                push_partials(
+                                    &mut partial_writer,
+                                    buffers.partials.drain(..),
+                                    &mut totals.partial_rows,
+                                    &mut totals.partial_bits,
+                                )?;
+                            }
+                            Ok(())
                         })?;
                         totals.chunks_processed += 1;
                     }
@@ -275,6 +280,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             totals.net_guid_rows = net_guids.len();
             let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
             net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
+            drop(net_guids);
             net_guid_writer.finish()?;
             summary.cache.release_guid_lookup_tables();
             summary
