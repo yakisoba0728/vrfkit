@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, read_parquet
 from atomic_io import sha256_file
 import extract_patch_geometry as report
 import test_extract_ground_volumes as ground
@@ -217,3 +217,53 @@ class ReportTests(TempDirTestCase):
             self.assertEqual(report.main(), 1)
             self.assertTrue((root / "out" / "receipt.json").exists())
             self.assertEqual(report.main(), 1)
+
+    def test_two_stream_scan_reuse_and_separate_cap_fallback(self):
+        bad = dict(component()[0], checkpoint_index=5, checkpoint_id="checkpoint")
+        cases = [([*component(), delta()], [], (2, 1)), ([*component(), delta()], [bad], (2, 2)),
+                 ([delta()], [bad], (1, 2))]
+        for writes, cp, expected in cases:
+            with self.subTest(expected=expected):
+                root = self.tmp()
+                source = export(root, writes, cp=cp)
+                _, normal = self.assert_fields_passes_and_fallback(
+                    report.extract, source, (1, 1), expected, limit="extract_patch_geometry.PENDING_LIMIT")
+                if cp:
+                    last = lines(normal, "prefix")[-1]
+                    self.assertEqual((last["population"], last["checkpoint_index"]), ("checkpoint_fields", 5))
+
+    def test_missing_column_errors_close_readers_and_yield_to_ground(self):
+        for missing in ("value_bool", "value_i64", "value_f64", "value_str", "handle"):
+            with self.subTest(column=missing):
+                root = self.tmp()
+                source = export(root, component() if missing == "handle" else [*component(), delta()])
+                pq.write_table(read_parquet(source / "fields.parquet").drop([missing]), source / "fields.parquet")
+                with self.assert_parquet_error(KeyError, f"^'{missing}'$"):
+                    report.extract(source, root / "report")
+                self.assertFalse((root / "report").exists())
+        root = self.tmp()
+        source = export(root, [*component(), delta()])
+        pq.write_table(read_parquet(source / "fields.parquet").drop(["value_i64"]), source / "fields.parquet")
+        (source / "actors.parquet").write_bytes(b"not parquet")
+        with self.assert_parquet_error(pa.ArrowInvalid):
+            report.extract(source, root / "report")
+        self.assertFalse((root / "report").exists())
+
+    def test_legacy_omitted_columns_keep_old_omissions(self):
+        bad = dict(component()[0], checkpoint_index=5, checkpoint_id="checkpoint")
+        base, cp = [*component(), delta()], [bad, dict(delta(), checkpoint_index=5, checkpoint_id="checkpoint")]
+        values = ("value_bool", "value_i64", "value_f64", "value_str")
+        cases = [("fields", [delta()], [], values, (1, 1, 0)),
+                 ("checkpoint_fields", [], [bad], values, (1, 2, 1)),
+                 ("checkpoint_fields", base, cp, ("checkpoint_id",), (1, 1, 8)),
+                 ("checkpoint_fields", base, cp, ("checkpoint_index",), (1, 2, 8))]
+        for stream, writes, cp_rows, gone, counts in cases:
+            with self.subTest(gone=gone):
+                root = self.tmp()
+                source = export(root, writes, cp=cp_rows)
+                path = source / f"{stream}.parquet"
+                pq.write_table(read_parquet(path).drop(list(gone)), path)
+                receipt, fields, checkpoint = self.counted_field_scans(report.extract, source, root / "report")
+                self.assertEqual((fields, checkpoint, receipt["counts"]["prefix_rows"]), counts)
+                self.assertFalse(any(set(gone).intersection(w["identity"])
+                                     for w in lines(root / "report" / "ground", "windows")))

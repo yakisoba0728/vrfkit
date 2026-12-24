@@ -23,9 +23,10 @@ import patch_components as components
 from patch_effects import actors
 from patch_profile import profile
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, read_parquet, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, read_parquet, text_mask
 
 INPUTS = ground.INPUTS
+PENDING_LIMIT = 32 << 20  # Per stream. Either stream can fall back independently.
 OUTPUTS = ("components", "prefix", "fragments")
 SOURCES = (
     "extract_patch_geometry.py", "patch_components.py", "patch_fragments.py", "patch_geometry.py",
@@ -44,7 +45,7 @@ ACTOR_COLUMNS = ["actor_net_guid", "class_path", "event", "time_ms", "packet_id"
                  "spawn_x", "spawn_y", "spawn_z", "spawn_yaw"]
 
 
-def prefixes(export):
+def _prefix_mask():
     groups = pa.array(list(ground.ROUTE_BY_GROUP))
     names = pa.array(list(ground.WINDOW_KINDS))
 
@@ -52,12 +53,24 @@ def prefixes(export):
         return pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
                        pc.invert(text_mask(batch, "field_name", pc.is_in, names)))
 
+    return mask
+
+
+def _prefix_columns(stream):
+    columns = [*ground.COLUMNS, "value_bool", "value_i64", "value_f64", "value_str"]
+    if stream != "fields":
+        columns.append("checkpoint_index")
+    return columns
+
+
+def prefixes(export, *, pending=None):
     for stream in ground.STREAMS:
-        columns = [*ground.COLUMNS, "value_bool", "value_i64", "value_f64", "value_str"]
-        if stream != "fields":
-            columns.append("checkpoint_index")
-        for i, row in iter_selected(export / (stream + ".parquet"), columns, mask):
-            yield stream, i, row
+        path = export / f"{stream}.parquet"
+        rows = (iter_selected(path, _prefix_columns(stream), _prefix_mask()) if pending is None
+                else pending[stream].dict_rows(path))
+        with closing(rows):
+            for i, row in rows:
+                yield stream, i, row
 
 
 def _write_prefix(build, stream, row, i, patches, opened, declared, guids, conflict):
@@ -133,7 +146,11 @@ def _component(build, patch, start, windows, guids, bad, counts, reasons, output
 def write(export, stage):
     manifest = load_manifest(export)
     build = manifest["replay_build"]
-    source = ground.extract(export, stage / "ground")
+    # Finish ground validation before interpreting any prefix rows.
+    mask = _prefix_mask()
+    pending = {s: PendingTuples(mask, _prefix_columns(s), limit_bytes=PENDING_LIMIT)
+               for s in ground.STREAMS}
+    source = ground._extract(export, stage / "ground", pending)
     conflict = source["declarations"]["schema_error"] == "declaration_conflict"
     declared = main_declarations(manifest).get(ground.CLASS_GROUP, {})
     guids = registries(export, False)[0][None]
@@ -143,8 +160,9 @@ def write(export, stage):
               if r["event"] == "open" and r["actor_net_guid"] in patches}
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     reasons, bad = Counter(), set()
-    with (stage / "prefix.ndjson").open("w", encoding="utf-8", newline="\n") as sink:
-        for stream, i, row in prefixes(export):
+    with (stage / "prefix.ndjson").open("w", encoding="utf-8", newline="\n") as sink, \
+            closing(prefixes(export, pending=pending)) as rows:
+        for stream, i, row in rows:
             counts["prefix_rows"] += 1
             try:
                 record = _write_prefix(build, stream, row, i, patches, opened, declared, guids, conflict)

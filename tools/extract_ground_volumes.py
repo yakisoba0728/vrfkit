@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 import json
 import math
@@ -353,11 +354,15 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
 
 def selected_rows(path: Path, checkpoint: bool):
     """(physical row ordinal, row) for every row on a route, any handle."""
+    return _selected_rows(path, checkpoint, ())
+
+
+def _selected_rows(path, checkpoint, collect):
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
     groups, names = pa.array(list(ROUTE_BY_GROUP)), pa.array(list(WINDOW_KINDS))
     return iter_selected(path, columns, lambda b: pc.and_(
         text_mask(b, "group_path", pc.is_in, groups),
-        text_mask(b, "field_name", pc.is_in, names)))
+        text_mask(b, "field_name", pc.is_in, names)), collect=collect)
 
 
 def owner_classes(export_dir: Path) -> dict:
@@ -442,11 +447,20 @@ def item_record(window: dict, item: dict, owners: dict, objects: dict,
 
 
 def extract(export_dir: Path, out_dir: Path) -> dict:
-    return staged_output(export_dir, out_dir, INPUTS, lambda stage: write(export_dir, stage),
+    return _extract(export_dir, out_dir, None)
+
+
+def _extract(export_dir: Path, out_dir: Path, collect) -> dict:
+    return staged_output(export_dir, out_dir, INPUTS,
+                         lambda stage: _write(export_dir, stage, collect),
                          prefix=".ground-volumes-")
 
 
 def write(export_dir: Path, stage: Path) -> dict:
+    return _write(export_dir, stage, None)
+
+
+def _write(export_dir: Path, stage: Path, collect) -> dict:
     """Write items and windows into `stage`; return the receipt."""
     manifest = load_manifest(export_dir)
     build = manifest["replay_build"]
@@ -458,25 +472,30 @@ def write(export_dir: Path, stage: Path) -> dict:
     with (stage / "windows.ndjson").open("w", encoding="utf-8", newline="\n") as windows, \
             (stage / "items.ndjson").open("w", encoding="utf-8", newline="\n") as items_out:
         for stream in STREAMS:
-            for ordinal, row in selected_rows(export_dir / f"{stream}.parquet", stream != "fields"):
-                record, items, window_counts = window_record(row, ordinal, stream, build, schema)
-                counts["rows"] += 1
-                counts[f"rows_{stream}"] += 1
-                counts[f"rows_{record['route']}"] += 1
-                counts[f"rows_{record['window_kind']}"] += 1
-                if record["status"] == "decoded_exact":
-                    counts["windows_exact"] += 1
-                    counts.update(window_counts)
-                    counts["entries"] += len(record["entries"])
-                    counts["deleted_items"] += sum(len(e["deleted_item_ids"]) for e in record["entries"])
-                    counts["changed_items"] += len(items)
-                    for item in items:
-                        out = item_record(record, item, owners, objects, declared_items, counts, build)
-                        write_line(items_out, out)
-                else:
-                    counts["rejected"] += 1
-                    reasons[record["status"]] += 1
-                write_line(windows, record)
+            pending = None if collect is None else collect.get(stream)
+            path = export_dir / f"{stream}.parquet"
+            rows = (selected_rows(path, stream != "fields") if pending is None
+                    else _selected_rows(path, stream != "fields", collect=(pending,)))
+            with closing(rows):
+                for ordinal, row in rows:
+                    record, items, window_counts = window_record(row, ordinal, stream, build, schema)
+                    counts["rows"] += 1
+                    counts[f"rows_{stream}"] += 1
+                    counts[f"rows_{record['route']}"] += 1
+                    counts[f"rows_{record['window_kind']}"] += 1
+                    if record["status"] == "decoded_exact":
+                        counts["windows_exact"] += 1
+                        counts.update(window_counts)
+                        counts["entries"] += len(record["entries"])
+                        counts["deleted_items"] += sum(len(e["deleted_item_ids"]) for e in record["entries"])
+                        counts["changed_items"] += len(items)
+                        for item in items:
+                            out = item_record(record, item, owners, objects, declared_items, counts, build)
+                            write_line(items_out, out)
+                    else:
+                        counts["rejected"] += 1
+                        reasons[record["status"]] += 1
+                    write_line(windows, record)
     return {
         "schema_version": SCHEMA_VERSION, "replay_build": build,
         "counts": dict(counts), "rejection_reasons": dict(reasons),
