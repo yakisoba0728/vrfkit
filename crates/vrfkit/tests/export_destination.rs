@@ -100,6 +100,40 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
     fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn export_names_the_first_eight_foreign_entries_and_counts_the_rest() {
+    let dir = scratch("export_destination", "many");
+    let replay_path = dir.join("match.vrf");
+    fs::write(&replay_path, replay_preamble()).unwrap();
+    let out = dir.join("userdir");
+    fs::create_dir(&out).unwrap();
+    let names = ["j", "a", "e", "d", "f", "i", "b", "c", "h", "g"];
+    fs::write(out.join("manifest.json"), b"prior output").unwrap();
+    for name in names {
+        fs::write(out.join(name), name).unwrap();
+    }
+
+    let run = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "holds 10 entries an export does not write (a, b, c, d, e, f, g, h, and 2 more)"
+        ),
+        "{}",
+        run.stderr
+    );
+    for name in names {
+        assert_eq!(fs::read_to_string(out.join(name)).unwrap(), name);
+    }
+    assert_eq!(entries(&out).len(), names.len() + 1);
+    assert_eq!(
+        fs::read(out.join("manifest.json")).unwrap(),
+        b"prior output"
+    );
+    assert_eq!(entries(&dir), ["match.vrf", "userdir"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A destination that does not exist yet, or exists and is empty, is
 /// published into.
 #[test]

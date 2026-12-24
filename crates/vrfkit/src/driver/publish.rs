@@ -16,6 +16,7 @@
 //! format string out of this file: keep them verbatim.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -100,17 +101,15 @@ impl OutputTransaction {
                 ),
             )
         })?;
-        if !foreign.is_empty() {
-            let them = if foreign.len() == 1 { "it" } else { "them" };
+        if foreign.count != 0 {
+            let them = if foreign.count == 1 { "it" } else { "them" };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "export destination {} holds {} an export does not write ({}); publishing \
+                    "export destination {} holds {foreign}; publishing \
                      replaces the whole directory and would delete {them} -- choose a new or \
                      empty directory, or remove {them} from this one",
-                    destination.display(),
-                    entry_count(foreign.len()),
-                    name_list(&foreign)
+                    destination.display()
                 ),
             ));
         }
@@ -250,13 +249,11 @@ fn discard_prior_output(backup: &Path) -> Option<String> {
             ));
         }
     };
-    if !foreign.is_empty() {
+    if foreign.count != 0 {
         return Some(format!(
-            "the prior output it replaced gained {} an export does not write ({}) while this \
+            "the prior output it replaced gained {foreign} while this \
              export ran; it was kept, not deleted, at {} -- move what you need out of it, then \
              delete it",
-            entry_count(foreign.len()),
-            name_list(&foreign),
             backup.display()
         ));
     }
@@ -385,16 +382,12 @@ fn leftover_warning(
         // A backup `discard_prior_output` kept can hold the user's files: name
         // them, and do not advise deleting it like a backup of export output.
         let (also, advice) = match foreign_entries(path) {
-            Ok(foreign) if foreign.is_empty() => (
+            Ok(foreign) if foreign.count == 0 => (
                 String::new(),
                 "delete it once no export to that destination is running",
             ),
             Ok(foreign) => (
-                format!(
-                    ", and {} an export does not write ({})",
-                    entry_count(foreign.len()),
-                    name_list(&foreign)
-                ),
+                format!(", and {foreign}"),
                 "move what you need out of it, then delete it once no export to that \
                  destination is running",
             ),
@@ -420,20 +413,61 @@ fn output_names() -> impl Iterator<Item = &'static str> {
         .chain([MANIFEST])
 }
 
-/// The entries of `directory` that no export writes, sorted; none if it does
-/// not exist. An export writes only files named in [`MAIN_TABLES`],
+/// Count every entry but keep just the eight names that appear in the
+/// diagnostic. Compare native names before any lossy display conversion.
+#[derive(Default)]
+struct ForeignEntries {
+    count: usize,
+    first: Vec<OsString>,
+}
+
+impl ForeignEntries {
+    fn push(&mut self, name: OsString) {
+        const SHOWN: usize = 8;
+        self.count += 1;
+        let index = self.first.partition_point(|seen| seen < &name);
+        if index < SHOWN {
+            if self.first.len() == SHOWN {
+                self.first.pop();
+            }
+            self.first.insert(index, name);
+        }
+    }
+}
+
+impl fmt::Display for ForeignEntries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun = if self.count == 1 { "entry" } else { "entries" };
+        write!(f, "{} {noun} an export does not write (", self.count)?;
+        for (index, name) in self.first.iter().enumerate() {
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(&name.to_string_lossy())?;
+        }
+        if self.count > self.first.len() {
+            write!(f, ", and {} more", self.count - self.first.len())?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// Summarize files and directories outside the export set. A missing
+/// directory contributes no entries. The allowed files are [`MAIN_TABLES`],
 /// [`CHECKPOINT_TABLES`] or [`MANIFEST`], so anything else is foreign: other
 /// files, a subdirectory (its whole tree would go too), a directory or
 /// symlink bearing a table's name, and Explorer's `desktop.ini` and
 /// `Thumbs.db`. Names compare exactly, case included. The leftovers this
 /// module names are siblings of the destination, never entries of it.
-fn foreign_entries(directory: &Path) -> io::Result<Vec<OsString>> {
+fn foreign_entries(directory: &Path) -> io::Result<ForeignEntries> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ForeignEntries::default());
+        }
         Err(error) => return Err(error),
     };
-    let mut foreign = Vec::new();
+    let mut foreign = ForeignEntries::default();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -442,29 +476,7 @@ fn foreign_entries(directory: &Path) -> io::Result<Vec<OsString>> {
             foreign.push(name);
         }
     }
-    foreign.sort();
     Ok(foreign)
-}
-
-/// `1 entry`, `2 entries`.
-fn entry_count(count: usize) -> String {
-    format!("{count} entr{}", if count == 1 { "y" } else { "ies" })
-}
-
-/// The first few `names`, and how many more there are: a folder of
-/// downloads can hold thousands, and the count already says how many.
-fn name_list(names: &[OsString]) -> String {
-    const SHOWN: usize = 8;
-    let mut list = names
-        .iter()
-        .take(SHOWN)
-        .map(|name| name.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if names.len() > SHOWN {
-        list.push_str(&format!(", and {} more", names.len() - SHOWN));
-    }
-    list
 }
 
 fn generated_name(destination_name: &OsStr, kind: &str, nonce: u64) -> OsString {
@@ -558,8 +570,8 @@ fn remove_generated(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHECKPOINT_TABLES, MANIFEST, OutputTransaction, PREVIOUS, STAGING, entry_count,
-        generated_kind, generated_name, name_list, output_names,
+        CHECKPOINT_TABLES, ForeignEntries, MANIFEST, OutputTransaction, PREVIOUS, STAGING,
+        generated_kind, generated_name, output_names,
     };
     use std::ffi::{OsStr, OsString};
     use std::fs;
@@ -1070,13 +1082,16 @@ mod tests {
     /// The list stops after a few names; the count never does.
     #[test]
     fn a_long_list_of_foreign_entries_names_the_first_and_counts_the_rest() {
-        let names: Vec<OsString> = (0..10).map(|i| OsString::from(format!("f{i}"))).collect();
+        let mut names = ForeignEntries::default();
+        names.push(OsString::from("f9"));
+        assert_eq!(names.to_string(), "1 entry an export does not write (f9)");
+        for index in (0..9).rev() {
+            names.push(OsString::from(format!("f{index}")));
+        }
+        assert_eq!(names.first.len(), 8);
         assert_eq!(
-            name_list(&names),
-            "f0, f1, f2, f3, f4, f5, f6, f7, and 2 more"
+            names.to_string(),
+            "10 entries an export does not write (f0, f1, f2, f3, f4, f5, f6, f7, and 2 more)"
         );
-        assert_eq!(name_list(&names[..2]), "f0, f1");
-        assert_eq!(entry_count(1), "1 entry");
-        assert_eq!(entry_count(10), "10 entries");
     }
 }
