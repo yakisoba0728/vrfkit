@@ -440,13 +440,24 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
     main.extend(chunk(1, &replay_data(&frames, frames.len())));
     let dir = scratch("reader-checkpoints", "snapshot-identity");
     let path = dir.join("input.vrf");
-    for (data, id, prefix) in [
+    let mut short_archive = checkpoint(7, &[1, 2, 3], 0);
+    short_archive.pop();
+    let mut later = input_with_checkpoint(&checkpoint_tables(&[]));
+    later.extend(chunk(2, &short_archive));
+    for (data, index, id, prefix) in [
         (
             input_with_checkpoint(&checkpoint_tables(&frames)),
+            0,
             Some("checkpoint0"),
             "checkpoint checkpoint0: frame error:",
         ),
-        (unparsed, None, "checkpoint #0: container error:"),
+        (unparsed, 0, None, "checkpoint #0: container error:"),
+        (
+            later,
+            1,
+            Some("checkpoint7"),
+            "checkpoint checkpoint7: container error: checkpoint archive:",
+        ),
     ] {
         std::fs::write(&path, &data).unwrap();
         let memory = ReplayReader
@@ -465,12 +476,22 @@ fn snapshot_structural_failures_carry_checkpoint_identity() {
         else {
             panic!("snapshot failure lost its identity: {memory:?}");
         };
-        assert_eq!(checkpoint_index, 0);
+        assert_eq!(checkpoint_index, index);
         assert_eq!(checkpoint_id.as_deref(), id);
         assert!(
             matches!(
-                (id, &*error),
-                (Some(_), ReplayError::Frame(_)) | (None, ReplayError::Container(_))
+                (index, id, &*error),
+                (0, Some(_), ReplayError::Frame(_))
+                    | (0, None, ReplayError::Container(_))
+                    | (
+                        1,
+                        Some(_),
+                        ReplayError::Container(vrf_container::ContainerError::Truncated {
+                            context: "checkpoint archive",
+                            needed: 3,
+                            available: 2,
+                        })
+                    )
             ),
             "{error:?}"
         );

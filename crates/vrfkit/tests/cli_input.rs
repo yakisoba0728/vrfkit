@@ -416,9 +416,22 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
     let mut bad_tables = checkpoint_tables(&empty_frame);
     bad_tables[..4].copy_from_slice(&u32::MAX.to_le_bytes());
 
+    let mut id_only = Vec::new();
+    add_fstring(&mut id_only, "id-on-wire");
+    let mut short_archive = checkpoint(1, &[1, 2, 3], 0);
+    short_archive.pop();
     for (second, prefix) in [
         // The chunk ends before its own id was read: the position stands in.
         (chunk(2, &[1, 0]), "checkpoint #1: container error: "),
+        // Once read, the id survives every later failure, even in the header.
+        (
+            chunk(2, &id_only),
+            "checkpoint id-on-wire: container error: checkpoint group:",
+        ),
+        (
+            chunk(2, &short_archive),
+            "checkpoint checkpoint1: container error: checkpoint archive:",
+        ),
         // A frame error inside the snapshot, not the main stream.
         (
             chunk(

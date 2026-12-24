@@ -64,11 +64,15 @@ impl CliError {
     /// Attach a snapshot's identity to a container or frame failure raised
     /// inside it. Other errors (consumer stops, export writes, schema errors
     /// that already name the checkpoint) pass through unchanged.
-    pub(crate) fn in_checkpoint(self, checkpoint_index: u32, checkpoint_id: Option<&str>) -> Self {
+    pub(crate) fn in_checkpoint(
+        self,
+        checkpoint_index: u32,
+        checkpoint_id: Option<impl Into<String>>,
+    ) -> Self {
         match self {
             Self::Container(_) | Self::Frame(_) => Self::Checkpoint {
                 checkpoint_index,
-                checkpoint_id: checkpoint_id.map(str::to_owned),
+                checkpoint_id: checkpoint_id.map(Into::into),
                 error: Box::new(self),
             },
             other => other,

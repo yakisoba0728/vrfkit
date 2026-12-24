@@ -48,9 +48,31 @@ pub struct CheckpointChunk<'a> {
 /// [`ContainerError::Truncated`] if another field or the archive does, and
 /// [`ContainerError::InvalidCheckpointArchiveSize`] if `SizeInBytes` is negative.
 pub fn parse_checkpoint_chunk(payload: &[u8]) -> Result<CheckpointChunk<'_>, ContainerError> {
-    let mut reader = BitReader::new(payload);
+    parse_checkpoint_chunk_with_id(payload).map_err(|(_, error)| error)
+}
 
-    let id = read_fstring(&mut reader, "checkpoint id", MAX_FSTRING_BYTES)?;
+/// Like [`parse_checkpoint_chunk`], retaining the wire id on failure.
+///
+/// # Errors
+///
+/// Returns the id and the original [`ContainerError`]. Only a failure to
+/// read the id itself leaves it absent.
+pub fn parse_checkpoint_chunk_with_id(
+    payload: &[u8],
+) -> Result<CheckpointChunk<'_>, (Option<String>, ContainerError)> {
+    let mut reader = BitReader::new(payload);
+    let mut id = read_fstring(&mut reader, "checkpoint id", MAX_FSTRING_BYTES)
+        .map_err(|error| (None, error))?;
+    parse_body(payload, reader, &mut id).map_err(|error| (Some(id), error))
+}
+
+// Take the id only after the last fallible read, so both outcomes own it
+// without cloning it or parsing the prefix again.
+fn parse_body<'a>(
+    payload: &'a [u8],
+    mut reader: BitReader<'a>,
+    id: &mut String,
+) -> Result<CheckpointChunk<'a>, ContainerError> {
     let group = read_fstring(&mut reader, "checkpoint group", MAX_FSTRING_BYTES)?;
     let metadata = read_fstring(&mut reader, "checkpoint metadata", MAX_FSTRING_BYTES)?;
     let time1 = read_u32(&mut reader, "checkpoint time1")?;
@@ -66,7 +88,7 @@ pub fn parse_checkpoint_chunk(payload: &[u8]) -> Result<CheckpointChunk<'_>, Con
     )?;
 
     Ok(CheckpointChunk {
-        id,
+        id: std::mem::take(id),
         group,
         metadata,
         time1,
@@ -180,6 +202,25 @@ mod tests {
         assert_eq!(cp.size_in_bytes, 5);
         assert_eq!(cp.archive, &[1, 2, 3, 4, 5]);
         assert_eq!(cp.trailing_bytes, 0);
+    }
+
+    #[test]
+    fn a_short_checkpoint_reports_its_id_only_after_the_entire_string() {
+        let chunk = build(&[1, 2, 3], 0);
+        let mut id = Vec::new();
+        add_fstring_utf16(&mut id, "checkpoint0");
+        for cut in 0..chunk.len() {
+            let prefix = &chunk[..cut];
+            let (actual, error) = parse_checkpoint_chunk_with_id(prefix).unwrap_err();
+            assert_eq!(
+                actual.as_deref(),
+                (cut >= id.len()).then_some("checkpoint0")
+            );
+            assert_eq!(
+                error.to_string(),
+                parse_checkpoint_chunk(prefix).unwrap_err().to_string()
+            );
+        }
     }
 
     /// Zero across the corpus, so this is the only place the branch runs.

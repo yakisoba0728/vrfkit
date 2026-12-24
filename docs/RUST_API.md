@@ -474,7 +474,10 @@ Its displayed text is unchanged, and its source retains the typed
 `SchemaError`, including resource refusals. `ReplayError` is
 `#[non_exhaustive]`, so matches need a wildcard; it also has
 `UnsupportedBranch` and a `Checkpoint` wrapper for container and frame
-failures inside a snapshot. See the
+failures inside a snapshot. The wrapper retains the zero-based chunk index
+and any wire ID read before the failure, including failures in the rest of
+the header. At the container layer, `parse_checkpoint_chunk_with_id` returns
+that optional ID alongside the original `ContainerError`. See the
 [final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
 Parquet columns and existing main counters are unchanged.
 

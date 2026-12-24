@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use vrf_container::{decompress_checkpoint_into, parse_checkpoint_chunk};
+use vrf_container::{decompress_checkpoint_into, parse_checkpoint_chunk_with_id};
 use vrf_decode::OverlayErrorRow;
 use vrf_export::{
     CheckpointBlockRecord, CheckpointExportFieldRecord, CheckpointExportGroupRecord,
@@ -287,8 +287,8 @@ pub(crate) fn decode_checkpoint<'a>(
         field_row_offset,
         scratch: plain,
     } = options;
-    let cp = parse_checkpoint_chunk(payload)
-        .map_err(|error| CliError::from(error).in_checkpoint(index, None))?;
+    let cp = parse_checkpoint_chunk_with_id(payload)
+        .map_err(|(id, error)| CliError::from(error).in_checkpoint(index, id))?;
     let unread = decompress_checkpoint_into(cp.archive, replay.compressed, replay.encrypted, plain)
         .map_err(|error| CliError::from(error).in_checkpoint(index, Some(&cp.id)))?;
     let metadata = CheckpointMetadata {
@@ -345,7 +345,9 @@ pub(crate) fn decode_checkpoint<'a>(
         output(CheckpointOutput::Records(&metadata, buffers))
     };
     pass.walk(&plain[tables.frame_offset..], stats, &mut emit)
-        .map_err(|error| error.in_checkpoint(index, Some(&metadata.identity.checkpoint_id)))?;
+        .map_err(|error| {
+            error.in_checkpoint(index, Some(metadata.identity.checkpoint_id.as_ref()))
+        })?;
     pass.finish();
     emit(&mut pass.buffers)?;
     Ok(DecodedCheckpoint {
