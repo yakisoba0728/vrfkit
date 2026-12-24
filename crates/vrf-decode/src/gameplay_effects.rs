@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use vrf_bitio::{BitError, BitReader};
 
 use crate::fastarray::{ChecksumMode, Header, read_header};
-use crate::wire::read_minimal_packed;
+use crate::wire::{read_minimal_packed, short_field_width};
 
 #[cfg(test)]
 mod tests;
@@ -182,8 +182,12 @@ fn field<T>(
     handle: u32,
     read: impl FnOnce(&mut BitReader<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    expect(r, handle + 1)?;
-    let width = packed(r)?;
+    let width = if let Some(width) = short_field_width(r, handle) {
+        width
+    } else {
+        expect(r, handle + 1)?;
+        packed(r)?
+    };
     let mut value = r.sub_reader(width.into())?;
     let result = read(&mut value)?;
     end(&value)?;

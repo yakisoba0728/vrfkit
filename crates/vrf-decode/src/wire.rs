@@ -14,10 +14,35 @@ pub(crate) fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
 /// the bit reader's cursor and typed error on truncation and overflow.
 #[inline]
 pub(crate) fn read_minimal_packed(r: &mut BitReader<'_>) -> Result<Option<u32>, BitError> {
+    // Most handles, widths and terminators use one group. On continuation
+    // let the ordinary reader handle the full value at the original offset.
+    let mut probe = r.clone();
+    let first = probe.read_u8()?;
+    if first & 1 == 0 {
+        *r = probe;
+        return Ok(Some(u32::from(first >> 1)));
+    }
     let start = r.position();
     let value = r.read_int_packed()?;
-    let groups = (32 - value.leading_zeros()).max(1).div_ceil(7);
-    Ok((r.position() - start == u64::from(groups) * 8).then_some(value))
+    // The top group of a minimal multi-byte value must be nonzero. A
+    // successful read consumes at most five groups, so the shift is <= 28.
+    let groups = (r.position() - start) / 8;
+    Ok((value >= 1 << (7 * (groups - 1))).then_some(value))
+}
+
+/// Read a known handle and its width together if each fits in one byte.
+/// On a miss leave the reader untouched for the caller's usual error path.
+#[inline]
+pub(crate) fn short_field_width(r: &mut BitReader<'_>, handle: u32) -> Option<u32> {
+    let mut probe = r.clone();
+    let word = u32::from(probe.read_u16().ok()?);
+    // Bits 1..=7 hold the one-based handle. Both continuation flags
+    // (bits 0 and 8) must be clear.
+    if handle >= 127 || word & 0x1ff != (handle + 1) << 1 {
+        return None;
+    }
+    *r = probe;
+    Some(word >> 9)
 }
 
 #[cfg(test)]
@@ -66,6 +91,47 @@ mod tests {
                 r.skip_bits(3).unwrap();
                 assert_eq!(read_minimal_packed(&mut r), Ok(None));
                 assert_eq!(r.position(), u64::from(bits));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_packed_errors_and_positions_match_int_packed() {
+        let malformed: [&[u8]; 3] = [&[1], &[1; 5], &[1, 1, 1, 1, 0x20]];
+        for offset in 0..8 {
+            for bytes in malformed {
+                let (raw, bits) = BitWriter::new().bits(5, offset).bytes(bytes).finish();
+                for end in offset..=bits {
+                    let mut plain = BitReader::with_bit_len(&raw, end.into()).unwrap();
+                    plain.skip_bits(offset.into()).unwrap();
+                    let mut checked = plain.clone();
+                    let expected = plain.read_int_packed();
+                    assert!(expected.is_err());
+                    assert_eq!(read_minimal_packed(&mut checked), expected.map(Some));
+                    assert_eq!(plain.position(), checked.position());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_header_commits_only_a_matching_one_byte_pair() {
+        for offset in 0..8 {
+            for (handle, width) in [(0, 0), (51, 32), (126, 127), (127, 1), (2, 128)] {
+                let (raw, _) = BitWriter::new()
+                    .bits(5, offset)
+                    .int_packed(handle + 1)
+                    .int_packed(width)
+                    .finish();
+                for available in 0..=16 {
+                    let mut r = BitReader::with_bit_len(&raw, (offset + available).into()).unwrap();
+                    r.skip_bits(offset.into()).unwrap();
+                    assert_eq!(short_field_width(&mut r, handle + 1), None);
+                    assert_eq!(r.position(), u64::from(offset));
+                    let hit = available == 16 && handle < 127 && width < 128;
+                    assert_eq!(short_field_width(&mut r, handle), hit.then_some(width));
+                    assert_eq!(r.position(), u64::from(offset) + 16 * u64::from(hit));
+                }
             }
         }
     }
