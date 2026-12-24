@@ -433,6 +433,50 @@ class SectionObservationTests(support.TempDirTestCase):
         with self.assertRaisesRegex(tool.InputError, "duplicate outer declaration handle"):
             tool.declarations(data[2])
 
+    def test_malformed_declaration_objects_fail_controlled(self):
+        for label, mutate in (
+            ("group", lambda m: m.update(net_field_export_groups=[1])),
+            ("outer field", lambda m: m["net_field_export_groups"][0]["fields"].__setitem__(0, 1)),
+            ("route field", lambda m: m["net_field_export_groups"][1]["fields"].__setitem__(0, 1)),
+        ):
+            with self.subTest(label=label):
+                _, rows, manifest = fixture()
+                mutate(manifest)
+                export = self.export(rows, manifest)
+                out = export / "sections.json"
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_aliased_declarations_fail_before_receipt(self):
+        cases = (
+            ("outer float handle", lambda g: g[0]["fields"][0].update(handle=6.0)),
+            ("missing parameter handle", lambda g: g[1]["fields"][0].pop("handle")),
+            ("parameter bool handle", lambda g: g[1]["fields"][0].update(handle=True)),
+            ("parameter float handle", lambda g: g[1]["fields"][5].update(handle=0.0)),
+            ("parameter float checksum", lambda g: g[1]["fields"][0].update(compatible_checksum=163390906.0)),
+            ("parameter bool checksum", lambda g: g[1]["fields"][5].update(compatible_checksum=True)),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                _, rows, manifest = fixture()
+                mutate(manifest["net_field_export_groups"])
+                with self.assertRaises(ValueError):
+                    tool.declarations(manifest)
+                export = self.export(rows, manifest)
+                out = export / "sections.json"
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_omitted_declaration_fields_keep_legacy_behavior(self):
+        _, _, manifest = fixture()
+        groups = manifest["net_field_export_groups"]
+        groups[0]["fields"].append({"handle": 100})
+        groups[1].pop("fields")
+        self.assertEqual(tool.declarations(manifest)["MulticastNotifyHeal"]["parameters"], [])
+        _, _, manifest = fixture()
+        groups = manifest["net_field_export_groups"]
+        groups[1]["fields"][5].pop("compatible_checksum")
+        parameters = tool.declarations(manifest)["MulticastNotifyHeal"]["parameters"]
+        self.assertEqual((parameters[0]["handle"], parameters[0]["compatible_checksum"]), (0, None))
+
     def test_f32_rejects_conflicting_typed_column_and_preserves_signed_zero(self):
         wire = struct.pack("<f", -0.0)
         self.assertEqual(struct.pack("<f", tool.f32(row("x", wire, 32, value_f64=-0.0))), wire)

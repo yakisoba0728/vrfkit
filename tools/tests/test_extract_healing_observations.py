@@ -334,6 +334,48 @@ class Tests(TempDirTestCase):
         (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(tool.extract(p)["counts"]["amount_validated"], 1)
 
+    def test_malformed_declaration_objects_fail_controlled(self):
+        for label, mutate in (
+            ("non-object group", lambda d: d.update(net_field_export_groups=[1])),
+            ("non-object outer field", lambda d: d["net_field_export_groups"][0].update(fields=[1])),
+            ("non-object param field", lambda d: d["net_field_export_groups"][1].update(fields=[1])),
+        ):
+            with self.subTest(label=label):
+                p = self.make()
+                data = manifest()
+                mutate(data)
+                (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                out = p / "out.json"
+                self.assert_export_refused(tool.main, p, out)
+
+    def test_declaration_rejects_aliases_preserves_legacy(self):
+        def param(data, name):
+            return next(x for x in data["net_field_export_groups"][1]["fields"]
+                        if x["name"] == name)
+
+        for label, edit in (
+            ("required handle bool", lambda d: param(d, "LifeChangeBySection").update(handle=True)),
+            ("required handle float", lambda d: param(d, "LifeChangeBySection").update(handle=1.0)),
+            ("outer handle float", lambda d: d["net_field_export_groups"][0]["fields"][0].update(handle=6.0)),
+            ("required checksum float",
+             lambda d: param(d, "HealTaken").update(compatible_checksum=1894010429.0)),
+        ):
+            data = manifest()
+            edit(data)
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                tool.declarations(data)
+        self.assertEqual(tool.declarations({}), (None, None))
+        data = manifest()
+        del data["net_field_export_groups"][0]["fields"][0]["handle"]
+        got, outer = tool.declarations(data)
+        self.assertIsNone(outer)
+        self.assertEqual(got[0], tool.DECL[0])
+        data = manifest()
+        del next(x for x in data["net_field_export_groups"][1]["fields"]
+                 if x["handle"] == 0)["handle"]
+        with self.assertRaisesRegex(tool.InputError, "required heal parameter declarations differ"):
+            tool.declarations(data)
+
     def test_a_replay_with_no_heal_declaration_and_no_rows_has_zero_observations(self):
         p = self.make(rows=[])
         data = manifest()

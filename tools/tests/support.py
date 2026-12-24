@@ -35,6 +35,14 @@ class TempDirTestCase(unittest.TestCase):
         """A fresh directory removed when the test ends."""
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def assert_export_refused(self, main, export, out):
+        """An invalid export fails cleanly without publishing a report."""
+        code, stdout, stderr = run_cli(main, "--export", export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""), stderr)
+        self.assertIn("FAILED:", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(out.exists())
+
     def assert_rejects_bad_manifest(self, extract, export):
         """Each malformed manifest must fail before publishing the report."""
         path = export / "manifest.json"

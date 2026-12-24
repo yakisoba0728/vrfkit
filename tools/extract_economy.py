@@ -49,6 +49,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
+from export_scan import declaration_groups, is_u32
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
 from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_parquet,
                        read_selected, text)
@@ -108,17 +109,22 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
     found: dict = {}
 
     def add(handle, name):
+        if not isinstance(name, str):
+            raise ValueError(f"{group_suffix} declaration has no name")
         name = suffix.sub("", name)
         if names is not None and name not in names:
             return
+        if not is_u32(handle):
+            raise ValueError(f"{group_suffix} declaration has an invalid handle")
         if found.setdefault(handle, name) != name:
             raise ValueError(f"{group_suffix} handle {handle} is declared as {found[handle]} "
                              f"and {name}")
 
-    for group in manifest.get("net_field_export_groups", ()):
-        if group["path"].endswith(group_suffix):
-            for field in group["fields"]:
-                add(field["handle"], field["name"])
+    if "net_field_export_groups" in manifest:
+        for path, fields in declaration_groups(manifest):
+            if path.endswith(group_suffix):
+                for field in fields:
+                    add(field.get("handle"), field.get("name"))
     groups_path, fields_path = (export / "checkpoint_export_groups.parquet",
                                 export / "checkpoint_export_fields.parquet")
     if groups_path.exists() != fields_path.exists():

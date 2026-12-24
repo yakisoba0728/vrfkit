@@ -194,6 +194,49 @@ class HashingAndDeclarationTests(TempDirTestCase):
             with self.assertRaisesRegex(tool.InputError, r"missing checkpoint declaration columns: \['handle'\]"):
                 tool.declarations(export)
 
+    def test_malformed_main_declaration_is_controlled(self):
+        cases = (
+            ("group", lambda m: m.update(net_field_export_groups=[1])),
+            ("field", lambda m: m["net_field_export_groups"][0]["fields"].__setitem__(0, 1)),
+            ("missing handle", lambda m: m["net_field_export_groups"][0]["fields"][0].pop("handle")),
+            ("float handle", lambda m: m["net_field_export_groups"][0]["fields"][1].update(handle=3.0)),
+            ("float parent handle", lambda m: m["net_field_export_groups"][0]["fields"][0].update(handle=0.0)),
+            ("float checksum", lambda m: m["net_field_export_groups"][0]["fields"][1].update(
+                compatible_checksum=float(tool.DECL[3][1]))),
+            ("bool extra handle", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": True, "name": "Extra", "compatible_checksum": 7})),
+            ("float extra handle", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": 99.0, "name": "Extra", "compatible_checksum": 7})),
+            ("bool extra checksum", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": 99, "name": "Extra", "compatible_checksum": True})),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                export = build_export(self.tmp() / "export", self.BUILD)
+                path = export / "manifest.json"
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                mutate(manifest)
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    tool.declarations(export)
+                out = export.parent / "observations.json"
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_omitted_declaration_keys_keep_legacy_behavior(self):
+        export = build_export(self.tmp() / "export", self.BUILD)
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"][0]["fields"].extend(
+            [{"handle": 99, "name": "Extra"}, {"handle": 100}])
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        _, declared = tool.declarations(export)
+        self.assertEqual(declared[None][99], ("Extra", None))
+        self.assertEqual(declared[None][100], (None, None))
+        manifest["net_field_export_groups"][0].pop("fields")
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(tool.InputError, "differ from measured identities"):
+            tool.declarations(export)
+
     def test_checkpoint_declaration_positive_control(self):
         export = build_export(self.tmp() / "export", self.BUILD)
         write_checkpoint_declarations(

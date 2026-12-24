@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 
 import extract_section_observations as sections
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from export_scan import declaration_members, grouped_declarations
 from player_identity import load_player_bodies
 from wire_bits import InputError, iter_selected, load_net_guids, text_mask
 IntegrityError = sections.IntegrityError
@@ -92,15 +93,11 @@ def typed_ref(r):
 
 
 def declarations(manifest):
-    groups = collections.defaultdict(list)
-    for g in manifest.get("net_field_export_groups", []):
-        groups[g.get("path")].append(g)
+    groups = grouped_declarations(manifest)
     if len(groups[OUTER_GROUP]) > 1 or len(groups[PARAM_GROUP]) > 1:
         raise InputError("heal declaration group missing or duplicate")
-    outer = [
-        (x.get("handle"), x.get("name"), x.get("compatible_checksum"))
-        for x in (groups[OUTER_GROUP][0].get("fields", []) if groups[OUTER_GROUP] else [])
-    ]
+    fields = groups[OUTER_GROUP][0] if groups[OUTER_GROUP] else []
+    outer = list(declaration_members(fields, partial=True))
     matches = [h for h, name, crc in outer if (name, crc) == OUTER[1:]]
     near = [h for h, name, crc in outer if name == OUTER[1] or crc == OUTER[2]]
     if near and len(matches) != 1:
@@ -113,11 +110,10 @@ def declarations(manifest):
         raise InputError("outer heal declaration differs")
     outer_handle = matches[0]
     got = {}
-    for x in groups[PARAM_GROUP][0].get("fields", []):
-        h = x.get("handle")
+    for h, name, crc in declaration_members(groups[PARAM_GROUP][0], partial=True):
         if h in got:
             raise InputError("duplicate heal parameter declaration")
-        got[h] = (x.get("name"), x.get("compatible_checksum"))
+        got[h] = (name, crc)
     for h, identity in DECL.items():
         if h <= 5 and got.get(h) != identity:
             raise InputError("required heal parameter declarations differ")

@@ -11,6 +11,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from export_scan import declaration_members, grouped_declarations
 from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, iter_selected,
                        parse_array, read_parquet, text_mask, weapon_theme)
 
@@ -86,16 +87,16 @@ def declarations(export):
         raise InputError(
             f"replay build is outside the measured KillData set: {manifest.get('replay_build')!r}"
         )
-    groups = [
-        g for g in manifest.get("net_field_export_groups", []) if g.get("path") == GROUP
-    ]
+    groups = grouped_declarations(manifest)[GROUP]
     if len(groups) != 1:
         raise InputError("expected exactly one main KillData declaration group")
     main = {}
-    for f in groups[0].get("fields", []):
-        if f["handle"] in main:
+    for handle, name, checksum in declaration_members(groups[0], partial=True):
+        if handle is None:
+            raise InputError("missing main declaration handle")
+        if handle in main:
             raise InputError("duplicate main declaration handle")
-        main[f["handle"]] = (f.get("name"), f.get("compatible_checksum"))
+        main[handle] = (name, checksum)
     if PARENT not in main.values() or any(
         main.get(h) != identity for h, identity in DECL.items()
     ):

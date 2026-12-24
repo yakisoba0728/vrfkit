@@ -18,6 +18,7 @@ deletes; the export warns about leftovers when it next writes there.
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -207,10 +208,28 @@ def is_u32(value) -> bool:
     return type(value) is int and 0 <= value < 1 << 32
 
 
-def declaration_members(fields):
-    """Yield complete identities for readers that need both a handle and a checksum."""
+def grouped_declarations(manifest):
+    """Index legacy manifests that may omit groups or their member lists.
+
+    Preserve repeated groups so each route can judge its own cardinality.
+    """
+    groups = defaultdict(list)
+    if "net_field_export_groups" in manifest:
+        for path, fields in declaration_groups(manifest, allow_missing_fields=True):
+            groups[path].append(fields)
+    return groups
+
+
+def declaration_members(fields, *, partial=False):
+    """Yield typed identities. Legacy readers may handle missing keys themselves."""
     for field in fields:
-        handle, name, checksum = field["handle"], field["name"], field["compatible_checksum"]
-        if not (is_u32(handle) and isinstance(name, str) and is_u32(checksum)):
-            raise ValueError("invalid field declaration")
+        handle = field.get("handle")
+        name = field.get("name")
+        checksum = field.get("compatible_checksum")
+        if (not partial or "handle" in field) and not is_u32(handle):
+            raise ValueError("invalid field declaration handle")
+        if (not partial or "name" in field) and not isinstance(name, str):
+            raise ValueError("invalid field declaration name")
+        if (not partial or "compatible_checksum" in field) and not is_u32(checksum):
+            raise ValueError("invalid field declaration checksum")
         yield handle, name, checksum

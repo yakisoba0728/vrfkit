@@ -242,6 +242,26 @@ class IntegrationTests(TempDirTestCase):
         self.assertIn('duplicate', stderr.lower())
         self.assertFalse(out.exists())
 
+    def test_malformed_declaration_inherits_controlled_failure(self):
+        cases = (
+            ("group", lambda m: m.update(net_field_export_groups=[1])),
+            ("float handle", lambda m: m["net_field_export_groups"][0]["fields"][1].update(handle=3.0)),
+            ("float checksum", lambda m: m["net_field_export_groups"][0]["fields"][1].update(
+                compatible_checksum=float(tool.observation_extractor.DECL[3][1]))),
+            ("bool extra handle", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": True, "name": "Extra", "compatible_checksum": 7})),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                root = self.tmp()
+                export = make_export(root / 'export')
+                path = export / 'manifest.json'
+                manifest = json.loads(path.read_text(encoding='utf-8'))
+                mutate(manifest)
+                path.write_text(json.dumps(manifest), encoding='utf-8')
+                out = root / 'ledger.json'
+                self.assert_export_refused(tool.main, export, out)
+
     def test_original_manifest_bytes_are_hashed_in_both_reports(self):
         export = make_export(self.tmp() / 'export')
         path = export / 'manifest.json'

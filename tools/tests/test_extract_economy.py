@@ -363,6 +363,33 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual(self.declarations(groups, fields),
                          {40: "RoundNumber", 41: "StartOfRoundMoney"})
 
+    def test_non_string_declaration_path_fails_controlled(self):
+        export = self.write(self.rows())
+        (export / "manifest.json").write_text(
+            json.dumps({"net_field_export_groups": [{"path": 5, "fields": []}]}),
+            encoding="utf-8")
+        out = self.root / "economy.json"
+        self.assert_export_refused(economy.main, export, out)
+
+    def test_declared_members_rejects_aliased_handles(self):
+        export = self.tmp()
+        def declared(*fields):
+            manifest = {"net_field_export_groups": [{"path": economy.OEPI_GROUP, "fields": list(fields)}]}
+            return economy.declared_members(export, manifest, "OwnerExclusivePlayerInfo",
+                                            names=set(economy.ROUND_INFO_MEMBERS))
+
+        for handle in (True, 1.0, 40.0, 40.5, "40", -1, 2**32):
+            with self.subTest(handle=handle), self.assertRaises(ValueError):
+                declared({"handle": handle, "name": "RoundNumber"})
+        with self.assertRaises(ValueError):
+            declared({"handle": 41, "name": 5})
+        got = declared({"handle": 40, "name": "RoundNumber_12_" + "A" * 32},
+                       {"handle": 41, "name": "NotWanted"})
+        self.assertEqual(got, {40: "RoundNumber"})
+
+    def test_declared_members_preserves_absent_key(self):
+        self.assertEqual(economy.declared_members(self.tmp(), {}, "OwnerExclusivePlayerInfo"), {})
+
 
 class PurchaseTests(EconomyFixture):
     def purchase(self, t, actor, *, buyer=A, owner=A, source=None, item=7001, session=True):

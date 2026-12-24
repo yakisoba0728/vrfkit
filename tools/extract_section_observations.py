@@ -17,6 +17,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from export_scan import declaration_members, grouped_declarations
 from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text_mask
 
 SCHEMA_VERSION = 1
@@ -179,14 +180,12 @@ def array_layout(route, replay_build):
 
 
 def declarations(manifest, routes=ROUTES):
-    groups = collections.defaultdict(list)
-    for group in manifest.get("net_field_export_groups", []): groups[group.get("path")].append(group)
+    groups = grouped_declarations(manifest)
     if len(groups[OUTER_GROUP]) != 1: raise InputError("outer declaration missing or duplicate")
     outer = {}
-    for x in groups[OUTER_GROUP][0].get("fields", []):
-        h = x.get("handle")
+    for h, name, checksum in declaration_members(groups[OUTER_GROUP][0], partial=True):
         if h in outer: raise InputError("duplicate outer declaration handle")
-        outer[h] = (x.get("name"), x.get("compatible_checksum"))
+        outer[h] = (name, checksum)
     result = {}
     for route in routes:
         # A route, or its parameter group, can be absent from an export: an
@@ -202,12 +201,20 @@ def declarations(manifest, routes=ROUTES):
         if len(groups[path]) > 1: raise InputError("duplicate route declaration group: " + route)
         fields = None if not groups[path] else {}
         if fields is not None:
-            for x in groups[path][0].get("fields", []):
-                h = x.get("handle")
+            for h, name, checksum in declaration_members(groups[path][0], partial=True):
                 if h in fields: raise InputError("duplicate route declaration handle: " + route)
-                fields[h] = (x.get("name"), x.get("compatible_checksum"))
-        result[route] = {"outer": None if outer_entry is None else {"handle": handle, "name": outer_entry[0], "compatible_checksum": outer_entry[1]}, "parameters": None if fields is None else [{"handle": h, "name": n, "compatible_checksum": c} for h, (n, c) in sorted(fields.items())], "_fields": fields}
-        result[route]["_layout"] = array_layout(route, manifest.get("replay_build"))
+                fields[h] = (name, checksum)
+            if len(fields) > 1 and None in fields:
+                raise InputError("cannot order route parameters without handles: " + route)
+        result[route] = {
+            "outer": None if outer_entry is None else {
+                "handle": handle, "name": outer_entry[0], "compatible_checksum": outer_entry[1]},
+            "parameters": None if fields is None else [
+                {"handle": h, "name": n, "compatible_checksum": c}
+                for h, (n, c) in sorted(fields.items())],
+            "_fields": fields,
+            "_layout": array_layout(route, manifest.get("replay_build")),
+        }
     return result
 
 

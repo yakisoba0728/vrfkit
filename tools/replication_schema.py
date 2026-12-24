@@ -23,6 +23,8 @@ class Declarations:
 
 def main_declarations(manifest, *, paths=None):
     """Main-stream groups with unique paths and handles, optionally scoped."""
+    if paths is not None:
+        paths = frozenset(paths)
     groups = {}
     for path, fields in declaration_groups(manifest):
         if paths is not None and path not in paths:
