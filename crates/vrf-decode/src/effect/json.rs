@@ -7,7 +7,7 @@ use super::framing::{MAX_ARRAY_COUNT, new_blob_reader, scan_reader};
 use super::{EffectArrayKind, EffectBlobError, EffectHandles, Result};
 use crate::format::{push_f64, push_u32};
 use crate::framing::read_array_count;
-use crate::types::{FVector, push_vector_json};
+use crate::types::FVector;
 
 /// Decode one effect-array blob and render it as a JSON array.
 ///
@@ -68,7 +68,7 @@ fn check_blob(
                 handles,
                 out,
                 |v: FVector| v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
-                |out, v| push_vector_json(out, &v),
+                |out, v| v.write_json_to(out),
             )?;
         }
     }

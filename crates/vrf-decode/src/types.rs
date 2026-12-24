@@ -306,7 +306,3 @@ impl FRepMovement {
         out.push('}');
     }
 }
-
-pub(crate) fn push_vector_json(out: &mut String, value: &FVector) {
-    value.write_json_to(out);
-}

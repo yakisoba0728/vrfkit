@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::format::{fmt_f32, fmt_f64, fmt_u32, push_f64, push_u32};
-use crate::types::{FQuat, FRepMovement, FRotator, FTransform, FVector, push_vector_json};
+use crate::types::{FQuat, FRepMovement, FRotator, FTransform, FVector};
 
 struct Float64(f64);
 impl fmt::Display for Float64 {
@@ -122,7 +122,7 @@ fn direct_writers_match_display() {
         vector.write_to(&mut out);
         assert_eq!(out, format!("{vector}"));
         out.clear();
-        push_vector_json(&mut out, &vector);
+        vector.write_json_to(&mut out);
         assert_eq!(out, format!("{}", crate::types::VectorJson(&vector)));
     }
     let rotation = FRotator {
