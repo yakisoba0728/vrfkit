@@ -3,8 +3,8 @@
 //! Without the group, `function_count` -- the RPC stream's handle width -- is
 //! unknown, and `vrf_net` keeps the payload as one
 //! `__vrfkit_unresolved_class_net_cache_payload__` raw row. For a known bare
-//! instance name (e.g. `AbilitiesAndBuffsComponent`) this tries 2..=256 and
-//! keeps the walks that consume the buffer exactly.
+//! instance name (e.g. `AbilitiesAndBuffsComponent`) this searches 2..=256
+//! for walks that consume the buffer exactly.
 //!
 //! ```text
 //! loop, to the end of the stream (no checksum bit, no handle-0 terminator):
@@ -14,9 +14,9 @@
 //! ```
 //!
 //! `SerializedInt(max)` spends `floor(log2(max))` bits plus one conditional
-//! bit, so adjacent counts walk identically (34..=65 all read handle 1 in 6
-//! bits; vrfkit's `ABILITIES_AND_BUFFS_FC` is that band's minimum): the search
-//! returns the minimum clean count. The framing also carries custom-delta
+//! bit. Counts 34..=65 all read handle 1 in 6 bits. The search returns the
+//! minimum clean count, such as vrfkit's `ABILITIES_AND_BUFFS_FC` for this
+//! band. The framing also carries custom-delta
 //! properties, so a `CncRpc` does not prove a function call.
 
 use vrf_bitio::BitReader;
@@ -25,8 +25,8 @@ use vrf_bitio::BitReader;
 const MAX_FC: u32 = 256;
 
 /// Largest payload, in bits, [`brute_force_function_count`] walks (2 MiB). It
-/// walks the whole buffer once per candidate count, so the work scales with
-/// payload size times 255; a real ClassNetCache payload is a few KiB at most.
+/// can try up to 255 distinct framings, each taking time proportional to
+/// the payload size. A real ClassNetCache payload is a few KiB at most.
 pub const MAX_BRUTE_FORCE_BITS: u32 = 16 * 1024 * 1024;
 
 /// One decoded RPC from a brute-forced ClassNetCache stream.
@@ -47,9 +47,8 @@ pub struct BruteForceResult {
     pub function_count: u32,
     /// The RPCs decoded with that function_count.
     pub rpcs: Vec<CncRpc>,
-    /// A count in another handle-width band that walks the SAME bits cleanly
-    /// into DIFFERENT RPCs. `None`: every candidate was checked and none
-    /// competes.
+    /// The first larger count that walks the same bits cleanly into different
+    /// RPCs. `None` means no competing interpretation in the search range.
     pub ambiguous_with: Option<u32>,
 }
 
@@ -63,26 +62,37 @@ pub fn brute_force_function_count(payload: &[u8], bit_count: u32) -> Option<Brut
     if bit_count > MAX_BRUTE_FORCE_BITS {
         return None;
     }
-    // The whole range, for `ambiguous_with`.
+    let reader = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
     let mut chosen: Option<BruteForceResult> = None;
-    for fc in 2..=MAX_FC {
-        let Some(rpcs) = decode_cnc_payload(payload, bit_count, fc) else {
-            continue;
-        };
-        match &mut chosen {
-            None => {
-                chosen = Some(BruteForceResult {
-                    function_count: fc,
-                    rpcs,
-                    ambiguous_with: None,
-                })
+    let mut fc = 2;
+    while fc <= MAX_FC {
+        // A handle h read in w bits keeps that value and width through count
+        // h + 2^w inclusive. Only the next count can ask for another bit.
+        // Intersect those ranges even on failed walks. Larger counts cannot
+        // repair a short read unless an earlier handle changes width first.
+        let mut through = MAX_FC;
+        let clean = walk(
+            reader.clone(),
+            fc,
+            |h, w| through = through.min(h + (1 << w)),
+            |_| {},
+        );
+        if clean.is_some() {
+            if let Some(first) = &mut chosen {
+                // At the first changed handle, the width grows by 1..=7 bits.
+                // A packed length uses whole bytes, so the payload offset
+                // must differ even if both decoded values are unchanged.
+                first.ambiguous_with = Some(fc);
+                break;
             }
-            // Any RPC with another handle, size or position is another reading.
-            Some(first) if first.ambiguous_with.is_none() && first.rpcs != rpcs => {
-                first.ambiguous_with = Some(fc)
-            }
-            Some(_) => {}
+            // Allocate only for the winning interpretation.
+            chosen = Some(BruteForceResult {
+                function_count: fc,
+                rpcs: decode_cnc_payload(payload, bit_count, fc)?,
+                ambiguous_with: None,
+            });
         }
+        fc = through + 1;
     }
     chosen
 }
@@ -98,24 +108,43 @@ pub fn decode_cnc_payload(
     bit_count: u32,
     function_count: u32,
 ) -> Option<Vec<CncRpc>> {
-    let mut reader = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
-    let handle_max = function_count.max(2);
+    let reader = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
     let mut rpcs = Vec::new();
+    walk(
+        reader,
+        function_count.max(2),
+        |_, _| {},
+        |rpc| rpcs.push(rpc),
+    )?;
+    Some(rpcs)
+}
+
+fn walk(
+    mut reader: BitReader<'_>,
+    handle_max: u32,
+    mut on_handle: impl FnMut(u32, u64),
+    mut on_rpc: impl FnMut(CncRpc),
+) -> Option<()> {
+    if reader.at_end() {
+        return None;
+    }
     // Every read fails rather than run past the window, so the loop leaves
     // only with the window consumed exactly (a sub-byte tail fails the next
     // read): what separates a decode from another format that merely parses.
     while !reader.at_end() {
+        let start = reader.position();
         let handle = reader.read_serialized_int(handle_max).ok()?;
+        on_handle(handle, reader.position() - start);
         let payload_bits = reader.read_int_packed().ok()?;
         let payload_offset = reader.position();
         reader.skip_bits(u64::from(payload_bits)).ok()?;
-        rpcs.push(CncRpc {
+        on_rpc(CncRpc {
             handle,
             payload_bits,
             payload_offset,
         });
     }
-    (!rpcs.is_empty()).then_some(rpcs)
+    Some(())
 }
 
 /// Legacy bit slices of an `AbilitiesAndBuffsComponent` ClassNetCache body.
@@ -332,6 +361,16 @@ mod tests {
         assert_eq!(decoded.key_pair(), None);
     }
 
+    #[test]
+    fn residual_bits_fail_the_walk() {
+        let (data, bit_count) = build_one_rpc_stream(34, 99);
+        assert!(decode_cnc_payload(&data, bit_count, 34).is_some());
+        assert!(decode_cnc_payload(&data, bit_count - 1, 34).is_none());
+        for residual in 1..=7 {
+            assert!(decode_cnc_payload(&data, bit_count + residual, 34).is_none());
+        }
+    }
+
     /// A payload that walks cleanly under counts in different bands must be
     /// reported as ambiguous: 90 zero bits are 10 RPCs of 9 bits under fc=2
     /// (1-bit handle, zero payload) and 9 RPCs of 10 bits under fc=3.
@@ -347,5 +386,35 @@ mod tests {
             Some(3),
             "fc=3 parses the same bits into nine RPCs and must be reported",
         );
+    }
+
+    #[test]
+    fn count_ranges_match_exhaustive_search() {
+        fn check(raw: &[u8], bits: u32) {
+            let mut walks = (2..=MAX_FC)
+                .filter_map(|fc| decode_cnc_payload(raw, bits, fc).map(|rpcs| (fc, rpcs)));
+            let oracle = walks.next().map(|(fc, rpcs)| {
+                let other = walks.find(|(_, rows)| *rows != rpcs).map(|(n, _)| n);
+                (fc, rpcs, other)
+            });
+            let actual = brute_force_function_count(raw, bits)
+                .map(|r| (r.function_count, r.rpcs, r.ambiguous_with));
+            assert_eq!(actual, oracle, "bits {bits}");
+        }
+
+        for fc in [3, 10, 34, 65, 100, 129, 256] {
+            let mut w = BitWriter::new();
+            for h in [1, fc - 1, fc / 2, 0] {
+                w.serialized_int(h, fc).int_packed(7).bits(63, 7);
+            }
+            let (raw, n) = w.finish();
+            for cut in 0..=n {
+                check(&raw, cut);
+            }
+        }
+        // Includes identical walks at 3 and 4, then a competitor at 9.
+        for n in 1..=120 {
+            check(&[0; 15], n);
+        }
     }
 }
