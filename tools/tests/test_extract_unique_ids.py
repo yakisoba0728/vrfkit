@@ -157,6 +157,47 @@ class DecodeTests(UniqueIdFixture):
         self.assertEqual(by_id[SUBJECT_A]["typed_mismatches"], 1)
         self.assertEqual(by_id[SUBJECT_B]["typed_malformed"], 1)
 
+    def test_duplicate_and_nonfinite_typed_json_are_malformed_never_matches(self):
+        raw, count = unique_window()
+        typed_values = [
+            '{"prefix":0,"prefix":248,"type":"Riot","id":"' + SUBJECT_A + '"}',
+            '{"prefix":248,"type":"Riot","id":"' + SUBJECT_B + '","id":"' + SUBJECT_A + '"}',
+            '{"prefix":248,"type":"Riot","id":"' + SUBJECT_A + '","type":"Riot"}',
+            '{"prefix":NaN,"type":"Riot","id":"' + SUBJECT_A + '"}',
+            '{"prefix":1e309,"type":"Riot","id":"' + SUBJECT_A + '"}',
+        ]
+        rows = [row(100 + i, i + 1, 10, "UniqueId", raw, count, value)
+                for i, value in enumerate(typed_values)]
+        document = self.build(rows)
+        counts = document["counts"]
+        self.assertEqual(counts["decoded rows"], len(typed_values))
+        self.assertEqual(counts["typed values matching the decoded value"], 0)
+        self.assertEqual(counts["typed values disagreeing with the decoded value"], 0)
+        self.assertEqual(counts["rows with malformed typed JSON"], len(typed_values))
+        self.assertEqual(document["identities"][0]["typed_malformed"], len(typed_values))
+
+    def test_deeply_nested_typed_json_is_malformed_not_fatal(self):
+        raw, count = unique_window()
+        document = self.build([row(100, 1, 10, "UniqueId", raw, count, "[" * 2000 + "]" * 2000)])
+        counts = document["counts"]
+        self.assertEqual(counts["typed values matching the decoded value"], 0)
+        self.assertEqual(counts["rows with malformed typed JSON"], 1)
+
+    def test_typed_wrong_shape_disagrees_without_being_called_malformed(self):
+        raw, count = unique_window()
+        typed_values = [
+            '{"prefix":248,"type":"Riot"}',
+            '{"prefix":248,"type":"Riot","id":"' + SUBJECT_A + '","extra":1}',
+            '{"prefix":248.0,"type":"Riot","id":"' + SUBJECT_A + '"}',
+            '{"prefix":"248","type":"Riot","id":"' + SUBJECT_A + '"}',
+        ]
+        rows = [row(100 + i, i + 1, 10, "UniqueId", raw, count, value)
+                for i, value in enumerate(typed_values)]
+        counts = self.build(rows)["counts"]
+        self.assertEqual(counts["typed values matching the decoded value"], 0)
+        self.assertEqual(counts["typed values disagreeing with the decoded value"], len(typed_values))
+        self.assertEqual(counts["rows with malformed typed JSON"], 0)
+
     def test_utf16_fstrings_decode_exactly(self):
         raw, count = unique_window(subject="abcdefghijklmno", wide=True)
         self.assertEqual((len(raw), count), (51, 408))
@@ -290,6 +331,19 @@ class CliTests(UniqueIdFixture):
         code, stdout, stderr = run_cli(unique_ids.main, "--export", self.export, "--out", out)
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn("fields.parquet", stderr)
+        self.assertFalse(out.exists())
+
+    def test_duplicate_manifest_keys_are_rejected_as_unusable_input(self):
+        raw, count = unique_window()
+        export = self.write([row(100, 1, 10, "UniqueId", raw, count)])
+        manifest = ('{"replay_build":"x",'
+                    '"players":[{"subject":"' + SUBJECT_B + '"}],'
+                    '"players":[{"subject":"' + SUBJECT_A + '"}]}')
+        (export / "manifest.json").write_text(manifest, encoding="utf-8", newline="\n")
+        out = self.root / "unique_ids.json"
+        code, stdout, stderr = run_cli(unique_ids.main, "--export", export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("cannot read manifest.json", stderr)
         self.assertFalse(out.exists())
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
