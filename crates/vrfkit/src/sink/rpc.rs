@@ -609,9 +609,11 @@ impl ExportSink<'_> {
         raw: &[u8],
         bit_count: u32,
     ) {
-        self.with_array_decoder(|sink, decoder| {
+        self.with_array_decoders(|sink, arrays| {
             let flattened =
-                decoder.decode(raw, bit_count, Some(schema), &[], &mut sink.stats.array);
+                arrays
+                    .outer
+                    .decode(raw, bit_count, Some(schema), &[], &mut sink.stats.array);
             for field in flattened {
                 let columns = match life_change_member_type(&field.path) {
                     Some(ft) => super::blobs::decode_leaf_with_stats(
@@ -647,9 +649,11 @@ impl ExportSink<'_> {
         declared: &[Option<&str>],
         members: &[(u32, &[u32], &str, FieldType)],
     ) -> u64 {
-        self.with_array_decoder(|sink, decoder| {
+        self.with_array_decoders(|sink, arrays| {
             let mut isolated = vrf_decode::ArrayDecodeStats::default();
-            let flattened = decoder.decode_exact(raw, bit_count, declared, &mut isolated);
+            let flattened = arrays
+                .outer
+                .decode_exact(raw, bit_count, declared, &mut isolated);
             sink.stats.array.merge_from(&isolated);
             if !isolated.is_clean() {
                 return 0;

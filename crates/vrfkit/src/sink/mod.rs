@@ -63,6 +63,13 @@ pub struct PlayerIdentity {
     pub character_net_guids: Vec<u32>,
 }
 
+/// A nested container is decoded while the outer walk's fields are borrowed.
+#[derive(Debug, Clone, Default)]
+struct ArrayDecoders {
+    outer: vrf_decode::StructArrayDecoder,
+    nested: vrf_decode::StructArrayDecoder,
+}
+
 /// State that must outlive a packet. `ExportSink` is rebuilt for every packet
 /// (it borrows the `NetGuidCache` mutably), so persistent state and warm caches
 /// live here.
@@ -74,8 +81,8 @@ pub struct ChannelState {
     /// Shared by block and RPC parameter lookups on memo misses.
     path_scratch: String,
     field_names: FieldNameMemo,
-    /// Reused via `ExportSink::with_array_decoder`, including after a refusal.
-    array_fields: vrf_decode::StructArrayDecoder,
+    /// Reused via `ExportSink::with_array_decoders`, including after a refusal.
+    arrays: ArrayDecoders,
     names: NameInterner,
     effects: rpc::EffectMemo,
     /// One line per block whose inner stream did not walk, capped at
@@ -803,16 +810,17 @@ impl<'a> ExportSink<'a> {
         self.current_group_path = path;
     }
 
-    /// Lend the decoder separately so the sink can emit the borrowed leaves.
+    /// Lend the decoders separately so the sink can emit the borrowed leaves.
     /// Route-specific early returns still trim outliers and return the scratch.
-    fn with_array_decoder<T>(
+    fn with_array_decoders<T>(
         &mut self,
-        walk: impl FnOnce(&mut Self, &mut vrf_decode::StructArrayDecoder) -> T,
+        walk: impl FnOnce(&mut Self, &mut ArrayDecoders) -> T,
     ) -> T {
-        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
-        let result = walk(self, &mut decoder);
-        decoder.trim();
-        self.channel_state.array_fields = decoder;
+        let mut arrays = std::mem::take(&mut self.channel_state.arrays);
+        let result = walk(self, &mut arrays);
+        arrays.outer.trim();
+        arrays.nested.trim();
+        self.channel_state.arrays = arrays;
         result
     }
 
