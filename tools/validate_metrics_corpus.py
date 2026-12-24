@@ -23,11 +23,11 @@ import os
 import re
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import check_metrics_baseline as cmb
-from atomic_io import atomic_write_text, remove_tree, require_descendant
+from atomic_io import atomic_write_text, remove_tree, require_descendant, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
 VALPLAY = Path(os.environ.get("VRFKIT_VALPLAY_DIR", ""))
@@ -106,8 +106,8 @@ def process(replay_id: str) -> dict:
     if not reference.is_file():
         return {"id": replay_id, "stage": "input", "error": f"missing reference: {reference}"}
     try:
-        ref = json.loads(reference.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        ref = strict_json_loads(reference.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return {"id": replay_id, "stage": "input", "error": f"invalid reference: {exc}"}
     if not isinstance(ref, dict):
         return {"id": replay_id, "stage": "input", "error": "reference is not an object"}
@@ -167,7 +167,7 @@ def main() -> int:
     if args.expect_exact:
         try:
             protect_expected(args.expect_exact, summary, ids)
-            expected = json.loads(args.expect_exact.read_text(encoding="utf-8"))["always_exact"]
+            expected = strict_json_loads(args.expect_exact.read_text(encoding="utf-8"))["always_exact"]
             if not isinstance(expected, list) or not all(isinstance(s, str) for s in expected):
                 raise TypeError("always_exact must be a list of section names")
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
@@ -181,7 +181,11 @@ def main() -> int:
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
         futures = {pool.submit(process, r): r for r in ids}
         for fut in as_completed(futures):
-            res = fut.result()
+            try:
+                res = fut.result()
+            except (BrokenExecutor, OSError) as exc:
+                res = {"id": futures[fut], "stage": "worker",
+                       "error": f"{type(exc).__name__}: {exc}"}
             results.append(res)
             if res["stage"] != "ok":
                 print(f"  {res['id']}  FAILED at {res['stage']}: {res['error'][:160]}")

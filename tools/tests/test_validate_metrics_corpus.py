@@ -80,6 +80,47 @@ class UnsafeReplayIdTests(TempDirTestCase):
         self.assertTrue((bundle / "keep.txt").is_file())
 
 
+class ReferenceInputTests(TempDirTestCase):
+    def setUp(self):
+        root = self.tmp()
+        self.reference = root / "exports" / "a" / "metrics.json"
+        self.enterContext(mock.patch.multiple(
+            guard, REPO=root / "repo", EXPORTS=root / "exports",
+            VRF_DIR=root / "replays", VRFKIT=Path(sys.executable)))
+        guard.VRF_DIR.mkdir(parents=True)
+        self.reference.parent.mkdir(parents=True)
+        (guard.VRF_DIR / "a.vrf").write_bytes(b"replay")
+
+    def _process_reference(self, payload):
+        if isinstance(payload, bytes):
+            self.reference.write_bytes(payload)
+        else:
+            self.reference.write_text(payload, encoding="utf-8")
+        return guard.process("a")
+
+    def test_integer_overflow_is_an_input_failure(self):
+        result = self._process_reference('{"x": ' + "9" * 5000 + "}")
+        self.assertEqual(result["stage"], "input", result)
+        self.assertIn("invalid reference", result["error"])
+
+    def test_deep_nesting_is_an_input_failure(self):
+        result = self._process_reference('{"x": ' + "[" * 100000 + "]" * 100000 + "}")
+        self.assertEqual(result["stage"], "input", result)
+        self.assertIn("invalid reference", result["error"])
+
+    def test_non_object_shapes_are_input_failures(self):
+        for payload in ("[]", "null", '"text"', "1", "true"):
+            with self.subTest(payload=payload):
+                result = self._process_reference(payload)
+                self.assertEqual(result["stage"], "input", result)
+                self.assertEqual(result["error"], "reference is not an object")
+
+    def test_invalid_utf8_is_an_input_failure(self):
+        result = self._process_reference(b'{"x": "\xff"}')
+        self.assertEqual(result["stage"], "input", result)
+        self.assertIn("invalid reference", result["error"])
+
+
 class FailureTests(unittest.TestCase):
     def test_a_run_where_everything_completed_has_no_failures(self):
         self.assertEqual(guard.failures([OK]), [])
@@ -191,6 +232,37 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAILED", output)
         self.assertIn("b", output)
+
+    def test_a_worker_oserror_is_reported_per_replay(self):
+        def process_stub(replay_id):
+            if replay_id == "b":
+                raise OSError("boom")
+            return OK
+        with mock.patch.object(guard, "process", side_effect=process_stub):
+            code, output = self.run_main(only=("a", "b"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("b  FAILED at worker", output)
+        summary = json.loads(
+            (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
+
+    def test_programming_errors_still_propagate(self):
+        with mock.patch.object(guard, "process", side_effect=RuntimeError("unexpected")), \
+                self.assertRaisesRegex(RuntimeError, "unexpected"):
+            self.run_main(only=("a",))
+
+    def test_overflowing_reference_does_not_abort_other_replays(self):
+        (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text(
+            '{"x": ' + "9" * 5000 + "}", encoding="utf-8")
+        code, output = self.run_main(only=("a", "b"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("b  FAILED at input", output)
+        self.assertIn("a  1/2 exact", output)
+        summary = json.loads(
+            (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
 
     def test_pinned_summary_alias_is_refused_before_work_starts(self):
         out = self.root / "out"
