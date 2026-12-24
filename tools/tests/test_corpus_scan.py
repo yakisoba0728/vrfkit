@@ -2,7 +2,7 @@
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
 import unittest
 from pathlib import Path
-
+from unittest import mock
 
 from support import TempDirTestCase
 import corpus_scan
@@ -19,6 +19,11 @@ class DiscoverTests(TempDirTestCase):
         scan = corpus_scan.discover(self.root, recursive=False)
         self.assertEqual([p.name for p in scan.files], ["a.vrf", "b.vrf"])
         self.assertEqual((scan.excluded, scan.recursive), (3, False))
+
+    def test_non_recursive_discovery_checks_top_level_files_once(self):
+        with mock.patch.object(Path, "is_file", autospec=True, side_effect=Path.is_file) as checked:
+            corpus_scan.discover(self.root, recursive=False)
+        self.assertEqual(checked.call_args_list.count(mock.call(self.root / "a.vrf")), 1)
 
     def test_recursive_scans_everything_and_excludes_nothing(self):
         scan = corpus_scan.discover(self.root, recursive=True)

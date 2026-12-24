@@ -12,6 +12,7 @@ setting's doing.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,28 +29,30 @@ class CorpusScan:
     excluded: int
 
 
+def _replays(root: Path, recursive: bool) -> Iterator[Path]:
+    candidates = root.rglob("*") if recursive else root.glob("*")
+    return (path for path in candidates if path.is_file() and path.suffix.casefold() == ".vrf")
+
+
 def find_replays(root: Path, recursive: bool) -> list[Path]:
     """Replay files by suffix, case-insensitively on every host
     (`Path.glob("*.vrf")` follows the filesystem's case rules); a directory
     named `x.vrf` is not one."""
-    candidates = root.rglob("*") if recursive else root.glob("*")
-    return sorted(
-        path for path in candidates
-        if path.is_file() and path.suffix.casefold() == ".vrf"
-    )
+    return sorted(_replays(root, recursive))
 
 
 def discover(root: Path, recursive: bool) -> CorpusScan:
     """The `.vrf` files that make up the corpus at `root`; `excluded` is
-    counted with one extra rglob, never guessed."""
-    if recursive:
-        return CorpusScan(files=find_replays(root, recursive=True), scanned_root=root,
-                          recursive=True, excluded=0)
-    top = find_replays(root, recursive=False)
-    everything = find_replays(root, recursive=True)
-    excluded = len(everything) - len(top)
-    return CorpusScan(files=top, scanned_root=root, recursive=False,
-                      excluded=excluded)
+    counted in the same walk, never guessed."""
+    files = []
+    excluded = 0
+    for path in _replays(root, recursive=True):
+        if recursive or path.parent == root:
+            files.append(path)
+        else:
+            excluded += 1
+    files.sort()
+    return CorpusScan(files=files, scanned_root=root, recursive=recursive, excluded=excluded)
 
 
 def replay_label(path: Path, index: int, redact_identifiers: bool) -> str:
