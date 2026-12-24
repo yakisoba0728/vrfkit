@@ -16,9 +16,13 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
+import zlib
+
+from atomic_io import display_text, strict_json_loads
 
 REPO = Path(__file__).resolve().parents[1]
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -42,7 +46,10 @@ def workspace_version(repository: Path = REPO) -> str:
     """`[workspace.package] version` from the repository's Cargo.toml."""
     with (repository / "Cargo.toml").open("rb") as stream:
         manifest = tomllib.load(stream)
-    version = manifest.get("workspace", {}).get("package", {}).get("version")
+    try:
+        version = manifest["workspace"]["package"]["version"]
+    except (KeyError, TypeError):
+        version = None
     if not isinstance(version, str) or not version:
         raise ValueError("Cargo.toml has no [workspace.package] version")
     return version
@@ -83,11 +90,14 @@ def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = Fals
         names = bundle.namelist()
         if len(names) != len(CONTENTS) or set(names) != CONTENTS:
             raise ValueError("ZIP has unexpected, missing, or duplicate entries")
-        data = {name: bundle.read(name) for name in names}
+        try:
+            data = {name: bundle.read(name) for name in names}
+        except (RuntimeError, EOFError, zlib.error) as error:
+            raise ValueError(f"unreadable ZIP entry: {error}") from error
     require_windows_x64(data["vrfkit.exe"])
     metadata = {"tag": tag, "commit": commit, "target": "x86_64-pc-windows-msvc",
                 "executable_sha256": hashlib.sha256(data["vrfkit.exe"]).hexdigest()}
-    if json.loads(data["build-info.json"]) != metadata:
+    if strict_json_loads(data["build-info.json"]) != metadata:
         raise ValueError("ZIP provenance does not match the tag, commit, or executable")
     if any(not data[name].strip() for name in ("LICENSE", "NOTICE.md")):
         raise ValueError("ZIP license or notice is empty")
@@ -143,16 +153,13 @@ def main(argv=None) -> int:
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--smoke", action="store_true", help="run the extracted EXE (Windows only)")
     args = parser.parse_args(argv)
-    if args.command == "version":
-        try:
-            print(workspace_version())
-        except (OSError, ValueError) as error:  # TOMLDecodeError is a ValueError
-            parser.exit(1, f"release package: {error}\n")
-        return 0
-    missing = [flag for flag in ("tag", "commit", "directory") if getattr(args, flag) is None]
-    if missing:
-        parser.error(f"{args.command} requires " + ", ".join("--" + flag for flag in missing))
     try:
+        if args.command == "version":
+            print(workspace_version())
+            return 0
+        missing = [flag for flag in ("tag", "commit", "directory") if getattr(args, flag) is None]
+        if missing:
+            parser.error(f"{args.command} requires " + ", ".join("--" + flag for flag in missing))
         if args.command == "create":
             if args.exe is None:
                 parser.error("create requires --exe")
@@ -160,7 +167,7 @@ def main(argv=None) -> int:
         else:
             archive = verify_package(args.directory, args.tag, args.commit, smoke=args.smoke)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
-        parser.exit(1, f"release package: {error}\n")
+        parser.exit(1, f"release package: {display_text(error, sys.stderr)}\n")
     print(f"Verified: {archive.name}")
     return 0
 
