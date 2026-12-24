@@ -154,8 +154,8 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> l
     errors = []
     values = {"cp_literal_paths": literals, "cp_indexed_paths": indices,
               "cp_resolved_path_indices": resolved, "cp_guid_entries": guid_entries}
-    if any(type(value) is not int or value < 0 for value in values.values()):
-        return ["checkpoint manifest GUID path counts must be nonnegative integers"]
+    if not all(map(sc.is_u64_count, values.values())):
+        return ["checkpoint manifest GUID path counts must be nonnegative integers within u64"]
     if mode != "preceding_literal_zero_based":
         errors.append(f"checkpoint manifest path resolution mode is {mode!r}")
     if literals + indices != guid_entries:
@@ -419,8 +419,8 @@ def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool) -> list[st
         except (KeyError, TypeError) as exc:
             errors.append(f"manifest omits {what} quality data: {exc}")
             continue
-        if any(type(value) is not int or value < 0 for value in values.values()):
-            errors.append(f"{what} counts must be nonnegative integers")
+        if not all(map(sc.is_u64_count, values.values())):
+            errors.append(f"{what} counts must be nonnegative integers within u64")
             continue
         errors += [f"manifest {key}={value} disagrees with summary {counters.get(key)}"
                    for key, value in values.items() if counters.get(key) != value]
@@ -484,16 +484,15 @@ def diff(baseline: dict, current: dict) -> list[str]:
     if sc.obsolete_baseline(baseline["counters"]):
         return [sc.OBSOLETE_MOVEMENT_CONTRACT]
     out = []
-    for key in sorted(set(baseline["counters"]) | set(current["counters"])):
-        want = baseline["counters"].get(key)
-        got = current["counters"].get(key)
-        if want != got:
-            out.append(f"counter {key}: {got} (baseline {want})")
+    want, got = baseline["counters"], current["counters"]
+    for key in sorted(want.keys() | got.keys()):
+        if sc.field_changed(want, got, key):
+            out.append(f"counter {key}: {got.get(key)} (baseline {want.get(key)})")
     for name in sorted(set(baseline["parquet"]) | set(current["parquet"])):
         want = baseline["parquet"].get(name, {})
         got = current["parquet"].get(name, {})
         for field in ("rows", "bytes", "sha256"):
-            if want.get(field) != got.get(field):
+            if sc.field_changed(want, got, field):
                 out.append(
                     f"{name}.parquet {field}: {got.get(field)} "
                     f"(baseline {want.get(field)})"

@@ -93,12 +93,13 @@ BASELINE_SECTIONS = ("branches", "totals", "per_file")
 def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the two disagree, as human-readable lines."""
     out = []
-    for key, want in baseline["totals"].items():
-        got = current["totals"].get(key)
-        if got != want:
-            out.append(f"total {key}: {got} (baseline {want})")
-    if baseline["branches"] != current["branches"]:
-        out.append(f"branches: {current['branches']} (baseline {baseline['branches']})")
+    want, got = baseline["totals"], current["totals"]
+    for key in want | got:
+        if sc.field_changed(want, got, key):
+            out.append(f"total {key}: {got.get(key)} (baseline {want.get(key)})")
+    want, got = baseline["branches"], current["branches"]
+    if any(sc.field_changed(want, got, key) for key in want.keys() | got.keys()):
+        out.append(f"branches: {got} (baseline {want})")
 
     b_files, c_files = set(baseline["per_file"]), set(current["per_file"])
     for name in sorted(b_files - c_files):
@@ -108,7 +109,7 @@ def diff(baseline: dict, current: dict) -> list[str]:
     for name in sorted(b_files & c_files):
         want, got = baseline["per_file"][name], current["per_file"][name]
         for key in sorted(set(want) | set(got)):
-            if want.get(key) != got.get(key):
+            if sc.field_changed(want, got, key):
                 out.append(f"{name} {key}: {got.get(key)} (baseline {want.get(key)})")
     return out
 

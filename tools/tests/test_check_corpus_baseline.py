@@ -63,6 +63,30 @@ class DiffTests(unittest.TestCase):
         after = measurement({"a.vrf": CLEAN_ENTRY})
         self.assertTrue(any("missing replay: b.vrf" in d for d in guard.diff(before, after)))
 
+    def test_absent_total_is_drift(self):
+        stored = measurement({"a.vrf": CLEAN_ENTRY})
+        del stored["totals"]["skipped"]
+        self.assertTrue(guard.diff(stored, measurement({"a.vrf": CLEAN_ENTRY})))
+
+
+class DiffCliTests(TempDirTestCase):
+    def test_boolean_and_float_baseline_counts_are_drift(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        current = measurement({"a.vrf": CLEAN_ENTRY})
+        for key, field, pinned in (("totals", "skipped", False), ("branches", "1302", 1.0),
+                                   ("per_file", "blocks", 10.0), ("per_file", "malformed", False)):
+            stored = measurement({"a.vrf": dict(CLEAN_ENTRY)})
+            target = stored[key]["a.vrf"] if key == "per_file" else stored[key]
+            target[field] = pinned
+            baseline.write_text(json.dumps(stored), encoding="utf-8")
+            with self.subTest(key=key, field=field), mock.patch.object(guard, "measure", return_value=current):
+                code, output, _ = run_cli(guard.main, "--baseline", baseline, "--exe",
+                                          sys.executable, "--corpus", root,
+                                          prog="check_corpus_baseline.py", merged=True)
+                self.assertEqual(code, 1, output)
+                self.assertIn("DRIFT", output)
+
 
 class CorpusMeasurementTests(TempDirTestCase):
     SUMMARY = """

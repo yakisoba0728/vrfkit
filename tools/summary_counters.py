@@ -478,6 +478,14 @@ def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
     return document
 
 
+def field_changed(stored: dict, current: dict, key: str) -> bool:
+    """Compare one JSON scalar exactly. Python equates True, 1 and 1.0."""
+    if key not in stored or key not in current:
+        return (key in stored) != (key in current)
+    want, got = stored[key], current[key]
+    return type(want) is not type(got) or want != got
+
+
 def missing_sections(path: Path, stored: dict, sections) -> bool:
     """Report an incomplete comparison baseline after checking input availability."""
     missing = [key for key in sections if key not in stored]

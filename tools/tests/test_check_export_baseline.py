@@ -222,11 +222,16 @@ class CrossCheckTests(TempDirTestCase):
         self.assertEqual(guard.checkpoint_manifest_errors(root, counters), [])
         self.assertIn("disagrees", " ".join(guard.checkpoint_manifest_errors(
             root, dict(counters, cp_literal_paths=3, cp_guid_entries=4))))
-        for value in (None, True, "2", 2.0, -1):
+        for value in (None, True, "2", 2.0, -1, guard.sc.U64_MAX + 1):
             with self.subTest(value=value):
                 changed = dict(cp, checkpoint_literal_paths=value)
                 manifest.write_text(json.dumps({"quality": {"checkpoints": changed}}), encoding="utf-8")
                 self.assertIn("nonnegative integers", " ".join(guard.checkpoint_manifest_errors(root)))
+        for n in (guard.sc.U64_MAX, guard.sc.U64_MAX + 1):
+            changed = dict(cp, checkpoint_literal_paths=n, checkpoint_indexed_paths=0,
+                           checkpoint_resolved_path_indices=0, checkpoint_guid_entries=n)
+            manifest.write_text(json.dumps({"quality": {"checkpoints": changed}}), encoding="utf-8")
+            self.assertEqual(bool(guard.checkpoint_manifest_errors(root)), n > guard.sc.U64_MAX)
         for value in (False, 0.0):
             with self.subTest(dropped=value):
                 changed = dict(cp, checkpoint_actor_rows_dropped=value)
@@ -622,6 +627,13 @@ class ContentIdentityTests(unittest.TestCase):
 
         self.assertTrue(any("fields.parquet sha256" in p for p in problems), problems)
 
+    def test_parquet_counts_compare_types_as_well_as_values(self):
+        for key, pinned in (("rows", True), ("bytes", 100.0)):
+            stored = measurement()
+            stored["parquet"]["fields"][key] = pinned
+            problems = guard.diff(stored, measurement())
+            self.assertTrue(any(f"fields.parquet {key}" in p for p in problems), problems)
+
 
 #: A manifest `quality` block carrying every MANIFEST_CHECKS count, distinct
 #: values in each pass, and the summary counters that agree with it.
@@ -749,7 +761,7 @@ class ManifestCheckTests(TempDirTestCase):
                  ("checkpoints", "sink", "movement_component_unused_bits")),
                 ("frame-skip", ("frame_external_data_bytes",)),
                 ("checkpoint trailing-bytes", ("checkpoints", "checkpoint_trailing_bytes"))):
-            for value in (None, True, -1, "0", 0.0, "absent"):
+            for value in (None, True, -1, "0", 0.0, "absent", guard.sc.U64_MAX + 1):
                 with self.subTest(what=what, value=value):
                     quality = manifest_quality()
                     parent = quality
@@ -768,6 +780,12 @@ class ManifestCheckTests(TempDirTestCase):
             "tracked_rewards_opaque_empty_variants")
         self.assertIn("manifest omits tracked rewards opaque-empty",
                       self.errors(flat, AGREEING_COUNTERS))
+
+    def test_agreement_does_not_excuse_an_overflowing_counter(self):
+        key = "frame_external_data_bytes"
+        for n in (guard.sc.U64_MAX, guard.sc.U64_MAX + 1):
+            errors = self.errors(dict(manifest_quality(), **{key: n}), dict(AGREEING_COUNTERS, **{key: n}))
+            self.assertEqual(bool(errors), n > guard.sc.U64_MAX, errors)
 
     def test_malformed_json_cannot_attest_main_or_checkpoint_counts(self):
         root = self.tmp()
@@ -823,6 +841,23 @@ class MainTests(TempDirTestCase):
                                       sys.executable, *extra, prog="check_export_baseline.py",
                                       merged=True)
         return code, output, measured
+
+    def test_bool_or_float_pinned_counters_are_drift_through_the_cli(self):
+        root = self.tmp()
+        (root / "match.vrf").write_bytes(b"replay")
+        baseline = root / "baseline.json"
+        current = measurement(actor_closes=0)
+        for pinned, key, actual in ((True, "content_blocks", 1),
+                                    (1.0, "content_blocks", 1),
+                                    (False, "actor_closes", 0),
+                                    (0.0, "actor_closes", 0)):
+            with self.subTest(pinned=pinned, key=key):
+                stored = dict(current, replay="match.vrf",
+                              counters=dict(current["counters"], **{key: pinned}))
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output, measured = self.run_main(root, corpus_dir=str(root))
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"counter {key}: {actual}", output)
 
     def test_an_absolute_replay_is_refused_before_the_export_runs(self):
         root = self.tmp()
