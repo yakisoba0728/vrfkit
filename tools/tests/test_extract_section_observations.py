@@ -338,9 +338,11 @@ class SectionObservationTests(support.TempDirTestCase):
         self.assertEqual(result["section_state"]["error"], "orphan section children without parent")
 
     def test_strict_bool_raw_typed_mismatch(self):
-        data = fixture()
-        data[1][4][1]["value_bool"] = 1
-        self.assertEqual(parse_fixture(data)["section_state"]["error"], "bool typed/raw mismatch")
+        for key, value in (("value_bool", 1), ("bit_count", True), ("bit_count", 1.0)):
+            with self.subTest(key=key, value=value):
+                data = fixture()
+                data[1][4][1][key] = value
+                self.assertEqual(parse_fixture(data)["section_state"]["error"], "bool typed/raw mismatch")
 
     def test_reordering_children_changes_wire_order(self):
         route, rows, manifest = fixture()

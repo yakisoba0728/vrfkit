@@ -102,7 +102,8 @@ def f32(r):
 
 def boolean(r):
     bits, payload, integer, number, value, text = _values(r)
-    if bits != 1 or payload not in (b"\0", b"\1") or type(value) is not bool or value != (payload == b"\1"):
+    if (bits != 1 or not valid_window(payload, bits) or payload not in (b"\0", b"\1")
+            or type(value) is not bool or value != (payload == b"\1")):
         raise InputError("bool typed/raw mismatch")
     if integer is not None or number is not None or text is not None:
         raise InputError("bool conflicting typed columns")
