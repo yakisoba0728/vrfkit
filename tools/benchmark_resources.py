@@ -349,6 +349,9 @@ def benchmark(argv=None) -> int:
         parser.error("input and both executables must be existing files")
     args.work_dir = output_entry(args.work_dir)
     args.output = output_entry(args.output)
+    for path in (args.work_dir, args.output):
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            parser.error("work directory and report parents must be directories")
     if (args.work_dir.exists() or args.work_dir.is_symlink() or args.output.exists()
             or args.output.is_symlink() or args.output in paths.values()
             or args.output.is_relative_to(args.work_dir)

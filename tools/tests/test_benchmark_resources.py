@@ -422,6 +422,8 @@ class MainTests(TempDirTestCase):
         exe = self.executable("baseline")
         saved = self.root / "saved.json"
         saved.write_bytes(b"previous")
+        blocker = self.root / "blocker"
+        blocker.write_bytes(b"not a directory")
         disguised = self.root / "missing" / ".."
         common = ["--baseline-exe", str(exe), "--candidate-exe", str(exe),
                   "--replay", str(self.replay), "--output", str(self.root / "report.json"),
@@ -431,6 +433,11 @@ class MainTests(TempDirTestCase):
                       ["--work-dir", str(disguised / saved.name)],
                       ["--timeout", "0"], ["--output", str(self.replay)],
                       ["--output", str(self.root / "private-work" / "report.json")],
+                      ["--output", str(blocker / "report.json"),
+                       "--work-dir", str(self.root / "blocked-direct")],
+                      ["--output", str(blocker / "sub" / "report.json"),
+                       "--work-dir", str(self.root / "blocked-ancestor")],
+                      ["--work-dir", str(blocker / "work")],
                       ["--output", str(self.root / "new-root"), "--work-dir", str(self.root / "new-root" / "private")],
                       ["--output", str(self.root / "private-work" / "warmup-000-base" / "request.json")]):
             with self.subTest(extra=extra), mock.patch.object(bench, "run_worker") as run, contextlib.redirect_stderr(io.StringIO()):
@@ -439,7 +446,11 @@ class MainTests(TempDirTestCase):
                 self.assertEqual(exc.exception.code, 2)
                 run.assert_not_called()
         self.assertEqual(saved.read_bytes(), b"previous")
+        self.assertEqual(blocker.read_bytes(), b"not a directory")
         self.assertFalse((self.root / "missing").exists())
+        self.assertFalse((self.root / "private-work").exists())
+        self.assertFalse((self.root / "blocked-direct").exists())
+        self.assertFalse((self.root / "blocked-ancestor").exists())
 
 
 if __name__ == "__main__":
