@@ -286,3 +286,17 @@ class MainTests(TempDirTestCase):
                 self.assertIn("export", message)
                 self.assertNotIn("\n", message)
                 self.assertEqual(self.baseline.read_bytes(), original)
+
+    def test_each_repeat_is_bounded_and_timeout_preserves_the_baseline(self):
+        replay = self.replay("m.vrf")
+        original = b'{"export":1.0,"replay":"m.vrf"}'
+        self.baseline.write_bytes(original)
+        runs = [(0, ""), subprocess.TimeoutExpired("export", 1800)]
+        with (mock.patch.object(bench.sc, "run", side_effect=runs) as run,
+              self.assertRaisesRegex(SystemExit, "export timed out after 1800 seconds")):
+            self.cli(replay, ["--update", "--repeats", "2"])
+        self.assertEqual([call.args[1] for call in run.call_args_list], [1800, 1800])
+        for call in run.call_args_list:
+            command = call.args[0]
+            self.assertFalse(command[command.index("--out") + 1].exists())
+        self.assertEqual(self.baseline.read_bytes(), original)
