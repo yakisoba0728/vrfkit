@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, dictionary_columns
 import blind_cues as cues
 from blind_cue_fixtures import AT, BASE, CNC, MODERN, PLAY, REPLAY, TAG, command, edit, roster
 from wire_bits import WireError
@@ -150,9 +150,7 @@ class CueStream(TempDirTestCase):
             out = self.tmp()
             table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
             if encoded:
-                for name in ("group_path", "field_name"):
-                    i = table.schema.get_field_index(name)
-                    table = table.set_column(i, name, table[name].dictionary_encode())
+                table = dictionary_columns(table, "group_path", "field_name")
             pq.write_table(table, out / "fields.parquet", row_group_size=3)
             report = cues.Cues.read(out, roster(MODERN))
             results.append((report.calls, report.one(130), report.one(200), report.invalid))

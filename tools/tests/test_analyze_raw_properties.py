@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, run_cli
 import analyze_raw_properties as raw_inventory
 
 
@@ -74,8 +74,8 @@ class AnalyzeExportTests(TempDirTestCase):
         )
         table = pa.Table.from_pylist(rows, schema=schema)
         if dictionary:
-            for name in ("group_path", "field_name", "value_str", "value_i64", "handle", "bit_count"):
-                table = table.set_column(schema.get_field_index(name), name, table[name].dictionary_encode())
+            table = dictionary_columns(table, "group_path", "field_name", "value_str",
+                                       "value_i64", "handle", "bit_count")
         pq.write_table(table, root / "fields.parquet")
 
     def test_counts_only_unnamed_replicated_properties(self):

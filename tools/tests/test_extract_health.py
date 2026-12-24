@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, run_cli
 import test_combat_actors as players
 import test_damage_calls as hits
 from test_extract_combat import call as hit, load
@@ -115,8 +115,7 @@ class HealthTests(TempDirTestCase):
         path = encoded / "fields.parquet"
         with pq.ParquetFile(path) as reader:
             data = reader.read(use_threads=False)
-        for name in ("group_path", "field_name"):
-            data = data.set_column(data.schema.get_field_index(name), name, data[name].dictionary_encode())
+        data = dictionary_columns(data, "group_path", "field_name")
         pq.write_table(data, path, row_group_size=3)
         left = tool.extract(plain, plain_root / "out")
         right = tool.extract(encoded, encoded_root / "out")

@@ -245,9 +245,7 @@ class ReferenceSelection(support.TempDirTestCase):
             export = self.tmp()
             table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
             if encoded:
-                for name in ("group_path", "field_name"):
-                    i = table.schema.get_field_index(name)
-                    table = table.set_column(i, name, table[name].dictionary_encode())
+                table = support.dictionary_columns(table, "group_path", "field_name")
             pq.write_table(table, export / "fields.parquet", row_group_size=3)
             reader = Sources.read(export, s.run().roster, s)
             results.append((reader.references, reader.tracks, reader.connect(s.entry, GUIDE)))

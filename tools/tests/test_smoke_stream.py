@@ -6,7 +6,7 @@ import math
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet
+from support import TempDirTestCase, dictionary_columns, read_parquet
 import test_smoke_fields as f
 from test_extract_aim_targets import write
 from test_smoke_geometry import movement
@@ -82,16 +82,12 @@ class Stream(TempDirTestCase):
         write(plain, "fields", rows, FIELD_SCHEMA)
         write(encoded, "fields", rows, FIELD_SCHEMA)
         path = encoded / "fields.parquet"
-        table = read_parquet(path)
-        for name in ("group_path", "field_name"):
-            table = table.set_column(table.schema.get_field_index(name), name, table[name].dictionary_encode())
+        table = dictionary_columns(read_parquet(path), "group_path", "field_name")
         pq.write_table(table, path, row_group_size=2)
         for root_dir in (plain, encoded):
             write(root_dir, "actors", opens)
         path = encoded / "actors.parquet"
-        table = read_parquet(path)
-        for name in ("class_path", "event"):
-            table = table.set_column(table.schema.get_field_index(name), name, table[name].dictionary_encode())
+        table = dictionary_columns(read_parquet(path), "class_path", "event")
         pq.write_table(table, path, row_group_size=2)
         left = list(observed(plain, root))
         self.assertEqual(list(observed(encoded, root)), left)

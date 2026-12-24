@@ -27,6 +27,18 @@ def read_parquet(path):
         return source.read()
 
 
+def dictionary_columns(table, *names):
+    """Dictionary-encode named Arrow columns, preserving fields and chunking."""
+    for name in names:
+        index = table.schema.get_field_index(name)
+        if index < 0:
+            raise KeyError(name)
+        field = table.schema.field(index)
+        column = table.column(index).dictionary_encode()
+        table = table.set_column(index, field.with_type(column.type), column)
+    return table
+
+
 @contextlib.contextmanager
 def retained_parquet_readers():
     """Keep real readers alive until ownership assertions have run."""

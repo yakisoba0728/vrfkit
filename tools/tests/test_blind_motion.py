@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, dictionary_columns
 from blind_assets import DECOY, GUIDE
 from blind_fixtures import BODY, MODERN, actor
 from blind_motion import Motion
@@ -117,8 +117,7 @@ class PoseTests(TempDirTestCase):
             out = self.tmp()
             table = pa.Table.from_pylist(fields, schema=FIELD_SCHEMA)
             if encoded:
-                i = table.schema.get_field_index("field_name")
-                table = table.set_column(i, "field_name", table["field_name"].dictionary_encode())
+                table = dictionary_columns(table, "field_name")
             pq.write_table(table, out / "fields.parquet", row_group_size=2)
             pq.write_table(pa.Table.from_pylist(moves), out / "movement.parquet", row_group_size=1)
             motion = Motion.read(out, roster(), [e])

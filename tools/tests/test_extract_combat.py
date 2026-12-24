@@ -8,7 +8,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, run_cli
 import test_combat_actors as a
 from test_combat_kills import DECL, GROUP, REGISTRY, killdata
 import test_combat_reports as r
@@ -94,8 +94,7 @@ class ExportTests(TempDirTestCase):
             path = encoded / f"{table}.parquet"
             with pq.ParquetFile(path) as reader:
                 data = reader.read(use_threads=False)
-            for name in names:
-                data = data.set_column(data.schema.get_field_index(name), name, data[name].dictionary_encode())
+            data = dictionary_columns(data, *names)
             pq.write_table(data, path)
         left = tool.extract(plain, plain_root / "out")
         right = tool.extract(encoded, encoded_root / "out")

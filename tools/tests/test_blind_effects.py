@@ -8,7 +8,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, dictionary_columns
 from blind_assets import DECOY, GUIDE
 from blind_effect_fixtures import LOCATION, PLAY, REG, STOP, at, change, command, entry, fx, roster
 import blind_effects as be
@@ -236,9 +236,7 @@ class SelectionTests(TempDirTestCase):
             out = self.tmp()
             table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
             if encoded:
-                for name in ("group_path", "field_name"):
-                    i = table.schema.get_field_index(name)
-                    table = table.set_column(i, name, table[name].dictionary_encode())
+                table = dictionary_columns(table, "group_path", "field_name")
             pq.write_table(table, out / "fields.parquet", row_group_size=4)
             effects = be.Effects.read(out, roster(), [entry()])
             results.append((effects.calls, effects.connect(entry(), GUIDE)))

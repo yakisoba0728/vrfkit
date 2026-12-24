@@ -5,7 +5,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 import check_paprika_movement as check
 
@@ -64,9 +64,7 @@ def pickup(**kw):
 
 def _write(path, table, columns=(), *, dictionary=False, row_group_size=None):
     if dictionary:
-        for name in columns:
-            index = table.schema.get_field_index(name)
-            table = table.set_column(index, name, table[name].dictionary_encode())
+        table = dictionary_columns(table, *columns)
     pq.write_table(table, path, row_group_size=row_group_size)
 
 

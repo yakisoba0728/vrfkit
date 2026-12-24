@@ -5,7 +5,7 @@ import math
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, run_cli
 from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row
 import check_spawn_rotations as check
 
@@ -58,9 +58,7 @@ class RotationTests(TempDirTestCase):
                    ("group_path", "field_name", "value_str")))
         for name, (table, columns) in zip(("actors.parquet", "fields.parquet"), tables):
             if dictionary:
-                for column in columns:
-                    table = table.set_column(table.schema.get_field_index(column), column,
-                                             table[column].dictionary_encode())
+                table = dictionary_columns(table, *columns)
             pq.write_table(table, root / name, row_group_size=row_group_size)
         code, out, err = run_cli(check.main, root, *args)
         self.assertTrue(out, err)
