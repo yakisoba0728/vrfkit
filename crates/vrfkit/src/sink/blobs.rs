@@ -344,7 +344,7 @@ fn decode_nested<'a>(
 /// The declared identity of `AbilityCastsThisRound`'s `EffectLocations` array
 /// and its element, one Blueprint property GUID apart from every other name:
 /// the array at handle 9, its `FVector` element at handle 10.
-const EFFECT_LOCATIONS_ARRAY: (u32, u32) = (9, 4_177_120_669);
+const EFFECT_LOCATIONS_ARRAY: u32 = 9;
 /// The measured identity of `MeasuredArrayRoute::AbilityEffectLocations`: the
 /// replicating component group, the one declared array name and its checksum.
 /// `tools/check_entry_survival.py` reads this triple.
@@ -355,21 +355,18 @@ const ABILITY_EFFECT_LOCATIONS_ROUTE: (&str, &str, u32) = (
 );
 const EFFECT_LOCATIONS_ELEMENT: (u32, u32) = (10, 157_437_919);
 
-/// Whether the replay declares `EffectLocations` as measured: both handles
-/// carry the one measured `EffectLocations_<n>_<GUID>` name at its checksums.
-fn effect_locations_declared(names: &[Option<&str>], group: Option<&NetFieldExportGroup>) -> bool {
-    let (array, element) = (EFFECT_LOCATIONS_ARRAY, EFFECT_LOCATIONS_ELEMENT);
-    let checksum = |handle| {
-        group
-            .and_then(|group| group.get_field(handle))
-            .map(|field| field.compatible_checksum)
-    };
-    let name = declared_at(names, array.0);
-    name == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.1)
-        && declared_at(names, element.0) == name
-        && checksum(array.0) == Some(ABILITY_EFFECT_LOCATIONS_ROUTE.2)
-        && array.1 == ABILITY_EFFECT_LOCATIONS_ROUTE.2
-        && checksum(element.0) == Some(element.1)
+/// Check the declaring group and both member handles. The outer array
+/// can also occur on a class with a different nested layout.
+fn effect_locations_declared(group: &NetFieldExportGroup) -> bool {
+    let (owner, name, checksum) = ABILITY_EFFECT_LOCATIONS_ROUTE;
+    group.path == owner
+        && [(EFFECT_LOCATIONS_ARRAY, checksum), EFFECT_LOCATIONS_ELEMENT]
+            .into_iter()
+            .all(|(handle, checksum)| {
+                group.get_field(handle).is_some_and(|field| {
+                    field.name == name && field.compatible_checksum == checksum
+                })
+            })
 }
 
 /// The measured array routes require three finite doubles. The general
@@ -911,7 +908,7 @@ impl ExportSink<'_> {
         // none of the untyped array leaves measured.
         let effect_locations = kind == ArrayKind::AbilityCasts
             && self.admits(MeasuredArrayRoute::AbilityEffectLocations)
-            && effect_locations_declared(&names, group);
+            && group.is_some_and(effect_locations_declared);
         let group_path = &*self.current_group_path;
         let group_hash = self.current_group_hash;
         let mut leaves: SmallVec<[Option<Leaf>; 16]> = SmallVec::new();
@@ -991,7 +988,7 @@ impl ExportSink<'_> {
             self.push_child(f.handle, &[parent, &f.path], f, value);
             // Validate one container at a time. A refusal preserves this
             // raw row and cannot suppress the next container's children.
-            let members = if effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY.0 {
+            let members = if effect_locations && f.handle == EFFECT_LOCATIONS_ARRAY {
                 decode_effect_locations(
                     nested,
                     f,
@@ -3834,6 +3831,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn effect_locations_require_the_measured_component() {
+        // The script class can carry the outer array. Only the measured
+        // Blueprint declares the nested vector layout.
+        let container = elements(1, &[(0, 10, vector_bits([1.0, 2.0, 3.0]))]);
+        let bits = one_leaf(9, &container);
+        let (records, stats) = export_array(
+            (
+                "/Script/ShooterGame.Comp_AbilityStatisticsReplicator",
+                "AbilityCastsThisRound",
+                0,
+            ),
+            &[
+                (9, EFFECT_NAME, 4_177_120_669),
+                (10, EFFECT_NAME, 157_437_919),
+            ],
+            &bits,
+            Some("++Ares-Core+release-13.05"),
+        );
+        assert_eq!(stats.route_children_ability_effect_locations, 0);
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(
+            records.fields[0].raw_bits.as_deref(),
+            Some(pack(&container).as_slice())
+        );
+        assert_eq!(
+            records.fields[1].raw_bits.as_deref(),
+            Some(pack(&bits).as_slice())
+        );
     }
 
     #[test]
