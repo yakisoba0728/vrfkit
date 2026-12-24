@@ -1,0 +1,156 @@
+"""Read ActiveBlinds in its own declaration and actor population.
+
+The legacy exporter preserves only the parent window. Newer builds
+also expose a row for each changed leaf. Offsets always refer to the
+parent, including when a leaf has no separate physical row.
+"""
+from __future__ import annotations
+
+from combat_reports import COORDS, _typed
+from continuous_effects import INDEXED_SOURCE, PREFIX, SOURCE_FIRST
+import continuous_values as payload
+from inventory_slots import BUILDS, reference
+from wire_bits import ExactBits, MAX_ELEMENTS, WireError
+
+GROUP = "/Script/ShooterGame.BlindManagerComponent"
+COMPONENT = "BlindManagerComponent"
+ARRAY = "ActiveBlinds"
+LONGEST = "LongestActiveBlindDuration"
+UNOBSERVED = {PREFIX + n for n in ("12.10", "12.11", "13.00")}
+MEMBERS = {
+    2: (ARRAY, 3853965310), 3: ("BlindId", 2836858544), 4: ("EffectID", 3321413110),
+    5: ("SourceID", 4130766059), 6: ("bLocalEffect", 2802682995), 7: ("bTransient", 815378154),
+    8: ("InitialDuration", 1370668337), 9: ("StartNetMovementTime", 2358118895),
+    10: ("BlindConfig", 4121438116), 11: ("CausingActor", 2370661694),
+    13: (LONGEST, 3668710569),
+}
+KEYS = frozenset(MEMBERS[h][0] for h in range(3, 12))
+
+
+def _member(name, raw, width, indexed):
+    window = {"raw_bits": raw, "bit_count": width, "value_i64": None, "value_str": None,
+              "value_f64": None, "value_bool": None}
+    if name == "BlindId":
+        return "value_i64", payload.scalar(window, "<I", "value_i64")
+    if name == "EffectID":
+        number = payload.scalar(window, "<q", "value_i64")
+        if number <= 0:
+            raise WireError("blind_effect_id")
+        return "value_i64", number
+    if name == "SourceID":
+        return "value_str", payload.source(window, indexed)
+    if name in ("bLocalEffect", "bTransient"):
+        if payload.small(window, 1, "value_bool"):
+            raise WireError("blind_effect_flag")
+        return "value_bool", False
+    if name in ("InitialDuration", "StartNetMovementTime"):
+        seconds = payload.scalar(window, "<f", "value_f64")
+        if name == "InitialDuration" and seconds <= 0:
+            raise WireError("blind_duration")
+        if name == "StartNetMovementTime" and (seconds < 0 or (seconds * 128) % 1):
+            raise WireError("blind_clock")
+        return "value_f64", seconds
+    guid = reference(raw, width)
+    if name == "BlindConfig":
+        if width != 16 or not guid & 1:
+            raise WireError("blind_config")
+    elif width not in (8, 16, 24) or guid & 1:
+        raise WireError("blind_causer")
+    return "value_i64", guid
+
+
+def _check_child(parent, pair, j, h, name, raw, width, key, value):
+    i, row = pair
+    if (any(row[k] != parent[k] for k in COORDS)
+            or row.get("checkpoint_index") != parent.get("checkpoint_index")
+            or row.get("checkpoint_id") != parent.get("checkpoint_id")
+            or row["field_name"] != f"{ARRAY}[{j}].{name}" or row["handle"] != h
+            or row["compatible_checksum"] is not None or row["bit_count"] != width or row["raw_bits"] != raw):
+        raise WireError("blind_child")
+    _typed(row, key)
+    if row[key] != value:
+        raise WireError("blind_child_value")
+    return i
+
+
+class Decoder:
+    def __init__(self, build, declared, registry, actors, *, checkpoint_index=None, slots=None):
+        self.registry, self.actors = registry, actors
+        self.scope = checkpoint_index
+        self.fields = MEMBERS.copy()
+        if build in SOURCE_FIRST:
+            self.fields[4], self.fields[5] = self.fields[5], self.fields[4]
+        self.indexed = build in INDEXED_SOURCE
+        self.valid = (build in BUILDS - UNOBSERVED and declared.get(GROUP) == self.fields
+                      and slots == (15 if self.scope is not None else None))
+
+    def _component(self, row, handle):
+        if (not self.valid or row.get("checkpoint_index") != self.scope or row["group_path"] != GROUP
+                or row["handle"] != handle
+                or self.fields[handle] != (row["field_name"], row["compatible_checksum"])):
+            raise WireError("blind_declaration")
+        a, obj = row["actor_net_guid"], row["object_net_guid"]
+        opening = self.actors.at(a, row)
+        if (not opening or a & 1 or opening["channel_index"] != row["channel_index"]
+                or not obj or obj & 1 or self.registry.get(obj) != (COMPONENT, a)):
+            raise WireError("blind_component")
+
+    def duration(self, row):
+        self._component(row, 13)
+        _typed(row, "value_f64")
+        value = payload.scalar(row, "<f", "value_f64")
+        if value < 0:
+            raise WireError("blind_longest")
+        return value
+
+    def array(self, rows):
+        if not rows or any(i != rows[0][0] + k for k, (i, _) in enumerate(rows)):
+            raise WireError("blind_sequence")
+        _, parent = rows[-1]
+        self._component(parent, 2)
+        _typed(parent, None)
+        bits = ExactBits(parent["raw_bits"], parent["bit_count"])
+        if bits.end % 8 and bits.raw[-1] >> (bits.end % 8):
+            raise WireError("blind_padding")
+        size = bits.packed()
+        if size > MAX_ELEMENTS:
+            raise WireError("blind_size")
+        writes = {}
+        previous = -1
+        children = iter(rows[:-1])
+        while code := bits.packed():
+            j = code - 1
+            if j <= previous or j >= size:
+                raise WireError("blind_index")
+            previous = j
+            patch = writes[j] = {}
+            last = 2
+            while slot := bits.packed():
+                h = slot - 1
+                if h <= last or h > 11:
+                    raise WireError("blind_member")
+                last = h
+                name = self.fields[h][0]
+                width = bits.packed()
+                if not 1 <= width <= 297:
+                    raise WireError("blind_width")
+                start = bits.pos
+                raw = bits.take_bytes(width)
+                key, value = _member(name, raw, width, self.indexed)
+                ordinal = None
+                if not self.indexed:
+                    child = next(children, None)
+                    if child is None:
+                        raise WireError("blind_missing_child")
+                    ordinal = _check_child(parent, child, j, h, name, raw, width, key, value)
+                patch[name] = {"value": value, "start_bit": start, "bit_count": width,
+                               "handle": h, "row_ordinal": ordinal}
+            if not patch:
+                raise WireError("blind_empty_item")
+        if next(children, None) is not None:
+            raise WireError("blind_extra_child")
+        extra = not writes and bits.remaining() == 8
+        if extra and bits.read(8):
+            raise WireError("blind_trailer")
+        bits.finish()
+        return {"size": size, "writes": writes, "extra_zero": extra}

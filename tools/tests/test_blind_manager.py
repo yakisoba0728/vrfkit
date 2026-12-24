@@ -1,0 +1,158 @@
+"""Synthetic ActiveBlinds parent, child and duration checks."""
+from __future__ import annotations
+
+import unittest
+
+import support
+import blind_fixtures as f
+from movement_evidence import Actors
+from wire_bits import WireError
+
+
+class TestManager(unittest.TestCase):
+    def test_order_name_form_and_field_coordinates(self):
+        for build, source, slot, bits in ((f.OLD, "0", 4, 9), (f.MIDDLE, "0", 5, 9),
+                                          (f.MODERN, "DedicatedServerWorldSourceID", 5, 297)):
+            decoder = f.decoder(build)
+            rows = f.delta(build=build)
+            frame = decoder.array(rows)
+            self.assertEqual((frame["size"], frame["extra_zero"]), (1, False))
+            self.assertEqual(list(frame["writes"]), [0])
+            fields = frame["writes"][0]
+            self.assertEqual(len(fields), 9)
+            self.assertEqual(fields["SourceID"]["value"], source)
+            self.assertEqual(fields["SourceID"]["handle"], slot)
+            self.assertEqual(fields["SourceID"]["bit_count"], bits)
+            self.assertEqual(fields["EffectID"]["value"], 84)
+            self.assertEqual(fields["CausingActor"]["value"], 422)
+            self.assertEqual(fields["BlindId"]["value"], 0)
+            self.assertEqual(fields["InitialDuration"]["value"], 1.75)
+            self.assertEqual(fields["StartNetMovementTime"]["value"], 4.25)
+            self.assertEqual(fields["BlindId"]["row_ordinal"], 51 if build == f.MODERN else None)
+            raw = int.from_bytes(rows[-1][1]["raw_bits"], "little")
+            for name, leaf in fields.items():
+                size, h = leaf["bit_count"], leaf["handle"]
+                actual = raw >> leaf["start_bit"] & ((1 << size) - 1)
+                self.assertEqual(actual, int.from_bytes(f.item(build=build)[h][0], "little"), name)
+
+    def test_build_slots_and_declared_members(self):
+        for build in (f.PREFIX + "13.03", f.PREFIX + "12.10", f.PREFIX + "12.11", f.PREFIX + "13.00"):
+            with self.assertRaises(WireError):
+                f.decoder(build).array(f.delta(0, []))
+        for h, (n, c) in f.NAMES.items():
+            for bad in (None, (n, c + 1), (n + "Other", c)):
+                decl = f.declarations()
+                if bad is None:
+                    del decl[f.GROUP][h]
+                else:
+                    decl[f.GROUP][h] = bad
+                with self.assertRaises(WireError):
+                    f.decoder(declared=decl).array(f.delta())
+        with self.assertRaises(WireError):
+            f.decoder(f.OLD, declared=f.declarations()).array(f.delta(build=f.OLD))
+        with self.assertRaises(WireError):
+            f.decoder(f.MIDDLE).array(f.delta(build=f.OLD))
+
+    def test_checkpoint_scope_and_channel(self):
+        decoder = f.decoder(checkpoint_index=0, slots=15)
+        rows = f.delta(checkpoint_index=0, checkpoint_id="synthetic")
+        self.assertEqual(decoder.array(rows)["size"], 1)
+        for key, value in (("checkpoint_index", 1), ("checkpoint_id", "elsewhere")):
+            i, row = rows[0]
+            with self.assertRaises(WireError):
+                decoder.array([(i, row | {key: value}), *rows[1:]])
+        for options in ({"checkpoint_index": 0, "slots": 14}, {"checkpoint_index": 1, "slots": 15},
+                        {"checkpoint_index": 0}, {}):
+            with self.assertRaises(WireError):
+                f.decoder(**options).array(rows)
+        for registry in ({}, {208: ("Other", 200)}, {208: ("BlindManagerComponent", 202)}):
+            with self.assertRaises(WireError):
+                f.decoder(registry=registry).array(f.delta())
+        for actors in ([], [f.actor(channel=8)], [f.actor(time=81)], [f.actor(packet=5)],
+                       [f.actor(), f.actor()], [f.actor(), f.actor(event="close")]):
+            with self.assertRaises(WireError):
+                f.decoder(actors=Actors(actors)).array(f.delta())
+
+    def test_scalar_and_route(self):
+        decoder = f.decoder()
+        self.assertEqual(decoder.duration(f.longest(0.)), 0.)
+        self.assertEqual(decoder.duration(f.longest(2.)), 2.)
+        for value in (-.125, float("inf"), float("nan")):
+            with self.assertRaises(WireError):
+                decoder.duration(f.longest(value))
+        for key, value in (("value_f64", None), ("value_f64", 0.), ("value_i64", 1), ("bit_count", 31),
+                           ("group_path", "other"), ("field_name", "other"), ("compatible_checksum", 0), ("handle", 3)):
+            with self.assertRaises(WireError):
+                decoder.duration(f.longest(2.) | {key: value})
+        for key, value in (("field_name", "other"), ("handle", 4), ("channel_index", 9),
+                           ("compatible_checksum", 0), ("value_i64", 1), ("value_bool", False)):
+            row = f.delta(build=f.OLD)[0][1]
+            with self.assertRaises(WireError):
+                f.decoder(f.OLD).array([(1, row | {key: value})])
+
+    def test_reject_malformed_child_rows(self):
+        decoder = f.decoder()
+        rows = f.delta()
+        for bad in ([], rows[:-1], rows[1:], rows[-1:], [rows[0], *rows], [*rows[:-1], (70, rows[-1][1])]):
+            with self.assertRaises(WireError):
+                decoder.array(bad)
+        for i, (ordinal, row) in enumerate(rows[:-1]):
+            key = next(k for k, x in row.items() if k.startswith("value_") and x is not None)
+            for k, x in (("handle", 2), ("field_name", "other"), ("group_path", "other"),
+                         ("object_net_guid", 212), ("actor_net_guid", 210), ("packet_id", 3), ("time_ms", 2),
+                         ("channel_index", 2), ("compatible_checksum", 0), ("bit_count", 0),
+                         ("raw_bits", b""), (key, None), (key, "bad"), ("value_f64" if key != "value_f64"
+                                                                      else "value_bool", 1)):
+                bad = rows.copy()
+                bad[i] = ordinal, row | {k: x}
+                with self.subTest(i=i, key=k), self.assertRaises(WireError):
+                    decoder.array(bad)
+        for i, (ordinal, row) in enumerate(rows[:-1]):
+            key = next(k for k, x in row.items() if k.startswith("value_") and x is not None)
+            bad = rows.copy()
+            value = {"value_f64": 2., "value_i64": 1, "value_bool": True, "value_str": "0"}[key]
+            bad[i] = ordinal, row | {key: value}
+            with self.assertRaises(WireError):
+                decoder.array(bad)
+
+    def test_legacy_parent_has_no_child_to_correct_a_bad_leaf(self):
+        decoder = f.decoder(f.OLD)
+        item = f.item(build=f.OLD)
+        for h, args in ((3, (bytes(5), 40)), (4, (b"\x03\0", 9)), (5, (bytes(8), 64)),
+                        (5, (b"\xff" * 8, 64)), (6, (b"\1", 1)), (7, (b"\0", 2)),
+                        (8, (bytes(4), 32)), (9, (f.item(seconds=-1.)[9][0], 32)),
+                        (9, (f.item(seconds=1.1251)[9][0], 32)),
+                        (10, (b"\x02", 8)), (10, (b"\x01\x04", 16)),
+                        (11, (b"\x06", 8)), (11, (b"\x01\0", 16)),
+                        (11, (b"\x01\x01\x01\x02", 32))):
+            bad = {**item, h: (*args, None, None)}
+            with self.subTest(h=h, args=args), self.assertRaises(WireError):
+                decoder.array(f.delta(updates=[(0, bad)], build=f.OLD))
+        for build in (f.OLD, f.MIDDLE):
+            slot = 4 if build == f.OLD else 5
+            bad = {**f.item(build=build), slot: f.item()[5]}
+            with self.assertRaises(WireError):
+                f.decoder(build).array(f.delta(updates=[(0, bad)], build=build))
+
+    def test_root_terminator_and_sparse_indices(self):
+        decoder = f.decoder()
+        frame = decoder.array(f.delta(1, [], extra=True))
+        self.assertEqual(frame, {"size": 1, "writes": {}, "extra_zero": True})
+        self.assertEqual(decoder.array(f.delta(0, [])), {"size": 0, "writes": {}, "extra_zero": False})
+        for raw in (b"\x02\0\x02", b"\x03\0\0", b"\x03\x40\0"):
+            with self.assertRaises(WireError):
+                decoder.array([(0, f.parent(raw_bits=raw, bit_count=24))])
+        write = f.item()
+        bad = [f.delta(1, [(1, write)]), f.delta(1, [(0, write), (0, write)]),
+               f.delta(2, [(1, write), (0, write)]), f.delta(1, [(0, {})]), f.delta(extra=True),
+               f.delta(1, [(0, {4: write[4], 3: write[3]})])]
+        for rows in bad:
+            with self.assertRaises(WireError):
+                decoder.array(rows)
+        rows = f.delta()
+        last, parent = rows[-1]
+        width, raw = parent["bit_count"], parent["raw_bits"]
+        for n, data in ((width - 1, raw), (width + 1, raw), (width + 8, raw + b"\0"),
+                        (width, raw[:-1] + bytes([raw[-1] | 128])), (width + 8, b"\3\0" + raw[1:])):
+            with self.assertRaises(WireError):
+                decoder.array([*rows[:-1], (last, parent | {"raw_bits": data, "bit_count": n})])
