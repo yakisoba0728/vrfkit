@@ -17,10 +17,12 @@ READERS = {
     "pyarrow.parquet.read_metadata",
     "pyarrow.parquet.ParquetFile",
     "pyarrow.dataset.dataset",
+    "pyarrow.OSFile",
+    "pyarrow.memory_map",
 }
 #: A `with` item whose last name segment is one of these opens the file the
 #: body then reads, so the body's readers are owned by that handle.
-HANDLE_OPENERS = {"open", "OSFile", "memory_map", "ParquetFile"}
+HANDLE_OPENERS = {"open", "OSFile", "memory_map", "ParquetFile", "SpooledTemporaryFile"}
 
 
 def _mode(node: ast.Call, position: int) -> ast.expr | None:
@@ -41,23 +43,43 @@ def _dotted(node: ast.expr) -> str | None:
     return None
 
 
-def _is_text_io(node: ast.Call, modules: set[str]) -> bool:
+def _target(func: ast.expr, imports: dict[str, str]) -> str | None:
+    name = _dotted(func)
+    if not name:
+        return None
+    head, dot, rest = name.partition(".")
+    return imports[head] + dot + rest if head in imports else name
+
+
+def _is_text_io(node: ast.Call, modules: set[str], target: str | None) -> bool:
     func = node.func
     if isinstance(func, ast.Attribute) and func.attr in ("read_text", "write_text"):
         return True
-    if isinstance(func, ast.Name) and func.id == "open":
+    if target in ("open", "builtins.open", "io.open", "os.fdopen"):
         mode = _mode(node, 1)
-    elif isinstance(func, ast.Attribute) and func.attr in ("open", "fdopen"):
-        owner = func.value.id if isinstance(func.value, ast.Name) else None
-        if func.attr == "fdopen" or owner == "io":
-            mode = _mode(node, 1)
-        elif owner in modules:
+    elif target in ("tempfile.SpooledTemporaryFile", "tempfile.NamedTemporaryFile", "tempfile.TemporaryFile"):
+        mode = _mode(node, 1 if target == "tempfile.SpooledTemporaryFile" else 0)
+        if mode is None:  # binary by default
             return False
-        else:
-            mode = _mode(node, 0)
+    elif isinstance(func, ast.Attribute) and func.attr in ("open", "fdopen"):
+        if func.attr == "open" and isinstance(func.value, ast.Name) and func.value.id in modules:
+            return False
+        mode = _mode(node, 1 if func.attr == "fdopen" else 0)
     else:
         return False
     return not (isinstance(mode, ast.Constant) and isinstance(mode.value, str) and "b" in mode.value)
+
+
+def _is_none(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _references_handle(call: ast.Call, handles: set[str]) -> bool:
+    # Only the file argument can establish ownership. A column list or
+    # filter expression may refer to a different, open input.
+    source = call.args[0] if call.args else next(
+        (k.value for k in call.keywords if k.arg in ("source", "where")), None)
+    return isinstance(source, ast.Name) and source.id in handles
 
 
 def _uses_text(keywords: dict[str, ast.expr]) -> bool:
@@ -98,14 +120,19 @@ def _scan(source: str, filename: str) -> dict:
                     if alias.name in SUBPROCESS_CALLS:
                         subprocess_functions.add(alias.asname or alias.name)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
+            handles: set[str] = set()
             for item in node.items:
                 owned.update(n for n in ast.walk(item.context_expr) if isinstance(n, ast.Call))
-            opens_handle = any(
-                isinstance(item.context_expr, ast.Call)
-                and (_dotted(item.context_expr.func) or "").rpartition(".")[2] in HANDLE_OPENERS
-                for item in node.items)
-            if opens_handle:
-                owned.update(n for statement in node.body for n in ast.walk(statement) if isinstance(n, ast.Call))
+                opens_handle = (
+                    isinstance(item.context_expr, ast.Call)
+                    and (_dotted(item.context_expr.func) or "").rpartition(".")[2] in HANDLE_OPENERS)
+                if opens_handle and isinstance(item.optional_vars, ast.Name):
+                    handles.add(item.optional_vars.id)
+            if handles:
+                for statement in node.body:
+                    owned.update(
+                        n for n in ast.walk(statement)
+                        if isinstance(n, ast.Call) and _references_handle(n, handles))
         elif isinstance(node, ast.Call):
             calls.append(node)
 
@@ -115,9 +142,11 @@ def _scan(source: str, filename: str) -> dict:
     for node in calls:
         func = node.func
 
-        if _is_text_io(node, modules):
+        target = _target(func, imports)
+        if _is_text_io(node, modules, target):
             checked_text += 1
-            if not any(keyword.arg == "encoding" for keyword in node.keywords):
+            encodings = [keyword.value for keyword in node.keywords if keyword.arg == "encoding"]
+            if not encodings or any(_is_none(value) for value in encodings):
                 flagged_text.append(node.lineno)
 
         is_module_call = (isinstance(func, ast.Attribute) and func.attr in SUBPROCESS_CALLS
@@ -126,16 +155,13 @@ def _scan(source: str, filename: str) -> dict:
             keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
             if _uses_text(keywords):
                 checked_subprocess += 1
-                if "encoding" not in keywords or "errors" not in keywords:
+                if any(name not in keywords or _is_none(keywords[name]) for name in ("encoding", "errors")):
                     flagged_subprocess.append(node.lineno)
 
-        name = _dotted(func)
-        if name is not None:
-            head, _, rest = name.partition(".")
-            if head in imports and imports[head] + ("." + rest if rest else "") in READERS:
-                checked_parquet += 1
-                if node not in owned:
-                    flagged_parquet.append(node.lineno)
+        if target in READERS:
+            checked_parquet += 1
+            if node not in owned:
+                flagged_parquet.append(node.lineno)
 
     return {
         unencoded_text_io: (flagged_text, checked_text),

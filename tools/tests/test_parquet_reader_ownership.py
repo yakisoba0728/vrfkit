@@ -53,6 +53,10 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
         pq = "import pyarrow.parquet as pq\n"
         cases = {
             pq + "pq.read_table(p)": 1,
+            pq + "with open(other, 'rb') as s:\n    pq.read_table(p, columns=s.names)": 1,
+            pq + "with open(p, 'rb') as s:\n    pq.read_table(source=s)": 0,
+            "import pyarrow as pa\npa.OSFile(p, 'rb')": 1,
+            "import pyarrow as pa\npa.memory_map(p)": 1,
             pq + "pq.read_schema(p)": 1,
             pq + "pq.read_metadata(p)": 1,
             pq + "pq.ParquetFile(p)": 1,
@@ -65,14 +69,24 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
             "from pyarrow import parquet as pq\npq.read_table(p)": 1,
             "from pyarrow.parquet import read_table\nread_table(p)": 1,
             "from pyarrow.parquet import ParquetFile as PF\nPF(p)": 1,
+            pq + "with open(other, 'rb') as s:\n    pq.read_table('unrelated.parquet')": 1,
+            pq + "with open(p, 'rb') as s:\n    pq.read_table(other)": 1,
+            pq + "with pq.ParquetFile(p) as f:\n    pq.read_table(other)": 1,
+            "import pyarrow as pa\nimport pyarrow.parquet as pq\n"
+            "with pa.OSFile(p, 'rb') as s:\n    pq.read_table(other)": 1,
+            "import tempfile\nimport pyarrow.parquet as pq\n"
+            "with tempfile.SpooledTemporaryFile() as s:\n    pq.read_table(other)": 1,
             # owned
             pq + "with pq.ParquetFile(p) as f:\n    f.read()": 0,
             pq + "with pq.ParquetFile(p, pre_buffer=False) as f, other() as g:\n    pass": 0,
             pq + "with contextlib.closing(pq.ParquetFile(p)) as f:\n    pass": 0,
             pq + "with p.open('rb') as s:\n    pq.read_table(s)": 0,
             pq + "with open(p, 'rb') as s:\n    f = pq.ParquetFile(s)": 0,
+            pq + "with open(a, 'rb') as x, open(b, 'rb') as y:\n    pq.read_table(x)": 0,
             "import pyarrow as pa\nimport pyarrow.parquet as pq\n"
             "with pa.OSFile(p, 'rb') as s:\n    pq.read_table(s)": 0,
+            "import tempfile\nimport pyarrow.parquet as pq\n"
+            "with tempfile.SpooledTemporaryFile() as s:\n    pq.read_table(s)": 0,
             # not a reader
             pq + "pq.write_table(t, p)": 0,
             "import other\nother.read_table(p)": 0,
