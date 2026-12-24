@@ -1,8 +1,11 @@
 """Shared test scaffolding. Imports nothing from tools/; importing it puts tools/ on sys.path."""
 
 import contextlib
+import errno
 import io
 import json
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -30,10 +33,82 @@ def malformed_manifests(valid):
         yield key, '{"extra": ' + value + (", " if valid else "") + suffix
 
 
+def link_denied(exc):
+    """Only permissions and filesystems without link support warrant a fallback."""
+    return (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (1, 50, 1314)
+            or exc.errno in (errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS)))
+
+
+@contextlib.contextmanager
+def linked_output(source, output):
+    """Use a hard link when possible. Otherwise verify the old bytes survive until replace."""
+    try:
+        os.link(source, output)
+    except OSError as exc:
+        if not link_denied(exc):
+            raise
+    else:
+        yield
+        return
+
+    old, replace, replaced = b"previous output", os.replace, False
+    with output.open("xb") as handle:
+        handle.write(old)
+
+    def guarded_replace(src, dst, *args, **kwargs):
+        nonlocal replaced
+        if Path(dst) == output:
+            if output.read_bytes() != old:
+                raise AssertionError("output modified before replacement")
+            replaced = True
+        return replace(src, dst, *args, **kwargs)
+
+    with mock.patch.object(os, "replace", guarded_replace):
+        yield
+    if not replaced:
+        raise AssertionError("output was never replaced")
+
+
+@contextlib.contextmanager
+def refused_symlink(link, target, mode, *, directory=False):
+    """Check that refusal leaves a symlink intact. Simulate the query if necessary."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        if not link_denied(exc):
+            raise
+    else:
+        try:
+            yield
+            if not link.is_symlink():
+                raise AssertionError("symlink removed or replaced")
+        finally:
+            link.unlink(missing_ok=True)
+        return
+
+    if mode == "resolve":
+        resolve = Path.resolve
+        patch = mock.patch.object(Path, "resolve",
+                                  lambda p, *a, **kw: resolve(target if p == link else p, *a, **kw))
+    elif mode == "lexists":
+        lexists = os.path.lexists
+        patch = mock.patch.object(os.path, "lexists", lambda p: Path(p) == link or lexists(p))
+    elif mode == "lstat":
+        lstat = Path.lstat
+        info = mock.Mock(st_mode=stat.S_IFLNK | 0o777, st_reparse_tag=0)
+        patch = mock.patch.object(Path, "lstat", lambda p: info if p == link else lstat(p))
+    else:
+        raise ValueError(mode)
+    with patch:
+        yield
+    if os.path.lexists(link):
+        raise AssertionError("unexpected output at simulated symlink")
+
+
 class TempDirTestCase(unittest.TestCase):
     def tmp(self) -> Path:
         """A fresh directory removed when the test ends."""
-        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+        return Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def assert_export_refused(self, main, export, out):
         """An invalid export fails cleanly without publishing a report."""

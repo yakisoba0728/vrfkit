@@ -14,7 +14,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, refused_symlink, run_cli
 import summarize_unresolved_fields as priority
 
 
@@ -247,25 +247,21 @@ class RawPriorityTests(TempDirTestCase):
         export = root / "one"
         self.write_export(export, [field("/A", "raw", 9, 8, b"\x01")])
         before = {path.name: path.read_bytes() for path in export.iterdir()}
+        alias = root / "alias"
         cases = {
             "equal": export,
             "inside": export / "nested",
             "missing-parent": root / "missing" / ".." / "one",
+            "symlink": alias,
         }
-        alias = root / "alias"
-        try:
-            alias.symlink_to(export, target_is_directory=True)
-        except OSError:
-            pass
-        else:
-            cases["symlink"] = alias
-        for label, out in cases.items():
-            with self.subTest(label=label):
-                code, stdout, stderr = run_cli(priority.main, export, "--output-dir", out, "--jobs", "1")
-                self.assertEqual((code, stdout), (2, ""))
-                self.assertTrue(stderr.startswith("FAILED:"), stderr)
-                self.assertEqual({path.name: path.read_bytes() for path in export.iterdir()}, before)
-                self.assertFalse((root / "missing").exists())
+        with refused_symlink(alias, export, "resolve", directory=True):
+            for label, out in cases.items():
+                with self.subTest(label=label):
+                    code, stdout, stderr = run_cli(priority.main, export, "--output-dir", out, "--jobs", "1")
+                    self.assertEqual((code, stdout), (2, ""))
+                    self.assertTrue(stderr.startswith("FAILED:"), stderr)
+                    self.assertEqual({path.name: path.read_bytes() for path in export.iterdir()}, before)
+                    self.assertFalse((root / "missing").exists())
 
     def test_publish_failure_restores_the_pair_or_leaves_neither_report(self):
         root = self.tmp()

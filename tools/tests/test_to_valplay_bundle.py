@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, refused_symlink, run_cli
 import to_valplay_bundle as bundle
 
 
@@ -680,14 +680,10 @@ class TransactionalConversionTests(TempDirTestCase):
         target = root / "target"
         target.mkdir()
         output = root / "bundle"
-        try:
-            output.symlink_to(target, target_is_directory=True)
-        except OSError as exc:
-            self.skipTest(str(exc))
-        with self.assertRaises(ValueError):
-            bundle.convert(export, output)
-        self.assertTrue(output.is_symlink())
-        self.assertEqual(list(target.iterdir()), [])
+        with refused_symlink(output, target, "lstat", directory=True):
+            with self.assertRaisesRegex(ValueError, "refusing linked bundle"):
+                bundle.convert(export, output)
+            self.assertEqual(list(target.iterdir()), [])
 
     def test_success_never_modifies_the_source_manifest(self):
         root = self.tmp()

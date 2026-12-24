@@ -3,8 +3,8 @@ the script judges rather than reads a column (an `Owner` NetGUID is the player
 carrying the spike, nobody, or a proxy walked back through its `Instigator`);
 the plant-time carrier lookup; the failure conditions; and the whole join on a
 synthetic export whose carrier is a reconnected player's earlier pawn."""
+import contextlib
 import json
-import os
 import subprocess
 import sys
 import unittest
@@ -13,7 +13,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, linked_output, read_parquet, refused_symlink, run_cli
 import extract_spike_carrier as spike
 
 
@@ -272,12 +272,8 @@ class ReconnectedCarrierTests(TempDirTestCase):
                         source.write_bytes(b"unread export input")
                     before = source.read_bytes()
                     target = root / "alias.parquet" if alias else source
-                    if alias:
-                        try:
-                            target.symlink_to(source)
-                        except OSError:
-                            self.skipTest("symlink creation unavailable on this platform")
-                    with mock.patch.object(spike, "build", wraps=spike.build) as build:
+                    link = refused_symlink(target, source, "resolve") if alias else contextlib.nullcontext()
+                    with link, mock.patch.object(spike, "build", wraps=spike.build) as build:
                         code = run_cli(spike.main, "--export", root, "--out", target,
                                        prog="extract_spike_carrier.py")[0]
                     self.assertEqual(code, 1)
@@ -291,14 +287,16 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 source, target = root / "fields.parquet", root / "spike_carrier.parquet"
                 before = source.read_bytes()
                 if hard_link:
-                    os.link(source, target)
+                    context = linked_output(source, target)
                 else:
                     target.write_bytes(b"previous analysis")
-                code = run_cli(spike.main, "--export", root, "--out", target,
-                               prog="extract_spike_carrier.py")[0]
-                self.assertEqual(code, 0)
-                self.assertEqual(source.read_bytes(), before)
-                self.assertEqual(read_parquet(target).column_names, spike.SCHEMA.names)
+                    context = contextlib.nullcontext()
+                with context:
+                    code = run_cli(spike.main, "--export", root, "--out", target,
+                                   prog="extract_spike_carrier.py")[0]
+                    self.assertEqual(code, 0)
+                    self.assertEqual(source.read_bytes(), before)
+                    self.assertEqual(read_parquet(target).column_names, spike.SCHEMA.names)
 
     def test_cli_reports_unresolved_custody_at_and_after_the_drop(self):
         for plant_ms, expected in ((299, 0), (300, 1), (301, 1)):

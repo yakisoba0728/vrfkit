@@ -63,11 +63,11 @@ characters of a failing run; rerun that suite alone
 full output. It also fails on a mis-decoded byte (Hangul or U+FFFD) in any
 checked doc; `--check-mojibake` is accepted and does nothing extra.
 
-**On Windows,** the full `check_docs.py` also fails locally if the tools suite
-skips a test: the symlink-alias tests (`test_export_jsonl.py`,
-`test_extract_spike_carrier.py`) skip when the process cannot create symbolic
-links, so turn on Developer Mode or run the shell elevated. `--fast` does not
-run the suites. Suite-size claims distinguish `(Windows)` and `(non-Windows)`
+**On Windows,** the full `check_docs.py` fails if the tools suite skips a test.
+The tests use real links when permitted. If link creation is unavailable, they
+simulate symlink detection or check replacement against an existing file.
+Enable Developer Mode for native symlink coverage. `--fast` skips the suites.
+Suite-size claims distinguish `(Windows)` and `(non-Windows)`
 (one publication test exercises a Windows-only filesystem refusal); an
 unqualified claim applies everywhere, and a local count is not a Windows runtime
 check.

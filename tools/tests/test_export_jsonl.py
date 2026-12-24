@@ -5,14 +5,13 @@ from __future__ import annotations
 import io
 import json
 import math
-import os
 import sys
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, malformed_manifests, run_cli
+from support import TempDirTestCase, linked_output, malformed_manifests, refused_symlink, run_cli
 import atomic_io
 import export_jsonl
 
@@ -343,18 +342,14 @@ class ExportJsonlTests(TempDirTestCase):
         root, export, output = self.fixture()
         original = export / "fields.parquet"
         before = original.read_bytes()
-        try:
-            output.symlink_to(original)
-        except OSError:
-            self.skipTest("symlink creation unavailable on this platform")
-        with self.assertRaises(ValueError):
+        with refused_symlink(output, original, "resolve"):
+            with self.assertRaisesRegex(ValueError, "aliases a protected input"):
+                export_jsonl.export_jsonl(export, output)
+            self.assertEqual(original.read_bytes(), before)
+        with linked_output(original, output):
             export_jsonl.export_jsonl(export, output)
-        self.assertEqual(original.read_bytes(), before)
-        output.unlink()
-        os.link(original, output)
-        export_jsonl.export_jsonl(export, output)
-        self.assertEqual(original.read_bytes(), before)
-        self.assertEqual(self.read_lines(output)[0]["rows"], 5)
+            self.assertEqual(original.read_bytes(), before)
+            self.assertEqual(self.read_lines(output)[0]["rows"], 5)
 
     def test_manifest_errors_fail_before_publication(self):
         root, export, output = self.fixture()

@@ -9,7 +9,8 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import (TempDirTestCase, link_denied, linked_output, read_parquet, run_cli,
+                     refused_symlink)
 import atomic_io
 import bench_export
 import check_metrics_baseline
@@ -110,10 +111,11 @@ class AtomicOutputTests(TempDirTestCase):
             nonlocal fired
             try:
                 real(src, dst)
-            except OSError:
-                if link_backup:
-                    self.skipTest("hard links unsupported")
-                raise
+            except OSError as exc:
+                if not link_backup or not link_denied(exc):
+                    raise
+                with open(dst, "xb") as out:
+                    out.write(Path(src).read_bytes())
             if not fired and (link_backup or Path(dst) == target):
                 fired = True
                 raise KeyboardInterrupt
@@ -223,10 +225,10 @@ class AtomicOutputTests(TempDirTestCase):
                 self.assertEqual(run(target), 1)
                 self.assertEqual(target.read_text(encoding="utf-8"), "input")
         # A hard link to an input is replaced by name; the input keeps its bytes.
-        os.link(table, out)
-        self.assertEqual(run(out), 0)
-        self.assertEqual((table.read_text(encoding="utf-8"), out.read_text(encoding="utf-8")),
-                         ("input", '{"n": 1}\n'))
+        with linked_output(table, out):
+            self.assertEqual(run(out), 0)
+            self.assertEqual((table.read_text(encoding="utf-8"), out.read_text(encoding="utf-8")),
+                             ("input", '{"n": 1}\n'))
         out.write_text(self.OLD, encoding="utf-8")
         with mock.patch.object(atomic_io.os, "replace", side_effect=OSError("simulated")):
             self.assertEqual(run(out), 1)
@@ -454,14 +456,10 @@ class ReportTests(TempDirTestCase):
         source = root / "source"
         source.mkdir()
         out = root / "out"
-        try:
-            out.symlink_to(root / "absent", target_is_directory=True)
-        except OSError as exc:
-            self.skipTest(str(exc))
-        with self.assertRaisesRegex(ValueError, "already exists"):
-            atomic_io.staged_output(source, out, (), lambda _: {}, prefix=".test-")
-        self.assertTrue(out.is_symlink())
-        self.assertFalse((root / "absent").exists())
+        with refused_symlink(out, root / "absent", "lexists", directory=True):
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                atomic_io.staged_output(source, out, (), lambda _: {}, prefix=".test-")
+            self.assertFalse((root / "absent").exists())
 
     def test_stage_cleanup_failure_preserves_the_writer_error_and_hides_the_stage_path(self):
         root = self.tmp()
