@@ -1107,6 +1107,8 @@ def _raw_blob(row_raw, row_bits) -> dict:
     """The {BitCount, Data} blob of one row's raw bits, as the reference format
     has it. The one builder, so the key order (part of the bytes) has one source;
     a caller that labels the blob adds `TypeName` after these two."""
+    if row_bits is None:
+        raise ValueError("fields.parquet column 'bit_count' is null for a raw blob")
     return {"BitCount": row_bits,
             "Data": base64.b64encode(row_raw).decode('ascii')}
 
@@ -1433,11 +1435,22 @@ def _typed_values(batch, intern):
     return _TypedValues(values.tolist(), count > 1, masks["value_bool"], numeric, missing)
 
 
-def _int64_chunk(column, name) -> memoryview:
+def _uint32(column, name, source="fields"):
+    """Accept alternate integer widths only when every value fits the export type."""
+    if column.type == pa.uint32():
+        return column
+    if pa.types.is_dictionary(column.type):
+        column = pc.dictionary_decode(column)
+    if pa.types.is_integer(column.type) or pa.types.is_null(column.type):
+        try:
+            return pc.cast(column, pa.uint32())
+        except pa.ArrowInvalid:
+            pass
+    raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
+
+
+def _int64_chunk(column) -> memoryview:
     """Expose contiguous int64 bytes to array.frombytes without an intermediate copy."""
-    if column.null_count:
-        raise ValueError(f"fields.parquet column {name!r} carries "
-                         f"{column.null_count:,} nulls; the export declares it non-null")
     return memoryview(pc.cast(column, pa.int64()).to_numpy()).cast("B")
 
 
@@ -1461,10 +1474,10 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     for batch in batches:
         n_rows += batch.num_rows
         for name, values in ints.items():
-            values.frombytes(_int64_chunk(batch.column(name), name))
-        bits = batch.column("bit_count")
+            values.frombytes(_int64_chunk(_required_column(batch, name, "fields")))
+        bits = _uint32(batch.column("bit_count"), "bit_count")
         if bits.null_count == 0 and bit_count_nulls is None:
-            bit_count.frombytes(_int64_chunk(bits, "bit_count"))
+            bit_count.frombytes(_int64_chunk(bits))
         else:
             if bit_count_nulls is None:
                 bit_count_nulls = list(bit_count)
@@ -1481,10 +1494,10 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         unresolved_flags += unresolved.tobytes()
         named_flags += named.tobytes()
         flat_numbers += (bare & typed.numeric).tobytes()
-        guids = batch.column("object_net_guid")
+        guids = _uint32(batch.column("object_net_guid"), "object_net_guid")
         if guids.null_count:
             guids = pc.fill_null(pc.cast(guids, pa.int64()), -1)
-        obj.frombytes(_int64_chunk(guids, "object_net_guid"))
+        obj.frombytes(_int64_chunk(guids))
         group_ids.frombytes(_group_path_ids(batch.column("group_path"), group_index, flags))
         raw = batch.column("raw_bits")
         # A fallback blob for an untyped field, or a name that requests
@@ -1721,10 +1734,12 @@ def _packet_windows(source, columns, batch_size, ordered):
 def _required_column(table, name, source):
     # A null would widen integers to float64 or drop a whole joined line.
     column = table.column(name)
+    if source == "fields" or name in ("time_ms", "packet_id", "character_net_guid"):
+        column = _uint32(column, name, source)
     if column.null_count:
         raise ValueError(f"{source}.parquet column {name!r} carries "
                          f"{column.null_count:,} nulls; the export declares it non-null")
-    return column.to_numpy(zero_copy_only=False)
+    return column
 
 
 def _packet_order(source, *, batch_size, times=None):
@@ -1749,13 +1764,13 @@ def _packet_order(source, *, batch_size, times=None):
         if not batch.num_rows:
             continue
         table = "movement" if movement else "fields"
-        packets = _required_column(batch, "packet_id", table)
+        packets = _required_column(batch, "packet_id", table).to_numpy()
         if ((previous is not None and previous > packets[0])
                 or numpy.any(packets[1:] < packets[:-1])):
             monotone = False
         previous = packets[-1]
         if len(queries):
-            row_times = _required_column(batch, "time_ms", table)
+            row_times = _required_column(batch, "time_ms", table).to_numpy()
             slots = numpy.searchsorted(ordered, row_times, side="left")
             numpy.maximum.at(best, slots, packets)
     running = numpy.maximum.accumulate(best[:len(ordered)])
@@ -2286,7 +2301,7 @@ def _write_movement_window(handle, table, template):
     n_mv = table.num_rows
 
     def load(name):
-        return _required_column(table, name, "movement")
+        return _required_column(table, name, "movement").to_numpy(zero_copy_only=False)
 
     # The last sub-move per (packet, character), as the reference keeps: a
     # packet's move chain shares one time_ms, and valplay's posture.py counts
@@ -2294,17 +2309,8 @@ def _write_movement_window(handle, table, template):
     # the millisecond, which also merges two packets landing in one ms. The
     # first index of each (packet << 32 | char) key in the reversed array is
     # its last in the original; both are uint32, so the pack cannot collide.
-    def key(name):
-        values = load(name)
-        # Inferred integer columns are also usable if every value fits.
-        if values.dtype != numpy.uint32 and (
-                values.dtype.kind not in "ui" or
-                (values.size and (int(values.min()) < 0 or int(values.max()) > 0xffffffff))):
-            raise ValueError(f"movement.parquet column {name!r} must contain uint32 values")
-        return values
-
-    character = key("character_net_guid")
-    key64 = ((key("packet_id").astype(numpy.uint64) << numpy.uint64(32))
+    character = load("character_net_guid")
+    key64 = ((load("packet_id").astype(numpy.uint64) << numpy.uint64(32))
              | character.astype(numpy.uint64))
     first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]
     keep = numpy.sort((n_mv - 1) - first_in_rev)

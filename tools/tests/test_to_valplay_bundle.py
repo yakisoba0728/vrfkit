@@ -101,10 +101,15 @@ SPECS = {
 }
 
 
-def write_table(path: Path, rows, spec: dict) -> None:
-    pq.write_table(pa.table({
+def make_table(rows, spec, **overrides):
+    rows = list(rows)
+    return pa.table({
         name: pa.array([row.get(key or name, default) for row in rows], type=kind)
-        for name, (kind, key, default) in spec.items()}), path)
+        for name, (kind, key, default) in spec.items()} | overrides)
+
+
+def write_table(path: Path, rows, spec: dict) -> None:
+    pq.write_table(rows if isinstance(rows, pa.Table) else make_table(rows, spec), path)
 
 
 #: One innocuous replicated property, so a case about another table still
@@ -140,7 +145,7 @@ def write_export(path: Path, fields=MINIMAL_FIELD_ROWS, *, actors=(), movement=(
     path.mkdir(parents=True)
     for name, rows in (("fields", fields), ("actors", actors), ("movement", movement),
                        ("net_guids", net_guids), ("events", timeline)):
-        write_table(path / f"{name}.parquet", list(rows), SPECS[name])
+        write_table(path / f"{name}.parquet", rows, SPECS[name])
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return path
 
@@ -2074,13 +2079,9 @@ class TypedColumnTallyTests(unittest.TestCase):
 
     def test_selected_blobs_and_numeric_flags_across_sliced_batches(self):
         names = ["skip", "Health", None, "RoundInfos", "Damage.Amount", "Health"]
-        columns = {
-            name: pa.array([MINIMAL_FIELD_ROWS[0].get(key or name, default)] * len(names), kind)
-            for name, (kind, key, default) in SPECS["fields"].items()
-        }
-        columns.update(field_name=pa.array(names), raw_bits=pa.array([bytes([i]) for i in range(6)]),
-                       value_i64=pa.array([1, 0, None, 4, 5, 2**61 + 1]))
-        table = pa.table(columns)
+        table = make_table(MINIMAL_FIELD_ROWS * len(names), SPECS["fields"],
+                           field_name=pa.array(names), raw_bits=pa.array([bytes([i]) for i in range(6)]),
+                           value_i64=pa.array([1, 0, None, 4, 5, 2**61 + 1]))
         for sample in (table, dictionary_columns(table, "field_name", "group_path")):
             batch = sample.to_batches()[0]
             for parts in ([batch.slice(1)], [batch.slice(1, 1), batch.slice(2, 2), batch.slice(4)]):
@@ -2183,6 +2184,57 @@ class TypedColumnTallyTests(unittest.TestCase):
         self.assertEqual(tally["multi_typed_rows"], 0)
 
 
+class FieldIntegerContractTests(unittest.TestCase):
+    def test_non_integer_or_out_of_range_values_cannot_become_ids_or_widths(self):
+        for name in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
+                     "channel_index", "handle", "bit_count"):
+            for bad in (1.0, "1", True, -1, 2**32):
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                    run(make_table(MINIMAL_FIELD_ROWS, SPECS["fields"], **{name: pa.array([bad])}),
+                        timeline=[{"group": "roundStarted", "time1": 10}])
+        for name in ("object_net_guid", "bit_count"):
+            for bad in ("8", True, 1.5):
+                with self.subTest(name=name, nullable=bad), self.assertRaisesRegex(ValueError, name):
+                    run(make_table(MINIMAL_FIELD_ROWS * 2, SPECS["fields"], **{name: pa.array([bad, None])}))
+
+    def test_integer_dictionaries_preserve_nulls_and_large_unsigned_values(self):
+        def columns(**arrays):
+            table = make_table(MINIMAL_FIELD_ROWS * 2, SPECS["fields"], **arrays)
+            return bundle._load_field_columns(table.to_batches(), {})
+
+        for kind in (pa.uint32(), pa.int64()):
+            ids = pa.array([2**32 - 1, 1], kind).dictionary_encode()
+            for values, indices in (([5, None], [0, 1]), ([5], [0, None])):
+                guids = pa.DictionaryArray.from_arrays(pa.array(indices, pa.int8()), pa.array(values, kind))
+                with self.subTest(kind=kind, indices=indices):
+                    with self.subTest(required=True), self.assertRaisesRegex(ValueError, "actor_net_guid"):
+                        columns(actor_net_guid=guids)
+                    got = columns(actor_net_guid=ids, object_net_guid=guids, bit_count=guids)
+                    self.assertEqual(list(got.actor), [2**32 - 1, 1])
+                    self.assertEqual(list(got.obj), [5, -1])
+                    self.assertEqual(list(got.bit_count), [5, None])
+
+    def test_alternate_integer_widths_and_typed_missing_bit_count_are_valid(self):
+        row = {**MINIMAL_FIELD_ROWS[0], "field_name": "Blob", "raw_bits": b"\x01", "value_i64": None}
+        for kind in (pa.int32(), pa.int64(), pa.uint64()):
+            fields = make_table([row], SPECS["fields"], actor_net_guid=pa.array([101], kind),
+                                object_net_guid=pa.array([7], kind), bit_count=pa.array([8], kind))
+            event, = run(fields).events("export_group_received")
+            self.assertEqual((event["actor_net_guid"], event["object_net_guid"], event["payload"]),
+                             (101, 7, {"Blob": {"BitCount": 8, "Data": "AQ=="}}))
+        result = run([{**MINIMAL_FIELD_ROWS[0], "bit_count": None}])
+        self.assertEqual(result.events("export_group_received")[0]["payload"], {"Health": 100})
+        with self.assertRaisesRegex(ValueError, "bit_count"):
+            run([{**row, "bit_count": None}])
+
+    def test_movement_requires_unsigned_integer_clocks(self):
+        for name in ("time_ms", "packet_id", "character_net_guid"):
+            for bad in (-1, 2**32, 1.0, "1", True):
+                table = make_table([{}], SPECS["movement"], **{name: pa.array([bad])})
+                with self.subTest(column=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                    run(movement=table)
+
+
 class FabricatedShotGeometryTests(unittest.TestCase):
     """A shot with no readable location or rotation gets zeros, counted; a
     parsed (0,0,0) is real and not counted."""
@@ -2264,13 +2316,10 @@ class RawSourcedRetentionTests(unittest.TestCase):
                  "MulticastNotifyDamage_Point.LifeChangeEvents[0].LifeResult",
                  *sourced, "MulticastNotifyDamage_Point.DamagedBone"]
         raw = [bytes([i]) for i in range(len(names))]
-        columns = {
-            name: pa.array([MINIMAL_FIELD_ROWS[0].get(key or name, default)] * len(names), kind)
-            for name, (kind, key, default) in SPECS["fields"].items()
-        }
-        columns.update(field_name=pa.array(names), raw_bits=pa.array(raw),
-                       value_i64=pa.array([5] * (len(names) - 1) + [None]))
-        result = bundle._load_field_columns([pa.RecordBatch.from_pydict(columns)], {})
+        table = make_table(MINIMAL_FIELD_ROWS * len(names), SPECS["fields"],
+                           field_name=pa.array(names), raw_bits=pa.array(raw),
+                           value_i64=pa.array([5] * (len(names) - 1) + [None]))
+        result = bundle._load_field_columns(table.to_batches(), {})
         self.assertEqual(result.raw_bits, [None, None, None, *raw[3:]])
 
 
