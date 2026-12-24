@@ -80,3 +80,13 @@ class ReportTests(support.TempDirTestCase):
             self.assertNotIn("private", str(record))
             self.assertNotIn("raw_bits_hex", str(record))
             self.assertEqual(rep.matches([record], call(), 2), [])
+
+    def test_multiple_matches_keep_physical_order_and_strict_bounds(self):
+        r, rows = setup()
+        record, = self.read(r, rows)
+        candidates = [dict(record, resurrector_row_ordinal=o, packet_id=p, first_row_ordinal=f)
+                      for o, p, f in ((40, 19, 30), (35, 18, 17), (30, 18, 16), (25, 17, 16), (20, 18, 20))]
+        candidates.insert(1, dict(record, status="event_fields", resurrector_row_ordinal=99))
+        candidates.append(dict(record, resurrector_row_ordinal=98, time_ms=None))
+        self.assertEqual(rep.matches(candidates, call(), 2), [40, 35, 20])
+        self.assertEqual(rep.matches([dict(record, resurrector_row_ordinal=7)], call(), 2), [7])

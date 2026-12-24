@@ -299,6 +299,20 @@ class TemporaryTests(unittest.TestCase):
         with self.assertRaises(WireError):
             self.events.temporary([])
 
+    def test_out_of_order_and_tied_rows_keep_physical_order(self):
+        events = Events([
+            round_start(0, 0),
+            ultimate(9000, 300), ultimate(10000, 300), ultimate(9000, 300),
+            ultimate(9000, 20),
+            death(10010, 80, 300), death(9990, 80, 300),
+        ])
+        result = events.temporary({"time_ms": 10000, "target": {"character_net_guid": 300}})
+        self.assertEqual(result["ultimate_rows"], [1, 2, 3])
+        self.assertIsNone(result["ultimate_time_ms"])
+        self.assertEqual(result["death_rows"], [5, 6])
+        self.assertEqual(result["other_actor_ultimate_rows"], [4])
+        self.assertEqual(result["out_of_round_ultimate_rows"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
