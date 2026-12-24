@@ -3,7 +3,7 @@
 use super::str_value;
 use crate::FTextTreeError;
 use crate::decode::{DecodeError, DecodedValue, FieldType, decode_field};
-use vrf_bitio::{BitError, BitReader};
+use vrf_bitio::BitError;
 use vrf_testkit::{BitWrite, BitWriter};
 
 #[test]
@@ -479,24 +479,6 @@ fn validate_field_reader_matches_decode_field_at_every_cut_and_alignment() {
         ),
     ];
     for (ft, (raw, payload_bits)) in cases {
-        for offset in 0..8 {
-            let (bytes, _) = BitWriter::new()
-                .repeat(true, offset)
-                .bytes(&raw)
-                .u8(0xFF)
-                .finish();
-            for cut in 0..=payload_bits {
-                let mut reader =
-                    BitReader::with_bit_len(&bytes, offset as u64 + u64::from(cut)).unwrap();
-                reader.skip_bits(offset as u64).unwrap();
-                let actual = crate::validate_field_reader(ft, reader);
-                let expected = decode_field(ft, &raw, cut).map(drop);
-                assert_eq!(
-                    format!("{actual:?}"),
-                    format!("{expected:?}"),
-                    "{ft:?}/{offset}/{cut}"
-                );
-            }
-        }
+        super::assert_validation_parity(ft, &raw, payload_bits);
     }
 }

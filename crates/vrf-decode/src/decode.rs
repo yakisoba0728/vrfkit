@@ -9,7 +9,9 @@ pub(crate) mod scalar;
 
 use vrf_bitio::BitReader;
 
-use crate::ftext::{FTextTree, decode_ftext_tree_from};
+use crate::ftext::{
+    FTextTree, STRING_TABLE_HISTORY, decode_ftext_tree_from, validate_text_history,
+};
 use crate::types::Geometry;
 
 /// Every primitive type the overlay can decode. Parametric variants carry
@@ -210,18 +212,19 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
         FieldType::Float => F64(f64::from(r.read_f32()?)),
         FieldType::Double => F64(r.read_f64()?),
         FieldType::FString => Str(scalar::read_string(r, 64 * 1024, T::RETAIN)?),
-        FieldType::FText => match decode_ftext_tree_from(r).map_err(DecodeError::FTextTree)? {
-            FTextTree::StringTable { key, .. } => Str(key),
-            tree => {
-                return Err(DecodeError::UnsupportedTextHistory {
-                    history_type: tree.history(),
-                });
-            }
-        },
-        FieldType::FTextTree => {
+        FieldType::FTextTree if T::RETAIN => {
             return Ok(T::formatted(
                 decode_ftext_tree_from(r).map_err(DecodeError::FTextTree)?,
             ));
+        }
+        FieldType::FText | FieldType::FTextTree => {
+            let mut key = String::new();
+            let history_type = validate_text_history(r, T::RETAIN.then_some(&mut key))
+                .map_err(DecodeError::FTextTree)?;
+            if ft == FieldType::FText && history_type != STRING_TABLE_HISTORY {
+                return Err(DecodeError::UnsupportedTextHistory { history_type });
+            }
+            Str(key)
         }
         FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024, T::RETAIN)?),
         FieldType::UniqueNetIdRepl => Str(scalar::read_unique_net_id_repl(r, T::RETAIN)?),
