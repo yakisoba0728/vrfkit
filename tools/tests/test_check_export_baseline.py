@@ -936,9 +936,12 @@ class MainTests(TempDirTestCase):
     def test_an_incomplete_baseline_with_a_present_replay_is_rejected(self):
         root = self.tmp()
         (root / "match.vrf").write_bytes(b"replay")
-        (root / "baseline.json").write_text(
-            json.dumps({"replay": "match.vrf"}), encoding="utf-8")
-        self.assert_refused(root, corpus_dir=str(root))
+        for name, stored, extra in (
+                ("named replay", {"replay": "match.vrf"}, ()),
+                ("empty document", {}, ("--replay", "match.vrf"))):
+            with self.subTest(name):
+                (root / "baseline.json").write_text(json.dumps(stored), encoding="utf-8")
+                self.assert_refused(root, *extra, corpus_dir=str(root))
 
     def test_export_process_failure_is_reported_without_touching_the_baseline(self):
         root = self.tmp()

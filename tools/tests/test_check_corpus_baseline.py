@@ -308,9 +308,11 @@ class MalformedBaselineTests(TempDirTestCase):
         corpus = root / "corpus"
         corpus.mkdir()
         baseline = root / "baseline.json"
-        baseline.write_text(json.dumps({"corpus": "corpus"}), encoding="utf-8")
-        code, output, measured = self.run_main(baseline, "--corpus", str(corpus))
-        self.assertEqual(code, 2, output)
-        self.assertIn("FAILED:", output)
-        self.assertNotIn("Traceback", output)
-        measured.assert_not_called()
+        for stored in ({"corpus": "corpus"}, {}):
+            with self.subTest(stored=stored):
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output, measured = self.run_main(baseline, "--corpus", str(corpus))
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()

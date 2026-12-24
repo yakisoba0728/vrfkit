@@ -482,17 +482,19 @@ def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
 
 
 def field_changed(stored: dict, current: dict, key: str) -> bool:
-    """Compare one JSON scalar exactly. Python equates True, 1 and 1.0."""
+    """Compare a scalar or score map exactly. Python equates True, 1 and 1.0."""
     if key not in stored or key not in current:
         return (key in stored) != (key in current)
     want, got = stored[key], current[key]
-    return type(want) is not type(got) or want != got
+    if type(want) is not type(got) or want != got:
+        return True
+    return isinstance(want, dict) and any(type(want[k]) is not type(got[k]) for k in want)
 
 
 def missing_sections(path: Path, stored: dict, sections) -> bool:
     """Report an incomplete comparison baseline after checking input availability."""
     missing = [key for key in sections if key not in stored]
-    if not stored or not missing:
+    if not missing or (not stored and not path.is_file()):
         return False
     console(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
     return True

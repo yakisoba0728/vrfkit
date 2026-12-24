@@ -82,7 +82,7 @@ def _inputs(baseline):
         raise ValueError(_default_error)
     else:
         replays = REPLAYS
-    return replays, document.get("metrics", {})
+    return replays, document
 
 
 def load_replays(baseline: Path) -> dict:
@@ -268,7 +268,7 @@ def merged_metrics(stored: dict, fresh: dict, only) -> dict:
 def compare(build: str, got: dict, want: dict) -> list[str]:
     drift = []
     for key in sorted(set(got) | set(want)):
-        if key not in got or key not in want or got[key] != want[key]:
+        if sc.field_changed(want, got, key):
             a = repr(got[key]) if key in got else "<absent>"
             b = repr(want[key]) if key in want else "<absent>"
             drift.append(f"{build} {key}: got {a}, baseline {b}")
@@ -287,7 +287,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        replays, stored = _inputs(args.baseline)
+        replays, document = _inputs(args.baseline)
     except ValueError as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
@@ -315,6 +315,9 @@ def main() -> int:
         console(f"\nbaseline not found: {args.baseline}\n"
                 f"create it with --update", file=sys.stderr)
         return 2
+    if not args.update and sc.missing_sections(args.baseline, document, ("metrics",)):
+        return 2
+    stored = document.get("metrics", {})
 
     print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
           f"{args.jobs}-wide")

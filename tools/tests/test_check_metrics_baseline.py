@@ -117,6 +117,15 @@ class DriftTests(unittest.TestCase):
     def test_identical_runs_do_not_drift(self):
         self.assertEqual(guard.compare("13.02", HEALTHY, HEALTHY), [])
 
+    def test_equal_numbers_with_different_json_types_drift(self):
+        for key, got, want in (("kills", 1, True), ("damage_dealt", 0.0, 0),
+                               ("team_score", {"Blue": 1}, {"Blue": True}),
+                               ("team_score", {"Blue": 1}, {"Blue": 1.0})):
+            with self.subTest(key=key, want=want):
+                drift = guard.compare("13.02", {key: got}, {key: want})
+                self.assertEqual(len(drift), 1)
+                self.assertIn(key, drift[0])
+
     def test_a_changed_value_is_named_with_both_sides(self):
         got = dict(HEALTHY, kills=150)
         drift = guard.compare("13.02", got, HEALTHY)
@@ -581,13 +590,15 @@ class MainWiringTests(TempDirTestCase):
     def test_update_pins_the_replays_of_the_baseline_it_was_given(self):
         self.stage_metrics(RAW_METRICS)
         baseline = self.root / "custom.json"
-        baseline.write_text(json.dumps({"replays": {"custom": str(self.replay)}, "metrics": {}}),
-                            encoding="utf-8")
-        code, output = self.run_custom("--baseline", str(baseline), "--update")
-        self.assertEqual(code, 0, output)
-        written = json.loads(baseline.read_text(encoding="utf-8"))
-        self.assertEqual(written["replays"], {"custom": str(self.replay)})
-        self.assertEqual(set(written["metrics"]), {"custom"})
+        replays = {"custom": str(self.replay)}
+        for document in ({"replays": replays}, {"replays": replays, "metrics": {}}):
+            with self.subTest(document=document):
+                baseline.write_text(json.dumps(document), encoding="utf-8")
+                code, output = self.run_custom("--baseline", str(baseline), "--update")
+                self.assertEqual(code, 0, output)
+                written = json.loads(baseline.read_bytes())
+                self.assertEqual(written["replays"], replays)
+                self.assertEqual(set(written["metrics"]), {"custom"})
 
     def test_a_stored_windows_label_resolves_by_separator_without_rewriting_its_key(self):
         """Resolve the pinned directory separately from the bare replay root."""
@@ -664,6 +675,26 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 2, output)
         self.assertIn("baseline not found", output)
         run.assert_not_called()
+
+    def test_missing_metrics_is_an_input_error_before_measuring(self):
+        baseline = self.root / "baseline.json"
+        for stored in ({"replays": {"custom": str(self.replay)}}, {}):
+            with self.subTest(stored=stored), mock.patch.object(
+                    guard, "run_pipeline", return_value=(copy.deepcopy(RAW_METRICS), "ok", "")) as run:
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output = self.run_custom("--baseline", str(baseline))
+                run.assert_not_called()
+                self.assertEqual(code, 2, output)
+                self.assertIn("missing metrics", output)
+                self.assertEqual(json.loads(baseline.read_bytes()), stored)
+
+    def test_explicit_empty_metrics_is_drift(self):
+        self.stage_metrics(RAW_METRICS)
+        baseline = self.root / "baseline.json"
+        baseline.write_text('{"metrics":{}}', encoding="utf-8")
+        code, output = self.run_custom("--baseline", str(baseline))
+        self.assertEqual(code, 1, output)
+        self.assertIn("absent from the baseline", output)
 
     def test_malformed_baseline_metrics_shape_is_refused_not_rewritten(self):
         self.stage_metrics(RAW_METRICS)
