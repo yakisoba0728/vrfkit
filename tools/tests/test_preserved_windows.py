@@ -207,6 +207,18 @@ class PreservedTests(TempDirTestCase):
             self.assertFalse(result["ok"])
             self.assertIn(key, result[where]["mismatches"])
 
+    def test_dictionary_and_plain_masks_select_the_same_rows(self):
+        names = [U, T, audit.CHILD, "other", None, U, audit.CHILD, None]
+        groups = [BARE, "G", BARE, BARE, BARE, "G", None, None]
+        plain = pa.record_batch([pa.array(groups), pa.array(names)],
+                                names=["group_path", "field_name"])
+        encoded = pa.record_batch(
+            [pa.array(groups).dictionary_encode(), pa.array(names).dictionary_encode()],
+            names=["group_path", "field_name"])
+        expected = [True, True, True, False, None, True, None, None]
+        self.assertEqual(audit._mask(plain).to_pylist(), expected)
+        self.assertEqual(audit._mask(encoded).to_pylist(), expected)
+
     def test_recovered_window_requires_the_same_ordinal_identity_and_bits(self):
         src = setup(self.tmp(), [arm()])
         for edit in ("ordinal", "identity", "bits", "duplicate", "no_call", "rejected"):

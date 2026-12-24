@@ -20,7 +20,7 @@ import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 import extract_recovered_rpcs as rpc
 from replication_schema import registries
-from wire_bits import ExactBits, WireError, iter_selected, text
+from wire_bits import ExactBits, WireError, iter_selected, text_mask
 
 CHILD = "_cnc_h1"
 COUNTERS = (
@@ -35,17 +35,22 @@ COUNTERS = (
 )
 
 
-def selected(export, stream):
-    def mask(batch):
-        name = text(batch, "field_name")
-        primary = pc.or_(pc.equal(name, gas.UNRESOLVED), pc.equal(name, gas.TAIL))
-        child = pc.and_(pc.equal(name, CHILD), pc.equal(text(batch, "group_path"), gas.BARE))
-        return pc.or_kleene(primary, child)
+def _mask(batch):
+    primary = text_mask(batch, "field_name",
+                        lambda name: pc.or_(pc.equal(name, gas.UNRESOLVED), pc.equal(name, gas.TAIL)))
+    child = pc.and_(text_mask(batch, "field_name", lambda name: pc.equal(name, CHILD)),
+                    text_mask(batch, "group_path", lambda group: pc.equal(group, gas.BARE)))
+    return pc.or_kleene(primary, child)
 
+
+def selected(export, stream):
     columns = gas.COLUMNS
+    probe = None
     if stream == "checkpoint_fields":
         columns = [*columns, "checkpoint_index", "checkpoint_id"]
-    return iter_selected(export / f"{stream}.parquet", columns, mask)
+        # Snapshots often have no windows. Main-stream groups are dense.
+        probe = ["group_path", "field_name"]
+    return iter_selected(export / f"{stream}.parquet", columns, _mask, probe_columns=probe)
 
 
 def paired(rows):
