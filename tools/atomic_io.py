@@ -447,6 +447,61 @@ def atomic_write_file(path: Path, write) -> None:
         raise
 
 
+@contextmanager
+def staged_pair(out: Path, other: Path, *, label="output"):
+    """Stage two files beside their destinations, rolling back a failed second replace.
+
+    Each rename is atomic on its own volume. Readers can see the intermediate
+    state between renames, and a process that is killed cannot roll back.
+    """
+    out, other = output_entry(out), output_entry(other)
+    if out.is_relative_to(other) or other.is_relative_to(out):
+        raise ValueError("paired outputs must be separate files")
+    for path in (out, other):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"output must be a regular file: {path}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    other.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(dir=out.parent) as first,
+          tempfile.TemporaryDirectory(dir=other.parent) as second):
+        staged, other_stage = Path(first) / "first", Path(second) / "second"
+        yield staged, other_stage
+        # Keep a sibling backup outside the temporary directories so even a
+        # failed rollback leaves a recoverable copy.
+        backup = Path(first).with_suffix(".previous")
+        had_output = out.exists()
+        if had_output:
+            try:
+                os.link(out, backup)
+            except OSError:
+                # FAT and some network volumes do not support hard links.
+                with out.open("rb") as source:
+                    atomic_write_file(backup, lambda dest: shutil.copyfileobj(source, dest))
+        try:
+            os.replace(staged, out)
+        except BaseException:
+            if had_output:
+                backup.unlink()
+            raise
+        try:
+            os.replace(other_stage, other)
+        except BaseException:
+            if had_output:
+                try:
+                    os.replace(backup, out)
+                except OSError:
+                    print(f"FAILED: restore the previous {label} file from {backup}", file=sys.stderr)
+                    raise
+            else:
+                out.unlink()
+            raise
+        if had_output:
+            try:
+                backup.unlink()
+            except OSError as exc:
+                print(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
+
+
 def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
                       constant="nonfinite JSON value"):
     """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""

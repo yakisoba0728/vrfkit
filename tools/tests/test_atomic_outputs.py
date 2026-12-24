@@ -22,6 +22,35 @@ import extract_spike_carrier
 class AtomicOutputTests(TempDirTestCase):
     OLD = "previous complete output\n"
 
+    def test_pair_recovers_without_hard_links_and_keeps_backup_on_restore_failure(self):
+        root = self.tmp()
+        first, second = root / "one", root / "two"
+        replace = os.replace
+        for busy in (False, True):
+            first.write_bytes(b"old")
+            second.write_bytes(b"other")
+
+            def refuse(src, dst):
+                if Path(dst) == second or (busy and Path(src).suffix == ".previous"):
+                    raise OSError("busy")
+                replace(src, dst)
+
+            with self.subTest(busy=busy), mock.patch.object(os, "link", side_effect=OSError), \
+                    mock.patch.object(os, "replace", side_effect=refuse), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as errors, \
+                    self.assertRaisesRegex(OSError, "busy"):
+                with atomic_io.staged_pair(first, second) as (left, right):
+                    left.write_bytes(b"new")
+                    right.write_bytes(b"changed")
+            self.assertEqual(second.read_bytes(), b"other")
+            if busy:
+                backup, = root.glob("*.previous")
+                self.assertIn(str(backup), errors.getvalue())
+                self.assertEqual(backup.read_bytes(), b"old")
+            else:
+                self.assertEqual(first.read_bytes(), b"old")
+                self.assertEqual(set(root.iterdir()), {first, second})
+
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
         root = self.tmp()
         saved = root / "saved"

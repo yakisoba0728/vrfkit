@@ -19,11 +19,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import re
-import shutil
 import sys
-import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -31,7 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, export_inputs, refuse_input_path
+from atomic_io import atomic_write_file, export_inputs, refuse_input_path, staged_pair
 from wire_bits import iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -299,48 +296,9 @@ def _write_table(target: Path, table: pa.Table) -> None:
 
 def _write_pair(out: Path, effects: pa.Table, track_path: Path, movements: pa.Table) -> None:
     """Finish both files before publication, even across different volumes."""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    track_path.parent.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=out.parent) as first,
-          tempfile.TemporaryDirectory(dir=track_path.parent) as second):
-        staged = Path(first) / "effects"
-        staged_tracks = Path(second) / "tracks"
+    with staged_pair(out, track_path, label="effects") as (staged, staged_tracks):
         _write_table(staged, effects)
         _write_table(staged_tracks, movements)
-        # Keep a sibling backup outside the temporary directories so even a
-        # failed rollback leaves a recoverable copy.
-        backup = Path(first).with_suffix(".previous")
-        had_output = out.exists()
-        if had_output:
-            try:
-                os.link(out, backup)
-            except OSError:
-                # FAT and some network volumes do not support hard links.
-                with out.open("rb") as source:
-                    atomic_write_file(backup, lambda dest: shutil.copyfileobj(source, dest))
-        try:
-            os.replace(staged, out)
-        except BaseException:
-            if had_output:
-                backup.unlink()
-            raise
-        try:
-            os.replace(staged_tracks, track_path)
-        except BaseException:
-            if had_output:
-                try:
-                    os.replace(backup, out)
-                except OSError:
-                    print(f"FAILED: restore the previous effects file from {backup}", file=sys.stderr)
-                    raise
-            else:
-                out.unlink()
-            raise
-        if had_output:
-            try:
-                backup.unlink()
-            except OSError as exc:
-                print(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
 
 
 def main(argv=None) -> int:
