@@ -322,6 +322,30 @@ class TestSources(unittest.TestCase):
         for x in (sample(210, "Owner", 21, value_i64=None), sample(30, "Owner", 151)):
             self.assertNotEqual(read.observe(720, x)["status"], "decoded")
 
+    def test_observe_records_and_retained_evidence_ignore_input_mutation(self):
+        pairs = inputs()[:-1] + [(602, clock(value=10.015625))]
+        read, seen = sources(pairs)
+        original, proof = dict(seen[6]), read.describe(event())
+        self.assertEqual(proof["transform_time"], 10.015625)
+        for _, row in pairs:
+            row.update(actor_net_guid=999, field_name="Owner", time_ms=0, packet_id=0, channel_index=0,
+                       group_path="mutated", raw_bits=b"", value_i64=0, value_f64=float("nan"))
+        self.assertEqual(seen[6], original)
+        self.assertEqual(read.describe(event()), proof)
+
+    def test_redacted_protected_slot_cuts_history_without_leaking_bits(self):
+        raw = b"\xde\xad\xbe\xef"
+        protected = dict(sample(30, "Owner", 150), group_path=roster.PS, handle=20,
+                         compatible_checksum=1496955607, raw_bits=raw, bit_count=8 * len(raw))
+        read, seen = sources(inputs() + [(97, protected)])
+        self.assertTrue(seen[-1]["redacted"])
+        self.assertIsNone(seen[-1]["value"])
+        self.assertIsNone(seen[-1]["raw_bits_hex"])
+        self.assertNotIn(raw.hex(), repr((seen, read.__dict__)))
+        proof = read.describe(event())
+        self.assertIsNone(proof["controller"])
+        self.assertIsNotNone(proof["origin"])
+
 
 if __name__ == "__main__":
     unittest.main()

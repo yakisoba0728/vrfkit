@@ -132,9 +132,13 @@ class Sources:
             value, status = None, str(error)
         record = dict(witness(row, i, value), status=status)
         if key == TIME:
-            self.times[a, row["time_ms"]].append(record)
+            self.times[a, row["time_ms"]].append(
+                {"physical_row_ordinal": record["physical_row_ordinal"], "packet_id": record["packet_id"],
+                 "channel_index": record["channel_index"], "value": record["value"]})
         else:
-            self.history[a, key].append(record)
+            self.history[a, key].append(
+                {"physical_row_ordinal": record["physical_row_ordinal"], "time_ms": record["time_ms"],
+                 "packet_id": record["packet_id"], "value": record["value"]})
         return record
 
     def _prior(self, actor, at, key="Owner"):
