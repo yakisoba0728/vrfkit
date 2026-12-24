@@ -1309,10 +1309,6 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
     )
 
 
-def _flat_array(column):
-    return column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
-
-
 class _FieldColumns(NamedTuple):
     """fields.parquet as one sequence per column (row iteration is slow).
 
@@ -1372,8 +1368,11 @@ def _field_name_flags(column):
     if pa.types.is_dictionary(column.type):
         flags = [classify(name) for name in column.dictionary.to_pylist()]
         flags.append(classify(None))
-        ids = pc.fill_null(pc.cast(column.indices, pa.int64()), -1).to_numpy()
-        return numpy.asarray(flags, dtype=bool)[ids].T
+        indices = column.indices
+        if indices.null_count:
+            indices = pc.fill_null(pc.cast(indices, pa.int64()), -1)
+        ids = indices.to_numpy()
+        return tuple(flag[ids] for flag in numpy.asarray(flags, dtype=bool).T)
     return numpy.asarray([classify(v) for v in column.to_pylist()], dtype=bool).reshape(-1, 4).T
 
 
@@ -1443,14 +1442,12 @@ def _typed_values(batch, intern):
     return _TypedValues(values.tolist(), count > 1, masks["value_bool"], numeric, missing)
 
 
-def _int64_chunk(column, name) -> bytes:
-    """A non-null integer column as int64 bytes; a null is a failed read, not
-    the NaN `to_numpy` would widen it to."""
+def _int64_chunk(column, name) -> memoryview:
+    """Expose contiguous int64 bytes to array.frombytes without an intermediate copy."""
     if column.null_count:
         raise ValueError(f"fields.parquet column {name!r} carries "
                          f"{column.null_count:,} nulls; the export declares it non-null")
-    return (_flat_array(pc.cast(column, pa.int64()))
-            .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
+    return memoryview(pc.cast(column, pa.int64()).to_numpy()).cast("B")
 
 
 def _load_field_columns(batches, group_index) -> _FieldColumns:
@@ -1470,11 +1467,10 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     intern = {}
     n_rows = 0
     for batch in batches:
-        table = pa.Table.from_batches([batch])
-        n_rows += table.num_rows
+        n_rows += batch.num_rows
         for name, values in ints.items():
-            values.frombytes(_int64_chunk(table.column(name), name))
-        bits = table.column("bit_count")
+            values.frombytes(_int64_chunk(batch.column(name), name))
+        bits = batch.column("bit_count")
         if bits.null_count == 0 and bit_count_nulls is None:
             bit_count.frombytes(_int64_chunk(bits, "bit_count"))
         else:
@@ -1486,22 +1482,31 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         bool_flags += typed.boolean.tobytes()
         multiple += typed.multiple.tobytes()
         names = batch.column("field_name")
+        if pa.types.is_string(names.type) or pa.types.is_large_string(names.type):
+            names = pc.dictionary_encode(names)
         lists["field_name"] += column_values(names, intern)
         unresolved, named, raw_name, bare = _field_name_flags(names)
         unresolved_flags += unresolved.tobytes()
         named_flags += named.tobytes()
         flat_numbers += (bare & typed.numeric).tobytes()
-        guids = table.column("object_net_guid").combine_chunks()
-        obj.frombytes(pc.fill_null(pc.cast(guids, pa.int64()), -1)
-                      .to_numpy(zero_copy_only=False).astype("<i8", copy=False).tobytes())
-        group_ids.frombytes(_group_path_ids(table.column("group_path"), group_index,
-                                            flags))
-        raw = table.column("raw_bits").combine_chunks()
+        guids = batch.column("object_net_guid")
+        if guids.null_count:
+            guids = pc.fill_null(pc.cast(guids, pa.int64()), -1)
+        obj.frombytes(_int64_chunk(guids, "object_net_guid"))
+        group_ids.frombytes(_group_path_ids(batch.column("group_path"), group_index, flags))
+        raw = batch.column("raw_bits")
         # A fallback blob for an untyped field, or a name that requests
         # wire evidence even beside a value.
         wanted = typed.missing | raw_name
-        lists["raw_bits"] += pc.if_else(
-            pa.array(wanted), raw, pa.scalar(None, type=raw.type)).to_pylist()
+        if wanted.all():
+            lists["raw_bits"] += raw.to_pylist()
+        elif wanted.any():
+            # Avoid visiting an Arrow null scalar for every typed row.
+            blobs = numpy.full(batch.num_rows, None, dtype=object)
+            blobs[wanted] = raw.filter(pa.array(wanted)).to_pylist()
+            lists["raw_bits"] += blobs.tolist()
+        else:
+            lists["raw_bits"] += [None] * batch.num_rows
 
     return _FieldColumns(
         n_rows=n_rows,
@@ -1571,10 +1576,10 @@ class _RowGroups:
 _PACK_LIMIT = 1 << 32
 
 
-def _packed_key(high, low, what) -> numpy.ndarray:
+def _packed_key(high, low) -> numpy.ndarray:
     """`high << 32 | low` over two non-negative arrays below 2**32: one sortable
     key for two columns. An out-of-range value would collide, so it raises."""
-    for name, values in what:
+    for name, values in (("packet_id", high), ("actor_net_guid", low)):
         if len(values) and (values.min() < 0 or values.max() >= _PACK_LIMIT):
             raise ValueError(f"fields.parquet column {name!r} leaves 0..2**32-1")
     return (high.astype(numpy.uint64) << numpy.uint64(32)) | low.astype(numpy.uint64)
@@ -1585,8 +1590,8 @@ def _group_rows(cols: _FieldColumns):
     '_ClassNetCache') groups of row indices, in one pass: the groups' first-row
     order decides how events tying on (packet_id, time_ms) are written."""
     # Counted, to compare with quality.net.unresolved_rpc_payloads_preserved.
-    unresolved = numpy.frombuffer(cols.unresolved, dtype=numpy.uint8).astype(bool)
-    rpc = numpy.frombuffer(cols.class_net_cache, dtype=numpy.uint8).astype(bool)
+    unresolved = numpy.frombuffer(cols.unresolved, dtype=bool)
+    rpc = numpy.frombuffer(cols.class_net_cache, dtype=bool)
     packet = numpy.frombuffer(cols.packet_id, dtype=numpy.int64)
     actor = numpy.frombuffer(cols.actor, dtype=numpy.int64)
     obj = numpy.frombuffer(cols.obj, dtype=numpy.int64)
@@ -1599,14 +1604,13 @@ def _group_rows(cols: _FieldColumns):
     groups = []
     for rows, with_handle in ((numpy.flatnonzero(~unresolved & ~rpc), False),
                               (numpy.flatnonzero(~unresolved & rpc), True)):
-        keys = [_packed_key(packet[rows], actor[rows],
-                            (("packet_id", packet[rows]), ("actor_net_guid", actor[rows]))),
+        keys = [_packed_key(packet[rows], actor[rows]),
                 ((obj[rows] + 1).astype(numpy.uint64) << numpy.uint64(24))
                 | group[rows].astype(numpy.uint64)]
         if with_handle:
             keys.append(handle[rows].astype(numpy.uint64))
         groups.append(_RowGroups(rows, keys))
-    return groups[0], groups[1], int(unresolved.sum())
+    return groups[0], groups[1], int(numpy.count_nonzero(unresolved))
 
 
 class _EventPlan:
@@ -2406,6 +2410,9 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
         timeline_count = server_timeline_rows_read = len(timeline)
         for batches, through in _packet_windows(source, _FIELD_COLUMNS, _FIELD_BATCH_ROWS, ordered):
             cols = _load_field_columns(batches, group_index)
+            if ordered:
+                # Release the completed slices held by the suspended window iterator.
+                batches.clear()
             prop_groups, rpc_groups, unresolved = _group_rows(cols)
             field_count += cols.n_rows
             unresolved_cnc_rows += unresolved

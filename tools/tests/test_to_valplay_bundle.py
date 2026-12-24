@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, read_parquet
+from support import TempDirTestCase, dictionary_columns, read_parquet
 import to_valplay_bundle as bundle
 
 
@@ -1713,6 +1713,24 @@ class FlatPathTallyTests(unittest.TestCase):
 class TypedColumnTallyTests(unittest.TestCase):
     """More than one typed column set is counted as `multi_typed_rows`;
     raw_bits beside one typed value is not."""
+
+    def test_selected_blobs_and_numeric_flags_across_sliced_batches(self):
+        names = ["skip", "Health", None, "RoundInfos", "Damage.Amount", "Health"]
+        columns = {
+            name: pa.array([MINIMAL_FIELD_ROWS[0].get(key or name, default)] * len(names), kind)
+            for name, (kind, key, default) in SPECS["fields"].items()
+        }
+        columns.update(field_name=pa.array(names), raw_bits=pa.array([bytes([i]) for i in range(6)]),
+                       value_i64=pa.array([1, 0, None, 4, 5, 2**61 + 1]))
+        table = pa.table(columns)
+        for sample in (table, dictionary_columns(table, "field_name", "group_path")):
+            batch = sample.to_batches()[0]
+            for parts in ([batch.slice(1)], [batch.slice(1, 1), batch.slice(2, 2), batch.slice(4)]):
+                result = bundle._load_field_columns(parts, {})
+                self.assertEqual(result.raw_bits, [None, b"\2", b"\3", None, None])
+                self.assertEqual(result.flat_number, b"\1\0\0\0\1")
+                self.assertEqual(result.typed, [0, None, 4, 5, 2**61 + 1])
+                self.assertEqual(result.field_name, names[1:])
 
     def test_group_path_validity_follows_referenced_dictionary_entries(self):
         column = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0, None], pa.int8()),
