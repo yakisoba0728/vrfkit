@@ -110,8 +110,14 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     versions = set(registry_versions(registry))
     if not versions:
         return ["supported transform registry is empty"]
+    if not isinstance(report, dict):
+        return ["build audit report is malformed"]
+    builds = report.get("builds", {})
+    if not isinstance(builds, dict):
+        problems.append("build audit expected an object for builds")
+        builds = {}
     measured = {branch.removeprefix("++Ares-Core+release-"): row
-                for branch, row in report.get("builds", {}).items()}
+                for branch, row in builds.items()}
     if set(measured) != versions:
         problems.append("build audit does not cover exactly the supported registry")
     if report.get("executable_changed") is not False:
@@ -119,17 +125,23 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     if report.get("build_errors"):
         problems.append("build audit has unresolved build-level errors")
     for version, row in measured.items():
+        if not isinstance(row, dict):
+            problems.append(f"build audit {version}: malformed build row")
+            continue
         counts = [row.get(key) for key in ("replays", "passed", "failed")]
         if (any(type(value) is not int or value < 0 for value in counts)
                 or counts[0] == 0 or counts[1] + counts[2] != counts[0]):
             problems.append(f"build audit {version}: invalid replay accounting")
             continue
         hashes = row.get("input_sha256", [])
-        if len(hashes) != counts[0] or len(set(hashes)) != counts[0]:
+        if (not isinstance(hashes, list)
+                or not all(isinstance(value, str) for value in hashes)
+                or len(hashes) != counts[0] or len(set(hashes)) != counts[0]):
             problems.append(f"build audit {version}: input hashes do not match replay count")
         work = row.get("counts", {})
-        checkpoint_counts = [work.get(key) for key in
-                             ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
+        checkpoint_counts = [
+            work.get(key) if isinstance(work, dict) else None
+            for key in ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
         if (row.get("checkpoint_evidence") != "observed"
                 or any(type(value) is not int or value <= 0 for value in checkpoint_counts)):
             problems.append(f"build audit {version}: no positive checkpoint decoding evidence")
@@ -149,12 +161,15 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
         problems.append("README: support table differs from supported registry")
     for version in sorted(versions & set(rows) & set(measured)):
         cells, actual = rows[version], measured[version]
+        if not isinstance(actual, dict) or any(
+                type(actual.get(key)) is not int for key in ("passed", "replays")):
+            continue
         expected = f"{actual['passed']}/{actual['replays']}"
         if len(cells) != 4 or cells[2] != expected:
             problems.append(f"README: {version} clean/checked must be {expected}")
         if cells[-1] != BUILD_METHOD:
             problems.append(f"README: {version} uses a different verification method")
-        if cells[1] != f"`release-{version}`":
+        if len(cells) < 2 or cells[1] != f"`release-{version}`":
             problems.append(f"README: {version} branch label differs")
     return problems
 
@@ -663,15 +678,13 @@ def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
     docs, code = checked.setdefault("docs", []), checked.setdefault("code", [])
     problems = [p for path in link_checked_docs()
                 for p in broken_markdown_anchors(path, read(path), checked=docs)]
-    r = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", "*.rs", "*.py", "*.json"],
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=120)
-    if r.returncode != 0:
+    code_rc, output = _run(["git", "-C", str(REPO), "ls-files", "--", "*.rs", "*.py", "*.json"],
+                           120, stdout_only=True)
+    if code_rc != 0:
         return problems + [
             f"could not list the sources: git ls-files exited "
-            f"{r.returncode} ({(r.stderr or '').strip()[:120]}); every code "
-            f"reference went unchecked"]
-    for name in r.stdout.splitlines():
+            f"{code_rc} ({output.strip()[:120]}); every code reference went unchecked"]
+    for name in output.splitlines():
         if name.strip():
             text = (REPO / name).read_text(encoding="utf-8", errors="replace")
             problems += broken_code_anchors(name, text, checked=code)
@@ -894,9 +907,22 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
     return problems
 
 
-def _run(cmd: list[str], timeout: int) -> tuple[int, str]:
-    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout)
+def _run(cmd: list[str], timeout: int, *, stdout_only=False) -> tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or ""
+        err = exc.stderr or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        return 124, f"{cmd[0]} timed out after {timeout}s\n{out}{err}"
+    except OSError as exc:
+        return 127, f"could not run {cmd[0]}: {exc}"
+    if stdout_only and r.returncode == 0:
+        return 0, r.stdout or ""
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 

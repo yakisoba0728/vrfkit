@@ -7,7 +7,7 @@ import re
 import textwrap
 import unittest
 from unittest.mock import patch
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 
 from support import run_cli
 import check_docs as guard
@@ -197,6 +197,12 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all("read no" in p for p in problems), problems)
 
+    def test_source_listing_failure_cannot_pass_the_anchor_check(self):
+        for error in (OSError("git missing"), TimeoutExpired(["git"], 120, stderr=b"stalled")):
+            with self.subTest(error=error), patch.object(guard, "link_checked_docs", return_value=[]), \
+                    patch.object(guard.subprocess, "run", side_effect=error):
+                self.assertIn("went unchecked", " ".join(guard.anchor_problems()))
+
     def test_an_unlistable_source_tree_is_reported_not_passed(self):
         import subprocess as sp
         real = guard.subprocess.run
@@ -317,6 +323,18 @@ class SuiteMeasurementTests(unittest.TestCase):
 
     def test_unrelated_passing_text_is_not_a_rust_suite_summary(self):
         self.assertTrue(self.measure(rust="an example says 999 passed\n")[0][2])
+
+    def test_subprocess_error_or_timeout_fails_the_check_with_its_diagnostic(self):
+        cases = (
+            (TimeoutExpired(["cargo"], 1, output=b"partial output"), "partial output"),
+            (OSError("cargo missing"), "cargo missing"),
+        )
+        for error, diagnostic in cases:
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(guard.subprocess, "run", side_effect=error):
+                result = guard.measure_tests(self.MODULES)
+                self.assertTrue(result[2], result)
+                self.assertIn(diagnostic, " ".join(result[2]))
 
 
 class TestCountTests(unittest.TestCase):

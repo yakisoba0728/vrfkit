@@ -73,6 +73,26 @@ class BuildVerificationDocsTests(unittest.TestCase):
         report["build_errors"] = ["checkpoint work absent"]
         self.assertTrue(self.check(report=report))
 
+    def test_a_one_cell_supported_build_row_is_reported_not_an_index_error(self):
+        problems = self.check(readme="| 11.06 |")
+        self.assertTrue(problems)
+        self.assertTrue(any("11.06" in p for p in problems), problems)
+
+    def test_a_malformed_audit_row_is_reported_not_a_crash(self):
+        for row in (
+            None,
+            {"replays": 3, "failed": 1},
+            {"replays": 3, "passed": 2, "failed": 1, "counts": None},
+            {"replays": 3, "passed": 2, "failed": 1, "input_sha256": None},
+        ):
+            with self.subTest(row=row):
+                report = {"executable_changed": False,
+                          "builds": {"++Ares-Core+release-11.06": row}}
+                problems = self.check(report=report)
+                self.assertTrue(problems)
+        self.assertTrue(self.check(report={"executable_changed": False, "builds": []}))
+        self.assertTrue(self.check(report=[]))
+
 
 class TransformEvidenceTests(unittest.TestCase):
     """docs/BUILD_VERIFICATION.md's arithmetic-evidence paragraph against the
