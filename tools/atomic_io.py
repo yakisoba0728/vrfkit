@@ -423,10 +423,10 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
     `write(stage)` fills and whose receipt it returns. The receipt gains the
     export `inputs`' hashes before and after; the stage is renamed into place
     only if they are equal, and removed otherwise."""
-    export_dir, out_dir = export_dir.resolve(), out_dir.resolve()
+    export_dir, out_dir = export_dir.resolve(), output_entry(out_dir)
     if out_dir == export_dir or out_dir.is_relative_to(export_dir):
         raise ValueError("output must be outside the source export")
-    if out_dir.exists():
+    if os.path.lexists(out_dir):
         raise ValueError("output directory already exists")
     before = {name: sha256_file(export_dir / name) for name in inputs}
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -439,6 +439,10 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
         receipt.update(input_sha256_before=before, input_sha256_after=after)
         document = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False)
         (stage / "receipt.json").write_text(document + "\n", encoding="utf-8", newline="\n")
+        # POSIX rename would silently replace an empty directory created
+        # during the scan. Check again as close to publication as possible.
+        if os.path.lexists(out_dir):
+            raise ValueError("output directory already exists")
         os.rename(stage, out_dir)
         return receipt
     finally:

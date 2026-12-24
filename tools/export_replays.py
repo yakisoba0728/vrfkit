@@ -79,6 +79,8 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
             raise ValueError("replay or executable changed during export")
         data = dict(inputs=receipt, tables=table_hashes(directory, checkpoints))
         atomic_write_json(stage / "receipt.json", data, indent=2, ensure_ascii=True)
+        if os.path.lexists(target):
+            raise ValueError("output appeared during export")
         stage.rename(target)
     return "exported"
 

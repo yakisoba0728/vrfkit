@@ -402,6 +402,35 @@ class ReportTests(TempDirTestCase):
                                     prefix=".test-")
         self.assertEqual(list(root.iterdir()), [source])
 
+    def test_writer_creating_an_empty_output_directory_is_refused(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        out = root / "out"
+
+        def write(_):
+            out.mkdir()
+            return {}
+
+        with self.assertRaisesRegex(ValueError, "^output directory already exists$"):
+            atomic_io.staged_output(source, out, (), write, prefix=".test-")
+        self.assertEqual(list(out.iterdir()), [])
+        self.assertEqual(set(root.iterdir()), {source, out})
+
+    def test_report_does_not_follow_a_dangling_destination_link(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+        out = root / "out"
+        try:
+            out.symlink_to(root / "absent", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            atomic_io.staged_output(source, out, (), lambda _: {}, prefix=".test-")
+        self.assertTrue(out.is_symlink())
+        self.assertFalse((root / "absent").exists())
+
     def test_input_iterator_is_checked_again_after_writing(self):
         root = self.tmp()
         source = root / "source"

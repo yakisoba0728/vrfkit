@@ -271,6 +271,22 @@ class ExportOneTests(TempDirTestCase):
                 self.export(checkpoints=True)
         self.assertTrue(all(not p.name.startswith(".working-") for p in self.out.iterdir()))
 
+    def test_an_empty_target_created_during_export_is_refused_and_left_untouched(self):
+        digest = sha256_file(self.source)
+        target = self.out / f"{digest}-{self.binary[:16]}-main"
+
+        def child(command, cancel):
+            result = self.child(command, cancel)
+            target.mkdir()
+            return result
+
+        with mock.patch.object(batch, "run_child", side_effect=child), \
+                self.assertRaisesRegex(ValueError, "output appeared during export"):
+            self.export()
+        self.assertTrue(target.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue(all(not p.name.startswith(".working-") for p in self.out.iterdir()))
+
     def test_an_existing_directory_without_a_receipt_or_a_symlink_is_not_trusted(self):
         digest = sha256_file(self.source)
         target = self.out / f"{digest}-{self.binary[:16]}-main"
