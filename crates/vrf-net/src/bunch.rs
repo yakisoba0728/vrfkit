@@ -135,6 +135,14 @@ impl PartialBunchAccumulator {
         self.fragments.len()
     }
 
+    /// An overlapping initial can replace a discarded assembly with a new
+    /// one. Check what the accumulator kept after all admission checks.
+    pub(crate) fn is_pending(&self, ch_index: u32) -> bool {
+        self.fragments
+            .get(&ch_index)
+            .is_some_and(|s| !s.is_complete)
+    }
+
     /// Raw bits retained across all active assemblies.
     #[must_use]
     pub fn total_buffered_bits(&self) -> usize {

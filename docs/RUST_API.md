@@ -237,6 +237,10 @@ Inspect the separate evidence:
   `diagnostics_dropped` counts every omitted event. `NetStats::absorb`
   applies both limits across passes. Packet and bunch indices remain local
   to the originating pass, so keep each checkpoint's summary for identity.
+  A rejected or unfinished partial open retires the actor it would have
+  displaced and increments `failed_reopens_while_open` if that actor is still
+  live. A later successful open on the same channel survives the discard.
+  The reader preserves the rejected payload and emits no synthetic close.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up

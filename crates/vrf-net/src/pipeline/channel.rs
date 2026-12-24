@@ -146,6 +146,7 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
     let actor = OpenActor {
         actor_net_guid,
         archetype_net_guid: state.archetype_net_guid,
+        pending_reopen: false,
     };
     if slot.actor.replace(actor).is_some() {
         stats.channel_reopens_while_open += 1;

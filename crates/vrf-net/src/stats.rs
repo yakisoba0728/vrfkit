@@ -177,7 +177,8 @@ net_stats! {
     /// Open bunches that failed to complete on a channel holding a live actor,
     /// which is retired (no close fabricated) so later bunches are not framed
     /// under its schema. For a clean package-map-export failure this alone
-    /// names the lost open. Opens carried by partial fragments are not covered.
+    /// names the lost open. A rejected or unfinished partial open retires
+    /// only the actor that was live when its initial fragment arrived.
     failed_reopens_while_open,
     /// Bunches that reached framing with payload left and no open actor on
     /// their channel, dropped whole. Never framed, so they count as bunches
