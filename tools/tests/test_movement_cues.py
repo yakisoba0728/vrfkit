@@ -131,6 +131,20 @@ class MovementCueTests(unittest.TestCase):
             damaged = r | {"compatible_checksum": 99}
             self.assertEqual(self.select([damaged]), [(label, [(0, damaged)])])
 
+    def test_dictionary_columns_match_plain_strings(self):
+        write = field_row(f.write())
+        shot, slide = fx.cue(True), fx.cue()
+        fields = [write, *shot, *slide, *shot, write | {"field_name": None, "raw_bits": None}]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            table = pa.Table.from_pylist(fields, schema=FIELD_SCHEMA)
+            pq.write_table(support.dictionary_columns(table, "group_path", "field_name"),
+                           p / "fields.parquet", row_group_size=3)
+            for reg in (fx.REG, {}):
+                with self.subTest(registry=bool(reg)):
+                    self.assertEqual(list(cues.selected(p, reg)), self.select(fields, reg))
+        self.assertEqual([k for k, _ in self.select(fields)], ["writes", "writes", "cues", "cues", "cues"])
+
     def test_gap_and_wire_or_overlay_disagreement_are_visible(self):
         shot = fx.cue(True)
         for row in (shot[0] | {"value_i64": 0}, shot[0] | {"raw_bits": packed(139), "value_i64": 145}):
