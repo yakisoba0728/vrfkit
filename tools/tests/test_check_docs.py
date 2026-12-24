@@ -89,6 +89,29 @@ class LinkTests(unittest.TestCase):
         text = "a\n```\nb\n```\nc\n"
         self.assertEqual(guard.blank_fenced_lines(text).split("\n"), ["a", "", "", "", "c"])
 
+    def test_links_in_single_and_multi_backtick_code_spans_are_ignored(self):
+        for sample in ("`[x](no_such_file.md)`",
+                       "``[x](no_such_file.md)``",
+                       "`` `[x](no_such_file.md)` ``"):
+            with self.subTest(sample=sample):
+                self.assertEqual(guard.check_links(guard.USAGE, sample), [])
+        text = "`a``b` [x](../README.md)"
+        self.assertEqual(guard.check_links(guard.USAGE, text), [])
+
+    def test_link_titles_angle_brackets_and_percent_encoded_paths_resolve(self):
+        for link in ('[a](../README.md "title")',
+                     "[a](../README.md 'title')",
+                     "[a](<../README.md>)",
+                     '[a](<../README.md> "title")',
+                     "[a](../README%2Emd)"):
+            with self.subTest(link=link):
+                self.assertEqual(guard.check_links(guard.USAGE, link), [])
+        broken = '[a](no_such_file.md "title") [b](<no_such file.md>)'
+        problems = guard.check_links(guard.USAGE, broken)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("no_such_file.md" in p for p in problems))
+        self.assertTrue(any("no_such file.md" in p for p in problems))
+
     def test_the_changelog_and_the_pr_template_are_link_checked_but_not_count_checked(self):
         checked = {path.relative_to(guard.REPO).as_posix() for path in guard.link_checked_docs()}
         self.assertLessEqual({"CHANGELOG.md", ".github/PULL_REQUEST_TEMPLATE.md"}, checked)
@@ -160,6 +183,26 @@ class AnchorTests(unittest.TestCase):
             with self.subTest(link=link):
                 self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, link, lookup), [])
 
+    def test_link_titles_angle_brackets_and_percent_encoded_paths_in_anchors(self):
+        lookup = self.lookup("## Name interning\n")
+        for link in ('[a](TARGET.md#name-interning "Title")',
+                     "[a](<TARGET.md#name-interning>)",
+                     "[a](TARGET%2Emd#name-interning)",
+                     "[a](<TARGET.md#%6eame-interning>)"):
+            with self.subTest(link=link):
+                self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, link, lookup), [])
+        bad = '[a](<TARGET.md#name-intern>) [b](TARGET%2Emd#name-intern "T")'
+        problems = guard.broken_markdown_anchors(self.SOURCE, bad, lookup)
+        self.assertEqual(len(problems), 2, problems)
+
+    def test_links_in_inline_code_spans_are_not_anchor_links(self):
+        lookup = self.lookup("## Only\n")
+        text = "`[a](TARGET.md#missing)` ``[b](TARGET.md#missing)``"
+        checked = []
+        self.assertEqual(
+            guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
+        self.assertEqual(checked, [])
+
     def test_links_in_fenced_code_and_line_anchors_are_not_heading_links(self):
         lookup = self.lookup("## Only\n")
         text = ("```\n[a](TARGET.md#nothing)\n```\n"
@@ -214,6 +257,68 @@ class AnchorTests(unittest.TestCase):
 
         with patch.object(guard.subprocess, "run", side_effect=failing):
             problems = guard.anchor_problems()
+        self.assertTrue(any("went unchecked" in p for p in problems), problems)
+
+
+class AnchorProblemTests(unittest.TestCase):
+    """anchor_problems reads git's tracked-source list and every listed file."""
+
+    def scan(self, files, listing="", run=None):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "docs").mkdir()
+            (root / "docs" / "TARGET.md").write_text("## Name interning\n", encoding="utf-8")
+            source_doc = root / "docs" / "SOURCE.md"
+            source_doc.write_text("[a](TARGET.md#name-interning)\n", encoding="utf-8")
+            for name, content in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, bytes):
+                    path.write_bytes(content)
+                else:
+                    path.write_text(content, encoding="utf-8")
+            if run is None:
+                def run(cmd, *a, **kw):
+                    return CompletedProcess(cmd, 0, stdout=listing, stderr="")
+            with patch.object(guard, "REPO", root), \
+                    patch.object(guard, "link_checked_docs", return_value=[source_doc]), \
+                    patch.object(guard.subprocess, "run", side_effect=run):
+                return guard.anchor_problems()
+
+    def test_unicode_tracked_path_is_scanned_without_git_quoting(self):
+        source = "src/\uac00\ub098.py"
+
+        def run(cmd, *args, **kwargs):
+            self.assertIn("-z", cmd)
+            return CompletedProcess(cmd, 0, stdout=source + "\0", stderr="")
+
+        problems = self.scan({source: "# docs/TARGET" ".md#name-intern\n"}, run=run)
+        self.assertTrue(any("#name-intern" in p for p in problems), problems)
+
+    def test_a_missing_tracked_source_is_reported_not_crashing(self):
+        problems = self.scan(
+            {"ok.py": "# docs/TARGET" ".md#name-interning\n"},
+            "gone.py\0ok.py\0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("gone.py", problems[0])
+        self.assertIn("could not read", problems[0])
+
+    def test_an_undecodable_tracked_source_is_reported(self):
+        problems = self.scan(
+            {"ok.py": "# docs/TARGET" ".md#name-interning\n",
+             "bad.py": b"# \xff\n"},
+            "ok.py\0bad.py\0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("bad.py", problems[0])
+        self.assertIn("could not read", problems[0])
+
+    def test_an_unexpected_subprocess_failure_is_reported(self):
+        import subprocess
+        def run(cmd, *a, **kw):
+            raise subprocess.SubprocessError("broken pipe")
+        problems = self.scan({}, run=run)
         self.assertTrue(any("went unchecked" in p for p in problems), problems)
 
 

@@ -82,7 +82,10 @@ BUILD_AUDIT = REPO / "tools/fixtures/build_verification.json"
 BUILD_METHOD = "Validation + checkpoints + typed/raw"
 TRANSFORM_VECTORS = REPO / "crates/vrf-transform/tests/data"
 
-LINK_RE = re.compile(r"\[`?([^\]]+?)`?\]\(([^)]+)\)")
+LINK_RE = re.compile(
+    r"!?\[([^\]]*)\]\(\s*(?:<([^>\n]*)>|((?:[^\s()]|\([^\s()]*\))+))"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)"
+)
 SCRIPT_RE = re.compile(r"`?([a-z_][a-z0-9_]*\.py)`?")
 
 
@@ -291,18 +294,26 @@ def check_crates(usage: str) -> list[str]:
             for c in sorted(crates) if f"`{c}`" not in usage]
 
 
+def link_targets(line: str) -> list[str]:
+    """Local and external destinations on one line outside inline code."""
+    if "](" not in line:
+        return []
+    return [angle or bare for _, angle, bare in LINK_RE.findall(CODE_SPAN_RE.sub(" ", line))]
+
+
 def check_links(path: Path, text: str) -> list[str]:
-    """Relative links of one doc that do not resolve. Fenced code blocks are
-    blanked first (as `broken_markdown_anchors` skips them): a `[x](y)` in a
-    sample is not a link."""
-    visible = blank_fenced_lines(text)
+    """Relative links of one doc that do not resolve. Fenced code blocks and
+    inline code spans are blanked first (as `broken_markdown_anchors` skips
+    them): a `[x](y)` in a sample is not a link. Titles and angle brackets are
+    stripped and percent-escapes decoded before checking the file."""
     problems = []
-    for _label, target in LINK_RE.findall(visible):
-        if target.startswith(("http://", "https://", "#", "mailto:")):
-            continue
-        target = target.split("#", 1)[0]
-        if target and not (path.parent / target).exists():
-            problems.append(f"{path.name}: link -> {target} does not resolve")
+    for _, line in unfenced_lines(text):
+        for target in link_targets(line):
+            if target.startswith(("http://", "https://", "#", "mailto:")):
+                continue
+            target = target.split("#", 1)[0]
+            if target and not (path.parent / unquote(target)).exists():
+                problems.append(f"{path.name}: link -> {target} does not resolve")
     return problems
 
 
@@ -544,7 +555,7 @@ def check_release_version(docs: dict[str, str], version: str) -> list[str]:
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
-CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
+CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 INLINE_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 #: A source or fixture naming a doc, with or without a heading. A slug never
 #: holds a dot, so a sentence-ending `.` is not read as part of it.
@@ -630,12 +641,11 @@ def broken_markdown_anchors(path: Path, text: str, lookup=anchors_of,
     line link) is GitHub's, not a heading."""
     problems = []
     for i, line in unfenced_lines(text):
-        for _label, target in LINK_RE.findall(line):
-            target = target.strip().split()[0] if target.strip() else ""
+        for target in link_targets(line):
             if target.startswith(("http://", "https://", "mailto:")) or "#" not in target:
                 continue
             file_part, fragment = target.split("#", 1)
-            dest = (path.parent / file_part).resolve() if file_part else path
+            dest = (path.parent / unquote(file_part)).resolve() if file_part else path
             if not fragment or dest.suffix.lower() != ".md":
                 continue
             anchors = lookup(dest)
@@ -672,22 +682,35 @@ def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
     """Every broken anchor in the link-checked docs, and every missing doc or
     heading the tracked Rust, Python and JSON files cite. `checked["docs"]`
     and `checked["code"]` receive every reference read, so a run that read
-    none can say so. A source list that cannot be read is reported, not
+    none can say so. A source list that cannot be read, a listed file that
+    cannot be read or decoded, or a failed listing command is reported, not
     treated as an empty one."""
     checked = {} if checked is None else checked
     docs, code = checked.setdefault("docs", []), checked.setdefault("code", [])
     problems = [p for path in link_checked_docs()
                 for p in broken_markdown_anchors(path, read(path), checked=docs)]
-    code_rc, output = _run(["git", "-C", str(REPO), "ls-files", "--", "*.rs", "*.py", "*.json"],
-                           120, stdout_only=True)
+    try:
+        code_rc, output = _run(
+            ["git", "-C", str(REPO), "ls-files", "-z",
+             "--", "*.rs", "*.py", "*.json"],
+            120, stdout_only=True)
+    except subprocess.SubprocessError as exc:
+        code_rc, output = 127, f"could not run git ls-files: {exc}"
     if code_rc != 0:
         return problems + [
             f"could not list the sources: git ls-files exited "
             f"{code_rc} ({output.strip()[:120]}); every code reference went unchecked"]
-    for name in output.splitlines():
-        if name.strip():
-            text = (REPO / name).read_text(encoding="utf-8", errors="replace")
-            problems += broken_code_anchors(name, text, checked=code)
+    # -z preserves spaces, newlines and non-ASCII names without Git quoting.
+    for name in output.split("\0"):
+        if not name:
+            continue
+        try:
+            text = (REPO / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(f"{name}: could not read tracked source ({exc}); "
+                            f"its references to docs went unchecked")
+            continue
+        problems += broken_code_anchors(name, text, checked=code)
     # A scan that read nothing would otherwise pass.
     problems += [f"anchor check read no {what}" for what, found in
                  (("doc links", docs), ("code references to docs", code)) if not found]
