@@ -152,27 +152,33 @@ class TempDirTestCase(unittest.TestCase):
                 self.assertTrue(readers)
                 self.assertTrue(all(reader.closed for reader in readers))
 
-    def assert_fields_passes_and_fallback(self, extract, source, passes, fallback):
-        """Check scan counts and identical output when only one buffer byte is available."""
+    def counted_field_scans(self, extract, source, out):
+        """Count main and checkpoint fields readers and verify both were closed."""
+        with retained_parquet_readers() as readers:
+            receipt = extract(source, out)
+            self.assertTrue(readers and all(reader.closed for reader in readers))
+            names = [Path(reader.test_path).name for reader in readers]
+        return receipt, names.count("fields.parquet"), names.count("checkpoint_fields.parquet")
+
+    def assert_fields_passes_and_fallback(self, extract, source, passes, fallback, *,
+                                          limit="extract_input_actions.PENDING_LIMIT"):
+        """Compare normal and one-byte budgets. Give count pairs to check both streams."""
+        def run(out, expected):
+            receipt, main, checkpoint = self.counted_field_scans(extract, source, out)
+            self.assertEqual((main, checkpoint) if isinstance(expected, tuple) else main, expected)
+            return receipt
 
         def report(path):
-            return {file.relative_to(path).as_posix(): file.read_bytes()
-                    for file in sorted(path.rglob("*")) if file.is_file()}
-
-        def run(out):
-            with retained_parquet_readers() as readers:
-                extract(source, out)
-                self.assertTrue(readers)
-                self.assertTrue(all(reader.closed for reader in readers))
-                return sum(Path(reader.test_path).name == "fields.parquet" for reader in readers)
+            return {file.relative_to(path): file.read_bytes() for file in path.rglob("*") if file.is_file()}
 
         rewrite_parquet(source / "fields.parquet", "field_name", "group_path", row_group_size=3)
         root = self.tmp()
         normal, capped = root / "normal", root / "capped"
-        self.assertEqual(run(normal), passes)
-        with mock.patch("extract_input_actions.PENDING_LIMIT", 1):
-            self.assertEqual(run(capped), fallback)
+        receipt = run(normal, passes)
+        with mock.patch(limit, 1):
+            run(capped, fallback)
         self.assertEqual(report(normal), report(capped))
+        return receipt, normal
 
     @contextlib.contextmanager
     def assert_failed_write_closes_readers(self, module, filename, *, when=None):

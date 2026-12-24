@@ -22,7 +22,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest
-from wire_bits import iter_selected, text_mask
+from wire_bits import PendingTuples, iter_selected, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -72,14 +72,21 @@ class PlayerBodies:
     counts: dict
 
 
+def _mask(batch):
+    return text_mask(batch, "field_name", pc.equal, "SpawnedCharacter")
+
+
+def _spawned_pending(limit_bytes):
+    """The standalone SpawnedCharacter selection, for a wider shared scan."""
+    return PendingTuples(_mask, _COLUMNS, limit_bytes=limit_bytes)
+
+
 def spawned_character_rows(fields_path: Path) -> list[dict]:
     """Every `SpawnedCharacter` row of a main `fields.parquet`, any group."""
     # Streamed in batches: a filtered table read decodes whole row groups of
     # every column (146 MB for the 10 rows a 61 MB replay has).
     return [row for _, row in iter_selected(
-        fields_path, _COLUMNS,
-        lambda batch: text_mask(batch, "field_name", pc.equal, "SpawnedCharacter"),
-        probe_columns=["field_name"])]
+        fields_path, _COLUMNS, _mask, probe_columns=["field_name"])]
 
 
 def manifest_players(manifest: dict) -> list[dict]:

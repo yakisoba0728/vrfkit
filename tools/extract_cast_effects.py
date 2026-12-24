@@ -27,6 +27,7 @@ from replication_schema import main_declarations
 from wire_bits import WireError, iter_selected, read_parquet, text
 
 INPUTS = (*gas.INPUTS, "events.parquet")
+PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
 COUNTERS = ("main_updates", "candidate_updates", "contexts", "linked_contexts", "linked_updates",
             "casts", "casts_with_contexts", "map_points", "linked_map_points",
             "linked_contexts_with_map_points", "word_agrees", "word_differs", "order_or_word_unknown",
@@ -40,7 +41,7 @@ BAD_STATS = ("array windows that did not parse", "EffectLocations windows that d
              "elements without an identity", "player ids not in the manifest")
 
 
-def checked_statistics(export, declared, build):
+def checked_statistics(export, declared, build, *, collect=()):
     if stats.GROUP in declared:
         actual = {h: (re.sub(r"_\d+_[0-9A-F]{32}$", "", name), checksum)
                   for h, (name, checksum) in declared[stats.GROUP].items()}
@@ -50,7 +51,7 @@ def checked_statistics(export, declared, build):
         if actual != partial | TARGET_SIGNATURE and not (
                 build == "++Ares-Core+release-13.01" and actual in (stats.CAST_SIGNATURE, partial)):
             raise WireError("cast_declaration")
-    result = stats.build(export)
+    result = stats._build(export, collect=collect)
     if result["casts"] and stats.GROUP not in declared:
         raise WireError("cast_missing_declaration")
     if any(result["counts"][key] for key in BAD_STATS):
@@ -209,11 +210,16 @@ def write(export, stage):
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     declared = main_declarations(manifest)
-    result = checked_statistics(export, declared, build)
-    clicks = maps.build(export, recover_unresolved=True, include_ordinals=True)
+    # Share the stats scan but consume results in the original order, so
+    # failures in later reports cannot hide an invalid stats declaration.
+    cap = max(1, PENDING_LIMIT // 3)
+    targeting = maps._cast_pending(cap)
+    effects = gas._cast_pending(cap)
+    result = checked_statistics(export, declared, build, collect=(*targeting, effects))
+    clicks = maps._build(export, recover_unresolved=True, include_ordinals=True, pending=targeting)
     if clicks["counts"]["vector rows where typed and raw disagree"]:
         raise WireError("map_source_disagreement")
-    upstream = gas.extract(export, stage / "effects")
+    upstream = gas._extract(export, stage / "effects", effects)
     index = CastIndex(result["casts"])
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     groups = context_groups(stage / "effects", counts)

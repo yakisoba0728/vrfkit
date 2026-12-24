@@ -322,6 +322,10 @@ def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> Non
 
 
 def build(export: Path) -> dict:
+    return _build(export)
+
+
+def _build(export: Path, *, collect=()) -> dict:
     manifest = load_manifest(export)
     handles = _handles(export, manifest)  # None when the build has no component
     subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
@@ -341,7 +345,7 @@ def build(export: Path) -> dict:
         if key is not None:
             _snapshot(key[0], states[key[0]], seen, counts)
 
-    for _, row in iter_selected(export / "fields.parquet", columns, mask):
+    for _, row in iter_selected(export / "fields.parquet", columns, mask, collect=collect):
         if handles is None:
             raise ValueError("the export has AbilityCastsThisRound rows but declares no "
                              "Comp_AbilityStatisticsReplicator_C group")
