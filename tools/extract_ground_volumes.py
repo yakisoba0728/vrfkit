@@ -34,7 +34,8 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
+from export_scan import declaration_groups
 from wire_bits import (Bits, InputError, WireError, checkpoint_groups, fastarray_header,
                        iter_selected, load_net_guids, read_parquet, text_mask)
 
@@ -323,10 +324,11 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
         if seen != identity:
             conflicts.append((group, handle))
 
-    for group in manifest.get("net_field_export_groups", []):
-        if group.get("path") in declared:
-            for field in group["fields"]:
-                add(group["path"], field["handle"], (field["name"], int(field["compatible_checksum"])))
+    if "net_field_export_groups" in manifest:
+        for path, fields in declaration_groups(manifest):
+            if path in declared:
+                for field in fields:
+                    add(path, field["handle"], (field["name"], int(field["compatible_checksum"])))
     slots = set()
     try:
         groups, invalid = checkpoint_groups(export_dir, declared.__contains__, slots=True,
@@ -446,7 +448,7 @@ def extract(export_dir: Path, out_dir: Path) -> dict:
 
 def write(export_dir: Path, stage: Path) -> dict:
     """Write items and windows into `stage`; return the receipt."""
-    manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export_dir)
     build = manifest["replay_build"]
     schema = load_schema(export_dir, manifest)
     owners, objects = owner_classes(export_dir), load_net_guids(export_dir, "path", "outer_net_guid")
@@ -502,8 +504,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"ground-volumes: {error}", file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
+        console(f"ground-volumes: {error}", file=sys.stderr)
         return 1
     print(json.dumps(receipt["counts"], sort_keys=True))
     if receipt["rejection_reasons"]:

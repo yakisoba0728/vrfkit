@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
-from support import TempDirTestCase, read_parquet, run_cli, write_rows
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli, write_rows
 import check_preserved_windows as audit
 from test_gameplay_effects import GROUP, body, generate, native, row, tail
 from test_extract_ground_volumes import manifest_groups, window_row
@@ -205,6 +205,38 @@ class PreservedTests(TempDirTestCase):
             result = audit.check(src)
             self.assertFalse(result["ok"])
             self.assertIn(key, result[where]["mismatches"])
+
+    def test_malformed_manifest_fails_cleanly_without_leaking_paths(self):
+        root = self.tmp() / "synthetic-private-replay"
+        root.mkdir()
+        src = setup(root, [])
+        path = src / "manifest.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cases = (
+            *malformed_manifests(data),
+            ("quality list", json.dumps({**data, "quality": []})),
+            ("quality owner list", json.dumps({**data, "quality": {**data["quality"], "net": []}})),
+            ("quality checkpoints list",
+             json.dumps({**data, "quality": {**data["quality"], "checkpoints": []}})),
+        )
+        for label, text in cases:
+            with self.subTest(label=label):
+                path.write_text(text, encoding="utf-8", newline="\n")
+                code, stdout, stderr = run_cli(audit.main, "--export-dir", src)
+                self.assertEqual(code, 1, stdout + stderr)
+                self.assertIn("preserved-windows:", stderr)
+                self.assertNotIn("Traceback", stdout + stderr)
+                self.assertNotIn("synthetic-private-replay", stdout + stderr)
+                self.assertEqual(stdout, "")
+
+        minimal = {k: data[k] for k in ("replay_build", "quality", "net_field_export_groups")}
+        minimal["net_field_export_groups"] = [
+            {"path": g["path"], "fields": g["fields"]} for g in data["net_field_export_groups"]]
+        path.write_text(json.dumps(minimal), encoding="utf-8", newline="\n")
+        code, stdout, stderr = run_cli(audit.main, "--export-dir", src)
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertTrue(json.loads(stdout)["ok"])
+        self.assertEqual(stderr, "")
 
     def test_dictionary_and_plain_masks_select_the_same_rows(self):
         names = [U, T, audit.CHILD, "other", None, U, audit.CHILD, None]

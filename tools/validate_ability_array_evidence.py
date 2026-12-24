@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import json
 import math
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import console, load_manifest
+from export_scan import declaration_groups
 from validate_type_evidence import Bits, fname
 from wire_bits import iter_selected, text_mask
 
@@ -140,12 +141,7 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
 
 
 def check_declarations(export: Path, rows: Counter) -> None:
-    groups = {
-        group["path"]: group["fields"]
-        for group in json.loads((export / "manifest.json").read_text(encoding="utf-8"))[
-            "net_field_export_groups"
-        ]
-    }
+    groups = dict(declaration_groups(load_manifest(export)))
     for route, (label, group, wanted) in DECLARATIONS.items():
         if not rows[route]:
             continue
@@ -245,7 +241,7 @@ def main(argv=None) -> int:
                     typed[key[1]] += len(expected_children)
             except ValueError as exc:
                 failed = True
-                print(f"{export}: {key[1]} {row['bit_count']} bits: {exc}")
+                console(f"{export}: {key[1]} {row['bit_count']} bits: {exc}")
                 pending[key[1]].clear()
                 continue
             pending[key[1]].clear()
@@ -254,14 +250,15 @@ def main(argv=None) -> int:
             members.update({(key[1], handle, width): count for (handle, width), count in observed.items()})
         if args.compare_typed and any(pending.values()):
             failed = True
-            print(f"{export}: orphan children: { {name: len(children) for name, children in pending.items()} }")
+            console(f"{export}: orphan children: { {name: len(children) for name, children in pending.items()} }")
         try:
             check_declarations(export, rows)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, OSError, TypeError, ValueError) as exc:
             failed = True
-            print(f"{export}: declaration mismatch: {exc}")
+            console(f"{export}: declaration mismatch: {exc}")
         total_rows.update(rows)
-        print(f"{export}: rows={dict(rows)} elements={dict(elements)} typed_children={dict(typed)} members={dict(members)}")
+        console(f"{export}: rows={dict(rows)} elements={dict(elements)} "
+                f"typed_children={dict(typed)} members={dict(members)}")
     if args.require_routes and any(total_rows[key[1]] == 0 for key in ROUTES):
         failed = True
         print(f"missing observed route: {dict(total_rows)}")

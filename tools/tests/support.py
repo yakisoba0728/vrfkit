@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,16 @@ from unittest import mock
 TOOLS = Path(__file__).resolve().parents[1]
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+
+
+def malformed_manifests(valid):
+    """Invalid JSON documents with otherwise valid export metadata."""
+    yield "non-object", "[]"
+    yield "syntax", "{not json"
+    suffix = json.dumps(valid)[1:]
+    for key, value in (("duplicate", '1, "extra": 2'), ("NaN", "NaN"), ("infinite", "Infinity"),
+                       ("overflow", "1e309"), ("depth", "[" * 10000 + "]" * 10000)):
+        yield key, '{"extra": ' + value + (", " if valid else "") + suffix
 
 
 class TempDirTestCase(unittest.TestCase):

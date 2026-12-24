@@ -5,7 +5,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, malformed_manifests, run_cli
 from wire_fixtures import FIELD_SCHEMA, BitWriter, field_row
 import check_rep_movement_levels as levels
 
@@ -55,6 +55,11 @@ def write_export(root, opens, rows):
     return root
 
 
+def write_tiny(root):
+    return write_export(root, [(100, 1, 10, UNTYPED, (1000, -2000, 300))],
+                        [(100, 1, 10, UNTYPED, movement((1000, -2000, 300)))])
+
+
 class LevelTests(TempDirTestCase):
     def run_tool(self, opens, rows, *flags):
         code, out, err = run_cli(levels.main, write_export(self.tmp() / "e", opens, rows),
@@ -62,6 +67,12 @@ class LevelTests(TempDirTestCase):
         table = {line.split(" | ")[-1]: line.split(" | ") for line in out.splitlines()
                  if line.startswith(("Projectile_", "Pawn_", "Equippable"))}
         return code, table, out + err
+
+    def assert_invalid(self, root):
+        code, out, err = run_cli(levels.main, root, encoding="cp1252")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("FAILED:", err)
+        self.assertNotIn("Traceback", out + err)
 
     def test_the_join_measures_each_class_level_and_rotator(self):
         code, table, out = self.run_tool(
@@ -197,3 +208,34 @@ class LevelTests(TempDirTestCase):
         code, _table, out = self.run_tool([(100, 1, 10, PICKUP, (1500, -700, 200))], [])
         self.assertEqual(code, 2, out)
         self.assertIn("ReplicatedMovement rows 0", out)
+
+    def test_a_malformed_manifest_exits_2(self):
+        root = write_tiny(self.tmp() / "e")
+        cases = (*malformed_manifests({"replay_build": "13.02"}),
+                 ("list build", '{"replay_build":["13.02"]}'),
+                 ("numeric build", '{"replay_build":123}'),
+                 ("null build", '{"replay_build":null}'))
+        for name, text in cases:
+            with self.subTest(name):
+                (root / "manifest.json").write_text(text, encoding="utf-8")
+                self.assert_invalid(root)
+
+    def test_unreadable_input_exits_2(self):
+        cases = {
+            "missing manifest": lambda root: (root / "manifest.json").unlink(),
+            "missing actors": lambda root: (root / "actors.parquet").unlink(),
+            "corrupt actors": lambda root: (root / "actors.parquet").write_bytes(b"not parquet"),
+            "corrupt fields": lambda root: (root / "fields.parquet").write_bytes(b"not parquet"),
+        }
+        for name, damage in cases.items():
+            with self.subTest(name):
+                root = write_tiny(self.tmp() / "\u754c")
+                damage(root)
+                self.assert_invalid(root)
+
+    def test_missing_replay_build_keeps_its_fallback(self):
+        root = write_tiny(self.tmp() / "e")
+        (root / "manifest.json").write_text("{}", encoding="utf-8")
+        code, out, err = run_cli(levels.main, root)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("builds 1", out)

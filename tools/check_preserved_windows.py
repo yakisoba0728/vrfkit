@@ -19,6 +19,7 @@ import pyarrow.compute as pc
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 import extract_recovered_rpcs as rpc
+from atomic_io import load_manifest
 from replication_schema import registries
 from wire_bits import ExactBits, WireError, iter_selected, text_mask
 
@@ -181,7 +182,10 @@ def audit_stream(export, stream, build, quality, effects, volume, records):
         reject(ordinal, "extra_rpc")
     mismatches = {}
     for owner, name, key in COUNTERS:
-        reported = quality.get(owner, {}).get(name)
+        counters = quality.get(owner, {})
+        if not isinstance(counters, dict):
+            raise ValueError("invalid quality counters")
+        reported = counters.get(name)
         expected = counts[key] if key else 0
         if type(reported) is not int or reported != expected:
             mismatches[name] = {"expected": expected, "reported": reported}
@@ -192,7 +196,7 @@ def audit_stream(export, stream, build, quality, effects, volume, records):
 
 def check(export, *, records=None):
     """Optionally reuse rpc.observations from this same export in a joint scan."""
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     effects, _ = gas.schemas(export, manifest)
     volume = ground.load_schema(export, manifest)
@@ -201,6 +205,8 @@ def check(export, *, records=None):
         quality = manifest["quality"]
         if stream == "checkpoint_fields":
             quality = quality["checkpoints"]
+        if not isinstance(quality, dict):
+            raise ValueError("invalid quality section")
         result[stream] = audit_stream(export, stream, build, quality, effects, volume, records)
         result["ok"] &= result[stream]["ok"]
     return result

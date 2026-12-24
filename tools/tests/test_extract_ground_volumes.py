@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
 import extract_ground_volumes as gv
 from check_checksum_types import chain_checksum
 from wire_fixtures import BitWriter, write_checkpoint_declarations
@@ -774,3 +774,48 @@ class CliTests(TempDirTestCase):
             gv.extract(source, out)
         self.assertFalse(out.exists())
         self.assertEqual(list(root.glob(".ground-volumes-*")), [])
+
+    def test_malformed_main_manifest_is_a_controlled_failure_without_publication(self):
+        root = self.tmp()
+        source = make_export(root, [window_row()])
+        manifest = source / "manifest.json"
+        base = {"replay_build": "++Ares-Core+release-13.02"}
+        cases = (
+            *malformed_manifests(json.loads(manifest.read_text(encoding="utf-8"))),
+            ("non-object group", json.dumps({**base, "net_field_export_groups": [1]})),
+            ("non-object field", json.dumps({**base, "net_field_export_groups": [
+                {"path": gv.CLASS_GROUP, "fields": [1]}]})),
+            ("null handle", json.dumps({**base, "net_field_export_groups": manifest_groups(cnc=(None, *CNC_IDENTITY))})),
+            ("malformed unrelated group", json.dumps({**base, "net_field_export_groups": [
+                {"path": "\u754c", "fields": {}}]})),
+        )
+        for i, (name, text) in enumerate(cases):
+            with self.subTest(name):
+                manifest.write_text(text, encoding="utf-8")
+                out = root / f"out-{i}"
+                code, _, stderr = run_cli(gv.main, "--export-dir", source, "--out-dir", out,
+                                          prog="extract", encoding="cp1252")
+                self.assertEqual(code, 1, stderr)
+                self.assertTrue(stderr.strip())
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(out.exists())
+                self.assertEqual(list(root.glob(".ground-volumes-*")), [])
+
+    def test_absent_optional_declaration_groups_keep_legacy_behavior(self):
+        root = self.tmp()
+        source = make_export(root, [])
+        (source / "manifest.json").write_text(
+            json.dumps({"replay_build": "++Ares-Core+release-13.02"}),
+            encoding="utf-8", newline="\n")
+        out = root / "result"
+        code, _, stderr = run_cli(gv.main, "--export-dir", source, "--out-dir", out, prog="extract")
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("Traceback", stderr)
+        receipt = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual((receipt["declarations"]["class_group"],
+                          receipt["declarations"]["cnc_group"],
+                          receipt["declarations"]["cnc_declared_slots"],
+                          receipt["declarations"]["schema_error"]),
+                         ({}, {}, 2, None))
+        self.assertEqual((out / "items.ndjson").read_text(encoding="utf-8"), "")
+        self.assertEqual((out / "windows.ndjson").read_text(encoding="utf-8"), "")

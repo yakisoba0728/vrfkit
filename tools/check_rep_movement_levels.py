@@ -27,7 +27,6 @@ input is counted, not failed -- one replay holds few of them -- unless
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import re
 import statistics
@@ -35,12 +34,14 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.compute as pc
-from wire_bits import iter_selected, read_parquet, text_mask
 
+from atomic_io import console, load_manifest
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
 from validate_type_evidence import decode_exact
+from wire_bits import iter_selected, read_parquet, text_mask
 
 FIELD = "ReplicatedMovement"
 SRC = Path(__file__).resolve().parents[1] / "crates" / "vrf-decode" / "src"
@@ -100,8 +101,9 @@ def decode(raw: bytes | None, bits: int):
 
 
 def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, stationary: set[str]) -> int:
-    build = json.loads((export / "manifest.json").read_text(encoding="utf-8")).get(
-        "replay_build", "?")
+    build = load_manifest(export).get("replay_build", "?")
+    if not isinstance(build, str):
+        raise ValueError("invalid replay_build")
     actors = read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)
     actors = actors.filter(pc.and_(pc.equal(actors["event"], "open"),
                                    pc.is_valid(actors["spawn_x"])))
@@ -215,14 +217,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         exports = discover_exports(args.roots)
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        declared = declared_types()
+        stationary = {g for g, t in declared.items() if isinstance(t, tuple) and t[0] == "Stationary"}
+        stats: dict[str, ClassStats] = {}
+        unjoined = Counter()
+        rows = sum(read_export(export, stats, unjoined, stationary) for export in exports)
+    except (KeyError, OSError, TypeError, ValueError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
-    declared = declared_types()
-    stationary = {g for g, t in declared.items() if isinstance(t, tuple) and t[0] == "Stationary"}
-    stats: dict[str, ClassStats] = {}
-    unjoined = Counter()
-    rows = sum(read_export(export, stats, unjoined, stationary) for export in exports)
     builds = set().union(*(s.builds for s in stats.values())) if stats else set()
     print(f"exports {len(exports)}, builds {len(builds)}, {FIELD} rows {rows:,}, "
           f"classes {len(stats)}")
