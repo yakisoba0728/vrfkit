@@ -17,6 +17,7 @@ use vrf_schema::{FxHashSet, NetGuidCache};
 
 use vrf_export::FieldValue;
 
+use super::field_names::ParamInfo;
 use super::{ChannelState, ExportSink, ExportStats, FieldValues, MeasuredArrayRoute};
 
 type DecodedLeafColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
@@ -375,16 +376,18 @@ impl ExportSink<'_> {
                 .flatten();
             let param_name: Option<&str> = param_export.map(|f| f.name.as_str());
             let param_checksum: Option<u32> = param_export.map(|f| f.compatible_checksum);
-            let (full_field_name, route, resolution) = match param_name {
-                Some(pn) => {
-                    let plan = entry.param(names, param_handle, func_name, pn, param_checksum);
-                    (plan.qualified, plan.route, plan.overlay)
-                }
-                None => {
-                    let plan = entry.param_unnamed(names, param_handle, func_name, grouped);
-                    (plan.qualified, plan.route, plan.overlay)
-                }
-            };
+            let ParamInfo {
+                qualified: full_field_name,
+                route,
+                overlay: resolution,
+            } = entry.param(
+                names,
+                param_handle,
+                func_name,
+                param_name,
+                param_checksum,
+                grouped,
+            );
 
             // No child rows need these bits. A typed overlay takes priority
             // over the effect pass, so keep that case on the full path.
@@ -759,18 +762,17 @@ impl ExportSink<'_> {
             }
         }
 
-        let suffix = format!(":{function_name}");
-        let mut found: Option<&str> = None;
-        for group in cache.groups() {
-            if group.path.ends_with(&suffix) {
-                if found.is_some() {
-                    // Ambiguous: multiple groups match this function name.
-                    return None;
-                }
-                found = Some(&group.path);
-            }
-        }
-        found.map(Arc::from)
+        let mut matches = cache.groups().iter().filter(|group| {
+            group
+                .path
+                .strip_suffix(function_name)
+                .is_some_and(|prefix| prefix.ends_with(':'))
+        });
+        let only = matches.next()?;
+        matches
+            .next()
+            .is_none()
+            .then(|| Arc::from(only.path.as_str()))
     }
 }
 
@@ -893,6 +895,31 @@ mod tests {
         LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
         LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     };
+
+    #[test]
+    fn rpc_parameter_groups_prefer_the_class_then_a_unique_suffix() {
+        use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+
+        let mut cache = NetGuidCache::new();
+        let find = |cache: &NetGuidCache, function: &str| {
+            super::ExportSink::compute_rpc_param_group_path(cache, "PC_ClassNetCache", function)
+        };
+        for (index, (path, expected)) in [
+            ("Fire", None),
+            ("Other:MyFire", None),
+            ("Base:Fire", Some("Base:Fire")),
+            ("Rival:Fire", None),
+            ("PC:Fire", Some("PC:Fire")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache
+                .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
+                .unwrap();
+            assert_eq!(find(&cache, "Fire").as_deref(), expected);
+        }
+    }
 
     /// The cached kind plus the layout family picks the schema for each
     /// (function, parameter) pair.

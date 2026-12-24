@@ -22,8 +22,8 @@
 //! name and checksum it was built from. One lookup and one validation therefore
 //! serve the route and the resolution of a field. An RPC parameter the group
 //! does not declare (or whose function has no parameter group) gets an unnamed
-//! plan too, validated against its `"{function}._h{handle}"` text, so only a
-//! new (function, handle) pays formatting and resolution.
+//! plan too. Its slot supplies the handle, so a hit only has to check the
+//! function and whether the group was known.
 
 use std::sync::Arc;
 
@@ -104,15 +104,11 @@ pub(super) struct FieldInfo {
 
 #[derive(Debug, Clone)]
 struct ParamPlan {
-    qualified: Arc<str>,
+    info: ParamInfo,
     /// Byte offset of the inserted dot. Either input can contain more dots,
     /// and only the unqualified parameter keys the overlay.
     function_len: usize,
     checksum: Option<u32>,
-    route: ParamRoute,
-    /// The overlay's resolution for this declared parameter name, checksum and
-    /// handle in the parameter group.
-    overlay: OverlayResolution,
     /// Whether the plan came from a declared parameter name (as opposed to a
     /// synthesized `"{function}._h{handle}"`).
     named: bool,
@@ -266,114 +262,63 @@ impl GroupNames {
         info
     }
 
-    /// `"{function}.{param}"` pooled, the parameter's route and its overlay
-    /// resolution, for the parameter at `handle` whose declared checksum is
-    /// `checksum`.
+    /// Return a pooled name and decode plan for one RPC parameter.
+    /// An absent declaration uses `_h{handle}` for display only. A declared
+    /// parameter can have that exact name and still resolve differently.
     pub(super) fn param(
         &mut self,
         names: &mut NameInterner,
         handle: u32,
         function: &str,
-        param: &str,
+        param: Option<&str>,
         checksum: Option<u32>,
+        grouped: bool,
     ) -> ParamInfo {
-        let path = &self.path;
-        let hash = self.hash;
-        let build = |names: &mut NameInterner| ParamPlan {
+        let slot = slot(&mut self.params, handle, self.slots);
+        if let Some(hit) = slot.as_deref().and_then(Option::as_ref) {
+            let text = &hit.info.qualified;
+            // The slot fixes the handle, including the generated digits for
+            // an unnamed parameter. Only a declared suffix needs comparing.
+            if hit.named == param.is_some()
+                && hit.grouped == grouped
+                && hit.checksum == checksum
+                && hit.function_len == function.len()
+                && text[..hit.function_len] == *function
+                && param.is_none_or(|name| text[hit.function_len + 1..] == *name)
+            {
+                return hit.info.clone();
+            }
+        }
+        let info = ParamInfo {
             qualified: names.intern_fmt(|out| {
                 out.push_str(function);
                 out.push('.');
-                out.push_str(param);
+                if let Some(name) = param {
+                    out.push_str(name);
+                } else {
+                    out.push_str("_h");
+                    push_u32(out, handle);
+                }
             }),
-            function_len: function.len(),
-            checksum,
             route: ParamRoute::classify(
                 function,
-                Some(param),
+                param,
                 handle,
                 checksum,
-                Some(path.as_ref()),
+                grouped.then_some(&self.path),
             ),
-            overlay: resolve_overlay(&TABLE, path, hash, Some(param), handle, checksum),
-            named: true,
-            grouped: true,
+            overlay: resolve_overlay(&TABLE, &self.path, self.hash, param, handle, checksum),
         };
-        let info = |plan: &ParamPlan| ParamInfo {
-            qualified: Arc::clone(&plan.qualified),
-            route: plan.route,
-            overlay: plan.overlay,
-        };
-        let Some(slot) = slot(&mut self.params, handle, self.slots) else {
-            return info(&build(names));
-        };
-        if let Some(hit) = slot.as_ref().filter(|hit| {
-            hit.named
-                && hit.grouped
-                && hit.checksum == checksum
-                && hit.function_len == function.len()
-                && hit.qualified[..hit.function_len] == *function
-                && hit.qualified[hit.function_len + 1..] == *param
-        }) {
-            return info(hit);
+        if let Some(slot) = slot {
+            *slot = Some(ParamPlan {
+                info: info.clone(),
+                function_len: function.len(),
+                checksum,
+                named: param.is_some(),
+                grouped,
+            });
         }
-        let plan = build(names);
-        let out = info(&plan);
-        *slot = Some(plan);
-        out
-    }
-
-    /// The plan for an RPC parameter the group does not declare (or whose
-    /// function has no parameter group): `"{function}._h{handle}"`, with
-    /// `grouped` telling whether the route is classified against this entry's
-    /// path or with no parameter group. Pure in those inputs, so cached beside
-    /// the declared plans and revalidated by text and `grouped`.
-    pub(super) fn param_unnamed(
-        &mut self,
-        names: &mut NameInterner,
-        handle: u32,
-        function: &str,
-        grouped: bool,
-    ) -> ParamInfo {
-        let path = &self.path;
-        let hash = self.hash;
-        let build = |names: &mut NameInterner| ParamPlan {
-            qualified: names.intern_fmt(|out| {
-                out.push_str(function);
-                out.push_str("._h");
-                push_u32(out, handle);
-            }),
-            function_len: function.len(),
-            checksum: None,
-            route: ParamRoute::classify(
-                function,
-                None,
-                handle,
-                None,
-                grouped.then_some(path.as_ref()),
-            ),
-            overlay: resolve_overlay(&TABLE, path, hash, None, handle, None),
-            named: false,
-            grouped,
-        };
-        let info = |plan: &ParamPlan| ParamInfo {
-            qualified: Arc::clone(&plan.qualified),
-            route: plan.route,
-            overlay: plan.overlay,
-        };
-        let Some(slot) = slot(&mut self.params, handle, self.slots) else {
-            return info(&build(names));
-        };
-        if let Some(hit) = slot.as_ref().filter(|hit| {
-            !hit.named
-                && hit.grouped == grouped
-                && is_unnamed_qualified(&hit.qualified, function, handle)
-        }) {
-            return info(hit);
-        }
-        let plan = build(names);
-        let out = info(&plan);
-        *slot = Some(plan);
-        out
+        info
     }
 
     /// The parameter group `function` names for the RPC at `handle`, from
@@ -409,34 +354,6 @@ fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32, hint: usize) -> Optio
         slots.resize(index + 1, None);
     }
     slots.get_mut(index)
-}
-
-/// Whether `text` is exactly the canonical `"{function}._h{handle}"`.
-fn is_unnamed_qualified(text: &str, function: &str, handle: u32) -> bool {
-    let Some(rest) = text
-        .strip_prefix(function)
-        .and_then(|rest| rest.strip_prefix("._h"))
-    else {
-        return false;
-    };
-    let bytes = rest.as_bytes();
-    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
-        return false;
-    }
-    let mut value = 0u32;
-    for &byte in bytes {
-        if !byte.is_ascii_digit() {
-            return false;
-        }
-        let Some(next) = value
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(u32::from(byte - b'0')))
-        else {
-            return false;
-        };
-        value = next;
-    }
-    value == handle
 }
 
 #[cfg(test)]
@@ -476,7 +393,7 @@ mod tests {
         assert_eq!(&*name(entry, &mut interner, ("Health", 0)), "Health");
         assert_eq!(&*name(entry, &mut interner, ("Shield", 0)), "Shield");
         let qualified = |entry: &mut GroupNames, interner: &mut NameInterner, f, p| {
-            entry.param(interner, 2, f, p, None).qualified
+            entry.param(interner, 2, f, Some(p), None, true).qualified
         };
         assert_eq!(
             &*qualified(entry, &mut interner, "Fire", "Damage"),
@@ -792,7 +709,14 @@ mod tests {
             let fresh =
                 ParamRoute::classify(function, Some("WorldLocation"), 0, checksum, Some(&path));
             for _ in 0..2 {
-                let plan = entry.param(&mut interner, 0, function, "WorldLocation", checksum);
+                let plan = entry.param(
+                    &mut interner,
+                    0,
+                    function,
+                    Some("WorldLocation"),
+                    checksum,
+                    true,
+                );
                 assert_eq!(plan.route, fresh, "{checksum:?}");
                 assert_eq!(
                     &*plan.qualified,
@@ -818,8 +742,9 @@ mod tests {
             &mut interner,
             1,
             function,
-            "WorldLocation",
+            Some("WorldLocation"),
             Some(2_052_180_909),
+            true,
         );
         assert!(
             !other.route.targeting_for_test(),
@@ -840,7 +765,7 @@ mod tests {
             ("Fire.Extra", "FloatValues"),
             ("Fire", "Extra.FloatValues"),
         ] {
-            let plan = entry.param(&mut names, 1, function, param, Some(7));
+            let plan = entry.param(&mut names, 1, function, Some(param), Some(7), true);
             assert_eq!(&*plan.qualified, "Fire.Extra.FloatValues");
             assert_eq!(
                 plan.route,
@@ -916,7 +841,7 @@ mod tests {
             let got = entry.field(&mut interner, 3, Some((name, checksum)));
             assert_eq!(got.overlay, direct(name, checksum), "{name} / {checksum}");
             // The parameter plan resolves under the same rules.
-            let param = entry.param(&mut interner, 3, "F", name, Some(checksum));
+            let param = entry.param(&mut interner, 3, "F", Some(name), Some(checksum), true);
             assert_eq!(param.overlay, direct(name, checksum), "{name} / {checksum}");
         }
     }
@@ -935,7 +860,9 @@ mod tests {
             ("Fire", 0, true),
             ("Fire", 1, true),
             ("Fire", 1, false),
+            ("Heal", 1, false),
             ("Reload", 1, false),
+            ("Reload", u32::MAX, true),
         ] {
             let fresh_route = ParamRoute::classify(
                 function,
@@ -947,19 +874,18 @@ mod tests {
             let fresh_overlay = resolve_overlay(&TABLE, &path, state, None, handle, None);
             let qualified = format!("{function}._h{handle}");
             for _ in 0..2 {
-                let plan = entry.param_unnamed(&mut interner, handle, function, grouped);
+                let plan = entry.param(&mut interner, handle, function, None, None, grouped);
                 assert_eq!(&*plan.qualified, qualified.as_str());
                 assert_eq!(plan.route, fresh_route);
                 assert_eq!(plan.overlay, fresh_overlay);
             }
         }
-        assert!(is_unnamed_qualified("Fire._h0", "Fire", 0));
-        assert!(is_unnamed_qualified("Fire._h4294967295", "Fire", u32::MAX));
-        assert!(!is_unnamed_qualified("Fire._h00", "Fire", 0));
-        assert!(!is_unnamed_qualified("Fire._h", "Fire", 0));
-        assert!(!is_unnamed_qualified("Fire._h4294967296", "Fire", 0));
-        assert!(!is_unnamed_qualified("Fire._h2x", "Fire", 2));
-        assert!(!is_unnamed_qualified("Fire._h3", "Fire", 2));
+        // The same display text can be a declaration or a fallback.
+        for param in [Some("_h0"), None, Some("_h0")] {
+            let plan = entry.param(&mut interner, 0, "Fire", param, None, true);
+            assert_eq!(&*plan.qualified, "Fire._h0");
+            assert_eq!(entry.params[0].as_ref().unwrap().named, param.is_some());
+        }
     }
 
     /// A schema change discards the remembered position, so a path the cache
