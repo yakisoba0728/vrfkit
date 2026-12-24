@@ -457,6 +457,11 @@ def column_values(column, intern=None):
     return column.to_pylist()
 
 
+def column_rows(table):
+    """Tuples in projection order, sharing repeated dictionary strings."""
+    return zip(*(column_values(column) for column in table.columns), strict=True)
+
+
 def read_selected(path, columns, mask):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
@@ -492,8 +497,7 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
     names = hits.schema.names
     if tuple_columns is not None and names != tuple_columns:
         hits = hits.select(tuple_columns)
-    rows = zip(*(column_values(column) for column in hits.columns), strict=True)
-    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
+    for at, row in zip(positions.to_numpy().tolist(), column_rows(hits), strict=True):
         if tuple_columns is None:
             row = dict(zip(names, row, strict=True))
         yield ordinal + at, row

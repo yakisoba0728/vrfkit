@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import InputError, iter_selected, read_parquet
+from wire_bits import InputError, column_rows, iter_selected, read_parquet
 
 
 class Actors:
@@ -38,7 +38,9 @@ class Actors:
     @classmethod
     def read(cls, export, *, include_static=False):
         columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-        return cls(read_parquet(export / "actors.parquet", columns=columns).to_pylist(), include_static=include_static)
+        table = read_parquet(export / "actors.parquet", columns=columns)
+        rows = (dict(zip(columns, row, strict=True)) for row in column_rows(table))
+        return cls(rows, include_static=include_static)
 
     def at(self, actor, row):
         found = self.opens.get(actor)
@@ -64,15 +66,16 @@ def checkpoint_registries(export, scopes, *, include_static=False):
     def mask(batch):
         return pc.is_in(batch.column("checkpoint_index"), wanted)
 
-    def selected(name, columns):
+    def selected(name, columns, *, as_tuple=False):
         return iter_selected(export / ("checkpoint_" + name + ".parquet"), ["checkpoint_index", *columns],
-                             mask, probe_columns=["checkpoint_index"])
+                             mask, probe_columns=["checkpoint_index"], as_tuple=as_tuple)
 
-    for _, row in selected("net_guids", ["net_guid", "path", "outer_net_guid"]):
-        registry = guids[row["checkpoint_index"]]
-        if row["net_guid"] in registry:
+    for _, (index, guid, path, outer) in selected("net_guids", ["net_guid", "path", "outer_net_guid"],
+                                                 as_tuple=True):
+        registry = guids[index]
+        if guid in registry:
             raise ValueError("Checkpoint NetGUID repeated in one registry")
-        registry[row["net_guid"]] = row["path"], row["outer_net_guid"]
+        registry[guid] = path, outer
     actors = {i: Actors(include_static=include_static) for i in guids}
     cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
     for ordinal, row in selected("actors", cols):

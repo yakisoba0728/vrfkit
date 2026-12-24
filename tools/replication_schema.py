@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import repeat
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import InputError, column_values, read_parquet
+from wire_bits import InputError, column_rows, column_values, read_parquet
 
 
 @dataclass
@@ -81,25 +82,22 @@ def read_declarations(export, manifest, paths):
         seen.add(key)
     groups = groups.filter(pc.is_in(groups["group_path"], value_set=pa.array(sorted(paths))))
     selected = {}
-    for row in groups.to_pylist():
-        i, path = row["checkpoint_index"], row["group_path"]
-        key = (i, row["ordinal"])
-        selected[key] = (path, row["path_name_index"])
-        group(i, path, row["declared_slots"])
+    for i, ordinal, index, path, slots in column_rows(groups):
+        selected[i, ordinal] = (path, index)
+        group(i, path, slots)
     fields = read_parquet(export / "checkpoint_export_fields.parquet",
                           columns=["checkpoint_index", "group_ordinal", "path_name_index",
                                    "handle", "rendered_name", "compatible_checksum"])
     _require_keys(fields, "checkpoint_index", "group_ordinal", "path_name_index")
     # Reduce the rows in Arrow, then recheck both coordinates in Python.
     fields = fields.filter(pc.is_in(fields["group_ordinal"], value_set=pc.unique(groups["ordinal"])))
-    for row in fields.to_pylist():
-        i = row["checkpoint_index"]
-        pair = selected.get((i, row["group_ordinal"]))
+    for i, ordinal, name_index, handle, name, checksum in column_rows(fields):
+        pair = selected.get((i, ordinal))
         if pair is not None:
             path, index = pair
-            if index != row["path_name_index"]:
+            if index != name_index:
                 conflicts.add(i)
-            add(i, path, row["handle"], row["rendered_name"], row["compatible_checksum"])
+            add(i, path, handle, name, checksum)
     return {scope: declarations for scope, declarations in scopes.items() if scope not in conflicts}
 
 
@@ -108,26 +106,25 @@ def registries(export, checkpoint):
     A missing or ambiguous class never manufactures an actor association."""
     prefix = "checkpoint_" if checkpoint else ""
     keys = ["checkpoint_index"] if checkpoint else []
+
+    def rows(name, *columns):
+        table = read_parquet(export / f"{prefix}{name}.parquet", columns=[*keys, *columns])
+        _require_keys(table, *keys)
+        if checkpoint:
+            return column_rows(table)
+        return zip(repeat(None, len(table)), *(column_values(c) for c in table.columns), strict=True)
+
     guids = defaultdict(dict)
-    actors = defaultdict(dict)
-    table = read_parquet(export / f"{prefix}net_guids.parquet",
-                         columns=[*keys, "net_guid", "path", "outer_net_guid"])
-    _require_keys(table, *keys)
-    for row in table.to_pylist():
-        registry = guids[row.get("checkpoint_index")]
-        guid = row["net_guid"]
+    for index, guid, path, outer in rows("net_guids", "net_guid", "path", "outer_net_guid"):
+        registry = guids[index]
         if guid in registry:
             raise ValueError("NetGUID repeated in one registry")
-        registry[guid] = (row["path"], row["outer_net_guid"])
-    table = read_parquet(export / f"{prefix}actors.parquet",
-                         columns=[*keys, "actor_net_guid", "event", "class_path"])
-    _require_keys(table, *keys)
+        registry[guid] = (path, outer)
+    actors = defaultdict(dict)
     conflicts = set()
-    for row in table.to_pylist():
-        if row["event"] == "open":
-            index = row.get("checkpoint_index")
+    for index, guid, event, name in rows("actors", "actor_net_guid", "event", "class_path"):
+        if event == "open":
             classes = actors[index]
-            guid, name = row["actor_net_guid"], row["class_path"]
             if classes.setdefault(guid, name) != name:
                 conflicts.add((index, guid))
     # A statically placed actor can have an open with a null class path.
