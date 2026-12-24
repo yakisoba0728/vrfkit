@@ -1,8 +1,8 @@
 """Read the attachment and TargetID writes sent when an aim target opens.
 
 The byte is local to a target registration. Its reuse is checked separately
-from decoding. The original packet position and all three or four windows
-remain available even if the sequence prediction disagrees.
+from decoding. Keep all windows, including any attachment child emitted
+beside the original array, even if the sequence prediction disagrees.
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ PARENTS = {SKELETAL: {"CollisionCylinder"},
 MEMBERS = {2: ("AttachParent", 4168371630), 4: ("AttachChildren", 810359350), 5: ("AttachChildren", 204961225),
            14: ("bShouldBeAttached", 78135473), 19: ("TargetID", 2097128563)}
 ORDER = {SKELETAL: (2, 14, 19), POINTS: (2, 4, 14, 19)}
+EXPANDED = (2, 5, 4, 14, 19)
 COORDS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 TYPES = {"value_bool": bool, "value_i64": int, "value_f64": float, "value_str": str}
 
@@ -48,7 +49,7 @@ def _check_value(row, column=None, value=None):
             raise WireError("aim_typed_value")
 
 
-def _point(row):
+def _point(row, child):
     _check_value(row)
     try:
         size, count, fields = parse_array(row["raw_bits"], row["bit_count"], {5}, canonical=True)
@@ -57,7 +58,12 @@ def _point(row):
     if (size, count, len(fields)) != (1, 1, 1):
         raise WireError("aim_children_shape")
     _, _, width, raw = fields[0]
-    return reference(raw, width)
+    point = reference(raw, width)
+    if child is not None:
+        if (child["bit_count"] != width or child["raw_bits"] != raw or child["value_i64"] is None):
+            raise WireError("aim_child_window")
+        _check_value(child, "value_i64", point)
+    return point
 
 
 def _byte(row, width):
@@ -80,7 +86,8 @@ class Decoder:
             raise WireError("aim_scope")
         if path == POINTS and (self.scope is not None or self.build not in POINT_BUILDS):
             raise WireError("aim_point_scope")
-        if tuple(r["handle"] for _, r in rows) != ORDER[path]:
+        order = tuple(r["handle"] for _, r in rows)
+        if order != ORDER[path] and not (path == POINTS and order == EXPANDED):
             raise WireError("aim_order")
         declaration = self.declared.get(path, {})
         if path == POINTS and declaration.get(5) != MEMBERS[5]:
@@ -89,7 +96,10 @@ class Decoder:
             if j != i + offset or _key(r) != _key(first):
                 raise WireError("aim_coordinates")
             h = r["handle"]
-            if declaration.get(h) != MEMBERS[h] or (r["field_name"], r["compatible_checksum"]) != MEMBERS[h]:
+            # A projected array member has a qualified name and null
+            # checksum. Its declaration still carries the member checksum.
+            pair = ("AttachChildren[0].AttachChildren", None) if h == 5 else MEMBERS[h]
+            if declaration.get(h) != MEMBERS[h] or (r["field_name"], r["compatible_checksum"]) != pair:
                 raise WireError("aim_declaration")
         return first
 
@@ -118,7 +128,8 @@ class Decoder:
         parent_path = self._component(parent, actor, PARENTS[group])
         point = None
         if group == POINTS:
-            point = _point(rows[1][1])
+            child = rows[1][1] if len(rows) == len(EXPANDED) else None
+            point = _point(rows[-3][1], child)
             self._component(point, actor, {"PMAimToolingTargetPoint"})
         flag, target = rows[-2][1], rows[-1][1]
         if _byte(flag, 1) != 1:

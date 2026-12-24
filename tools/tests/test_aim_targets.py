@@ -61,7 +61,37 @@ def modify(j, **kw):
     return rows
 
 
+def expanded(**changes):
+    rows = [r for _, r in fields()]
+    child = dict(rows[1], handle=5, field_name="AttachChildren[0].AttachChildren",
+                 compatible_checksum=None, bit_count=16, raw_bits=packed(306), value_i64=306)
+    rows.insert(1, child | changes)
+    return list(enumerate(rows, 20))
+
+
 class RegistrationTests(unittest.TestCase):
+    def test_attachment_child_proves_one_parent_member(self):
+        self.assertEqual(decode(expanded()), decode(fields()))
+        for change in (dict(value_i64=None), dict(value_i64=302), dict(value_i64=306.),
+                       dict(raw_bits=packed(308), value_i64=308), dict(bit_count=15),
+                       dict(raw_bits=packed(310)), dict(raw_bits=None),
+                       dict(field_name="AttachChildren[1].AttachChildren"),
+                       dict(handle=6), dict(compatible_checksum=204961225),
+                       dict(value_str="306"), dict(value_bool=True), dict(value_f64=306.),
+                       dict(packet_id=11), dict(object_net_guid=222), dict(checkpoint_index=0)):
+            with self.subTest(changed=change), self.assertRaises(WireError):
+                decode(expanded(**change))
+        for wrong in (dict(raw_bits=packed(304), bit_count=16), dict(value_i64=306)):
+            bad = expanded()
+            bad[2][1].update(wrong)
+            with self.assertRaises(WireError):
+                decode(bad)
+        both = [r for _, r in expanded()]
+        for rows in (both[:2] + both[1:], both[:1] + both[2:3] + both[1:2] + both[3:],
+                     both[:2] + both[3:]):
+            with self.assertRaises(WireError):
+                decode(list(enumerate(rows)))
+
     def test_seeker_has_its_own_skeletal_component(self):
         actor = dict(opens()[0], class_path=SEEKER)
         name = "AimToolingSkeletalTarget"

@@ -76,6 +76,17 @@ def write(export, stage, with_checkpoints):
         raise ValueError("unvalidated build")
     actors = Actors.read(export)
     main = _read(export, build, main_declarations(manifest), load_net_guids(export, "path", "outer_net_guid"), actors)
+    # Older exports contain only the attachment array. When the exporter
+    # counted child rows, a lost child would otherwise look like that layout.
+    quality = manifest.get("quality", {})
+    sink = quality.get("sink", {}) if isinstance(quality, dict) else None
+    if not isinstance(sink, dict):
+        raise ValueError("aim_child_count")
+    if "route_children_attach_children" in sink:
+        total = sink["route_children_attach_children"]
+        actual = sum(w["handle"] == 5 for r in main for w in r["windows"])
+        if type(total) is not int or total != actual:
+            raise ValueError("aim_child_count")
     counts = Counter(dict.fromkeys(COUNTS, 0))
     reasons = Counter()
     with ExitStack() as opened:

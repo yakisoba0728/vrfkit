@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
-from test_aim_targets import BODY, BUILD, GUIDS, declarations, fields, opens
+from test_aim_targets import BODY, BUILD, GUIDS, declarations, expanded, fields, opens
 from wire_fixtures import FIELD_SCHEMA, CHECKPOINT_FIELD_SCHEMA, field_row, packed
 import extract_aim_targets as tool
 
@@ -37,6 +37,13 @@ def fixture(root, main=None, build=BUILD):
     write(src, "actors", opens())
     write(src, "net_guids", guids())
     return src
+
+
+def set_quality(src, quality):
+    path = src / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["quality"] = quality
+    path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def checkpoints(src, broken=None):
@@ -89,6 +96,37 @@ class ToolTests(TempDirTestCase):
             self.assertEqual(len(raw.splitlines()), c[file[:-7]])
             self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
         return out, c
+
+    def test_declared_attachment_count_forbids_missing_or_extra_projections(self):
+        for expanded_row, total in ((False, 1), (True, 0), (True, True), (True, 2), (True, None)):
+            data = [r for _, r in expanded()] if expanded_row else rows()[3:]
+            root = self.tmp()
+            src = fixture(root, rows()[:3] + data)
+            set_quality(src, {"sink": {"route_children_attach_children": total}})
+            with self.subTest(expanded=expanded_row, total=total), self.assertRaisesRegex(ValueError, "aim_child_count"):
+                tool.extract(src, root / "report")
+            self.assertFalse((root / "report").exists())
+        for quality in (None, {"sink": []}):
+            root = self.tmp()
+            src = fixture(root)
+            set_quality(src, quality)
+            with self.assertRaisesRegex(ValueError, "aim_child_count"):
+                tool.extract(src, root / "report")
+
+    def test_expanded_child_and_parent_have_distinct_ordinals(self):
+        data = [r for _, r in expanded()]
+        src = fixture(self.tmp(), rows()[:3] + data)
+        set_quality(src, {"sink": {"route_children_attach_children": 1}})
+        out, c = self.run_tool(src)
+        self.assertEqual((c["main_rows"], c["points"], c["matches"]), (8, 1, 1))
+        record = load(out, "registrations")[1]
+        self.assertEqual(record["registration"]["point_net_guid"], 306)
+        self.assertEqual([(r["handle"], r["physical_row_ordinal"]) for r in record["windows"]],
+                         [(2, 5), (5, 6), (4, 7), (14, 8), (19, 9)])
+        data[1]["value_i64"] = 310
+        out, c = self.run_tool(fixture(self.tmp(), rows()[:3] + data), expected=1)
+        self.assertEqual((c["main_rows"], c["rejected"], c["allocations"]), (8, 1, 0))
+        self.assertIsNone(load(out, "registrations")[1]["registration"])
 
     def test_main_crosses_row_groups_and_checkpoints_are_opt_in(self):
         out, c = self.run_tool(fixture(self.tmp()))
