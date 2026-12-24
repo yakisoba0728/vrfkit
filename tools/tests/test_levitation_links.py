@@ -59,10 +59,11 @@ def forces():
 class ForceTests(TempDirTestCase):
     read = base.ReaderTests.read
 
-    def test_force_zero_sign_must_match_raw(self):
+    def test_force_overlay_and_zero_sign_must_match_raw(self):
         location = struct.pack("<ddd", -0., -200., 480.)
         zero = struct.pack("<f", -0.)
         for name, change, reason in (
+            ("ModuleType", dict(value_bool=False), "force_overlay"),
             ("SourceLocation", dict(raw_bits=location, value_str="(0,-200,480)"), "force_vector_text"),
             ("Duration", dict(raw_bits=zero, value_f64=0.), "force_disagreement"),
             ("NetTimestamp", dict(raw_bits=zero, value_f64=0.), "force_disagreement"),
@@ -95,6 +96,20 @@ class ForceTests(TempDirTestCase):
             for bad in malformed_windows(row):
                 with self.subTest(name=name, row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
                     force._parameter(bad, name)
+
+    def test_parameter_overlay_requires_exact_parquet_type(self):
+        rows = [r for r in forces()[1] if r["field_name"].startswith(APPLY)]
+        for i, typed in (
+            (0, {"value_i64": 41.0}), (1, {"value_i64": False}), (1, {"value_i64": 0.0}),
+            (2, {"value_i64": 300.0}), (3, {"value_f64": 123.0}), (4, {"value_i64": 113.0}),
+            (5, {"value_f64": 4}), (5, {"value_f64": 4., "value_i64": 999}),
+            (6, {"value_bool": True}), (7, {"raw_bits": struct.pack("<f", 1.), "value_f64": True}),
+            (8, {"value_i64": 2.0}),
+        ):
+            with self.subTest(i=i, typed=typed), self.assertRaisesRegex(WireError, "^force_overlay$"):
+                force._parameter(rows[i] | typed, PARAMS[i][0])
+        with self.assertRaisesRegex(WireError, "^reference_disagreement$"):
+            force._parameter(rows[6] | {"value_i64": 21}, "Character")
 
     def test_concurrent_lists_do_not_duplicate_one_physical_call(self):
         actors, rows = forces()

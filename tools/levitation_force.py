@@ -16,7 +16,8 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, read_parquet, same_number, text_mask, valid_window, vector_text_matches
+from wire_bits import (VALUE_COLUMNS, WireError, check_typed_column, iter_selected,
+                       read_parquet, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -36,7 +37,9 @@ SIGNATURES = {APPLY: (1, 2950689375, PARAMS), REMOVE: (3, 482270440, PARAMS[:2])
 def _parameter(row, name):
     raw, width = row["raw_bits"], row["bit_count"]
     if name in ("Character", "Source", "Module"):
-        return reference(raw, width, row["value_i64"])
+        guid = reference(raw, width, row["value_i64"])
+        check_typed_column(row, "value_i64", "force_overlay")
+        return guid
     if name == "SourceLocation":
         if not valid_window(raw, width, 192):
             raise WireError("force_vector_width")
@@ -45,6 +48,7 @@ def _parameter(row, name):
             raise WireError("force_vector")
         if row["value_str"] is not None and not vector_text_matches(row["value_str"], value):
             raise WireError("force_vector_text")
+        check_typed_column(row, "value_str", "force_overlay")
         return value
     if name == "ModuleType":
         if not valid_window(raw, width, 3) or raw != b"\0":
@@ -57,9 +61,11 @@ def _parameter(row, name):
         value, = struct.unpack(fmt, raw)
         if not math.isfinite(value):
             raise WireError("force_scalar")
-    typed = row["value_f64"] if isinstance(value, float) else row["value_i64"]
+    column = "value_f64" if isinstance(value, float) else "value_i64"
+    typed = row[column]
     if typed is not None and not same_number(value, typed):
         raise WireError("force_disagreement")
+    check_typed_column(row, column, "force_overlay")
     return value
 
 
@@ -69,7 +75,7 @@ def _calls(export, actors):
     def select(b):
         return pc.and_(pc.is_in(b.column("actor_net_guid"), ids), text_mask(b, "group_path", pc.equal, CNC))
 
-    columns = [*COLUMNS, "value_str", "value_i64", "value_f64"]
+    columns = [*COLUMNS, *VALUE_COLUMNS]
     call, previous = [], None
     for ordinal, row in iter_selected(export / "fields.parquet", columns, select,
                                       probe_columns=["actor_net_guid", "group_path"]):
