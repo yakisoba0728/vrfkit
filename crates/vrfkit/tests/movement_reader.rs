@@ -1,5 +1,7 @@
 //! Synthetic movement through the real public Reader and partial-bunch path.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;

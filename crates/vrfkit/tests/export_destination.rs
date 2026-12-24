@@ -10,6 +10,7 @@
 //! The replay is an info section and a header and nothing else, which
 //! `export` parses, writes every table empty for, and publishes.
 
+#![forbid(unsafe_code)]
 // Without the `export` feature the binary has no `export` subcommand.
 #![cfg(feature = "export")]
 

@@ -1,6 +1,8 @@
 //! What the binary says when asked for help or its version, when a path
 //! cannot be used, and when a report section has nothing in it.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::fs;

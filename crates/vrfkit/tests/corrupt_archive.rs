@@ -7,6 +7,8 @@
 //! panic boundary itself is pinned in vrf-container against a closure that is
 //! known to panic.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;

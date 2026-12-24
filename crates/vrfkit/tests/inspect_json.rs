@@ -1,6 +1,8 @@
 //! `vrfkit inspect --json`: every header and info field, the 12.06+ header
 //! extension in both forms, and a default text output that is not the JSON.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::fs;

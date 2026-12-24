@@ -1,5 +1,7 @@
 //! The file front end reuses slice parsing, including failure precedence.
 
+#![forbid(unsafe_code)]
+
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use vrf_container::{ContainerError, PreambleReadError, parse_preamble, read_preamble};

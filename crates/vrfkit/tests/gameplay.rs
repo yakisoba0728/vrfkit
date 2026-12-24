@@ -1,5 +1,7 @@
 //! Independent wire fixtures and optional-projection failure contracts.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use common::*;

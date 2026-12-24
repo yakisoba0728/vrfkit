@@ -1,5 +1,7 @@
 //! Count optional gameplay projections without printing player identities.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use vrfkit::gameplay::{

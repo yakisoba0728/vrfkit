@@ -1,5 +1,7 @@
 //! Explicit nonseekable input limits through the existing Reader decoder.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::cell::Cell;

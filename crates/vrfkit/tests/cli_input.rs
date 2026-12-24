@@ -1,5 +1,7 @@
 //! File-backed CLI passes must preserve rows, stream separation and publication.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::fs;

@@ -14,6 +14,8 @@
 //! cannot pass for it. Between the main chunks sit one chunk of an unknown type
 //! and a second Header, so every `Unknown chunks` output must read 1, not 0 or 2.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::path::PathBuf;

@@ -1,5 +1,7 @@
 //! File input and slice input must deliver the same provisional records.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;

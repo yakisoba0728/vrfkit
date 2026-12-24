@@ -1,6 +1,8 @@
 //! Exercise the archive FString cap through both storing and validating readers.
 //! Each input includes the full body, so a refusal cannot be a short read.
 
+#![forbid(unsafe_code)]
+
 use vrf_bitio::BitReader;
 use vrf_frame::{FLAG_HAS_STREAMING_FIXES, walk_demo_frames, walk_frames_detailed};
 use vrf_net::packet::RawPacketReader;

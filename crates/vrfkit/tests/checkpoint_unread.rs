@@ -8,6 +8,8 @@
 //! the archive, and apart from the ReplayData archive's own unread bytes,
 //! which `ReplayData unread` already counts.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

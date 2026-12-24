@@ -1,5 +1,7 @@
 //! Decode finite stdin after EOF under a required encoded-byte cap.
 
+#![forbid(unsafe_code)]
+
 use std::convert::Infallible;
 use std::io;
 

@@ -3,6 +3,7 @@
 //! its table's `DICTIONARY_COLUMNS`. Gated on the five main table features (the
 //! default), so `--no-default-features` still builds this target.
 
+#![forbid(unsafe_code)]
 #![cfg(all(
     feature = "fields",
     feature = "movement",

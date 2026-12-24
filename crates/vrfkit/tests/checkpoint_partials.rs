@@ -2,6 +2,7 @@
 //! hands them back for the main thread to write into `partials.parquet`.
 //! Every measured replay has none, so no corpus guard sees a dropped hand-off.
 
+#![forbid(unsafe_code)]
 #![cfg(feature = "export")]
 
 mod common;

@@ -1,5 +1,7 @@
 //! Opt-in snapshot contracts through real container, schema and packet paths.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;

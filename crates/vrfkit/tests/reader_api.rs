@@ -1,5 +1,7 @@
 //! Public API regressions through the real container, frame and packet paths.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;
