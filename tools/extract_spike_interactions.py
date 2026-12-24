@@ -50,7 +50,8 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, string_codes, string_flags
+from wire_bits import (Bits, InputError, iter_selected, read_parquet,
+                       read_selected, string_codes, string_flags, vector_double)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -194,26 +195,14 @@ def _scalar(row, kind, counts, prefix):
 
 
 def _vector(row, counts):
-    """(x, y, z) of a 192-bit vector: the exporter's typed string, else three
-    little-endian doubles from the raw bits; both, when present, must agree."""
-    typed = raw = None
-    if row["value_str"] is not None:
-        try:
-            parts = row["value_str"].strip("()").split(",")
-            if len(parts) == 3:
-                typed = tuple(float(v) for v in parts)
-        except ValueError:
-            typed = None
-    if row["bit_count"] == 192 and row["raw_bits"] is not None and len(row["raw_bits"]) == 24:
-        raw = struct.unpack("<3d", row["raw_bits"])
-    if any(not math.isfinite(v) for v in (typed or ()) + (raw or ())):
+    point, status = vector_double(row["value_str"], row["raw_bits"], row["bit_count"])
+    if status == "nonfinite":
         counts["vector rows with a non-finite value"] += 1
-        return None
-    if typed is not None and raw is not None and typed != raw:
+    elif status == "disagree":
         counts["vector rows where typed and raw disagree"] += 1
-    if typed is None and raw is not None:
+    elif status == "raw":
         counts["vector rows read from raw bits"] += 1
-    return typed or raw
+    return point
 
 
 def _site_letters(export: Path, counts) -> dict:

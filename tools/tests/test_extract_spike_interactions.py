@@ -268,6 +268,33 @@ class PlantTests(SpikeFixture):
         document = self.build(start(2000, 10, A["pawn"]), bad)
         self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 1)
 
+    def test_disputed_plant_coordinates_are_unusable(self):
+        for label, fields in (
+            ("one coordinate", dict(vector(LOCATION), value_str="(1273.5,4114.25,98.126)")),
+            ("signed zero", dict(vector((0., 0., 0.)), value_str="(-0,0,0)")),
+            ("bit count", dict(vector(LOCATION), bit_count=64)),
+            ("truncated", dict(vector(LOCATION), raw_bits=struct.pack("<d", LOCATION[0]))),
+            ("malformed text", dict(vector(LOCATION), value_str="(1,2)")),
+        ):
+            with self.subTest(label):
+                bad = rpc(6000, 31, "BombPlantedRPC.PlantLocation", **fields)
+                document = self.build(start(2000, 10, A["pawn"]), bad)
+                plant = document["plant_attempts"][0]
+                self.assertEqual(tuple(plant["plant_" + k] for k in "xyz"), (None,) * 3)
+                c = document["counts"]
+                self.assertEqual((c["vector rows where typed and raw disagree"],
+                                  c["vector rows with a non-finite value"],
+                                  c["vector rows read from raw bits"]), (1, 0, 0))
+
+    def test_matching_signed_zero_and_short_decimals_keep_their_bits(self):
+        raw = struct.pack("<3d", -0., -7836.03076171875, 0.1)
+        point = rpc(6000, 31, "BombPlantedRPC.PlantLocation", bit_count=192,
+                    raw_bits=raw, value_str="(-0,-7836.03076171875,0.1)")
+        document = self.build(start(2000, 10, A["pawn"]), point)
+        plant = document["plant_attempts"][0]
+        self.assertEqual(struct.pack("<3d", plant["plant_x"], plant["plant_y"], plant["plant_z"]), raw)
+        self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 0)
+
     def test_a_non_finite_vector_is_counted_and_not_used(self):
         nan = float("nan")
         document = self.build(start(2000, 10, A["pawn"]),

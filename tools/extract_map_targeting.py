@@ -36,8 +36,6 @@ from __future__ import annotations
 import argparse
 import bisect
 from functools import partial
-import math
-import struct
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -49,7 +47,8 @@ from extract_recovered_rpcs import observation, schema_for
 from player_identity import load_player_bodies
 from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
-from wire_bits import InputError, iter_selected, parse_array, read_parquet, read_selected, string_flags
+from wire_bits import (InputError, iter_selected, parse_array, read_parquet,
+                       read_selected, string_flags, vector_double)
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -115,29 +114,14 @@ def _mask(batch, recover=False):
 
 
 def _vector(value_str, raw, width, counts):
-    """(x, y, z) from the exporter's typed string, else from 24 raw bytes (three
-    little-endian doubles); when both are present they must agree. None when
-    neither is usable or a coordinate is not finite."""
-    typed = decoded = None
-    if value_str is not None:
-        try:
-            parts = value_str.strip("()").split(",")
-            if len(parts) == 3:
-                typed = tuple(float(v) for v in parts)
-        except ValueError:
-            typed = None
-    if width == VECTOR_WIDTH and raw is not None and len(raw) == VECTOR_WIDTH // 8:
-        decoded = struct.unpack("<3d", raw)
-    if typed is not None and decoded is not None and typed != decoded:
-        counts["vector rows where typed and raw disagree"] += 1
-    if typed is None and decoded is not None:
-        counts["vector rows read from raw bits"] += 1
-    value = typed or decoded
-    if value is not None and not (math.isfinite(value[0]) and math.isfinite(value[1])
-                                  and math.isfinite(value[2])):
+    point, status = vector_double(value_str, raw, width)
+    if status == "nonfinite":
         counts["vector rows that are not finite"] += 1
-        return None
-    return value
+    elif status == "disagree":
+        counts["vector rows where typed and raw disagree"] += 1
+    elif status == "raw":
+        counts["vector rows read from raw bits"] += 1
+    return point
 
 
 def _point(value):

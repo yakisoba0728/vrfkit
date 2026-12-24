@@ -125,6 +125,21 @@ class CursorTests(TargetingFixture):
         document = self.build(bad)
         self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 1)
 
+    def test_an_unusable_raw_vector_cannot_be_hidden_by_a_finite_string(self):
+        for label, raw, nonfinite in (
+            ("one different bit", struct.pack("<3d", 10.500000000000002, *P1[1:]), 0),
+            ("truncated", struct.pack("<d", P1[0]), 0),
+            ("nonfinite", struct.pack("<3d", float("inf"), *P1[1:]), 1),
+        ):
+            with self.subTest(label):
+                document = self.build(dict(cursor(2000, 5, P1), raw_bits=raw))
+                sample, = document["cursor_samples"]
+                self.assertEqual(tuple(sample[k] for k in "xyz"), (None,) * 3)
+                counts = document["counts"]
+                self.assertEqual(counts["cursor rows without a usable vector"], 1)
+                self.assertEqual(counts["vector rows that are not finite"], nonfinite)
+                self.assertEqual(counts["vector rows where typed and raw disagree"], 1 - nonfinite)
+
     def test_a_coordinate_that_is_not_finite_is_null_not_a_number(self):
         nan = cursor(2000, 5, (float("nan"), 1.0, 2.0), typed=False)
         document = self.build(nan)

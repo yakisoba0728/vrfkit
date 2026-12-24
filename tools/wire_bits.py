@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from io import BytesIO
+import math
+import struct
 
 import numpy as np
 import pyarrow as pa
@@ -58,6 +60,40 @@ def valid_window(raw, bit_count):
     """An exact byte buffer for the declared number of bits, including zero."""
     return (isinstance(raw, bytes) and type(bit_count) is int and bit_count >= 0
             and len(raw) == (bit_count + 7) // 8)
+
+
+def vector_text(text):
+    """Parse the exporter's (x,y,z) representation, including nonfinite values."""
+    if not isinstance(text, str) or not text.startswith("(") or not text.endswith(")"):
+        return None
+    try:
+        x, y, z = map(float, text[1:-1].split(","))
+    except ValueError:
+        return None
+    return x, y, z
+
+
+def vector_double(text, raw, bit_count):
+    """Return a finite VectorDouble and its source, or a rejection reason.
+
+    The exporter prints round-trippable doubles. Compare the bytes so opposite
+    signs of zero cannot pass as identical. A missing source can be omitted,
+    but conflicting evidence cannot establish a coordinate.
+    """
+    typed = vector_text(text)
+    decoded = (struct.unpack("<3d", raw)
+               if bit_count == 192 and valid_window(raw, bit_count) else None)
+    if ((typed and not all(map(math.isfinite, typed)))
+            or (decoded and not all(map(math.isfinite, decoded)))):
+        return None, "nonfinite"
+    if text is not None and raw is not None:
+        if typed is None or decoded is None or struct.pack("<3d", *typed) != raw:
+            return None, "disagree"
+    if typed is not None:
+        return typed, "typed"
+    if decoded is not None:
+        return decoded, "raw"
+    return None, "missing"
 
 
 class Bits:
