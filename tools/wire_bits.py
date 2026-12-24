@@ -505,6 +505,15 @@ def _dictionary_mask(column, predicate, args):
     return mask
 
 
+def _selected_dictionary(column):
+    """Limit sparse selections to the dictionary entries they reference."""
+    indices, values = column.indices, column.dictionary
+    if len(indices) < len(values):
+        used = indices.dictionary_encode()
+        return used.indices, values.take(used.dictionary)
+    return indices, values
+
+
 def column_values(column, intern=None):
     """As Arrow's to_pylist, sharing dictionary strings without a scalar per row.
 
@@ -522,12 +531,7 @@ def column_values(column, intern=None):
             result.extend(column_values(chunk, intern))
         return result
     if _string_dictionary(column):
-        indices, values = column.indices, column.dictionary
-        # A few hits can point into a large dictionary from the whole row
-        # group. Only materialize the selected strings, sharing repetitions.
-        if len(indices) < len(values):
-            used = indices.dictionary_encode()
-            values, indices = values.take(used.dictionary), used.indices
+        indices, values = _selected_dictionary(column)
         words = values.to_pylist()
         if intern is not None:
             words = [intern.setdefault(word, word) for word in words]
@@ -751,16 +755,28 @@ class PendingRows(_PendingSelection):
             raise self._error
 
 
+def _compact_batch(batch):
+    """Avoid retaining whole row-group dictionaries for a handful of hits."""
+    columns = batch.columns
+    changed = False
+    for i, column in enumerate(columns):
+        if _string_dictionary(column) and len(column) < len(column.dictionary):
+            indices, values = _selected_dictionary(column)
+            columns[i] = pa.DictionaryArray.from_arrays(indices, values, ordered=column.type.ordered)
+            changed = True
+    return pa.RecordBatch.from_arrays(columns, names=batch.schema.names) if changed else batch
+
+
 class PendingTuples(_PendingSelection):
     """Retain a dense secondary selection in Arrow until the primary scan ends.
 
-    The scan must include all requested columns. If the projected buffers
+    The reader adds these columns to its projection. If the projected buffers
     exceed the budget, discard them and let the caller repeat the scan.
     """
     def __init__(self, mask, columns, *, limit_bytes):
         super().__init__(mask)
-        self._columns = list(columns)
-        if not self._columns:
+        self.columns = tuple(columns)
+        if not self.columns:
             raise ValueError("columns required")
         self._remaining = limit_bytes
         self.overflow = False
@@ -772,7 +788,7 @@ class PendingTuples(_PendingSelection):
         try:
             # Select before take so unrelated values never enter the buffer.
             positions = pc.cast(positions, pa.uint32())
-            hits = batch.select(self._columns).take(positions)
+            hits = _compact_batch(batch.select(self.columns).take(positions))
         except (KeyError, pa.ArrowException) as exc:
             self._error = exc.with_traceback(None)
             return
@@ -782,6 +798,19 @@ class PendingTuples(_PendingSelection):
             self.overflow = True
         else:
             self._rows.append(_numbered_rows(hits, positions, ordinal))
+
+    def dict_rows(self, path):
+        """Drain the selected columns as dicts, with a fresh scan as fallback.
+
+        A secondary projection can fail on an optional column. Repeating
+        the original scan lets its consumer decide which keys are required.
+        """
+        if self.overflow or self._error is not None:
+            self._rows.clear()
+            yield from iter_selected(path, list(self.columns), self._mask)
+        else:
+            for ordinal, values in self:
+                yield ordinal, dict(zip(self.columns, values, strict=True))
 
     def __iter__(self):
         if self.overflow:
@@ -797,7 +826,7 @@ class PendingTuples(_PendingSelection):
             raise self._error
 
 
-def _collect_rows(batch, ordinal, primary, collect):
+def _collect_rows(batch, ordinal, primary, collect, primary_columns):
     def checked(mask):
         if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
                 or len(mask) != batch.num_rows):
@@ -812,6 +841,9 @@ def _collect_rows(batch, ordinal, primary, collect):
         else:
             sparse.append(pending)
             masks.append(checked(pending._select(batch)))
+    if primary_columns is not None:
+        # A legacy export may omit optional columns from either projection.
+        batch = batch.select([i for i, name in enumerate(batch.schema.names) if name in primary_columns])
     if not sparse:
         yield from rows_at(batch, pc.indices_nonzero(primary), ordinal)
         return
@@ -883,7 +915,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     Other readers may deliberately request optional fields for old exports.
 
     For a full scan, pass PendingRows or PendingTuples filters in collect.
-    Drain them after consuming this iterator.
+    PendingTuples columns widen the scan without adding keys to primary
+    row dicts. Drain the pending selections after consuming this iterator.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)
@@ -892,13 +925,20 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     with pq.ParquetFile(path, pre_buffer=False) as source:
         if require_columns and columns is not None:
             require_projection(source, columns)
+        primary_columns = None
+        if collect and columns is not None:
+            extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
+                                  for name in pending.columns if name not in columns)
+            if extra:
+                primary_columns = set(columns)
+                columns = [*columns, *extra]
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
         for ordinal, batch, selected in selected_batches(
                 source, columns, mask, window, probe_columns, batch_size=batch_size):
             if collect:
-                yield from _collect_rows(batch, ordinal, selected, collect)
+                yield from _collect_rows(batch, ordinal, selected, collect, primary_columns)
             else:
                 # indices_nonzero ignores nulls, like filter's default drop.
                 positions = pc.indices_nonzero(selected)

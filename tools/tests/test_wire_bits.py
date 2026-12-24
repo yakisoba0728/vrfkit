@@ -434,12 +434,13 @@ class ParquetHelperTests(TempDirTestCase):
         path = self.tmp() / "tuples.parquet"
         pq.write_table(pa.table({
             "i": [0, 1, 2, 3, 4, 5, 6],
-            "v": pa.array(["a", "b", None, "c", None, "d", "e"]).dictionary_encode(),
+            # A large unselected dictionary entry must not force a rescan.
+            "v": pa.array(["a", "b" * 8192, None, "c", None, "d", "e"]).dictionary_encode(),
             "flag": [True, None, False, True, True, None, True],
             "extra": list("ABCDEFG"),
         }), path, row_group_size=4)
         pending = wire.PendingTuples(lambda batch: batch.column("flag"), ["v", "i"],
-                                     limit_bytes=1 << 20)
+                                     limit_bytes=512)
         with retained_parquet_readers() as readers:
             rows = list(wire.iter_selected(path, ["extra", "i", "flag", "v"],
                                            lambda batch: wire.pc.equal(batch["i"], -1),
@@ -453,6 +454,22 @@ class ParquetHelperTests(TempDirTestCase):
         rows.close()
         self.assertEqual(list(pending), [(3, ("c", 3)), (4, (None, 4)), (6, ("e", 6))])
         self.assertEqual(list(pending), [])
+
+    def test_pending_dicts_replay_only_incomplete_selections(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [False, True], "value": ["x", "y"]}), path)
+        mask = lambda batch: batch["keep"]
+        columns = ["value", "keep"]
+        good, full, legacy = (wire.PendingTuples(mask, names, limit_bytes=limit) for names, limit in (
+            (columns, 1024), (columns, 1), ([*columns, "optional"], 1024)))
+        primary = wire.iter_selected(path, ["keep"], mask, require_columns=True,
+                                     collect=(good, full, legacy))
+        self.assertEqual(list(primary), [(1, {"keep": True})])
+        with retained_parquet_readers() as readers:
+            for pending, count in ((good, 0), (full, 1), (legacy, 2)):
+                self.assertEqual(list(pending.dict_rows(path)), [(1, {"value": "y", "keep": True})])
+                self.assertEqual(len(readers), count)
+                self.assertTrue(all(reader.closed for reader in readers))
 
     def test_pending_tuples_defers_secondary_errors_and_keeps_primary_first(self):
         path = self.tmp() / "errors.parquet"
