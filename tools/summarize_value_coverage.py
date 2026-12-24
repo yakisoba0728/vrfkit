@@ -92,10 +92,10 @@ def main(argv: list[str] | None = None) -> int:
         skipped: list[Path] = []
         report = summarize(discover(args.inputs, skipped), args.jobs)
         report["skipped_generated_dirs"] = skipped_report(skipped)
+        print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["complete"] else 1
 
 

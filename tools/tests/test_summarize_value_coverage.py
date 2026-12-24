@@ -1,5 +1,8 @@
 """Physical coverage counts rows once and never substitutes truthiness for null."""
+import io
 import json
+import sys
+from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
@@ -111,10 +114,18 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.assertEqual((counts["rows"], counts["typed_rows"], counts["multi_value_rows"]), (16, 15, 11))
 
     def test_discovery_permission_error_is_an_input_failure(self):
-        with mock.patch.object(coverage, "discover", side_effect=PermissionError("denied")):
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
             code, output, error = run_cli(coverage.main, str(self.root))
         self.assertEqual((code, output), (2, ""))
         self.assertIn("FAILED: denied", error)
+
+    def test_output_write_error_is_a_controlled_failure(self):
+        self.write(self.root / "pub")
+        stderr = io.StringIO()
+        stdout = mock.Mock(write=mock.Mock(side_effect=OSError("disk full")))
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            code = coverage.main([str(self.root)])
+        self.assertEqual((code, stderr.getvalue()), (2, "FAILED: disk full\n"))
 
     def test_empty_table_has_unknown_fraction_and_schema_is_required(self):
         empty = self.root / "fields.parquet"
