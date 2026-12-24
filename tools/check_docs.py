@@ -311,11 +311,18 @@ def check_crates(usage: str) -> list[str]:
             for c in sorted(crates) if f"`{c}`" not in usage]
 
 
-def link_targets(line: str) -> list[str]:
-    """Local and external destinations on one line outside inline code."""
-    if "](" not in line:
+def local_links(text: str) -> list[tuple[int, str]]:
+    """Local destinations and line numbers, outside fenced blocks and inline code."""
+    if "](" not in text:
         return []
-    return [angle or bare for _, angle, bare in LINK_RE.findall(CODE_SPAN_RE.sub(" ", line))]
+    links = []
+    for number, line in unfenced_lines(text):
+        if "](" in line:
+            for _, angle, bare in LINK_RE.findall(CODE_SPAN_RE.sub(" ", line)):
+                target = angle or bare
+                if not target.startswith(("http://", "https://", "mailto:")):
+                    links.append((number, target))
+    return links
 
 
 def local_target(path: Path, target: str) -> Path:
@@ -331,19 +338,22 @@ def check_links(path: Path, text: str) -> list[str]:
     inline code spans are blanked first (as `broken_markdown_anchors` skips
     them): a `[x](y)` in a sample is not a link. Titles and angle brackets are
     stripped and percent-escapes decoded before checking the file."""
+    return unresolved_links(path, local_links(text))
+
+
+def unresolved_links(path: Path, links: list[tuple[int, str]]) -> list[str]:
     problems = []
-    for _, line in unfenced_lines(text):
-        for target in link_targets(line):
-            if target.startswith(("http://", "https://", "#", "mailto:")):
-                continue
-            target = target.split("#", 1)[0]
-            try:
-                dest = local_target(path, target)
-                found = dest.is_file() if dest.suffix.lower() == ".md" else dest.exists()
-            except (OSError, ValueError):
-                found = False
-            if not found:
-                problems.append(f"{path.name}: link -> {target} does not resolve")
+    for _, target in links:
+        if target.startswith("#"):
+            continue
+        target = target.split("#", 1)[0]
+        try:
+            dest = local_target(path, target)
+            found = dest.is_file() if dest.suffix.lower() == ".md" else dest.exists()
+        except (OSError, ValueError):
+            found = False
+        if not found:
+            problems.append(f"{path.name}: link -> {target} does not resolve")
     return problems
 
 
@@ -400,8 +410,8 @@ def measured_digits(raw: str) -> str | None:
 #: that claim; every match must be live, so a stale figure cannot hide beside a
 #: correct one.
 TABLE_CLAIM_RE = (
-    ("overlay table", 0, re.compile(INTEGER_CLAIM + r"\s+entries_*\b")),
-    ("handle table", 1, re.compile(INTEGER_CLAIM + r"\s+handles_*\b")),
+    ("overlay table", 0, "entries", re.compile(INTEGER_CLAIM + r"\s+entries_*\b")),
+    ("handle table", 1, "handles", re.compile(INTEGER_CLAIM + r"\s+handles_*\b")),
 )
 
 
@@ -414,7 +424,7 @@ def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
         f"{what} holds {int(lengths[index]):,}"
         for name, text in docs.items()
         for i, line in enumerate(text.splitlines(), 1)
-        for what, index, pattern in TABLE_CLAIM_RE
+        for what, index, literal, pattern in TABLE_CLAIM_RE if literal in line
         for quoted in pattern.findall(line)
         if count_digits(quoted) != lengths[index]
     ]
@@ -428,6 +438,8 @@ ENTRY_PHRASE_RE = re.compile(r"([\d,]+)-entry (?:generated )?table")
 def stale_entry_phrases(text: str, live: set[str]) -> list[tuple[int, str]]:
     """`(line number, quoted size)` for every table-size claim not in `live`,
     which holds both spellings (1188 and 1,188 are the same claim)."""
+    if "-entry " not in text:
+        return []
     return [(i, quoted)
             for i, line in enumerate(text.splitlines(), 1)
             if "-entry " in line
@@ -463,6 +475,8 @@ def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int,
     Unqualified claims apply on every platform."""
     claims = []
     for i, line in enumerate(text.splitlines(), 1):
+        if "tests" not in line and "passing" not in line:
+            continue
         for match in TEST_COUNT_RE.finditer(line):
             scope = re.match(r"\s+\((Windows|non-Windows)\)", line[match.end():])
             if platform is None or scope is None or scope.group(1) == platform:
@@ -540,18 +554,18 @@ RELEASE_CLAIM_RES = (
 )
 RELEASE_DOCS = ("README.md", "docs/ADOPTION.md", "docs/USAGE.md")
 
-#: Numbers quoted in prose *and* produced by something runnable, as `(count
-#: pattern, context, context window)`, narrow enough that a match is always
+#: Numbers quoted in prose *and* produced by something runnable, as `(required
+#: literal, count pattern, context, window)`, narrow enough that a match is always
 #: that claim. With a context, the count counts only when the context sits on
 #: its line or within `window` lines above (prose wraps: "`ADDITIONS` ..." then
 #: "currently 142 of them").
 MEASURED_RE = {
-    "corrections": (re.compile(MEASURED_CLAIM + r" corrections"), None, 0),
-    "additions": (re.compile(rf"currently {MEASURED_CLAIM} of them"),
+    "corrections": ("corrections", re.compile(MEASURED_CLAIM + r" corrections"), None, 0),
+    "additions": ("currently", re.compile(rf"currently {MEASURED_CLAIM} of them"),
                   re.compile(r"ADDITIONS"), 2),
-    "golden": (re.compile(MEASURED_CLAIM + r" mechanically extracted golden vectors"), None, 0),
+    "golden": ("golden vectors", re.compile(MEASURED_CLAIM + r" mechanically extracted golden vectors"), None, 0),
     # "N builds" is generic, so only on a line naming the semantic guard.
-    "metrics_builds": (re.compile(MEASURED_CLAIM + r" builds_*\b"),
+    "metrics_builds": ("builds", re.compile(MEASURED_CLAIM + r" builds_*\b"),
                        re.compile(r"check_metrics_baseline"), 0),
 }
 
@@ -575,6 +589,8 @@ def mojibake_lines(text: str) -> list[tuple[int, str]]:
     """`(line number, the offending characters)` for each line of an English
     doc holding Hangul or the replacement character. Fenced code is not exempt:
     nothing in this repo's docs quotes Korean."""
+    if not MOJIBAKE_RE.search(text):
+        return []
     return [(i, "".join(MOJIBAKE_RE.findall(line)))
             for i, line in enumerate(text.splitlines(), 1) if MOJIBAKE_RE.search(line)]
 
@@ -674,6 +690,8 @@ def heading_anchors(text: str) -> set[str]:
     seen: dict[str, int] = {}
     anchors = set()
     for _, line in unfenced_lines(text):
+        if "#" not in line:
+            continue
         heading = ATX_HEADING_RE.match(line)
         if not heading:
             continue
@@ -695,27 +713,30 @@ def broken_markdown_anchors(path: Path, text: str, lookup=anchors_of,
     each link checked is appended to `checked`. A missing target file is
     `check_links`'s report, and an anchor on a non-markdown target (a `#L10`
     line link) is GitHub's, not a heading."""
+    return unresolved_anchors(path, local_links(text), lookup, checked)
+
+
+def unresolved_anchors(path: Path, links: list[tuple[int, str]], lookup, checked) -> list[str]:
     problems = []
-    for i, line in unfenced_lines(text):
-        for target in link_targets(line):
-            if target.startswith(("http://", "https://", "mailto:")) or "#" not in target:
+    for i, target in links:
+        if "#" not in target:
+            continue
+        file_part, fragment = target.split("#", 1)
+        try:
+            dest = local_target(path, file_part).resolve() if file_part else path
+            if not fragment or dest.suffix.lower() != ".md":
                 continue
-            file_part, fragment = target.split("#", 1)
-            try:
-                dest = local_target(path, file_part).resolve() if file_part else path
-                if not fragment or dest.suffix.lower() != ".md":
-                    continue
-                anchors = lookup(dest)
-            except (OSError, ValueError, RuntimeError):
-                problems.append(f"{path.name}:{i}: cannot read link target {file_part}")
-                continue
-            if anchors is None:
-                continue
-            if checked is not None:
-                checked.append(target)
-            if unquote(fragment) not in anchors:
-                problems.append(f"{path.name}:{i}: link -> {target}: "
-                                f"{dest.name} has no heading #{unquote(fragment)}")
+            anchors = lookup(dest)
+        except (OSError, ValueError, RuntimeError):
+            problems.append(f"{path.name}:{i}: cannot read link target {file_part}")
+            continue
+        if anchors is None:
+            continue
+        if checked is not None:
+            checked.append(target)
+        if unquote(fragment) not in anchors:
+            problems.append(f"{path.name}:{i}: link -> {target}: "
+                            f"{dest.name} has no heading #{unquote(fragment)}")
     return problems
 
 
@@ -724,6 +745,8 @@ def broken_code_anchors(name: str, text: str, lookup=anchors_of,
     """`docs/<name>.md[#<anchor>]` references in one file that name a doc or
     a heading that does not exist; each one is appended to `checked`. Paths
     are repository-relative."""
+    if "docs/" not in text:
+        return []
     problems = []
     for i, line in enumerate(text.splitlines(), 1):
         if "docs/" not in line:
@@ -740,7 +763,7 @@ def broken_code_anchors(name: str, text: str, lookup=anchors_of,
     return problems
 
 
-def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
+def anchor_problems(checked: dict[str, list] | None = None, *, links=None) -> list[str]:
     """Every broken anchor in the link-checked docs, and every missing doc or
     heading the tracked Rust, Python and JSON files cite. `checked["docs"]`
     and `checked["code"]` receive every reference read, so a run that read
@@ -750,8 +773,10 @@ def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
     checked = {} if checked is None else checked
     docs, code = checked.setdefault("docs", []), checked.setdefault("code", [])
     lookup = functools.cache(anchors_of)
-    problems = [p for path in link_checked_docs()
-                for p in broken_markdown_anchors(path, read(path), lookup, checked=docs)]
+    if links is None:
+        links = {path: local_links(read(path)) for path in link_checked_docs()}
+    problems = [p for path, targets in links.items()
+                for p in unresolved_anchors(path, targets, lookup, docs)]
     try:
         code_rc, output = _run(
             ["git", "-C", str(REPO), "ls-files", "-z",
@@ -987,8 +1012,8 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
     for name, text in docs.items():
         lines = text.splitlines()
         for i, line in enumerate(lines, 1):
-            for what, (pattern, context, window) in MEASURED_RE.items():
-                if what not in live:
+            for what, (literal, pattern, context, window) in MEASURED_RE.items():
+                if literal not in line or what not in live:
                     continue
                 claims = pattern.findall(line)
                 if not claims:
@@ -1105,13 +1130,14 @@ def check_docs(fast: bool) -> int:
         console(f"missing: {USAGE}", file=sys.stderr)
         return 2
 
-    readme, usage = read(README), read(USAGE)
+    doc = functools.cache(read)
+    readme, usage = doc(README), doc(USAGE)
     docs = {"README.md": readme, "USAGE.md": usage}
     #: Every doc, for the checks that only ask a number not to be wrong; `docs`
     #: (README+USAGE) for the ones that require a number to be *present*.
-    every = {name: read(REPO / name) for name in ALL_DOCS}
+    every = {name: doc(REPO / name) for name in ALL_DOCS}
     generated_docs = {
-        name: read(REPO / name) for name in GENERATED_INVENTORY_DOCS
+        name: doc(REPO / name) for name in GENERATED_INVENTORY_DOCS
     }
 
     measurement_problems: list[str] = []
@@ -1124,6 +1150,8 @@ def check_docs(fast: bool) -> int:
         version = workspace_version()
     except ValueError as error:
         raise ValueError(f"Cargo.toml: {error}") from error
+    registry = read(REPO / "crates/vrf-transform/src/lib.rs")
+    links = {path: local_links(doc(path)) for path in link_checked_docs()}
     anchors_checked: dict[str, list] = {}
 
     # One entry per check: the summary prints len(checks), never a literal.
@@ -1141,18 +1169,17 @@ def check_docs(fast: bool) -> int:
         overlay_partition_problems(overlay_counters),
         stale_overlay_counters(every, overlay_counters),
         check_overlay_counters_present(readme, overlay_counters),
-        [p for path in link_checked_docs() for p in check_links(path, read(path))],
-        check_release_version({name: read(REPO / name) for name in RELEASE_DOCS}, version),
+        [p for path, targets in links.items() for p in unresolved_links(path, targets)],
+        check_release_version({name: doc(REPO / name) for name in RELEASE_DOCS}, version),
         check_build_verification(
-            readme, usage, read(REPO / "crates/vrf-transform/src/lib.rs"),
+            readme, usage, registry,
             read_object(BUILD_AUDIT)),
         check_transform_evidence(
-            read(REPO / "docs/BUILD_VERIFICATION.md"),
-            read(REPO / "crates/vrf-transform/src/lib.rs"),
+            doc(REPO / "docs/BUILD_VERIFICATION.md"),
+            registry,
             {path.name: read(path) for path in TRANSFORM_VECTORS.glob("*.rs")}),
-        anchor_problems(anchors_checked),
-        check_mojibake({path.relative_to(REPO).as_posix(): read(path)
-                        for path in link_checked_docs()}),
+        anchor_problems(anchors_checked, links=links),
+        check_mojibake({path.relative_to(REPO).as_posix(): doc(path) for path in links}),
     ]
 
     if not fast:
@@ -1174,7 +1201,7 @@ def check_docs(fast: bool) -> int:
 
     n_tools = len(list((REPO / "tools").glob("*.py")))
     n_crates = len({p.parent.name for p in (REPO / "crates").glob("*/Cargo.toml")})
-    print(f"docs: {len(ALL_DOCS)} files ({len(link_checked_docs())} link-checked)   "
+    print(f"docs: {len(ALL_DOCS)} files ({len(links)} link-checked)   "
           f"{n_tools} tools, {n_crates} crates, "
           f"{len(anchors_checked.get('docs', []))} doc links and "
           f"{len(anchors_checked.get('code', []))} code references to docs, "
