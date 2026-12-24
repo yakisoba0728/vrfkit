@@ -36,7 +36,7 @@ SOURCES = (
 )
 
 
-def _writes(export, build):
+def _writes(export, build, *, collect=()):
     handle = 22 if build in SHIFTED else 21
     extra = ["value_f64", "value_bool", "value_str"]
 
@@ -60,7 +60,7 @@ def _writes(export, build):
         scoped = pc.and_kleene(pc.equal(group, INVENTORY), pc.equal(index, handle))
         return pc.or_kleene(named, scoped)
 
-    return iter_selected(export / "fields.parquet", actions.COLUMNS + extra, mask)
+    return iter_selected(export / "fields.parquet", actions.COLUMNS + extra, mask, collect=collect)
 
 
 def write(export, stage):
@@ -73,12 +73,13 @@ def write(export, stage):
         raise WireError("item_declaration")
     actors = Actors.read(export)
     registry = load_net_guids(export, "path", "outer_net_guid")
-    with closing(_writes(export, build)) as rows:
+    pending = actions.pending_rows()
+    with closing(_writes(export, build, collect=(pending,))) as rows:
         gear = Equipment(build, declared, actors, registry, rows)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
     evidence = Evidence(gear, events.to_pylist())
     selected, errors = Counter(), Counter()
-    records = actions.observations(export, manifest, selected, errors)
+    records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"
     with closing(records), path.open("w", encoding="utf-8", newline="\n") as handle:
         for run in evidence.sequences(records):

@@ -702,19 +702,18 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
     names = hits.schema.names
     if tuple_columns is not None and names != tuple_columns:
         hits = hits.select(tuple_columns)
+    yield from _numbered_rows(hits, positions, ordinal, names if tuple_columns is None else None)
+
+
+def _numbered_rows(hits, positions, ordinal, names=None):
     for at, row in zip(positions.to_numpy().tolist(), column_rows(hits), strict=True):
-        if tuple_columns is None:
+        if names is not None:
             row = dict(zip(names, row, strict=True))
         yield ordinal + at, row
 
 
-class PendingRows:
-    """A sparse filter to collect during a wider scan, then drain once.
-
-    A missing mask selects no rows. Rows matching multiple filters share
-    a dict and must be treated as read-only. A malformed column used only
-    by a later filter must not preempt errors in the primary stream.
-    """
+class _PendingSelection:
+    """Defer errors in columns used only by a later filter until that stream is read."""
     def __init__(self, mask):
         self._mask = mask
         self._error = None
@@ -728,6 +727,13 @@ class PendingRows:
                 self._error = exc.with_traceback(None)
         return pa.repeat(False, batch.num_rows)
 
+
+class PendingRows(_PendingSelection):
+    """A sparse filter to collect during a wider scan, then drain once.
+
+    A missing mask selects no rows. Rows matching multiple filters share
+    a dict and must be treated as read-only.
+    """
     def __iter__(self):
         while self._rows:
             yield self._rows.popleft()
@@ -735,11 +741,70 @@ class PendingRows:
             raise self._error
 
 
+class PendingTuples(_PendingSelection):
+    """Retain a dense secondary selection in Arrow until the primary scan ends.
+
+    The scan must include all requested columns. If the projected buffers
+    exceed the budget, discard them and let the caller repeat the scan.
+    """
+    def __init__(self, mask, columns, *, limit_bytes):
+        super().__init__(mask)
+        self._columns = list(columns)
+        if not self._columns:
+            raise ValueError("columns required")
+        self._remaining = limit_bytes
+        self.overflow = False
+
+    def _append(self, batch, ordinal, mask):
+        positions = pc.indices_nonzero(mask)
+        if not len(positions):
+            return
+        try:
+            # Select before take so unrelated values never enter the buffer.
+            positions = pc.cast(positions, pa.uint32())
+            hits = batch.select(self._columns).take(positions)
+        except (KeyError, pa.ArrowException) as exc:
+            self._error = exc.with_traceback(None)
+            return
+        self._remaining -= hits.get_total_buffer_size() + positions.nbytes
+        if self._remaining < 0:
+            self._rows.clear()
+            self.overflow = True
+        else:
+            self._rows.append(_numbered_rows(hits, positions, ordinal))
+
+    def __iter__(self):
+        if self.overflow:
+            raise RuntimeError("pending tuples exceeded the buffer limit, repeat the scan")
+        while self._rows:
+            # A consumer may stop and resume partway through a batch.
+            row = next(self._rows[0], None)
+            if row is None:
+                self._rows.popleft()
+            else:
+                yield row
+        if self._error is not None:
+            raise self._error
+
+
 def _collect_rows(batch, ordinal, primary, collect):
-    masks = [primary, *(pending._select(batch) for pending in collect)]
-    if any(not isinstance(m, (pa.Array, pa.ChunkedArray)) or m.type != pa.bool_()
-           or len(m) != batch.num_rows for m in masks):
-        raise ValueError("expected one boolean per input row")
+    def checked(mask):
+        if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
+                or len(mask) != batch.num_rows):
+            raise ValueError("expected one boolean per input row")
+        return mask
+
+    masks, sparse = [checked(primary)], []
+    for pending in collect:
+        if isinstance(pending, PendingTuples):
+            if not pending.overflow:
+                pending._append(batch, ordinal, checked(pending._select(batch)))
+        else:
+            sparse.append(pending)
+            masks.append(checked(pending._select(batch)))
+    if not sparse:
+        yield from rows_at(batch, pc.indices_nonzero(primary), ordinal)
+        return
     union = primary
     for mask in masks[1:]:
         union = pc.or_kleene(union, mask)
@@ -750,7 +815,7 @@ def _collect_rows(batch, ordinal, primary, collect):
     hits = (pc.take(m, positions) for m in masks)
     flags = [column_values(pc.fill_null(m, False) if m.null_count else m) for m in hits]
     for item, selected in zip(rows_at(batch, positions, ordinal), zip(*flags, strict=True), strict=True):
-        for n, pending in enumerate(collect, 1):
+        for n, pending in enumerate(sparse, 1):
             if selected[n]:
                 pending._rows.append(item)
         if selected[0]:
@@ -807,8 +872,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     Set `require_columns` to check the projection even for an empty result.
     Other readers may deliberately request optional fields for old exports.
 
-    For a full scan, pass PendingRows filters in collect to gather sparse
-    independent populations. Drain them after consuming this iterator.
+    For a full scan, pass PendingRows or PendingTuples filters in collect.
+    Drain them after consuming this iterator.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)

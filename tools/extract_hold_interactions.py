@@ -39,7 +39,7 @@ def _packet_key(pair):
     return tuple(row[k] for k in wire.ID)
 
 
-def _fields(export):
+def _fields(export, *, collect=()):
     state_paths = pa.array(sorted(actions.STATES))
     state_fields = pa.array([wire.SPAWN, *wire.POINTS])
 
@@ -51,7 +51,7 @@ def _fields(export):
         state = pc.and_(pc.is_in(group, value_set=state_paths), pc.is_in(name, value_set=state_fields))
         return pc.or_kleene(user, pc.or_kleene(state, target))
 
-    return iter_selected(export / "fields.parquet", COLUMNS, mask)
+    return iter_selected(export / "fields.parquet", COLUMNS, mask, collect=collect)
 
 
 def _clocks(export, queries):
@@ -273,7 +273,8 @@ def write(export, stage, *, with_effects=False):
         reasons[reason] += 1
         rejections.append({"reason": reason, "windows": [witness(r, i, None) for i, r in rows]})
 
-    for key, fields in groupby(_fields(export), _packet_key):
+    pending = actions.pending_rows()
+    for key, fields in groupby(_fields(export, collect=(pending,)), _packet_key):
         rows = list(fields)
         _, _, _, a, o, group = key
         if group == wire.USER:
@@ -322,7 +323,7 @@ def write(export, stage, *, with_effects=False):
             value = None
         clocks[key].append(witness(row, ordinal, value))
 
-    for record in actions.observations(export, manifest, input_counts, association_errors):
+    for record in actions.observations(export, manifest, input_counts, association_errors, collected=pending):
         counts["input_calls"] += 1
         if record["input"] is None:
             reason = "input_" + record["status"]

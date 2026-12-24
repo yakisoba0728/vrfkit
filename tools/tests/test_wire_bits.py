@@ -413,9 +413,12 @@ class ParquetHelperTests(TempDirTestCase):
         second = wire.PendingRows(lambda batch: batch.column("b"))
         disabled = wire.PendingRows(None)
         named = wire.PendingRows(lambda batch: wire.text_mask(batch, "name", pa.compute.equal, "c"))
+        tuples = wire.PendingTuples(
+            lambda batch: wire.text_mask(batch, "name", pa.compute.equal, "c"), ["name", "a"],
+            limit_bytes=1 << 20)
         with retained_parquet_readers() as readers:
             rows = list(wire.iter_selected(path, table.column_names, lambda batch: batch.column("a"),
-                                           batch_size=2, collect=(second, disabled, named)))
+                                           batch_size=2, collect=(second, disabled, named, tuples)))
             self.assertEqual(len(readers), 1)
             self.assertTrue(readers[0].closed)
         other, labels = list(second), list(named)
@@ -423,8 +426,80 @@ class ParquetHelperTests(TempDirTestCase):
                          [[(2, None), (4, "c")], [(3, "b"), (4, "c")], [(4, "c"), (5, "c")]])
         self.assertIs(rows[-1][1], other[-1][1])
         self.assertIs(rows[-1][1], labels[0][1])
+        self.assertEqual(list(tuples), [(4, ("c", True)), (5, ("c", False))])
         self.assertEqual(list(disabled), [])
         self.assertEqual(list(second), [])
+
+    def test_pending_tuples_projects_ordered_rows_across_batches_nulls_and_unlinked_file(self):
+        path = self.tmp() / "tuples.parquet"
+        pq.write_table(pa.table({
+            "i": [0, 1, 2, 3, 4, 5, 6],
+            "v": pa.array(["a", "b", None, "c", None, "d", "e"]).dictionary_encode(),
+            "flag": [True, None, False, True, True, None, True],
+            "extra": list("ABCDEFG"),
+        }), path, row_group_size=4)
+        pending = wire.PendingTuples(lambda batch: batch.column("flag"), ["v", "i"],
+                                     limit_bytes=1 << 20)
+        with retained_parquet_readers() as readers:
+            rows = list(wire.iter_selected(path, ["extra", "i", "flag", "v"],
+                                           lambda batch: wire.pc.equal(batch["i"], -1),
+                                           batch_size=4, collect=[pending]))
+            self.assertTrue(readers and all(reader.closed for reader in readers))
+        path.unlink()
+        self.assertEqual(rows, [])
+        self.assertFalse(pending.overflow)
+        rows = iter(pending)
+        self.assertEqual(next(rows), (0, ("a", 0)))
+        rows.close()
+        self.assertEqual(list(pending), [(3, ("c", 3)), (4, (None, 4)), (6, ("e", 6))])
+        self.assertEqual(list(pending), [])
+
+    def test_pending_tuples_defers_secondary_errors_and_keeps_primary_first(self):
+        path = self.tmp() / "errors.parquet"
+        pq.write_table(pa.table({"a": [True, False, True], "v": ["x", "y", "z"]}), path)
+        primary = lambda batch: batch.column("a")
+        missing_mask = wire.PendingTuples(lambda batch: batch.column("absent"), ["v"],
+                                          limit_bytes=1 << 20)
+        rows = list(wire.iter_selected(path, ["a", "v"], primary, batch_size=1, collect=[missing_mask]))
+        self.assertEqual([(i, r["a"], r["v"]) for i, r in rows], [(0, True, "x"), (2, True, "z")])
+        with self.assertRaisesRegex(KeyError, "absent"):
+            list(missing_mask)
+        missing_column = wire.PendingTuples(lambda batch: batch.column("a"), ["v", "missing"],
+                                            limit_bytes=1 << 20)
+        rows = list(wire.iter_selected(path, ["a", "v", "missing"], primary,
+                                       batch_size=1, collect=[missing_column]))
+        self.assertEqual([i for i, _ in rows], [0, 2])
+        with self.assertRaisesRegex(KeyError, "missing"):
+            next(iter(missing_column))
+        deferred = wire.PendingTuples(lambda batch: batch.column("secondary_absent"), ["v"],
+                                      limit_bytes=1 << 20)
+        with self.assertRaisesRegex(KeyError, "primary_absent"):
+            list(wire.iter_selected(path, ["a", "v"], lambda batch: batch.column("primary_absent"),
+                                    collect=[deferred]))
+        with self.assertRaisesRegex(ValueError, "one boolean per input row"):
+            list(wire.iter_selected(path, ["a", "v"], lambda batch: pa.array([True]),
+                                    collect=[wire.PendingTuples(lambda batch: batch.column("absent"), ["v"],
+                                                                limit_bytes=1 << 20)]))
+
+    def test_pending_tuples_overflow_flag_and_bounded_fallback(self):
+        path = self.tmp() / "bounded.parquet"
+        table = pa.table({"i": list(range(6)), "v": pa.array(list("abcdef")).dictionary_encode()})
+        pq.write_table(table, path, row_group_size=2)
+        mask = lambda batch: wire.pc.equal(wire.pc.bit_wise_and(batch["i"], 1), 1)
+        expected = [(1, ("b", 1)), (3, ("d", 3)), (5, ("f", 5))]
+        for limit, overflows in ((1 << 20, False), (0, True), (1, True)):
+            with self.subTest(limit=limit):
+                pending = wire.PendingTuples(mask, ["v", "i"], limit_bytes=limit)
+                rows = list(wire.iter_selected(path, ["i", "v"], mask, batch_size=2, collect=[pending]))
+                self.assertEqual([(i, r["v"]) for i, r in rows], [(1, "b"), (3, "d"), (5, "f")])
+                self.assertEqual(pending.overflow, overflows)
+                if overflows:
+                    with self.assertRaises(RuntimeError):
+                        list(pending)
+                    self.assertEqual(list(wire.iter_selected(path, ["v", "i"], mask, as_tuple=True)),
+                                     expected)
+                else:
+                    self.assertEqual(list(pending), expected)
 
     def test_secondary_filter_errors_are_raised_when_drained(self):
         path = self.tmp() / "rows.parquet"

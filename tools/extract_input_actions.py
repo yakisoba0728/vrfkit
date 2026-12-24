@@ -23,7 +23,7 @@ from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
-from wire_bits import Bits, WireError, iter_selected, read_parquet, text_mask
+from wire_bits import Bits, PendingTuples, WireError, iter_selected, read_parquet, text_mask
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -41,6 +41,7 @@ STATES = {
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet")
 COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
+PENDING_LIMIT = 64 << 20  # Retained Arrow buffers when sharing another reader's scan.
 COORDINATE_COUNT = len(COORDINATES)
 _ActionRow = namedtuple("_ActionRow", COLUMNS)
 PARAMETER_FIELDS = frozenset((PLAYER_ID, EVENT_DATA))
@@ -176,7 +177,21 @@ def _mask(batch):
                      pc.is_in, MASK_NAMES)
 
 
-def _observations(export, build, declared, counts, reasons):
+def pending_rows():
+    """Collect input rows during a wider fields scan without decoding them yet."""
+    return PendingTuples(_mask, COLUMNS, limit_bytes=PENDING_LIMIT)
+
+
+def _observations(export, build, declared, counts, reasons, collected):
+    if collected is None or collected.overflow:
+        rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True)
+    else:
+        rows = iter(collected)
+    with closing(rows):
+        yield from _records(export, build, declared, counts, reasons, rows)
+
+
+def _records(export, build, declared, counts, reasons, rows):
     characters = Characters()
     inventory = InventoryState()
     classes = _classes(export)
@@ -186,7 +201,7 @@ def _observations(export, build, declared, counts, reasons):
         return _record(player, data, build, declared, characters, inventory, classes)
 
     pending = None
-    for ordinal, values in iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True):
+    for ordinal, values in rows:
         row = _ActionRow._make(values)
         group, name = row.group_path, row.field_name
         if pending is not None:
@@ -225,9 +240,9 @@ def _observations(export, build, declared, counts, reasons):
         yield record(pending, None)
 
 
-def observations(export, manifest, counts, reasons):
+def observations(export, manifest, counts, reasons, *, collected=None):
     """The same ordered observations used by the full action report."""
-    return _observations(export, manifest["replay_build"], _declared(manifest), counts, reasons)
+    return _observations(export, manifest["replay_build"], _declared(manifest), counts, reasons, collected)
 
 
 def write(export, stage):

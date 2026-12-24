@@ -48,7 +48,7 @@ COUNTS = (
 STATE = ("PlayerState", "PlayerId", actors.SPAWN)
 
 
-def _source(export):
+def _source(export, *, collect=()):
     names = pa.array([*STATE, gear.EQUIP, "Owner"])
     slots = pa.array([0, 2])
 
@@ -66,7 +66,7 @@ def _source(export):
             keep = pc.or_kleene(keep, pc.and_(matches, named))
         return pc.or_kleene(keep, stream.damage_mask(batch))
 
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
         name = row["field_name"] or ""
         if row["group_path"] == location.CNC or name.partition(".")[0] in location.ROUTES:
             yield "commands", i, row
@@ -129,7 +129,8 @@ class Firing:
             self.points.append(hit)
 
     def read(self, export):
-        with closing(_source(export)) as selected:
+        pending = inputs.pending_rows()
+        with closing(_source(export, collect=(pending,))) as selected:
             for key, block in groupby(selected, key=lambda item: item[0]):
                 source = ((i, row) for _, i, row in block)
                 if key == "commands":
@@ -148,7 +149,7 @@ class Firing:
         # rejected calls as well as every primary and secondary button edge.
         manifest = strict_json_loads((export / "manifest.json").read_bytes())
         errors = Counter()
-        source = inputs.observations(export, manifest, Counter(), errors)
+        source = inputs.observations(export, manifest, Counter(), errors, collected=pending)
         with closing(source):
             for _, record in annotate(source, self.roster.build):
                 self.counts["input_calls"] += 1

@@ -256,6 +256,9 @@ class ExportTests(TempDirTestCase):
             self.assertNotIn(str(src), stderr)
         self.assertFalse(list(root.glob(".firing-*")))
 
+    def test_one_fields_scan_and_cap_fallback_match(self):
+        self.assert_fields_passes_and_fallback(tool.extract, fixture(self.tmp()), 1, 2)
+
     def test_failed_history_or_button_write_closes_the_reader(self):
         src = fixture(self.tmp())
         for name in ("history.ndjson", "buttons.ndjson"):

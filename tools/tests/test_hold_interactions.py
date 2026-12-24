@@ -229,6 +229,9 @@ class Reports(TempDirTestCase):
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         return receipt, dest
 
+    def test_one_fields_scan_and_cap_fallback_match(self):
+        self.assert_fields_passes_and_fallback(tool.extract, emit(self.tmp(), scenario()), 2, 3)
+
     def test_reciprocal_orb_with_progress_and_same_time_points(self):
         doc, dest = self.analyze(scenario())
         self.assertEqual(doc["counts"]["rejected"], 0)

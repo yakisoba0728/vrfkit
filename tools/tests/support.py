@@ -69,6 +69,28 @@ class TempDirTestCase(unittest.TestCase):
                 self.assertTrue(readers)
                 self.assertTrue(all(reader.closed for reader in readers))
 
+    def assert_fields_passes_and_fallback(self, extract, source, passes, fallback):
+        """Check scan counts and identical output when only one buffer byte is available."""
+
+        def report(path):
+            return {file.relative_to(path).as_posix(): file.read_bytes()
+                    for file in sorted(path.rglob("*")) if file.is_file()}
+
+        def run(out):
+            with retained_parquet_readers() as readers:
+                extract(source, out)
+                self.assertTrue(readers)
+                self.assertTrue(all(reader.closed for reader in readers))
+                return sum(Path(reader.test_path).name == "fields.parquet" for reader in readers)
+
+        rewrite_parquet(source / "fields.parquet", "field_name", "group_path", row_group_size=3)
+        root = self.tmp()
+        normal, capped = root / "normal", root / "capped"
+        self.assertEqual(run(normal), passes)
+        with mock.patch("extract_input_actions.PENDING_LIMIT", 1):
+            self.assertEqual(run(capped), fallback)
+        self.assertEqual(report(normal), report(capped))
+
     @contextlib.contextmanager
     def assert_failed_write_closes_readers(self, module, filename, *, when=None):
         """Fail the named NDJSON output while the input iterator is suspended."""
@@ -133,6 +155,7 @@ def retained_parquet_readers():
     with contextlib.ExitStack() as cleanup:
         def retain(*args, **kwargs):
             reader = real_reader(*args, **kwargs)
+            reader.test_path = str(args[0] if args else kwargs.get("source", ""))
             cleanup.callback(reader.close)
             readers.append(reader)
             return reader

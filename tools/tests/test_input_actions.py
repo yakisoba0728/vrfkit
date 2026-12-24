@@ -2,6 +2,7 @@
 import json
 import struct
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -167,6 +168,12 @@ def actions(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_decode_failure_closes_the_input_reader(self):
+        src = generate(self.tmp(), [*state(), *call(item(8, 666))])
+        with mock.patch.object(tool, "_record", side_effect=TypeError("bad row")):
+            with self.assert_parquet_error(TypeError, "bad row"):
+                tool.extract(src, self.tmp() / "report")
+
     def test_failed_action_write_closes_the_reader(self):
         pair = call(item(8, 666))
         src = generate(self.tmp(), [*state(), *pair, *pair])

@@ -97,6 +97,9 @@ class SequenceTests(TempDirTestCase):
         self.assertEqual(second["following"]["gap_ms"], 0)
         self.assertIsNone(second["next"])
 
+    def test_one_fields_scan_and_cap_fallback_match(self):
+        self.assert_fields_passes_and_fallback(app.extract, fixture(self.tmp(), stream()), 1, 2)
+
     def test_inventory_distinguishes_same_item_and_return_to_prior_item(self):
         result, _ = self.extract(stream())
         same, other = result["runs"]["item"], result["runs"]["null"]
