@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, dictionary_columns, read_parquet
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 import to_valplay_bundle as bundle
 
 
@@ -858,6 +858,23 @@ class DefaultOutputTests(TempDirTestCase):
                 self.assertEqual(separator, "-")
                 self.assertRegex(digest, r"^[0-9a-f]{12}$")
                 self.assertTrue(stem and set(stem) == {char}, name)
+
+
+class StdioEncodingTests(TempDirTestCase):
+    def test_bundle_is_published_before_the_summary_on_strict_stdout(self):
+        root = self.tmp()
+        output = root / "bundle-\uacb0\uacfc"
+        with mock.patch.object(bundle.gc, "disable"):
+            _, stdout, stderr = run_cli(bundle.main, write_export(root / "export"), "-o", output,
+                                        prog="to_valplay_bundle.py", encoding="cp1252")
+        self.assertTrue((output / "manifest.json").is_file(), stderr)
+        self.assertIn(r"bundle-\uacb0\uacfc", stdout)
+
+    def test_missing_export_diagnostic_on_strict_stderr(self):
+        with mock.patch.object(bundle.gc, "disable"), self.assertRaises(SystemExit) as raised:
+            run_cli(bundle.main, self.tmp() / "\uacb0\uacfc-export",
+                    prog="to_valplay_bundle.py", encoding="cp1252")
+        self.assertIn(r"\uacb0\uacfc-export", str(raised.exception))
 
 
 class ShotEventTests(unittest.TestCase):

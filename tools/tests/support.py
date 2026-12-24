@@ -56,17 +56,26 @@ def retained_parquet_readers():
             yield readers
 
 
-def run_cli(main, *argv, prog=None, merged=False):
+def run_cli(main, *argv, prog=None, merged=False, encoding=None):
     """Run a tool's main and return (code, stdout, stderr); SystemExit propagates.
 
     With `prog`, argv is patched into sys.argv and main() takes no arguments; otherwise
     main(list(argv)). merged=True writes both streams, in order, to stdout.
+    An encoding exercises strict redirected streams with that character set.
     """
-    args, out, err = [str(a) for a in argv], io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out if merged else err):
+    def stream():
+        if encoding is None:
+            return io.StringIO()
+        return io.TextIOWrapper(io.BytesIO(), encoding=encoding, newline="\n")
+
+    args = [str(a) for a in argv]
+    with (stream() as out, stream() as err, contextlib.redirect_stdout(out),
+          contextlib.redirect_stderr(out if merged else err)):
         if prog is None:
             code = main(args)
         else:
             with mock.patch.object(sys, "argv", [prog, *args]):
                 code = main()
-    return code, out.getvalue(), err.getvalue()
+        out.seek(0)
+        err.seek(0)
+        return code, out.read(), err.read()

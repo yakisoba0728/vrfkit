@@ -9,7 +9,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import atomic_io
 import bench_export
 import check_metrics_baseline
@@ -554,3 +554,41 @@ class StrictJsonTests(unittest.TestCase):
     def test_nested_duplicates_are_refused_too(self):
         with self.assertRaises(ValueError):
             atomic_io.strict_json_loads('{"a":{"b":1,"b":2}}')
+
+
+class StrictStdioEncodingTests(TempDirTestCase):
+    def test_only_unencodable_characters_are_escaped(self):
+        out = self.tmp() / "report.json"
+        for encoding, expected in (("cp1252", "caf\xe9 \\uacb0 \\udcff"),
+                                   ("utf-8", "caf\xe9 \uacb0 \\udcff")):
+            code, stdout, stderr = run_cli(
+                lambda args: atomic_io.run_json_cli("", lambda e: {},
+                                                    lambda d, o: ["caf\xe9 \uacb0 \udcff"], args),
+                "--export", out.parent, "--out", out, encoding=encoding)
+            self.assertEqual((code, stdout, stderr), (0, expected + "\n", ""))
+
+    def test_json_summary_after_publication(self):
+        out = self.tmp() / "\uacb0\uacfc.json"
+        code, stdout, stderr = run_cli(
+            lambda args: atomic_io.run_json_cli("", lambda e: {"n": 1},
+                                                lambda d, o: [f"wrote {o}"], args),
+            "--export", out.parent, "--out", out, encoding="cp1252")
+        self.assertEqual((code, stderr, out.read_bytes()), (0, "", b'{"n": 1}\n'))
+        self.assertIn(r"\uacb0\uacfc.json", stdout)
+
+    def test_parquet_summary_after_publication(self):
+        out = self.tmp() / "\uacb0\uacfc.parquet"
+        code, stdout, stderr = run_cli(
+            lambda args: atomic_io.parquet_cli("", lambda e: ([{"n": 1}], {}, []),
+                                               pa_schema(), "row(s)", args, source=Path(__file__)),
+            "--export", out.parent, "--out", out, encoding="cp1252")
+        self.assertEqual((code, stderr, read_parquet(out).to_pylist()), (0, "", [{"n": 1}]))
+        self.assertIn(r"\uacb0\uacfc.parquet", stdout)
+
+    def test_alias_diagnostic_on_strict_stderr(self):
+        out = self.tmp() / "\uacb0\uacfc" / "manifest.json"
+        code, stdout, stderr = run_cli(
+            lambda args: atomic_io.run_json_cli("", None, None, args),
+            "--export", out.parent, "--out", out, encoding="cp1252")
+        self.assertEqual((code, stdout, out.exists()), (1, "", False))
+        self.assertRegex(stderr, r"FAILED: output aliases.*\\uacb0\\uacfc")

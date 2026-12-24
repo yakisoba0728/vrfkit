@@ -46,7 +46,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
-from atomic_io import remove_tree, require_descendant  # noqa: E402
+from atomic_io import console, display_text, remove_tree, require_descendant  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
                        read_parquet, require_projection)
 
@@ -2501,9 +2501,9 @@ def _print_summary(output_dir: Path, result: dict) -> None:
     names the final path; "complete" only when nothing was lost."""
     tally = result["tally"]
     if tally.total:
-        print(f"\nConversion finished WITH LOSSES: {output_dir}")
+        console(f"\nConversion finished WITH LOSSES: {output_dir}")
     else:
-        print(f"\nConversion complete: {output_dir}")
+        console(f"\nConversion complete: {output_dir}")
     print(f"  events.ndjson:   {result['events_written']:,} lines")
     print(f"  movement.ndjson: {result['movement_written']:,} lines")
     print("  manifest.json:   written")
@@ -2623,7 +2623,7 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
         # The two paths reveal which move took effect.
         if replacing and os.path.lexists(backup):
             if os.path.lexists(output_dir):
-                print(f"warning: previous bundle remains at {backup}", file=sys.stderr)
+                console(f"warning: previous bundle remains at {backup}", file=sys.stderr)
             else:
                 try:
                     os.replace(backup, output_dir)
@@ -2636,7 +2636,7 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
         except OSError as exc:
             # Past the commit point, failure would be false and invite a retry
             # over the new bundle; the old one is left recoverable.
-            print(
+            console(
                 f"warning: published {output_dir}, but could not remove old "
                 f"backup {backup}: {exc}",
                 file=sys.stderr,
@@ -2678,7 +2678,7 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
             if not os.path.lexists(transaction / "old"):
                 transaction.rmdir()
         except (OSError, ValueError) as exc:
-            print(f"warning: could not clean up {transaction}: {exc}", file=sys.stderr)
+            console(f"warning: could not clean up {transaction}: {exc}", file=sys.stderr)
     _print_summary(output_dir, result)
     return result
 
@@ -2710,7 +2710,7 @@ def main():
             output_dir = _default_output(export_dir, manifest)
         convert(export_dir, output_dir, verbose=args.verbose)
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
-        sys.exit(f"FAILED: {exc}")
+        sys.exit(display_text(f"FAILED: {exc}", sys.stderr))
 
 
 if __name__ == "__main__":

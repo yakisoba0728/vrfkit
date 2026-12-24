@@ -60,6 +60,23 @@ def refuse_input_path(out: Path, protected) -> None:
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
+def display_text(value, stream=None) -> str:
+    """Escape only characters the console cannot encode, leaving file data untouched."""
+    text = str(value)
+    encoding = getattr(sys.stdout if stream is None else stream, "encoding", None)
+    if encoding and not text.isascii():
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            return text.encode(encoding, "backslashreplace").decode(encoding)
+    return text
+
+
+def console(message, *, file=None, flush=False):
+    """Print a human-readable summary or diagnostic on the chosen stream."""
+    print(display_text(message, file), file=file, flush=flush)
+
+
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
                  spool_arrays=False, **dumps) -> int:
     """The --export/--out command of a JSON extractor: write `extract(export)`
@@ -88,10 +105,10 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
             document = extract(args.export, array=array) if spool_arrays else extract(args.export)
             atomic_write_json(args.out, document, **options)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):
-        print(line)
+        console(line)
     return 0
 
 
@@ -111,24 +128,24 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
         refuse_input_path(args.out, [source, Path(__file__), *protected_tables(args.export)])
         rows, counts, problems = build(args.export)
     except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    print(f"{len(rows)} {noun}")
+    console(f"{len(rows)} {noun}")
     for key, value in counts.items():
-        print(f"  {key}: {value}")
-    print("  non-null: " + ", ".join(
+        console(f"  {key}: {value}")
+    console("  non-null: " + ", ".join(
         f"{name} {sum(r[name] is not None for r in rows)}" for name in schema.names))
     for problem in problems:
-        print(f"FAILED: {problem}", file=sys.stderr)
+        console(f"FAILED: {problem}", file=sys.stderr)
     if problems:
         return 1
     try:
         table = pa.Table.from_pylist(rows, schema=schema)
         atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
     except (OSError, ValueError, pa.ArrowException) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    print(f"wrote {args.out}")
+    console(f"wrote {args.out}")
     return 0
 
 
@@ -496,7 +513,7 @@ def staged_pair(out: Path, other: Path, *, label="output"):
                 try:
                     os.replace(backup, out)
                 except OSError:
-                    print(f"FAILED: restore the previous {label} file from {backup}", file=sys.stderr)
+                    console(f"FAILED: restore the previous {label} file from {backup}", file=sys.stderr)
                     raise
             else:
                 out.unlink()
@@ -505,7 +522,7 @@ def staged_pair(out: Path, other: Path, *, label="output"):
             try:
                 backup.unlink()
             except OSError as exc:
-                print(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
+                console(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
 
 
 def _signed_integer(token):
