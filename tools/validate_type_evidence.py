@@ -85,17 +85,7 @@ class Bits(wire_bits.Bits):
     def int_packed(self) -> int:
         """``SerializeIntPacked``, at most 32 bits. Unlike `packed`, a fifth
         byte that still continues is `runaway` even when it also overflows."""
-        value = 0
-        for index in range(5):
-            byte = self.read(8)
-            if index == 4 and byte & 1:
-                raise wire_bits.WireError(self.PACKED_UNTERMINATED)
-            if index == 4 and byte >> 1 > 15:
-                raise wire_bits.WireError(self.PACKED_OVERFLOW)
-            value |= (byte >> 1) << (index * 7)
-            if not byte & 1:
-                return value
-        raise AssertionError("unreachable IntPacked loop end")
+        return self.packed(runaway_first=True)
 
     def bit(self) -> bool:
         return bool(self.read(1))

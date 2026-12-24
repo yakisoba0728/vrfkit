@@ -198,6 +198,20 @@ class PackedTests(unittest.TestCase):
             wire.Bits(bytes([0x01]), 8).packed()
         self.assertEqual(str(raised.exception), wire.Bits.TRUNCATED)
 
+    def test_nonminimal_termination_and_fifth_byte_error_precedence(self):
+        for n in range(1, 5):
+            raw = b"\x03" * n + b"\x00"
+            exact = wire.ExactBits(raw, len(raw) * 8)
+            with self.subTest(length=n + 1), self.assertRaisesRegex(wire.WireError, "nonminimal_packed"):
+                exact.packed()
+            self.assertEqual(exact.remaining(), 0)
+            self.assertEqual(wire.Bits(raw, len(raw) * 8).packed(), sum(1 << (i * 7) for i in range(n)))
+        for runaway, reason in ((False, "packed_overflow"), (True, "packed_unterminated")):
+            bits = wire.Bits(b"\xff" * 5 + b"\0", 48)
+            with self.assertRaisesRegex(wire.WireError, reason):
+                bits.packed(runaway_first=runaway)
+            self.assertEqual(bits.remaining(), 8)
+
     def test_array_bits_name_the_array_reasons(self):
         for reason, build in (
                 (wire.ArrayBits.TRUNCATED, lambda: wire.ArrayBits(b"\x01", 8)),
@@ -210,6 +224,16 @@ class PackedTests(unittest.TestCase):
 
 
 class SerializeIntTests(unittest.TestCase):
+    def test_short_read_consumes_only_the_child_window(self):
+        for n in range(8):
+            parent = bits_of((3, 2), (0, n), (1, 1))
+            parent.read(2)
+            child = parent.take(n)
+            with self.subTest(length=n), self.assertRaisesRegex(wire.WireError, "truncated"):
+                child.serialize_int(129)
+            self.assertEqual(child.remaining(), 0)
+            self.assertEqual(parent.read(1), 1)
+
     def test_width_depends_on_the_bits_read(self):
         # max 5: bit 1, bit 2, then value+mask(4) < 5 only when value is 0.
         self.assertEqual(bits_of((0b0, 1), (0b0, 1), (0b0, 1)).serialize_int(5), 0)

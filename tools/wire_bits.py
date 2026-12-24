@@ -53,6 +53,7 @@ class Bits:
     OVERRUN = "payload_overrun"
     PACKED_OVERFLOW = "packed_overflow"
     PACKED_UNTERMINATED = "packed_unterminated"
+    REQUIRE_MINIMAL = False
 
     def __init__(self, raw: bytes, bit_count: int):
         if (not isinstance(raw, bytes) or type(bit_count) is not int or bit_count < 0
@@ -64,9 +65,15 @@ class Bits:
         return self.end - self.pos
 
     def _next(self, width: int) -> int:
-        start, shift = divmod(self.pos, 8)
-        value = int.from_bytes(self.raw[start:(self.pos + width + 7) // 8], "little")
-        self.pos += width
+        if not width:
+            return 0
+        pos = self.pos
+        start, shift = pos >> 3, pos & 7
+        self.pos = pos + width
+        if width + shift <= 8:
+            value = self.raw[start]
+        else:
+            value = int.from_bytes(self.raw[start:(self.pos + 7) >> 3], "little")
         return (value >> shift) & ((1 << width) - 1)
 
     def _next_byte(self) -> int:
@@ -81,7 +88,7 @@ class Bits:
         return byte
 
     def read(self, width: int) -> int:
-        if width < 0 or width > 64 or width > self.remaining():
+        if width < 0 or width > 64 or self.pos + width > self.end:
             raise WireError(self.TRUNCATED)
         return self._next(width)
 
@@ -124,17 +131,31 @@ class Bits:
         value = self.read(32)
         return value - (1 << 32) if value >= 1 << 31 else value
 
-    def packed(self) -> int:
-        """Unreal SerializeIntPacked: 7 value bits and a continue bit per byte."""
-        value = 0
-        for index in range(5):
+    def packed(self, *, runaway_first=False) -> int:
+        """Unreal SerializeIntPacked, seven value bits and one continue bit.
+
+        Evidence validation calls a fifth continuing byte a runaway even
+        when its payload also overflows. Other readers report overflow first.
+        """
+        if self.pos + 8 > self.end:
+            raise WireError(self.TRUNCATED)
+        byte = self._next_byte()
+        value = byte >> 1
+        if not byte & 1:
+            return value
+        for shift in (7, 14, 21, 28):
             if self.pos + 8 > self.end:
                 raise WireError(self.TRUNCATED)
             byte = self._next_byte()
-            if index == 4 and byte >> 1 > 15:
-                raise WireError(self.PACKED_OVERFLOW)
-            value |= (byte >> 1) << (7 * index)
+            if shift == 28:
+                if runaway_first and byte & 1:
+                    raise WireError(self.PACKED_UNTERMINATED)
+                if byte > 31:
+                    raise WireError(self.PACKED_OVERFLOW)
+            value |= (byte >> 1) << shift
             if not byte & 1:
+                if not byte and self.REQUIRE_MINIMAL:
+                    raise WireError("nonminimal_packed")
                 return value
         raise WireError(self.PACKED_UNTERMINATED)
 
@@ -143,23 +164,23 @@ class Bits:
         value + mask < value_max, so the width depends on the bits read."""
         if value_max < 2:
             raise WireError("serialize_int_max")
-        value, mask = 0, 1
-        while value + mask < value_max:
-            if self.read(1):
-                value |= mask
-            mask <<= 1
+        # Before the highest set bit of value_max, even an all-ones
+        # prefix plus the next mask is strictly below value_max.
+        width = int(value_max).bit_length() - 1
+        if self.pos + width > self.end:
+            self.pos = self.end  # preserve the bitwise reader's short-read position
+            raise WireError(self.TRUNCATED)
+        value = self._next(width)
+        mask = 1 << width
+        if value + mask < value_max and self.read(1):
+            value |= mask
         return value
 
 
 class ExactBits(Bits):
     """Require minimal IntPacked widths and let callers assert full consumption."""
 
-    def packed(self):
-        start = self.pos
-        value = super().packed()
-        if self.pos - start != max(1, (value.bit_length() + 6) // 7) * 8:
-            raise WireError("nonminimal_packed")
-        return value
+    REQUIRE_MINIMAL = True
 
     def finish(self):
         if self.remaining():
