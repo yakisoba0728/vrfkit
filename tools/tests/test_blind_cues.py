@@ -7,9 +7,9 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from support import TempDirTestCase
 import blind_cues as cues
 from blind_cue_fixtures import AT, BASE, CNC, MODERN, PLAY, REPLAY, TAG, command, edit, roster
-from support import TempDirTestCase
 from wire_bits import WireError
 from wire_fixtures import FIELD_SCHEMA, field_row
 

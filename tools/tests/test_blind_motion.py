@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from support import TempDirTestCase
 from blind_assets import DECOY, GUIDE
 from blind_fixtures import BODY, MODERN, actor
 from blind_motion import Motion
 from movement_evidence import Actors
-from support import TempDirTestCase
 from wire_fixtures import FIELD_SCHEMA, field_row
 
 HELD = "bCrouchHeld"

@@ -7,6 +7,7 @@ import unittest
 
 import numpy as np
 
+import support  # Puts tools/ on sys.path.
 import movement_controls as mc
 import movement_input_fixtures as f
 from wire_bits import WireError

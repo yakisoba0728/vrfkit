@@ -7,6 +7,7 @@ import unittest
 
 import pyarrow as pa
 
+import support  # Puts tools/ on sys.path.
 import cellular_footsteps as f
 import cellular_grid as grid
 import cellular_neighbors as neighbors

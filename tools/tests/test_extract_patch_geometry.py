@@ -7,9 +7,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from support import TempDirTestCase
 from atomic_io import sha256_file
 import extract_patch_geometry as report
-from support import TempDirTestCase
 import test_extract_ground_volumes as ground
 from test_patch_components import CHILD, DEADEYE, MEMBERS, PIT, THORNE, row
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, packed

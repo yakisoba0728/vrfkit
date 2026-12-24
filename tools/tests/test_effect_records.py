@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from effect_records import Records
 import test_spike_calls as f
 from wire_fixtures import packed

@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import unittest
 
+import support  # Puts tools/ on sys.path.
 import blind_geometry as bg
 from blind_fixtures import MODERN, PREFIX
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from combat_actors import Roster
 import controlled_pawns as wire
 from movement_evidence import Actors

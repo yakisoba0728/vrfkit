@@ -2,9 +2,9 @@
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from support import TempDirTestCase
 import cellular_stream as stream
 from cellular_fixtures import (BASE, C, FOOT, P, SHOT, T, footstep, grid, pulse)
-from support import TempDirTestCase
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 
 

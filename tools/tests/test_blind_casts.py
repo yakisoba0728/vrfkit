@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from blind_casts import Statistics, associate
 
 TABLE = "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings"

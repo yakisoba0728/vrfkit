@@ -6,11 +6,11 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import support
 from ability_stream import Stream
 from blind_targets import compare, departure
 from effect_participants import Participants
 from resource_respawns import BodySignals
-import support
 import test_controlled_pawns as f
 from test_effect_participants import participants
 from test_resource_respawns import respawn, setup

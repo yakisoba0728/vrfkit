@@ -1,6 +1,7 @@
 """Synthetic wire-order histories for the two ground fragment identities."""
 import unittest
 
+import support  # Puts tools/ on sys.path.
 import patch_fragments as fr
 from patch_effects import Patch
 from test_patch_components import DEADEYE, PIT

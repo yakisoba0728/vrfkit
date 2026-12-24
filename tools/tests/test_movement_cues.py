@@ -10,6 +10,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import support  # Puts tools/ on sys.path.
 import movement_cue_fixtures as fx
 import movement_cues as cues
 import movement_input_fixtures as f

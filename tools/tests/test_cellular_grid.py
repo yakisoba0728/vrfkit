@@ -2,6 +2,7 @@
 import struct
 import unittest
 
+import support  # Puts tools/ on sys.path.
 import cellular_grid as cg
 from cellular_fixtures import ARGS, BIG, BUILD, C, DECL, FN, MEMBERS, P, T, actor, elements, grid, node
 from check_checksum_types import chain_checksum

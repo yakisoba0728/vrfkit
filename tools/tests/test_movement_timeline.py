@@ -8,6 +8,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import support  # Puts tools/ on sys.path.
 import movement_input_fixtures as f
 import movement_pipe_fixtures as pipe
 import movement_timeline as mt

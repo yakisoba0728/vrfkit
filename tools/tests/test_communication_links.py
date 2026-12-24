@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+import support  # Puts tools/ on sys.path.
 from communication_links import Signals
 
 HALO, VOICE, ALL = "UpdateHalosEvent", "TriggerVOLineToTeam", "TriggerVOLineToAll"

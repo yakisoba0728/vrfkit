@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
+import support  # Puts tools/ on sys.path.
 from atomic_io import sha256_file
 import movement_wire as mw
 import movement_pipe_fixtures as f

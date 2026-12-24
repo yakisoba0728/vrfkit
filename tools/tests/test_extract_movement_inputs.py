@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import support  # Puts tools/ on sys.path.
 from atomic_io import sha256_file
 import extract_movement_inputs as app
 import movement_cue_fixtures as fx
