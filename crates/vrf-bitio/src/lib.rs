@@ -392,8 +392,10 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>> {
         // One load covers a one-byte handle and a one- or two-byte width.
-        // Bytes after a short header can be anything, including payload bits.
-        if self.bits_remaining() >= 24 {
+        // The word can include bits beyond the window. Check each possible
+        // length before consuming it, even for an eight-bit terminator.
+        let remaining = self.bits_remaining();
+        if remaining >= 8 {
             let abs = self.cursor;
             let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
             let first = word as u8;
@@ -404,17 +406,24 @@ impl<'a> BitReader<'a> {
                 }
                 let handle = u32::from(first >> 1) - 1;
                 let width = (word >> 9) as u32 & 127;
-                if word & 0x100 == 0 {
+                if word & 0x100 == 0 && remaining >= 16 {
                     self.cursor += 16;
                     return Ok(Some((handle, width)));
                 }
-                if word & 0x1_0000 == 0 {
+                if word & 0x1_0000 == 0 && remaining >= 24 {
                     self.cursor += 24;
                     let high = (word >> 17) as u32 & 127;
                     return Ok(Some((handle, width | (high << 7))));
                 }
             }
         }
+        self.read_field_header_slow()
+    }
+
+    // Keep the common path small enough to inline. Long and truncated
+    // headers both need the full packed reads from the original position.
+    #[inline(never)]
+    fn read_field_header_slow(&mut self) -> Result<Option<(u32, u32)>> {
         let Some(handle) = self.read_int_packed()?.checked_sub(1) else {
             return Ok(None);
         };
