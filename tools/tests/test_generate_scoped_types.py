@@ -1,11 +1,47 @@
 import copy
 import json
+import os
+from pathlib import Path
+from unittest import mock
 
 from support import TempDirTestCase, run_cli
 import generate_scoped_types as gen
 
 
 class ScopedTypeGenerationTests(TempDirTestCase):
+    def test_evidence_rejects_ambiguous_or_nonfinite_json_before_writing(self):
+        root = self.tmp()
+        source, table = root / "evidence.json", root / "table.rs"
+        entry = json.dumps(gen.load(gen.EVIDENCE)[0])
+        for header in ('"schema_version":true', '"schema_version":1,"schema_version":1',
+                       '"schema_version":1,"extra":NaN', '"schema_version":1,"extra":1e500'):
+            with self.subTest(header=header):
+                raw = "{" + header + ',"entries":[' + entry + "]}"
+                source.write_text(raw, encoding="utf-8")
+                self.assertEqual(run_cli(gen.main, "--evidence", source, "--output", table)[0], 1)
+                self.assertEqual(source.read_text(encoding="utf-8"), raw)
+                self.assertFalse(table.exists())
+
+    def test_failed_evidence_publish_restores_the_old_table(self):
+        root = self.tmp()
+        source, table = root / "evidence.json", root / "generated.rs"
+        source.write_bytes(gen.EVIDENCE.read_bytes())
+        table.write_bytes(b"previous table")
+        replace = os.replace
+
+        def refuse_evidence(src, dst):
+            if Path(dst) == source:
+                raise OSError("busy evidence")
+            replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=refuse_evidence):
+            code, _, err = run_cli(gen.main, "--evidence", source, "--output", table)
+        self.assertEqual(code, 1)
+        self.assertIn("busy evidence", err)
+        self.assertEqual(table.read_bytes(), b"previous table")
+        self.assertEqual(source.read_bytes(), gen.EVIDENCE.read_bytes())
+        self.assertEqual(set(root.iterdir()), {source, table})
+
     def test_generated_table_must_not_alias_its_evidence(self):
         root = self.tmp()
         source = root / "evidence.json"

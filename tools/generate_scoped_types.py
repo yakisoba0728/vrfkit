@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-from atomic_io import atomic_write_text, refuse_input_path
+from atomic_io import atomic_write_text, refuse_input_path, staged_pair, strict_json_loads
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE = ROOT / "tools/fixtures/scoped_type_evidence.json"
@@ -58,10 +58,13 @@ LOCATION_LEVELS = {"RoundWholeNumber", "RoundOneDecimal", "RoundTwoDecimals"}
 
 
 def load(path: Path) -> list[dict]:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    return _entries(strict_json_loads(path.read_text(encoding="utf-8")))
+
+
+def _entries(document) -> list[dict]:
     if not isinstance(document, dict):
         raise ValueError("expected scoped evidence object")
-    if document.get("schema_version") != 1:
+    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
         raise ValueError("expected scoped evidence schema_version 1")
     entries = document.get("entries")
     if not isinstance(entries, list) or not entries:
@@ -141,9 +144,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         refuse_input_path(args.output, (args.evidence, Path(__file__)))
-        entries = load(args.evidence)
-        wanted = {args.output: render(entries), args.evidence: dump_evidence(
-            json.loads(args.evidence.read_text(encoding="utf-8")))}
+        document = strict_json_loads(args.evidence.read_text(encoding="utf-8"))
+        entries = _entries(document)
+        wanted = {args.output: render(entries), args.evidence: dump_evidence(document)}
         if args.check:
             stale = [path.name for path, text in wanted.items()
                      if not path.is_file() or path.read_text(encoding="utf-8") != text]
@@ -152,8 +155,9 @@ def main(argv=None):
                       f"rerun without --check", file=sys.stderr)
                 return 1
         else:
-            for path, text in wanted.items():
-                atomic_write_text(path, text)
+            with staged_pair(args.output, args.evidence, label="generated") as (table, evidence):
+                atomic_write_text(table, wanted[args.output])
+                atomic_write_text(evidence, wanted[args.evidence])
         print(f"OK: {len(entries)} scoped field types")
         return 0
     except (ValueError, OSError, KeyError, TypeError) as exc:
