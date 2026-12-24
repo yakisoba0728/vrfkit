@@ -204,6 +204,16 @@ class TracksTests(TempDirTestCase):
             "group_path": [r[0] for r in rows], "field_name": [r[1] for r in rows],
             "value_str": pa.array([r[2] for r in rows], pa.string())}), self.export / "fields.parquet")
 
+    def test_a_track_without_group_path_closes_the_input_when_it_fails(self):
+        self._write_tracks([(None, "ReplicatedMovement", MOVEMENT)])
+        with self.assert_parquet_error(ValueError, "group_path"):
+            effects.tracks(self.export)
+        out, tracks = self.root / "effects.parquet", self.root / "tracks.parquet"
+        code, _, err = run_cli(effects.main, "--export", self.export, "--out", out, "--tracks", tracks)
+        self.assertEqual(code, 1)
+        self.assertIn("group_path", err)
+        self.assertFalse(out.exists() or tracks.exists())
+
     def test_non_finite_points_keep_their_row_and_clear_all_coordinates_in_parquet(self):
         wall = "MulticastAddSmokeScreenPoint.Translation"
         self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT),

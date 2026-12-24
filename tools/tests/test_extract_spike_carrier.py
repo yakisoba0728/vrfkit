@@ -358,6 +358,32 @@ class ReconnectedCarrierTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "no typed value"):
             spike.build(root)
 
+    def test_a_selected_field_without_group_path_closes_the_input_when_it_fails(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows.append(dict(rows[1], group_path=None, field_name="CurrentEquippable",
+                         time_ms=150, packet_id=150))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+        with self.assert_parquet_error(ValueError, "group_path"):
+            spike.build(root)
+        out = root / "custody.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", out, prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("group_path", err)
+        self.assertFalse(out.exists())
+
+    def test_duplicate_manifest_key_does_not_publish_custody(self):
+        root = self.export()
+        manifest = root / "manifest.json"
+        text = manifest.read_text(encoding="utf-8")
+        manifest.write_text('{"players":[],' + text.lstrip()[1:], encoding="utf-8")
+        out = root / "custody.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", out, prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate JSON key", err)
+        self.assertFalse(out.exists())
+
     def test_malformed_round_metadata_does_not_add_a_null_round(self):
         root = self.export()
         events = read_parquet(root / "events.parquet")

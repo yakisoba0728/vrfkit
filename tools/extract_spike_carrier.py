@@ -30,6 +30,7 @@ import bisect
 import json
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from operator import itemgetter
 from pathlib import Path
 
@@ -37,7 +38,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, console, export_inputs, refuse_input_path
+from atomic_io import atomic_write_file, console, export_inputs, load_manifest, refuse_input_path
 from player_identity import EARLIER_PROVENANCE, player_bodies
 from wire_bits import column_values, iter_selected, text_mask
 
@@ -159,7 +160,7 @@ def load(out_dir: Path):
         probe_columns=["field_name"], as_tuple=True, require_columns=True)
 
     a = _read_actors(out_dir / "actors.parquet")
-    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(out_dir)
 
     events = {}
     ev_path = out_dir / "events.parquet"
@@ -241,27 +242,30 @@ def build(out_dir: Path):
     spawned_rows = []
     field_error = None
     after_fields = 0
-    for ordinal, row in fields:
-        t, packet, actor, obj, grp, name, value = row
-        after_fields = ordinal + 1
-        if name == PLAYER_FIELD:
-            spawned_rows.append(dict(zip(FIELD_COLUMNS, row, strict=True)))
-        elif field_error is not None:
-            continue
-        elif name == "Instigator":
-            if obj is None:
-                if value is None:
-                    field_error = f"Instigator row at {t} ms has no typed value; re-export"
-                else:
-                    histories[actor].append(((t, packet, ordinal), value))
-        elif name == "Owner":
-            if obj is None and BOMB_CLASS in grp:
-                if value is None:
-                    field_error = f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export"
-                else:
-                    owner_log[actor].append(((t, packet, ordinal), value))
-        elif grp.endswith("AresInventory") and value in bombs:
-            in_hand.setdefault((actor, value), []).append(t)
+    with closing(fields):
+        for ordinal, row in fields:
+            t, packet, actor, obj, grp, name, value = row
+            after_fields = ordinal + 1
+            if name == PLAYER_FIELD:
+                spawned_rows.append(dict(zip(FIELD_COLUMNS, row, strict=True)))
+            elif field_error is not None:
+                continue
+            elif name == "Instigator":
+                if obj is None:
+                    if value is None:
+                        field_error = f"Instigator row at {t} ms has no typed value; re-export"
+                    else:
+                        histories[actor].append(((t, packet, ordinal), value))
+            elif not isinstance(grp, str):
+                field_error = f"{name} at row {ordinal} has no group_path"
+            elif name == "Owner":
+                if obj is None and BOMB_CLASS in grp:
+                    if value is None:
+                        field_error = f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export"
+                    else:
+                        owner_log[actor].append(((t, packet, ordinal), value))
+            elif grp.endswith("AresInventory") and value in bombs:
+                in_hand.setdefault((actor, value), []).append(t)
 
     # A SpawnedCharacter error still wins over a custody-row error, as it did
     # when player bodies were loaded before the custody rows were read.

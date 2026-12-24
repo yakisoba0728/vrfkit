@@ -22,6 +22,7 @@ import math
 import re
 import sys
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
@@ -245,33 +246,36 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
     selected = iter_selected(export / "fields.parquet", columns,
                              lambda b: text_mask(b, "field_name", pc.is_in, names))
     rows, untyped = [], Counter()
-    for _, row in selected:
-        out = dict.fromkeys(TRACK_SCHEMA.names)
-        out.update(time_ms=row["time_ms"], packet_id=row["packet_id"], actor_net_guid=row["actor_net_guid"],
-                   class_name=row["group_path"].rsplit(".", 1)[-1].removesuffix("_ClassNetCache"),
-                   source=row["field_name"].split(".", 1)[0])
-        value = row["value_str"]
-        try:
-            if value is None:
-                raise ValueError("no value")
-            if out["source"] == "ReplicatedMovement":
-                movement = json.loads(value)
-                location = movement.get("location") or {}
-                velocity = movement.get("linear_velocity") or {}
-                out.update(x=_number(location.get("x")), y=_number(location.get("y")),
-                           z=_number(location.get("z")), vx=_number(velocity.get("x")),
-                           vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
-                           yaw=_number((movement.get("rotation") or {}).get("yaw")))
-            else:
-                x, y, z = (_number(float(part)) for part in value.strip("()").split(","))
-                out.update(x=x, y=y, z=z)
-        except (ValueError, AttributeError, OverflowError):
-            # No value, or text that is not the vector it should be: a row
-            # with null coordinates and a count, never a plausible position.
-            untyped[out["class_name"]] += 1
-            for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
-                out[axis] = None
-        rows.append(out)
+    with closing(selected):
+        for _, row in selected:
+            if not isinstance(row["group_path"], str):
+                raise ValueError("track has no group_path")
+            out = dict.fromkeys(TRACK_SCHEMA.names)
+            out.update(time_ms=row["time_ms"], packet_id=row["packet_id"], actor_net_guid=row["actor_net_guid"],
+                       class_name=row["group_path"].rsplit(".", 1)[-1].removesuffix("_ClassNetCache"),
+                       source=row["field_name"].split(".", 1)[0])
+            value = row["value_str"]
+            try:
+                if value is None:
+                    raise ValueError("no value")
+                if out["source"] == "ReplicatedMovement":
+                    movement = json.loads(value)
+                    location = movement.get("location") or {}
+                    velocity = movement.get("linear_velocity") or {}
+                    out.update(x=_number(location.get("x")), y=_number(location.get("y")),
+                               z=_number(location.get("z")), vx=_number(velocity.get("x")),
+                               vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
+                               yaw=_number((movement.get("rotation") or {}).get("yaw")))
+                else:
+                    x, y, z = (_number(float(part)) for part in value.strip("()").split(","))
+                    out.update(x=x, y=y, z=z)
+            except (ValueError, AttributeError, OverflowError):
+                # No value, or text that is not the vector it should be: a row
+                # with null coordinates and a count, never a plausible position.
+                untyped[out["class_name"]] += 1
+                for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
+                    out[axis] = None
+            rows.append(out)
     return rows, untyped
 
 
@@ -322,16 +326,17 @@ def main(argv=None) -> int:
                 raise ValueError(f"output lies under a reserved file: {out}")
             if any(target in path.resolve().parents for path in outputs[:i]):
                 raise ValueError("one output cannot contain the other")
-    except ValueError as exc:
+        rows, tally = build_with_tally(args.export)
+        cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
+        table = pa.Table.from_pydict(cols, schema=SCHEMA)
+        if args.tracks:
+            track_rows, untyped = tracks(args.export)
+            track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
-    rows, tally = build_with_tally(args.export)
-    cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
-    table = pa.Table.from_pydict(cols, schema=SCHEMA)
     if args.tracks:
-        track_rows, untyped = tracks(args.export)
-        track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
         _write_pair(args.out, table, args.tracks, track_table)
     else:
         _write_table(args.out, table)
