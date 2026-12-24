@@ -74,10 +74,8 @@ def body(path):
 
 def _openings(rows, actors, key, owner=None):
     # Size by unique actors in the batch, never by the largest wire GUID.
-    values = rows[key]
-    if not len(values):
-        ids, which = values[:0], np.empty(0, dtype=np.intp)
-    elif values[0] == values[-1] and np.all(values == values[0]):
+    values = np.asarray(rows[key])
+    if len(values) and values[0] == values[-1] and np.all(values == values[0]):
         ids, which = values[:1], np.zeros(len(values), dtype=np.intp)
     else:
         ids, which = np.unique(values, return_inverse=True)

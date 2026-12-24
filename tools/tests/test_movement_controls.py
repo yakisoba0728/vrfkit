@@ -132,6 +132,8 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(errors, {"movement_actor": 3})
 
     def test_openings_boundary_at_uint32_extremes(self):
+        rows = {"character_net_guid": [], "packet_id": [], "time_ms": []}
+        self.assertTrue(all(len(x) == 0 for x in mc._openings(rows, f.roster(), "character_net_guid")))
         high = 0xFFFFFFFF
         rows = f.rows(2, character_net_guid=[200, 200], initial_packet_id=high,
                       packet_id=high, time_ms=high)
