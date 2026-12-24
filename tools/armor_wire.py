@@ -262,9 +262,9 @@ class Decoder:
                 "declaration_group": path, "function_handle": h, "value": value}
 
     def _plasma_reset(self, previous, i, flag):
-        # Two native bodies ended after bNewAlive, immediately following
+        # These native bodies ended after bNewAlive, immediately following
         # a full-pool call on the item. Never fill in NewLife from the pool.
-        if (self.version not in ("13.02", "13.05") or flag["group_path"] != NATIVE + CNC
+        if (self.version not in ("13.01", "13.02", "13.05") or flag["group_path"] != NATIVE + CNC
                 or previous is None):
             return False
         j, row = previous

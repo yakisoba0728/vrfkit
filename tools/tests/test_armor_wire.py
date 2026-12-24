@@ -187,13 +187,15 @@ class WireTests(unittest.TestCase):
 
     def test_native_plasma_omission_after_full_pool_has_no_implicit_amount(self):
         flag = lives(25.)[1]
-        for build in ("13.02", "13.05"):
+        for build in ("13.01", "13.02", "13.05"):
             reset = decoder(build=PREFIX + build).decode([(20, flag)], previous=(19, full_pool()))
             self.assertEqual(reset["kind"], "set_life")
             self.assertTrue(reset["alive"])
             self.assertIsNone(reset["value"])
             self.assertIsNone(reset["parameter_bit_offset"])
             self.assertEqual(reset["force_pool_row_ordinal"], 19)
+            with self.assertRaisesRegex(WireError, "armor_missing_amount"):
+                decoder(build=PREFIX + build).decode([(20, flag)], previous=(18, full_pool()))
         # A different item on the same channel must never supply the reset.
         two = decoder(opens=[opening(PLASMA), opening(PLASMA, 46)])
         for change in (dict(packet_id=49), dict(packet_id=51), dict(packet_id=None), dict(time_ms=101),
@@ -208,7 +210,7 @@ class WireTests(unittest.TestCase):
         whole = preserved(command(2, 2, body((1, BitWriter().write(1, 1)))))
         for invalid, row, previous in [(decoder(), flag, (18, full_pool())), (decoder(), flag, (19, pool(50.))),
                                        (decoder(), whole, (19, full_pool())),
-                                       (decoder(build=PREFIX + "13.01"), flag, (19, full_pool()))]:
+                                       (decoder(build=PREFIX + "13.04"), flag, (19, full_pool()))]:
             with self.assertRaises(WireError):
                 invalid.decode([(20, row)], previous=previous)
 
