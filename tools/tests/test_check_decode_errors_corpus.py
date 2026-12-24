@@ -4,8 +4,10 @@ The summary patterns themselves are test_summary_counters.py's.
 """
 import contextlib
 import re
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 
 from support import TempDirTestCase, run_cli
@@ -570,6 +572,24 @@ class MainWiringTests(TempDirTestCase):
                 (self.corpus / name).unlink()
                 self.assertEqual(code, 1, output)
                 self.assertIn(expected, output)
+
+    def test_a_spawn_oserror_is_a_per_replay_error_and_redacts_its_path(self):
+        secret = "/private/player/session-identifier.vrf"
+        with mock.patch.object(guard.sc, "vrfkit",
+                               side_effect=OSError(13, "Permission denied", secret)):
+            code, output = self.run_main("a.vrf", extra_args=["--redact-identifiers"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("replay-0001: could not start process", output)
+        self.assertNotIn(secret, output)
+        self.assertNotIn("session-identifier", output)
+
+    def test_a_timeout_is_reported_as_a_timeout_not_a_spawn_error(self):
+        with mock.patch.object(guard.sc, "vrfkit",
+                               side_effect=subprocess.TimeoutExpired("vrfkit", 600)):
+            code, output = self.run_main("a.vrf")
+        self.assertEqual(code, 1, output)
+        self.assertIn("a.vrf: timeout", output)
+        self.assertNotIn("could not start process", output)
 
     def test_no_vrf_files_is_a_controlled_failure(self):
         code, output = self.run_main()

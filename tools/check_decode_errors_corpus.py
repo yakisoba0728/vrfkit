@@ -193,6 +193,8 @@ def _export_one(
         return read_counters(text, code, require_checkpoints=with_checkpoints)
     except subprocess.TimeoutExpired:
         return None, "timeout"
+    except OSError as exc:
+        return None, f"could not start process: {exc}"
     finally:
         shutil.rmtree(out, ignore_errors=True)
 
