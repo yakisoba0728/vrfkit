@@ -14,19 +14,10 @@ import pyarrow.compute as pc
 import cellular_footsteps as steps
 import cellular_grid as grid
 import continuous_effects as effects
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, packed_guid, text
 
 COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
            "value_bool", "value_i64", "value_f64", "value_str"]
-
-
-def _packed(value):
-    data = bytearray()
-    while value >= 128:
-        data.append((value & 127) * 2 + 1)
-        value >>= 7
-    data.append(value * 2)
-    return bytes(data)
 
 
 def checkpoints(export):
@@ -42,7 +33,7 @@ def checkpoints(export):
 
 def _mask(ids):
     values = pa.array(sorted(ids), pa.int64())
-    blobs = pa.array([_packed(v) for v in ids], pa.binary())
+    blobs = pa.array([packed_guid(v) for v in ids], pa.binary())
 
     def mask(batch):
         name, group = text(batch, "field_name"), text(batch, "group_path")
@@ -109,7 +100,7 @@ def groups(export, population, targets):
     """Yield patch calls, then all selected one-shots, in order within each kind."""
     columns = COLUMNS if population == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
     path = export / (population + ".parquet")
-    encoded = {k: {_packed(v) for v in ids} for k, ids in targets.items()}
+    encoded = {k: {packed_guid(v) for v in ids} for k, ids in targets.items()}
     mask = _mask(set().union(*targets.values()))
     current, heads = [], {}
     for i, row in iter_selected(path, columns, mask):

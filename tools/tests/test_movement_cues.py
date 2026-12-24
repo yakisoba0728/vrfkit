@@ -139,8 +139,3 @@ class MovementCueTests(unittest.TestCase):
                 self.decode([r for _, r in rows])
         [(label, rows)] = self.select([shot[0], field_row(), *shot[1:]])
         self.assertEqual((label, rows), ("cues", [(0, shot[0])]))
-        for v in (0, 1, 127, 128, 129, 16383, 16384, 0xFFFFFFFF):
-            self.assertEqual(cues._packed(v), packed(v))
-        for v in (-1, 2**32):
-            with self.assertRaises(WireError):
-                cues._packed(v)

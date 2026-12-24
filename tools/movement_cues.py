@@ -11,7 +11,7 @@ import continuous_values as values
 from inventory_slots import BUILDS, reference
 from movement_cue_routes import RULES, SHOT, SLIDE
 from movement_timeline import CHECKSUM
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, packed_guid, text
 
 COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
            "value_bool", "value_i64", "value_f64", "value_str"]
@@ -20,13 +20,6 @@ SHOT_ARGS = {k: effects.BEFORE[k] for k in (0, 1, 2, 10, 22, 23, 24)}
 SHOT_ARGS.update({k - 4: v for k, v in effects.AFTER.items()})
 REQUIRED = {"EffectContainer", "WaitOnReplicationActor", "249", "Translation", "Scale3D",
             "StartMovementTime", "AllianceFilter"}
-
-
-def _packed(v):
-    if not 0 <= v <= 0xFFFFFFFF:
-        raise WireError("movement_cue_guid")
-    return bytes(((v >> k) & 127) * 2 + int(v >> (k + 7) != 0)
-                 for k in range(0, max(1, v.bit_length()), 7))
 
 
 def _manager(batch):
@@ -42,7 +35,7 @@ def selected(export, registry):
     """
     ids = [a for a, (leaf, _) in registry.items() if leaf in RULES]
     refs = pa.array(ids, pa.int64())
-    packed = pa.array([_packed(a) for a in ids], pa.binary())
+    packed = pa.array([packed_guid(a) for a in ids], pa.binary())
 
     def mask(batch):
         names, crc = text(batch, "field_name"), batch.column("compatible_checksum")

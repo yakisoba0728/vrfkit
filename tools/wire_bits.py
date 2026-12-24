@@ -28,6 +28,18 @@ class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
 
 
+def packed_guid(value: int) -> bytes:
+    """Match a NetGUID in raw RPC columns even if the typed overlay disagrees."""
+    if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+        raise WireError("invalid_guid")
+    data = bytearray()
+    while value >= 128:
+        data.append((value & 127) * 2 + 1)
+        value >>= 7
+    data.append(value * 2)
+    return bytes(data)
+
+
 class Bits:
     """LSB-first reader over a window, bounded to [pos, end). The class
     attributes are the rejection reasons a tool records; subclasses rename them."""

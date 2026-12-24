@@ -124,6 +124,13 @@ class TakeTests(unittest.TestCase):
 
 
 class PackedTests(unittest.TestCase):
+    def test_guid_selection_uses_minimal_uint32_windows(self):
+        for v in (0, 1, 127, 128, 129, 16383, 16384, 2**21 - 1, 2**21, 2**28 - 1, 2**28, 0xFFFFFFFF):
+            self.assertEqual(wire.packed_guid(v), packed(v))
+        for v in (-1, 2**32, True, None, 128.0):
+            with self.assertRaises(wire.WireError):
+                wire.packed_guid(v)
+
     def test_int_packed_round_trips_across_byte_counts(self):
         for value in (0, 1, 127, 128, 16383, 16384, 2**21, 2**28 - 1, 2**28, 2**32 - 1):
             with self.subTest(value=value):
