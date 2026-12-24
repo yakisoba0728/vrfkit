@@ -19,7 +19,8 @@ from test_extract_aim_targets import load, write
 import test_health_sources as actors
 import test_phase_samples as clocks
 from test_resource_links import death
-from test_resource_respawns import ultimate
+from test_resource_respawns import CRC, INVENTORY, actor as body_actor, respawn, ultimate
+from wire_bits import InputError, WireError
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_ability_resources as tool
 
@@ -43,10 +44,18 @@ def sequence():
     return sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
 
 
-def fixture(root, rows, *, events=None):
+def fixture(root, rows, *, events=None, extra=(), declared=None, registry=None):
     return views.fixture(root, rows, events=events or [views.inv.event(125), death(2092, who=20)],
-                         registry={**people.REGISTRY, **{n: (p, 210) for n, p in SLOTS.values()}},
-                         declared=fields.DECLARED)
+                         extra=extra,
+                         registry={**people.REGISTRY, **{n: (p, 210) for n, p in SLOTS.values()},
+                                   **(registry or {})},
+                         declared={**fields.DECLARED, **(declared or {})})
+
+
+def smonk_fixture(root, rows, *, events=None):
+    return fixture(root, rows, events=events, extra=(body_actor(300),),
+                   declared={INVENTORY: {24: ("RespawnNumber", CRC)}},
+                   registry={302: ("InventoryComponent", 300)})
 
 
 def checkpoint_tables(rows, broken=None):
@@ -242,6 +251,57 @@ class Extract(TempDirTestCase):
         self.assertEqual(cool["end_amounts"][0]["difference"], 1)
         self.assertEqual(load(output, "snapshots"), [])
 
+    def test_active_signals_overlap_counts_and_row_identity(self):
+        rows = sequence()
+        rows.extend([
+            respawn(22000, 1, 60, actor_net_guid=300, object_net_guid=302, handle=24, channel_index=150),
+            respawn(22000, 1, 61, actor_net_guid=300, object_net_guid=402, handle=24, channel_index=150),
+        ])
+        root = self.tmp()
+        src = smonk_fixture(root, rows, events=[views.inv.event(125), death(2092, who=20),
+                                                ultimate(22000, 300)])
+        output, doc = self.run_report(src, root / "results", saved=False, code=1)
+        counts = doc["counts"]
+        self.assertEqual((counts["resources"], counts["respawns"], counts["ultimates"], counts["rejected"]),
+                         (9, 2, 1, 2))
+        resources, respawns = load(output, "resources"), load(output, "respawns")
+        self.assertEqual([r["physical_row_ordinal"] for r in resources],
+                         [30, 31, 32, 33, 34, 74, 88, 89, 91])
+        self.assertEqual([r["physical_row_ordinal"] for r in respawns], [90, 91])
+        self.assertEqual([r["event_row_ordinal"] for r in load(output, "ultimates")], [2])
+        self.assertEqual((respawns[0]["value"], respawns[0]["difference"]), (1, None))
+        self.assertEqual(resources[-1]["physical_row_ordinal"], respawns[-1]["physical_row_ordinal"])
+        self.assertNotEqual(resources[-1]["status"], "decoded")
+        self.assertNotEqual(respawns[-1]["status"], "decoded")
+
+    def test_handler_precedence_with_active_signals_and_shared_rows(self):
+        life = respawn(22000, 1, 60, actor_net_guid=300, object_net_guid=302, handle=24, channel_index=150)
+
+        for invalid, error, message in (
+            ({"signals"}, InputError, "fields row 90 has invalid time_ms"),
+            ({"resource"}, WireError, "resource_order"),
+            ({"clock"}, WireError, "game_clock_order"),
+            ({"resource", "signals"}, WireError, "resource_order"),
+            ({"resource", "clock"}, WireError, "game_clock_order"),
+            ({"signals", "late_clock"}, WireError, "game_clock_order"),
+        ):
+            with self.subTest(invalid=invalid):
+                rows = sequence()
+                if "resource" in invalid:
+                    next(r for r in rows if r["group_path"] == fields.EQUIP and r["time_ms"] == 1750)["time_ms"] = 500
+                if "signals" in invalid:
+                    rows.append(dict(life, time_ms=None))
+                clock = next(r for r in rows if r["field_name"] == "GamePhaseElapsedTime" and r["time_ms"] == 2000)
+                if "clock" in invalid:
+                    clock["time_ms"] = 1500
+                if "late_clock" in invalid:
+                    rows.append(dict(clock, time_ms=1000, packet_id=70))
+                root = self.tmp()
+                src, dst = smonk_fixture(root, rows), root / "results"
+                with self.assertRaisesRegex(error, f"^{message}$"):
+                    tool.extract(src, dst)
+                self.assertEqual(list(root.iterdir()), [src])
+
     def test_checkpoint_time_scope_identity_and_both_directions(self):
         output, doc = self.report(sequence(), saved=True)
         rows = load(output, "snapshots")
@@ -323,7 +383,8 @@ class Extract(TempDirTestCase):
         src = self.tmp()
         fields = pa.Table.from_pylist([r for _, r in s.lives], schema=FIELD_SCHEMA)
         pq.write_table(fields, src / "fields.parquet")
-        limits = report._forms(s.context, s.history, src, [ultimate(712)])
+        signals = tool.Signals(s.context.stream.roster)
+        limits = report._forms(s.context, s.history, signals, src, [ultimate(712)])
         self.assertEqual(len(limits.forms), 1)
         expected = dict(respawns=2, ultimates=1, post_death=1, smoke_limits=2, forms_with_limit=1,
                         forms_with_death=1, restorations=1, restorations_with_life=1, restorations_with_ultimate=1,

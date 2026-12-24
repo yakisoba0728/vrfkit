@@ -98,9 +98,10 @@ class Stream:
             return "body"
         return None
 
-    def records(self, export):
+    def records(self, export, *collect):
         routes = self.phase_decoder.routes.keys() | self.samples.routes.keys()
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(routes, self.people is not None)):
+        mask = _mask(routes, self.people is not None)
+        for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
             role = self._role(row)
             if role == "cast":
                 self.casts.append((i, row))

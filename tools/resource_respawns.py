@@ -119,14 +119,16 @@ class BodySignals:
 
         return select
 
-    def records(self, export, events):
+    def records(self, export, events, *, rows=None):
         if not self.bodies:
             return
         for i, row in enumerate(events):
             if item := self.event(i, row):
                 yield "ultimates", item
-        probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, self.life_mask(), probe_columns=probe):
+        if rows is None:
+            probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
+            rows = iter_selected(export / "fields.parquet", FIELDS, self.life_mask(), probe_columns=probe)
+        for i, row in rows:
             yield "respawns", self.observe(i, row)
 
 

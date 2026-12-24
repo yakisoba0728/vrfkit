@@ -51,18 +51,32 @@ def _mask(objects, items=None):
     return select
 
 
+class Resources:
+    """The component and item sets used by both selection and decoding."""
+    def __init__(self, roster):
+        self.roster = roster
+        self.objects = _components(roster.registry)
+        self.items = {a for a in self.objects.values() if a}
+        self.mask = _mask(self.objects, self.items)
+
+    def records(self, rows, context, emit):
+        roster = self.roster
+        decoder = Decoder(roster.build, roster.declared, roster.registry, roster.actors)
+        for i, row in rows:
+            a, g = row["actor_net_guid"], row["group_path"]
+            if g in COMPONENTS or row["object_net_guid"] in self.objects:
+                yield decoder.observe(i, row)
+            elif row["field_name"] == KILLS or g == SCORES:
+                emit("scores", context.score(i, row))
+            elif a in self.items and (row["field_name"] == "Owner"
+                                      or g == roster.actors.opens.get(a, {}).get("class_path")):
+                emit("owners", context.owner(i, row))
+
+
 def main(export, roster, context, emit):
-    objects = _components(roster.registry)
-    items = {a for a in objects.values() if a}
-    decoder = Decoder(roster.build, roster.declared, roster.registry, roster.actors)
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(objects, items), probe_columns=PROBE):
-        a, g = row["actor_net_guid"], row["group_path"]
-        if g in COMPONENTS or row["object_net_guid"] in objects:
-            yield decoder.observe(i, row)
-        elif row["field_name"] == KILLS or g == SCORES:
-            emit("scores", context.score(i, row))
-        elif a in items and (row["field_name"] == "Owner" or g == roster.actors.opens.get(a, {}).get("class_path")):
-            emit("owners", context.owner(i, row))
+    resources = Resources(roster)
+    rows = iter_selected(export / "fields.parquet", FIELDS, resources.mask, probe_columns=PROBE)
+    yield from resources.records(rows, context, emit)
 
 
 def _scopes(export):

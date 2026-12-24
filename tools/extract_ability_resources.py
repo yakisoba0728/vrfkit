@@ -29,7 +29,7 @@ from resource_links import Context
 from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
-from wire_bits import WireError, read_parquet
+from wire_bits import PendingRows, WireError, read_parquet
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
@@ -136,9 +136,8 @@ class Report:
                     self.counts[p+"phase_cast"] += bool(item[p+"reported_phase"])
                     self.counts[p+"buy_end_cast"] += bool(item[p+"buy_end"])
 
-    def _forms(self, context, history, export, events):
-        signals = Signals(context.stream.roster)
-        for key, record in signals.records(export, events):
+    def _forms(self, context, history, signals, export, events, rows=None):
+        for key, record in signals.records(export, events, rows=rows):
             self.emit(key, record)
         limits = Limits(context, history, signals)
         for change in limits.changes:
@@ -165,13 +164,16 @@ class Report:
         for i, event in enumerate(events):
             if event["group"] == "characterDeath" or event["payload_name"] == DEATH_NAME:
                 self.emit("deaths", context.death(i, event))
-        for name, record in stream.records(export):
+        resources, signals = resource_stream.Resources(roster), Signals(roster)
+        fields = PendingRows(resources.mask)
+        respawns = PendingRows(signals.life_mask())
+        for name, record in stream.records(export, fields, respawns):
             self.emit(name, record)
         casts, game = self._casts(context)
-        history = History(resource_stream.main(export, roster, context, self.emit), roster.actors)
+        history = History(resources.records(fields, context, self.emit), roster.actors)
         for row in history.rows:
             self.emit("resources", row)
-        limits = self._forms(context, history, export, events)
+        limits = self._forms(context, history, signals, export, events, respawns)
         samples = stream.samples.by_field
         amounts = Amounts(history)
         self._links(context, history, amounts, Spending(casts, samples.get((game, ELAPSED), ())))
