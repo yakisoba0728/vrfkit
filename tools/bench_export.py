@@ -16,7 +16,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import math
 import shutil
 import statistics
 import sys
@@ -38,14 +37,12 @@ DEFAULT_TOLERANCE = 0.25
 
 def positive_finite(value: float, name: str) -> None:
     """Reject missing/invalid measurements instead of treating them as noise."""
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value <= 0):
+    if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
         raise ValueError(f"{name} must be positive and finite, got {value!r}")
 
 
 def valid_tolerance(value: float) -> None:
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or not 0 <= value < 1):
+    if type(value) not in (int, float) or not 0 <= value < 1:
         raise ValueError(f"tolerance must be finite and in [0, 1), got {value!r}")
 
 
@@ -124,9 +121,12 @@ def main() -> int:
                 f"--checkpoints)", file=sys.stderr)
         return 2
     try:
-        # Reject an unusable baseline before spending time on an export.
-        if not args.update:
-            positive_finite(stored[key], "baseline")
+        # Check the timing we compare or retain. An update can repair its own slot.
+        slot = TIMINGS[not args.checkpoints] if args.update else key
+        if same_replay and slot in stored:
+            if type(stored[slot]) is not float:
+                raise ValueError(f"baseline {slot} must be a positive and finite float")
+            positive_finite(stored[slot], f"baseline {slot}")
         samples = time_export(args.exe, args.replay, args.repeats, args.checkpoints)
         if len(samples) != args.repeats:
             raise ValueError("benchmark returned the wrong number of samples")

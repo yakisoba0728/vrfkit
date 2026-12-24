@@ -44,14 +44,14 @@ class CompareTests(unittest.TestCase):
             bench.compare(1.0, 0.0, self.TOL)
 
     def test_nonfinite_or_nonpositive_timings_are_not_verdicts(self):
-        for bad in (float("nan"), float("inf"), -float("inf"), 0.0, -1.0, True):
+        for bad in (float("nan"), float("inf"), -float("inf"), 0.0, -1.0, True, 10**500):
             for measured, baseline in ((bad, 1.0), (1.0, bad)):
                 with self.subTest(measured=measured, baseline=baseline):
                     with self.assertRaises(ValueError):
                         bench.compare(measured, baseline, self.TOL)
 
     def test_invalid_tolerance_cannot_disable_regression_detection(self):
-        for bad in (float("nan"), float("inf"), -float("inf"), -0.01, 1.0, True):
+        for bad in (float("nan"), float("inf"), -float("inf"), -0.01, 1.0, True, 10**500):
             with self.subTest(tolerance=bad):
                 with self.assertRaises(ValueError):
                     bench.compare(10.0, 1.0, bad)
@@ -110,7 +110,7 @@ class MainTests(TempDirTestCase):
         """A timing next to a replay it did not time is a plausible number
         for a measurement that never happened."""
         for replay, stored, want in (
-                ("new.vrf", {"export": 1.0, "export_checkpoints": 2.0, "replay": "old.vrf"},
+                ("new.vrf", {"export": 1.0, "export_checkpoints": "bad", "replay": "old.vrf"},
                  {"export": 7.5, "replay": "new.vrf"}),
                 ("m.vrf", {"export": 1.0, "replay": "m.vrf", "export_debug": 2.0},
                  {"export": 7.5, "replay": "m.vrf"})):
@@ -118,6 +118,33 @@ class MainTests(TempDirTestCase):
                 self.baseline.write_text(json.dumps(stored), encoding="utf-8")
                 self.run_bench(self.replay(replay), ["--update"], seconds=7.5)
                 self.assertEqual(self.read(), want)
+
+    def test_update_rejects_an_invalid_other_slot_instead_of_copying_it(self):
+        for extra, key, other in ((("--update",), "export", "export_checkpoints"),
+                                  (("--checkpoints", "--update"), "export_checkpoints", "export")):
+            for bad in (0.0, -1.0, True, 2, "2.0", None, [1.0]):
+                with self.subTest(extra=extra, bad=bad):
+                    self.baseline.write_text(json.dumps({key: 1.0, other: bad, "replay": "m.vrf"}),
+                                             encoding="utf-8")
+                    original = self.baseline.read_bytes()
+                    with mock.patch.object(bench, "time_export", return_value=[2.0]) as timed:
+                        code, output = self.cli(self.replay("m.vrf"), extra)
+                    self.assertEqual((code, self.baseline.read_bytes()), (2, original), output)
+                    self.assertIn("positive and finite", output)
+                    timed.assert_not_called()
+
+    def test_checkpoints_update_requires_export_and_replaces_only_the_measured_slot(self):
+        self.baseline.write_text(json.dumps({"export_checkpoints": 2.0, "replay": "m.vrf"}),
+                                 encoding="utf-8")
+        original = self.baseline.read_bytes()
+        with mock.patch.object(bench, "time_export", return_value=[3.0]) as timed:
+            code, output = self.cli(self.replay("m.vrf"), ["--checkpoints", "--update"])
+        self.assertEqual((code, self.baseline.read_bytes()), (2, original), output)
+        timed.assert_not_called()
+        self.baseline.write_text(json.dumps(
+            {"export": 1.0, "export_checkpoints": "bad", "replay": "m.vrf"}), encoding="utf-8")
+        self.assertEqual(self.run_bench(self.replay("m.vrf"), ["--checkpoints", "--update"], 2.5)[0], 0)
+        self.assertEqual(self.read(), {"export": 1.0, "export_checkpoints": 2.5, "replay": "m.vrf"})
 
     def test_update_writes_and_reports_an_unencodable_path_on_a_strict_console(self):
         baseline = self.root / "bench-\uacb0\uacfc.json"
@@ -184,7 +211,7 @@ class MainTests(TempDirTestCase):
                 self.assertFalse(self.baseline.exists())
 
     def test_invalid_stored_timing_is_rejected_before_spawning(self):
-        for seconds in (float("nan"), float("inf"), 0.0, -1.0, True):
+        for seconds in (float("nan"), float("inf"), 0.0, -1.0, True, 2, 10**500):
             with self.subTest(seconds=seconds):
                 self.baseline.write_text(json.dumps({"export": seconds, "replay": "m.vrf"}), encoding="utf-8")
                 with mock.patch.object(bench, "time_export") as timed:
