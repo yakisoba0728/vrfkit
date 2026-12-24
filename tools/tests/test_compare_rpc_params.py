@@ -180,6 +180,53 @@ class FileTest(TempDirTestCase):
         return run(argv=["--reference", str(reference), "--ours", str(ours)])
 
 
+class MalformedReferenceTests(FileTest):
+    def test_malformed_matching_reference_lines_are_input_errors(self):
+        ref = write_reference(self.dir, COMMON)
+        text = ref.read_bytes()
+        ours = write_ours(self.dir / "fields.parquet", COMMON + [listed()])
+        payload = b'{"NewRoundNumber": 1}'
+        for target, bad in (
+            (b'"DamageKilledTarget": true', b'"bDamageKilledTarget": NaN'),
+            (b'true', b'[false]'), (b'true', b'"false"'), (b'true', b'2'),
+            (payload, b'[1]'), (payload, b'[]'), (payload, b'{"NewRoundNumber": 1.5}'),
+            (payload, b'{"NewRoundNumber": 0, "NewRoundNumber": 1}'),
+            (payload, b'{"NewRoundNumber": 1, "x": "\xff"}'),
+            (b'"packet_id": 1000', b'"packet_id": [1000]'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertIn(target, text)
+                ref.write_bytes(text.replace(target, bad))
+                code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
+                self.assertEqual(code, 2)
+                self.assertIn("FAILED:", error)
+
+    def test_reference_skips_undecoded_calls_but_counts_unrelated_payloads(self):
+        ref = write_reference(self.dir, COMMON[-1:])
+        call = json.loads(ref.read_text(encoding="utf-8"))
+        del call["payload"]
+        rows = [call, *(dict(call, payload=p) for p in (None, {}, {"Other": 1}))]
+        ref.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        self.assertEqual(guard.load_cs_records(ref), [((1002, 5, 5, 2, "MulticastEndRound"), {})])
+
+    def test_nonfinite_primitive_in_parquet_is_an_input_error(self):
+        ref = write_reference(self.dir, COMMON)
+        ours = write_ours(self.dir / "fields.parquet", COMMON + [listed(DamageDealt=float("inf"))])
+        code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED:", error)
+
+    def test_unreadable_manifest_falls_back_to_unknown_replay(self):
+        ref = write_reference(self.dir, COMMON)
+        ours = write_ours(self.dir / "fields.parquet", COMMON)
+        for invalid in ("[" * 10000 + "]" * 10000,
+                        '{"source_sha256":null,"source_sha256":"' + LISTED.replay_sha256 + '"}'):
+            (self.dir / "manifest.json").write_text(invalid, encoding="utf-8")
+            code, out = run(argv=["--reference", str(ref), "--ours", str(ours)])
+            self.assertEqual(code, 2)
+            self.assertIn("Replay: UNKNOWN", out)
+
+
 class ExpectedDifferenceTests(FileTest):
     """The one listed record, and nothing wider."""
 
