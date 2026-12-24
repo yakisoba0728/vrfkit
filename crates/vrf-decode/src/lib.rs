@@ -31,8 +31,10 @@
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
+//! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
 //! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
 //! | `input_event` | Opt-in input capture variant decoder |
+//! | `temporary_death` | Opt-in reader for temporary-death section changes |
 //! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!
 //! # Feature flags
@@ -68,6 +70,8 @@ pub mod fastarray;
 pub mod gameplay_effects;
 
 pub mod input_event;
+
+pub mod temporary_death;
 
 pub mod unique_net_id;
 
