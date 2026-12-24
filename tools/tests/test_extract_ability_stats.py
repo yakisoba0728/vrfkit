@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -320,6 +321,52 @@ class CastTests(AbilityFixture):
                              *shown, window(100, 1, COMP_1, [(0, [])])])["counts"]
         self.assertEqual(counts["EffectLocations element rows that disagree with their window"], 1)
 
+    def test_non_finite_payloads_are_rejected_like_untyped_and_malformed_rows(self):
+        for label, value in (("nan", float("nan")), ("inf", float("inf")),
+                             ("-inf", float("-inf")), ("1e309", float("1e309"))):
+            with self.subTest(value=label):
+                document = self.build([*cast_rows(100, 1, COMP_1, 0, cast_time=value),
+                                       window(100, 1, COMP_1, [(0, [])])])
+                self.assertEqual(document["casts"], [])
+                self.assertEqual(document["counts"]["elements without an identity"], 1)
+                (cast,) = self.build([
+                    *cast_rows(100, 1, COMP_1, 0, location=f"({label},0,0)"),
+                    window(100, 1, COMP_1, [(0, [])])])["casts"]
+                self.assertEqual((cast["cast_x"], cast["cast_y"], cast["cast_z"]),
+                                 (None, None, None))
+                leaves = [(0, [(LOCATIONS_ELEMENT, 192, struct.pack("<ddd", value, 0.0, 0.0))]),
+                          (1, [(LOCATIONS_ELEMENT, 192, struct.pack("<ddd", 9.0, 8.0, 7.0))])]
+                raw, width = array(leaves)
+                rows = [*cast_rows(100, 1, COMP_1, 0),
+                        *effect_rows(100, 1, COMP_1, 0, value=value, time=value),
+                        *target_rows(100, 1, COMP_1, 0, 0, 0, 10, value),
+                        *locations_rows(100, 1, COMP_1, 0, (1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
+                        window(100, 1, COMP_1, [(0, [effects_leaf((0, 1))])]),
+                        row(500, 2, COMP_1, child(0, "EffectLocations"), handle=LOCATIONS_ARRAY,
+                            bit_count=width, raw_bits=raw)]
+                document = self.build(rows)
+                cast = document["casts"][0]
+                self.assertEqual([(e["value"], e["time"]) for e in cast["effects"]],
+                                 [(None, None)])
+                self.assertEqual([t["value"] for t in cast["effects"][0]["affected_targets"]],
+                                 [None])
+                self.assertEqual(cast["effect_locations"], [None, None])
+                self.assertEqual(document["counts"]["EffectLocations windows"], 2)
+                self.assertEqual(
+                    document["counts"]["EffectLocations windows that did not decode"], 1)
+        zeros = self.build([
+            *cast_rows(100, 1, COMP_1, 0, cast_time=0.0, location="(0.0,0.0,0.0)"),
+            *effect_rows(100, 1, COMP_1, 0, value=0.0, time=0.0),
+            *target_rows(100, 1, COMP_1, 0, 0, 0, 10, 0.0),
+            *locations_rows(100, 1, COMP_1, 0, (0.0, 0.0, 0.0)),
+            window(100, 1, COMP_1, [(0, [effects_leaf((0, 1))])])])
+        cast = zeros["casts"][0]
+        self.assertEqual((cast["cast_time"], cast["cast_x"], cast["cast_y"], cast["cast_z"]),
+                         (0.0, 0.0, 0.0, 0.0))
+        self.assertEqual((cast["effects"][0]["value"], cast["effects"][0]["time"],
+                          cast["effects"][0]["affected_targets"][0]["value"]), (0.0, 0.0, 0.0))
+        self.assertEqual(cast["effect_locations"], [{"x": 0.0, "y": 0.0, "z": 0.0}])
+
     def test_an_indexed_row_that_is_not_an_effect_location_stays_unrecognised(self):
         rows = [*self.full_cast(), row(100, 1, COMP_1, f"{child(0, 'Slot')}[0]", value_i64=1),
                 row(100, 1, COMP_1, f"{child(0, 'EffectLocations', effect=0)}[0]", value_i64=1)]
@@ -415,6 +462,17 @@ class CliTests(AbilityFixture):
         first = out.read_bytes()
         run_cli(ability.main, "--export", self.export, "--out", out)
         self.assertEqual(out.read_bytes(), first)
+
+    def test_a_non_finite_document_is_never_published(self):
+        self.write([*cast_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [])])])
+        out = self.root / "ability_stats.json"
+        document = ability.build(self.export)
+        document["casts"][0]["cast_time"] = float("nan")
+        with mock.patch.object(ability, "build", return_value=document):
+            code, stdout, stderr = run_cli(ability.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("FAILED:", stderr)
+        self.assertFalse(out.exists())
 
     def test_a_failing_build_exits_one_and_writes_nothing(self):
         self.write([*cast_rows(100, 1, COMP_1, 0)], declared=False)

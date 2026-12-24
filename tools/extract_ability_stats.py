@@ -88,13 +88,18 @@ COUNT_KEYS = (
 )
 
 
+def _finite(value):
+    """A numeric value, or None when it is non-finite like an untyped row."""
+    return value if value is None or math.isfinite(value) else None
+
+
 def _vector(value):
     """`(x,y,z)` of a CastLocation string, or None."""
     try:
         x, y, z = map(float, value.strip("()").split(","))
     except (AttributeError, ValueError):
         return None
-    return x, y, z
+    return (x, y, z) if all(map(math.isfinite, (x, y, z))) else None
 
 
 class ActorState:
@@ -232,13 +237,21 @@ def _apply_locations(state: ActorState, index: int, raw: bytes, bit_count: int, 
     # The parsed capacity and changed indices are known. On a malformed
     # delta, expose every changed position as missing, including positions
     # that used to have a value. Never apply a prefix of the new points.
-    for _, _, width, _ in leaves:
-        if width != VECTOR_WIDTH:
-            for element, _, _, _ in leaves:
-                locations[element] = None
-            raise InputError(f"EffectLocations element is {width} bits wide")
-    for element, _, _, payload in leaves:
-        locations[element] = struct.unpack("<ddd", payload)
+    try:
+        decoded = []
+        for element, _, width, payload in leaves:
+            if width != VECTOR_WIDTH:
+                raise InputError(f"EffectLocations element is {width} bits wide")
+            point = struct.unpack("<ddd", payload)
+            if not all(map(math.isfinite, point)):
+                raise InputError("EffectLocations element is non-finite")
+            decoded.append((element, point))
+    except InputError:
+        for element, _, _, _ in leaves:
+            locations[element] = None
+        raise
+    for element, point in decoded:
+        locations[element] = point
 
 
 def _element_agrees(state: ActorState, cast: int, element: int, row: dict) -> bool:
@@ -264,7 +277,7 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
             counts["unrecognised member rows"] += 1
             return
         value = row["value_str"] if key in ("player", "cast_location") else (
-            row["value_f64"] if key == "cast_time" else row["value_i64"])
+            _finite(row["value_f64"]) if key == "cast_time" else row["value_i64"])
         cast[key] = _vector(value) if key == "cast_location" else value
         return
     effect = ActorState.element(cast["effects"], int(effect_i), lambda: {"targets": []})
@@ -273,15 +286,17 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
         if key is None:
             counts["unrecognised member rows"] += 1
             return
-        effect[key] = {"statistic": row["value_i64"], "localized_stat": row["value_str"],
-                       "value": row["value_f64"], "time": row["value_f64"]}[key]
+        if key in ("value", "time"):
+            effect[key] = _finite(row["value_f64"])
+        else:
+            effect[key] = row["value_i64"] if key == "statistic" else row["value_str"]
         return
     key = TARGET_MEMBERS.get(member)
     if key is None:
         counts["unrecognised member rows"] += 1
         return
     target = ActorState.element(effect["targets"], int(target_i), dict)
-    target[key] = row["value_i64"] if key == "affected_player" else row["value_f64"]
+    target[key] = row["value_i64"] if key == "affected_player" else _finite(row["value_f64"])
 
 
 def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> None:
@@ -446,7 +461,7 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)], allow_nan=False)
 
 
 if __name__ == "__main__":
