@@ -445,9 +445,30 @@ class CasterTests(TargetingFixture):
         c = document["counts"]
         self.assertEqual((c["records before the first round"], c["actors without an actors row"]), (1, 1))
 
-    def test_an_actor_with_two_class_paths_is_counted(self):
-        document = self.build(cursor(2000, 5, P1), actors={ABILITY: [SMOKE, SMOKE + "2"]})
-        self.assertEqual(document["counts"]["actors with more than one class path"], 1)
+    def test_conflicting_class_paths_are_counted_and_never_guessed_in_either_order(self):
+        for paths in ([SMOKE, SMOKE + "2"], [SMOKE + "2", SMOKE]):
+            with self.subTest(paths=paths):
+                document = self.build(cursor(2000, 5, P1), actors={ABILITY: paths})
+                sample = document["cursor_samples"][0]
+                self.assertEqual((sample["actor_class_path"], sample["ability"]), (None, None))
+                c = document["counts"]
+                self.assertEqual((c["actors with more than one class path"],
+                                  c["actors without an actors row"]), (1, 0))
+
+    def test_identical_duplicate_class_paths_are_not_a_conflict(self):
+        document = self.build(cursor(2000, 5, P1), actors={ABILITY: [SMOKE, SMOKE]})
+        sample = document["cursor_samples"][0]
+        self.assertEqual((sample["actor_class_path"], sample["ability"]),
+                         (SMOKE, "Ability_Smonk_E_MapTargetSmokeV2_C"))
+        self.assertEqual(document["counts"]["actors with more than one class path"], 0)
+
+    def test_a_present_actor_row_with_a_null_class_path_is_not_missing(self):
+        present = self.build(cursor(2000, 5, P1), actors={ABILITY: [None], OTHER: [SMOKE]})
+        missing = self.build(cursor(2000, 5, P1), actors={OTHER: [SMOKE]})
+        self.assertEqual((present["counts"]["actors without an actors row"],
+                          missing["counts"]["actors without an actors row"]), (0, 1))
+        self.assertEqual((present["cursor_samples"][0]["actor_class_path"],
+                          missing["cursor_samples"][0]["actor_class_path"]), (None, None))
 
     def test_a_packet_that_goes_backwards_is_counted(self):
         self.write(self.base_rows())

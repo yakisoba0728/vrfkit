@@ -374,11 +374,12 @@ def _classes(export, guids, counts) -> dict:
                           lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted))
     seen = defaultdict(set)
     for guid, path in zip(table["actor_net_guid"], table["class_path"]):
+        paths = seen[guid]  # a close may supply the only row, with no class
         if path is not None:
-            seen[guid].add(path)
-    counts["actors without an actors row"] = len(guids - set(seen))
+            paths.add(path)
+    counts["actors without an actors row"] = len(guids - seen.keys())
     counts["actors with more than one class path"] = sum(len(p) > 1 for p in seen.values())
-    return {guid: sorted(paths)[0] for guid, paths in seen.items()}
+    return {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}
 
 
 def _players(subjects, cursor, clicks, rpcs) -> list:
