@@ -50,6 +50,7 @@ pub use limits::MAX_ENCODED_CHUNK_SIZE;
 pub use oodle::{
     ReplayDataMeta, decompress_replay_data, decompress_replay_data_into,
     decompress_replay_data_with_trailing, parse_replay_data_meta, read_replay_data,
+    read_replay_data_into,
 };
 pub use preamble::{Preamble, PreambleReadError, parse_preamble, read_preamble};
 

@@ -523,6 +523,19 @@ fn replay_data_reader_matches_the_slice_at_every_chunk_boundary() {
             let mut input = payload.as_slice();
             let actual = read_replay_data(&mut input, cut, compressed, encrypted);
             assert_eq!(input, &payload[cut..]);
+            let mut input = payload.as_slice();
+            let mut out = vec![0xaa; 9];
+            let reused = read_replay_data_into(&mut input, cut, compressed, encrypted, &mut out);
+            assert_eq!(input, &payload[cut..]);
+            if reused.is_err() {
+                assert!(out.is_empty());
+            }
+            let reused = reused.map(|unread| (out, unread));
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{reused:?}"),
+                "boundary {cut}"
+            );
             let expected =
                 decompress_replay_data_with_trailing(&payload[..cut], compressed, encrypted);
             match (actual, expected) {
@@ -533,6 +546,41 @@ fn replay_data_reader_matches_the_slice_at_every_chunk_boundary() {
                 results => panic!("boundary {cut}: {results:?}"),
             }
         }
+    }
+}
+
+#[test]
+fn replay_data_into_reuses_capacity_and_clears_on_a_short_body_or_tail() {
+    let payload = replay_data(3, 3, &[7, 8, 9, 10]);
+    let mut out = Vec::with_capacity(1024);
+    let ptr = out.as_ptr();
+    for missing in [1, 2] {
+        let unread =
+            read_replay_data_into(&payload[..], payload.len(), false, false, &mut out).unwrap();
+        assert_eq!(unread, 1);
+        assert_eq!(out, [7, 8, 9]);
+        assert_eq!(out.as_ptr(), ptr);
+        let short = &payload[..payload.len() - missing];
+        let result = read_replay_data_into(short, payload.len(), false, false, &mut out);
+        assert!(matches!(result, Err(ContainerReadError::Io(e))
+            if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(out.is_empty());
+    }
+}
+
+#[cfg(feature = "oodle")]
+#[test]
+fn replay_data_into_reuses_the_compressed_output_across_chunks() {
+    let mut out = vec![0xff; 1024];
+    let ptr = out.as_ptr();
+    for bytes in [&[3, 5, 8][..], &[1, 2, 3, 4, 5], &[7]] {
+        let archive = archive_with_unread_input(bytes, 2);
+        let payload = replay_data(archive.len() as i32, bytes.len() as i32, &archive);
+        let unread =
+            read_replay_data_into(&payload[..], payload.len(), true, false, &mut out).unwrap();
+        assert_eq!(unread, 2);
+        assert_eq!(out, bytes);
+        assert_eq!(out.as_ptr(), ptr);
     }
 }
 

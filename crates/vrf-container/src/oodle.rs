@@ -7,7 +7,7 @@
 
 mod reader;
 
-pub use reader::read_replay_data;
+pub use reader::{read_replay_data, read_replay_data_into};
 
 use crate::error::ContainerError;
 use crate::io::le_u32;

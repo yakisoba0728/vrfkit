@@ -8,7 +8,7 @@ use std::thread;
 
 use vrf_container::{
     ChunkType, ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE, Preamble,
-    read_chunk_header, read_preamble, read_replay_data,
+    read_chunk_header, read_preamble, read_replay_data, read_replay_data_into,
 };
 
 use crate::error::{CliError, io_at, open_input};
@@ -205,46 +205,50 @@ fn walk_chunks(
     let mut unknown = 0;
     let mut payload = Vec::new();
     while let Some((kind, size)) = main.next_header()? {
-        if let (
-            Prefetched::Inline {
-                compressed,
-                encrypted,
-            },
-            ChunkType::ReplayData,
-        ) = (&replay_data, kind)
-        {
-            let (plain, unread) = read_replay_data(&mut main.file, size, *compressed, *encrypted)
-                .map_err(read_error)?;
-            on_chunk(Chunk::ReplayData(&plain, unread))?;
-            progress(main.position, main.len)?;
-            continue;
-        }
-        if kind == ChunkType::Event || (checkpoints && kind == ChunkType::Checkpoint) {
-            main.read_payload(size, &mut payload)?;
-            on_chunk(if kind == ChunkType::Event {
-                Chunk::Event(&payload)
-            } else {
-                Chunk::Checkpoint(&payload)
-            })?;
-            progress(main.position, main.len)?;
-            continue;
-        }
-        main.skip_payload()?;
         match kind {
-            ChunkType::ReplayData => {
-                let Prefetched::Helper { chunks } = &replay_data else {
-                    unreachable!("an inline walk decompresses ReplayData above");
-                };
-                let (plain, unread) = chunks.recv().map_err(|_| {
-                    CliError::Usage("the decompression thread stopped".to_owned())
-                })??;
-                on_chunk(Chunk::ReplayData(&plain, unread))?;
+            ChunkType::ReplayData => match &replay_data {
+                // The callback borrows the data only until it returns, so a
+                // serial walk can use the same buffer for every chunk type.
+                Prefetched::Inline {
+                    compressed,
+                    encrypted,
+                } => {
+                    let unread = read_replay_data_into(
+                        &mut main.file,
+                        size,
+                        *compressed,
+                        *encrypted,
+                        &mut payload,
+                    )
+                    .map_err(read_error)?;
+                    on_chunk(Chunk::ReplayData(&payload, unread))?;
+                }
+                Prefetched::Helper { chunks } => {
+                    main.skip_payload()?;
+                    let (plain, unread) = chunks.recv().map_err(|_| {
+                        CliError::Usage("the decompression thread stopped".to_owned())
+                    })??;
+                    on_chunk(Chunk::ReplayData(&plain, unread))?;
+                }
+            },
+            ChunkType::Event => {
+                main.read_payload(size, &mut payload)?;
+                on_chunk(Chunk::Event(&payload))?;
             }
-            // Main-only callers count snapshots without buffering.
-            ChunkType::Checkpoint => on_chunk(Chunk::Checkpoint(&[]))?,
-            ChunkType::Unknown(_) => unknown += 1,
-            ChunkType::Header => {}
-            ChunkType::Event => unreachable!(),
+            ChunkType::Checkpoint if checkpoints => {
+                main.read_payload(size, &mut payload)?;
+                on_chunk(Chunk::Checkpoint(&payload))?;
+            }
+            ChunkType::Checkpoint => {
+                // Main-only callers count snapshots without buffering.
+                main.skip_payload()?;
+                on_chunk(Chunk::Checkpoint(&[]))?;
+            }
+            ChunkType::Unknown(_) => {
+                main.skip_payload()?;
+                unknown += 1;
+            }
+            ChunkType::Header => main.skip_payload()?,
         }
         progress(main.position, main.len)?;
     }

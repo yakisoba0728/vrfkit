@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Read};
 
 use super::{
     OODLE_HEADER_BYTES, REPLAY_DATA_PROLOGUE_BYTES, archive_sizes, inflate_into, parse_meta,
-    plaintext_size,
+    plaintext_size, shrink_retained,
 };
 use crate::{ContainerError, ContainerReadError, MAX_ENCODED_CHUNK_SIZE};
 
@@ -22,6 +22,37 @@ pub fn read_replay_data(
     compressed: bool,
     encrypted: bool,
 ) -> Result<(Vec<u8>, usize), ContainerReadError> {
+    let mut plain = Vec::new();
+    let unread = read_replay_data_into(reader, size, compressed, encrypted, &mut plain)?;
+    Ok((plain, unread))
+}
+
+/// Read one chunk into reusable storage and return its unused byte count,
+/// with the same framing and error handling as [`read_replay_data`]. On
+/// success `out` holds exactly the plaintext. Any error clears it, including
+/// an I/O failure in the unread tail. Before sizing the output, the reader
+/// releases excess capacity retained beyond 16 MiB from a previous chunk.
+pub fn read_replay_data_into(
+    reader: impl Read,
+    size: usize,
+    compressed: bool,
+    encrypted: bool,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerReadError> {
+    let result = read_into(reader, size, compressed, encrypted, out);
+    if result.is_err() {
+        out.clear();
+    }
+    result
+}
+
+fn read_into(
+    reader: impl Read,
+    size: usize,
+    compressed: bool,
+    encrypted: bool,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerReadError> {
     if size > MAX_ENCODED_CHUNK_SIZE as usize {
         return Err(ContainerError::InvalidChunkSize {
             size: i32::try_from(size).unwrap_or(i32::MAX),
@@ -29,7 +60,7 @@ pub fn read_replay_data(
         .into());
     }
     let mut chunk = reader.take(size as u64);
-    let decoded = read_body(&mut chunk, size, compressed, encrypted);
+    let decoded = read_body_into(&mut chunk, size, compressed, encrypted, out);
     if matches!(decoded, Err(ContainerReadError::Io(_))) {
         return decoded;
     }
@@ -44,12 +75,13 @@ pub fn read_replay_data(
     decoded
 }
 
-fn read_body(
+fn read_body_into(
     chunk: &mut impl Read,
     size: usize,
     compressed: bool,
     encrypted: bool,
-) -> Result<(Vec<u8>, usize), ContainerReadError> {
+    plain: &mut Vec<u8>,
+) -> Result<usize, ContainerReadError> {
     if encrypted {
         return Err(ContainerError::EncryptedNotSupported.into());
     }
@@ -63,15 +95,15 @@ fn read_body(
     chunk.read_exact(header)?;
     let meta = parse_meta(header, size)?;
     let available = size - REPLAY_DATA_PROLOGUE_BYTES;
-    let mut plain = Vec::new();
     if !compressed {
         let len = plaintext_size(&meta, available)?;
+        shrink_retained(plain);
         plain
             .try_reserve_exact(len)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         plain.resize(len, 0);
-        chunk.read_exact(&mut plain)?;
-        return Ok((plain, meta.trailing_bytes));
+        chunk.read_exact(plain.as_mut_slice())?;
+        return Ok(meta.trailing_bytes);
     }
     let (compressed_len, plain_len) = archive_sizes(
         &header[REPLAY_DATA_PROLOGUE_BYTES..],
@@ -93,12 +125,12 @@ fn read_body(
             .take(compressed_len as u64),
         error: None,
     };
-    let result = inflate_into(&mut input, first, compressed_len, plain_len, &mut plain);
+    let result = inflate_into(&mut input, first, compressed_len, plain_len, plain);
     if let Some(error) = input.error {
         return Err(error.into());
     }
     result?;
-    Ok((plain, meta.trailing_bytes + input.reader.limit() as usize))
+    Ok(meta.trailing_bytes + input.reader.limit() as usize)
 }
 
 /// The codec converts an input error into a decode error. Preserve the
