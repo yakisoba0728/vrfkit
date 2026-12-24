@@ -8,7 +8,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 use vrf_decode::apply_overlay_resolved;
-use vrf_decode::cnc::{CncRpc, decode_cnc_payload};
+use vrf_decode::cnc::{CncRpc, decode_cnc_reader};
 use vrf_export::{
     ActorRecord, CheckpointBlockRecord, FieldValue, MovementProvenance, MovementRecord,
     MovementSource, PartialRecord, UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
@@ -398,7 +398,10 @@ impl ExportSink<'_> {
         }
 
         self.stats.cnc_bruteforce_payloads_attempted += 1;
-        let Some(rpcs) = decode_cnc_payload(payload, bit_count, ABILITIES_AND_BUFFS_FC) else {
+        let rpcs = BitReader::with_bit_len(payload, u64::from(bit_count))
+            .ok()
+            .and_then(|reader| decode_cnc_reader(reader, ABILITIES_AND_BUFFS_FC));
+        let Some(rpcs) = rpcs else {
             // The preservation row already holds the payload whole; what the
             // caller must not lose is that the walk failed.
             self.stats.cnc_bruteforce_payloads_unwalked += 1;
@@ -415,12 +418,12 @@ impl ExportSink<'_> {
                 bit_count: rpc.payload_bits,
                 // A zero-bit RPC keeps an empty blob here, where
                 // `copy_raw_bits` would give null.
-                raw_bits: cnc_body(payload, bit_count, rpc).and_then(|body| {
-                    if rpc.payload_bits == 0 {
-                        return Some(SmallVec::new());
-                    }
-                    copy_raw_bits(body, rpc.payload_bits)
-                }),
+                raw_bits: if rpc.payload_bits == 0 {
+                    Some(SmallVec::new())
+                } else {
+                    cnc_body(BitReader::new(payload), rpc)
+                        .and_then(|body| copy_raw_bits(body, rpc.payload_bits))
+                },
                 ..FieldValues::default()
             });
             self.stats.cnc_rpcs_emitted += 1;
@@ -434,8 +437,7 @@ fn transpose(v: Option<[f32; 3]>) -> [Option<f32>; 3] {
 }
 
 /// One walked CNC RPC's body: a reader over its `payload_bits` bits.
-fn cnc_body<'p>(payload: &'p [u8], bit_count: u32, rpc: &CncRpc) -> Option<BitReader<'p>> {
-    let mut reader = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
+fn cnc_body<'p>(mut reader: BitReader<'p>, rpc: &CncRpc) -> Option<BitReader<'p>> {
     reader.skip_bits(rpc.payload_offset).ok()?;
     reader.sub_reader(u64::from(rpc.payload_bits)).ok()
 }
@@ -605,9 +607,13 @@ impl ReplicationSink for ExportSink<'_> {
         &mut self,
         _actor_net_guid: NetworkGuid,
         bit_count: u32,
-        reader: BitReader<'_>,
+        mut reader: BitReader<'_>,
     ) -> RepLayoutTailOutcome {
-        let Some(raw_tail) = copy_raw_bits(reader, bit_count) else {
+        let Some(tail) = reader
+            .sub_reader(u64::from(bit_count))
+            .ok()
+            .filter(|_| bit_count > 0)
+        else {
             return RepLayoutTailOutcome::Unpreserved {
                 cause: StreamFailureCause::ReadError,
             };
@@ -621,17 +627,16 @@ impl ReplicationSink for ExportSink<'_> {
         if component == Some(ABILITIES_AND_BUFFS_COMPONENT) {
             // 34 is the minimum of the measured 34..=65 band. Require one
             // handle-1 RPC, an exact end and a set body flag.
-            let rpcs = decode_cnc_payload(&raw_tail, bit_count, ABILITIES_AND_BUFFS_FC);
+            let rpcs = decode_cnc_reader(tail.clone(), ABILITIES_AND_BUFFS_FC);
             if let Some([rpc]) = rpcs.as_deref() {
-                let body = cnc_body(&raw_tail, bit_count, rpc)
+                let body = cnc_body(tail.clone(), rpc)
                     .filter(|body| rpc.handle == 1 && body.clone().read_bit().is_ok_and(|bit| bit));
-                if let Some(raw_body) = body.and_then(|body| copy_raw_bits(body, rpc.payload_bits))
-                {
+                if let Some(body) = body {
                     self.push_field(|names| FieldValues {
                         handle: rpc.handle,
                         field_name: Some(names.intern(CHAINED_CNC_H1_FIELD_NAME)),
                         bit_count: rpc.payload_bits,
-                        raw_bits: Some(raw_body),
+                        raw_bits: copy_raw_bits(body, rpc.payload_bits),
                         ..FieldValues::default()
                     });
                     self.stats.rpcs_emitted += 1;
@@ -645,7 +650,7 @@ impl ReplicationSink for ExportSink<'_> {
         self.push_field(|names| FieldValues {
             field_name: Some(names.intern(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)),
             bit_count,
-            raw_bits: Some(raw_tail),
+            raw_bits: copy_raw_bits(tail, bit_count),
             ..FieldValues::default()
         });
         self.stats.rep_layout_cnc_tails_preserved += 1;
@@ -1000,26 +1005,50 @@ mod tests {
     fn verified_abilities_tail_emits_one_raw_structural_h1_row() {
         let body = [true, false, true, false, true, false, true, false, true];
         let tail = one_h1_cnc_tail(&body);
+        // The tail starts at the current cursor and may have unrelated
+        // bits after it. Neither side belongs to the body.
+        for offset in 0..8 {
+            let mut bits = vec![true; offset];
+            bits.extend_from_slice(&tail);
+            bits.extend([true; 5]);
+            let raw = pack(&bits);
+            let mut reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
+            reader.skip_bits(offset as u64).unwrap();
+            let mut rig = Rig::default();
+            let mut sink = abilities_block(&mut rig, true);
+            let outcome = sink.on_rep_layout_tail(NetworkGuid(89), tail.len() as u32, reader);
+            assert_eq!(outcome, RepLayoutTailOutcome::Decoded { rpc_count: 1 });
+            assert_eq!(sink.records.fields.len(), 1);
+            let row = &sink.records.fields[0];
+            assert_eq!(row.handle, 1);
+            assert_eq!(row.field_name.as_deref(), Some(CHAINED_CNC_H1_FIELD_NAME));
+            assert_eq!(row.bit_count, body.len() as u32);
+            assert_eq!(row.raw_bits.as_deref(), Some(pack(&body).as_slice()));
+            assert_untyped(row);
+            assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 1);
+            assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 0);
+        }
+
         let tail_bytes = pack(&tail);
-        let mut rig = Rig::default();
-        let mut sink = abilities_block(&mut rig, true);
-
-        let outcome = sink.on_rep_layout_tail(
-            NetworkGuid(89),
-            tail.len() as u32,
-            BitReader::with_bit_len(&tail_bytes, tail.len() as u64).unwrap(),
-        );
-
-        assert_eq!(outcome, RepLayoutTailOutcome::Decoded { rpc_count: 1 });
-        assert_eq!(sink.records.fields.len(), 1);
-        let row = &sink.records.fields[0];
-        assert_eq!(row.handle, 1);
-        assert_eq!(row.field_name.as_deref(), Some(CHAINED_CNC_H1_FIELD_NAME));
-        assert_eq!(row.bit_count, body.len() as u32);
-        assert_eq!(row.raw_bits.as_deref(), Some(pack(&body).as_slice()));
-        assert_untyped(row);
-        assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 1);
-        assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 0);
+        for bit_count in [0, tail.len() as u32 + 1] {
+            let mut rig = Rig::default();
+            let mut sink = abilities_block(&mut rig, true);
+            let outcome = sink.on_rep_layout_tail(
+                NetworkGuid(89),
+                bit_count,
+                BitReader::with_bit_len(&tail_bytes, tail.len() as u64).unwrap(),
+            );
+            assert_eq!(
+                outcome,
+                RepLayoutTailOutcome::Unpreserved {
+                    cause: StreamFailureCause::ReadError,
+                },
+                "bit_count {bit_count}"
+            );
+            assert!(sink.records.fields.is_empty(), "bit_count {bit_count}");
+            assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 0);
+            assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 0);
+        }
     }
 
     #[test]
@@ -2313,7 +2342,7 @@ mod tests {
         let data = pack(&bits);
         let bit_count = bits.len() as u32;
         assert!(
-            decode_cnc_payload(&data, bit_count, ABILITIES_AND_BUFFS_FC).is_none(),
+            vrf_decode::cnc::decode_cnc_payload(&data, bit_count, ABILITIES_AND_BUFFS_FC).is_none(),
             "the fixture must not walk under fc=34, or this tests nothing"
         );
 
@@ -2364,6 +2393,45 @@ mod tests {
         assert_eq!(sink.stats.cnc_bruteforce_payloads_attempted, 0);
         assert_eq!(sink.stats.cnc_bruteforce_payloads_unwalked, 0);
     }
+
+    #[test]
+    fn unresolved_cnc_keeps_empty_bodies_and_rejects_truncated_streams() {
+        let mut bits = one_h1_cnc_tail(&[true, false, true]);
+        bits.extend(one_h1_cnc_tail(&[]));
+        for complete in [true, false] {
+            if !complete {
+                bits.pop();
+            }
+            let data = pack(&bits);
+            let mut rig = Rig::default();
+            let mut sink = abilities_block(&mut rig, false);
+            sink.on_unresolved_class_net_cache_payload(
+                unresolved_failure(89, bits.len() as u32),
+                &data,
+            );
+            let fields = &sink.records.fields;
+            assert_eq!(
+                fields[0].field_name.as_deref(),
+                Some(UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME)
+            );
+            assert_eq!(fields[0].raw_bits.as_deref(), Some(data.as_slice()));
+            assert_eq!(
+                sink.stats.cnc_bruteforce_payloads_unwalked,
+                u64::from(!complete)
+            );
+            assert_eq!(sink.stats.cnc_rpcs_emitted, if complete { 2 } else { 0 });
+            if complete {
+                assert_eq!(fields.len(), 3);
+                assert_eq!((fields[1].handle, fields[1].bit_count), (1, 3));
+                assert_eq!(fields[1].raw_bits.as_deref(), Some([5].as_slice()));
+                assert_eq!((fields[2].handle, fields[2].bit_count), (1, 0));
+                assert_eq!(fields[2].raw_bits.as_deref(), Some([].as_slice()));
+            } else {
+                assert_eq!(fields.len(), 1);
+            }
+        }
+    }
+
     /// A dormancy close is exported as `dormant`, not as a despawn; both still
     /// emit a row and count as closes.
     #[test]

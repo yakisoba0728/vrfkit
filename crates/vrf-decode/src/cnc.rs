@@ -19,6 +19,7 @@
 //! band. The framing also carries custom-delta
 //! properties, so a `CncRpc` does not prove a function call.
 
+use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 
 /// Maximum `function_count` to try; real groups declare at most a few dozen.
@@ -109,7 +110,20 @@ pub fn decode_cnc_payload(
     function_count: u32,
 ) -> Option<Vec<CncRpc>> {
     let reader = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
-    let mut rpcs = Vec::new();
+    Some(decode_cnc_reader(reader, function_count)?.into_vec())
+}
+
+/// Walk the remaining bits of a ClassNetCache window, including unaligned
+/// windows, with the same exact-end rule as [`decode_cnc_payload`]. Offsets
+/// are relative to the starting cursor. Most streams hold one RPC, so their
+/// descriptors stay inline. No payload bytes are copied.
+#[must_use]
+pub fn decode_cnc_reader(
+    mut reader: BitReader<'_>,
+    function_count: u32,
+) -> Option<SmallVec<[CncRpc; 2]>> {
+    let reader = reader.sub_reader(reader.bits_remaining()).ok()?;
+    let mut rpcs = SmallVec::new();
     walk(
         reader,
         function_count.max(2),
@@ -415,6 +429,35 @@ mod tests {
         // Includes identical walks at 3 and 4, then a competitor at 9.
         for n in 1..=120 {
             check(&[0; 15], n);
+        }
+    }
+
+    #[test]
+    fn reader_decode_matches_payload_across_offsets_and_cuts() {
+        let fc = 34;
+        let mut w = BitWriter::new();
+        for (handle, payload_bits) in [(1, 0u32), (33, 7), (5, 16), (0, 3)] {
+            w.serialized_int(handle, fc)
+                .int_packed(payload_bits)
+                .repeat(true, payload_bits as usize);
+        }
+        let (raw, n) = w.finish();
+        for offset in 0..=7 {
+            let mut padded = BitWriter::new();
+            padded.repeat(false, offset).bytes(&raw);
+            let (buf, _) = padded.finish();
+            for cut in 0..=n {
+                let mut reader =
+                    BitReader::with_bit_len(&buf, offset as u64 + u64::from(cut)).unwrap();
+                reader.skip_bits(offset as u64).unwrap();
+                let actual = decode_cnc_reader(reader, fc);
+                let expected = decode_cnc_payload(&raw, cut, fc);
+                assert_eq!(
+                    actual.as_deref(),
+                    expected.as_deref(),
+                    "offset {offset} cut {cut}"
+                );
+            }
         }
     }
 }
