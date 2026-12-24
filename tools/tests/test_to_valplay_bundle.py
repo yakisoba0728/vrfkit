@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -185,27 +186,29 @@ def drop_empty_column(export, table, column):
     pq.write_table(read_parquet(path).slice(0, 0).drop([column]), path)
 
 
-class RequiredInputTests(unittest.TestCase):
+class RequiredInputTests(TempDirTestCase):
     """`vrfkit export` writes every table and the manifest in one transaction;
     an export missing one is refused, naming it, before anything is written."""
 
     def test_each_missing_input_is_named_and_nothing_is_written(self):
+        template = write_export(self.tmp() / "template")
         for name in ("manifest.json", "fields.parquet", "actors.parquet",
                      "net_guids.parquet", "events.parquet", "movement.parquet"):
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                export = write_export(Path(tmp) / "export")
+            with self.subTest(name):
+                root = self.tmp()
+                export = shutil.copytree(template, root / "export")
                 (export / name).unlink()
                 with self.assertRaisesRegex(FileNotFoundError, f"^{re.escape(name)} not found"):
-                    bundle.convert(export, Path(tmp) / "out" / "bundle")
-                self.assertFalse((Path(tmp) / "out").exists())
+                    bundle.convert(export, root / "out" / "bundle")
+                self.assertFalse((root / "out").exists())
 
     def test_empty_tables_missing_a_required_column_are_refused(self):
+        template = write_export(self.tmp() / "template")
         for table in ("fields", "movement"):
             for column in SPECS[table]:
-                with self.subTest(table=table, column=column), \
-                        tempfile.TemporaryDirectory() as temp:
-                    root = Path(temp)
-                    export = write_export(root / "export")
+                with self.subTest(table=table, column=column):
+                    root = self.tmp()
+                    export = shutil.copytree(template, root / "export")
                     drop_empty_column(export, table, column)
                     with self.assertRaisesRegex((ValueError, KeyError), column):
                         bundle.convert(export, root / "bundle")
