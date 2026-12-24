@@ -8,11 +8,13 @@
 //!         the schema says so)
 //! ```
 //!
-//! Limits: [`MAX_ELEMENTS`] 4096, [`MAX_FIELDS_PER_ELEMENT`]
-//! 128 and [`MAX_RECURSION_DEPTH`] 12 (real data is 4-5 deep). A limit hit keeps
-//! the remaining bits and counts a truncation. Per-level limits multiply
-//! across nesting. [`MAX_TOTAL_LEAVES`] and [`MAX_TOTAL_PATH_BYTES`] bound
-//! the output of a whole walk, which can repeat one declaration many times.
+//! Each level allows [`MAX_ELEMENTS`] (4096) elements and up to
+//! [`MAX_FIELDS_PER_ELEMENT`] (128) fields per element. At a count limit,
+//! the struct walker emits any excess as a `._raw` tail. At
+//! [`MAX_RECURSION_DEPTH`] (12), a nested container becomes a single leaf.
+//! These leaves also count toward [`MAX_TOTAL_LEAVES`] and
+//! [`MAX_TOTAL_PATH_BYTES`]. Exceeding either output limit stops emission
+//! for the whole walk. Keep the original bits whenever a walk is incomplete.
 //!
 //! One [`FlattenedField`] per leaf, with a path such as
 //! `Rounds[3].Reports[1].DamageDealt`, or `Rounds[0]._h18` where no name is known.
@@ -68,16 +70,14 @@ pub struct ArrayDecodeStats {
     pub fields_emitted: u64,
     /// Number of times a count, depth or output limit was hit.
     pub truncations: u64,
-    /// Read failures or declared-vs-available overruns; the walk abandons the
-    /// rest of the stream, so this is the only sign leaves were lost.
+    /// Read failures, invalid indices, payload overruns or invalid NetGUIDs.
     pub errors: u64,
     /// Declared bits inside a nested window the walk stepped past: what a nested
     /// array left in its window, and every object-reference field after an
     /// element's first. A tally, not an error.
     pub unconsumed_nested_bits: u64,
-    /// Bits left in the root window after the index terminator (a nonzero
-    /// trailer included). A stop that moves `errors` or `truncations` consumes
-    /// the rest of the stream, so it is not counted again here.
+    /// Bits left in the root window after the index terminator, including a
+    /// nonzero trailer. An abandoned tail does not count again here.
     pub unconsumed_root_bits: u64,
     /// Times an element or array level ended at EOF instead of its explicit `0`
     /// terminator: the only sign a payload cut short is not a complete one.
@@ -212,9 +212,10 @@ impl StructArrayDecoder {
     /// With a schema this follows [`Self::decode`] (including nested arrays
     /// and optional zero trailers). With `None` it follows [`Self::decode_exact`].
     ///
-    /// A repeated index in one array or a repeated handle in one element
-    /// returns `None`. The walk still counts every attempted leaf. Check
-    /// [`ArrayDecodeStats::is_clean`] separately for framing and limit failures.
+    /// Returns `None` if the walk encounters a repeated index in one array
+    /// or a repeated handle in one element. The walk still counts the leaves
+    /// it emits. Check [`ArrayDecodeStats::is_clean`] even for `Some`. Framing
+    /// errors and per-level count or depth limits can hide duplicates.
     pub fn decode_unique(
         &mut self,
         data: &[u8],
@@ -308,9 +309,10 @@ pub fn decode_object_ref_array_with_stats(
     object_refs::<false>(data, bit_count, stats).output
 }
 
-/// Like [`decode_object_ref_array_with_stats`], returning `None` for repeated
-/// element indices or repeated handles within an element. Check
-/// [`ArrayDecodeStats::is_clean`] separately before consuming the pairs.
+/// Like [`decode_object_ref_array_with_stats`], returning `None` if the walk
+/// encounters repeated element indices or repeated handles within an element.
+/// Check [`ArrayDecodeStats::is_clean`] even for `Some` since an incomplete
+/// walk can miss duplicates.
 pub fn decode_unique_object_ref_array(
     data: &[u8],
     bit_count: u32,
@@ -362,8 +364,7 @@ fn walk_root(data: &[u8], bit_count: u32, sink: &mut impl Sink, stats: &mut Arra
     stats.unconsumed_root_bits += reader.bits_remaining();
 }
 
-/// One array level. Every stop that moves `errors` or `truncations` consumes
-/// the rest of the stream (skipped, or kept by `keep_tail`), so the caller's
+/// Abandoning an array level consumes its remaining bits so the caller's
 /// residual tally never counts the same stop twice.
 fn walk_array<S: Sink>(reader: &mut BitReader<'_>, sink: &mut S, stats: &mut ArrayDecodeStats) {
     let Ok(element_count) = reader.read_int_packed() else {

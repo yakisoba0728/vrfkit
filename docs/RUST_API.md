@@ -234,9 +234,11 @@ Inspect the separate evidence:
   counts, lost-block counts, partial rejections and capped diagnostic events.
   The log keeps the earliest 16,384 events or stops before their combined
   actor and archetype path text would exceed 8 MiB, whichever comes first.
-  `diagnostics_dropped` counts every omitted event. `NetStats::absorb`
-  applies both limits across passes. Packet and bunch indices remain local
-  to the originating pass, so keep each checkpoint's summary for identity.
+  The first omitted event closes the log, even for later events without
+  paths. `NetStats::absorb` preserves this prefix across passes, and
+  `diagnostics_dropped` counts every omitted event. Packet and bunch
+  indices remain local to each pass, so keep each checkpoint's summary
+  for identity.
   A rejected or unfinished partial open retires the actor it would have
   displaced and increments `failed_reopens_while_open` if that actor is still
   live. A later successful open on the same channel survives the discard.
@@ -551,26 +553,30 @@ For reproducible attribution, merge reports in the same order.
 
 One struct-array walk emits at most 65,536 leaves and 16 MiB of combined
 UTF-8 paths (`MAX_TOTAL_LEAVES` and `MAX_TOTAL_PATH_BYTES`). The first
-excess stops emission and increments `ArrayDecodeStats::truncations` once.
-The walker checks the remaining framing. A new walk starts with both
+excess stops emission and adds one to `ArrayDecodeStats::truncations`.
+The walker continues checking framing and counts any further element,
+field or depth limit violations separately. A new walk starts with both
 budgets restored, including when reusing a `StructArrayDecoder`. Keep the
 raw parent and check `is_clean()` before treating the leaves as complete.
 The exporter publishes children of `MultiContents`, `LifeChangeEvents`
 and `LifeChangeBySection` only after a clean walk. A framing error
-leaves the raw parent intact. Walk counters include attempted leaves even
-when no children are published. Sparse updates keep their wire indices.
+leaves the raw parent intact. `fields_emitted` counts leaves produced by
+the walker, including those the exporter later withholds. Leaves beyond
+the output limits do not count. Sparse updates keep their wire indices.
 
 For unique array keys, use `StructArrayDecoder::decode_unique` or
 `decode_unique_object_ref_array` with the `array` feature. Both return
-`None` for a repeated index within one array or a repeated handle within
-one element. Check `is_clean()` separately for framing errors and limits.
+`None` when they encounter a repeated index within one array or a repeated
+handle within one element. Check `is_clean()` even for `Some`. Framing
+errors and per-level count or depth limits can hide duplicates. The
+two output limits leave the remaining key checks in place.
 The struct method uses exact framing with `None` for the schema and
 accepts the optional zero trailer with a schema. Out-of-order updates
 with distinct indices are valid. The exporter withholds ambiguous
 children and counts one `array_leaf_decode_errors` refusal for a duplicate
-in an otherwise clean walk. The single-object routes still reject a
-repeated index before the walk and record it in `array.errors`. The
-existing low-level walks continue to return repeated entries.
+in an otherwise clean walk. The single-object routes count repeated
+indices with other preflight failures in `array.errors`. The existing
+low-level walks continue to return repeated entries.
 
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
