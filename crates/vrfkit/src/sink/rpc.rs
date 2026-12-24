@@ -717,11 +717,14 @@ impl ExportSink<'_> {
             }
         }
 
+        // Most groups have no colon here. Test that byte before comparing
+        // the whole function name, even when the name itself contains ':'.
+        let width = function_name.len() + 1;
         let mut matches = cache.groups().iter().filter(|group| {
-            group
-                .path
-                .strip_suffix(function_name)
-                .is_some_and(|prefix| prefix.ends_with(':'))
+            let path = group.path.as_bytes();
+            path.len() >= width
+                && path[path.len() - width] == b':'
+                && path.ends_with(function_name.as_bytes())
         });
         let only = matches.next()?;
         matches.next().is_none().then(|| names.intern(&only.path))
@@ -940,6 +943,34 @@ mod tests {
             assert_eq!(found.as_deref(), expected);
             let hit = entry.param_group(1, "Fire", || panic!("expected a memo hit"));
             assert_eq!(hit, found);
+        }
+    }
+
+    #[test]
+    fn rpc_group_suffix_can_include_colons_and_unicode() {
+        use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+
+        let mut cache = NetGuidCache::new();
+        for (index, (path, expected)) in [
+            // The prospective separator falls inside a UTF-8 code point.
+            ("X\u{e9}F\u{f6}:Bar", None),
+            ("Base:F\u{f6}:Bar", Some("Base:F\u{f6}:Bar")),
+            ("Rival:F\u{f6}:Bar", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache
+                .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
+                .unwrap();
+            let found = super::ExportSink::compute_rpc_param_group_path(
+                &cache,
+                "PC_ClassNetCache",
+                "F\u{f6}:Bar",
+                &mut String::new(),
+                &mut Default::default(),
+            );
+            assert_eq!(found.as_deref(), expected);
         }
     }
 
