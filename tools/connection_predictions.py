@@ -16,6 +16,9 @@ def prediction_keys():
 
 
 def _pairs(timeline, time_ms):
+    pairs = getattr(timeline, "pairs", None)
+    if callable(pairs):
+        return pairs(time_ms)
     return {player: {(v["afk"], v["status"]) for v in votes}
             for player, votes in timeline.at(time_ms).items()}
 

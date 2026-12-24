@@ -7,6 +7,7 @@ from operator import itemgetter
 from wire_bits import WireError
 
 _MAX_GUID = 0xFFFFFFFF
+_TIME = itemgetter(0)
 
 
 def _time(value):
@@ -90,26 +91,31 @@ class Timeline:
     def times(self):
         return tuple(sorted(self._times))
 
-    def at(self, time_ms):
+    def _active(self, time_ms, *, ordered):
         if type(time_ms) is not int:
             raise WireError("votes_time")
         if time_ms < 0:
-            return {}
-        found = {}
-        for actor, owners in self._owners.items():
+            return
+        histories = self._owners.items()
+        for actor, owners in sorted(histories) if ordered else histories:
             arrays = self._arrays.get(actor)
             if not arrays:
                 continue
-            oi = bisect_right(owners, time_ms, key=itemgetter(0)) - 1
+            oi = bisect_right(owners, time_ms, key=_TIME) - 1
             if oi < 0:
                 continue
-            owner_time, owner_ordinal, controller = owners[oi]
-            if controller == 0:
+            if owners[oi][2] == 0:
                 continue
-            ai = bisect_right(arrays, time_ms, key=itemgetter(0)) - 1
+            ai = bisect_right(arrays, time_ms, key=_TIME) - 1
             if ai < 0:
                 continue
-            array_time, array_ordinal, slots = arrays[ai]
+            yield actor, owners[oi], arrays[ai]
+
+    def at(self, time_ms):
+        found = {}
+        for actor, owner, array in self._active(time_ms, ordered=True):
+            owner_time, owner_ordinal, controller = owner
+            array_time, array_ordinal, slots = array
             for index, (player, afk, status) in enumerate(slots):
                 found.setdefault(player, []).append({
                     "actor_net_guid": actor,
@@ -122,7 +128,12 @@ class Timeline:
                     "afk": afk,
                     "status": status,
                 })
-        return {
-            player: tuple(sorted(votes, key=itemgetter("actor_net_guid")))
-            for player, votes in sorted(found.items())
-        }
+        return {player: tuple(votes) for player, votes in sorted(found.items())}
+
+    def pairs(self, time_ms):
+        """Project just the distinct (afk, status) pairs used by prediction checks."""
+        found = {}
+        for _, _, array in self._active(time_ms, ordered=False):
+            for player, afk, status in array[2]:
+                found.setdefault(player, set()).add((afk, status))
+        return found

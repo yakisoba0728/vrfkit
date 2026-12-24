@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import unittest
+from collections import Counter
 
 import support
 from connection_history import History
+from connection_predictions import compare
 from test_connection_history import available, owned, read, ref
 from test_connection_scope import OWNER, PLAYER, TWO
 from test_connection_windows import entry
@@ -22,6 +24,14 @@ def owner(time, controller):
 
 def check(history, at=100, index=0):
     return read(history, [*owned(at, second=True), full(at)], index)
+
+
+class FakeTimeline:
+    def __init__(self, snapshots):
+        self.snapshots = snapshots
+
+    def at(self, time_ms):
+        return self.snapshots.get(time_ms, {})
 
 
 class ComparisonTests(unittest.TestCase):
@@ -80,6 +90,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(counts["predicted_base_agree"], 1)
         self.assertEqual(counts["predicted_base_nondefault_agree"], 0)
         self.assertEqual(counts["predicted_base_rotated"], 0)
+
+    def test_compare_falls_back_for_timeline_without_pairs(self):
+        timeline = FakeTimeline({
+            100: {8: ({"afk": False, "status": 4},)},
+            2100: {8: ({"afk": True, "status": 2},)},
+        })
+        counts = Counter()
+        compare(counts, "base", timeline, 100, {8: (False, 4)}, {}, 2000)
+        self.assertEqual((counts["predicted_base_checked"], counts["predicted_base_agree"]), (1, 1))
+        self.assertEqual(counts["predicted_base_later"], 0)
 
     def test_new_controller_requires_a_player_in_the_existing_array(self):
         for addition in ([owner(60, 22)], [ref(PLAYER, 12, 18), owner(60, 18)]):

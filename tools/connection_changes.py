@@ -40,7 +40,7 @@ def _players(players):
 
 
 def _vote(vote, time_ms, previous_actor):
-    if type(vote) is not dict or set(vote) != VOTE_KEY_SET:
+    if type(vote) is not dict or vote.keys() != VOTE_KEY_SET:
         _fail()
     actor = _guid(vote["actor_net_guid"])
     _guid(vote["controller_net_guid"])
@@ -71,7 +71,7 @@ def _snapshot(snapshot, time_ms, wanted):
         for vote in votes:
             previous_actor = _vote(vote, time_ms, previous_actor)
         if key in wanted:
-            result[key] = [{name: vote[name] for name in VOTE_KEYS} for vote in votes]
+            result[key] = votes
     return result
 
 
@@ -98,6 +98,8 @@ def changes(timeline, players):
         except Exception as exc:
             raise WireError(ERROR) from exc
         current_votes = _snapshot(snapshot, time_ms, wanted)
+        # Snapshot all changes before the caller can mutate the source again.
+        pending = []
         for player in players:
             votes = current_votes.get(player, ())
             pairs = {(vote["afk"], vote["status"]) for vote in votes}
@@ -111,11 +113,12 @@ def changes(timeline, players):
                 afk, status = next(iter(pairs))
             else:
                 kind, afk, status = "conflict", None, None
-            yield {
+            pending.append({
                 "time_ms": time_ms,
                 "player_state_net_guid": player,
                 "kind": kind,
                 "afk": afk,
                 "status": status,
-                "votes": [dict(vote) for vote in votes],
-            }
+                "votes": [{name: vote[name] for name in VOTE_KEYS} for vote in votes],
+            })
+        yield from pending
