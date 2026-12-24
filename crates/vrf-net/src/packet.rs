@@ -4,7 +4,7 @@
 //! sentinel `1` bit (see `compute_bit_size`); a zero last byte has none and
 //! the packet is malformed.
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::bunch::{PartialSequence, RawBunchHeader};
 use crate::error::{PartialSequenceKind, Result};
@@ -13,10 +13,6 @@ use crate::types::{ChannelCloseReason, MAX_ACTIVE_CHANNELS, MAX_PACKET_SIZE_BITS
 use vrf_schema::FxHashMap;
 
 use crate::channel_map::ChannelMap;
-
-/// Bound on a channel FName's string, when it is not a hardcoded index. The
-/// same bound the container and schema readers put on an FString.
-const MAX_FSTRING_BYTES: i64 = 1024 * 1024;
 
 /// Result of reading one packet.
 ///
@@ -308,7 +304,7 @@ impl RawPacketReader {
             if reader.read_bit()? {
                 reader.read_int_packed()?;
             } else {
-                reader.validate_fstring(MAX_FSTRING_BYTES)?;
+                reader.validate_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
                 reader.read_i32()?;
             }
         }

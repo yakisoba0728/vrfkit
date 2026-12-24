@@ -10,9 +10,8 @@ pub(crate) const EXPECTED_NETWORK_VERSION: u32 = 19;
 pub(crate) const EXPECTED_ENGINE_NET_PROTO_VERSION: u32 = 32;
 
 pub(crate) const MAX_CUSTOM_VERSION_COUNT: i32 = 1024;
-pub(crate) const MAX_FSTRING_BYTES: i64 = 1024 * 1024;
 pub(crate) const MAX_ENCRYPTION_KEY_BYTES: i32 = 4096;
-/// Tighter than `MAX_FSTRING_BYTES`: the friendly name is user-controlled.
+/// Tighter than `MAX_ARCHIVE_FSTRING_BYTES`: the friendly name is user-controlled.
 pub(crate) const MAX_FRIENDLY_NAME_BYTES: i64 = 64 * 1024;
 pub(crate) const MAX_LEVEL_NAMES_AND_TIMES: i32 = 1024;
 pub(crate) const MAX_GAME_SPECIFIC_DATA: i32 = 128;

@@ -14,11 +14,10 @@
 //! | ... | i32 | SizeInBytes |
 //! | ... | [u8; SizeInBytes] | payload |
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::ContainerError;
 use crate::io::{declared_body, read_fstring, read_i32, read_u32};
-use crate::limits::MAX_FSTRING_BYTES;
 
 /// A parsed Event chunk: the six header fields plus its raw payload, borrowed
 /// from the chunk bytes. The payload is
@@ -217,8 +216,8 @@ fn parse_payload(payload: &[u8], word_count: usize, mode: EventValidation) -> Op
         words.push(reader.read_u32().ok()?);
     }
     let name = match mode {
-        EventValidation::Strict => reader.read_terminated_fstring(MAX_FSTRING_BYTES),
-        EventValidation::Layout => reader.read_fstring(MAX_FSTRING_BYTES),
+        EventValidation::Strict => reader.read_terminated_fstring(MAX_ARCHIVE_FSTRING_BYTES),
+        EventValidation::Layout => reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES),
     }
     .ok()?;
     let seconds = reader.read_f32().ok()?;
@@ -320,9 +319,9 @@ pub fn validate_known_event(
 pub fn parse_event_chunk(payload: &[u8]) -> Result<EventChunk<'_>, ContainerError> {
     let mut reader = BitReader::new(payload);
 
-    let id = read_fstring(&mut reader, "event id", MAX_FSTRING_BYTES)?;
-    let group = read_fstring(&mut reader, "event group", MAX_FSTRING_BYTES)?;
-    let metadata = read_fstring(&mut reader, "event metadata", MAX_FSTRING_BYTES)?;
+    let id = read_fstring(&mut reader, "event id", MAX_ARCHIVE_FSTRING_BYTES)?;
+    let group = read_fstring(&mut reader, "event group", MAX_ARCHIVE_FSTRING_BYTES)?;
+    let metadata = read_fstring(&mut reader, "event metadata", MAX_ARCHIVE_FSTRING_BYTES)?;
     let time1 = read_u32(&mut reader, "event time1")?;
     let time2 = read_u32(&mut reader, "event time2")?;
     let size_in_bytes = read_i32(&mut reader, "event payload size")?;

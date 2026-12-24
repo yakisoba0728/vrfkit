@@ -3,12 +3,9 @@
 //! failing. Level names are still read and validated, not blind-skipped
 //! (docs/PERFORMANCE_NOTES.md#measured-shape-on-real-replays).
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::FrameError;
-
-/// Cap on a level name's FString.
-const MAX_FSTRING_BYTES: i64 = 1024 * 1024;
 
 /// StreamingLevelFixes: level names, compact or verbose. When `names` is
 /// given, each entry's level name (the compact form's only string, the verbose
@@ -23,13 +20,13 @@ pub(crate) fn read_streaming_level_fixes(
 
     for _ in 0..num_levels {
         if let Some(names) = names.as_deref_mut() {
-            names.push(reader.read_fstring(MAX_FSTRING_BYTES)?);
+            names.push(reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?);
         } else {
-            reader.validate_fstring(MAX_FSTRING_BYTES)?;
+            reader.validate_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
         }
         if !has_streaming_fixes {
             // Verbose form adds packageNameToLoad and a 40-byte FTransform.
-            reader.validate_fstring(MAX_FSTRING_BYTES)?;
+            reader.validate_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
             reader.skip_bits(40 * 8)?;
         }
     }

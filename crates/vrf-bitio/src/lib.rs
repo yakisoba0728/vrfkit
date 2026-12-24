@@ -26,6 +26,12 @@ extern crate alloc;
 use alloc::string::String;
 use core::fmt;
 
+/// Shared limit on an archive FString body, in bytes including any final
+/// null. Container metadata, schema paths, streaming levels and channel names
+/// use this limit. The readers take an explicit limit because individual
+/// fields such as the friendly name have tighter bounds.
+pub const MAX_ARCHIVE_FSTRING_BYTES: i64 = 1024 * 1024;
+
 /// Five 7-bit chunks cover a `u32` (35 bits); a sixth means a malformed stream.
 const MAX_INT_PACKED_BYTES: u32 = 5;
 

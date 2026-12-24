@@ -56,14 +56,14 @@
 
 use std::sync::Arc;
 
-use vrf_bitio::{BitError, BitReader};
+use vrf_bitio::{BitError, BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::cache::NetGuidCache;
 use crate::error::{Result, SchemaError};
 use crate::export::NetFieldExport;
 use crate::guid::NetworkGuid;
 use crate::path::find_replay_path_key;
-use crate::reader::{MAX_FIELDS_PER_GROUP, MAX_FSTRING_BYTES, read_fname};
+use crate::reader::{MAX_FIELDS_PER_GROUP, read_fname};
 
 /// Streaming observer for checkpoint schema records. Borrowed strings are valid
 /// only for the callback; the cache receives its own owned copy afterwards.
@@ -311,7 +311,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
         let path_kind = reader.read_u8()?;
         let (path, name_index) = match path_kind {
             1 => {
-                let path = reader.read_fstring(MAX_FSTRING_BYTES)?;
+                let path = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
                 (PathSource::Owned(path), None)
             }
             0 => {
@@ -391,7 +391,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
     cache.reserve_checkpoint_groups(hint);
     let mut exported_fields = 0u32;
     for group_ordinal in 0..group_count {
-        let path = reader.read_fstring(MAX_FSTRING_BYTES)?;
+        let path = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
         let path_name_index = reader.read_int_packed()?;
         // IntPacked, not u32. See the module docs.
         let declared = reader.read_int_packed()?;

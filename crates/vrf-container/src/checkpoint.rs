@@ -11,11 +11,10 @@
 //! like a ReplayData chunk's but with no `MemorySizeInBytes`. The plaintext is
 //! `vrf_schema::checkpoint`'s concern.
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::ContainerError;
 use crate::io::{declared_body, read_fstring, read_i32, read_u32};
-use crate::limits::MAX_FSTRING_BYTES;
 
 /// A parsed Checkpoint chunk header plus its still-compressed archive.
 #[derive(Debug, Clone)]
@@ -61,7 +60,7 @@ pub fn parse_checkpoint_chunk_with_id(
     payload: &[u8],
 ) -> Result<CheckpointChunk<'_>, (Option<String>, ContainerError)> {
     let mut reader = BitReader::new(payload);
-    let mut id = read_fstring(&mut reader, "checkpoint id", MAX_FSTRING_BYTES)
+    let mut id = read_fstring(&mut reader, "checkpoint id", MAX_ARCHIVE_FSTRING_BYTES)
         .map_err(|error| (None, error))?;
     parse_body(payload, reader, &mut id).map_err(|error| (Some(id), error))
 }
@@ -73,8 +72,12 @@ fn parse_body<'a>(
     mut reader: BitReader<'a>,
     id: &mut String,
 ) -> Result<CheckpointChunk<'a>, ContainerError> {
-    let group = read_fstring(&mut reader, "checkpoint group", MAX_FSTRING_BYTES)?;
-    let metadata = read_fstring(&mut reader, "checkpoint metadata", MAX_FSTRING_BYTES)?;
+    let group = read_fstring(&mut reader, "checkpoint group", MAX_ARCHIVE_FSTRING_BYTES)?;
+    let metadata = read_fstring(
+        &mut reader,
+        "checkpoint metadata",
+        MAX_ARCHIVE_FSTRING_BYTES,
+    )?;
     let time1 = read_u32(&mut reader, "checkpoint time1")?;
     let time2 = read_u32(&mut reader, "checkpoint time2")?;
     let size_in_bytes = read_i32(&mut reader, "checkpoint archive size")?;

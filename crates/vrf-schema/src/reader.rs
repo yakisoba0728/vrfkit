@@ -32,15 +32,12 @@
 //!       if HasNetworkChecksum: u32
 //! ```
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::cache::NetGuidCache;
 use crate::error::{Result, SchemaError};
 use crate::export::{NetFieldExport, NetFieldExportGroup, render_fname};
 use crate::guid::{ExportFlags, NetworkGuid};
-
-/// Cap on a path-name FString, so a corrupt prefix cannot size an allocation.
-pub(crate) const MAX_FSTRING_BYTES: i64 = 1024 * 1024;
 
 const MAX_NET_GUID_RECURSION: u32 = 16;
 
@@ -81,7 +78,7 @@ pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
             number: None,
         });
     }
-    let base = reader.read_fstring(MAX_FSTRING_BYTES)?;
+    let base = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
     let number = reader.read_i32()?;
     Ok(FName {
         base_len: base.len(),
@@ -141,7 +138,7 @@ pub fn read_net_field_exports_with(
         };
 
         let (group, declared_slots) = if is_exported {
-            let path_name = reader.read_fstring(MAX_FSTRING_BYTES)?;
+            let path_name = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
             let num_fields = reader.read_int_packed()?;
 
             if num_fields > MAX_FIELDS_PER_GROUP {
@@ -204,7 +201,13 @@ pub fn read_export_guids(reader: &mut BitReader<'_>, cache: &mut NetGuidCache) -
             return Err(SchemaError::NegativePayloadSize { size });
         }
         let mut payload = reader.sub_reader(size as u64 * 8)?;
-        load_object(&mut payload, true, MAX_FSTRING_BYTES, 0, &mut register)?;
+        load_object(
+            &mut payload,
+            true,
+            MAX_ARCHIVE_FSTRING_BYTES,
+            0,
+            &mut register,
+        )?;
 
         if payload.bits_remaining() >= 8 {
             return Err(SchemaError::TrailingPayloadData {
