@@ -1121,33 +1121,16 @@ mod tests {
         array: &BitWriter,
         retain: bool,
     ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        use crate::sink::test_fixtures::Rig;
-        use vrf_schema::{NetFieldExport, NetFieldExportGroup};
+        use crate::sink::test_fixtures::{Rig, rpc_parameter};
 
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(NetFieldExportGroup::new(
-                format!("/Script/ShooterGame.ShooterGameState:{function}"),
-                7,
-                17,
-            ))
-            .unwrap();
-        assert!(rig.cache.set_field_on_group(
+        rig.declare_group(
             7,
-            NetFieldExport {
-                handle: 12,
-                compatible_checksum: 0,
-                name: param.into(),
-            },
-        ));
-        let mut payload = BitWriter::new();
-        payload
-            .bit(false)
-            .int_packed(13)
-            .int_packed(array.bit_len())
-            .extend_bits(array)
-            .int_packed(0);
-        let (raw, width) = payload.finish();
+            format!("/Script/ShooterGame.ShooterGameState:{function}"),
+            17,
+            [(12, param, 0)],
+        );
+        let (raw, width) = rpc_parameter(12, array);
         let stats = {
             let mut sink = rig.sink();
             sink.retain_rows = retain;

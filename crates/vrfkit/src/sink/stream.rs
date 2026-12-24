@@ -737,7 +737,9 @@ impl ReplicationSink for ExportSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sink::test_fixtures::{Rig, actor_block, channel_open, subobject_block};
+    use crate::sink::test_fixtures::{
+        Rig, actor_block, channel_open, rpc_parameter, subobject_block,
+    };
     use crate::sink::{ExportStats, RecordBuffers};
     use vrf_testkit::{BitWrite, pack, unpack};
 
@@ -1158,33 +1160,21 @@ mod tests {
         retain_rows: bool,
     ) -> (RecordBuffers, ExportStats) {
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(group.into(), 7, 3))
-            .unwrap();
-        for (handle, name, checksum) in [
-            (parent_handle, parent_name, parent_checksum),
-            (1, child_name, child_checksum),
-        ] {
-            assert!(rig.cache.set_field_on_group(
-                7,
-                vrf_schema::NetFieldExport {
-                    handle,
-                    compatible_checksum: checksum,
-                    name: name.into(),
-                },
-            ));
-        }
-        let mut rpc_bits = vec![false];
-        rpc_bits.int_packed(parent_handle + 1);
-        rpc_bits.int_packed(array_bits.len() as u32);
-        rpc_bits.extend_from_slice(array_bits);
-        rpc_bits.int_packed(0);
-        let raw = pack(&rpc_bits);
+        rig.declare_group(
+            7,
+            group,
+            3,
+            [
+                (parent_handle, parent_name, parent_checksum),
+                (1, child_name, child_checksum),
+            ],
+        );
+        let (raw, width) = rpc_parameter(parent_handle, array_bits);
         let mut sink = rig.sink();
         sink.retain_rows = retain_rows;
         assert!(sink.try_parse_rpc_params(
             3,
-            BitReader::with_bit_len(&raw, rpc_bits.len() as u64).unwrap(),
+            BitReader::with_bit_len(&raw, u64::from(width)).unwrap(),
             Some("MulticastRespondToValidMapClick"),
         ));
         let stats = sink.stats.clone();
@@ -1447,22 +1437,8 @@ mod tests {
     fn stats_only_fields_keep_identity_errors_and_rpc_fallback_counts() {
         const AMMO: &str = "/Script/ShooterGame.AmmoComponent";
         let mut rig = Rig::default();
-        for (id, path, name) in [
-            (1, BOMB_PLAYER_STATE, "SpawnedCharacter"),
-            (2, AMMO, "AuthResourceAmount"),
-        ] {
-            rig.cache
-                .add_export_group(vrf_schema::NetFieldExportGroup::new(path.into(), id, 1))
-                .unwrap();
-            assert!(rig.cache.set_field_on_group(
-                id,
-                vrf_schema::NetFieldExport {
-                    handle: 0,
-                    compatible_checksum: 0,
-                    name: name.into(),
-                }
-            ));
-        }
+        rig.declare_group(1, BOMB_PLAYER_STATE, 1, [(0, "SpawnedCharacter", 0)]);
+        rig.declare_group(2, AMMO, 1, [(0, "AuthResourceAmount", 0)]);
         let mut sink = rig.sink();
         sink.retain_rows = false;
         sink.current_actor_guid = 50;
@@ -1542,21 +1518,12 @@ mod tests {
 
     fn movement_test_rig() -> Rig {
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                "/Script/Test.Movement_ClassNetCache".into(),
-                7,
-                1,
-            ))
-            .unwrap();
-        assert!(rig.cache.set_field_on_group(
+        rig.declare_group(
             7,
-            vrf_schema::NetFieldExport {
-                handle: 0,
-                compatible_checksum: 0,
-                name: MOVEMENT_RPC.into(),
-            }
-        ));
+            "/Script/Test.Movement_ClassNetCache",
+            1,
+            [(0, MOVEMENT_RPC, 0)],
+        );
         rig
     }
 
@@ -1939,18 +1906,7 @@ mod tests {
         let data = pack(&bits);
 
         let path = "/Script/Test.Movement_ClassNetCache";
-        let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(path.into(), 7, 1))
-            .unwrap();
-        assert!(rig.cache.set_field_on_group(
-            7,
-            vrf_schema::NetFieldExport {
-                handle: 0,
-                compatible_checksum: 0,
-                name: MOVEMENT_RPC.into(),
-            },
-        ));
+        let mut rig = movement_test_rig();
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(path));
         let reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
@@ -2002,39 +1958,28 @@ mod tests {
     /// Send `array` as `MulticastSetPath`'s only parameter through `on_rpc`,
     /// with the measured routes of `branch` admitted.
     fn projectile_path_rpc(array: &[bool], branch: &str) -> (RecordBuffers, ExportStats) {
-        let mut rpc = vec![false]; // FunctionParameters checksum bit
-        rpc.int_packed(1); // parameter handle zero
-        rpc.int_packed(array.len() as u32);
-        rpc.extend_from_slice(array);
-        rpc.int_packed(0); // parameter terminator
-        let rpc_raw = pack(&rpc);
+        let (rpc_raw, width) = rpc_parameter(0, array);
 
         let mut rig = Rig::default();
-        for (index, path) in [(7, PROJECTILE_CNC), (8, PROJECTILE_PARAMS)] {
-            rig.cache
-                .add_export_group(vrf_schema::NetFieldExportGroup::new(path.into(), index, 1))
-                .unwrap();
-        }
-        for (index, checksum, name) in [
-            (7, 2_336_552_129, "MulticastSetPath"),
-            (8, 2_930_105_559, "NetworkedProjectilePath"),
-        ] {
-            assert!(rig.cache.set_field_on_group(
-                index,
-                vrf_schema::NetFieldExport {
-                    handle: 0,
-                    compatible_checksum: checksum,
-                    name: name.into(),
-                }
-            ));
-        }
+        rig.declare_group(
+            7,
+            PROJECTILE_CNC,
+            1,
+            [(0, "MulticastSetPath", 2_336_552_129)],
+        );
+        rig.declare_group(
+            8,
+            PROJECTILE_PARAMS,
+            1,
+            [(0, "NetworkedProjectilePath", 2_930_105_559)],
+        );
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(PROJECTILE_CNC));
         sink.enable_measured_array_routes(branch);
         sink.on_rpc(
             0,
-            rpc.len() as u32,
-            BitReader::with_bit_len(&rpc_raw, rpc.len() as u64).unwrap(),
+            width,
+            BitReader::with_bit_len(&rpc_raw, u64::from(width)).unwrap(),
         );
         let stats = sink.stats.clone();
         (rig.records, stats)
@@ -2153,45 +2098,27 @@ mod tests {
         block_group: &str,
         member_names: [&str; 2],
     ) -> (RecordBuffers, ExportStats) {
-        let mut rpc = vec![false];
-        rpc.int_packed(1);
-        rpc.int_packed(array.len() as u32);
-        rpc.extend_from_slice(array);
-        rpc.int_packed(0);
-        let rpc_raw = pack(&rpc);
+        let (rpc_raw, width) = rpc_parameter(0, array);
 
         let mut rig = Rig::default();
-        for (index, path, fields) in [(7, block_group, 1), (8, ALARM_PARAMS, 3)] {
-            rig.cache
-                .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                    path.into(),
-                    index,
-                    fields,
-                ))
-                .unwrap();
-        }
-        for (index, handle, checksum, name) in [
-            (7, 0, 1_000_001, "SoundTheAlarm"),
-            (8, 0, 3_592_556_648, "SpottedCharactersOnDeath"),
-            (8, 1, 2_283_422_916, member_names[0]),
-            (8, 2, 18_986_202, member_names[1]),
-        ] {
-            assert!(rig.cache.set_field_on_group(
-                index,
-                vrf_schema::NetFieldExport {
-                    handle,
-                    compatible_checksum: checksum,
-                    name: name.into(),
-                }
-            ));
-        }
+        rig.declare_group(7, block_group, 1, [(0, "SoundTheAlarm", 1_000_001)]);
+        rig.declare_group(
+            8,
+            ALARM_PARAMS,
+            3,
+            [
+                (0, "SpottedCharactersOnDeath", 3_592_556_648),
+                (1, member_names[0], 2_283_422_916),
+                (2, member_names[1], 18_986_202),
+            ],
+        );
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(block_group));
         sink.enable_measured_array_routes(branch);
         sink.on_rpc(
             0,
-            rpc.len() as u32,
-            BitReader::with_bit_len(&rpc_raw, rpc.len() as u64).unwrap(),
+            width,
+            BitReader::with_bit_len(&rpc_raw, u64::from(width)).unwrap(),
         );
         let stats = sink.stats.clone();
         (rig.records, stats)
@@ -2814,13 +2741,7 @@ mod tests {
     #[test]
     fn checkpoint_block_spans_include_every_emitted_child_and_empty_block() {
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                "ActorGroup".to_owned(),
-                1,
-                4,
-            ))
-            .unwrap();
+        rig.declare_group(1, "ActorGroup", 4, []);
         rig.cache.set_net_guid_path(9, "ActorGroup", None);
         let mut sink = rig.sink();
         sink.enable_checkpoint_block_context(

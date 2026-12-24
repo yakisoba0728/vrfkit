@@ -1631,21 +1631,12 @@ mod tests {
     ) -> Rig {
         let (group, parent, checksum) = identity;
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(group.into(), 7, 128))
-            .unwrap();
-        for (handle, name, compatible_checksum) in
-            std::iter::once((parent_handle, parent, checksum)).chain(leaves.iter().copied())
-        {
-            assert!(rig.cache.set_field_on_group(
-                7,
-                vrf_schema::NetFieldExport {
-                    handle,
-                    compatible_checksum,
-                    name: name.into(),
-                }
-            ));
-        }
+        rig.declare_group(
+            7,
+            group,
+            128,
+            std::iter::once((parent_handle, parent, checksum)).chain(leaves.iter().copied()),
+        );
         rig
     }
 

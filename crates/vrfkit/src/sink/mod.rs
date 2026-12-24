@@ -522,17 +522,16 @@ mod stats_tests {
         let data = [0x08, 0x20, 0x04, 0, 0];
         let path = "/Script/Test.Movement_ClassNetCache";
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(path.into(), 7, 1))
-            .unwrap();
-        assert!(rig.cache.set_field_on_group(
+        rig.declare_group(
             7,
-            vrf_schema::NetFieldExport {
-                handle: 0,
-                compatible_checksum: 0,
-                name: "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous".into(),
-            },
-        ));
+            path,
+            1,
+            [(
+                0,
+                "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous",
+                0,
+            )],
+        );
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from(path));
         let reader = vrf_bitio::BitReader::with_bit_len(&data, 33).unwrap();
@@ -916,6 +915,33 @@ mod test_fixtures {
     }
 
     impl Rig {
+        /// Install the group and its (handle, name, checksum) declarations.
+        pub(super) fn declare_group<'a>(
+            &mut self,
+            index: u32,
+            path: impl Into<String>,
+            capacity: u32,
+            fields: impl IntoIterator<Item = (u32, &'a str, u32)>,
+        ) {
+            self.cache
+                .add_export_group(vrf_schema::NetFieldExportGroup::new(
+                    path.into(),
+                    index,
+                    capacity,
+                ))
+                .unwrap();
+            for (handle, name, compatible_checksum) in fields {
+                assert!(self.cache.set_field_on_group(
+                    index,
+                    vrf_schema::NetFieldExport {
+                        handle,
+                        name: name.into(),
+                        compatible_checksum
+                    },
+                ));
+            }
+        }
+
         pub(super) fn sink(&mut self) -> ExportSink<'_> {
             ExportSink::new(
                 &mut self.cache,
@@ -924,6 +950,19 @@ mod test_fixtures {
                 &mut self.stats,
             )
         }
+    }
+
+    /// One RPC parameter with the checksum flag clear and a zero handle terminator.
+    pub(super) fn rpc_parameter(handle: u32, bits: &[bool]) -> (Vec<u8>, u32) {
+        use vrf_testkit::{BitWrite, BitWriter};
+
+        BitWriter::new()
+            .bit(false)
+            .int_packed(handle + 1)
+            .int_packed(bits.len() as u32)
+            .extend_bits(bits)
+            .int_packed(0)
+            .finish()
     }
 
     pub(super) fn actor_block(has_rep_layout: bool) -> ContentBlockHeader {
