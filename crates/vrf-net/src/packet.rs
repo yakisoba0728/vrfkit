@@ -255,7 +255,7 @@ impl RawPacketReader {
             if reader.read_bit()? {
                 reader.read_int_packed()?;
             } else {
-                reader.read_fstring(MAX_FSTRING_BYTES)?;
+                reader.validate_fstring(MAX_FSTRING_BYTES)?;
                 reader.read_i32()?;
             }
         }
@@ -829,22 +829,42 @@ mod tests {
         }
     }
 
+    fn channel_string(length: i32, bytes: &[u8]) -> BitWriter {
+        let mut bits = BitWriter::new();
+        bits.bit(false).bit(false).bit(true); // control, paused, reliable
+        bits.int_packed(9).bits(0, 4).bit(false); // flags, inline name
+        bits.i32(length).bytes(bytes);
+        bits
+    }
+
+    #[test]
+    fn inline_channel_names_require_valid_encoding_before_the_payload() {
+        for (length, name, valid) in [
+            (3, &b"\xc3\xa9\0"[..], true),
+            (3, b"\xc3\x28\0", false),
+            (-3, b"A\0\xac\x20\0\0", true),
+            (-2, b"\x3d\xd8\0\0", false),
+        ] {
+            let mut bits = channel_string(length, name);
+            bits.i32(0).serialized_int(3, MAX_PACKET_SIZE_BITS);
+            let offset = i64::from(bits.bit_len());
+            bits.bits(5, 3);
+            let mut seen = None;
+            let result = RawPacketReader::new().read_packet(&build_packet(&bits), 0, |h, mut p| {
+                seen = Some((h.payload_bit_offset, p.read_bits(3).unwrap()));
+            });
+            assert_eq!(result.is_malformed, !valid);
+            assert_eq!(seen, valid.then_some((offset, 5)));
+        }
+    }
+
     /// A spelled-out name that does not read fails the bunch header, so the
     /// packet is malformed instead of the remainder being misread.
     #[test]
     fn an_unreadable_spelled_out_channel_name_fails_the_bunch_header() {
         // A string claiming 2 MiB (past the 1 MiB bound), and one cut short.
         for claim in [2 * 1024 * 1024, 40] {
-            let mut bits = BitWriter::new();
-            bits.bit(false).bit(false).bit(true); // control, paused, reliable
-            bits.int_packed(9)
-                .bit(false)
-                .bit(false)
-                .bit(false)
-                .bit(false);
-            bits.bit(false); // not a hardcoded name
-            bits.i32(claim).bytes(b"ab");
-            let packet = build_packet(&bits);
+            let packet = build_packet(&channel_string(claim, b"ab"));
 
             let mut reader = RawPacketReader::new();
             let mut called = false;
