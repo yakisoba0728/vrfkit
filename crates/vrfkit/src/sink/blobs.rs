@@ -20,6 +20,7 @@ use vrf_export::FieldValue;
 
 use super::intern::push_u32;
 use super::{ExportSink, FieldValues, MeasuredArrayRoute, TABLE};
+use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
 /// The four typed columns a decoded value lands in. At most one is ever
 /// populated; `vrf_export`'s crate doc ("sparse value columns vs. Union") says
@@ -746,14 +747,16 @@ pub(super) fn classify_field_route(
     } else {
         PlayerField::NotPlayerState
     };
+    // A class name can also occur in a ClassNetCache or RPC path.
+    // Only the declaring class (including its exact aliases) owns these blobs.
     let expansion = match parent {
-        "RoundResults" if canonical.contains("BombGameState") => {
+        "RoundResults" if canonical == BOMB_GAME_STATE => {
             Some(Expansion::Blob(StructBlob::RoundResults))
         }
-        "TeamEconomy" if canonical.contains("BombGameState") => {
+        "TeamEconomy" if canonical == BOMB_GAME_STATE => {
             Some(Expansion::Blob(StructBlob::TeamEconomy))
         }
-        "RoundInfos" if group.contains("OwnerExclusivePlayerInfo") => {
+        "RoundInfos" if canonical == OWNER_EXCLUSIVE_PLAYER_INFO => {
             Some(Expansion::Blob(StructBlob::RoundInfos))
         }
         "MultiContents" if group.contains("MultiItemSlot") => Some(Expansion::MultiContents),
@@ -1705,6 +1708,40 @@ mod tests {
             BitReader::with_bit_len(&raw, bits.len() as u64).unwrap(),
         );
         (rig.records, rig.stats)
+    }
+
+    #[test]
+    fn struct_blob_children_require_the_declaring_class() {
+        let bomb = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+        let swift = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
+                     Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
+        let outcome = [false, true, false];
+        let int = unpack(&4i32.to_le_bytes());
+        for (class, parent, member, payload) in [
+            (bomb, "RoundResults", "RoundResult", outcome.as_slice()),
+            (swift, "RoundResults", "RoundResult", &outcome),
+            (bomb, "TeamEconomy", "LoadoutValue", &int),
+            (OWNER, "RoundInfos", "RoundNumber", &int),
+        ] {
+            let bits = one_leaf(1, payload);
+            let raw = pack(&bits);
+            for suffix in ["", "_ClassNetCache", ":SomeFunction"] {
+                let group = format!("{class}{suffix}");
+                let (records, stats) =
+                    export_array((&group, parent, 0), &[(1, member, 0)], &bits, None);
+                let last = records.fields.last().unwrap();
+                assert_eq!(last.field_name.as_deref(), Some(parent));
+                assert_eq!(last.raw_bits.as_deref(), Some(raw.as_slice()));
+                assert_eq!(last.bit_count as usize, bits.len());
+                assert_eq!(stats.struct_blobs_failed, 0);
+                assert_eq!(
+                    records.fields.len() > 1,
+                    suffix.is_empty(),
+                    "{group}.{parent}"
+                );
+                assert_eq!(stats.struct_blobs_decoded, u64::from(suffix.is_empty()));
+            }
+        }
     }
 
     #[test]

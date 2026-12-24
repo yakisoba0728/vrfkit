@@ -32,11 +32,10 @@ use std::collections::BTreeMap;
 use vrf_export::FieldRecord;
 
 use super::ActorReference;
+use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
 const DAMAGE_GROUP: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
-const BOMB_GAME_STATE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
 const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
-const ROUND_INFO_GROUP: &str = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
 
 /// What a projection found: the records read and the frames or elements it
 /// refused. `refused` is printed even when zero by every consumer in this
@@ -404,7 +403,7 @@ pub struct RoundResultEvent {
 #[must_use]
 pub fn round_result_events(fields: &[FieldRecord]) -> Projection<RoundResultEvent> {
     let mut out = Projection::default();
-    for frame in frames(fields, BOMB_GAME_STATE_GROUP, &["RoundResults"]) {
+    for frame in frames(fields, BOMB_GAME_STATE, &["RoundResults"]) {
         for (index, rows) in elements(&frame) {
             match round_result(&frame, index, &rows) {
                 Ok(event) => out.items.push(event),
@@ -494,7 +493,7 @@ pub struct TeamEconomyEvent {
 #[must_use]
 pub fn team_economy_events(fields: &[FieldRecord]) -> Projection<TeamEconomyEvent> {
     let mut out = Projection::default();
-    for frame in frames(fields, BOMB_GAME_STATE_GROUP, &["TeamEconomy"]) {
+    for frame in frames(fields, BOMB_GAME_STATE, &["TeamEconomy"]) {
         for (element, rows) in elements(&frame) {
             let mut event = TeamEconomyEvent {
                 source: RecordProvenance::of(first_of(&rows, &frame)),
@@ -619,7 +618,7 @@ pub struct RoundInfoEvent {
 #[must_use]
 pub fn round_info_events(fields: &[FieldRecord]) -> Projection<RoundInfoEvent> {
     let mut out = Projection::default();
-    for frame in frames(fields, ROUND_INFO_GROUP, &["RoundInfos"]) {
+    for frame in frames(fields, OWNER_EXCLUSIVE_PLAYER_INFO, &["RoundInfos"]) {
         for (element, rows) in elements(&frame) {
             let mut event = RoundInfoEvent {
                 source: RecordProvenance::of(first_of(&rows, &frame)),
