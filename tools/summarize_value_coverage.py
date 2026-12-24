@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -17,6 +18,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from atomic_io import console, load_manifest
 from export_scan import discover_exports, skipped_report
 from wire_bits import VALUE_COLUMNS, value_masks
 
@@ -25,7 +27,7 @@ MAX_JOBS = 16
 TABLES = ("fields", "checkpoint_fields")
 
 #: Export directories named directly, or the direct child exports of a parent.
-discover = discover_exports
+discover = partial(discover_exports, include_manifest=True)
 
 
 def count_table(path: Path) -> dict[str, int]:
@@ -47,6 +49,7 @@ def count_table(path: Path) -> dict[str, int]:
 def count_export(directory: Path) -> dict[str, dict[str, int]]:
     if not (directory / "manifest.json").is_file():
         raise ValueError(f"{directory}: no manifest.json -- not a finished export")
+    load_manifest(directory)
     result = {"fields": count_table(directory / "fields.parquet")}
     checkpoint = directory / "checkpoint_fields.parquet"
     if checkpoint.exists():
@@ -94,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         report["skipped_generated_dirs"] = skipped_report(skipped)
         print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     return 0 if report["complete"] else 1
 

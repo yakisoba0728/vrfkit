@@ -41,9 +41,14 @@ def is_generated_sibling(name: str) -> bool:
     return GENERATED_SIBLING.match(name) is not None
 
 
-def child_exports(parent: Path, marker: str = "fields.parquet") -> tuple[list[Path], list[Path]]:
-    """Split `parent`'s direct child directories into candidates (holding
-    `marker`) and generated siblings, the latter listed even when empty (a
+def _candidate(path: Path, marker: str, include_manifest: bool) -> bool:
+    return (path / marker).is_file() or (include_manifest and (path / "manifest.json").is_file())
+
+
+def child_exports(parent: Path, marker: str = "fields.parquet", *,
+                  include_manifest: bool = False) -> tuple[list[Path], list[Path]]:
+    """Split `parent`'s direct child directories into candidates
+    and generated siblings, the latter listed even when empty (a
     staging directory killed early may hold nothing yet). Both sorted and
     unresolved."""
     candidates: list[Path] = []
@@ -53,16 +58,19 @@ def child_exports(parent: Path, marker: str = "fields.parquet") -> tuple[list[Pa
             continue
         if is_generated_sibling(child.name):
             skipped.append(child)
-        elif (child / marker).is_file():
+        elif _candidate(child, marker, include_manifest):
             candidates.append(child)
     return candidates, skipped
 
 
 def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, *,
+                     include_manifest: bool = False,
                      error: type[Exception] = ValueError,
                      no_children: str = "no direct child exports in") -> list[Path]:
     """Exports named directly, or the direct child exports of a parent.
 
+    With `include_manifest`, a manifest alone identifies an export so
+    summaries can report a missing required table in their totals.
     Sorted, resolved and unique. A parent's generated siblings are never
     exports; they are appended to `skipped` when it is given. `error` and
     `no_children` keep each caller's own exception class and wording.
@@ -71,10 +79,10 @@ def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, 
     for root in inputs:
         if not root.is_dir():
             raise error(f"not an export directory or parent: {root}")
-        if (root / "fields.parquet").is_file():
+        if _candidate(root, "fields.parquet", include_manifest):
             exports.add(root.resolve())
             continue
-        children, leftovers = child_exports(root)
+        children, leftovers = child_exports(root, include_manifest=include_manifest)
         if skipped is not None:
             skipped.extend(leftovers)
         if not children:

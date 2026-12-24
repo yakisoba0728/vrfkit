@@ -53,6 +53,8 @@ class PhysicalCoverageTests(TempDirTestCase):
         expected_skipped = [str((self.root / name).resolve()) for name in (
             ".pub2.vrfkit-previous-4242-7", ".pub2.vrfkit-staging-55396-0")]
 
+        previous = self.root / ".pub2.vrfkit-previous-4242-7"
+        self.assertEqual(coverage.discover([previous]), [previous.resolve()])
         self.assertEqual(coverage.discover([self.root]), [(self.root / "pub2").resolve()])
         code, output, _ = run_cli(coverage.main, self.root, "--jobs", "1")
         report = json.loads(output)
@@ -101,6 +103,43 @@ class PhysicalCoverageTests(TempDirTestCase):
         report = json.loads(output)
         self.assertEqual((code, report["complete"], report["successful_exports"]), (1, False, 1))
         self.assertIn("manifest.json", report["errors"][0]["error"])
+
+    def test_malformed_manifest_is_a_per_export_failure(self):
+        broken = self.root / "broken"
+        self.write(broken)
+        self.write(self.root / "valid")  # An empty object suffices.
+        for raw in (b'{"x":', b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1e309}',
+                    b"[]", b"null", b'{"a":"\xff"}'):
+            with self.subTest(raw=raw):
+                (broken / "manifest.json").write_bytes(raw)
+                code, output, _ = run_cli(coverage.main, self.root)
+                report = json.loads(output)
+                self.assertEqual((code, report["complete"], report["successful_exports"]), (1, False, 1))
+                self.assertEqual([e["export"] for e in report["errors"]], [str(broken.resolve())])
+                self.assertEqual(report["tables"]["fields"]["rows"], 5)
+
+    def test_manifest_without_a_table_counts_as_a_failed_export(self):
+        self.write(self.root / "good")
+        (self.root / "unrelated").mkdir()
+        broken = self.root / "broken"
+        broken.mkdir()
+        (broken / "manifest.json").write_text("{}", encoding="utf-8")
+        for source, good in ((broken, 0), (self.root, 1)):
+            with self.subTest(source=source):
+                code, output, _ = run_cli(coverage.main, source)
+                self.assertEqual(code, 1)
+                report = json.loads(output)
+                self.assertEqual((report["export_count"], report["successful_exports"]), (good + 1, good))
+                self.assertEqual([e["export"] for e in report["errors"]], [str(broken.resolve())])
+                self.assertIn("fields.parquet", report["errors"][0]["error"])
+                self.assertEqual(report["tables"]["fields"]["rows"], 5 * good)
+
+    def test_unencodable_missing_root_fails_cleanly_on_a_strict_console(self):
+        missing = self.root / "\uacb0\uacfc"
+        code, output, error = run_cli(coverage.main, missing, encoding="cp1252")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("FAILED: ", error)
+        self.assertIn("\\uacb0\\uacfc", error)
 
     def test_every_column_overlap_combination_is_counted_once(self):
         path = self.root / "combinations.parquet"

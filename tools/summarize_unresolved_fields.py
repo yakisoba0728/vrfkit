@@ -24,7 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_json, staged_pair, strict_json_loads
+from atomic_io import atomic_write_json, console, staged_pair, strict_json_loads
 from export_scan import discover_exports, skipped_report
 from wire_bits import VALUE_COLUMNS, value_masks
 
@@ -60,15 +60,15 @@ class InputError(ValueError):
 
 
 #: Export directories named directly, or the direct child exports of a parent.
-discover = partial(discover_exports, error=InputError,
-                   no_children="no direct child exports containing fields.parquet in")
+discover = partial(discover_exports, include_manifest=True, error=InputError,
+                   no_children="no direct child exports containing fields.parquet or manifest.json in")
 
 
 def _build_and_manifest_sha(directory: Path) -> tuple[str, str]:
     path = directory / "manifest.json"
     try:
         raw = path.read_bytes()
-        manifest = strict_json_loads(raw)
+        manifest = strict_json_loads(raw.decode("utf-8"))
         build = manifest["replay_build"]
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise InputError(f"{directory}: cannot read manifest replay_build: {exc}") from exc
@@ -355,11 +355,12 @@ def main(argv: list[str] | None = None) -> int:
             _write_json(summary, report)
             _write_json(entries, {"schema_version": 2, "recurrence_note": RECURRENCE_NOTE,
                                   "entries": catalog})
+        print(json.dumps({"complete": report["complete"],
+                          "summary": str(args.output_dir / "raw_untyped_summary.json"),
+                          "catalog": str(args.output_dir / "raw_untyped_catalog.json")}, sort_keys=True))
     except (OSError, sqlite3.Error, ValueError, pa.ArrowException) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps({"complete": report["complete"], "summary": str(args.output_dir / "raw_untyped_summary.json"),
-                      "catalog": str(args.output_dir / "raw_untyped_catalog.json")}, sort_keys=True))
     return 0 if report["complete"] else 1
 
 

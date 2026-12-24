@@ -1,9 +1,11 @@
 """Focused behavior checks for the raw/untyped priority catalog."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
@@ -49,14 +51,31 @@ class RawPriorityTests(TempDirTestCase):
     def test_ambiguous_manifest_is_reported_per_export(self):
         root = self.tmp() / "one"
         self.write_export(root, [])
-        for raw in ('{"replay_build":"A","replay_build":"B"}', '{"replay_build":"A","bad":NaN}',
-                    '{"replay_build":"A","bad":1e309}', "[" * 2000):
+        cases = (
+            ('{"replay_build":"A","replay_build":"B"}', "duplicate JSON key"),
+            ('{"replay_build":"A","bad":NaN}', "nonfinite JSON value"),
+            ('{"replay_build":"A","bad":1e309}', "nonfinite JSON value"),
+            ("[" * 10000, "nesting is too deep"),
+        )
+        for raw, reason in cases:
             with self.subTest(raw=raw[:40]):
                 (root / "manifest.json").write_text(raw, encoding="utf-8")
                 report, catalog = priority.summarize([root])
                 self.assertFalse(report["complete"])
                 self.assertIn("manifest", report["errors"][0]["error"])
+                self.assertIn(reason, report["errors"][0]["error"])
                 self.assertEqual(catalog, [])
+
+    def test_utf16_manifest_is_rejected_as_not_utf8(self):
+        root = self.tmp() / "one"
+        self.write_export(root, [field("/A", "raw", 9, 8, b"\x01")])
+        (root / "manifest.json").write_bytes('{"replay_build":"13.05"}'.encode("utf-16"))
+        report, catalog = priority.summarize([root])
+        self.assertFalse(report["complete"])
+        self.assertEqual((report["successful_exports"], report["failed_exports"]), (0, 1))
+        self.assertIn("manifest", report["errors"][0]["error"])
+        self.assertEqual(report["tables"]["fields"]["physical_rows"], 0)
+        self.assertEqual(catalog, [])
 
     def test_sqlite_startup_error_is_a_controlled_failure(self):
         root = self.tmp()
@@ -66,6 +85,23 @@ class RawPriorityTests(TempDirTestCase):
         self.assertEqual(code, 2)
         self.assertIn("FAILED: disk full", err)
         self.assertFalse((root / "out").exists())
+
+    def test_unencodable_missing_root_has_a_controlled_diagnostic(self):
+        missing = self.tmp() / "missing-\uacb0\uacfc"
+        code, stdout, stderr = run_cli(
+            priority.main, missing, "--output-dir", missing.parent / "out", encoding="cp1252")
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertTrue(stderr.startswith("FAILED:"), stderr)
+        self.assertIn("missing-\\uacb0\\uacfc", stderr)
+
+    def test_stdout_write_error_is_a_controlled_failure(self):
+        root = self.tmp()
+        self.write_export(root / "one", [field("/A", "raw", 9, 8, b"\x01")])
+        stderr = io.StringIO()
+        stdout = mock.Mock(write=mock.Mock(side_effect=OSError("disk full")))
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            code = priority.main([str(root / "one"), "--output-dir", str(root / "out"), "--jobs", "1"])
+        self.assertEqual((code, stderr.getvalue()), (2, "FAILED: disk full\n"))
 
     def test_failed_large_merge_rolls_back_and_reports_the_original_error(self):
         shard = self.tmp() / "shard.sqlite"
@@ -287,6 +323,25 @@ class RawPriorityTests(TempDirTestCase):
         self.write_export(parent / ".pub2.vrfkit-previous-4242-7", [field("/A", "raw", 9, 8, b"\x01")])
         with self.assertRaisesRegex(priority.InputError, r"no direct child exports.*1 "):
             priority.discover([parent])
+
+    def test_manifest_without_a_table_counts_as_a_failed_export(self):
+        root = self.tmp()
+        parent = root / "inputs"
+        self.write_export(parent / "good", [field("/A", "raw", 9, 8, b"\x01")])
+        broken = parent / "broken"
+        broken.mkdir()
+        (broken / "manifest.json").write_text('{"replay_build":"13.05"}', encoding="utf-8")
+        for source, good in ((broken, 0), (parent, 1)):
+            with self.subTest(source=source):
+                out = root / "out"
+                code, stdout, stderr = run_cli(priority.main, source, "--output-dir", out, "--jobs", "1")
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertFalse(json.loads(stdout)["complete"])
+                summary = json.loads((out / "raw_untyped_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual((summary["export_count"], summary["successful_exports"]), (good + 1, good))
+                self.assertEqual([Path(e["export"]) for e in summary["errors"]], [broken.resolve()])
+                self.assertIn("required fields.parquet is missing", summary["errors"][0]["error"])
+                self.assertEqual(summary["tables"]["fields"]["physical_rows"], good)
 
     def test_missing_fields_or_required_schema_is_an_error(self):
         td = self.tmp()
