@@ -223,6 +223,39 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(WireError):
             reader.decode(source)
 
+    def test_parameters_reason_and_short_circuit_order(self):
+        for fn in (PLAY, CLIENT, STOP):
+            for key in wire.COORDINATES:
+                for index in (1, -1):
+                    source = rows(fn)
+                    source[index][key] = "changed"
+                    with self.subTest(fn=fn, key=key, index=index):
+                        with self.assertRaisesRegex(WireError, "^effect_parameter$"):
+                            decode(source)
+        late = rows()
+        late[1]["time_ms"] += 1
+        del late[1]["handle"]
+        first = rows()
+        first[0]["time_ms"] = float("nan")
+        del first[0]["object_net_guid"]
+        for source in (late, first):
+            with self.assertRaisesRegex(WireError, "^effect_parameter$"):
+                decode(source)
+
+    def test_split_calls_boundaries_and_missing_names(self):
+        head = PLAY + ".EffectContainer"
+        source = [
+            (0, {"field_name": PLAY + ".a"}), (1, {"field_name": PLAY + ".b"}),
+            (2, {"field_name": head}), (3, {"field_name": PLAY + ".b"}),
+            (4, {"field_name": STOP + ".a"}), (6, {"field_name": STOP + ".b"}),
+            (7, {"field_name": None}), (8, {"field_name": ""}),
+            (9, {"field_name": PLAY + ".c"}),
+        ]
+        self.assertEqual(list(wire.split_calls(source, {head})),
+                         [source[:2], source[2:4], source[4:5], source[5:6], source[6:8], source[8:9]])
+        heads = [(0, {"field_name": head}), (1, {"field_name": head}), (2, {"field_name": PLAY + ".x"})]
+        self.assertEqual(list(wire.split_calls(heads, {head})), [heads[:1], heads[1:]])
+
     def test_nonminimal_wrong_tag_nonfinite_and_typed_array_disagreement(self):
         for key, change in (
             ("ObjectValues", dict(raw_bits=b"\3\0" + rows()[4]["raw_bits"][1:], bit_count=104)),

@@ -83,17 +83,24 @@ def grouped(fields, build):
 
 def split_calls(fields, heads):
     call = []
-    previous = None
+    previous = last = None
     for index, row in fields:
         name = row["field_name"] or ""
         fn = name.partition(".")[0]
-        if call and (index != call[-1][0] + 1 or fn != previous or name in heads):
+        if call and (index != last + 1 or fn != previous or name in heads):
             yield call
             call = []
         call.append((index, row))
-        previous = fn
+        previous, last = fn, index
     if call:
         yield call
+
+
+def same_coordinates(row, first):
+    for key in COORDINATES:
+        if row[key] != first[key]:
+            return False
+    return True
 
 
 def parameters(rows, sig, needed):
@@ -101,7 +108,7 @@ def parameters(rows, sig, needed):
     last, members = -1, {}
     for k, (ordinal, row) in enumerate(rows):
         entry = sig.get(row["field_name"])
-        if (not entry or ordinal != start + k or any(row[c] != first[c] for c in COORDINATES)
+        if (not entry or ordinal != start + k or not same_coordinates(row, first)
                 or row["compatible_checksum"] != entry[2] or entry[0] <= last):
             raise WireError("effect_parameter")
         last, name, _ = entry
