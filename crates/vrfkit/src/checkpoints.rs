@@ -275,11 +275,15 @@ pub(crate) struct CheckpointDecode<'s> {
 pub(crate) fn decode_checkpoint<'a>(
     payload: &[u8],
     replay: &Replay<'a>,
-    index: u32,
+    completed: u64,
     options: CheckpointDecode<'_>,
     stats: &mut ExportStats,
     mut output: impl FnMut(CheckpointOutput<'_>) -> Result<(), CliError>,
 ) -> Result<DecodedCheckpoint<'a>, CliError> {
+    // Every failure stops the walk, so the number already completed is this
+    // snapshot's zero-based ordinal, even if its wire id is a duplicate.
+    let index = u32::try_from(completed)
+        .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
     let CheckpointDecode {
         schema_limits,
         movement_capture,

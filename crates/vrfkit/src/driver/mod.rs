@@ -32,7 +32,7 @@ use vrf_export::{
 use crate::error::{CliError, io_at};
 use crate::manifest::{self, ManifestQuality};
 use crate::pass::{Chunk, Pass, Replay, net_guid_record, sorted_net_guid_entries};
-use crate::reader_input::FileInput;
+use crate::reader_input::{CheckpointInput, FileInput};
 use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
 use writers::TableSink;
@@ -203,7 +203,6 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         Ok(())
     };
     options.stage("main");
-    // Serial mode starts the snapshot pass only after a successful main pass.
     // Raised when the main pass fails, so a concurrent snapshot pass stops at
     // its next chunk instead of decoding the rest of a replay whose export
     // is already lost.
@@ -244,92 +243,71 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             },
         )
     };
-    // Everything the main pass owes once it has walked the file: its tables
-    // closed, its decode state dropped, its schema and totals kept.
-    // A macro rather than a closure: it borrows the writers the walk closure
-    // above still holds until it has been called.
-    macro_rules! finish_main {
-        ($unknown_chunks:expr) => {{
-            totals.unknown_chunks = $unknown_chunks;
-            options.check()?;
-            options.stage("finishing tables");
-
-            // End the pass and release its decode state before joining the
-            // table writers, so their final row groups do not run beside the
-            // reader, channel state and record buffers.
-            pass.finish();
-            push_partials(
-                &mut partial_writer,
-                pass.buffers.partials.drain(..),
-                &mut totals.partial_rows,
-                &mut totals.partial_bits,
-            )?;
-            let mut summary = pass.into_summary();
-            summary.cache.release_group_lookup_tables();
-
-            // Joined before the elapsed time is taken and any file size is read,
-            // so both files are complete and both results are checked.
-            fields.finish()?;
-            movement.finish()?;
-            actor_writer.finish()?;
-            event_writer.finish()?;
-
-            // After the pass: a GUID's outer may be declared in a later chunk
-            // than the one that first referenced it.
-            let net_guids = sorted_net_guid_entries(&summary.cache);
-            totals.net_guid_rows = net_guids.len();
-            let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
-            net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
-            drop(net_guids);
-            net_guid_writer.finish()?;
-            summary.cache.release_guid_lookup_tables();
-            summary
-        }};
-    }
-
-    let (summary, mut checkpoints) = if options.serial {
-        // The snapshot pass starts only after a successful main pass.
-        let unknown_chunks = main()?;
-        let summary = finish_main!(unknown_chunks);
-        let checkpoints = checkpoint_input
-            .map(|checkpoint_input| -> Result<_, CliError> {
-                options.stage("checkpoints");
-                let writers = checkpoints::CheckpointWriters::new(create, true)?;
-                checkpoints::run(&replay, writers, |on_checkpoint| {
-                    checkpoint_input.for_each_chunk(&mut |payload| {
-                        options.check()?;
-                        on_checkpoint(payload)
-                    })
-                })
+    let run_checkpoints = |input: CheckpointInput, writers| {
+        checkpoints::run(&replay, writers, |on_checkpoint| {
+            input.for_each_chunk(&mut |payload| {
+                options.check()?;
+                check_not_aborted(&abort)?;
+                on_checkpoint(payload)
             })
-            .transpose()?;
-        (summary, checkpoints)
+        })
+    };
+
+    // A main error takes precedence over any concurrent checkpoint error.
+    // Serial mode defers the snapshot walk until the main writers close.
+    let (unknown_chunks, mut checkpoints, serial_input) = if options.serial {
+        (main()?, None, checkpoint_input)
     } else {
         let task = checkpoint_writers
             .zip(checkpoint_input)
-            .map(|(writers, checkpoint_input)| {
-                let replay = &replay;
-                let control = &options;
-                let abort = &abort;
-                move || {
-                    checkpoints::run(replay, writers, |on_checkpoint| {
-                        checkpoint_input.for_each_chunk(&mut |payload| {
-                            control.check()?;
-                            check_not_aborted(abort)?;
-                            on_checkpoint(payload)
-                        })
-                    })
-                }
-            });
+            .map(|(writers, input)| move || run_checkpoints(input, writers));
         let (main, checkpoints) = run_passes(&abort, main, task, |main| {
             if with_checkpoints && main.is_ok() {
                 options.stage("checkpoints");
             }
         });
-        let unknown_chunks = main?;
-        let checkpoints = checkpoints?;
-        (finish_main!(unknown_chunks), checkpoints)
+        (main?, checkpoints?, None)
     };
+
+    totals.unknown_chunks = unknown_chunks;
+    options.check()?;
+    options.stage("finishing tables");
+
+    // End the pass and release its decode state before joining the
+    // table writers, so their final row groups do not run beside the
+    // reader, channel state and record buffers.
+    pass.finish();
+    push_partials(
+        &mut partial_writer,
+        pass.buffers.partials.drain(..),
+        &mut totals.partial_rows,
+        &mut totals.partial_bits,
+    )?;
+    let mut summary = pass.into_summary();
+    summary.cache.release_group_lookup_tables();
+
+    // Joined before the elapsed time is taken and any file size is read,
+    // so both files are complete and both results are checked.
+    fields.finish()?;
+    movement.finish()?;
+    actor_writer.finish()?;
+    event_writer.finish()?;
+
+    // After the pass: a GUID's outer may be declared in a later chunk
+    // than the one that first referenced it.
+    let net_guids = sorted_net_guid_entries(&summary.cache);
+    totals.net_guid_rows = net_guids.len();
+    let mut net_guid_writer = NetGuidWriter::new(create("net_guids.parquet")?)?;
+    net_guid_writer.push_batch(net_guids.iter().map(net_guid_record))?;
+    drop(net_guids);
+    net_guid_writer.finish()?;
+    summary.cache.release_guid_lookup_tables();
+
+    if let Some(input) = serial_input {
+        options.stage("checkpoints");
+        let writers = checkpoints::CheckpointWriters::new(create, true)?;
+        checkpoints = Some(run_checkpoints(input, writers)?);
+    }
     options.check()?;
 
     // Both passes' decode errors: the only place a checkpoint-only one surfaces.

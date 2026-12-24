@@ -503,14 +503,11 @@ fn read_main_stream(
                 replay_data_trailing_bytes += unread as u64;
             }
             Chunk::Checkpoint(payload) if options.checkpoints => {
-                let index = u32::try_from(checkpoints.chunks).map_err(|_| {
-                    CliError::Usage("too many checkpoint chunks to index".to_owned())
-                })?;
                 let mut checkpoint_stats = ExportStats::default();
                 let decoded = decode_checkpoint(
                     payload,
                     &replay,
-                    index,
+                    checkpoints.chunks,
                     CheckpointDecode {
                         schema_limits: options.schema_limits,
                         movement_capture: options.movement_capture(),

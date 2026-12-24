@@ -298,10 +298,6 @@ fn process_checkpoint_chunk(
     include_payloads: bool,
     cp: &mut DiagCheckpointStats,
 ) -> Result<(), CliError> {
-    // Every failure ends the run, so the snapshots counted so far are exactly
-    // the ones before this one.
-    let index = u32::try_from(cp.chunks)
-        .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
     // The one checkpoint decoder `export --checkpoints` and the reader run:
     // framing, decompression, table ingestion, a fresh pass and the error
     // labels are not restated here. Its rows are counted and dropped.
@@ -309,7 +305,7 @@ fn process_checkpoint_chunk(
     let mut decoded = decode_checkpoint(
         payload,
         replay,
-        index,
+        cp.chunks,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
             movement_capture: MovementCapture::Rows,
@@ -321,7 +317,7 @@ fn process_checkpoint_chunk(
         |_| Ok(()),
     )?;
     cp.trailing_bytes += decoded.metadata.trailing_bytes;
-    cp.net.absorb(&mut decoded.pass.reader.stats().clone());
+    cp.net.absorb(&mut decoded.pass.reader.into_stats());
     cp.failures
         .absorb(&mut decoded.pass.channels.take_failure_aggregate());
 

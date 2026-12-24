@@ -164,12 +164,10 @@ fn process_chunk<W: Write + Send>(
     plain: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     let CheckpointPass { stats, partials } = out;
-    let checkpoint_index = u32::try_from(stats.chunks)
-        .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
     let decoded = decode_checkpoint(
         payload,
         replay,
-        checkpoint_index,
+        stats.chunks,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
             movement_capture: MovementCapture::Rows,
@@ -219,7 +217,7 @@ fn process_chunk<W: Write + Send>(
     stats.block_rows_written += decoded.rows.blocks;
     stats.actor_rows_written += decoded.rows.actors;
     stats.movement_rows_dropped += decoded.rows.movement;
-    stats.absorb_chunk_net(&mut pass.reader.stats().clone(), decoded.rows.actors);
+    stats.absorb_chunk_net(&mut pass.reader.into_stats(), decoded.rows.actors);
     // The snapshot's group declarations are no longer needed; release their
     // lookup tables before building and writing the final GUID rows.
     pass.cache.release_group_lookup_tables();
