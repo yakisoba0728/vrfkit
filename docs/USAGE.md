@@ -994,8 +994,8 @@ the same export to find the source. Keep output private like the export.
 
 The following readers use the same `--export-dir <export> --out-dir <new-dir>`
 arguments. Armor and force modules require a checkpoint export. Aim targets,
-effect states, ability resources and smoke aim read the main stream by
-default. Give any of these four `--with-checkpoints` to read snapshots as
+effect states, ability resources, smoke aim, blinds and life histories read
+the main stream by default. Give any of these `--with-checkpoints` to read snapshots as
 well. A snapshot can corroborate an earlier observation. Its contents
 never advance a main-stream history.
 
@@ -1011,6 +1011,8 @@ python tools/extract_effect_states.py --export-dir <export> --out-dir <timeline>
 python tools/extract_aim_targets.py --export-dir <export> --out-dir <targets> --with-checkpoints
 python tools/extract_ability_resources.py --export-dir <export> --out-dir <resources> --with-checkpoints
 python tools/extract_smoke_aim.py --export-dir <export> --out-dir <smokes> --with-checkpoints
+python tools/extract_blinds.py --export-dir <export> --out-dir <blinds> --with-checkpoints
+python tools/extract_lives.py --export-dir <export> --out-dir <lives> --with-checkpoints
 ```
 
 For a smoke release, start with `releases.ndjson` and follow its
@@ -1022,6 +1024,8 @@ report under `resources/`, so it needs just one invocation.
 
 | Script | Where to start in the report |
 |---|---|
+| [`extract_blinds.py`](BLINDS.md) | `entries.ndjson` for the source, target, lifetime, duration and motion of each blind. `bursts.ndjson` compares actor cues with recipient counts |
+| `extract_lives.py` | `calls.ndjson` for resets, revivals and temporary deaths. `damage.ndjson` checks both life numbers. `episodes.ndjson` groups temporary calls by body and ultimate time |
 | `extract_health.py` | `calls.ndjson` for damage, healing, decay and section changes, `links.ndjson` for sources, `balances.ndjson` and `intervals.ndjson` for consecutive section observations |
 | `extract_ability_outcomes.py` | `casts.ndjson` and `changes.ndjson` for sparse ability statistics, `heals.ndjson` for target totals compared with ordered heal calls. Includes the health report |
 | `extract_ability_resources.py` | `resources.ndjson` for signed counter changes and cooldown writes, `spending.ndjson` for both cast clocks, `placements.ndjson` for successive cast locations and `cooldowns.ndjson` for renewals and gains. Check `snapshots.ndjson` and `missing.ndjson` together |
@@ -1041,6 +1045,11 @@ observations were available before it.
 
 | Question | Implementation |
 |---|---|
+| Which life is this? | `life_stream.py` selects candidates. `life_calls.py` reads resets and revivals, `life_motion.py` checks poses and `life_history.py` counts prior resets. `life_snapshots.py` checks saved counters |
+| Was there a revival or a temporary death? | `life_links.py` connects `life_events.py` and `life_reports.py` evidence. `temporary_signatures.py`, `temporary_deaths.py` and `temporary_sections.py` read nested responses. `life_damage.py` checks separate damage calls |
+| Did a form affect a charge limit? | `resource_respawns.py` checks life numbers, `resource_forms.py` tracks post-death actors and `resource_boundaries.py` identifies mixed checkpoint comparisons |
+| When was the blind active? | `blind_manager.py` reads sparse writes. `blind_history.py` follows identities across slots. `blind_populations.py` separates checkpoint histories. `blind_effects.py` matches play and stop calls |
+| Who received the blind? | `blind_assets.py` checks paths. `blind_sources.py` and `blind_targets.py` follow actors. `blind_cues.py` and `blind_bursts.py` compare cues with recipients. `blind_casts.py` checks cast statistics, `blind_motion.py` and `blind_geometry.py` compare observed duration with movement |
 | What did the damage call contain? | `combat_stream.py` selects complete candidate calls. `damage_calls.py` reads the parameters and `damage_arrays.py` checks the life changes and assists. `combat_actors.py` follows reciprocal body and controller references |
 | How were kills attributed? | `combat_reports.py` verifies expanded report rows against the parent. `combat_history.py` applies sparse updates. `combat_compare.py` compares both players' totals. `combat_kills.py` and `combat_scores.py` check kill credit, assistants, events and score changes |
 | Which shots could have hit? | `firing_geometry.py` compares directions and impacts, `firing_motion.py` compares views and origins, and `firing_context.py` follows equipment, ammunition, input and burst sequences |

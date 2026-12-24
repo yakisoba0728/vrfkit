@@ -35,6 +35,7 @@ and `DATA.md`) is newer than the README's summary.
 | [`MOVEMENT_INPUTS.md`](MOVEMENT_INPUTS.md) | Wire movement controls, mode and posture evidence per sample |
 | [`KILL_OBSERVATIONS.md`](KILL_OBSERVATIONS.md) | `KillData` array rows and the kill ledger |
 | [`SECTION_OBSERVATIONS.md`](SECTION_OBSERVATIONS.md) | Section, healing and timeline views of the `DamageableComponent` routes |
+| [`BLINDS.md`](BLINDS.md) | Active blind lifetimes, recipients, hit cues and comparisons with movement and cast statistics |
 
 A runnable Python read of an export is in
 [`examples/summarize_fields.py`](examples/summarize_fields.py).
@@ -48,6 +49,9 @@ A runnable Python read of an export is in
 | [`CHECKSUM_TYPES.md`](CHECKSUM_TYPES.md) | The replay's `compatible_checksum` as independent type evidence |
 | [`OVERLAY_RESOLUTION.md`](OVERLAY_RESOLUTION.md) | Why the overlay resolution code is shaped the way it is |
 | [`GAS_AND_PATCHVOLUME_INVESTIGATION.md`](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `AbilitiesAndBuffs` FastArray windows and what remains unverified |
+| [`INPUT_EVENTS.md`](INPUT_EVENTS.md) | Controller button edges, selections, item references, modifiers and hold interactions |
+| [`RECOVERED_RPCS.md`](RECOVERED_RPCS.md) | Accounting for preserved ClassNetCache payloads and recovering single RPCs |
+| [`LEVITATION.md`](LEVITATION.md) | Paprika lift zones, affected characters and returned pickups |
 | [`GROUND_VOLUMES.md`](GROUND_VOLUMES.md) | `GroundVolumeComponent` cells and the tool that decodes them |
 | [`PATCH_GEOMETRY.md`](PATCH_GEOMETRY.md) | Component prefixes, fragment replacement, travel, direct causers and movement controls |
 | [`CELLULAR_PATCHES.md`](CELLULAR_PATCHES.md) | Thorne and early Pandemic grids, slow-field pulses, footstep recipients and movement evidence |
