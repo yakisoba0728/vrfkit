@@ -203,6 +203,59 @@ none of those 79. The per-player prediction does not use the 600 ms
 lookahead. It leaves the original slot observations and their disagreements
 intact. Checkpoint agreement does not assign names to the four codes.
 
+## Compare controller assignments
+
+Read `controllers.ndjson` alongside `changes.ndjson`. It contains one row
+per main `PlayerState.Owner` write for a player in the manifest. Rows
+follow physical field order. `raw_bits_hex` and `bit_count` preserve the
+controller reference. A zero reference is an explicit clear. A null
+`previous_controller_net_guid` means there was no earlier write for
+this player. Use `previous_row_ordinal` to find the previous write,
+even for a repeated value. Neither output contains account strings.
+Keep both private.
+
+For each assignment, look up all views of the player at the end of its
+millisecond. Of 11,044 writes, 10,858 assigned a nonzero controller. For
+**every nonzero assignment**, precisely one view had that controller
+as its own `Owner`. Both its owner and its array were written in the same
+millisecond as the assignment. That array explicitly wrote status 4 for
+the player. Check that `status_row_ordinal` equals `array_row_ordinal`
+to distinguish this from retaining an earlier code.
+
+* The two view writes both preceded the player write in 9,116 cases
+  and both followed it in 1,742. A lookup restricted to earlier rows
+  would miss the second group.
+* One millisecond earlier, no matching view was present. Looking up
+  the next player in manifest order at the original time retained
+  6,880 matches. Each owner array can contain several teammates.
+
+All 10,671 player records across the replays had at least one nonzero
+assignment. One player's first write was a clear. The `controllers`
+counts in the receipt distinguish the four cases below. A conflict
+means that at least two views disagree on the pair, even if they
+agree on status.
+
+| Write | Count | Conflicts | Unanimous status 4 | Unanimous status 1 |
+|---|---:|---:|---:|---:|
+| `initial`, first write nonzero | 10,670 | 2 | 10,668 | 0 |
+| `after_clear`, nonzero after zero | 102 | 102 | 0 | 0 |
+| `after_nonzero`, nonzero after nonzero | 86 | 85 | 1 | 0 |
+| `clear`, explicit zero | 186 | 0 | 0 | 185 |
+
+Of the 188 later nonzero assignments, 187 had conflicting views. Among
+those 187, the set of pairs changed in the last millisecond in 186. The
+`next_consensus` field gives the first strictly later change to a
+unanimous pair, or null if none occurs. For 180 of the 188 writes this
+change occurred within one second with status 4. This field uses future
+observations and plays no part in the checkpoint prediction.
+
+One clear repeated a zero. In 184 cases a view owned by the previous
+controller was still present. One clear had unanimous status 3. Rotating
+the player matched status 1 on only six clears. A true AFK flag occurred
+on 56 clears. These observations link the codes to writes on the
+controller and the player. They leave the reason for a clear and the
+engine's status labels open.
+
 ## Compare switches and AFK writes
 
 Use `events.parquet` and validate the original payloads of `roundStarted`

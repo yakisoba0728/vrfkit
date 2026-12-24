@@ -17,12 +17,13 @@ import pyarrow as pa
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads
 from check_connection_status import main_history
 from connection_changes import changes
+from connection_controllers import Assignments
 from connection_scope import roster
 from replication_schema import Declarations, main_declarations
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
 SOURCES = (
-    "extract_connection_changes.py", "connection_changes.py", "connection_votes.py",
+    "extract_connection_changes.py", "connection_changes.py", "connection_votes.py", "connection_controllers.py",
     "check_connection_status.py", "connection_history.py", "connection_predictions.py",
     "connection_windows.py", "connection_children.py", "connection_scope.py", "team_state.py",
     "check_unique_ids.py", "player_identity.py", "inventory_slots.py", "movement_evidence.py",
@@ -64,25 +65,29 @@ def write(export, stage):
     counts = Counter(times=len(timeline.times()), changes=0, consensus=0, conflict=0, missing=0,
                      votes=0, afk_true=0, status_1=0, status_2=0, status_3=0, status_4=0)
     conflicts = Conflicts()
+    controllers = Assignments(players)
     path = stage / "changes.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as stream:
         for record in changes(timeline, tuple(players)):
             conflicts.observe(record)
+            controllers.observe(record)
             counts["changes"] += 1
             counts[record["kind"]] += 1
             counts["votes"] += len(record["votes"])
             if record["kind"] == "consensus":
                 counts["afk_true"] += record["afk"]
                 counts["status_" + str(record["status"])] += 1
-            for vote in record["votes"]:
-                origins = history.origins[vote["array_row_ordinal"]][vote["index"]]
-                vote["subject_row_ordinal"], vote["afk_row_ordinal"], vote["status_row_ordinal"] = origins
+            history.member_origins(record["votes"])
+            stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
+    bindings = stage / "controllers.ndjson"
+    with bindings.open("w", encoding="utf-8", newline="\n") as stream:
+        for record in controllers.records(history):
             stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
     return {
         "schema_version": 1, "replay_build": build, "counts": counts,
-        "conflicts": conflicts.summary(), "fields": inputs,
+        "conflicts": conflicts.summary(), "controllers": controllers.counts, "fields": inputs,
         "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES},
-        "output_sha256": {path.name: sha(path)},
+        "output_sha256": {p.name: sha(p) for p in (path, bindings)},
         "scope": "Changes in distinct AFK and status pairs from main-stream views with a nonzero owner.",
     }
 

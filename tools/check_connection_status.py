@@ -8,7 +8,7 @@ A missing witness or malformed source aborts the report.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 from itertools import groupby
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ import pyarrow.compute as pc
 
 from atomic_io import strict_json_loads
 import connection_events
-from connection_history import History
+from connection_history import History, counters
 from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
@@ -105,7 +105,7 @@ def check(export):
     events = read_parquet(export / "events.parquet", columns=EVENTS)
     evidence = connection_events.summarize(events.to_pylist(), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
-    saved = Counter()
+    saved = counters(True)
     seen = set()
     actors = _actors(export, True)
     for index, records in groupby(_rows(export, build, True), key=lambda pair: pair[1]["checkpoint_index"]):

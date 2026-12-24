@@ -408,7 +408,10 @@ with its own field and be absent from the player roster. The
   using a connection code or AFK observation. The [per-player report](CONNECTIONS.md#reconstruct-changes-without-checkpoints)
   preserves all conflicting copies and explicit member origins. Its
   main-stream predictions matched 108,009 base and 199,800 owner
-  observations at checkpoint times.
+  observations at checkpoint times. The accompanying
+  [controller report](CONNECTIONS.md#compare-controller-assignments)
+  preserves each player owner write, its previous reference and
+  all views at the same millisecond.
 
 ### Round 2 data typing
 

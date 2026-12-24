@@ -31,8 +31,10 @@ all six array routes, including the extra player and observer slots.
 - Seek independent labels for the four [connection codes](CONNECTIONS.md).
   The per-player history agrees on all 162 base slots that differed
   after aligning roster indices. The five [open disagreements](CONNECTIONS.md#reconstruct-changes-without-checkpoints)
-  started in the last 1,702 ms. Keep omitted and null
-  owner references distinct.
+  started in the last 1,702 ms. A matching owner view explicitly
+  wrote code 4 on all 10,858 [nonzero assignments](CONNECTIONS.md#compare-controller-assignments).
+  Test the clear with code 3 before interpreting code 1 as a disconnect.
+  Keep omitted and null owner references distinct.
 - Investigate the exceptions in the [item sequence comparison](INPUT_EVENTS.md#item-sequences).
   Of 330,090 non-null runs followed by the same item with trailer 0,
   324,247 have a matching intervening write. Test the remaining runs

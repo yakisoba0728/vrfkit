@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from operator import itemgetter
 
 import connection_children
-from connection_predictions import compare
+from connection_predictions import compare, prediction_keys
 from connection_scope import ARRAY, BASE, JANUS, MEMBERS, OBSERVER, OWNER, PLAYER_STATE_GROUPS
 from connection_votes import Timeline
 from wire_bits import WireError
@@ -18,6 +18,24 @@ from wire_bits import WireError
 SHIFT_MS = 2000
 ROSTER_LOOKAHEAD_MS = 600
 EMPTY = (None, None, None)
+COMMON = (
+    "scopes", "players", "observers", "parents", "changes", "bits", "leaves", "expanded", "subjects",
+    "parent_26", "parent_29", "parent_47", "parent_50", "afk_writes", "afk_true", "status_1", "status_2",
+    "status_3", "status_4", "replacements", "base_parents", "owner_parents", "owner_complete",
+    "owner_prior", "with_owner", "without_owner", "null_owner",
+)
+SNAPSHOTS = (
+    "unbound", "base_checked", "base_exact", "base_earlier", "base_later", "base_reset",
+    "base_future_roster", "base_aligned", "owner_checked", "owner_exact", "owner_earlier", "owner_later",
+    "owner_players", "owner_consensus", "absent_players", "absent_consensus", "base_owner_checked",
+    "base_owner_agree", "base_owner_rotated", "base_absent_agree", "nondefault_checked", "nondefault_agree",
+    "nondefault_rotated", *prediction_keys(),
+)
+
+
+def counters(saved):
+    keys = COMMON + (SNAPSHOTS if saved else ("replaced_at_first_full",))
+    return Counter(dict.fromkeys(keys, 0))
 
 
 def _merge(old, edit, reset):
@@ -162,6 +180,7 @@ class History:
         self.tracks = defaultdict(Track)
         self.timeline = Timeline()
         self.origins = {}
+        self.player_owners = []
         self.flags = {"base": [], "owner": []}
         self.first_full_ms = None
 
@@ -186,7 +205,8 @@ class History:
         saved = scope.index is not None
         tracks = defaultdict(Track) if saved else self.tracks
         views = Views(scope.players)
-        counts = Counter(scopes=1, players=len(scope.players), observers=int(scope.observer is not None))
+        counts = counters(saved)
+        counts.update(scopes=1, players=len(scope.players), observers=int(scope.observer is not None))
         owners, prior, pending = {}, {}, []
         sources = defaultdict(dict)
         for ordinal, field in rows:
@@ -195,6 +215,12 @@ class History:
             if name == "Owner" and group in (OWNER, *PLAYER_STATE_GROUPS):
                 target = owners if group == OWNER else prior
                 target[actor] = scope.reference(field)
+                if group in PLAYER_STATE_GROUPS and not saved:
+                    self.player_owners.append({
+                        "physical_row_ordinal": ordinal, "time_ms": time_ms, "packet_id": field["packet_id"],
+                        "player_state_net_guid": actor, "controller_net_guid": prior[actor],
+                        "bit_count": field["bit_count"], "raw_bits_hex": field["raw_bits"].hex(),
+                    })
                 if group == OWNER and not saved:
                     controller = owners[actor]
                     existing = tracks.get((group, actor))
@@ -259,3 +285,9 @@ class History:
         if saved:
             views.count(counts, self.timeline)
         return counts
+
+    def member_origins(self, votes):
+        """Resolve the three explicit parent writes for each folded observation."""
+        for vote in votes:
+            origins = self.origins[vote["array_row_ordinal"]][vote["index"]]
+            vote["subject_row_ordinal"], vote["afk_row_ordinal"], vote["status_row_ordinal"] = origins

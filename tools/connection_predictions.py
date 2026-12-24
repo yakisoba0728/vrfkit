@@ -3,6 +3,17 @@ from __future__ import annotations
 
 from collections import Counter
 
+METRICS = ("checked", "agree", "earlier", "later", "rotated", "conflict", "missing",
+           "nondefault", "nondefault_agree")
+RESIDUALS = ("aligned_miss", "aligned_miss_agree", "aligned_miss_rotated",
+             "aligned_miss_nondefault", "aligned_miss_nondefault_agree")
+
+
+def prediction_keys():
+    for label in ("base", "owner"):
+        for key in METRICS + (RESIDUALS if label == "base" else ()):
+            yield f"predicted_{label}_{key}"
+
 
 def _pairs(timeline, time_ms):
     return {player: {(v["afk"], v["status"]) for v in votes}

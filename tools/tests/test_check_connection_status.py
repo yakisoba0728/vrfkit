@@ -88,7 +88,9 @@ class CheckTests(TempDirTestCase):
         self.assertEqual(set(report), {"fields", "checkpoint_fields", "events"})
         main = report["fields"]
         self.assertEqual((main["parents"], main["expanded"], main["leaves"]), (2, 6, 12))
+        self.assertEqual((main["parent_26"], main["parent_50"], main["null_owner"]), (0, 0, 0))
         saved = report["checkpoint_fields"]
+        self.assertEqual((saved["unbound"], saved["status_3"], saved["predicted_base_aligned_miss"]), (0, 0, 0))
         self.assertEqual((saved["parents"], saved["expanded"], saved["owner_exact"]), (4, 12, 4))
         self.assertEqual((saved["base_owner_checked"], saved["base_owner_agree"]), (4, 4))
         self.assertEqual((saved["nondefault_checked"], saved["nondefault_rotated"]), (2, 0))
