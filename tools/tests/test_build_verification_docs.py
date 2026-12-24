@@ -174,7 +174,8 @@ class TransformEvidenceTests(unittest.TestCase):
             return (text.replace("cover all 29", "cover all 28")
                     if path.name == "BUILD_VERIFICATION.md" else text)
 
-        with patch.object(guard, "read", side_effect=miscounted):
+        with patch.object(guard, "read", side_effect=miscounted), \
+                patch.object(guard, "anchor_problems", return_value=[]):
             code, output, err = run_cli(guard.main, "--fast", prog="check_docs.py",
                                         merged=True)
         self.assertEqual(code, 1, output)

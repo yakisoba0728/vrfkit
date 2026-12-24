@@ -882,20 +882,26 @@ class MojibakeTests(unittest.TestCase):
         # The check runs over every link-checked doc without any flag; the
         # legacy flag changes nothing.
         broken = any(guard.mojibake_lines(guard.read(path)) for path in guard.link_checked_docs())
-        for argv in (("--fast",), ("--fast", "--check-mojibake")):
-            code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
-            self.assertEqual("mis-decoded byte" in err, broken, err)
-            if broken:
-                self.assertEqual(code, 1, err)
+        with patch.object(guard, "anchor_problems", return_value=[]):
+            for argv in (("--fast",), ("--fast", "--check-mojibake")):
+                code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
+                self.assertEqual("mis-decoded byte" in err, broken, err)
+                if broken:
+                    self.assertEqual(code, 1, err)
         self.assertFalse(broken, "a checked doc holds Hangul or U+FFFD")
 
     def test_the_check_is_wired_into_main_without_a_flag(self):
         with patch.object(guard, "link_checked_docs", return_value=[]), \
-                patch.object(guard, "check_mojibake", return_value=["X.md:1: bad"]) as spy:
+                patch.object(guard, "check_mojibake", return_value=["X.md:1: bad"]) as spy, \
+                patch.object(guard, "anchor_problems",
+                             return_value=["A.md:1: sentinel anchor problem"]) as anchors:
             code, _, err = run_cli(guard.main, "--fast", prog="check_docs.py")
         self.assertTrue(spy.called)
+        anchors.assert_called_once()
+        self.assertIsInstance(anchors.call_args.args[0], dict)
         self.assertEqual(code, 1)
         self.assertIn("X.md:1: bad", err)
+        self.assertIn("A.md:1: sentinel anchor problem", err)
 
 
 class CargoToolchainTests(unittest.TestCase):
@@ -976,7 +982,8 @@ class CheckCountTests(unittest.TestCase):
         return len(listed[0].elts), appended
 
     def printed_count(self, *argv: str) -> int:
-        with patch.object(guard, "measure_tests", return_value=(1, 1, [])):
+        with patch.object(guard, "measure_tests", return_value=(1, 1, [])), \
+                patch.object(guard, "anchor_problems", return_value=[]):
             _, output, _ = run_cli(guard.main, *argv, prog="check_docs.py")
         found = re.search(r"(\d+) checks$", output, re.M)
         self.assertIsNotNone(found, output)
