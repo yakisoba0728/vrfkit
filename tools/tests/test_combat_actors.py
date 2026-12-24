@@ -97,6 +97,24 @@ class ActorTests(unittest.TestCase):
         sample = witness(dict(original, field_name="Other", group_path=None, raw_bits=b"*", bit_count=8), 12, None)
         self.assertEqual(sample["raw_bits_hex"], "2a")
 
+    def test_witness_rejects_malformed_raw_bits_and_keeps_redaction(self):
+        original = row(90, "Owner", 150)
+        for bad in ("not-bytes", 1.5):
+            with self.subTest(raw_bits=bad):
+                with self.assertRaises(ValueError):
+                    witness(dict(original, raw_bits=bad), 12, 0)
+                private = witness(dict(original, field_name="UniqueId", raw_bits=bad), 12, TWO)
+                self.assertTrue(private["redacted"])
+                self.assertIsNone(private["raw_bits_hex"])
+                self.assertNotIn(TWO, repr(private))
+        self.assertIsNone(witness(dict(original, raw_bits=None), 12, None)["raw_bits_hex"])
+
+    def test_witness_cannot_classify_a_malformed_group_path_as_public(self):
+        original = row(90, "Owner", 150)
+        for group in (0, 1, b"PlayerState_C"):
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                witness(dict(original, group_path=group), 12, 0)
+
     def test_accepts_canonical_typed_unique_id_and_keeps_redaction(self):
         typed = projection(subject=ONE)
         src = [dict(row(30, "UniqueId", ONE), value_str=typed), *records()[1:]]

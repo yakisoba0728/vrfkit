@@ -132,3 +132,13 @@ class EventTests(unittest.TestCase):
             self.assertNotEqual(rejected["status"], "decoded")
             self.assertEqual(rejected["raw_payload_hex"], row["raw_payload"].hex())
         self.assertFalse(events.for_hit(damage(tm=510))["death_events"])
+
+    def test_nonbinary_raw_payload_is_controlled_and_binary_length_stays_visible(self):
+        events = scores.Deaths()
+        for raw in (None, b"\1\2"):
+            rejected = events.add(0, death() | {"raw_payload": raw})
+            self.assertEqual(rejected["status"], "payload_size")
+            self.assertEqual(rejected["raw_payload_hex"], raw.hex() if raw is not None else None)
+        for raw in ("x", 1):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                events.add(0, death() | {"raw_payload": raw})

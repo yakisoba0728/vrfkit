@@ -22,7 +22,7 @@ from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
 from replication_schema import read_declarations
-from wire_bits import Bits, WireError, iter_selected, text
+from wire_bits import Bits, WireError, iter_selected, raw_hex, text
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -106,9 +106,8 @@ def _packet(rows, stream, build, declarations):
             parents.append((ordinal, row, key))
     for ordinal, row, key in parents:
         identity = {k: v for k, v in row.items() if k not in ("raw_bits", "value_i64")}
-        raw = row["raw_bits"]
         record = {"population": stream, "physical_row_ordinal": ordinal, "identity": identity,
-                  "raw_bits_hex": raw.hex() if raw is not None else None, "elements": None}
+                  "raw_bits_hex": raw_hex(row["raw_bits"]), "elements": None}
         try:
             declared = declarations.get(row.get("checkpoint_index"))
             _validate_layout(declared, build)

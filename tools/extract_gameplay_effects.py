@@ -20,7 +20,7 @@ from atomic_io import load_manifest, sha256_file as sha, staged_output, write_li
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, raw_hex, text
 
 BARE = "AbilitiesAndBuffsComponent"
 SYSTEM = "AresAbilitySystem"
@@ -138,7 +138,7 @@ def observation(row, ordinal, stream, build, schema, guids, actors):
     info = {k: v for k, v in row.items() if k != "raw_bits"}
     raw = row["raw_bits"]
     record = {"population": stream, "physical_row_ordinal": ordinal, "route": route,
-              "identity": info, "raw_bits_hex": raw.hex() if raw is not None else None,
+              "identity": info, "raw_bits_hex": raw_hex(raw),
               "target_class": actors.get(row["actor_net_guid"]), "delta": None}
     try:
         accepted = ACCEPTED.get((stream, route))

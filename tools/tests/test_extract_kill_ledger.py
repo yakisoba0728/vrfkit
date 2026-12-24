@@ -301,6 +301,21 @@ class IntegrationTests(TempDirTestCase):
         self.assertIsNone(got['death_events'][0]['raw_payload_hex'])
         self.assertEqual(len(got['unmatched_main_observations']),1)
 
+    def test_nonbinary_event_payload_is_controlled(self):
+        for index, group in ((0, 'roundStarted'), (1, 'characterDeath')):
+            for raw in ('x', 1):
+                with self.subTest(group=group, raw=raw):
+                    root = self.tmp()
+                    export = make_export(root / 'export')
+                    path = export / 'events.parquet'
+                    event = read_parquet(path).slice(index, 1)
+                    self.assertEqual(event['group'][0].as_py(), group)
+                    at = event.column_names.index('raw_payload')
+                    pq.write_table(event.set_column(at, 'raw_payload', pa.array([raw])), path)
+                    with self.assertRaises(InputError):
+                        tool.extract(export)
+                    self.assert_export_refused(tool.main, export, root / 'ledger.json')
+
     def test_nullable_event_and_round_times_are_retained_unresolved(self):
         for event_index,issue,round_status in ((1,'payload_time','invalid_event_time'),
                                                 (0,None,'unorderable_round')):

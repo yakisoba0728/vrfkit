@@ -22,7 +22,7 @@ from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
 import movement_effects as wire
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, text
+from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, text
 
 EQUIP = "NewCurrentEquippable"
 INPUTS = ("manifest.json", "actors.parquet", "net_guids.parquet", "fields.parquet", "movement.parquet")
@@ -100,10 +100,9 @@ def _calls(fields, decoder, declared, equipment, counts):
 
 
 def _window(i, row, first):
-    raw = row["raw_bits"]
     return {"physical_row_ordinal": i, "field_name": row["field_name"], "handle": row["handle"],
             "compatible_checksum": row["compatible_checksum"], "bit_count": row["bit_count"],
-            "raw_bits_hex": raw.hex() if raw is not None else None,
+            "raw_bits_hex": raw_hex(row["raw_bits"]),
             **{k: row[k] for k in actions.COORDINATES if row[k] != first[k]}}
 
 

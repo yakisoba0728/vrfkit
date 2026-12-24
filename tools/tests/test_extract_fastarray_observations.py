@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import TempDirTestCase, replace_column_value, retained_parquet_readers, run_cli
 import extract_fastarray_observations as fast
 from wire_fixtures import packed
 
@@ -258,6 +258,19 @@ class FastArrayTests(TempDirTestCase):
         self.assertEqual(counts["unselected_route_name.fields.rows"], 3)
         self.assertEqual(counts["unselected_route_name.checkpoint_fields.rows"], 1)
         self.assertEqual(records(root / "result"), [])
+
+    def test_string_raw_bits_selected_fails_and_unselected_succeeds(self):
+        root = self.tmp()
+        build = "++Ares-Core+release-13.05"
+        rows = [field_row((CNC_H1[0], CHAINED[1]), b"x", 8),
+                field_row(("AbilitiesAndBuffsComponent_ClassNetCache", CNC_H1[1]), b"x", 8)]
+        source = write_export(root, build, fields=rows)
+        replace_column_value(source / "fields.parquet", "raw_bits", "x")
+        receipt = fast.extract(source, root / "ok")
+        self.assertEqual((receipt["counts"]["rows"], receipt["counts"]["rejected"]), (0, 0))
+        self.assertEqual(receipt["counts"]["unselected_route_name.fields.rows"], 2)
+        source = write_export(self.tmp(), build, fields=[field_row(CNC_H1, b"x", 8)])
+        self.assert_rejects_nonbinary_window(fast.extract, source)
 
     def test_single_pass_counts_what_the_standalone_scan_counts(self):
         raw, count = payload([1, 3])

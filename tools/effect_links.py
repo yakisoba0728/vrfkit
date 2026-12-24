@@ -4,7 +4,7 @@ from __future__ import annotations
 # Retain this import for callers using effect_links.write_line.
 from atomic_io import write_line as write_line
 from inventory_slots import reference
-from wire_bits import WireError
+from wire_bits import InputError, WireError, raw_hex
 
 REFERENCES = {"Owner": (11, 1022089157), "Instigator": (13, 220456479)}
 
@@ -13,11 +13,16 @@ def _private(row):
     # A damaged name can route account bytes to an unrelated reader's
     # rejection log. Check the original slot as well as the name. Cast
     # locations and slot numbers are separate, public scalar writes.
-    group = row["group_path"] or ""
+    group = row["group_path"]
     handle = row["handle"]
     name = row["field_name"] or ""
-    return (name in ("UniqueId", "Subject", "AbilityCastsThisRound", "Rounds")
-            or group.endswith("PlayerState_C") and handle in (20, 23)
+    if name in ("UniqueId", "Subject", "AbilityCastsThisRound", "Rounds"):
+        return True
+    if group is None:
+        return False
+    if not isinstance(group, str):
+        raise InputError("invalid witness group path")
+    return (group.endswith("PlayerState_C") and handle in (20, 23)
             or group.endswith(".Comp_AbilityStatisticsReplicator_C") and handle in (2, 3)
             or group.endswith(".Bomb_CombatReportComponent_C") and handle in (2, 4, 10, 11))
 
@@ -40,4 +45,4 @@ def witness(row, ordinal, value):
                                     "compatible_checksum", "bit_count")}}
     if _private(row):
         return dict(record, value=None, raw_bits_hex=None, redacted=True)
-    return dict(record, value=value, raw_bits_hex=row["raw_bits"].hex() if row["raw_bits"] is not None else None)
+    return dict(record, value=value, raw_bits_hex=raw_hex(row["raw_bits"]))

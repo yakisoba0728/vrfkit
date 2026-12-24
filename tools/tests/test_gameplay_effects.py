@@ -298,6 +298,9 @@ def records(out, name):
 
 
 class ExportTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(extract.extract, generate(self.tmp(), [native(body())]))
+
     def test_wall_trap_whole_cnc_and_tail_require_the_specific_actor_and_envelope(self):
         cls = "/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C"
         for target in (cls, "Unrelated"):

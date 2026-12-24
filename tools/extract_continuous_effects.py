@@ -21,7 +21,7 @@ import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, read_parquet, text
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
 COLUMNS = [*wire.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
@@ -60,9 +60,8 @@ def _fields(export, evidence, output, counts, reasons):
 
 
 def _window(first, ordinal, row):
-    raw = row["raw_bits"]
     return {"physical_row_ordinal": ordinal, "field_name": row["field_name"], "bit_count": row["bit_count"],
-            "compatible_checksum": row["compatible_checksum"], "raw_bits_hex": raw.hex() if raw is not None else None,
+            "compatible_checksum": row["compatible_checksum"], "raw_bits_hex": raw_hex(row["raw_bits"]),
             **{k: row[k] for k in wire.COORDINATES if row[k] != first[k]}}
 
 

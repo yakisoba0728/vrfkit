@@ -122,6 +122,11 @@ def decode(source=None, build=BUILD, *, registry=REG, events=None, decl=None):
 
 
 class CommandTests(unittest.TestCase):
+    def test_scalar_requires_a_binary_window(self):
+        for raw in (1, 1.5, "xxxx"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(WireError, "effect_scalar_width"):
+                continuous_values.scalar({"bit_count": 32, "raw_bits": raw}, "<f", "value_f64")
+
     def test_id_order_and_source_encoding_change_at_different_builds(self):
         for build in (FIRST, MIDDLE, PREFIX + "13.00", BUILD):
             for fn in (PLAY, CLIENT, STOP):
@@ -462,6 +467,9 @@ def load(path, key):
 
 
 class ReportTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(tool.extract, fixture(self.tmp(), rows()))
+
     def report(self, fields, **kwargs):
         root = self.tmp()
         out = root / "report"

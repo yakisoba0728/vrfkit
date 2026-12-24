@@ -37,7 +37,7 @@ import pyarrow.compute as pc
 from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
 from export_scan import declaration_groups, declaration_members
 from wire_bits import (Bits, InputError, WireError, checkpoint_groups, fastarray_header,
-                       iter_selected, load_net_guids, read_parquet, text_mask)
+                       iter_selected, load_net_guids, raw_hex, read_parquet, text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -376,7 +376,7 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
     record = {"population": population, "physical_row_ordinal": ordinal, "route": route,
               "window_kind": WINDOW_KINDS[row["field_name"]],
               "identity": {k: v for k, v in row.items() if k != "raw_bits"},
-              "raw_bits_hex": row["raw_bits"].hex() if row["raw_bits"] is not None else None}
+              "raw_bits_hex": raw_hex(row["raw_bits"])}
     items, counts = [], Counter()
     try:
         accepted = ACCEPTED_BUILDS[(route, population)]

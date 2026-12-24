@@ -6,7 +6,7 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import reference
-from wire_bits import ExactBits, WireError, check_effect_pairs, same_number, vector_text_matches
+from wire_bits import ExactBits, WireError, check_effect_pairs, same_number, valid_window, vector_text_matches
 
 SERVER = "DedicatedServerWorldSourceID"
 PAIR = {"FloatValues": 3, "VectorValues": 7, "ObjectValues": 11}
@@ -60,7 +60,7 @@ def source(row, indexed):
 def scalar(row, fmt, typed, *, zero_error="effect_scalar_value"):
     size = struct.calcsize(fmt)
     raw = row["raw_bits"]
-    if row["bit_count"] != size * 8 or raw is None or len(raw) != size:
+    if row["bit_count"] != size * 8 or not valid_window(raw, row["bit_count"]):
         raise WireError("effect_scalar_width")
     value, = struct.unpack(fmt, raw)
     if not math.isfinite(value):

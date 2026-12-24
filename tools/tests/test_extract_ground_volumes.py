@@ -645,6 +645,9 @@ class LateBuildTests(unittest.TestCase):
 
 
 class CliTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(gv.extract, make_export(self.tmp(), [window_row()]))
+
     def test_items_windows_and_receipt(self):
         root = self.tmp()
         source = make_export(root, [window_row()])

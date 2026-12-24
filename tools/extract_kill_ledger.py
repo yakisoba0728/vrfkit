@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import run_json_cli, sha256_file as file_sha
-from wire_bits import InputError, exact_ref, iter_selected, read_parquet, text, text_mask
+from wire_bits import InputError, exact_ref, iter_selected, raw_hex, read_parquet, text, text_mask
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
@@ -126,6 +126,8 @@ class ActorIdentityIndex:
 def validate_event_payload(row, word_count, expected_tag, expected_name):
     """Check the whole measured event payload, independently of its columns."""
     raw = row['raw_payload']
+    if raw is not None and not isinstance(raw, (bytes, bytearray)):
+        raise InputError('expected a binary event payload')
     string_offset = 8 + 4*word_count
     if raw is None or len(raw) != row['payload_size'] or len(raw) < string_offset+4:
         return 'payload_size'
@@ -248,8 +250,7 @@ def extract(export):
         if row['group'] == 'roundStarted':
             record = dict(row, event_row_ordinal=ordinal,
                           payload_issue=validate_event_payload(row, 1, 2, 'EReplayEventGroup::RoundStart'))
-            raw = record.pop('raw_payload')
-            record['raw_payload_hex'] = raw.hex() if raw is not None else None
+            record['raw_payload_hex'] = raw_hex(record.pop('raw_payload'))
             if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
                 record['payload_seconds'] = None
             rounds.append(record)
@@ -264,8 +265,7 @@ def extract(export):
         same = killer['player_state_ref'] == victim['player_state_ref']
         relation = ('same_player_state' if same else 'distinct_player_states') if killer['status'] == victim['status'] == 'resolved' else 'unresolved'
         record = dict(row)
-        raw_payload = record.pop('raw_payload')
-        record['raw_payload_hex'] = raw_payload.hex() if raw_payload is not None else None
+        record['raw_payload_hex'] = raw_hex(record.pop('raw_payload'))
         if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
             record['payload_seconds'] = None
         record.update(event_row_ordinal=ordinal,payload_issue=issue,killer_identity=killer,

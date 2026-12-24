@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, replace_column_value, run_cli
 from check_checksum_types import chain_checksum, compatible_checksum, implied_parent
 import check_rpc_frames
 import extract_recovered_rpcs as extractor
@@ -483,6 +483,18 @@ class ExtractionTests(TempDirTestCase):
             self.assertEqual((a["status"], b["status"]), (reason, "decoded"))
             self.assertIsNone(a["call"])
             self.assertEqual(a["raw_bits_hex"], invalid["raw_bits"].hex() if invalid["raw_bits"] else None)
+
+    def test_string_raw_bits_selected_fails_and_unselected_succeeds(self):
+        root = self.tmp()
+        src = fixture(root, [unresolved("UnsupportedGroup", command(0, 1)),
+                             current(field_name="NotCurrentState")])
+        replace_column_value(src / "fields.parquet", "raw_bits", "x")
+        receipt = extractor.extract(src, root / "ok")
+        self.assertEqual((receipt["counts"]["windows"], receipt["counts"]["rejected"]), (0, 0))
+        # Keep another time group queued so exhaustion cannot mask a reader leak.
+        src = fixture(self.tmp(), [unresolved("AttachedDamageSection", command(0, 2), 42),
+                                   unresolved("ZoomStateMachine", command(0, 1), time_ms=941)])
+        self.assert_rejects_nonbinary_window(extractor.extract, src)
 
     def test_no_guess_on_duplicate_main_declarations_or_bad_outer(self):
         root = self.tmp()

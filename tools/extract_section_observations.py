@@ -18,7 +18,8 @@ import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli, sha256_file as sha
 from export_scan import declaration_members, grouped_declarations
-from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text_mask
+from wire_bits import (InputError, exact_ref, iter_selected, load_net_guids, parse_array,
+                       raw_hex, text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 OUTER_GROUP = "/Script/ShooterGame.DamageableComponent_ClassNetCache"
@@ -70,8 +71,7 @@ def raw(r, ordinal, population):
         record.update(zip(FIELDS, r, strict=True))
     else:
         record.update((k, r.get(k)) for k in FIELDS)
-    payload = record.pop("raw_bits")
-    record["raw_bits_hex"] = payload.hex() if payload is not None else None
+    record["raw_bits_hex"] = raw_hex(record.pop("raw_bits"))
     if not isinstance(r, tuple):
         for name in ("checkpoint_index", "checkpoint_id"):
             if name in r:
@@ -89,7 +89,7 @@ def _values(r):
 
 def f32(r):
     bits, payload, integer, typed, flag, text = _values(r)
-    if (bits != 32 or payload is None or len(payload) != 4
+    if (bits != 32 or not valid_window(payload, bits)
             or not isinstance(typed, float) or not math.isfinite(typed)):
         raise InputError("invalid f32 row")
     wire = struct.unpack("<f", payload)[0]
@@ -111,7 +111,7 @@ def boolean(r):
 
 def reference(r):
     bits, payload, typed, number, flag, text = _values(r)
-    if type(bits) is not int or payload is None or len(payload) != (bits + 7) // 8:
+    if not valid_window(payload, bits):
         raise InputError("invalid packed reference window")
     value = exact_ref(payload, bits)
     if type(typed) is not int or typed != value:

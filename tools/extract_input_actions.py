@@ -23,7 +23,7 @@ from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
-from wire_bits import Bits, PendingTuples, WireError, iter_selected, read_parquet, text_mask
+from wire_bits import Bits, PendingTuples, WireError, iter_selected, raw_hex, read_parquet, text_mask
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -134,10 +134,9 @@ def _window(pair):
     if pair is None:
         return None
     ordinal, row = pair
-    raw = row.raw_bits
     return {"physical_row_ordinal": ordinal, "handle": row.handle,
             "compatible_checksum": row.compatible_checksum, "bit_count": row.bit_count,
-            "raw_bits_hex": raw.hex() if raw is not None else None}
+            "raw_bits_hex": raw_hex(row.raw_bits)}
 
 
 def _record(player, data, build, declared, characters, inventory, classes):

@@ -118,6 +118,14 @@ class TempDirTestCase(unittest.TestCase):
         self.assertNotIn("Traceback", stderr)
         self.assertFalse(out.exists())
 
+    def assert_rejects_nonbinary_window(self, extract, export):
+        """A selected text value cannot supply the bytes of a window."""
+        out = self.tmp() / "report"
+        replace_column_value(export / "fields.parquet", "raw_bits", "x")
+        with self.assert_parquet_error(ValueError, "binary payload"):
+            extract(export, out)
+        self.assertEqual(list(out.parent.iterdir()), [])
+
     def assert_rejects_bad_manifest(self, extract, export):
         """Each malformed manifest must fail before publishing the report."""
         path = export / "manifest.json"
@@ -188,6 +196,16 @@ def read_parquet(path):
 
     with pq.ParquetFile(path, pre_buffer=False) as source:
         return source.read()
+
+
+def replace_column_value(path, name, value):
+    """Replace a fixture column with one value and its inferred Arrow type."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = read_parquet(path)
+    index = table.column_names.index(name)
+    pq.write_table(table.set_column(index, name, pa.array([value] * len(table))), path)
 
 
 def dictionary_columns(table, *names):

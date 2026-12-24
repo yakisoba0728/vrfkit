@@ -168,6 +168,9 @@ def actions(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(tool.extract, generate(self.tmp(), call(item(8, 666))))
+
     def test_decode_failure_closes_the_input_reader(self):
         src = generate(self.tmp(), [*state(), *call(item(8, 666))])
         with mock.patch.object(tool, "_record", side_effect=TypeError("bad row")):

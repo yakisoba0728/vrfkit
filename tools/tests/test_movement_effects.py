@@ -312,6 +312,9 @@ def records(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(tool.extract, fixture(self.tmp(), rows(), before=[], press=None))
+
     def extract(self, calls, **kwargs):
         root = self.tmp()
         receipt = tool.extract(fixture(root, calls, **kwargs), root / "out")

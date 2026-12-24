@@ -520,6 +520,12 @@ class SectionObservationTests(support.TempDirTestCase):
         with self.assertRaises(tool.IntegrityError):
             tool.reference(row("x", payload, 8, value_i64=61))
 
+    def test_invalid_scalar_and_reference_buffers_are_input_errors(self):
+        for bad in (1, 1.5, "xxxx"):
+            for parse in (tool.f32, tool.reference):
+                with self.subTest(bad=bad, parse=parse.__name__), self.assertRaises(tool.InputError):
+                    parse(row("x", bad, 32, value_f64=0.0))
+
     def test_tuple_rows_match_dict_parse_for_all_routes_and_errors(self):
         for route in RULES:
             with self.subTest(route=route):
@@ -562,6 +568,18 @@ class SectionObservationTests(support.TempDirTestCase):
                                            "field_name", "group_path")
         pq.write_table(table, export / "fields.parquet")
         self.assertEqual(plain, tool.extract(export, hash_inputs=False))
+
+    def test_malformed_selected_raw_bits_fail_controlled(self):
+        _, _, manifest, token = self.respawn_fixture()
+        for bad in ("not-bytes", 1.5):
+            with self.subTest(raw_bits=bad):
+                export = self.export([(0, token)], manifest)
+                support.replace_column_value(export / "fields.parquet", "raw_bits", bad)
+                with self.assertRaises(ValueError):
+                    tool.extract(export, hash_inputs=False)
+        export = self.export([(0, {**token, "raw_bits": None})], manifest)
+        result = tool.extract(export, hash_inputs=False)
+        self.assertIsNone(result["observations"][0]["raw_lifecycle_tokens"]["RespawnNumber"][0]["raw_bits_hex"])
 
     def test_missing_optional_column_falls_back_to_dict_rows(self):
         route, items, manifest = fixture()

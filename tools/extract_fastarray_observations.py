@@ -21,7 +21,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
-from wire_bits import Bits as _Bits, WireError, fastarray_header, rows_at, text, text_mask
+from wire_bits import Bits as _Bits, WireError, fastarray_header, raw_hex, rows_at, text, text_mask
 
 SCHEMA_VERSION = 2
 #: Every route's rows carry handle 1; another handle rejects as `route_identity`.
@@ -158,7 +158,7 @@ def observation(row: dict, ordinal: int, population: str, build: str) -> dict:
     route = ROUTE_BY_IDENTITY.get((row["group_path"], row["field_name"]))
     result = {"population": population, "route": route, "physical_row_ordinal": ordinal,
               "identity": {k: v for k, v in row.items() if k != "raw_bits"},
-              "raw_bits_hex": row["raw_bits"].hex() if row["raw_bits"] is not None else None}
+              "raw_bits_hex": raw_hex(row["raw_bits"])}
     try:
         if route is None or population not in STREAMS:
             raise WireError("route_identity")

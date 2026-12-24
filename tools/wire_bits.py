@@ -65,6 +65,16 @@ def packed_guid(value: int) -> bytes:
     return bytes(data)
 
 
+def raw_hex(raw):
+    """Keep absent bytes distinct from an empty buffer in JSON evidence."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        # Floats also have a hex() method, but it describes a numeric value.
+        raise InputError("expected a binary payload")
+    return raw.hex()
+
+
 def valid_window(raw, bit_count):
     """An exact byte buffer for the declared number of bits, including zero."""
     return (isinstance(raw, bytes) and type(bit_count) is int and bit_count >= 0
