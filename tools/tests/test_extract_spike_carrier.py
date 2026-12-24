@@ -362,6 +362,72 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertIn("malformed roundStarted metadata: 1", stdout)
         self.assertIn("  rounds 1,", stdout)
 
+    def test_round_started_word0_is_the_round_number_not_metadata(self):
+        root = self.export()
+        pq.write_table(pa.table({
+            "group": ["roundStarted", "spikePlanted"],
+            "time1": pa.array([50, 250], pa.uint32()),
+            "metadata": ["99", None],
+            "word0": pa.array([5, None], pa.uint32()),
+        }), root / "events.parquet")
+        rows, _, malformed, _ = spike.build(root)
+        self.assertEqual({r["round_number"] for r in rows}, {5})
+        self.assertEqual(malformed, 0)
+
+    def test_legacy_events_without_word0_still_read_metadata(self):
+        root = self.export()
+        rows, _, malformed, _ = spike.build(root)
+        self.assertEqual({r["round_number"] for r in rows}, {5})
+        self.assertEqual(malformed, 0)
+
+    def test_round_number_requires_at_least_one_source(self):
+        root = self.export()
+        events = pa.table({"group": ["roundStarted"], "time1": [50], "word0": [0]})
+        path = root / "events.parquet"
+        pq.write_table(events, path)
+        self.assertEqual({r["round_number"] for r in spike.build(root)[0]}, {0})
+        pq.write_table(events.drop(["word0"]), path)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            spike.build(root)
+
+    def test_unusable_word0_does_not_fall_back_to_metadata(self):
+        for value in (None, 2**31, -1, True, "5"):
+            with self.subTest(value=value):
+                root = self.export()
+                pq.write_table(pa.table({
+                    "group": ["roundStarted"], "time1": [50],
+                    "metadata": ["5"], "word0": [value],
+                }), root / "events.parquet")
+                rows, _, malformed, _ = spike.build(root)
+                self.assertEqual({r["round_number"] for r in rows}, {None})
+                self.assertEqual(malformed, 1)
+
+    def test_missing_fields_packet_id_fails_cleanly(self):
+        root = self.export()
+        fields = read_parquet(root / "fields.parquet")
+        pq.write_table(fields.drop(["packet_id"]), root / "fields.parquet")
+        out = root / "custody.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", out,
+                               prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED:", err)
+        self.assertFalse(out.exists())
+
+    def test_null_event_time_fails_cleanly(self):
+        for event in ({"group": ["roundStarted"], "metadata": ["5"]},
+                      {"group": ["spikePlanted"], "metadata": [None]}):
+            with self.subTest(group=event["group"][0]):
+                root = self.export()
+                pq.write_table(pa.table({
+                    **event, "time1": pa.array([None], pa.uint32())}),
+                    root / "events.parquet")
+                out = root / "custody.parquet"
+                code, _, err = run_cli(spike.main, "--export", root, "--out", out,
+                                       prog="extract_spike_carrier.py")
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED:", err)
+                self.assertFalse(out.exists())
+
     def test_events_parquet_is_optional(self):
         root = self.export()
         (root / "events.parquet").unlink()

@@ -39,7 +39,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import atomic_write_file, export_inputs, refuse_input_path
 from player_identity import EARLIER_PROVENANCE, player_bodies
-from wire_bits import column_values, iter_selected, read_parquet, text_mask
+from wire_bits import column_values, iter_selected, text_mask
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -131,8 +131,16 @@ def _read_actors(path: Path):
 
 
 def _read_events(path: Path):
-    table = read_parquet(path, columns=list(EVENT_COLUMNS))
-    return {c: column_values(table.column(c)) for c in EVENT_COLUMNS}
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        columns = [*EVENT_COLUMNS, "word0"]
+        table = source.read(columns=columns, use_threads=False)
+    events = {c: column_values(table[c]) for c in table.column_names}
+    if "word0" not in events and "metadata" not in events:
+        raise ValueError("events require word0 or legacy metadata")
+    for group, tick in zip(events["group"], events["time1"]):
+        if group in ("roundStarted", "spikePlanted") and type(tick) is not int:
+            raise ValueError(f"missing or invalid {group} time")
+    return events
 
 
 def load(out_dir: Path):
@@ -148,7 +156,7 @@ def load(out_dir: Path):
         out_dir / "fields.parquet", list(FIELD_COLUMNS),
         lambda batch: text_mask(batch, "field_name",
                                 pc.is_in, wanted),
-        probe_columns=["field_name"], as_tuple=True)
+        probe_columns=["field_name"], as_tuple=True, require_columns=True)
 
     a = _read_actors(out_dir / "actors.parquet")
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -201,17 +209,22 @@ def build(out_dir: Path):
     bomb_close = {}
     bombs = {g for g, cp in guid_class.items() if BOMB_CLASS in cp}
 
-    # Non-integer roundStarted metadata gives a null round_number.
+    # Older exports lack word0. A present but unusable word must not turn
+    # free-form metadata into a round number or carry the prior round forward.
     round_starts: list[tuple[int, int | None]] = []
     malformed_round_meta = 0
-    for grp, t1, meta in zip(events.get("group", []), events.get("time1", []),
-                             events.get("metadata", [])):
+    numbers = events["word0"] if "word0" in events else events.get("metadata", [])
+    for grp, t1, number in zip(events.get("group", []), events.get("time1", []), numbers):
         if grp == "roundStarted":
-            try:
-                round_starts.append((t1, int(meta)))
-            except (TypeError, ValueError):
+            if "word0" not in events:
+                try:
+                    number = int(number)
+                except (TypeError, ValueError, OverflowError):
+                    number = None
+            if type(number) is not int or not 0 <= number < 2**31:
                 malformed_round_meta += 1
-                round_starts.append((t1, None))
+                number = None
+            round_starts.append((t1, number))
     round_starts.sort(key=lambda r: r[0])
     round_ts = [t for t, _ in round_starts]
 
@@ -333,7 +346,7 @@ def main() -> int:
     try:
         refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
         rows, events, malformed_round_meta, identity = build(args.export)
-    except ValueError as exc:
+    except (ValueError, KeyError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
