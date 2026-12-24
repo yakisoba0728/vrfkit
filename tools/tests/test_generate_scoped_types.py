@@ -6,6 +6,19 @@ import generate_scoped_types as gen
 
 
 class ScopedTypeGenerationTests(TempDirTestCase):
+    def test_generated_table_must_not_alias_its_evidence(self):
+        root = self.tmp()
+        source = root / "evidence.json"
+        before = gen.EVIDENCE.read_bytes()
+        for out in (source, root / "missing" / ".." / source.name):
+            with self.subTest(out=out):
+                source.write_bytes(before)
+                code, _, err = run_cli(gen.main, "--evidence", source, "--output", out)
+                self.assertEqual(code, 1)
+                self.assertIn("aliases an input", err)
+                self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((root / "missing").exists())
+
     def test_committed_table_matches_complete_evidence(self):
         self.assertEqual(gen.main(["--check"]), 0)
         entries = gen.load(gen.EVIDENCE)

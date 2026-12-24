@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, refuse_input_path
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE = ROOT / "tools/fixtures/scoped_type_evidence.json"
@@ -140,6 +140,7 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
     try:
+        refuse_input_path(args.output, (args.evidence, Path(__file__)))
         entries = load(args.evidence)
         wanted = {args.output: render(entries), args.evidence: dump_evidence(
             json.loads(args.evidence.read_text(encoding="utf-8")))}
