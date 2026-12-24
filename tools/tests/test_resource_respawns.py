@@ -51,6 +51,26 @@ def ultimate(ms, a=100, **changes):
 
 
 class RespawnTests(unittest.TestCase):
+    def test_general_observer_selects_direct_characters_on_all_layouts(self):
+        roster = setup("++Ares-Core+release-12.10", 24)
+        body = "/Game/Characters/Hunter/Hunter_PC.Hunter_PC_C"
+        target = ("/Game/Characters/Rift/S0/Ability_X/WorldTargeting/"
+                  "Rift_TargetingForm_PC.Rift_TargetingForm_PC_C")
+        roster.actors = Actors([actor(100, body), actor(150, FORM), actor(300, target),
+                                actor(400, body.replace("Hunter", "Unknown")), actor(500, BODY)])
+        all_bodies = lives.BodySignals(roster)
+        smoke = lives.Signals(roster)
+        self.assertEqual(all_bodies.bodies, {100, 500})
+        self.assertEqual(smoke.bodies, {500})
+        self.assertEqual(all_bodies.observe(8, respawn(handle=24))["status"], "decoded")
+        self.assertEqual(all_bodies.event(2, ultimate(131))["status"], "decoded")
+        self.assertIsNone(smoke.event(2, ultimate(131)))
+        self.assertIsNone(all_bodies.event(3, ultimate(131, 150)))
+        self.assertIsNone(all_bodies.event(4, ultimate(131, 300)))
+        self.assertEqual(all_bodies.at(100, 180)["ultimate_rows"], [2])
+        bad = lives.BodySignals(setup("missing", 24))
+        self.assertNotEqual(bad.observe(8, respawn(handle=24))["status"], "decoded")
+
     def test_two_slots_and_exact_body(self):
         for build, slot in ((CURRENT, 25), (PRIOR, 24)):
             signals = lives.Signals(setup(build, slot))

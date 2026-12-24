@@ -1,4 +1,4 @@
-"""Independent body life and ultimate markers for the Smonk smoke limits."""
+"""Independent body life and ultimate markers, including the Smonk smoke limits."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -22,12 +22,22 @@ ITEM = ("/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/"
 LIFE = ("RespawnNumber", 1835148649)
 ULTIMATE = "EReplayEventGroup::CharacterUltimateUsed"
 OBSERVED = BUILDS - {"++Ares-Core+release-" + version for version in ("12.10", "12.11", "13.00")}
+DIRECT = frozenset(f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C" for agent in (
+    "AggroBot", "BountyHunter", "Breach", "Cable", "Cashew", "Clay", "Deadeye", "Grenadier",
+    "Guide", "Gumshoe", "Hunter", "Iris", "Killjoy", "Mage", "Nox", "Pandemic", "Paprika",
+    "Phoenix", "Pine", "Rift", "Sarge", "Sequoia", "Smonk", "Sprinter", "Stealth", "Terra",
+    "Thorne", "Vampire", "Wraith", "Wushu",
+))
 
 
-class Signals:
+class BodySignals:
+    """Only direct character classes. Forms and devices also receive initial zeros."""
+
+    paths, builds = DIRECT, BUILDS
+
     def __init__(self, roster):
         self.roster = roster
-        self.bodies = {a for a, r in roster.actors.opens.items() if r["class_path"] == BODY}
+        self.bodies = {a for a, r in roster.actors.opens.items() if r["class_path"] in self.paths}
         self.handle = 25 if roster.build in SHIFTED else 24
         self.last = {}
         self.by_time = defaultdict(list)
@@ -40,7 +50,7 @@ class Signals:
         if (a not in self.bodies or not actor or a & 1 or row["channel_index"] != actor["channel_index"]
                 or not obj or obj & 1 or r.registry.get(obj) != ("InventoryComponent", a)):
             raise WireError("resource_life_actor")
-        if (r.build not in OBSERVED or row["group_path"] != INVENTORY or row["handle"] != self.handle
+        if (r.build not in self.builds or row["group_path"] != INVENTORY or row["handle"] != self.handle
                 or (row["field_name"], row["compatible_checksum"]) != LIFE
                 or r.declared.get(INVENTORY, {}).get(self.handle) != LIFE):
             raise WireError("resource_life_declaration")
@@ -112,3 +122,9 @@ class Signals:
         probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
         for i, row in iter_selected(export / "fields.parquet", FIELDS, select, probe_columns=probe):
             yield "respawns", self.observe(i, row)
+
+
+class Signals(BodySignals):
+    """Keep the smoke resource analysis scoped to its original character and builds."""
+
+    paths, builds = {BODY}, OBSERVED
