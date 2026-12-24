@@ -1072,3 +1072,72 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
     let found = kill_events(&bad);
     assert_eq!((found.items.len(), found.refused), (1, 1));
 }
+
+#[test]
+fn long_round_info_frames_restart_on_repeated_first_member() {
+    let number = |i, value| {
+        int_row(
+            DAMAGE_AT,
+            OWNER_INFO,
+            &format!("RoundInfos[{i}].RoundNumber"),
+            value,
+        )
+    };
+    let long = |base: i64| (0..70).rev().map(move |i| number(i, base + i % 25));
+    let mut rows: Vec<_> = long(0).collect();
+    rows.extend([number(69, 7), number(68, 8)]);
+    rows.extend(long(10));
+
+    // A later member must not replace the provenance of the first.
+    rows[69].time_ms = 123;
+    rows.insert(
+        70,
+        int_row(DAMAGE_AT, OWNER_INFO, "RoundInfos[0].EndOfRoundMoney", 7),
+    );
+    let found = round_info_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (142, 0));
+    assert!(
+        found
+            .items
+            .iter()
+            .map(|e| e.element)
+            .eq((0..70).chain([68, 69]).chain(0..70))
+    );
+    let numbers = [0, 69, 70, 71, 72, 141].map(|i| found.items[i].round_number.unwrap());
+    assert_eq!(numbers, [0, 19, 8, 7, 10, 29]);
+    assert_eq!(found.items[0].source.time_ms, 123);
+    assert_eq!(found.items[0].end_of_round_money, Some(7));
+}
+
+#[test]
+fn sparse_life_change_indices_sort_and_skip_future_only_members() {
+    let rows = [
+        (3, "LifeResult", 32, FieldValue::F64(20.0)),
+        (0, "ChangedComponent", 16, FieldValue::I64(7)),
+        (3, "bAliveAfterChange", 1, FieldValue::Bool(true)),
+        (2, "FutureMember", 8, FieldValue::I64(1)),
+        (0, "DeltaLife", 32, FieldValue::F64(-5.0)),
+        (3, "ChangedComponent", 16, FieldValue::I64(8)),
+        (0, "LifeResult", 32, FieldValue::F64(10.0)),
+        (3, "DeltaLife", 32, FieldValue::F64(-15.0)),
+        (0, "bAliveAfterChange", 1, FieldValue::Bool(true)),
+    ]
+    .map(|(i, member, bits, value)| {
+        let path = format!("MulticastNotifyDamage_Point.LifeChangeEvents[{i}].{member}");
+        row(DAMAGE_AT, DAMAGE, &path, bits, value)
+    });
+    let found = damage_events(&rows);
+    assert_eq!((found.items.len(), found.refused), (1, 0));
+    let changes = &found.items[0].life_changes;
+    assert_eq!(changes.len(), 2);
+    for (change, (index, net_guid, life, delta)) in changes
+        .iter()
+        .zip([(0, 7, 10.0, -5.0), (3, 8, 20.0, -15.0)])
+    {
+        assert_eq!(change.index, index);
+        assert_eq!(change.changed_component, Some(ActorReference { net_guid }));
+        assert_eq!(change.life_result, Some(life));
+        assert_eq!(change.delta_life, Some(delta));
+        assert_eq!(change.alive_after_change, Some(true));
+    }
+}
