@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_section_observations as sections
-from atomic_io import run_json_cli, sha256_file as sha
+from atomic_io import load_manifest, run_json_cli, sha256_file as sha
 from player_identity import load_player_bodies
 from wire_bits import InputError, iter_selected, load_net_guids, text_mask
 IntegrityError = sections.IntegrityError
@@ -444,7 +444,7 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
 def extract(export, *, array=list):
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs}
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     declared, outer_handle = declarations(manifest)
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects

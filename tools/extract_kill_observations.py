@@ -5,11 +5,11 @@ members remain null and all three serialized clocks remain independent.
 """
 
 from __future__ import annotations
-import hashlib, json, math, struct
+import hashlib, math, struct
 from pathlib import Path
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli, sha256_file as sha
+from atomic_io import load_manifest, run_json_cli, sha256_file as sha
 from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, iter_selected,
                        parse_array, read_parquet, text_mask, weapon_theme)
 
@@ -79,7 +79,7 @@ REQUIRED = {DECL[handle][0] for handle in MEMBERS}
 
 
 def declarations(export):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     out = {}
     if manifest.get("replay_build") not in MEASURED_BUILDS:
         raise InputError(

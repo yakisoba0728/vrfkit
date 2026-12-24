@@ -414,3 +414,13 @@ class CliTests(ProfileFixture):
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertIn("output aliases an input or implementation file", stderr)
                 self.assertEqual(target.read_bytes(), before)
+
+    def test_duplicate_player_keys_in_manifest_are_rejected(self):
+        self.write(self.base_rows())
+        out = self.root / "player_profiles.json"
+        (self.export / "manifest.json").write_bytes(
+            b'{"players":[{"actor_net_guid":1,"subject":"a","subject":"b"}]}')
+        code, _, stderr = run_cli(profiles.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("duplicate", stderr.lower())
+        self.assertFalse(out.exists())

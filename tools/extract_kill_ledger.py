@@ -6,7 +6,6 @@ a bounded corroboration; ambiguous matches are never resolved by greedy order.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-import json
 import math
 from pathlib import Path
 import struct
@@ -236,7 +235,6 @@ def extract(export):
                      'checkpoint_net_guids','checkpoint_export_groups','checkpoint_export_fields','events')
     inputs = {name+'.parquet':file_sha(export/(name+'.parquet')) for name in parquet_names}
     manifest_hash = file_sha(export/'manifest.json')
-    manifest = json.loads((export/'manifest.json').read_text(encoding='utf-8'))
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
     actor_rows = read_parquet(export/'actors.parquet',use_threads=False).to_pylist()
@@ -320,7 +318,7 @@ def extract(export):
         raise InputError('source export changed during ledger extraction')
     return {
         'schema_version':1,'kind':'vrfkit_character_death_ledger',
-        'provenance':{'export_id':export.name,'replay_build':manifest['replay_build'],
+        'provenance':{'export_id':export.name,'replay_build':observations['provenance']['replay_build'],
                       'input_sha256':inputs,'manifest_sha256':manifest_hash,'source_sha256':sources},
         'join_contract':{'identity':'active character PlayerState at prior time',
                          'round':'matching KillData round_number and strictly prior validated roundStarted word0',

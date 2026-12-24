@@ -36,7 +36,6 @@ from __future__ import annotations
 import argparse
 import bisect
 from functools import partial
-import json
 import math
 import struct
 from collections import Counter, defaultdict
@@ -45,7 +44,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from extract_recovered_rpcs import observation, schema_for
 from player_identity import load_player_bodies
 from replication_schema import registries
@@ -166,7 +165,7 @@ def _recover(record, base, clicks, rpcs, counts):
 def build(export: Path, *, recover_unresolved=False, include_ordinals=False) -> dict:
     """The cast join needs the first physical row even for native clicks.
     Keep this opt-in so existing targeting reports remain byte-compatible."""
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})

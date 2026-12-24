@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import json
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -44,7 +43,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from wire_bits import Bits, WireError, iter_selected, text_mask, valid_window
 
 SCHEMA_VERSION = 1
@@ -124,7 +123,7 @@ def _mask(batch):
 
 def build(export: Path, include_events: bool = False, *, array=list) -> dict:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
 
     subtypes = defaultdict(lambda: {"events": 0, "players": set(), "payloads": Counter(),
                                     "min": None, "max": None})

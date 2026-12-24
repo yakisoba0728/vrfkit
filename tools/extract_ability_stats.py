@@ -34,7 +34,6 @@ output lists undeclared_arrays, and a write to an absent array is an error.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import struct
@@ -43,7 +42,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from extract_economy import declared_members
 from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text_mask
 
@@ -327,7 +326,7 @@ def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> Non
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     handles = _handles(export, manifest)  # None when the build has no component
     subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
                 if p.get("actor_net_guid") is not None}

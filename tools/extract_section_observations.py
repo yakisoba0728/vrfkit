@@ -7,7 +7,7 @@ pools, death, or player credit.
 """
 from __future__ import annotations
 
-import collections, functools, itertools, json, math, re, struct
+import collections, functools, itertools, math, re, struct
 from contextlib import closing
 from operator import itemgetter
 from pathlib import Path
@@ -16,7 +16,7 @@ import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import run_json_cli, sha256_file as sha
+from atomic_io import load_manifest, run_json_cli, sha256_file as sha
 from wire_bits import InputError, exact_ref, iter_selected, load_net_guids, parse_array, text_mask
 
 SCHEMA_VERSION = 1
@@ -442,7 +442,7 @@ def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
     """
     inputs = [export / n for n in INPUT_NAMES]
     before = {p.name: sha(p) for p in inputs} if hash_inputs else None
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     decl = declarations(manifest)
     paths = load_net_guids(export, "path")
     by_route = {name: {"coordinate_groups": 0, "selected_rows": 0, **_counters("ambiguous")}

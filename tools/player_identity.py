@@ -15,13 +15,13 @@ export. Not time-scoped: 347 effect rows on 24 pawns share the naming write's
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow.compute as pc
 
+from atomic_io import load_manifest
 from wire_bits import iter_selected, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
@@ -168,5 +168,5 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
 def load_player_bodies(export_dir: Path, manifest: dict | None = None) -> PlayerBodies:
     """`player_bodies` for one export directory."""
     if manifest is None:
-        manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest = load_manifest(export_dir)
     return player_bodies(manifest, spawned_character_rows(export_dir / "fields.parquet"))

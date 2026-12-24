@@ -34,7 +34,6 @@ packet stay two records, and a zoom or state-machine member that repeats in a
 from __future__ import annotations
 
 import bisect
-import json
 import math
 import struct
 from collections import Counter, defaultdict
@@ -43,7 +42,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from player_identity import load_player_bodies
 from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, text_mask
@@ -162,7 +161,7 @@ def _label(name, path):
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})

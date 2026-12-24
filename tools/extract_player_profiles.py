@@ -21,7 +21,6 @@ read from the bit itself and counted.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import statistics
@@ -32,7 +31,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli, strict_json_loads
+from atomic_io import load_manifest, run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
 from wire_bits import iter_selected, load_net_guids, read_parquet, text
 
@@ -217,7 +216,7 @@ def _mask(batch):
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     loadouts = read_loadouts(manifest, counts)
     players = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())

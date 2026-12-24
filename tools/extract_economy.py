@@ -41,14 +41,13 @@ purchase belongs to the round whose event precedes it.
 from __future__ import annotations
 
 import bisect
-import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
 from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_parquet,
@@ -200,7 +199,7 @@ def _owners(rows: dict, groups: tuple) -> dict:
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
                                names=set(ROUND_INFO_MEMBERS))

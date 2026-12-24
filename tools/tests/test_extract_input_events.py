@@ -493,6 +493,24 @@ class CliTests(EventsFixture):
         self.assertNotEqual(code, 0)
         self.assertFalse(out.exists())
 
+    def test_a_malformed_manifest_fails_without_publishing(self):
+        self.write(self.rows())
+        out = self.root / "input_events.json"
+        for name, raw in (
+                ("duplicate top-level key", b'{"replay_build": "a", "replay_build": "b"}'),
+                ("duplicate nested key", b'{"replay_build": "a", "extra": {"k": 1, "k": 2}}'),
+                ("ignored NaN", b'{"replay_build": "a", "extra": NaN}'),
+                ("ignored 1e309", b'{"replay_build": "a", "extra": 1e309}'),
+                ("top-level array", b"[]"),
+                ("invalid UTF-8", b'{"replay_build": "\xff"}')):
+            with self.subTest(name):
+                (self.export / "manifest.json").write_bytes(raw)
+                out.write_bytes(b"existing\n")
+                code, stdout, stderr = run_cli(events.main, "--export", self.export, "--out", out)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertEqual(out.read_bytes(), b"existing\n")
+                self.assertNotIn("Traceback", stderr)
+
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.rows())
         for target in (Path(events.__file__), self.export / "fields.parquet", self.export / "manifest.json"):

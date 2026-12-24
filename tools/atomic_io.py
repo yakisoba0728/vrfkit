@@ -533,3 +533,11 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
         return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite)
     except RecursionError as exc:
         raise error("JSON nesting is too deep") from exc
+
+
+def load_manifest(export: Path) -> dict:
+    """Read an export's UTF-8 JSON object. Readers validate their own fields."""
+    manifest = strict_json_loads((export / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must contain a JSON object")
+    return manifest

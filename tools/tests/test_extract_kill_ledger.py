@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -226,6 +227,28 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(result['death_events'][0]['victim_identity']['mapping_field_rows'],[1])
         self.assertEqual(result['death_events'][0]['round_identity']['round_event_row_ordinal'],0)
         self.assertEqual(result['state_projection']['entities'][0]['base']['source']['physical_parent_row_ordinal'],12)
+
+    def test_duplicate_manifest_replay_build_is_refused_when_last_is_valid(self):
+        root = self.tmp()
+        export = make_export(root / 'export')
+        path = export / 'manifest.json'
+        original = path.read_bytes()
+        path.write_bytes(b'{"replay_build": "wrong", ' + original.lstrip()[1:])
+        out = root / 'ledger.json'
+        code, _, stderr = run_cli(tool.main, '--export', export, '--out', out)
+        self.assertEqual(code, 1, stderr)
+        self.assertIn('duplicate', stderr.lower())
+        self.assertFalse(out.exists())
+
+    def test_original_manifest_bytes_are_hashed_in_both_reports(self):
+        export = make_export(self.tmp() / 'export')
+        path = export / 'manifest.json'
+        raw = b'\n  ' + path.read_bytes() + b'\n\n'
+        path.write_bytes(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        got = tool.extract(export)
+        self.assertEqual(got['provenance']['manifest_sha256'], expected)
+        self.assertEqual(got['source_observations']['provenance']['manifest_sha256'], expected)
 
     def test_measured_13_06_export_is_joined(self):
         t = self.tmp()

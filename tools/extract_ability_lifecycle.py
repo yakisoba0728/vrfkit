@@ -17,7 +17,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
 from wire_bits import iter_selected, read_parquet, text_mask
 
@@ -83,7 +83,7 @@ def _reference(rows: list[dict], field: str) -> dict:
 
 
 def build(export_dir: Path) -> dict:
-    manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export_dir)
     bodies = load_player_bodies(export_dir, manifest)
     players = bodies.subjects
     conflicting_player_guids = bodies.conflicts
