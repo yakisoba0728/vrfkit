@@ -33,7 +33,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
-from wire_bits import iter_selected, load_net_guids, read_parquet, text
+from wire_bits import iter_selected, load_net_guids, read_parquet, text, valid_window
 
 SCHEMA_VERSION = 1
 PLAYER_STATE = PLAYER_STATE_GROUPS[0]  # Swiftplay replays name their player state otherwise
@@ -137,7 +137,7 @@ def _value(row, counts):
                 counts["rows with no usable value"] += 1
                 return None
             return value
-    if row["bit_count"] == 1 and row["raw_bits"]:
+    if row["bit_count"] == 1 and valid_window(row["raw_bits"], row["bit_count"]):
         counts["untyped one-bit rows read from the bit"] += 1
         return bool(row["raw_bits"][0] & 1)
     counts["rows with no usable value"] += 1
@@ -157,9 +157,9 @@ def _frame_time(row, counts):
     if row["value_f64"] is not None:
         counts["frame times typed"] += 1
         value = row["value_f64"]
-    elif row["bit_count"] == 32 and row["raw_bits"] and len(row["raw_bits"]) >= 4:
+    elif row["bit_count"] == 32 and valid_window(row["raw_bits"], row["bit_count"]):
         counts["frame times read from 32 raw bits"] += 1
-        value = struct.unpack("<f", bytes(row["raw_bits"][:4]))[0]
+        value = struct.unpack("<f", row["raw_bits"])[0]
     else:
         counts["frame times unreadable"] += 1
         return None

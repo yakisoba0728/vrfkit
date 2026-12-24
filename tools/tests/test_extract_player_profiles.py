@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, replace_column_value, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row
 import extract_player_profiles as profiles
 
@@ -67,6 +67,11 @@ class ProfileFixture(TempDirTestCase):
 
     def build(self, rows, **kw):
         return profiles.build(self.write([*self.base_rows(), *rows], **kw))
+
+    def build_with_raw_bits(self, rows, raw_bits):
+        self.write([*self.base_rows(), *rows])
+        replace_column_value(self.export / "fields.parquet", "raw_bits", raw_bits)
+        return profiles.build(self.export)
 
     def player(self, document, subject):
         return next(p for p in document["players"] if p["subject"] == subject)
@@ -209,6 +214,18 @@ class PlayerStateTests(ProfileFixture):
         self.assertIs(self.player(document, "subject-b")["crosshair"]["bUseCustomColor"], False)
         self.assertEqual(document["counts"]["untyped one-bit rows read from the bit"], 2)
 
+    def test_a_malformed_one_bit_raw_window_is_no_usable_value_not_decoded(self):
+        rows = [row(10, 2, A["ps"], PS, "bUseCustomColor", value_bool=True),
+                row(11, 3, B["ps"], PS, "bUseCustomColor", bit_count=1)]
+        for bad in ([1], "x", b"\x01\x02"):
+            with self.subTest(raw_bits=bad):
+                document = self.build_with_raw_bits(rows, bad)
+                self.assertIs(self.player(document, "subject-a")["crosshair"]["bUseCustomColor"], True)
+                self.assertIsNone(self.player(document, "subject-b")["crosshair"]["bUseCustomColor"])
+                counts = document["counts"]
+                self.assertEqual((counts["untyped one-bit rows read from the bit"],
+                                  counts["rows with no usable value"]), (0, 1))
+
     def test_a_row_with_no_value_is_counted_and_leaves_the_member_null(self):
         rows = [row(10, 2, A["ps"], PS, "Opacity", bit_count=32, raw_bits=float32(1.0))]
         document = self.build(rows)
@@ -279,6 +296,18 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertIsNone(document["summary"]["server_frame_time_ms"])
         self.assertEqual((document["counts"]["frame times unreadable"],
                           document["counts"]["frame times not finite"]), (1, 1))
+
+    def test_a_malformed_frame_time_raw_window_is_unreadable_not_decoded(self):
+        rows = [self.frame(10, 2, value_f64=8.0), self.frame(11, 3, bit_count=32)]
+        for bad in ([0, 0, 192, 63], "abcd", b"\x00\x00\xc0?\x00"):
+            with self.subTest(raw_bits=bad):
+                document = self.build_with_raw_bits(rows, bad)
+                self.assertEqual(document["summary"]["server_frame_time_ms"],
+                                 {"count": 1, "min": 8.0, "median": 8.0, "p99": 8.0, "max": 8.0})
+                counts = document["counts"]
+                self.assertEqual((counts["frame times typed"], counts["frame times read from 32 raw bits"],
+                                  counts["frame times unreadable"], counts["frame times not finite"]),
+                                 (1, 0, 1, 0))
 
     def test_swiftplay_game_state_frame_time_is_read_like_the_bomb_one(self):
         swiftplay = ("/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
