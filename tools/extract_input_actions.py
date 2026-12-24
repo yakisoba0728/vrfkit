@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict, namedtuple
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -240,7 +241,7 @@ def write(export, stage):
     releases = Counter(dict.fromkeys(("batches", "compact", "extended", "calls", "timed", "slots",
                                       "trailing_slot_zero", "jump", "interaction"), 0))
     stream = observations(export, manifest, counts, state_errors)
-    with out.open("w", encoding="utf-8", newline="\n") as handle, \
+    with closing(stream), out.open("w", encoding="utf-8", newline="\n") as handle, \
             batches.open("w", encoding="utf-8", newline="\n") as grouped:
         for batch, record in annotate(stream, build):
             if batch is not None:

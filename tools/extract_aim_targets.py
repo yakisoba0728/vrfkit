@@ -7,6 +7,7 @@ A different prediction is counted separately from a rejected decode.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 import sys
 
 import pyarrow as pa
@@ -47,14 +48,17 @@ def _mask(batch):
 
 def _read(export, build, declared, registry, actors):
     pairs = iter_selected(export / "fields.parquet", FIELDS, _mask, probe_columns=PROBE)
-    return list(records(Decoder(build, declared, registry, actors), grouped(pairs)))
+    with closing(pairs):
+        return list(records(Decoder(build, declared, registry, actors), grouped(pairs)))
 
 
 def _saved(export, manifest):
     by_index = defaultdict(list)
     cols = ["checkpoint_index", "checkpoint_id", *FIELDS]
-    for batch in grouped(iter_selected(export / "checkpoint_fields.parquet", cols, _mask, probe_columns=PROBE)):
-        by_index[batch[0][1]["checkpoint_index"]].append(batch)
+    pairs = iter_selected(export / "checkpoint_fields.parquet", cols, _mask, probe_columns=PROBE)
+    with closing(pairs):
+        for batch in grouped(pairs):
+            by_index[batch[0][1]["checkpoint_index"]].append(batch)
     # Include a component even if all its rows are missing. A repeated
     # checkpoint ID does not merge two checkpoint indices.
     refs = read_parquet(export / "checkpoint_net_guids.parquet", columns=["checkpoint_index"],

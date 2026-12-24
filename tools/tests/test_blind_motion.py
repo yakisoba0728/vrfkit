@@ -120,6 +120,14 @@ class PoseTests(TempDirTestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual([r["physical_row_ordinal"] for r in results[0][0]], [2, 3, 4])
 
+    def test_missing_group_path_closes_the_input(self):
+        out = self.tmp()
+        schema = FIELD_SCHEMA.remove(FIELD_SCHEMA.get_field_index("group_path"))
+        write_rows(out / "fields.parquet", [hold()], schema)
+        write_rows(out / "movement.parquet", [sample(127), sample(128)])
+        with self.assert_parquet_error(KeyError, "group_path"):
+            Motion.read(out, roster(), [entry()])
+
     def test_age_and_heading_require_the_same_source(self):
         motion = observations([sample(127), sample(128)])
         guide = entry(config_path=GUIDE.config[0])

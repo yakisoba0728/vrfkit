@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 from test_aim_targets import BODY, BUILD, GUIDS, declarations, expanded, fields, opens
 from wire_fixtures import FIELD_SCHEMA, CHECKPOINT_FIELD_SCHEMA, field_row, packed
 import extract_aim_targets as tool
@@ -230,6 +230,14 @@ class ToolTests(TempDirTestCase):
             self.assertEqual(rejected["status"], "aim_scope")
             self.assertTrue(rejected["windows"][0]["redacted"])
             self.assertNotIn(b"private".hex().encode(), (out / "registrations.ndjson").read_bytes())
+
+    def test_missing_time_ms_closes_the_input(self):
+        root = self.tmp()
+        src = fixture(root)
+        path = src / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["time_ms"]), path)
+        with self.assert_parquet_error(KeyError, "time_ms"):
+            tool.extract(src, root / "report")
 
     def test_missing_component_unknown_build_and_bad_paths(self):
         _, c = self.run_tool(fixture(self.tmp(), []), expected=1)

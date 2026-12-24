@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -72,13 +73,14 @@ def write(export, stage):
         raise WireError("item_declaration")
     actors = Actors.read(export)
     registry = load_net_guids(export, "path", "outer_net_guid")
-    gear = Equipment(build, declared, actors, registry, _writes(export, build))
+    with closing(_writes(export, build)) as rows:
+        gear = Equipment(build, declared, actors, registry, rows)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
     evidence = Evidence(gear, events.to_pylist())
     selected, errors = Counter(), Counter()
     records = actions.observations(export, manifest, selected, errors)
     path = stage / "runs.ndjson"
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
+    with closing(records), path.open("w", encoding="utf-8", newline="\n") as handle:
         for run in evidence.sequences(records):
             write_line(handle, run)
     if errors or selected["parameter_rows"] != 2 * evidence.counts["calls"]:

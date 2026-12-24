@@ -245,8 +245,8 @@ def build(export: Path) -> dict:
         return entry
 
     def process_table(path: Path, scope: str) -> None:
+        rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
         try:
-            rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
             for _, row in rows:
                 counts["rows"] += 1
                 counts[f"{scope} rows"] += 1
@@ -321,6 +321,8 @@ def build(export: Path) -> dict:
             raise
         except (OSError, ValueError) as exc:
             raise InputError(f"cannot read {path.name}: {exc}") from exc
+        finally:
+            rows.close()
 
     process_table(export / "fields.parquet", "main")
     checkpoint_path = export / "checkpoint_fields.parquet"

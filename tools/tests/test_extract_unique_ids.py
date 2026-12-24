@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_unique_ids as unique_ids
 
@@ -277,6 +277,14 @@ class DecodeTests(UniqueIdFixture):
         self.assertEqual(counts["distinct decoded ids"], 1)
         self.assertEqual(counts["decoded ids seen on more than one row"], 1)
         self.assertEqual(document["identities"][0]["rows"], 2)
+
+    def test_missing_group_path_closes_the_input(self):
+        raw, count = unique_window()
+        self.write([row(100, 1, 10, "UniqueId", raw, count)])
+        path = self.export / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["group_path"]), path)
+        with self.assert_parquet_error(KeyError, "group_path"):
+            unique_ids.build(self.export)
 
     def test_main_and_checkpoint_tables_are_processed_separately(self):
         raw_a, count = unique_window(subject=SUBJECT_A)

@@ -61,9 +61,11 @@ class ResetMotion(support.TempDirTestCase):
             self.assertIsNone(seen["previous"])
 
     def test_do_not_skip_invalid_earlier_movement(self):
-        for rows in ([sample(511, 32), sample(510, 35)], [sample(512, 31, yaw=math.nan), sample(530, 32)],
-                     [sample(511, 32), sample(515, 27)], [sample(511, 32, pos=(0., math.inf, 0.))]):
-            with self.assertRaises(WireError):
+        for rows, reason in (([sample(511, 32), sample(510, 35)], "life_motion_order"),
+                             ([sample(512, 31, yaw=math.nan), sample(530, 32)], "life_motion_value"),
+                             ([sample(511, 32), sample(515, 27)], "life_motion_order"),
+                             ([sample(511, 32, pos=(0., math.inf, 0.))], "life_motion_value")):
+            with self.assert_parquet_error(WireError, reason):
                 self.read([reset()], rows).compare(reset())
 
     def test_previous_actor_does_not_hide_the_first_sample_for_the_next_one(self):

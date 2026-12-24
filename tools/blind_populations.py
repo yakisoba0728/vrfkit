@@ -1,6 +1,7 @@
 """Read blind writes, keeping each checkpoint in its own population."""
 from __future__ import annotations
 
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 
 import pyarrow.compute as pc
@@ -133,11 +134,11 @@ def _configured(population, registries):
 
 
 def main_stream(export, roster, *, rows=None):
-    if rows is None:
-        rows = iter_selected(export / "fields.parquet", COLUMNS, manager_mask,
-                             probe_columns=["group_path", "field_name"])
+    source = nullcontext(rows) if rows is not None else closing(iter_selected(
+        export / "fields.parquet", COLUMNS, manager_mask, probe_columns=["group_path", "field_name"]))
     registries = {None: roster.registry}
-    population = read(rows, roster.build, {None: Declarations(roster.declared)}, registries, {None: roster.actors})
+    with source as stream:
+        population = read(stream, roster.build, {None: Declarations(roster.declared)}, registries, {None: roster.actors})
     return _configured(population, registries)
 
 

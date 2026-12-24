@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -120,18 +121,19 @@ def _check_stream(path, checkpoint, declarations, players, build):
     subjects, by_id = defaultdict(list), defaultdict(set)
     ids = []
     selected = iter_selected(path, columns, mask, probe_columns=["group_path", "field_name"])
-    for _, row in selected:
-        index, actor = row.get("checkpoint_index"), row["actor_net_guid"]
-        key = (index, actor, row["group_path"])
-        if row["field_name"] == "UniqueId":
-            ids.append((key, row))
-        else:
-            try:
-                value = _subject(row, declarations)
-                by_id[index, value].add(actor)
-            except WireError:
-                value = None
-            subjects[key].append(value)
+    with closing(selected):
+        for _, row in selected:
+            index, actor = row.get("checkpoint_index"), row["actor_net_guid"]
+            key = (index, actor, row["group_path"])
+            if row["field_name"] == "UniqueId":
+                ids.append((key, row))
+            else:
+                try:
+                    value = _subject(row, declarations)
+                    by_id[index, value].add(actor)
+                except WireError:
+                    value = None
+                subjects[key].append(value)
     reasons = Counter()
     decoded = other = observer_checked = observer_verified = 0
     listed = {value for subjects_ in players.values() for value in subjects_}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+from contextlib import closing
 import math
 
 import numpy as np
@@ -64,7 +65,8 @@ class Motion:
             earlier = ((right >> 32) == who) & ((right & 0xFFFFFFFF) <= time + BEFORE) & (j < len(keys))
             return pa.array(later | earlier)
 
-        return cls(iter_selected(export / "movement.parquet", COLUMNS, mask))
+        with closing(iter_selected(export / "movement.parquet", COLUMNS, mask)) as rows:
+            return cls(rows)
 
     def compare(self, reset):
         seq = self.by_actor.get(reset["target"]["character_net_guid"], ())

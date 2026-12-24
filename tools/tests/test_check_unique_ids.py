@@ -6,7 +6,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 from check_checksum_types import compatible_checksum
 import check_unique_ids as checker
 from wire_bits import WireError
@@ -155,6 +155,13 @@ class CheckTests(TempDirTestCase):
                     self.assertEqual(report[stream]["decoded"], 1)
                     self.assertEqual(report[stream]["verified"], 0)
                     self.assertEqual(sum(report[stream]["reasons"].values()), 1)
+
+    def test_missing_actor_net_guid_closes_the_input(self):
+        src = self.fixture(pair(), [])
+        path = src / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["actor_net_guid"]), path)
+        with self.assert_parquet_error(KeyError, "actor_net_guid"):
+            checker.check(src)
 
     def test_other_typed_columns_on_identity_rows_remain_fail_closed(self):
         for key, value in (("value_i64", 1), ("value_bool", True), ("value_f64", 1.0)):

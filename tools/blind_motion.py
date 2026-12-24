@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 import math
 
 import pyarrow as pa
@@ -106,7 +107,11 @@ class Motion:
     @classmethod
     def read(cls, export, roster, entries):
         direct = [e for e in entries if _direct(e)]
-        return cls(roster, *_selected(export, direct)) if direct else cls(roster, (), ())
+        if not direct:
+            return cls(roster, (), ())
+        fields, samples = _selected(export, direct)
+        with closing(fields), closing(samples):
+            return cls(roster, fields, samples)
 
     def _align(self, entry, tick, pose, model):
         a = entry["actor_net_guid"]

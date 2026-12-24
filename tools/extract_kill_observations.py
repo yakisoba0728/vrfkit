@@ -6,6 +6,7 @@ members remain null and all three serialized clocks remain independent.
 
 from __future__ import annotations
 import hashlib, math, struct
+from contextlib import closing
 from pathlib import Path
 import pyarrow.compute as pc
 
@@ -207,7 +208,8 @@ def validate_direct(row, handle, raw, width):
 
 
 def extract_table(export, table, declared, refs):
-    return extract_rows(selected(export / f"{table}.parquet"), table, declared, refs)
+    with closing(selected(export / f"{table}.parquet")) as rows:
+        return extract_rows(rows, table, declared, refs)
 
 
 def extract_rows(rows, table, declared, refs):

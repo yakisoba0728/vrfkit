@@ -1,20 +1,31 @@
 """Blind manager populations, sparse updates and duration comparisons."""
 from __future__ import annotations
 
-import unittest
+from types import SimpleNamespace
 
 import support
 import blind_fixtures as f
 import blind_populations as stream
 from movement_evidence import Actors
 from replication_schema import Declarations
+from wire_fixtures import FIELD_SCHEMA
 
 
-class PopulationTests(unittest.TestCase):
+class PopulationTests(support.TempDirTestCase):
     def play(self, rows, *, scope=None):
         declared = Declarations(f.declarations(), {f.GROUP: 15 if scope is not None else None})
         return stream.read(rows, f.MODERN, {scope: declared}, {scope: {208: ("BlindManagerComponent", 200)}},
                            {scope: Actors([f.actor()])})
+
+    def test_missing_time_ms_closes_the_input(self):
+        out = self.tmp()
+        schema = FIELD_SCHEMA.remove(FIELD_SCHEMA.get_field_index("time_ms"))
+        support.write_rows(out / "fields.parquet", [row for _, row in f.delta()], schema)
+        roster = SimpleNamespace(build=f.MODERN, declared=f.declarations(),
+                                 registry={208: ("BlindManagerComponent", 200)},
+                                 actors=Actors([f.actor()]))
+        with self.assert_parquet_error(KeyError, "time_ms"):
+            stream.main_stream(out, roster)
 
     def test_duration_with_unchanged_overlap_and_explicit_clear(self):
         rows = f.delta() + [(61, f.longest(1.75))]
