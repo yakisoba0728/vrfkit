@@ -53,6 +53,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from atomic_io import console
+
 REPO = Path(__file__).resolve().parents[1]
 PATHS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "paths.rs"
 
@@ -181,7 +183,7 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
-    from wire_bits import text_mask
+    from wire_bits import require_projection, text_mask
 
     def is_cnc(field_names):
         mask = pc.match_substring(field_names, CNC_MARKERS[0])
@@ -191,9 +193,15 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
 
     out, cnc_bare = {}, {}
     with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=BATCH_SIZE,
-                                         columns=["group_path", "field_name"],
-                                         use_threads=False):
+        columns = ["group_path", "field_name"]
+        require_projection(source, columns)
+        for name in columns:
+            kind = source.schema_arrow.field(name).type
+            if pa.types.is_dictionary(kind):
+                kind = kind.value_type
+            if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
+                raise ValueError(f"expected a string column for {name}")
+        for batch in source.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
             grouped = pa.table({
                 "group": batch.column("group_path"),
                 "cnc": text_mask(batch, "field_name", is_cnc),
@@ -229,7 +237,7 @@ def main(argv=None) -> int:
 
     fields = args.export / "fields.parquet"
     if not fields.is_file():
-        print(f"FAILED: no fields.parquet in {args.export}", file=sys.stderr)
+        console(f"FAILED: no fields.parquet in {args.export}", file=sys.stderr)
         return 2
 
     table = table_source()
@@ -244,17 +252,18 @@ def main(argv=None) -> int:
               f"would check them", file=sys.stderr)
         return 1
 
-    rows, cnc_bare = row_counts(args.export)
+    import pyarrow as pa
     try:
+        rows, cnc_bare = row_counts(args.export)
         results = verdicts(entries, rows, cnc_bare)
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     tally = collections.Counter(v.state for v in results)
 
     for v in results:
         if v.state == "broken" or args.verbose:
-            print(f"  {v.state:<7} {v.leaf} -> {v.native.split('.')[-1]}: {v.detail}")
+            console(f"  {v.state:<7} {v.leaf} -> {v.native.split('.')[-1]}: {v.detail}")
 
     print(f"{len(entries)} remaps: {tally['ok']} ok, {tally['absent']} absent, "
           f"{tally['broken']} broken")
@@ -268,7 +277,7 @@ def main(argv=None) -> int:
     print(f"\n{len(suspects)} bare group(s) no remap claims"
           + (" (a renamed component appears here, not above):" if suspects else ""))
     for group, n in suspects[:10]:
-        print(f"  {n:>8,}  {group}")
+        console(f"  {n:>8,}  {group}")
     if len(suspects) > 10:
         print(f"  ... and {len(suspects) - 10} more")
 

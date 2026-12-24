@@ -214,6 +214,32 @@ class MainTests(TempDirTestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("FAILED: no fields.parquet", result.stderr)
 
+    def test_corrupt_or_incomplete_table_fails_cleanly(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        directory = self.tmp()
+        path = directory / "fields.parquet"
+        path.write_bytes(b"not parquet")
+        for table in (None, {"group_path": []}, {"group_path": [3], "field_name": ["X"]},
+                      {"group_path": [NATIVE], "field_name": [3]}):
+            with self.subTest(table=table):
+                if table:
+                    pq.write_table(pa.table(table), path)
+                code, out, err = run_cli(guard.main, "--export", directory)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED:", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_missing_export_and_unmapped_group_on_a_restricted_console(self):
+        root = self.tmp()
+        code, _, err = run_cli(guard.main, "--export", root / "\uacb0\uacfc", encoding="cp1252")
+        self.assertEqual(code, 2)
+        self.assertIn(r"\uacb0\uacfc", err)
+        write_fields(root, [(NATIVE, "X"), ("\uacb0\uacfc", "Y")])
+        code, out, _ = run_cli(guard.main, "--export", root, encoding="cp1252")
+        self.assertEqual(code, 0)
+        self.assertIn(r"\uacb0\uacfc", out)
+
     def test_an_export_with_no_remap_at_all_does_not_report_OK(self):
         """Not the same as having no export: this one ran and learned nothing."""
         code, out, err = self.run_main([("/Script/Other.Thing", "X")] * 5)
