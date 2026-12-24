@@ -203,6 +203,66 @@ impl RawPacketReader {
         reader: &mut BitReader<'_>,
         header: &mut RawBunchHeader,
     ) -> Result<()> {
+        if !Self::simple_header(reader, header) {
+            Self::read_header_fields(reader, header)?;
+        }
+        header.payload_bit_offset = reader.position() as i64;
+        if header.b_reliable {
+            self.advance_reliable_sequence(header);
+        }
+        Ok(())
+    }
+
+    /// Non-control, non-partial bunch with a one- or two-byte channel.
+    /// Probe the longest supported header on a clone. Only advance past
+    /// the actual header, even if the probe also saw payload bits.
+    #[inline]
+    fn simple_header(reader: &mut BitReader<'_>, header: &mut RawBunchHeader) -> bool {
+        const _: () = assert!(MAX_PACKET_SIZE_BITS == 1 << 14);
+        let Ok(word) = reader.clone().read_bits(46) else {
+            return false;
+        };
+        if word & 1 != 0 {
+            return false; // control
+        }
+
+        // Three leading flags, IntPacked channel, four more flags and
+        // a 14-bit payload length. Each channel byte starts with "more".
+        let low = (word >> 4) & 127;
+        let (channel, rest, mut bits) = if word & 8 == 0 {
+            (low, word >> 11, 29)
+        } else if word & (1 << 11) == 0 {
+            (low | ((word >> 12) & 127) << 7, word >> 19, 37)
+        } else {
+            return false;
+        };
+        if rest & 4 != 0 {
+            return false; // partial
+        }
+        let reliable = word & 4 != 0;
+        let mut count = rest >> 4;
+        if reliable {
+            // Before the length, require a hardcoded FName with a
+            // one-byte index (hardcoded set, continuation clear).
+            if count & 3 != 1 {
+                return false;
+            }
+            bits += 9;
+            count >>= 9;
+        }
+        if reader.skip_bits(bits).is_err() {
+            return false;
+        }
+        header.b_is_replication_paused = word & 2 != 0;
+        header.b_reliable = reliable;
+        header.ch_index = channel as u32;
+        header.b_has_package_map_exports = rest & 1 != 0;
+        header.b_has_must_be_mapped_guids = rest & 2 != 0;
+        header.payload_bit_count = (count & 0x3fff) as i32;
+        true
+    }
+
+    fn read_header_fields(reader: &mut BitReader<'_>, header: &mut RawBunchHeader) -> Result<()> {
         let b_control = reader.read_bit()?;
         if b_control {
             let flags = reader.read_bits(2)?;
@@ -254,12 +314,6 @@ impl RawPacketReader {
         }
 
         header.payload_bit_count = reader.read_serialized_int(MAX_PACKET_SIZE_BITS)? as i32;
-        header.payload_bit_offset = reader.position() as i64;
-
-        if header.b_reliable {
-            self.advance_reliable_sequence(header);
-        }
-
         Ok(())
     }
 
@@ -499,6 +553,65 @@ mod tests {
         let h = captured.unwrap();
         assert!(!h.b_close);
         assert_eq!(h.raw_close_reason, 0);
+    }
+
+    #[test]
+    fn simple_bunch_header_flags_offsets_and_cursor() {
+        const TRAILING: u64 = 0xabcd7;
+        for (ch_index, name) in [(127, 127), (128, 0), (16_383, 127), (16_384, 0), (5, 128)] {
+            for flags in 0..32u32 {
+                let reliable = flags & 16 != 0;
+                for offset in 0..8usize {
+                    let mut bits = BitWriter::new();
+                    bits.repeat(true, offset)
+                        .bit(false)
+                        .bit(flags & 1 != 0)
+                        .bit(reliable)
+                        .int_packed(ch_index)
+                        .bit(flags & 2 != 0)
+                        .bit(flags & 4 != 0)
+                        .bit(false)
+                        .bit(flags & 8 != 0);
+                    if reliable {
+                        bits.bit(true).int_packed(name);
+                    }
+                    bits.serialized_int(0x2a55, MAX_PACKET_SIZE_BITS);
+                    let header_end = bits.len() as u64;
+                    bits.bits(TRAILING, 20);
+                    let bytes = crate::test_bits::pack(&bits);
+                    let mut reader =
+                        BitReader::with_bit_len(&bytes, bits.bit_len() as u64).unwrap();
+                    reader.skip_bits(offset as u64).unwrap();
+                    let mut header = RawBunchHeader {
+                        packet_id: 9,
+                        ..Default::default()
+                    };
+                    let mut probe = reader.clone();
+                    let matched = RawPacketReader::simple_header(&mut probe, &mut header.clone());
+                    assert_eq!(matched, ch_index < 16_384 && (!reliable || name < 128));
+                    assert_eq!(
+                        probe.position(),
+                        if matched { header_end } else { offset as u64 }
+                    );
+                    RawPacketReader::new()
+                        .parse_bunch_header(&mut reader, &mut header)
+                        .unwrap();
+                    assert_eq!((header.packet_id, header.ch_index), (9, ch_index));
+                    assert_eq!(header.b_reliable, reliable);
+                    assert_eq!(header.ch_sequence, i32::from(reliable));
+                    assert!(!header.b_open && !header.b_close);
+                    assert!(!header.b_partial && !header.b_dormant);
+                    assert_eq!(header.b_is_replication_paused, flags & 1 != 0);
+                    assert_eq!(header.b_has_package_map_exports, flags & 2 != 0);
+                    assert_eq!(header.b_has_must_be_mapped_guids, flags & 4 != 0);
+                    assert_eq!(header.payload_bit_count, 0x2a55);
+                    assert_eq!(header.payload_bit_offset, header_end as i64);
+                    assert_eq!(reader.position(), header_end);
+                    assert_eq!(reader.read_bits(20).unwrap(), TRAILING);
+                    assert!(reader.at_end());
+                }
+            }
+        }
     }
 
     #[test]
