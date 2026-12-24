@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
 import combat_stream as stream
 from continuous_effects import split_calls
+from damage_arrays import LIFE
 import damage_calls as damage
 from extract_section_observations import FIELDS
 import health_calls as health
@@ -87,7 +88,8 @@ def _windows(rows, call):
     if call["status"] != "decoded":
         return stream.windows(rows, call)
     return [{"physical_row_ordinal": i, "raw_bits_hex": r["raw_bits"].hex(),
-             **{k: r[k] for k in ("handle", "field_name", "bit_count", "compatible_checksum")}} for i, r in rows]
+             "handle": r["handle"], "field_name": r["field_name"], "bit_count": r["bit_count"],
+             "compatible_checksum": r["compatible_checksum"]} for i, r in rows]
 
 
 def _call(rows, component, hits):
@@ -99,7 +101,7 @@ def _call(rows, component, hits):
         if fn in damage.CALLS:
             params = hits.decode(rows)
             item.update(parameters=params, function=fn)
-            if changes := params.get("LifeChangeEvents"):
+            if changes := params.get(LIFE):
                 item["amount_residual"] = params["DamageTaken"] + sum(e["DeltaLife"] for e in changes)
         else:
             item.update(component.decode(rows))
@@ -141,7 +143,17 @@ class Health:
                 if call["amount_residual"] is not None:
                     self.counts["compared_amounts"] += 1
                     self.counts["different_amounts"] += abs(call["amount_residual"]) > EPSILON
-            yield call
+            balances = self.sections.observe(call)
+            for record in balances:
+                self._compare(record)
+            if call["function"] in damage.CALLS:
+                continue
+            # The calls and balances are already on disk. Sweeps and links
+            # need only scalar parameters. Rejections still veto clock ties.
+            if params := call["parameters"]:
+                params.pop(LIFE, None)
+                params.pop(health.BY_SECTION, None)
+            yield call, self.intervals.leading(balances)
 
     def _compare(self, record):
         for ref, total, matches in (("residual", "prior_sections", "balanced"),
@@ -153,7 +165,7 @@ class Health:
             self.counts["opposite_balanced"] += abs(record["opposite_residual"]) <= EPSILON
         self.emit("balances", record)
 
-    def _link(self, call, proof, balances):
+    def _link(self, call, proof, leading):
         for key in ("recipient", "sender", "controller", "origin"):
             self.counts[key + "s"] += proof[key] is not None
         basis = proof["clock_basis"]
@@ -161,21 +173,18 @@ class Health:
             basis = "ambiguous" if len(proof["clock_rows"]) > 1 else "missing"
         self.counts[basis + "_clocks"] += 1
         self.emit("links", proof)
-        diff = self.intervals.observe(call, proof["transform_time"], balances)
+        diff = self.intervals.link(call, proof["transform_time"], leading)
         if diff:
             self.emit("intervals", diff)
 
     def run(self, export):
         calls = list(self._read(export))
-        reader = Sources(self.roster, (x for x in calls if x["function"] not in damage.CALLS))
+        reader = Sources(self.roster, (call for call, _ in calls))
         for item in _history(export, reader):
             self.emit("history", item)
-        for call in calls:
-            records = self.sections.observe(call)
-            for record in records:
-                self._compare(record)
+        for call, leading in calls:
             if call["function"] in health.CALLS:
-                self._link(call, reader.describe(call), records)
+                self._link(call, reader.describe(call), leading)
         for group in self.sections.sweeps():
             self.counts["complete_sweeps"] += group["complete"]
             self.counts["changing_sweeps"] += not group["same_balances"]
