@@ -271,10 +271,13 @@ thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 
 The current worker splits packets at the 8,192-row Arrow batch boundary
 and queues at most one full buffer per table. Its consumer builds a batch
-directly from a matching buffer and offers it back for reuse. A short batch,
-a byte budget or pending rows use the ordinary push path, so threaded and
-serial writes share the same row-group cuts. The snapshot pass adds the identity
-as it appends each field, avoiding a second packet-sized vector.
+directly from a matching buffer and offers it back for reuse. For tables
+with a byte budget the full batch must fit strictly below the remaining
+budget. At equality, trailing rows with empty values belong to the next
+group. A possible cut, a short batch or pending rows use the ordinary
+push path so threaded and serial writes share the same row-group cuts.
+The snapshot pass adds the identity as it appends each field, avoiding
+a second packet-sized vector.
 
 ## Columnar output (vrf-export)
 

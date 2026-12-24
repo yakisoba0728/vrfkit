@@ -181,11 +181,23 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 
     /// Drain a recyclable row buffer in stream order. An aligned full batch
     /// can be converted in place, without copying rows into another buffer.
-    /// Any pending rows, batch-size mismatch or byte budget takes the same
-    /// path as individual pushes, preserving every row-group boundary.
+    /// Pending rows, a batch-size mismatch or a possible byte-budget cut
+    /// take the same path as individual pushes.
     pub fn push_buffer(&mut self, rows: &mut Vec<T::Row>) -> Result<(), ExportError> {
-        if T::MAX_BUFFERED_BYTES != 0 || !self.buffer.is_empty() || rows.len() != self.batch_rows {
+        if !self.buffer.is_empty() || rows.len() != self.batch_rows {
             return self.push_batch(rows.drain(..));
+        }
+        if T::MAX_BUFFERED_BYTES != 0 {
+            // Swap only if the whole batch fits strictly below the budget.
+            // At equality, trailing empty rows belong to the next group.
+            let mut total = self.pending_bytes;
+            for row in rows.iter() {
+                total = total.saturating_add(T::retained_bytes(row));
+                if total >= T::MAX_BUFFERED_BYTES {
+                    return self.push_batch(rows.drain(..));
+                }
+            }
+            self.pending_bytes = total;
         }
         std::mem::swap(rows, &mut self.buffer);
         let result = self.flush_buffer();
@@ -329,24 +341,32 @@ mod tests {
 
     #[test]
     fn an_aligned_buffer_is_returned_empty_without_growing_another_row_vector() {
-        let mut writer = TableWriter::<Payload<0>, _>::with_row_group_size(Vec::new(), 4).unwrap();
-        writer.buffer = Vec::new();
-        let mut rows = vec![vec![1], vec![2], vec![3], vec![4]];
-        let allocation = rows.as_ptr();
-        writer.push_buffer(&mut rows).unwrap();
-        assert!(rows.is_empty());
-        assert_eq!(rows.as_ptr(), allocation);
-        assert_eq!(writer.buffered_rows(), 0);
-        assert_eq!(writer.buffer.capacity(), 0);
-        writer.finish().unwrap();
+        fn check<const BYTES: usize>() {
+            let mut writer =
+                TableWriter::<Payload<BYTES>, _>::with_row_group_size(Vec::new(), 4).unwrap();
+            writer.buffer = Vec::new();
+            let mut rows = vec![vec![1], vec![2], vec![3], vec![4]];
+            let allocation = rows.as_ptr();
+            writer.push_buffer(&mut rows).unwrap();
+            assert!(rows.is_empty());
+            assert_eq!(rows.as_ptr(), allocation);
+            assert_eq!(writer.buffered_rows(), 0);
+            assert_eq!(writer.buffer.capacity(), 0);
+            writer.finish().unwrap();
+        }
+
+        check::<0>();
+        check::<5>();
     }
 
     #[test]
     fn mixed_buffers_preserve_row_order_group_cuts_and_bytes() {
-        fn encode<const BYTES: usize>(buffers: bool) -> Vec<u8> {
+        fn encode<const BYTES: usize>(buffers: bool, group: usize) -> Vec<u8> {
             let mut file = Vec::new();
             let mut writer =
-                TableWriter::<Payload<BYTES>, _>::with_row_group_size(&mut file, 4).unwrap();
+                TableWriter::<Payload<BYTES>, _>::with_row_group_size(&mut file, group).unwrap();
+            // A small batch lets the byte budget span several batches.
+            writer.batch_rows = 4;
             // Reaching the budget closes the group before trailing empty
             // rows, even inside an aligned batch. Then mix packets crossing
             // multiple cuts with a six-byte row over the small budget.
@@ -359,7 +379,8 @@ mod tests {
                 rows
             });
             let exact = vec![vec![1; 5], Vec::new(), Vec::new(), Vec::new()];
-            for mut rows in std::iter::once(exact).chain(packets) {
+            let small = vec![vec![1], vec![2], vec![3], vec![4]];
+            for mut rows in [small.clone(), small, exact].into_iter().chain(packets) {
                 if buffers {
                     writer.push_buffer(&mut rows).unwrap();
                     assert!(rows.is_empty());
@@ -372,8 +393,10 @@ mod tests {
             writer.finish().unwrap();
             file
         }
-        assert_eq!(encode::<0>(true), encode::<0>(false));
-        assert_eq!(encode::<5>(true), encode::<5>(false));
+        for group in [4, 7, 12] {
+            assert_eq!(encode::<0>(true, group), encode::<0>(false, group));
+            assert_eq!(encode::<5>(true, group), encode::<5>(false, group));
+        }
     }
 
     /// Every row group's row count in file order, after pushing `rows`: only
