@@ -225,6 +225,45 @@ class ActorTests(unittest.TestCase):
             self.assertEqual(idx.scores(90, "AggregateAssists", 30), [])
         self.assertNotEqual(read([src[0] | {"value_i64": 123}])[1][0]["status"], "decoded")
 
+    def test_one_boundaries_for_missing_simultaneous_and_conflicting_history(self):
+        idx = roster.Roster(BUILD, declarations(), REGISTRY, Actors(ACTORS))
+        at = dict(AT)
+        self.assertEqual(idx._one("UniqueId", ONE, at, 1), (None, None))
+        self.assertEqual(idx._one("UniqueId", 0, at, 1), (None, None))
+        idx.history[30, "UniqueId"].append((3, 100, 12, ONE))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 4), (30, 3))
+        self.assertEqual(idx._one("UniqueId", ONE, dict(at, time_ms=99), 4), (None, None))
+        self.assertEqual(idx._one("UniqueId", ONE, dict(at, packet_id=11), 4), (None, None))
+        idx.history[90, "UniqueId"].append((4, 100, 12, ONE))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 4), (30, 3))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 5), (None, None))
+        idx.history[30, "UniqueId"].append((5, 100, 12, TWO))
+        idx.history[90, "UniqueId"].clear()
+        self.assertEqual(idx._one("UniqueId", ONE, at, 6), (None, None))
+        self.assertEqual(idx._one("UniqueId", TWO, at, 6), (30, 5))
+        idx.history[30, "UniqueId"].append((6, 100, 12, None))
+        self.assertEqual(idx._one("UniqueId", TWO, at, 7), (None, None))
+
+    def test_one_checks_live_actor_lifetime_and_history_without_caching(self):
+        idx = roster.Roster(BUILD, declarations(), REGISTRY, Actors(ACTORS))
+        at = dict(AT)
+        idx.history[30, "UniqueId"].append((1, 100, 12, ONE))
+        idx.history[90, "UniqueId"].append((2, 100, 12, ONE))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+        idx.actors.conflicts.add(30)
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (90, 2))
+        idx.actors.conflicts.clear()
+        idx.actors.closes[30] = dict(packet_id=12, time_ms=100, channel_index=4)
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+        idx.actors.closes[30]["channel_index"] = 99
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (90, 2))
+        del idx.actors.closes[30]
+        idx.history.pop((90, "UniqueId"))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (30, 1))
+        del idx.history[30, "UniqueId"]
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+
     def test_same_checksum_in_another_class_cannot_create_a_roster_link(self):
         bad = declarations()
         bad[OEPI][14] = ("PlayerState", 3964024390)
