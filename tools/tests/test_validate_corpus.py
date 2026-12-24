@@ -59,6 +59,55 @@ ORACLE PASS RATE: 100.000000%
         self.assertIn("Branch", error)
 
 
+class OracleOutputTests(unittest.TestCase):
+    SUMMARY = """\
+  Branch:               ++Ares-Core+release-13.01
+  Total content blocks: 100
+    Malformed framing:  0
+  Skipped bits:         0
+  Fields emitted:       50
+  RPCs emitted:         10
+  ORACLE PASS RATE:     100.000000% (100 / 100 blocks passed)
+"""
+
+    def test_the_rust_summary_parses(self):
+        for newline in ("\n", "\r\n"):
+            parsed, error = guard.parse_oracle_output(self.SUMMARY.replace("\n", newline))
+            self.assertIsNone(error)
+            self.assertEqual(parsed["blocks"].group(1), "100")
+            self.assertEqual(parsed["rate"].group(1), "100.000000")
+
+    def test_malformed_pass_rates_are_controlled_failures(self):
+        for rate in (".", "1.2.3", "-1.000000", "NaN", "100.000001",
+                     "9" * 400 + ".000000"):
+            with self.subTest(rate=rate):
+                text = self.SUMMARY.replace("100.000000%", f"{rate}%")
+                parsed, error = guard.parse_oracle_output(text)
+                self.assertIsNone(parsed)
+                self.assertIn("ORACLE PASS RATE", error)
+
+    def test_summary_values_cannot_borrow_the_next_line(self):
+        cases = {
+            "Branch": self.SUMMARY.replace(
+                "Branch:               ++Ares-Core+release-13.01", "Branch:"),
+            "ORACLE PASS RATE": self.SUMMARY.replace(
+                "ORACLE PASS RATE:     100.000000% (100 / 100 blocks passed)",
+                "ORACLE PASS RATE:\n100.000000%"),
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                parsed, error = guard.parse_oracle_output(text)
+                self.assertIsNone(parsed)
+                self.assertIn(label, error)
+
+    def test_counter_values_are_whole_numbers(self):
+        for bad in ("0.5", "9" * 5000):
+            text = self.SUMMARY.replace("Malformed framing:  0", "Malformed framing:  " + bad)
+            parsed, error = guard.parse_oracle_output(text)
+            self.assertIsNone(error)
+            self.assertIsNone(parsed["malformed"])
+
+
 class ArgParsingTests(unittest.TestCase):
     def test_flags_are_opt_in_and_the_limit_still_parses_positionally(self):
         """Discovery recursion and redaction are explicit, opt-in flags, and
@@ -92,11 +141,14 @@ if "badexit" in name:
 print("Branch: ++Ares-Core+release-13.01")
 print("Total content blocks: 100")
 if "missingmalformed" not in name:
-    print("Malformed framing:  0")
+    print("Malformed framing:  0.5" if "junkmalformed" in name else "Malformed framing:  0")
 print("Skipped bits:  " + {"a": "12", "b": "3671"}.get(name.partition("skips")[0], "0"))
 print("Fields emitted: 50")
 print("RPCs emitted: 10")
-print("ORACLE PASS RATE: 100.000000%")
+if "badrate" in name:
+    print("ORACLE PASS RATE: 1.2.3%")
+else:
+    print("ORACLE PASS RATE: 100.000000%")
 '''
 
 
@@ -146,6 +198,20 @@ class MainWiringTests(TempDirTestCase):
         """`missingmalformed.vrf` exits 0 with every other counter present, so
         only `main()` acting on `problems()` can catch the absent counter."""
         self.make_replay("missingmalformed.vrf")
+        code, output = self.run_main()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("FAILED", output)
+        self.assertIn("malformed", output)
+
+    def test_a_malformed_pass_rate_is_a_controlled_failure_not_a_traceback(self):
+        self.make_replay("badrate.vrf")
+        code, output = self.run_main()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("FAILED", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_a_malformed_counter_is_not_truncated_to_a_number(self):
+        self.make_replay("junkmalformed.vrf")
         code, output = self.run_main()
         self.assertNotEqual(code, 0, output)
         self.assertIn("FAILED", output)

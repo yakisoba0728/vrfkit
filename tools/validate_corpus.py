@@ -28,14 +28,21 @@ from pathlib import Path
 import corpus_scan
 import summary_counters as sc
 
+# Only complete, individual summary lines are evidence. Do not let a
+# missing value consume the next line. Rust's integer counters fit in u64.
+def _line(label, value=r"([0-9]{1,20})"):
+    return re.compile(rf"^[ \t]*{re.escape(label)}:[ \t]+{value}[ \t]*\r?$", re.MULTILINE)
+
+
 PATTERNS = {
-    "branch": re.compile(r"Branch:\s+(\S+)"),
-    "blocks": re.compile(r"Total content blocks:\s+(\d+)"),
-    "malformed": re.compile(r"Malformed framing:\s+(\d+)"),
-    "skipped": re.compile(r"Skipped bits:\s+(\d+)"),
-    "rate": re.compile(r"ORACLE PASS RATE:\s+([\d.]+)%"),
-    "fields": re.compile(r"Fields emitted:\s+(\d+)"),
-    "rpcs": re.compile(r"RPCs emitted:\s+(\d+)"),
+    "branch": _line("Branch", r"(\S+)"),
+    "blocks": _line("Total content blocks"),
+    "malformed": _line("Malformed framing"),
+    "skipped": _line("Skipped bits"),
+    "rate": _line("ORACLE PASS RATE", r"([0-9]+(?:\.[0-9]+)?)%"
+                  r"(?:[ \t]+\(([0-9]{1,20}) / ([0-9]{1,20}) blocks passed\))?"),
+    "fields": _line("Fields emitted"),
+    "rpcs": _line("RPCs emitted"),
 }
 
 
@@ -46,6 +53,8 @@ def parse_oracle_output(output: str):
         return None, "the oracle did not print Branch"
     if matches["rate"] is None:
         return None, "the oracle did not print ORACLE PASS RATE"
+    if not 0.0 <= float(matches["rate"].group(1)) <= 100.0:
+        return None, "the oracle printed an out-of-range ORACLE PASS RATE"
     return matches, None
 
 

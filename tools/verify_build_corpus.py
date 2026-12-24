@@ -27,6 +27,7 @@ import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
 import summary_counters
+from validate_corpus import parse_oracle_output
 import validate_type_evidence as evidence
 
 REPO = Path(__file__).resolve().parents[1]
@@ -132,14 +133,16 @@ def manifest_counts(manifest):
 def validation_counts(text, returncode):
     if returncode:
         raise ValueError(f"validate exit {returncode}")
-    branch = re.search(r"Branch:\s+(\+\+Ares-Core\+release-(?:china-)?[\d.]+)", text)
-    match = re.search(r"ORACLE PASS RATE:\s+[\d.]+% \((\d+) / (\d+) blocks passed\)", text)
-    if not branch or not match:
+    matches, error = parse_oracle_output(text)
+    if (error or matches["rate"][2] is None
+            or not re.fullmatch(r"\+\+Ares-Core\+release-(?:china-)?[0-9]+\.[0-9]+", matches["branch"][1])):
         raise ValueError("validation omits branch or oracle counters")
-    passed, total = map(int, match.groups())
+    passed, total = map(int, matches["rate"].group(2, 3))
     if total == 0 or passed != total:
         raise ValueError(f"oracle passed {passed}/{total}")
-    return branch[1], {"oracle_passed_blocks": passed, "oracle_scored_blocks": total}
+    if float(matches["rate"][1]) != 100:
+        raise ValueError("oracle rate disagrees with its block counts")
+    return matches["branch"][1], {"oracle_passed_blocks": passed, "oracle_scored_blocks": total}
 
 
 class ExportMismatch(ValueError):

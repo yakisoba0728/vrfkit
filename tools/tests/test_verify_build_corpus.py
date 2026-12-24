@@ -252,6 +252,15 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(text=text, code=code), self.assertRaises(ValueError):
                 audit.validation_counts(text, code)
 
+    def test_malformed_branch_or_pass_line_cannot_certify_a_build(self):
+        for old, new in (("11.06", "11.06suffix"), ("Branch: ", "Branch:\n"),
+                         ("100.000000", "1.2.3"), ("100.000000", "101"), ("100.000000", "99"),
+                         ("RATE: ", "RATE:\n"), ("passed)", "passed) trailing")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                audit.validation_counts(self.TEXT.replace(old, new), 0)
+        branch, _ = audit.validation_counts(self.TEXT.replace("\n", "\r\n"), 0)
+        self.assertEqual(branch, "++Ares-Core+release-11.06")
+
     def test_summary_retains_failures_and_absent_checkpoint_evidence(self):
         rows = [dict(branch="a", sha256="x", failures=[], counts={"typed_values_compared": 4}),
                 dict(branch="a", sha256="y", failures=["bad"], counts={})]
