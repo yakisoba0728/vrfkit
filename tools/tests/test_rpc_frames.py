@@ -4,8 +4,8 @@ from dataclasses import replace
 import io
 import unittest
 
-from support import TempDirTestCase
-from check_rpc_frames import Trace, check_calls
+from support import TempDirTestCase, malformed_manifests
+from check_rpc_frames import Trace, check, check_calls
 import rpc_signatures as sig
 
 TIMER = sig.TIMER + sig.CNC
@@ -215,6 +215,15 @@ class FrameTraceTests(TempDirTestCase):
         trace.fields[arg, 1] = replace(trace.fields[arg, 1], first=11, end=13, time_ms=331)
         with self.assertRaises(ValueError):
             check_calls(trace, [record])
+
+    def test_malformed_manifest_is_rejected_before_reading_trace(self):
+        root = self.tmp()
+        path = root / "manifest.json"
+        for label, text in malformed_manifests(manifest()):
+            with self.subTest(label=label):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    check(root, root / "trace.tsv")
 
     def test_only_measured_envelope_can_match(self):
         for raw in ("0000", "0201"):

@@ -21,6 +21,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import load_manifest
 from player_identity import PLAYER_STATE_GROUPS
 from replication_schema import read_declarations
 from wire_bits import WireError, iter_selected, text_mask
@@ -171,7 +172,7 @@ def _check_stream(path, checkpoint, declarations, players, build):
 
 
 def check(export):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     declared = read_declarations(export, manifest, GROUPS)
     players = defaultdict(list)
     for row in manifest["players"]:

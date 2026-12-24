@@ -7,12 +7,12 @@ stop needs its partner. A play needs a mapped interaction and user update.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-import json
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_input_actions as actions
+from atomic_io import load_manifest
 from hold_interactions import CHANGES, USER, user_values
 from level_evidence import level_identity
 import rpc_signatures as sig
@@ -67,7 +67,7 @@ class PanelEvidence:
             else:
                 evidence.openings[actor, r["packet_id"]].append((i, r))
         if has_play:
-            manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+            manifest = load_manifest(export)
             for record in actions.observations(export, manifest, Counter(), Counter()):
                 data, mapped = record["input"], record["association"]
                 if data and data["tag"] == 10 and mapped["status"] == "mapped":

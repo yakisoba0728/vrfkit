@@ -12,7 +12,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, malformed_manifests, run_cli
 import atomic_io
 import export_jsonl
 
@@ -357,14 +357,31 @@ class ExportJsonlTests(TempDirTestCase):
         self.assertEqual(self.read_lines(output)[0]["rows"], 5)
 
     def test_manifest_errors_fail_before_publication(self):
-        _, export, output = self.fixture()
-        output.write_bytes(b"old")
-        for document in ("{", "[]", '{"source_file": 123}', '{"source_file": ""}'):
-            with self.subTest(document=document):
-                (export / "manifest.json").write_text(document, encoding="utf-8")
+        root, export, output = self.fixture()
+        manifest = export / "manifest.json"
+        export_jsonl.export_jsonl(export, output)
+        manifest.write_text('{"source_file": "ok"}', encoding="utf-8")
+        export_jsonl.export_jsonl(export, output)
+        cases = (*malformed_manifests({"source_file": "ok"}),
+                 ("numeric source", '{"source_file": 123}'), ("empty source", '{"source_file": ""}'))
+        for label, document in cases:
+            with self.subTest(label=label):
+                manifest.write_text(document, encoding="utf-8")
+                output.write_bytes(b"old")
                 with self.assertRaises(ValueError):
                     export_jsonl.export_jsonl(export, output)
                 self.assertEqual(output.read_bytes(), b"old")
+
+    def test_duplicate_source_file_cannot_hide_an_output_alias(self):
+        root, export, _ = self.fixture()
+        manifest = export / "manifest.json"
+        replay = root / "original.data"
+        replay.write_bytes(b"replay")
+        manifest.write_text(
+            f'{{"source_file": {json.dumps(str(replay))}, "source_file": "ok"}}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            export_jsonl.export_jsonl(export, replay)
+        self.assertEqual(replay.read_bytes(), b"replay")
 
 
 class FastPathTests(TempDirTestCase):

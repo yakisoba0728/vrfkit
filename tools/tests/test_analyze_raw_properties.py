@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, run_cli, write_rows
+from support import TempDirTestCase, malformed_manifests, run_cli, write_rows
 import analyze_raw_properties as raw_inventory
 
 
@@ -75,6 +75,19 @@ class AnalyzeExportTests(TempDirTestCase):
         write_rows(root / "fields.parquet", rows, schema,
                    dictionary=("group_path", "field_name", "value_str", "value_i64", "handle", "bit_count")
                    if dictionary else ())
+
+    def test_malformed_manifest_is_rejected(self):
+        root = self.tmp()
+        self._write_export(root, [])
+        manifest = root / "manifest.json"
+        self.assertEqual(raw_inventory.analyze_export(root, raw_inventory.Inventory(), 1), "13.04")
+        valid = json.loads(manifest.read_bytes())
+        cases = (*malformed_manifests(valid), ("nested build", json.dumps({"replay_build": [valid]})))
+        for label, text in cases:
+            with self.subTest(label=label):
+                manifest.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    raw_inventory.analyze_export(root, raw_inventory.Inventory(), 1)
 
     def test_counts_only_unnamed_replicated_properties(self):
         rows = [

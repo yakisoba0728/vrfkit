@@ -19,6 +19,7 @@ import sys
 import pyarrow as pa
 
 import extract_recovered_rpcs as rpc
+from atomic_io import load_manifest
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
 from wire_bits import ExactBits, WireError
@@ -183,7 +184,7 @@ def check_calls(trace, records):
 
 
 def check(export, path):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     with path.open(encoding="ascii") as stream:
         trace = Trace.read(stream, manifest)
     schema = rpc.schema_for(export)

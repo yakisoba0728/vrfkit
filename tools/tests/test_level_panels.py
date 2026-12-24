@@ -5,8 +5,9 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, malformed_manifests
 import extract_recovered_rpcs as reader
+from level_panels import PanelEvidence
 import test_hold_interactions as interaction
 from test_recovered_rpcs import calls, command, fixture, read, unresolved
 from wire_bits import WireError
@@ -113,6 +114,19 @@ class SignatureTests(unittest.TestCase):
 
 
 class PanelTests(TempDirTestCase):
+    def test_malformed_manifest_is_refused_and_absent_is_fine_without_play(self):
+        src = fixture(self.tmp(), [], declarations=DECL)
+        manifest, play = src / "manifest.json", reader.Schema(BUILD, DECL, {})
+        original = manifest.read_bytes()
+        manifest.unlink()
+        no_play = reader.Schema(BUILD, {**DECL, CACHE: {1: DECL[CACHE][1]}}, {})
+        PanelEvidence.read(src, None, no_play, {}, {})
+        for label, text in malformed_manifests(json.loads(original)):
+            with self.subTest(label=label):
+                manifest.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    PanelEvidence.read(src, None, play, {}, {})
+
     def test_stop_requires_an_independent_second_panel_and_later_phase(self):
         rows = panels()
         receipt, records = report(self.tmp(), rows)

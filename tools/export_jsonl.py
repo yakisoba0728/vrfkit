@@ -71,10 +71,7 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
     protected = [source, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
                  *atomic_io.protected_tables(export)]
     if manifest.exists():
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-        if not isinstance(document, dict):
-            raise ValueError("manifest must be a JSON object")
-        replay = document.get("source_file")
+        replay = atomic_io.load_manifest(export).get("source_file")
         if replay is not None:
             if not isinstance(replay, str) or not replay:
                 raise ValueError("manifest source_file must be a nonempty string")

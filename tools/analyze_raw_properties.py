@@ -38,6 +38,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import corpus_scan
+from atomic_io import load_manifest
 from wire_bits import VALUE_COLUMNS, column_values, present, text_mask, value_masks
 
 
@@ -235,10 +236,9 @@ def analyze_export(
     export_dir: Path, inventory: Inventory, replay_ordinal: int,
 ) -> str:
     """Stream one completed export into ``inventory`` and return its build."""
-    manifest_path = export_dir / "manifest.json"
     fields_path = export_dir / "fields.parquet"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    build = parse_build(str(manifest.get("replay_build", "")))
+    label = load_manifest(export_dir).get("replay_build")
+    build = parse_build(label) if isinstance(label, str) else None
     if build is None:
         raise ValueError("manifest has no release build label")
 
