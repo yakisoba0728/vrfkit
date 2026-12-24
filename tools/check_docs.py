@@ -1109,10 +1109,11 @@ def pool_workers() -> int:
 
 
 def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]]:
-    """`(rust passed, tools ran, problems)`: `cargo test --workspace` beside the
-    tools suite, one process per test module (run serially the suite takes
-    ~20 s on one core). Every run must exit 0 and print its count, and a skipped
-    Python test is a problem, so a passing summary cannot hide a failure."""
+    """Run Cargo alongside the Python tools suite, one process per test module.
+
+    Every run must exit 0 and print its count. Return the Rust and Python
+    counts and any problems, including ignored Rust or skipped Python tests.
+    """
     if modules is None:
         modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
     children = _Children()
@@ -1142,6 +1143,8 @@ def _test_counts(rust_run, tool_runs):
     rust = sum(int(n) for n in passed)
     if rc != 0:
         problems.append("cargo test did not pass; doc counts not checked against it\n" + out[-4000:])
+    elif re.search(r"^test result: ok\. \d+ passed; \d+ failed; [1-9]\d* ignored;", out, re.M):
+        problems.append("cargo test ignored tests despite the README's zero-ignored claim")
     elif rust == 0:
         # No "N passed" line after exit 0 means the output format changed, not
         # that nothing ran; a defaulted 0 would fail every quoted count wrongly.

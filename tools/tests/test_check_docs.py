@@ -465,6 +465,16 @@ class SuiteMeasurementTests(unittest.TestCase):
     def test_skipped_python_tests_are_not_reported_as_all_passing(self):
         self.assertTrue(self.measure(python=self.PYTHON.replace("OK", "OK (skipped=1)"))[0][2])
 
+    def test_ignored_rust_tests_fail_with_a_diagnostic_even_with_a_green_exit(self):
+        ignored = self.RUST.replace("0 ignored", "1 ignored")
+        clean = self.RUST.replace("filtered out\n", "filtered out; finished in 0.01s\n")
+        self.assertEqual(self.measure(rust=clean)[0][2], [])
+        for rust in (clean + ignored, ignored + clean):
+            with self.subTest(rust=rust):
+                result, _ = self.measure(rust=rust)
+                self.assertTrue(result[2], result)
+                self.assertTrue(any("ignored" in p.lower() for p in result[2]), result)
+
     def test_unrelated_passing_text_is_not_a_rust_suite_summary(self):
         self.assertTrue(self.measure(rust="an example says 999 passed\n")[0][2])
 
