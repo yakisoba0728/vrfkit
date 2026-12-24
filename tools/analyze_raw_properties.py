@@ -197,7 +197,7 @@ def inspect_build(vrfkit: Path, replay: Path) -> str | None:
             check=False,
             timeout=INSPECT_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         # Counted as an unreadable header; the exception text carries the path.
         return None
     if result.returncode != 0:
@@ -679,7 +679,17 @@ def main(argv: list[str] | None = None) -> int:
     candidates: dict[str, list[ReplayCandidate]] = defaultdict(list)
     unreadable = 0
     for replay in scan.files:
-        build = inspect_build(args.vrfkit, replay)
+        try:
+            build = inspect_build(args.vrfkit, replay)
+        except UnicodeDecodeError:
+            # Strict decode is deliberate: corrupt output stays loud, but the
+            # traceback and exception text must not carry a private path.
+            print(
+                "ERROR: UnicodeDecodeError: inspect output is not valid UTF-8; "
+                "identifiers redacted",
+                file=sys.stderr,
+            )
+            return 1
         if build is None:
             unreadable += 1
             continue

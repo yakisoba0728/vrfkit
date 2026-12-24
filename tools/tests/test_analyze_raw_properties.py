@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase
+from support import TempDirTestCase, run_cli
 import analyze_raw_properties as raw_inventory
 
 
@@ -500,3 +500,55 @@ class SubprocessTimeoutTests(TempDirTestCase):
         self.assertEqual(code, 1)
         self.assertIn("TimeoutExpired", error.getvalue())
         self.assertNotIn("private-name", error.getvalue())
+
+
+class InspectFailureCliTests(TempDirTestCase):
+    def _cli(self, failure):
+        script = self.tmp() / "vrfkit.exe"
+        script.write_bytes(b"")
+        corpus = self.tmp()
+        (corpus / "private-name.vrf").write_bytes(b"x")
+        with mock.patch.object(raw_inventory.subprocess, "run", side_effect=failure):
+            return run_cli(raw_inventory.main, script, corpus)
+
+    def test_inspect_spawn_failure_is_counted_unreadable_without_the_path(self):
+        private = "/private/corpus/private-name.vrf"
+        for failure in (
+            FileNotFoundError(2, "No such file or directory", private),
+            PermissionError(13, "Permission denied", private),
+        ):
+            with self.subTest(type(failure).__name__):
+                code, out, err = self._cli(failure)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    "ERROR: 1 replay header(s) unreadable; identifiers redacted\n",
+                )
+                self.assertNotIn("private", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_invalid_utf8_inspect_output_is_loud_without_a_traceback_or_path(self):
+        failure = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        code, out, err = self._cli(failure)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("UnicodeDecodeError", err)
+        self.assertIn("UTF-8", err)
+        self.assertIn("redacted", err)
+        self.assertNotIn("private", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_inspect_oserror_is_unreadable_and_invalid_utf8_stays_loud(self):
+        with mock.patch.object(
+            raw_inventory.subprocess,
+            "run",
+            side_effect=PermissionError(13, "Permission denied", "/private/private.vrf"),
+        ):
+            self.assertIsNone(
+                raw_inventory.inspect_build(Path("vrfkit"), Path("private.vrf"))
+            )
+        failure = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        with mock.patch.object(raw_inventory.subprocess, "run", side_effect=failure):
+            with self.assertRaises(UnicodeDecodeError):
+                raw_inventory.inspect_build(Path("vrfkit"), Path("private.vrf"))
