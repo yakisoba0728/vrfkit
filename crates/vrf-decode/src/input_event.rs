@@ -6,7 +6,7 @@
 //! ownership change can have two identical records. Keep the original row.
 //! `PlayerID` is a separate parameter, never an actor NetGUID.
 
-use crate::wire::read_minimal_packed;
+use crate::wire::{is_zero_padded, read_minimal_packed};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -92,16 +92,20 @@ pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Er
     if !(3..=8).contains(&raw.len()) || bit_count != 8 * raw.len() as u32 {
         return Err(Error::Framing);
     }
-    let mut bits = BitReader::with_bit_len(raw, bit_count.into())?;
-    let n = bits.read_int_packed()?;
-    if bits.position() != 8 || n.div_ceil(8) + 2 != raw.len() as u32 {
+    // The envelope is always one packed byte, a padded body and a trailer.
+    // A longer prefix is invalid, but a malformed one still reports BitError.
+    if raw[0] & 1 != 0 {
+        BitReader::new(raw).read_int_packed()?;
         return Err(Error::Framing);
     }
-    let mut body = bits.sub_reader(n.into())?;
+    let n = u32::from(raw[0] >> 1);
+    let trailer = raw[raw.len() - 1];
+    let payload = &raw[1..raw.len() - 1];
+    if n.div_ceil(8) as usize != payload.len() {
+        return Err(Error::Framing);
+    }
+    let mut body = BitReader::with_bit_len(payload, n.into())?;
     let tag = body.read_bits(4)?;
-    let pad = (8 - n % 8) % 8;
-    let padding = bits.read_bits(pad)?;
-    let trailer = bits.read_u8()?;
     let event = match (tag, n) {
         (0, 41) => {
             let pressed = body.read_bit()?;
@@ -165,7 +169,7 @@ pub fn decode(raw: &[u8], bit_count: u32, branch: &str) -> Result<InputEvent, Er
         }
         _ => return Err(Error::Unsupported),
     };
-    if !body.at_end() || !bits.at_end() || padding != 0 || trailer > u8::from(tag == 4) {
+    if !body.at_end() || !is_zero_padded(payload, n) || trailer > u8::from(tag == 4) {
         return Err(Error::Framing);
     }
     Ok(event)
