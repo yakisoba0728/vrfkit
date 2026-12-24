@@ -385,10 +385,15 @@ class MainTests(TempDirTestCase):
 
     def test_invalid_arguments_never_start_an_export(self):
         exe = self.executable("baseline")
+        saved = self.root / "saved.json"
+        saved.write_bytes(b"previous")
+        disguised = self.root / "missing" / ".."
         common = ["--baseline-exe", str(exe), "--candidate-exe", str(exe),
                   "--replay", str(self.replay), "--output", str(self.root / "report.json"),
                   "--work-dir", str(self.root / "private-work")]
         for extra in (["--repeats", "0"], ["--warmups", "-1"], ["--timeout", "nan"],
+                      ["--output", str(disguised / saved.name)],
+                      ["--work-dir", str(disguised / saved.name)],
                       ["--timeout", "0"], ["--output", str(self.replay)],
                       ["--output", str(self.root / "private-work" / "report.json")],
                       ["--output", str(self.root / "new-root"), "--work-dir", str(self.root / "new-root" / "private")],
@@ -398,6 +403,8 @@ class MainTests(TempDirTestCase):
                     bench.main([*common, *extra])
                 self.assertEqual(exc.exception.code, 2)
                 run.assert_not_called()
+        self.assertEqual(saved.read_bytes(), b"previous")
+        self.assertFalse((self.root / "missing").exists())
 
 
 if __name__ == "__main__":

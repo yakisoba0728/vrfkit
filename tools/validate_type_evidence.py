@@ -46,7 +46,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import atomic_write_text, refuse_input_path, strict_json_loads
+from atomic_io import atomic_write_text, output_entry, refuse_input_path, strict_json_loads
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
 
@@ -722,6 +722,7 @@ def main(argv=None):
                              "observing none still fails")
     args = parser.parse_args(argv)
     if args.output:
+        args.output = output_entry(args.output)
         if args.output.suffix.lower() == ".parquet" or args.output.name == "manifest.json":
             parser.error("--output must not name an export table or manifest")
         try:

@@ -33,11 +33,21 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def output_entry(path: Path) -> Path:
+    """Resolve the parent before any existence check, keeping a leaf symlink visible.
+
+    Creating a missing directory in 'missing/../report' can otherwise turn a
+    seemingly new output into an existing file.
+    """
+    return path.parent.resolve() / path.name if path.name != ".." else path.resolve()
+
+
 def refuse_input_path(out: Path, protected) -> None:
     """Refuse an output that resolves to a protected path. A hard link to an
     input needs no check: the atomic writers replace the name, not the file."""
     target = out.resolve()
-    if any(target == path.resolve() for path in protected):
+    if ((target.suffix.lower() == ".py" and target.parent == Path(__file__).resolve().parent
+         and target.is_file()) or any(target == path.resolve() for path in protected)):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
@@ -108,8 +118,7 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     try:
         table = pa.Table.from_pylist(rows, schema=schema)
         atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-    except (pa.ArrowTypeError, pa.ArrowInvalid) as exc:
-        # A row value of the wrong type for its column: a failed run, not a traceback.
+    except (OSError, ValueError, pa.ArrowException) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"wrote {args.out}")
@@ -416,6 +425,10 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
 def atomic_write_file(path: Path, write) -> None:
     """Replace a file atomically with what `write(handle)` writes to a binary
     handle -- `atomic_write_text` for writers such as pq.write_table."""
+    if ".." in path.parts and not path.exists():
+        entry = output_entry(path)
+        if entry.exists() or entry.is_symlink():
+            raise FileExistsError(f"creating the parent would expose an existing output: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     parent = path.parent.resolve()
     target = require_descendant(path, parent)

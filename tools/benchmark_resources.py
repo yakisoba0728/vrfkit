@@ -24,7 +24,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from atomic_io import atomic_write_json, sha256_file, strict_json_loads
+from atomic_io import atomic_write_json, output_entry, sha256_file, strict_json_loads
 import summary_counters as sc
 
 
@@ -351,10 +351,12 @@ def benchmark(argv=None) -> int:
              "file_helpers": Path(__file__).resolve().with_name("atomic_io.py")}
     if any(not path.is_file() for path in paths.values()):
         parser.error("input and both executables must be existing files")
+    args.work_dir = output_entry(args.work_dir)
+    args.output = output_entry(args.output)
     if (args.work_dir.exists() or args.work_dir.is_symlink() or args.output.exists()
-            or args.output.is_symlink() or args.output.resolve() in paths.values()
-            or args.output.resolve().is_relative_to(args.work_dir.resolve())
-            or args.work_dir.resolve().is_relative_to(args.output.resolve())):
+            or args.output.is_symlink() or args.output in paths.values()
+            or args.output.is_relative_to(args.work_dir)
+            or args.work_dir.is_relative_to(args.output)):
         parser.error("work directory and report must be new paths, outside each other, and must not alias inputs")
     args.work_dir.mkdir(parents=True, mode=0o700)
     before = provenance(paths)

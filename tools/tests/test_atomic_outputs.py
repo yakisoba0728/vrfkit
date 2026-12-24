@@ -22,6 +22,18 @@ import extract_spike_carrier
 class AtomicOutputTests(TempDirTestCase):
     OLD = "previous complete output\n"
 
+    def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
+        root = self.tmp()
+        saved = root / "saved"
+        saved.write_bytes(b"previous")
+        alias = root / "missing" / ".." / saved.name
+        if alias.exists():
+            self.skipTest("the OS resolves the missing component before file lookup")
+        with self.assertRaises(FileExistsError):
+            atomic_io.atomic_write_text(alias, "new")
+        self.assertEqual(saved.read_bytes(), b"previous")
+        self.assertFalse((root / "missing").exists())
+
     def assert_preserved_when_replace_fails(
         self, output: Path, operation, *, previous: str | None = None
     ) -> None:
@@ -182,7 +194,7 @@ class SharedCliGuardTests(TempDirTestCase):
         built = []
         # A guard that failed must not turn this test into the overwrite it checks for.
         self.enterContext(mock.patch.object(atomic_io, "atomic_write_file", side_effect=AssertionError))
-        for target in (atomic_io.__file__, __file__):
+        for target in (atomic_io.__file__, __file__, Path(atomic_io.__file__).with_name("wire_bits.py")):
             with self.subTest(target=Path(target).name):
                 code, _, err = run_cli(
                     lambda argv: atomic_io.parquet_cli("", lambda e: built.append(1) or ([], {}, []),
@@ -191,6 +203,20 @@ class SharedCliGuardTests(TempDirTestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("FAILED: output aliases an input or implementation file", err)
         self.assertEqual(built, [], "build() must not run for a refused output")
+
+    def test_parquet_publish_failure_does_not_report_success(self):
+        export = self.tmp()
+        out = self.tmp() / "view.parquet"
+        out.write_bytes(b"previous")
+        with mock.patch.object(atomic_io, "atomic_write_file", side_effect=OSError("no space")):
+            code, stdout, err = run_cli(
+                lambda argv: atomic_io.parquet_cli("", lambda e: ([], {}, []), pa_schema(),
+                                                   "rows", argv, source=Path(__file__)),
+                "--export", export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED: no space", err)
+        self.assertNotIn("wrote", stdout)
+        self.assertEqual(out.read_bytes(), b"previous")
 
     def test_a_parquet_view_that_reports_a_problem_writes_nothing(self):
         export = self.tmp()

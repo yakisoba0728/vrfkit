@@ -467,7 +467,7 @@ class SpecificationFileTests(TempDirTestCase):
                      root / "notes.json": b'{"fields": {}}', root / "empty.json": b""}
         for path, data in unrelated.items():
             path.write_bytes(data)
-        for path in unrelated:
+        for path in (*unrelated, root / "missing" / ".." / "notes.json"):
             for export_root in (root, root / "absent"):
                 with self.subTest(output=path.name, root=export_root.name), \
                         contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -476,6 +476,7 @@ class SpecificationFileTests(TempDirTestCase):
                     self.assertEqual(exc.exception.code, 2)
                     self.assertIn("is not a validate_type_evidence report", errors.getvalue())
         self.assertEqual({path: path.read_bytes() for path in unrelated}, unrelated)
+        self.assertFalse((root / "missing").exists())
         # A report from before the status marker is still this tool's own.
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(legacy)]), 0)
