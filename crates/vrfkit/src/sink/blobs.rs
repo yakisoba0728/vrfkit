@@ -846,14 +846,6 @@ impl ExportSink<'_> {
             Some(route) => {
                 let blinds = route == MeasuredArrayRoute::ActiveBlinds;
                 let visible = route == MeasuredArrayRoute::VisibleCharacterOverrides;
-                // All-or-nothing routes: every handle declared, explicit terminators.
-                let strict = blinds
-                    || visible
-                    || matches!(
-                        route,
-                        MeasuredArrayRoute::AuthUsingCharacters
-                            | MeasuredArrayRoute::SpawnedAttributes
-                    );
                 let array_bits = if blinds || visible {
                     active_blind_array_bits(raw, bit_count)
                 } else {
@@ -866,7 +858,8 @@ impl ExportSink<'_> {
                         self.stats.active_blinds_empty_trailers += 1;
                     }
                 }
-                if strict
+                // Require declared handles and explicit terminators on these routes.
+                if route.requires_exact_members()
                     && !strict_nested_array_preflight(
                         raw,
                         array_bits,
@@ -956,7 +949,7 @@ impl ExportSink<'_> {
             leaves.push(leaf);
         }
         drop(names);
-        if route.is_some_and(|route| route.is_all_or_nothing())
+        if route.is_some_and(MeasuredArrayRoute::requires_exact_members)
             && leaves.iter().any(|leaf| leaf.is_none())
         {
             self.stats.array_leaf_decode_errors += 1;
@@ -1430,7 +1423,7 @@ fn decode_array_leaf(field: &FlattenedField, failures: &mut u64, retain: bool) -
 mod tests {
     use super::*;
     use crate::sink::test_fixtures::Rig;
-    use crate::sink::{ExportStats, MeasuredArrayRoutes, RecordBuffers};
+    use crate::sink::{ArrayRoutePlan, ExportStats, MeasuredArrayRoutes, RecordBuffers};
     use std::sync::Arc;
     use vrf_export::FieldRecord;
     use vrf_net::field::FieldSink;
@@ -3039,6 +3032,17 @@ mod tests {
             );
             assert_eq!(stats.array_leaf_decode_errors, 1);
             assert!(records.fields.iter().all(|row| row.value_i64().is_none()));
+            // A width refusal blocks expansion. An admitted width with a
+            // malformed GUID still leaves the complete raw child available.
+            if payload.len() == 7 {
+                assert_eq!(records.fields.len(), 1);
+            } else {
+                assert_eq!(records.fields.len(), 2);
+                assert_eq!(
+                    records.fields[0].raw_bits.as_deref(),
+                    Some(pack(&payload).as_slice())
+                );
+            }
             assert_eq!(
                 records.fields.last().unwrap().raw_bits.as_deref(),
                 Some(pack(&bits).as_slice())
@@ -3545,7 +3549,7 @@ mod tests {
     /// and the exact walker both take the route from `measured_array_route`, so
     /// this checks each parent reads its own route's bit: every flattened route
     /// has a case (no wildcard), every supported branch runs plus none, against
-    /// `MeasuredArrayRoutes::for_branch`. Two pairs share their branches
+    /// `ArrayRoutePlan::for_branch`. Two pairs share their branches
     /// (PlayerInfo/TrackedRewards, KillData/RequestedIgnoreActors), so only the
     /// identity pin below sees a swap inside one.
     #[test]
@@ -3566,8 +3570,9 @@ mod tests {
             .chain([None]);
         let mut expanded = Vec::new();
         for branch in branches {
-            let admitted =
-                branch.map_or(MeasuredArrayRoutes::NONE, MeasuredArrayRoutes::for_branch);
+            let admitted = branch.map_or(MeasuredArrayRoutes::NONE, |b| {
+                ArrayRoutePlan::for_branch(b).routes()
+            });
             for route in MeasuredArrayRoute::ALL {
                 let Some((identity, leaf, bits)) = case_for(route) else {
                     continue;
@@ -3691,7 +3696,7 @@ mod tests {
             let Some((identity, _, _)) = case_for(route) else {
                 continue;
             };
-            if route.is_all_or_nothing() || single_object_array_spec(route).is_some() {
+            if route.requires_exact_members() || single_object_array_spec(route).is_some() {
                 continue;
             }
             let bits = one_leaf(19, &[true, false, true]);
