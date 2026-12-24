@@ -163,7 +163,7 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual(out, "")
                 self.assertEqual(err, "FAILED: non-finite number at row 2, column private\n")
                 self.assertEqual(output.read_text(encoding="utf-8"), "previous complete file\n")
-                self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+                self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_midstream_read_failure_keeps_old_output_and_closes_reader(self):
         _, export, output = self.fixture()
@@ -181,7 +181,7 @@ class ExportJsonlTests(TempDirTestCase):
                 export_jsonl.export_jsonl(export, output, batch_size=1)
         self.assertEqual(output.read_bytes(), b"old")
         self.assertTrue(all(reader.closed for reader in readers))
-        self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+        self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_cli_reports_arrow_read_and_write_failures_atomically(self):
         _, export, output = self.fixture()
@@ -196,7 +196,7 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(err, "FAILED: unsupported Arrow operation\n")
                 self.assertEqual(output.read_bytes(), b"old")
-                self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+                self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_incomplete_batch_iterator_cannot_publish_a_truncated_success(self):
         _, export, output = self.fixture()
@@ -236,7 +236,7 @@ class ExportJsonlTests(TempDirTestCase):
             with self.assertRaisesRegex(OSError, "replace failed"):
                 export_jsonl.export_jsonl(export, output)
         self.assertEqual(output.read_bytes(), b"old")
-        self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+        self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_invalid_selections_types_and_batch_sizes_do_not_publish(self):
         _, export, output = self.fixture(pa.table({"ok": [1], "nested": [[1, 2]]}))

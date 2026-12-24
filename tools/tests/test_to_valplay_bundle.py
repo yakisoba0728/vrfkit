@@ -579,6 +579,19 @@ class TransactionalConversionTests(TempDirTestCase):
                 self.assertEqual(self.snapshot(output), before)
                 self.assertFalse(list(root.glob(".bundle.*")))
 
+    def test_long_destination_can_be_staged_and_replaced(self):
+        # Leave room for only one of the old staging / backup suffixes,
+        # then for neither. Keep the Windows path short in UTF-16 units.
+        root = self.tmp()
+        export = write_export(root / "export")
+        for size in (80, 84):
+            output = root / ("\uc6d0" * size)
+            output.mkdir()
+            with self.subTest(size=size):
+                bundle.convert(export, output)
+                self.assertTrue((output / "manifest.json").is_file())
+                self.assertFalse(list(root.glob(".bundle.*")))
+
     def test_empty_directory_and_same_replay_can_be_published(self):
         root = self.tmp()
         export = write_export(root / "export")
@@ -746,6 +759,21 @@ class DefaultOutputTests(TempDirTestCase):
             path = bundle._default_output(tmp, {"source_file": source})
             self.assertEqual(path.parent, name.parent)
             self.assertNotIn(":", path.name)
+
+    def test_overlong_stems_are_bounded_on_utf8_boundaries(self):
+        tmp = self.tmp()
+        for source, char in (
+            ("a" * 250 + ".vrf", "a"),
+            ("\u00e9" * 130 + ".vrf", "\u00e9"),
+            ("\uc6d0" * 100 + ".vrf", "\uc6d0"),
+        ):
+            with self.subTest(char=char):
+                name = bundle._default_output(tmp, {"source_file": source}).name
+                stem, separator, digest = name.rpartition("-")
+                self.assertLessEqual(len(name.encode("utf-8")), 255)
+                self.assertEqual(separator, "-")
+                self.assertRegex(digest, r"^[0-9a-f]{12}$")
+                self.assertTrue(stem and set(stem) == {char}, name)
 
 
 class ShotEventTests(unittest.TestCase):

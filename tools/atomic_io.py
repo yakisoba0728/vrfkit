@@ -439,9 +439,8 @@ def atomic_write_file(path: Path, write) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     parent = path.parent.resolve()
     target = require_descendant(path, parent)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=parent
-    )
+    # The destination may already occupy a full filename component.
+    fd, temporary_name = tempfile.mkstemp(prefix=".vrfkit-", suffix=".tmp", dir=parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(fd, "wb") as handle:

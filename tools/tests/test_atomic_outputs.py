@@ -64,6 +64,14 @@ class AtomicOutputTests(TempDirTestCase):
         self.assertEqual(saved.read_bytes(), b"previous")
         self.assertFalse((root / "missing").exists())
 
+    def test_a_valid_long_filename_leaves_room_for_the_temporary_file(self):
+        # 252 UTF-8 bytes, but only 84 characters on Windows.
+        root = self.tmp()
+        output = root / ("\uc6d0" * 84)
+        atomic_io.atomic_write_text(output, "new")
+        self.assertEqual(output.read_bytes(), b"new")
+        self.assertEqual(list(root.iterdir()), [output])
+
     def assert_preserved_when_replace_fails(
         self, output: Path, operation, *, previous: str | None = None
     ) -> None:

@@ -2531,6 +2531,9 @@ def _default_output(export_dir: Path, manifest: dict) -> Path:
     # A manifest can contain a drive-qualified leaf even after taking the
     # stem. Keep the generated name a single relative component on both OSes.
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(". ")
+    # Reserve space for the separator and digest within a 255-byte component.
+    # The digest still identifies the full, untruncated source.
+    stem = stem.encode("utf-8")[:255 - 13].decode("utf-8", errors="ignore")
     name = f"{stem or 'replay'}-{_source_key(export_dir, manifest)[:12]}"
     return Path(__file__).resolve().parent.parent / "out" / "valplay_bundle" / name
 
@@ -2602,7 +2605,7 @@ def _publish_bundle(staging: Path, output_dir: Path, source_key: str) -> None:
     parent = output_dir.parent.resolve()
     require_descendant(staging, parent)
     require_descendant(output_dir, parent)
-    backup = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.backup.", dir=parent))
+    backup = Path(tempfile.mkdtemp(prefix=".bundle.backup.", dir=parent))
     # mkdtemp reserves a collision-free name; os.replace requires it absent.
     backup.rmdir()
     moved_old = False
@@ -2648,7 +2651,7 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     parent = output_dir.parent.resolve()
     require_descendant(output_dir, parent)
-    staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=parent))
+    staging = Path(tempfile.mkdtemp(prefix=".bundle.", dir=parent))
     try:
         result = _convert_into(export_dir, staging, manifest, source_key, verbose=verbose)
         _publish_bundle(staging, output_dir, source_key)
