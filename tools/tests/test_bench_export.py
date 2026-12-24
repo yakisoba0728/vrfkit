@@ -77,11 +77,14 @@ class MainTests(TempDirTestCase):
         path.write_bytes(b"replay")
         return path
 
+    def cli(self, replay: Path, extra, encoding=None):
+        return run_cli(bench.main, "--exe", self.exe, "--replay", replay, "--baseline", self.baseline,
+                       "--repeats", "1", *extra, prog="bench_export.py", merged=True,
+                       encoding=encoding)[:2]
+
     def run_bench(self, replay: Path, extra=(), seconds=1.0, encoding=None) -> tuple[int, str]:
         with mock.patch.object(bench, "time_export", return_value=[seconds]):
-            return run_cli(bench.main, "--exe", self.exe, "--replay", replay, "--baseline", self.baseline,
-                           "--repeats", "1", *extra, prog="bench_export.py", merged=True,
-                           encoding=encoding)[:2]
+            return self.cli(replay, extra, encoding)
 
     def read(self) -> dict:
         return json.loads(self.baseline.read_text(encoding="utf-8"))
@@ -134,15 +137,25 @@ class MainTests(TempDirTestCase):
                 self.assertEqual(got, code, output)
 
     def test_a_missing_replay_or_slot_skips_unless_the_corpus_is_required(self):
-        self.baseline.write_text(json.dumps({"export": 1.0, "replay": "m.vrf"}),
-                                 encoding="utf-8")
-        for replay in (self.root / "absent.vrf", self.replay("other.vrf")):
+        stored = json.dumps({"export": 1.0, "replay": "m.vrf"})
+        for replay, extra, present, reason in (
+                (self.root / "absent.vrf", (), True, "no replay at"),
+                (self.replay("other.vrf"), (), True, "has no export timing"),
+                (self.replay("m.vrf"), ("--checkpoints",), True, "has no export_checkpoints timing"),
+                (self.replay("m.vrf"), (), False, "has no export timing")):
+            if present:
+                self.baseline.write_text(stored, encoding="utf-8")
+            else:
+                self.baseline.unlink(missing_ok=True)
             for required, code, text in (("", 0, "SKIP:"), ("1", 2, "REQUIRED INPUT MISSING")):
-                with self.subTest(replay=replay.name, required=required), \
-                        mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": required}):
-                    got, output = self.run_bench(replay)
+                with self.subTest(replay=replay.name, extra=extra, baseline=present, required=required), \
+                        mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": required}), \
+                        mock.patch.object(bench, "time_export", return_value=[1.0]) as timed:
+                    got, output = self.cli(replay, extra)
                     self.assertEqual(got, code, output)
                     self.assertIn(text, output)
+                    self.assertIn(reason, output)
+                    timed.assert_not_called()
 
     def test_a_missing_binary_or_no_samples_is_a_usage_error_not_a_skip(self):
         """A typo'd --exe must not read as a benchmark that passed, nor zero

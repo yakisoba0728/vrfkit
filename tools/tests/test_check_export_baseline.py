@@ -994,6 +994,19 @@ class MainTests(TempDirTestCase):
                 (root / "baseline.json").write_text(json.dumps(stored), encoding="utf-8")
                 self.assert_refused(root, *extra, corpus_dir=str(root))
 
+    def test_an_absent_baseline_fails_before_measuring_once_input_is_present(self):
+        root = self.tmp()
+        (root / "match.vrf").write_bytes(b"replay")
+        for extra in ((), ("--require-input",)):
+            with self.subTest(extra=extra):
+                got, output, measured = self.run_main(
+                    root, "--replay", "match.vrf", *extra, corpus_dir=str(root))
+                self.assertEqual(got, 2, output)
+                self.assertIn("no baseline at", output)
+                self.assertIn("--update", output)
+                measured.assert_not_called()
+                self.assertFalse((root / "baseline.json").exists())
+
     def test_export_process_failure_is_reported_without_touching_the_baseline(self):
         root = self.tmp()
         exe = root / "vrfkit"

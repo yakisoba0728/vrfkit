@@ -130,8 +130,12 @@ def main() -> int:
         return sc.missing_input("no corpus named (pass --corpus or store one in the baseline)"
                                 if corpus is None else f"corpus not present ({corpus})",
                                 args.require_input)
-    if not args.update and sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
-        return 2
+    if not args.update:
+        # With no reference, preserve the empty-corpus skip without running any oracles.
+        if not stored and not args.baseline.is_file() and not find_replays(corpus, recursive=True):
+            return sc.missing_input(f"no .vrf under {corpus}", args.require_input)
+        if sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
+            return 2
     current = measure(args.exe, corpus, args.jobs)
     if not current["per_file"]:
         return sc.missing_input(f"no .vrf under {corpus}", args.require_input)

@@ -494,10 +494,17 @@ def field_changed(stored: dict, current: dict, key: str) -> bool:
     return isinstance(want, dict) and any(type(want[k]) is not type(got[k]) for k in want)
 
 
+def _no_baseline(path: Path) -> None:
+    console(f"no baseline at {path} -- run with --update", file=sys.stderr)
+
+
 def missing_sections(path: Path, stored: dict, sections) -> bool:
     """Report an incomplete comparison baseline after checking input availability."""
+    if not stored and not path.is_file():
+        _no_baseline(path)
+        return True
     missing = [key for key in sections if key not in stored]
-    if not missing or (not stored and not path.is_file()):
+    if not missing:
         return False
     console(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
     return True
@@ -566,7 +573,7 @@ def pin_or_diff(baseline: Path, stored: dict, current: dict, update: bool,
         console(f"wrote {baseline}")
         return 0
     if not stored:
-        console(f"no baseline at {baseline} -- run with --update", file=sys.stderr)
+        _no_baseline(baseline)
         return 2
     problems = diff(stored, current)
     if problems:

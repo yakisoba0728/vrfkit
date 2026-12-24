@@ -114,6 +114,10 @@ def main() -> int:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     same_replay = stored.get("replay") == args.replay.name
+    if not args.update and (not same_replay or key not in stored):
+        return sc.missing_input(
+            f"{args.baseline.name} has no {key} timing for {args.replay.name} (it times "
+            f"{stored.get('replay')!r}); record one with --update", False)
     if args.update and args.checkpoints and not (same_replay and "export" in stored):
         # check_baseline_schemas rejects a bench.json without `export`.
         console(f"record the export slot for {args.replay.name} first (--update without "
@@ -121,7 +125,7 @@ def main() -> int:
         return 2
     try:
         # Reject an unusable baseline before spending time on an export.
-        if not args.update and same_replay and key in stored:
+        if not args.update:
             positive_finite(stored[key], "baseline")
         samples = time_export(args.exe, args.replay, args.repeats, args.checkpoints)
         if len(samples) != args.repeats:
@@ -142,11 +146,6 @@ def main() -> int:
         atomic_write_json(args.baseline, dict(sorted(data.items())), indent=2, ensure_ascii=True)
         console(f"wrote {args.baseline}")
         return 0
-    if not same_replay or key not in stored:
-        return sc.missing_input(
-            f"{args.baseline.name} has no {key} timing for {args.replay.name} (it times "
-            f"{stored.get('replay')!r}); record one with --update", False)
-
     verdict, ratio = compare(seconds, stored[key], args.tolerance)
     print(f"  baseline {stored[key]:.3f}s, ratio {ratio:.2f}x -> {verdict}")
     if verdict == "ok":

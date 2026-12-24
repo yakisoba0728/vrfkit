@@ -281,7 +281,7 @@ class NoCorpusNamedTests(unittest.TestCase):
 
 class MalformedBaselineTests(TempDirTestCase):
     def run_main(self, baseline: Path, *extra: str):
-        with mock.patch.object(guard, "measure") as measured:
+        with mock.patch.object(guard, "measure", return_value=measurement({"a.vrf": CLEAN_ENTRY})) as measured:
             code, output, _ = run_cli(
                 guard.main, "--baseline", baseline, "--exe", sys.executable,
                 *extra, prog="check_corpus_baseline.py", merged=True)
@@ -333,4 +333,28 @@ class MalformedBaselineTests(TempDirTestCase):
                 self.assertEqual(code, 2, output)
                 self.assertIn("FAILED:", output)
                 self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_an_absent_baseline_fails_before_measuring_once_input_is_present(self):
+        root = self.tmp()
+        corpus = root / "corpus"
+        corpus.mkdir()
+        (corpus / "a.vrf").touch()
+        baseline = root / "baseline.json"
+        for extra in ((), ("--require-input",)):
+            with self.subTest(extra=extra):
+                got, output, measured = self.run_main(baseline, "--corpus", str(corpus), *extra)
+                self.assertEqual(got, 2, output)
+                self.assertIn("no baseline at", output)
+                self.assertIn("--update", output)
+                measured.assert_not_called()
+                self.assertFalse(baseline.exists())
+
+    def test_an_empty_corpus_without_a_baseline_still_uses_the_skip_policy(self):
+        root = self.tmp()
+        with mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):
+            for extra, expected in (((), 0), (("--require-input",), 2)):
+                code, output, measured = self.run_main(root / "absent.json", "--corpus", str(root), *extra)
+                self.assertEqual(code, expected, output)
+                self.assertIn("no .vrf under", output)
                 measured.assert_not_called()
