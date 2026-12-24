@@ -1,4 +1,5 @@
 import json
+import math
 from unittest import mock
 
 import pyarrow as pa
@@ -136,6 +137,17 @@ class LevelTests(TempDirTestCase):
         code, _, out = self.run_tool([(100, 1, 10, IRIS, spawn)], [(100, 1, 10, IRIS, valid)])
         self.assertEqual(code, 1, out)
         self.assertIn("1 of 1 rows have no typed value", out)
+
+    def test_spawn_joins_require_three_finite_coordinates(self):
+        for bad in (None, math.inf, -math.inf, math.nan):
+            with self.subTest(bad=bad):
+                spawns = [(bad, 1000, 0), (1000, bad, 0), (1000, 0, bad), (1000, 0, 0)]
+                code, table, out = self.run_tool(
+                    [(100, i, 10*i, UNTYPED, p) for i, p in enumerate(spawns, 1)],
+                    [(100, i, 10*i, UNTYPED, movement((1000, 0, 0))) for i in range(1, 5)])
+                self.assertEqual(code, 0, out)
+                self.assertEqual(table[UNTYPED][1:9], ["4", "0", "1 (1)", "0", "0",
+                                                      "1.0000/1.0000/1.0000", "0.0000", "? (0)"], out)
 
     def test_an_unscaled_row_does_not_vote(self):
         """Whole units at any level: joined, it would read SEEKER as whole."""

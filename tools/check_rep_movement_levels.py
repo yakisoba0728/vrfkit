@@ -107,7 +107,8 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
                                    pc.is_valid(actors["spawn_x"])))
     spawns = {(c, g, t): (cls, (x, y, z)) for t, c, g, cls, x, y, z in zip(
         *(actors[n].to_pylist() for n in ACTOR_COLUMNS if n != "event"))
-        if math.hypot(x, y, z) >= MIN_SPAWN}
+        if all(v is not None and math.isfinite(v) for v in (x, y, z))
+        and math.hypot(x, y, z) >= MIN_SPAWN}
     fields = read_parquet(export / "fields.parquet", columns=FIELD_COLUMNS,
                            filters=[("field_name", "==", FIELD)])
     last = {}
