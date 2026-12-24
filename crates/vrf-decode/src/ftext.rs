@@ -21,8 +21,7 @@ pub enum FTextTree {
     AsNumber {
         flags: u32,
         /// The source double's bits: exact and comparable (`f64` is not
-        /// `Eq`). Always finite -- a non-finite value is refused while
-        /// decoding, because JSON has no spelling for it.
+        /// `Eq`). Decoding rejects non-finite numbers.
         source_bits: u64,
         /// `FNumberFormattingOptions`, when the text carries its own.
         format: Option<FTextNumberFormat>,
@@ -143,7 +142,9 @@ impl FTextTree {
         }
     }
 
-    /// JSON for additive `value_str`; it retains flags, history and wire values.
+    /// JSON for additive `value_str`. It retains flags, history and wire values.
+    /// A caller-built tree with a non-finite source renders that number as
+    /// `null`. Such values are refused during wire decoding.
     #[must_use]
     pub fn to_json(&self) -> String {
         let mut s = String::new();
@@ -199,12 +200,17 @@ impl FTextTree {
                 format,
                 culture,
             } => {
-                // `{}`: shortest round-trip spelling, never exponent form.
                 write!(
                     s,
-                    r#"{{"flags":{flags},"history":4,"kind":"as_number","source":{{"tag":3,"double":{}}},"format":"#,
-                    f64::from_bits(*source_bits)
+                    r#"{{"flags":{flags},"history":4,"kind":"as_number","source":{{"tag":3,"double":"#
                 )?;
+                let source = f64::from_bits(*source_bits);
+                if source.is_finite() {
+                    write!(s, "{source}")?;
+                } else {
+                    s.push_str("null");
+                }
+                s.push_str(r#"},"format":"#);
                 match format {
                     Some(f) => write!(
                         s,
@@ -571,6 +577,22 @@ mod tests {
             decode_ftext_tree(&long, 384),
             Err(FTextTreeError::TrailingBits { remaining: 8 })
         ));
+    }
+
+    #[test]
+    fn caller_built_non_finite_numbers_still_render_as_json() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let tree = FTextTree::AsNumber {
+                flags: 0,
+                source_bits: value.to_bits(),
+                format: None,
+                culture: String::new(),
+            };
+            assert_eq!(
+                tree.to_json(),
+                r#"{"flags":0,"history":4,"kind":"as_number","source":{"tag":3,"double":null},"format":null,"culture":""}"#
+            );
+        }
     }
 
     #[test]
