@@ -294,3 +294,23 @@ class RecordTests(FileTest):
                          guard.load_rust_records(ours))
         self.assertEqual(guard.load_cs_records(reference)[0][0],
                          (1000, 576, 576, 10, "MulticastNotifyKilledEnemy"))
+
+    def test_missing_parameters_are_rejected_even_on_a_table_with_no_matches(self):
+        path = self.dir / "fields.parquet"
+        pq.write_table(pa.table({"field_name": ["Other"]}), path)
+        with self.assertRaises(KeyError):
+            guard.load_rust_records(path)
+
+    def test_dictionary_columns_match_plain_strings_across_row_groups(self):
+        rows = [COMMON[1], COMMON[1], COMMON[0], listed()]
+        dictionary = write_ours(self.dir / "dictionary.parquet", rows)
+        expected = guard.load_rust_records(dictionary)
+        with pq.ParquetFile(dictionary) as reader:
+            data = reader.read(use_threads=False)
+        for name in ("field_name", "value_str"):
+            data = data.set_column(data.schema.get_field_index(name), name,
+                                   data[name].cast(pa.string()))
+        plain = self.dir / "plain.parquet"
+        pq.write_table(data, plain, row_group_size=1)
+        self.assertEqual(guard.load_rust_records(plain), expected)
+        self.assertEqual(len(expected), 4)

@@ -7,6 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 import support  # puts tools/ on sys.path
 
 import compare_combat_report as guard
@@ -126,3 +129,38 @@ class DeclaredLayoutTests(support.TempDirTestCase):
         regional = "Rounds[].Reports[].Interactions[].DealtInteractions[].Regions[]."
         self.assertEqual(ours[regional + "Hits"], {3: 1})
         self.assertEqual(ours[regional + "Damage"], {120.0: 1})
+
+    def test_incomplete_columns_do_not_pass_as_an_empty_comparison(self):
+        path = self.tmp() / "fields.parquet"
+        pq.write_table(pa.table({"field_name": ["Other"], "group_path": ["Other"]}), path)
+        with self.assertRaises((KeyError, pa.ArrowInvalid)):
+            guard.load_ours(path)
+
+    def test_dictionary_columns_match_plain_strings(self):
+        from test_to_valplay_bundle import write_export
+
+        group = "/Game/Test.CombatReportComponent_C"
+        prefix = "Rounds[0].Reports[0].Interactions[0]."
+        fields = [
+            {"group_path": group, "field_name": prefix + "DamageDealt", "handle": 18,
+             "value_i64": 35},
+            {"group_path": group, "field_name": prefix + "DidKill", "handle": 22,
+             "value_bool": True},
+            {"group_path": group, "field_name": None, "handle": 18, "value_i64": 99},
+            {"group_path": None, "field_name": prefix + "DamageDealt", "handle": 18,
+             "value_i64": 99},
+            {"group_path": "Other", "field_name": prefix + "DamageDealt", "handle": 18,
+             "value_i64": 99},
+        ]
+        export = write_export(self.tmp() / "export", fields)
+        path = export / "fields.parquet"
+        expected = guard.load_ours(path)
+        with pq.ParquetFile(path) as reader:
+            data = reader.read(use_threads=False)
+        for name in ("group_path", "field_name", "value_str"):
+            data = data.set_column(data.schema.get_field_index(name), name,
+                                   data[name].dictionary_encode())
+        pq.write_table(data, path, row_group_size=2)
+        self.assertEqual(guard.load_ours(path), expected)
+        self.assertEqual(expected["Rounds[].Reports[].Interactions[].DamageDealt"], {35: 1})
+        self.assertEqual(expected["Rounds[].Reports[].Interactions[].DidKill"], {1: 1})

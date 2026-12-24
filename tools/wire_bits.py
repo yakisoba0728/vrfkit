@@ -504,7 +504,7 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False):
+                  as_tuple=False, require_columns=False):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -519,9 +519,15 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     table with one column dictionary. Smaller `batch_size` limits the live
     projected columns for wide rows. `as_tuple` yields each row as a tuple in
     the requested column order. A missing column on a selected batch is an
-    error in this mode because it would shift every following value."""
+    error in this mode because it would shift every following value.
+    Set `require_columns` to check the projection even for an empty result.
+    Other readers may deliberately request optional fields for old exports."""
     ordinal = 0
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        if require_columns and columns is not None:
+            missing = set(columns).difference(source.schema_arrow.names)
+            if missing:
+                raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names

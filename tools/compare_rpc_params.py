@@ -38,12 +38,12 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_combat_report import (  # noqa: E402
     REFERENCE_DIR, missing_input, parse_args, verdict)
 from to_valplay_bundle import REGIONAL_DAMAGE_MAP as REGIONAL_DAMAGE_NAMES  # noqa: E402
+from wire_bits import iter_selected, text_mask  # noqa: E402
 
 #: The export's rpc_received lines for `RPCS_TO_CHECK` (the whole events.ndjson
 #: works too); its manifest.json must stay beside it, for the replay's SHA-256.
@@ -206,25 +206,24 @@ def load_rust_records(path):
     columns = ["packet_id", "channel_index", "actor_net_guid", "object_net_guid",
                "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
     vtypes = {func: dict(params) for func, params in RPCS_TO_CHECK.items()}
-    wanted = [f"{func}.{param}" for func, params in vtypes.items() for param in params]
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        t = source.read(columns=columns)
-    # Only the compared parameter rows, in file order, become Python objects.
-    names = t.column("field_name").cast(pa.string())
-    t = t.filter(pc.fill_null(pc.is_in(names, value_set=pa.array(wanted)), False))
-    cols = {name: t.column(name).to_pylist() for name in columns}
+    wanted = pa.array([f"{func}.{param}" for func, params in vtypes.items() for param in params])
 
+    def mask(batch):
+        return text_mask(batch, "field_name", lambda names: pc.is_in(names, value_set=wanted))
+
+    # Only the compared parameter rows, in file order, become Python objects.
     records = []
     current_key, current = None, None
-    for i, field_name in enumerate(cols["field_name"]):
+    for _ordinal, row in iter_selected(path, columns, mask, require_columns=True):
+        field_name = row["field_name"]
         func, param = field_name.split(".", 1)
         vtype = vtypes[func][param]
-        key = record_key(cols["packet_id"][i], cols["actor_net_guid"][i],
-                         cols["object_net_guid"][i], cols["channel_index"][i], func)
+        key = record_key(row["packet_id"], row["actor_net_guid"],
+                         row["object_net_guid"], row["channel_index"], func)
         if key != current_key or param in current:
             current_key, current = key, {}
             records.append((key, current))
-        current[param] = norm(cols[RUST_VALUE_COLUMN[vtype]][i], vtype)
+        current[param] = norm(row[RUST_VALUE_COLUMN[vtype]], vtype)
     return records
 
 

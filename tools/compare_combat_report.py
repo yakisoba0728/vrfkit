@@ -27,9 +27,8 @@ import os
 import sys
 from pathlib import Path
 
-import pyarrow as pa
 import pyarrow.compute as pc
-from wire_bits import read_parquet
+from wire_bits import iter_selected, text_mask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from to_valplay_bundle import (  # noqa: E402
@@ -123,20 +122,22 @@ def load_ours(parquet=DEFAULT_OURS):
     declared_names = _combat_report_declared_names(manifest)
     columns = ["group_path", "field_name", "handle",
                "value_i64", "value_f64", "value_bool", "value_str"]
-    t = read_parquet(parquet, columns=columns)
+
+    def mask(batch):
+        group = text_mask(batch, "group_path",
+                          lambda values: pc.match_substring(values, "CombatReportComponent"))
+        name = text_mask(batch, "field_name",
+                         lambda values: pc.starts_with(values, "Rounds"))
+        return pc.and_(group, name)
+
     # Only the CombatReport Rounds rows become Python objects (of ~1.3M).
-    keep = pc.and_(
-        pc.match_substring(t.column("group_path").cast(pa.string()), "CombatReportComponent"),
-        pc.starts_with(t.column("field_name").cast(pa.string()), "Rounds"))
-    t = t.filter(pc.fill_null(keep, False))
-    cols = {n: t.column(n).to_pylist() for n in columns}
     ours = collections.defaultdict(collections.Counter)
-    for i, (g, n) in enumerate(zip(cols["group_path"], cols["field_name"])):
-        s = shape(_combat_report_leaf_name(g, n, cols["handle"][i], declared_names))
+    for _ordinal, (g, n, handle, *values) in iter_selected(
+            parquet, columns, mask, as_tuple=True, require_columns=True):
+        s = shape(_combat_report_leaf_name(g, n, handle, declared_names))
         if s not in INTERESTING:
             continue
-        for c in ("value_i64", "value_f64", "value_bool", "value_str"):
-            v = cols[c][i]
+        for v in values:
             if v is not None:
                 ours[s][norm(v)] += 1
                 break
