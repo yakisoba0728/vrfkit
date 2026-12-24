@@ -41,7 +41,7 @@ SCHEMA = pa.schema(
 def row(
     *,
     packet: int,
-    group: str,
+    group: str | None,
     handle: int,
     name: str | None,
     bits: int,
@@ -67,12 +67,16 @@ def row(
 
 
 class AnalyzeExportTests(TempDirTestCase):
-    def _write_export(self, root: Path, rows: list[dict]) -> None:
+    def _write_export(self, root: Path, rows: list[dict], *, schema=SCHEMA, dictionary=False) -> None:
         (root / "manifest.json").write_text(
             json.dumps({"replay_build": "++Ares-Core+release-13.04"}),
             encoding="utf-8",
         )
-        pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), root / "fields.parquet")
+        table = pa.Table.from_pylist(rows, schema=schema)
+        if dictionary:
+            for name in ("group_path", "field_name", "value_str", "value_i64", "handle", "bit_count"):
+                table = table.set_column(schema.get_field_index(name), name, table[name].dictionary_encode())
+        pq.write_table(table, root / "fields.parquet")
 
     def test_counts_only_unnamed_replicated_properties(self):
         rows = [
@@ -110,6 +114,66 @@ class AnalyzeExportTests(TempDirTestCase):
         self.assertEqual(recurrence.rows, 2)
         self.assertEqual(recurrence.rows_by_build, Counter({"13.04": 2}))
         self.assertTrue(recurrence.payload_varied)
+
+    def test_dictionary_columns_and_multiple_batches_keep_nulls_and_totals(self):
+        group, rpc = "/private/group", "/private/Rpc_ClassNetCache"
+        rows = [
+            row(packet=1, group=group, handle=1, name="Named", bits=8,
+                raw=b"\x00", value_i64=5),
+            row(packet=2, group=group, handle=2**32 - 1, name=None, bits=3,
+                raw=b"\x00"),
+            row(packet=3, group=group, handle=2, name=None, bits=8, raw=b"\x05"),
+            row(packet=4, group=rpc, handle=3, name=None, bits=8, raw=b"\xff"),
+            row(packet=5, group=group, handle=3, name=None, bits=9, raw=b"\x01"),
+            row(packet=6, group=group, handle=4, name=None, bits=8, raw=None),
+        ]
+        rows[1]["compatible_checksum"] = 77
+        root = self.tmp()
+        self._write_export(root, rows, dictionary=True)
+
+        batches = []
+        original = pq.ParquetFile.iter_batches
+
+        def small_batches(self, *args, **kwargs):
+            kwargs["batch_size"] = 2
+            for batch in original(self, *args, **kwargs):
+                batches.append(batch.num_rows)
+                yield batch
+
+        inventory = raw_inventory.Inventory()
+        with mock.patch.object(pq.ParquetFile, "iter_batches", small_batches):
+            build = raw_inventory.analyze_export(root, inventory, replay_ordinal=1)
+
+        self.assertEqual(batches, [2, 2, 2])
+        self.assertEqual(inventory.field_rows[build], 6)
+        self.assertEqual(inventory.property_rows[build], 5)
+        self.assertEqual(inventory.property_raw_only_rows[build], 3)
+        self.assertEqual(inventory.named_raw_only_rows[build], 0)
+        self.assertEqual(inventory.unnamed_rows[build], 4)
+        self.assertEqual(inventory.unnamed_typed_rows[build], 0)
+        self.assertEqual(inventory.unnamed_without_raw_rows[build], 1)
+        self.assertEqual(inventory.unnamed_raw_rows[build], 3)
+        self.assertEqual(inventory.unnamed_wrong_length_rows[build], 1)
+        self.assertEqual(inventory.unnamed_zero_rows[build], 1)
+        self.assertEqual(inventory.unnamed_byte_aligned_rows[build], 1)
+        self.assertEqual(inventory.unnamed_checksum_rows[build], 1)
+        self.assertEqual(inventory.unnamed_sentinel_handle_rows[build], 1)
+        self.assertEqual(inventory.unnamed_widths[build], Counter({3: 1, 8: 1, 9: 1}))
+        self.assertEqual(inventory.integrity_failures, 2)
+        self.assertEqual(len(inventory.signatures), 3)
+        self.assertEqual(len(inventory.block_shapes), 3)
+
+    def test_null_group_path_is_rejected_before_counting(self):
+        rows = [row(packet=1, group=None, handle=1, name=None, bits=8, raw=b"\x00")]
+        schema = SCHEMA.set(SCHEMA.get_field_index("group_path"), pa.field("group_path", pa.string()))
+        for dictionary in (False, True):
+            with self.subTest(dictionary=dictionary):
+                root = self.tmp()
+                self._write_export(root, rows, schema=schema, dictionary=dictionary)
+                inventory = raw_inventory.Inventory()
+                with self.assertRaisesRegex(ValueError, "null group_path"):
+                    raw_inventory.analyze_export(root, inventory, 1)
+                self.assertEqual(inventory.field_rows["13.04"], 0)
 
     def test_missing_raw_bits_is_a_visible_integrity_failure(self):
         rows = [
