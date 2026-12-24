@@ -378,8 +378,9 @@ def quotes_number(text: str, number: str) -> bool:
 
 # Match the whole candidate before checking comma placement. A build range
 # such as "12.01--12.05 handles ..." makes no claim about a table size.
-INTEGER_CLAIM = r"(?<![\w.,/+-])(\d[\d,]*)"
-MEASURED_CLAIM = r"(?<![\w.,+-])([+-]?\d(?:[\d,.]*\d)?)"
+# Allow Markdown emphasis around the claim while excluding identifier suffixes.
+INTEGER_CLAIM = r"(?<![\w.,/+-])_*([+-]?\d[\d,]*)"
+MEASURED_CLAIM = r"(?<![\w.,+-])_*([+-]?\d(?:[\d,.]*\d)?)"
 
 
 def count_digits(raw: str) -> str | None:
@@ -389,12 +390,18 @@ def count_digits(raw: str) -> str | None:
     return None
 
 
+def measured_digits(raw: str) -> str | None:
+    """Measured figures compare numerically, including zero-padded counters."""
+    digits = count_digits(raw)
+    return None if digits is None else digits.lstrip("0") or "0"
+
+
 #: How prose states the two table sizes, narrow enough that a match is always
 #: that claim; every match must be live, so a stale figure cannot hide beside a
 #: correct one.
 TABLE_CLAIM_RE = (
-    ("overlay table", 0, re.compile(INTEGER_CLAIM + r"\s+entries\b")),
-    ("handle table", 1, re.compile(INTEGER_CLAIM + r"\s+handles\b")),
+    ("overlay table", 0, re.compile(INTEGER_CLAIM + r"\s+entries_*\b")),
+    ("handle table", 1, re.compile(INTEGER_CLAIM + r"\s+handles_*\b")),
 )
 
 
@@ -448,7 +455,7 @@ def check_source_table_size() -> list[str]:
 #: How the docs state a suite size, narrow enough that a match is always a
 #: claim about one of the two suites; the suite may sit between the number and
 #: the noun ("807 Rust tests").
-TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)\b")
+TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)_*\b")
 
 
 def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int, str, str]]:
@@ -544,7 +551,7 @@ MEASURED_RE = {
                   re.compile(r"ADDITIONS"), 2),
     "golden": (re.compile(MEASURED_CLAIM + r" mechanically extracted golden vectors"), None, 0),
     # "N builds" is generic, so only on a line naming the semantic guard.
-    "metrics_builds": (re.compile(MEASURED_CLAIM + r" builds\b"),
+    "metrics_builds": (re.compile(MEASURED_CLAIM + r" builds_*\b"),
                        re.compile(r"check_metrics_baseline"), 0),
 }
 
@@ -828,7 +835,7 @@ def check_baseline_figures(
                 )
                 continue
             for match in matches:
-                if tuple(map(count_digits, match.groups())) != tuple(map(str, expected)):
+                if tuple(map(measured_digits, match.groups())) != tuple(map(str, expected)):
                     line = text.count("\n", 0, match.start()) + 1
                     problems.append(
                         f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
@@ -912,7 +919,7 @@ def stale_overlay_counters(docs: dict[str, str],
                 if f"{label}:" not in line:
                     continue
                 for quoted in pattern.findall(line):
-                    if count_digits(quoted) != str(counters[key]):
+                    if measured_digits(quoted) != str(counters[key]):
                         problems.append(
                             f"{name}:{i}: says {label} {quoted}, but "
                             f"counters.{key} is {counters[key]:,}")
@@ -991,7 +998,7 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
                     if not any(context.search(ln) for ln in scope):
                         continue
                 for quoted in claims:
-                    if count_digits(quoted) != str(live[what]):
+                    if measured_digits(quoted) != str(live[what]):
                         problems.append(
                             f"{name}:{i}: says {quoted} {what}, but it is "
                             f"{live[what]}")

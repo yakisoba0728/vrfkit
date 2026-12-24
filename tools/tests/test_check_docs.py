@@ -556,6 +556,12 @@ class TestCountTests(unittest.TestCase):
                   for _count, suite in guard.TEST_COUNT_RE.findall(line)]
         self.assertIn("Rust", claims)
 
+    def test_emphasis_and_signs_do_not_hide_suite_counts(self):
+        text = ("_355 passing_\n-387 passing\n+120 passing\n"
+                "foo_355 passing\n0.355 passing\n355-356 passing")
+        self.assertEqual(guard.stale_test_counts(text, self.LIVE),
+                         [(1, "355"), (2, "-387"), (3, "+120")])
+
 
 class PlatformTestCountTests(unittest.TestCase):
     DOCS = {
@@ -633,6 +639,14 @@ class TableSizeClaimTests(unittest.TestCase):
     def test_punctuation_before_word_handles_is_not_a_size_claim(self):
         docs = {"USAGE.md": "identifiers, handles, checksums, and payloads"}
         self.assertEqual(guard.stale_table_size_claims(docs, self.LENGTHS), [])
+
+    def test_emphasis_and_signs_do_not_hide_table_sizes(self):
+        text = ("_1,185 entries_\n-1,255 entries\n+84 handles\n"
+                "foo_12 entries\n12-13 handles\n12.01--12.05 handles")
+        problems = guard.stale_table_size_claims({"a.md": text}, self.LENGTHS)
+        self.assertEqual(len(problems), 3, problems)
+        for quoted, problem in zip(("1,185", "-1,255", "+84"), problems, strict=True):
+            self.assertIn(quoted, problem)
 
 
 class MeasurementFailureTests(unittest.TestCase):
@@ -730,6 +744,12 @@ class MeasuredCountTests(unittest.TestCase):
             {"x.md": "(1,234 corrections).\n12 builds"},
             {"corrections": 1234, "metrics_builds": 7}), [])
 
+    def test_emphasis_padding_and_embedded_identifiers(self):
+        text = "_85 corrections_\nfoo_85 corrections\n0012 corrections"
+        problems = guard.stale_measured_counts({"x.md": text}, {"corrections": 12})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("x.md:1", problems[0])
+
 
 class GeneratedInventoryTests(unittest.TestCase):
     def test_a_missing_checksum_table_is_reported(self):
@@ -781,6 +801,14 @@ class BaselineFigureTests(unittest.TestCase):
             {"README.md": "| `fields.parquet` | 1,,2 | 34 |"}, {"fields.parquet": (12, 34)})
         self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
 
+    def test_leading_zeros_are_the_same_measured_figures(self):
+        self.assertTrue(guard.check_baseline_figures(
+            {"USAGE.md": "| `fields.parquet` | 0012.5 | 34 |"},
+            {"fields.parquet": (12, 34)}))
+        self.assertEqual(guard.check_baseline_figures(
+            {"USAGE.md": "| `fields.parquet` | 0012 | 0034 |"},
+            {"fields.parquet": (12, 34)}), [])
+
 
 class OverlayCounterTests(unittest.TestCase):
     COUNTERS = {**dict.fromkeys(guard.OVERLAY_COUNTER_KEYS.values(), 12), "overlay_rows_offered": 12}
@@ -793,6 +821,10 @@ class OverlayCounterTests(unittest.TestCase):
                 self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
         self.assertEqual(guard.stale_overlay_counters(
             {"README.md": "Decoded OK: 12\nTyped: 100.0%\nTyped: ."}, self.COUNTERS), [])
+
+    def test_leading_zeros_are_the_same_counter(self):
+        self.assertEqual(guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 0012"}, self.COUNTERS), [])
 
 
 class ReleaseVersionTests(unittest.TestCase):
