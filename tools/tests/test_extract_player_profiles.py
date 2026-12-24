@@ -100,6 +100,79 @@ class PlayerStateTests(ProfileFixture):
         document = self.build([], game_specific=[json.dumps({"playerLoadouts": [LOADOUT, stranger]})])
         self.assertEqual(document["counts"]["loadouts of players not in the manifest"], 1)
 
+    def test_malformed_nested_loadout_shapes_count_the_entry_and_apply_nothing(self):
+        for loadout in (
+                [1], [], {"items": ["I1"]}, {"items": []}, {"sprays": ["S1"]},
+                {"sprays": {"spraySelections": {"S1": 1}}}, {"expressions": ["E1"]},
+                {"expressions": {"aESSelections": {"E1": 1}}}, {"expressions": {"aESSelections": ["E1"]}},
+                {"items": {"I1": []}}, {"items": {"I1": {"sockets": ["SK"]}}},
+                {"items": {"I1": {"sockets": {"SK": []}}}},
+                {"items": {"I1": {"sockets": {"SK": {"item": ["SKI"]}}}}}):
+            with self.subTest(loadout=loadout):
+                bad = {"subject": "subject-b", "loadout": loadout}
+                document = self.build([], game_specific=[json.dumps({"playerLoadouts": [LOADOUT, bad]})])
+                counts = document["counts"]
+                self.assertEqual((counts["game_specific_data entries that did not parse"],
+                                  counts["loadouts"]), (1, 0))
+                self.assertEqual([p["loadout"] for p in document["players"]], [None, None])
+
+    def test_wrong_player_loadouts_shapes_count_the_entry_not_a_loadout(self):
+        for value in ({"subject": "subject-a"}, "subject-a", 5):
+            with self.subTest(value=value):
+                document = self.build([], game_specific=[
+                    json.dumps({"playerLoadouts": value}), json.dumps({"playerLoadouts": [LOADOUT]})])
+                counts = document["counts"]
+                self.assertEqual((counts["game_specific_data entries that did not parse"],
+                                  counts["loadouts"]), (1, 1))
+                self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
+    def test_duplicate_nonfinite_and_deep_json_entries_are_counted_and_skipped(self):
+        loadout = json.dumps(LOADOUT)
+        bad_entries = {
+            "duplicate key": '{"playerLoadouts": [%s], "playerLoadouts": []}' % loadout,
+            "nested duplicate key": '{"playerLoadouts": [{"subject": "subject-a", '
+                                    '"loadout": {"items": {}, "items": []}}]}',
+            "NaN": '{"playerLoadouts": [{"subject": "subject-a", '
+                   '"loadout": {"dynamicOptions": NaN}}]}',
+            "Infinity": '{"playerLoadouts": [{"subject": "subject-a", '
+                        '"loadout": {"dynamicOptions": Infinity}}]}',
+            "overflow": '{"playerLoadouts": [{"subject": "subject-a", '
+                        '"loadout": {"dynamicOptions": 1e309}}]}',
+            "deep": "[" * 5000 + "]" * 5000,
+        }
+        for name, bad in bad_entries.items():
+            with self.subTest(name):
+                document = self.build([], game_specific=[bad, json.dumps({"playerLoadouts": [LOADOUT]})])
+                counts = document["counts"]
+                self.assertEqual((counts["game_specific_data entries that did not parse"],
+                                  counts["loadouts"]), (1, 1))
+                self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
+    def test_non_loadout_metadata_and_duplicate_subjects_keep_their_semantics(self):
+        second = json.loads(json.dumps(LOADOUT))
+        second["characterId"] = "char-2"
+        document = self.build([], game_specific=[
+            json.dumps({"serializedVersion": 1}),
+            json.dumps({"subject": "subject-a"}),
+            json.dumps({"playerLoadouts": []}),
+            json.dumps({"playerLoadouts": None}),
+            json.dumps({"playerLoadouts": [LOADOUT]}),
+            json.dumps({"playerLoadouts": [second]}),
+        ])
+        counts = document["counts"]
+        self.assertEqual((counts["game_specific_data entries"],
+                          counts["game_specific_data entries that did not parse"],
+                          counts["loadouts"]), (6, 0, 2))
+        self.assertEqual(self.player(document, "subject-a")["loadout"]["character_id"], "char-2")
+
+    def test_loadouts_without_a_subject_are_counted_without_failing_the_entry(self):
+        document = self.build([], game_specific=[json.dumps({"playerLoadouts": [
+            "not an object", {"loadout": {}}, LOADOUT]})])
+        counts = document["counts"]
+        self.assertEqual((counts["game_specific_data entries that did not parse"],
+                          counts["loadouts"], counts["loadouts without a subject"]), (0, 3, 2))
+        self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
     def test_tier_crosshair_ultimate_and_ping_come_from_the_player_state(self):
         rows = [row(10, 2, A["ps"], PS, "CompetitiveTier", value_i64=8),
                 row(10, 2, A["ps"], PS, "Opacity", value_f64=0.75),

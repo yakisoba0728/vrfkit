@@ -32,7 +32,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
 from wire_bits import iter_selected, load_net_guids, read_parquet, text
 
@@ -75,41 +75,57 @@ COUNT_KEYS = (
 )
 
 
+def _section(parent, key, kind=dict):
+    """Missing or null sections are optional. A different shape is malformed."""
+    if not isinstance(parent, dict):
+        raise ValueError("expected a loadout object")
+    value = parent.get(key)
+    if value is None:
+        return kind()
+    if not isinstance(value, kind):
+        raise ValueError(f"unexpected shape for {key}")
+    return value
+
+
 def _loadout(entry: dict) -> dict:
-    loadout = entry.get("loadout") or {}
-    expressions = (loadout.get("expressions") or {}).get("aESSelections") or []
+    loadout = _section(entry, "loadout")
+    expressions = _section(_section(loadout, "expressions"), "aESSelections", list)
+    if not all(isinstance(expression, dict) for expression in expressions):
+        raise ValueError("expected expression objects")
     items = []
-    for key, item in sorted((loadout.get("items") or {}).items()):
-        sockets = [{"socket_id": socket_key, "item_id": (socket.get("item") or {}).get("iD"),
-                    "item_type_id": (socket.get("item") or {}).get("typeId")}
-                   for socket_key, socket in sorted((item.get("sockets") or {}).items())]
+    for key, item in sorted(_section(loadout, "items").items()):
+        sockets = []
+        for socket_key, socket in sorted(_section(item, "sockets").items()):
+            slot = _section(socket, "item")
+            sockets.append({"socket_id": socket_key, "item_id": slot.get("iD"),
+                            "item_type_id": slot.get("typeId")})
         items.append({"id": item.get("iD", key), "type_id": item.get("typeId"), "sockets": sockets})
     return {"subject": entry.get("subject"), "character_id": entry.get("characterId"),
-            "spray_selections": list((loadout.get("sprays") or {}).get("spraySelections") or []),
+            "spray_selections": _section(_section(loadout, "sprays"), "spraySelections", list),
             "expressions": [{"asset_id": e.get("assetId"), "type_id": e.get("typeId")}
                             for e in expressions],
             "items": items, "dynamic_options": loadout.get("dynamicOptions")}
 
 
 def read_loadouts(manifest: dict, counts: Counter) -> dict:
-    """{subject: loadout} from every game_specific_data entry that has playerLoadouts."""
+    """Apply loadouts only after the entire game_specific_data entry has parsed."""
     loadouts = {}
     for raw in manifest.get("game_specific_data") or ():
         counts["game_specific_data entries"] += 1
         try:
-            entry = json.loads(raw) if isinstance(raw, str) else raw
-        except json.JSONDecodeError:
+            entry = strict_json_loads(raw) if isinstance(raw, str) else raw
+            players = _section(entry, "playerLoadouts", list)
+            parsed = []
+            for player in players:
+                subject = player.get("subject") if isinstance(player, dict) else None
+                if isinstance(subject, str) and subject:
+                    parsed.append((subject, _loadout(player)))
+        except (ValueError, RecursionError):
             counts["game_specific_data entries that did not parse"] += 1
             continue
-        if not isinstance(entry, dict):
-            counts["game_specific_data entries that did not parse"] += 1
-            continue
-        for player in entry.get("playerLoadouts", ()):
-            counts["loadouts"] += 1
-            if not isinstance(player, dict) or not player.get("subject"):
-                counts["loadouts without a subject"] += 1
-                continue
-            loadouts[player["subject"]] = _loadout(player)
+        counts["loadouts"] += len(players)
+        counts["loadouts without a subject"] += len(players) - len(parsed)
+        loadouts.update(parsed)
     return loadouts
 
 
