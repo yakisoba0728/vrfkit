@@ -169,10 +169,31 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> l
     return errors
 
 
+def _guid_table(path, columns):
+    """Read the GUID join columns and reject incompatible types before sorting."""
+    table = read_parquet(path, columns=list(columns))
+    for field in table.schema:
+        kind = field.type
+        if pa.types.is_null(kind):
+            continue  # Missing values are counted on the individual records.
+        if field.name in ("path", "literal_path"):
+            if pa.types.is_dictionary(kind):
+                kind = kind.value_type
+            valid = pa.types.is_string(kind) or pa.types.is_large_string(kind)
+        elif field.name == "path_is_string":
+            valid = pa.types.is_boolean(kind)
+        else:
+            valid = pa.types.is_integer(kind)
+        if not valid:
+            raise ValueError(f"{field.name} has unexpected Parquet type {field.type}")
+    return table.to_pydict()
+
+
 #: The columns `checkpoint_guid_crosscheck` reads from each table.
 GUID_ENTRY_COLUMNS = ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
                       "path_is_string", "literal_path", "name_index")
 MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
+
 
 #: Every count `checkpoint_guid_crosscheck` returns, in print order, zeros
 #: included. Per kind, joined = path_equal + indexed_case_alias (indexed
@@ -253,10 +274,8 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
     """
     counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
     try:
-        entries = read_parquet(out_dir / "checkpoint_guid_entries.parquet",
-                                columns=list(GUID_ENTRY_COLUMNS)).to_pydict()
-        main = read_parquet(out_dir / "net_guids.parquet",
-                             columns=list(MAIN_GUID_COLUMNS)).to_pydict()
+        entries = _guid_table(out_dir / "checkpoint_guid_entries.parquet", GUID_ENTRY_COLUMNS)
+        main = _guid_table(out_dir / "net_guids.parquet", MAIN_GUID_COLUMNS)
     except (OSError, ValueError, pa.ArrowException) as exc:
         return counts, [f"checkpoint GUID cross-check cannot read its tables: {exc}"]
 
@@ -445,7 +464,7 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     try:
         parquet = parquet_shape(
             out_dir, PARQUET_FILES + (CHECKPOINT_PARQUET_FILES if checkpoints else ()), sha=True)
-    except OSError as exc:
+    except (OSError, pa.ArrowException) as exc:
         raise SystemExit(f"export wrote no readable Parquet file: {exc}")
     errors, guid_counts = export_errors(out_dir, counters, checkpoints)
     if checkpoints:

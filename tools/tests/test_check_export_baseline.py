@@ -179,6 +179,18 @@ class CrossCheckTests(TempDirTestCase):
             "checkpoint_guid_entries": 1}}}), encoding="utf-8")
         self.assertIn("expected 0", " ".join(guard.checkpoint_manifest_errors(out)))
 
+    def test_measure_reports_corrupt_parquet_bytes_instead_of_raising(self):
+        root = self.tmp()
+        out = root / "out"
+        out.mkdir()
+        for name in guard.PARQUET_FILES:
+            pq.write_table(pa.table({"value": [1]}), out / f"{name}.parquet")
+        (out / "partials.parquet").write_bytes(b"PAR1")
+        with patch.object(guard.sc.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with self.assertRaisesRegex(SystemExit, "no readable Parquet file"):
+                guard.measure(Path("fake.exe"), root / "sample.vrf", out)
+
     def test_checkpoint_manifest_rejects_missing_and_mismatched_path_evidence(self):
         temp = self.tmp()
         manifest = temp / "manifest.json"
@@ -473,6 +485,41 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         counts, errors = guard.checkpoint_guid_crosscheck(out)
         self.assertIn("cannot read", " ".join(errors))
         self.assertEqual(set(counts.values()), {0})
+
+    def test_corrupt_and_wrongly_typed_tables_are_reported_not_raised(self):
+        out = self.tmp()
+        for name in ("checkpoint_guid_entries", "net_guids"):
+            with self.subTest(corrupt=name):
+                write_guid_tables(out, encode_guid_entries())
+                (out / f"{name}.parquet").write_bytes(b"PAR1")
+                counts, errors = guard.checkpoint_guid_crosscheck(out)
+                self.assertIn("cannot read", " ".join(errors))
+                self.assertEqual(set(counts.values()), {0})
+        for table, column, to_type in (
+                ("checkpoint_guid_entries", "ordinal", pa.string()),
+                ("net_guids", "net_guid", pa.list_(pa.uint32()))):
+            with self.subTest(table=table, column=column):
+                write_guid_tables(out, encode_guid_entries())
+                source = read_parquet(out / f"{table}.parquet")
+                values = source[column].to_pylist()
+                values = ([[value] for value in values] if pa.types.is_list(to_type)
+                          else [str(value) for value in values])
+                source = source.set_column(source.schema.get_field_index(column),
+                                           column, pa.array(values, type=to_type))
+                pq.write_table(source, out / f"{table}.parquet")
+                counts, errors = guard.checkpoint_guid_crosscheck(out)
+                self.assertIn("cannot read", " ".join(errors))
+                self.assertEqual(set(counts.values()), {0})
+
+    def test_null_required_entry_fields_are_malformed_not_raised(self):
+        for column in ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
+                       "path_is_string", "literal_path", "name_index"):
+            with self.subTest(column=column):
+                rows = encode_guid_entries()
+                rows[1 if column == "name_index" else 0][column] = None
+                counts, errors = self.crosscheck(rows)
+                self.assertEqual(counts["malformed_entries"], 1)
+                self.assertIn("not a complete raw record", " ".join(errors))
 
     def test_every_count_is_printed_including_zeros(self):
         counts, _ = self.crosscheck(encode_guid_entries())
