@@ -265,8 +265,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     times = events.column("time1").to_pylist()
     words = events.column("word0").to_pylist()
     ultimates = [t for g, t in zip(groups, times) if g == "characterUltimateUsed"]
-    switch_words = [w for g, w in zip(groups, words) if g == "switchTeams"]
-    counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switch_words)
+    switches = [t for g, t in zip(groups, times) if g == "switchTeams"]
+    counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switches)
     round_started = [("round_number", t, w) for g, t, w in zip(groups, times, words)
                      if g == "roundStarted"]
     spike_events = [(SPIKE_COLUMNS[g], t, t) for g, t in zip(groups, times)
@@ -274,6 +274,11 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     for items in (round_started, spike_events, observed):
         for what, t, value in items:
             index = bisect.bisect_right(opens, t) - 1
+            # A recording can begin at phase 3 with no preceding reset.
+            # The corresponding event clock can precede the field by 1 ms.
+            if (index < 0 and what == "round_number" and rounds
+                    and rounds[0]["reset_ms"] is None and rounds[0]["start_ms"] == t + 1):
+                index = 0
             if index < 0:
                 counts[f"{what} before the first round"] += 1
             else:
@@ -329,7 +334,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     if rounds and rounds[-1]["start_ms"] is None:  # the last side switch resets into no round
         rounds.pop()
         counts["unstarted final round (dropped)"] += 1
-    switch_rounds = set(switch_words)
+    # Only roundStarted declares a round number in word0. Place a switch
+    # by its event time, like the other round observations.
+    switch_rounds = per_round(switches)
     for ordinal, r in enumerate(rounds):
         r["round_ordinal"] = ordinal
         _finish_plant(r, counts, problems)
@@ -350,7 +357,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if guid is not None:
             r["ceremony"] = ceremonies.get(guid)
             counts["ceremony GUIDs without a class"] += r["ceremony"] is None
-        if r["side_switch_ms"] is not None and r["round_number"] in switch_rounds:
+        if r["side_switch_ms"] is not None and switch_rounds[ordinal]:
             counts["switchTeams events on a side-switch round"] += 1
         entry = by_number.pop(r["round_number"], None) if r["round_number"] is not None else None
         if entry is None:

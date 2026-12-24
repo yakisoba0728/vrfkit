@@ -228,6 +228,30 @@ class ExtractRoundsTests(TempDirTestCase):
         self.assertEqual([(r["reset_ms"], r["round_number"], r["plant_ms"]) for r in rows],
                          [(None, 0, 1200), (2000, 1, None)])
 
+    def test_a_round_without_a_reset_takes_a_round_start_one_ms_before_its_start(self):
+        fields = [(1010, rounds.SET_PHASE, 3, None), (1010, "ClientRoundStart", None, None),
+                  (1100, rounds.SET_PHASE, 4, None), (1100, "ClientBuyPhaseEnd", None, None),
+                  (1500, rounds.SET_PHASE, 5, None), *phase_rows(2000)]
+        events = [("roundStarted", 1009, 0), ("roundStarted", 2010, 1)]
+        rows, counts, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["round_number"], r["start_ms"]) for r in rows],
+                         [(0, 1010), (1, 2010)])
+        self.assertEqual((counts["round_number before the first round"],
+                          counts["max |roundStarted - start_ms| ms"]), (0, 1))
+
+    def test_switch_teams_word0_is_not_a_round_number(self):
+        fields = [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
+                  (1600, "Multicast Side Switch Event", None, None), *phase_rows(2000)]
+        for word0 in (0, None):
+            with self.subTest(word0=word0):
+                rows, counts, problems = rounds.build(self.write(
+                    fields, [("roundStarted", 1010, 5), ("roundStarted", 2010, 6),
+                             ("switchTeams", 1600, word0)]))
+                self.assertEqual(problems, [])
+                self.assertEqual([r["round_number"] for r in rows], [5, 6])
+                self.assertEqual(counts["switchTeams events on a side-switch round"], 1)
+
     def test_a_missing_phase_stays_null_and_a_side_switch_joins_the_round_before(self):
         def fields(rpc_ms):
             return [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
