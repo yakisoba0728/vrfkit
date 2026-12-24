@@ -38,7 +38,7 @@ import pyarrow.parquet as pq
 
 import summary_counters as sc
 from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file, strict_json_loads
-from wire_bits import read_parquet
+from wire_bits import column_rows, read_parquet, require_projection
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = sc.DEFAULT_EXE
@@ -169,10 +169,10 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> l
     return errors
 
 
-def _guid_table(path, columns):
-    """Read the GUID join columns and reject incompatible types before sorting."""
-    table = read_parquet(path, columns=list(columns))
-    for field in table.schema:
+def _check_guid_schema(schema, columns):
+    """Validate the join columns even when the file has no rows."""
+    for name in columns:
+        field = schema.field(name)
         kind = field.type
         if pa.types.is_null(kind):
             continue  # Missing values are counted on the individual records.
@@ -186,13 +186,31 @@ def _guid_table(path, columns):
             valid = pa.types.is_integer(kind)
         if not valid:
             raise ValueError(f"{field.name} has unexpected Parquet type {field.type}")
-    return table.to_pydict()
 
 
 #: The columns `checkpoint_guid_crosscheck` reads from each table.
 GUID_ENTRY_COLUMNS = ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
                       "path_is_string", "literal_path", "name_index")
 MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
+
+
+def _main_guids(path):
+    rows, duplicates = {}, 0
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_projection(source, MAIN_GUID_COLUMNS)
+        _check_guid_schema(source.schema_arrow, MAIN_GUID_COLUMNS)
+        for batch in source.iter_batches(columns=list(MAIN_GUID_COLUMNS), use_threads=False):
+            for guid, name, outer in column_rows(batch):
+                if guid in rows:
+                    duplicates += 1
+                rows[guid] = (name, outer)
+    return rows, duplicates
+
+
+def _entry_rows(entries):
+    # Keep the sorted table in Arrow across the validation and comparison passes.
+    for batch in entries.to_batches(max_chunksize=65536):
+        yield from column_rows(batch)
 
 
 #: Every count `checkpoint_guid_crosscheck` returns, in print order, zeros
@@ -272,32 +290,29 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
     duplicate main GUIDs, malformed rows or ordinal gaps, and when no
     indexed entry joined at all.
     """
-    counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
     try:
-        entries = _guid_table(out_dir / "checkpoint_guid_entries.parquet", GUID_ENTRY_COLUMNS)
-        main = _guid_table(out_dir / "net_guids.parquet", MAIN_GUID_COLUMNS)
-    except (OSError, ValueError, pa.ArrowException) as exc:
+        entries = read_parquet(out_dir / "checkpoint_guid_entries.parquet",
+                               columns=list(GUID_ENTRY_COLUMNS))
+        _check_guid_schema(entries.schema, GUID_ENTRY_COLUMNS)
+        entries = entries.sort_by([("checkpoint_index", "ascending"), ("ordinal", "ascending")])
+        main_rows, duplicates = _main_guids(out_dir / "net_guids.parquet")
+        return _compare_guids(entries, main_rows, duplicates)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
         return counts, [f"checkpoint GUID cross-check cannot read its tables: {exc}"]
 
-    main_rows: dict[int, tuple] = {}
-    for guid, path, outer in zip(main["net_guid"], main["path"], main["outer_net_guid"]):
-        if guid in main_rows:
-            counts["main_duplicate_guids"] += 1
-        main_rows[guid] = (path, outer)
 
-    rows = list(zip(*(entries[name] for name in GUID_ENTRY_COLUMNS)))
-    well_formed = []
-    for row in rows:
+def _compare_guids(entries, main_rows, duplicates):
+    counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
+    counts["main_duplicate_guids"] = duplicates
+    previous = None
+    for row in _entry_rows(entries):
         checkpoint, ordinal, guid, outer, is_literal, literal, index = row
         if (None in (checkpoint, ordinal, guid, outer, is_literal)
                 or (is_literal and (literal is None or index is not None))
                 or (not is_literal and (index is None or literal is not None))):
             counts["malformed_entries"] += 1
-        else:
-            well_formed.append(row)
-    well_formed.sort(key=lambda row: (row[0], row[1]))
-    previous = None
-    for checkpoint, ordinal, *_ in well_formed:
+            continue
         expected = previous[1] + 1 if previous and previous[0] == checkpoint else 0
         if ordinal != expected:
             counts["ordinal_errors"] += 1
@@ -318,7 +333,7 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
 
     literals: list[tuple[str, int, int]] = []
     current = None
-    for row in well_formed:
+    for row in _entry_rows(entries):
         checkpoint, _, guid, outer, is_literal, literal, index = row
         if checkpoint != current:
             current, literals = checkpoint, []

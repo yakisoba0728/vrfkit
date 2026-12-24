@@ -326,17 +326,19 @@ def encode_guid_entries(rule="zero_based", declarations=DECLARATIONS):
     return rows
 
 
-def write_guid_tables(out, entries, main=MAIN_GUIDS, duplicate=None):
+def write_guid_tables(out, entries, main=MAIN_GUIDS, duplicate=None, *, extra=(), group_size=None):
     """Write the two tables the cross-check joins; `net_guids.path` is
     dictionary-encoded, as the exporter writes it."""
     pq.write_table(pa.Table.from_pylist(entries, schema=GUID_ENTRY_SCHEMA),
-                   out / "checkpoint_guid_entries.parquet")
-    guids = sorted(main) + ([duplicate] if duplicate is not None else [])
+                   out / "checkpoint_guid_entries.parquet", row_group_size=group_size)
+    keys = sorted(main) + ([duplicate] if duplicate is not None else [])
+    rows = [(g, *main[g]) for g in keys]
+    rows.extend(extra)
     pq.write_table(pa.table({
-        "net_guid": pa.array(guids, pa.uint32()),
-        "path": pa.array([main[g][0] for g in guids]).dictionary_encode(),
-        "outer_net_guid": pa.array([main[g][1] for g in guids], pa.uint32()),
-    }), out / "net_guids.parquet")
+        "net_guid": pa.array([r[0] for r in rows], pa.uint32()),
+        "path": pa.array([r[1] for r in rows], pa.string()).dictionary_encode(),
+        "outer_net_guid": pa.array([r[2] for r in rows], pa.uint32()),
+    }), out / "net_guids.parquet", row_group_size=group_size)
 
 
 class CheckpointGuidCrossCheckTests(TempDirTestCase):
@@ -382,6 +384,27 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         counts, errors = self.crosscheck(list(reversed(rows)))
         self.assertEqual(errors, [])
         self.assertEqual((counts["indexed_path_equal"], counts["literal_path_equal"]), (5, 7))
+
+    def test_shuffled_row_groups_preserve_order_duplicates_and_null_main_keys(self):
+        out = self.tmp()
+        rows = encode_guid_entries()
+        rows.append(dict(rows[6], ordinal=7))
+        shuffled = rows[1::2] + rows[::2]
+        write_guid_tables(out, shuffled, group_size=3,
+                          extra=[(9, "/Game/Other.Other_C", 7), (None, None, None)])
+        counts, errors = guard.checkpoint_guid_crosscheck(out)
+        expected = dict.fromkeys(guard.GUID_CROSSCHECK_KEYS, 0)
+        expected.update(indexed_joined=5, indexed_path_equal=4, indexed_path_differs=1,
+                        indexed_outer_equal=5, literal_joined=8, literal_path_equal=8,
+                        literal_outer_equal=8, literal_unjoined=1, main_duplicate_guids=1)
+        self.assertEqual(counts, expected)
+        self.assertEqual(errors, [
+            "checkpoint GUID cross-check: 1 indexed entries resolve to a path the main "
+            "stream does not declare for that GUID (first: checkpoint_index 0 ordinal 4 "
+            "net_guid 9: checkpoint '/Game/A.A_C', main '/Game/Other.Other_C')",
+            "checkpoint GUID cross-check: 1 net_guids.parquet rows repeat a net_guid, "
+            "so the join is ambiguous",
+        ])
 
     def assert_rejected(self, counts, errors, **expected):
         self.assertTrue(errors, counts)
@@ -485,6 +508,20 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                 counts, errors = self.crosscheck(rows)
                 self.assert_rejected(counts, errors, **{key: 1}, indexed_joined=0)
                 self.assertIn("not a complete raw record", " ".join(errors))
+
+    def test_bad_utf8_in_an_entry_is_reported_without_partial_counts(self):
+        out = self.tmp()
+        write_guid_tables(out, encode_guid_entries(), duplicate=9)
+        path = out / "checkpoint_guid_entries.parquet"
+        table = read_parquet(path)
+        paths = table["literal_path"].to_pylist()
+        paths[-1] = b"\xff"
+        bad = pa.array(paths, pa.binary()).view(pa.string())
+        pq.write_table(table.set_column(table.schema.get_field_index("literal_path"),
+                                        "literal_path", bad), path)
+        counts, errors = guard.checkpoint_guid_crosscheck(out)
+        self.assertIn("cannot read", " ".join(errors))
+        self.assertFalse(any(counts.values()))
 
     def test_a_missing_table_or_column_is_reported_not_raised(self):
         out = self.tmp()
