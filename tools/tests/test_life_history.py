@@ -46,6 +46,9 @@ class LifeHistory(unittest.TestCase):
         self.assertEqual(h.compare(300, 40, 305, 19, 2)["reset_count"], 1)
         self.assertTrue(h.compare(80, 62, 410, 25, 2)["inventory_agrees"])
         self.assertFalse(h.compare(80, 62, 410, 25, 3)["reset_agrees"])
+        absent = h.compare(80, 62, 410, 25, None)
+        self.assertIsNone(absent["inventory_agrees"])
+        self.assertIsNone(absent["reset_agrees"])
 
     def test_scope_failure_and_independent_snapshot_comparison(self):
         h = history()

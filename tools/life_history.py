@@ -33,8 +33,8 @@ def _evidence(value, count, preceding, write):
     inv = write and write["value"]
     return dict(reset_count=count, preceding_reset=preceding,
                 inventory_value=inv, inventory_row=ROW(write) if write else None,
-                reset_agrees=count == value if count is not None else None,
-                inventory_agrees=inv == value if inv is not None else None)
+                reset_agrees=count == value if count is not None and value is not None else None,
+                inventory_agrees=inv == value if inv is not None and value is not None else None)
 
 
 class Index:
