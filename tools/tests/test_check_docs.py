@@ -7,7 +7,7 @@ import re
 import sys
 import textwrap
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from subprocess import CompletedProcess, TimeoutExpired
 
 from support import TempDirTestCase, run_cli
@@ -880,17 +880,17 @@ class DocCoverageTests(unittest.TestCase):
 
 
 class CheckCountTests(unittest.TestCase):
-    """The printed `N checks` is the number of results main() combines, read
+    """The printed `N checks` is the number of results check_docs() combines, read
     from its source: the elements of the `checks` list plus each
     `checks.append` (the suite measurement)."""
 
     def checks_in_main(self) -> tuple[int, int]:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(guard.main)))
+        tree = ast.parse(textwrap.dedent(inspect.getsource(guard.check_docs)))
         listed = [node.value for node in ast.walk(tree)
                   if isinstance(node, ast.Assign)
                   and [getattr(t, "id", None) for t in node.targets] == ["checks"]
                   and isinstance(node.value, ast.List)]
-        self.assertEqual(len(listed), 1, "main() must combine its checks in one "
+        self.assertEqual(len(listed), 1, "check_docs() must combine its checks in one "
                          "`checks` list, or its printed count is not derived from them")
         appended = sum(1 for node in ast.walk(tree)
                        if isinstance(node, ast.Call)
@@ -913,6 +913,78 @@ class CheckCountTests(unittest.TestCase):
         self.assertEqual(self.printed_count("--fast"), listed)
         self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed)
         self.assertEqual(self.printed_count(), listed + appended)
+
+
+class CliInputTests(TempDirTestCase):
+    """Input and console failures are reported CLI errors, never tracebacks."""
+
+    def run_fast(self, encoding=None, **patches):
+        with patch.object(guard, "anchor_problems", return_value=[]), patch.multiple(guard, **patches):
+            return run_cli(guard.main, "--fast", prog="check_docs.py", encoding=encoding)
+
+    def assert_cli(self, code, err, expected, substring):
+        self.assertEqual(code, expected, err)
+        self.assertIn(substring, err)
+        self.assertNotIn("Traceback", err)
+
+    def test_missing_or_malformed_required_inputs_exit_2(self):
+        root = self.tmp()
+
+        def baseline(data, metrics=b'{"replays": {}}'):
+            folder = self.tmp()
+            (folder / "metrics_builds.json").write_bytes(metrics)
+            (folder / "export_02d4d478.json").write_bytes(data)
+            checkpoint = guard.EXPORT_BASELINE.with_name("checkpoint_02d4d478.json")
+            (folder / checkpoint.name).write_bytes(checkpoint.read_bytes())
+            return {"EXPORT_BASELINE": folder / "export_02d4d478.json"}
+
+        version = guard.workspace_version
+        (root / "Cargo.toml").write_bytes(b"[bad")
+        (root / "build_verification.json").write_bytes(b"{bad")
+        cases = [
+            ("README.md", {"README": root / "README.md"}),
+            ("Cargo.toml", {"workspace_version": lambda: version(root)}),
+            ("export_02d4d478.json", baseline(b"\xff")),
+            ("export_02d4d478.json", baseline(b'{"parquet": {}}')),
+            ("export_02d4d478.json", baseline(b'{"counters": {"x": true}}')),
+            ("export_02d4d478.json", baseline(b'{"counters": {"x": 1e999}}')),
+            ("export_02d4d478.json", baseline(b'{"counters": {}, "counters": {}}')),
+            ("metrics_builds.json", baseline(b"{}", metrics=b"{bad")),
+            ("metrics_builds.json", baseline(b"{}", metrics=b"[]")),
+            ("build_verification.json", {"BUILD_AUDIT": root / "build_verification.json"}),
+        ]
+        for name, patches in cases:
+            with self.subTest(name=name):
+                code, _, err = self.run_fast(**patches)
+                self.assert_cli(code, err, 2, name)
+
+    def test_invalid_utf8_doc_is_reported_as_mojibake(self):
+        bad = self.tmp() / "bad.md"
+        bad.write_bytes(b"ok\n\xff\n")
+        doc = Mock(wraps=bad, suffix=bad.suffix, relative_to=lambda _: bad.relative_to(bad.parent))
+        code, _, err = self.run_fast(encoding="cp1252", link_checked_docs=lambda: [doc])
+        self.assert_cli(code, err, 1, "bad.md:2: contains '\\ufffd', likely a mis-decoded byte")
+
+    def test_restricted_console_escapes_unencodable_diagnostic(self):
+        code, _, err = self.run_fast(encoding="cp1252", check_mojibake=lambda _: [
+            "X.md:1: contains '\ufffd'"])
+        self.assert_cli(code, err, 1, "\\ufffd")
+
+    def test_nonnumeric_or_fractional_export_figures_are_invalid_inputs(self):
+        for field, value in (("rows", 1.5), ("bytes", False), ("rows", "2")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, guard.EXPORT_BASELINE.name):
+                document = json.loads(guard.EXPORT_BASELINE.read_bytes())
+                document["parquet"]["fields"][field] = value
+                guard.baseline_table_figures(document)
+
+    def test_missing_or_zero_offered_count_reports_a_partition_problem(self):
+        for offered in (None, 0):
+            with self.subTest(offered=offered):
+                counters = dict.fromkeys((*guard.OVERLAY_COUNTER_KEYS.values(), *guard.OVERLAY_PARTITION), 0)
+                if offered is not None:
+                    counters["overlay_rows_offered"] = offered
+                self.assertTrue(guard.overlay_partition_problems(counters))
+                self.assertEqual(guard.stale_overlay_counters({"x.md": "Typed: 1%"}, counters), [])
 
 
 if __name__ == "__main__":

@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import json
 import os
 import re
 import subprocess
@@ -58,7 +57,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
 
+from atomic_io import console, strict_json_loads
 from package_release import workspace_version
+from summary_counters import is_u64_count
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
@@ -90,7 +91,19 @@ SCRIPT_RE = re.compile(r"`?([a-z_][a-z0-9_]*\.py)`?")
 
 
 def read(path: Path) -> str:
-    return path.read_text(encoding="utf-8-sig")
+    # The mojibake check reports the affected Markdown line for each replacement.
+    errors = "replace" if path.suffix.lower() == ".md" else "strict"
+    return path.read_text(encoding="utf-8-sig", errors=errors)
+
+
+def read_object(path: Path) -> dict:
+    try:
+        value = strict_json_loads(read(path))
+    except ValueError as error:
+        raise ValueError(f"{path.name}: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"{path.name}: expected a JSON object")
+    return value
 
 
 def registry_versions(registry: str) -> list[str]:
@@ -744,17 +757,19 @@ def baseline_table_figures(export: dict | None = None) -> dict[str, tuple[int, i
     """Rows and bytes promised by the committed reference export baselines:
     the main tables from the export baseline (the docs quote the default
     main-only run), every `checkpoint_*` table from the checkpoint baseline."""
-    export = export or json.loads(read(EXPORT_BASELINE))
-    checkpoint = json.loads(read(EXPORT_BASELINE.with_name("checkpoint_02d4d478.json")))
-    figures = {
-        f"{name}.parquet": (int(values["rows"]), int(values["bytes"]))
-        for name, values in export["parquet"].items()
-    }
-    figures.update(
-        (f"{name}.parquet", (int(values["rows"]), int(values["bytes"])))
-        for name, values in checkpoint["parquet"].items()
-        if name.startswith("checkpoint_")
-    )
+    checkpoint = EXPORT_BASELINE.with_name("checkpoint_02d4d478.json")
+    figures = {}
+    for path, prefix in ((EXPORT_BASELINE, ""), (checkpoint, "checkpoint_")):
+        document = export if export is not None and not prefix else read_object(path)
+        tables = document.get("parquet")
+        if not isinstance(tables, dict) or not any(name.startswith(prefix) for name in tables):
+            raise ValueError(f"{path.name}: missing Parquet figures")
+        for name, values in tables.items():
+            if not name.startswith(prefix):
+                continue
+            if not isinstance(values, dict) or not all(is_u64_count(values.get(k)) for k in ("rows", "bytes")):
+                raise ValueError(f"{path.name}: invalid row or byte count for {name}")
+            figures[f"{name}.parquet"] = values["rows"], values["bytes"]
     return figures
 
 
@@ -833,6 +848,8 @@ def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
 
     total = sum(counters[k] for k in OVERLAY_PARTITION)
     offered = counters["overlay_rows_offered"]
+    if not offered:
+        problems.append("export_02d4d478.json: cannot check Typed with zero rows offered")
     if total != offered:
         problems.append(
             f"export_02d4d478.json: the five overlay buckets sum to {total:,} "
@@ -855,7 +872,7 @@ def stale_overlay_counters(docs: dict[str, str],
         for label, key in OVERLAY_COUNTER_KEYS.items()
         if key in counters
     ]
-    check_typed = "overlay_decoded_ok" in counters
+    check_typed = "overlay_decoded_ok" in counters and counters.get("overlay_rows_offered", 0) > 0
     for name, text in docs.items():
         for i, line in enumerate(text.splitlines(), 1):
             for label, key, pattern in label_patterns:
@@ -907,7 +924,7 @@ def measured_counts(problems: list[str] | None = None) -> dict[str, int]:
         REPO / "crates" / "vrf-transform" / "tests" / "data" / "golden_vectors.rs"))
     if golden:
         counts["golden"] = int(golden.group(1))
-    metrics = json.loads(read(EXPORT_BASELINE.with_name("metrics_builds.json")))
+    metrics = read_object(EXPORT_BASELINE.with_name("metrics_builds.json"))
     if isinstance(metrics.get("replays"), dict) and metrics["replays"]:
         counts["metrics_builds"] = len(metrics["replays"])
     if problems is not None:
@@ -1030,9 +1047,16 @@ def main() -> int:
     ap.add_argument("--check-mojibake", action="store_true",
                     help="accepted for compatibility; the mojibake check always runs")
     args = ap.parse_args()
+    try:
+        return check_docs(args.fast)
+    except (OSError, ValueError) as error:
+        console(f"FAILED: {error}", file=sys.stderr)
+        return 2
 
+
+def check_docs(fast: bool) -> int:
     if not USAGE.is_file():
-        print(f"missing: {USAGE}", file=sys.stderr)
+        console(f"missing: {USAGE}", file=sys.stderr)
         return 2
 
     readme, usage = read(README), read(USAGE)
@@ -1046,8 +1070,14 @@ def main() -> int:
 
     measurement_problems: list[str] = []
     live_counts = measured_counts(measurement_problems)
-    export_baseline = json.loads(read(EXPORT_BASELINE))
-    overlay_counters = {k: int(v) for k, v in export_baseline["counters"].items()}
+    export_baseline = read_object(EXPORT_BASELINE)
+    overlay_counters = export_baseline.get("counters")
+    if not isinstance(overlay_counters, dict) or not all(map(is_u64_count, overlay_counters.values())):
+        raise ValueError(f"{EXPORT_BASELINE.name}: invalid or missing counters")
+    try:
+        version = workspace_version()
+    except ValueError as error:
+        raise ValueError(f"Cargo.toml: {error}") from error
     anchors_checked: dict[str, list] = {}
 
     # One entry per check: the summary prints len(checks), never a literal.
@@ -1066,11 +1096,10 @@ def main() -> int:
         stale_overlay_counters(every, overlay_counters),
         check_overlay_counters_present(readme, overlay_counters),
         [p for path in link_checked_docs() for p in check_links(path, read(path))],
-        check_release_version({name: read(REPO / name) for name in RELEASE_DOCS},
-                              workspace_version()),
+        check_release_version({name: read(REPO / name) for name in RELEASE_DOCS}, version),
         check_build_verification(
             readme, usage, read(REPO / "crates/vrf-transform/src/lib.rs"),
-            json.loads(read(BUILD_AUDIT))),
+            read_object(BUILD_AUDIT)),
         check_transform_evidence(
             read(REPO / "docs/BUILD_VERIFICATION.md"),
             read(REPO / "crates/vrf-transform/src/lib.rs"),
@@ -1080,7 +1109,7 @@ def main() -> int:
                         for path in link_checked_docs()}),
     ]
 
-    if not args.fast:
+    if not fast:
         rust, tools_n, run_problems = measure_tests()
         platform = "Windows" if sys.platform == "win32" else "non-Windows"
         run_problems += unquoted_test_counts(
@@ -1109,7 +1138,7 @@ def main() -> int:
         print(f"\nFAILED: {len(problems)} stale or missing doc claim(s)",
               file=sys.stderr)
         for p in problems:
-            print(f"    {p}", file=sys.stderr)
+            console(f"    {p}", file=sys.stderr)
         return 1
 
     print("\nOK: the docs still describe this repo")
