@@ -254,10 +254,15 @@ def weapon_theme(raw, width):
     if length < 0:
         if payload[-2:] != b"\0\0":
             raise InputError("WeaponTheme lacks UTF-16 terminator")
-        return payload[:-2].decode("utf-16-le")
-    if payload[-1:] != b"\0":
-        raise InputError("WeaponTheme lacks byte terminator")
-    return payload[:-1].decode("utf-8")
+        encoding, payload = "utf-16-le", payload[:-2]
+    else:
+        if payload[-1:] != b"\0":
+            raise InputError("WeaponTheme lacks byte terminator")
+        encoding, payload = "utf-8", payload[:-1]
+    try:
+        return payload.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise InputError("WeaponTheme encoding") from exc
 
 
 def dictionary_column_to_pylist(column):

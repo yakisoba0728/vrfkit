@@ -355,6 +355,13 @@ class LeafDecoderTests(unittest.TestCase):
         self.assertEqual(wire.weapon_theme(*self.weapon("\uac00\ub098", utf16=True)), "\uac00\ub098")
         self.assertEqual(wire.weapon_theme(*self.weapon("")), "")
 
+    def test_weapon_theme_reports_bad_unicode_as_an_input_error(self):
+        # Invalid UTF-8 lead byte and an unpaired high surrogate.
+        for length, payload in ((2, b"\xff\0"), (-2, b"\0\xd8\0\0")):
+            window = BitWriter().write(1, 1).write(length & 0xFFFFFFFF, 32).raw(payload, 8 * len(payload))
+            with self.subTest(length=length), self.assertRaisesRegex(wire.InputError, "WeaponTheme encoding"):
+                wire.weapon_theme(*window.to_bytes())
+
     def test_weapon_theme_rejects_each_framing_difference(self):
         cases = {
             "leading bit": self.weapon("Prime", lead=0),
