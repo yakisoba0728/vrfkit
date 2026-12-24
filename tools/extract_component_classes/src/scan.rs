@@ -9,6 +9,7 @@
 //! unresolvable is `?`, never a guess.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 
 use crate::cityhash::{INDEX_MASK, hash_package_name};
 use crate::container::Container;
@@ -18,7 +19,7 @@ use crate::script::{
     is_null,
 };
 use crate::toc::CHUNK_EXPORT_BUNDLE_DATA;
-use crate::zen::{ExportEntry, PackageHeader, declared_header_size, parse_package_header};
+use crate::zen::{ExportEntry, PackageHeader, parse_package_header};
 
 pub const GEN_VARIABLE_SUFFIX: &str = "_GEN_VARIABLE";
 pub const CDO_PREFIX: &str = "Default__";
@@ -199,7 +200,7 @@ pub fn scan_header(
 
 pub fn scan_package(
     container: &Container,
-    ucas: &mut std::fs::File,
+    ucas: &mut (impl Read + Seek),
     job: &Job,
     script: &ScriptObjects,
 ) -> Result<PackageScan> {
@@ -213,20 +214,7 @@ pub fn scan_package(
             job.entry, id.chunk_type
         ));
     }
-    let chunk = toc.chunks[job.entry];
-    let block_size = u64::from(toc.block_size);
-    let first_block = block_size - chunk.offset % block_size;
-    let mut data = container.read_chunk(ucas, job.entry, first_block)?;
-    let header_size = u64::from(declared_header_size(&data)?);
-    if header_size > data.len() as u64 {
-        if header_size > chunk.length {
-            return fail(format!(
-                "header size {header_size} exceeds the {}-byte chunk",
-                chunk.length
-            ));
-        }
-        data = container.read_chunk(ucas, job.entry, header_size)?;
-    }
+    let data = container.read_package_header(ucas, job.entry)?;
     let pkg = parse_package_header(&data)?;
     let package_id_matches = hash_package_name(&pkg.name) == id.id;
     let file_stem_matches = job.file.as_ref().map(|f| {
@@ -348,9 +336,14 @@ fn native_ancestor(start: &ClassRef, script: &ScriptObjects, classes: &ClassTabl
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
     use super::*;
     use crate::script::parse_script_objects;
     use crate::script::tests::{script_from_paths, script_index};
+    use crate::toc::parse_toc;
+    use crate::toc::tests::{build_toc, one_chunk_toc};
     use crate::zen::tests::{PackageSpec, build_package};
 
     fn script() -> ScriptObjects {
@@ -664,5 +657,59 @@ mod tests {
             r.native_class,
             "/Script/ShooterGame.EquippableStateMachineComponent"
         );
+    }
+
+    #[test]
+    fn a_package_size_prefix_can_cross_a_block_boundary() {
+        // The blocks below are consecutive. Reject a second read of any
+        // block, including the one that supplied the summary.
+        struct Once(Cursor<Vec<u8>>);
+        impl Read for Once {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Once {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                assert_eq!(pos, std::io::SeekFrom::Start(self.0.position()));
+                self.0.seek(pos)
+            }
+        }
+
+        let pkg = character();
+        let script = script();
+        let id = hash_package_name("/Game/Characters/BP_Agent");
+        let job = Job {
+            container: 0,
+            entry: 0,
+            file: None,
+        };
+        // Each split of the first eight bytes, and two ordinary placements.
+        for offset in [0, 56, 57, 58, 59, 60, 61, 62, 63] {
+            let n = (offset + pkg.len()).div_ceil(64);
+            let mut bytes = vec![0xaa; n * 64];
+            bytes[offset..offset + pkg.len()].copy_from_slice(&pkg);
+            // A body block is declared but absent. Reading past the header
+            // would fail on that block.
+            let blocks: Vec<_> = (0..=n).map(|i| (i as u64 * 64, 64, 64, 0)).collect();
+            let mut spec = one_chunk_toc(
+                CHUNK_EXPORT_BUNDLE_DATA,
+                (offset as u64, pkg.len() as u64 + 64),
+                64,
+                vec![],
+                &blocks,
+            );
+            spec.chunks[0].0.id = id;
+            let container = Container {
+                name: "test".to_owned(),
+                ucas_path: PathBuf::new(),
+                toc: parse_toc(&build_toc(&spec)).unwrap(),
+            };
+            let got = scan_package(&container, &mut Once(Cursor::new(bytes)), &job, &script)
+                .unwrap_or_else(|e| panic!("offset {offset}: {e}"));
+            assert!(got.package_id_matches);
+            assert_eq!(got.candidates.len(), 3);
+            assert_eq!(got.classes.len(), 1);
+        }
     }
 }
