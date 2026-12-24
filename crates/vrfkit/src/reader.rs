@@ -589,7 +589,7 @@ fn read_main_stream(
         partial_rows: counts.partials,
         frame_skips: pass.frame_skips,
         non_finite_frame_times: pass.non_finite_frame_times,
-        network: pass.reader.stats().clone(),
+        network: pass.reader.into_stats(),
         decode_counters: stats.counters().into_iter().collect(),
         decode_error_count: stats.overlay.error_report.total_errors(),
         decode_errors: stats.overlay.error_report.top_n(32),

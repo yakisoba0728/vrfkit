@@ -156,7 +156,7 @@ impl DecodedCheckpoint<'_> {
             block_rows: self.rows.blocks,
             frame_skips: self.pass.frame_skips,
             non_finite_frame_times: self.pass.non_finite_frame_times,
-            network: self.pass.reader.stats().clone(),
+            network: self.pass.reader.into_stats(),
             decode_counters: stats.counters().into_iter().collect(),
             decode_error_count: stats.overlay.error_report.total_errors(),
             decode_errors: stats.overlay.error_report.top_n(32),
