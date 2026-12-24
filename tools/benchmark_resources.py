@@ -106,12 +106,9 @@ def fingerprint(directory: Path, log: Path, checkpoints: bool, input_size: int) 
     quality_check(manifest, checkpoints)
     wanted = [key for key in sc.WHERE if checkpoints or not key.startswith("cp_")]
     text = log.read_text(encoding="utf-8", errors="replace")
-    lines = {sc.WHERE[key][0] for key in wanted}
-    if any(len(list(line.pattern.finditer(text))) != 1 for line in lines):
-        raise ValueError("summary counter is missing or duplicated")
     counters = sc.read(text, wanted)
     if any(value is None for value in counters.values()):
-        raise ValueError("summary counter is missing")
+        raise ValueError("summary counter is missing, duplicated or out of range")
     if counters["overlay_rows_offered"] != sum(counters[key] for key in (
             "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
             "overlay_not_in_table", "overlay_no_field_name")):

@@ -321,6 +321,8 @@ SPEC = tuple(Line(fmt, tuple(keys.split()), readers, _pattern(fmt))
 #: key -> (its line, its placeholder index).
 WHERE = {key: (line, i) for line in SPEC for i, key in enumerate(line.keys)}
 assert len(WHERE) == sum(len(line.keys) for line in SPEC), "a key is on two lines"
+_BY_LABEL = {line.fmt.partition(":")[0]: line for line in SPEC}
+assert len(_BY_LABEL) == len(SPEC) and all(":" in line.fmt.partition("{")[0] for line in SPEC)
 
 
 def lines(reader: str, checkpoint: bool) -> tuple[Line, ...]:
@@ -385,14 +387,16 @@ def movement_contract_errors(counters: dict, prefix: str = "", *,
 def read(text: str, wanted) -> dict[str, int | None]:
     """`{key: int}` for each of `wanted`, None for missing or ambiguous counts."""
     found: dict[Line, re.Match[str] | None] = {}
+    # Dispatch by the literal label. Only the full anchored pattern can
+    # accept a count, and two valid lines make even identical counts ambiguous.
+    for head in re.finditer(r"(?m)^([^:\n]+):", text):
+        line = _BY_LABEL.get(" ".join(head[1].split()))
+        if line is not None and (match := line.pattern.match(text, head.start())):
+            found[line] = None if line in found else match
     out = {}
     for key in wanted:
         line, index = WHERE[key]
-        if line not in found:
-            matches = line.pattern.finditer(text)
-            first = next(matches, None)
-            found[line] = first if next(matches, None) is None else None
-        match = found[line]
+        match = found.get(line)
         value = int(match.group(index + 1)) if match else None
         out[key] = value if value is not None and value <= U64_MAX else None
     return out

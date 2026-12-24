@@ -119,6 +119,28 @@ class BaselineInputs(unittest.TestCase):
 
 
 class SpecTests(unittest.TestCase):
+    def test_optional_whitespace_indentation_and_crlf_for_every_format(self):
+        for line in sc.SPEC:
+            values = dict.fromkeys(line.keys, 1)
+            rendered = sc.render(line, values)
+            for text in (rendered, rendered + "\r\n", "\t" + rendered.replace(" ", "\t") + " \t\r",
+                         " \t " + rendered.replace(" ", "  ") + " \t\r\n"):
+                with self.subTest(line=line.fmt, text=text):
+                    self.assertEqual(sc.read(text, line.keys), values)
+
+    def test_read_accepts_a_one_shot_wanted_iterable(self):
+        self.assertEqual(sc.read("Chunks: 4\nPackets: 9\n", (k for k in ("chunks", "packets"))),
+                         {"chunks": 4, "packets": 9})
+
+    def test_unrecognized_continuation_and_quoted_or_prefixed_labels_are_ignored(self):
+        wanted = ("chunks", "packets")
+        for text in ("Chunks 4\n", "Other: 4\n", "'Chunks': 4\n",
+                     "note: Chunks: 4\n", "Chunks: 4 trailing\n", "continued text\n"):
+            with self.subTest(text=text):
+                self.assertEqual(sc.read(text, wanted), dict.fromkeys(wanted))
+        self.assertEqual(sc.read("error: Chunks: 0\ncontinued text\nChunks: 4\n", wanted),
+                         {"chunks": 4, "packets": None})
+
     def test_counters_must_be_unambiguous_whole_line_u64_values(self):
         for text in ("Chunks:\n4", "Chunks: 4\nChunks: 7", "Chunks: 4\r\nChunks: 4",
                      "Chunks: " + str(2**64), "Chunks: " + "9" * 5000):
