@@ -21,7 +21,7 @@ import extract_gameplay_effects as gas
 import extract_input_actions as actions
 from force_modules import ROPE, ZIPLINE
 import hold_interactions as users
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 PATHS = {
     ROPE: ("FXC_Ascender_OnRope_C", "Default__Debuff_RopeAscender_C"),
@@ -36,7 +36,7 @@ def _selected(export, queries):
     def mask(batch):
         actor = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
         key = pc.add(actor, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(key, keys), pc.is_in(text(batch, "group_path"), groups))
+        return pc.and_(pc.is_in(key, keys), text_mask(batch, "group_path", pc.is_in, groups))
 
     probes = ["actor_net_guid", "time_ms", "group_path"]
     for i, row in iter_selected(export / "fields.parquet", COLUMNS, mask, probe_columns=probes):

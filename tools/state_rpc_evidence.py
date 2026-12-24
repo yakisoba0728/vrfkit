@@ -13,7 +13,7 @@ import pyarrow.compute as pc
 
 import rpc_signatures as sig
 import state_rpc_signatures as routes
-from wire_bits import ExactBits, WireError, iter_selected, read_parquet, text
+from wire_bits import ExactBits, WireError, iter_selected, read_parquet, text_mask
 
 MACHINES = {
     "Slide_State_Sliding": "Slide_StateMachine",
@@ -94,7 +94,7 @@ class StateEvidence:
 
         def mask(batch):
             return pc.and_(pc.is_in(batch.column("actor_net_guid"), selected),
-                           pc.is_in(text(batch, "field_name"), names))
+                           text_mask(batch, "field_name", pc.is_in, names))
 
         for i, row in iter_selected(export / "fields.parquet", [*columns, "value_i64"], mask,
                                     probe_columns=["actor_net_guid", "field_name"]):

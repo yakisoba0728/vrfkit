@@ -24,7 +24,7 @@ import patch_components as components
 from patch_effects import actors
 from patch_profile import profile
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import WireError, iter_selected, read_parquet, text_mask
 
 INPUTS = ground.INPUTS
 OUTPUTS = ("components", "prefix", "fragments")
@@ -50,8 +50,8 @@ def prefixes(export):
     names = pa.array(list(ground.WINDOW_KINDS))
 
     def mask(batch):
-        return pc.and_(pc.is_in(text(batch, "group_path"), value_set=groups),
-                       pc.invert(pc.is_in(text(batch, "field_name"), value_set=names)))
+        return pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
+                       pc.invert(text_mask(batch, "field_name", pc.is_in, names)))
 
     for stream in ground.STREAMS:
         columns = [*ground.COLUMNS, "value_bool", "value_i64", "value_f64", "value_str"]

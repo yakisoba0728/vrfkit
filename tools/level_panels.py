@@ -16,7 +16,7 @@ import extract_input_actions as actions
 from hold_interactions import CHANGES, USER, user_values
 from level_evidence import level_identity
 import rpc_signatures as sig
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 PHASE = "MulticastSetPhase.NewPhase"
 CLIENT_PHASE = "ClientGamePhaseBegin.NewPhase"
@@ -49,9 +49,9 @@ class PanelEvidence:
 
         def mask(batch):
             select = pc.or_kleene(pc.is_in(batch.column("actor_net_guid"), ids),
-                                   pc.is_in(text(batch, "field_name"), phase_fields))
+                                   text_mask(batch, "field_name", pc.is_in, phase_fields))
             if has_play:
-                select = pc.or_kleene(select, pc.equal(text(batch, "group_path"), USER))
+                select = pc.or_kleene(select, text_mask(batch, "group_path", pc.equal, USER))
             return select
 
         for i, r in iter_selected(export / "fields.parquet", [*actions.COLUMNS, "value_f64", "value_bool"], mask):

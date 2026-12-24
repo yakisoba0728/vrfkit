@@ -11,7 +11,7 @@ import continuous_values as values
 from inventory_slots import BUILDS, reference
 from movement_cue_routes import RULES, SHOT, SLIDE
 from movement_timeline import CHECKSUM
-from wire_bits import WireError, iter_selected, packed_guid, text
+from wire_bits import WireError, iter_selected, packed_guid, text, text_mask
 
 COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
            "value_bool", "value_i64", "value_f64", "value_str"]
@@ -24,7 +24,7 @@ REQUIRED = {"EffectContainer", "WaitOnReplicationActor", "249", "Translation", "
 
 def _manager(batch):
     slots = pc.is_in(batch.column("handle"), pa.array([0, 1]))
-    return pc.and_(pc.equal(text(batch, "group_path"), effects.CNC), slots)
+    return pc.and_(text_mask(batch, "group_path", pc.equal, effects.CNC), slots)
 
 
 def selected(export, registry):

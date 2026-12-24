@@ -19,7 +19,7 @@ import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
 from player_identity import FINAL_PROVENANCE, load_player_bodies
-from wire_bits import iter_selected, read_parquet, text
+from wire_bits import iter_selected, read_parquet, text_mask
 
 
 ACTOR_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
@@ -92,7 +92,7 @@ def build(export_dir: Path) -> dict:
     owner_names = pa.array(["Owner", "Instigator"])
     fields = [row for _, row in iter_selected(
         export_dir / "fields.parquet", list(FIELD_COLUMNS),
-        lambda batch: pc.is_in(text(batch, "field_name"), value_set=owner_names))]
+        lambda batch: text_mask(batch, "field_name", pc.is_in, owner_names))]
     fields_by_actor = defaultdict(list)
     for row in fields:
         fields_by_actor[int(row["actor_net_guid"])].append(row)

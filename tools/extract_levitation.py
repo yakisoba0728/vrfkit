@@ -26,7 +26,7 @@ import levitation_force
 import levitation_items
 from levitation_tracks import Scene, attach_motion
 from replication_schema import read_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           "actors.parquet", "checkpoint_actors.parquet", "fields.parquet", "checkpoint_fields.parquet",
@@ -63,7 +63,8 @@ def _windows(export, stream, build, declarations, include_pickups):
     names = pa.array(sorted({n for fields in wire.MEMBERS.values() for n in fields}))
 
     def mask(batch):
-        return pc.and_(pc.is_in(text(batch, "group_path"), groups), pc.is_in(text(batch, "field_name"), names))
+        return pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
+                       text_mask(batch, "field_name", pc.is_in, names))
 
     for ordinal, row in iter_selected(export / (stream + ".parquet"), columns, mask,
                                       probe_columns=["group_path", "field_name"]):

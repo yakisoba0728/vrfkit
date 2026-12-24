@@ -7,7 +7,7 @@ import pyarrow.compute as pc
 import combat_reports as reports
 from extract_section_observations import FIELDS
 from force_damage import LATE
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 KEY = "ResurrectorPlayerState"
 
@@ -19,10 +19,11 @@ def _times(export, build):
     slot = 100 if build.removeprefix("++Ares-Core+release-") in LATE else 98
 
     def mask(batch):
-        name = text(batch, "field_name")
-        route = pc.and_(pc.equal(text(batch, "group_path"), reports.GROUP), pc.equal(batch.column("handle"), slot))
-        candidate = pc.or_kleene(route, pc.ends_with(name, "."+KEY))
-        initial = pc.match_substring_regex(name, r"^Rounds\[[0-9]+\]\.Reports\[0\]\.ResurrectorPlayerState$")
+        route = pc.and_(text_mask(batch, "group_path", pc.equal, reports.GROUP),
+                        pc.equal(batch.column("handle"), slot))
+        candidate = pc.or_kleene(route, text_mask(batch, "field_name", pc.ends_with, "." + KEY))
+        initial = text_mask(batch, "field_name", pc.match_substring_regex,
+                            r"^Rounds\[[0-9]+\]\.Reports\[0\]\.ResurrectorPlayerState$")
         zero = pc.and_kleene(initial, pc.equal(batch.column("value_i64"), 0))
         return pc.and_kleene(candidate, pc.invert(pc.fill_null(zero, False)))
 
@@ -37,8 +38,8 @@ def read(export, roster, times):
     stamps = pa.array(sorted(wanted), pa.uint32())
 
     def mask(batch):
-        named = pc.starts_with(text(batch, "field_name"), "Rounds")
-        report = pc.or_kleene(named, pc.equal(text(batch, "group_path"), reports.GROUP))
+        named = text_mask(batch, "field_name", pc.starts_with, "Rounds")
+        report = pc.or_kleene(named, text_mask(batch, "group_path", pc.equal, reports.GROUP))
         return pc.and_(pc.is_in(batch.column("time_ms"), stamps), report)
 
     # The decoder verifies any participant subjects against their wire

@@ -15,7 +15,7 @@ import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import run_json_cli, sha256_file as file_sha
-from wire_bits import InputError, exact_ref, iter_selected, read_parquet, text
+from wire_bits import InputError, exact_ref, iter_selected, read_parquet, text, text_mask
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
@@ -225,7 +225,7 @@ def player_state_rows(path):
     columns = ['actor_net_guid','object_net_guid','group_path','field_name','time_ms','packet_id',
                'value_i64','value_f64','value_bool','value_str','raw_bits','bit_count']
     return list(iter_selected(path, columns, lambda b: pc.and_(
-        pc.equal(text(b, 'field_name'), 'PlayerState'), pc.is_null(b['object_net_guid']))))
+        text_mask(b, 'field_name', pc.equal, 'PlayerState'), pc.is_null(b['object_net_guid']))))
 
 
 def extract(export):

@@ -307,7 +307,7 @@ class TimelineTests(TempDirTestCase):
         failure = ValueError("filter failed")
         with retained_parquet_readers() as readers:
             # When: the filter raises while the input is being scanned.
-            with mock.patch.object(tool, "text", side_effect=failure):
+            with mock.patch.object(tool, "text_mask", side_effect=failure):
                 with self.assertRaises(ValueError) as raised:
                     list(tool.actor_rows(path))
             # Then: the same exception survives, without a retained open input.

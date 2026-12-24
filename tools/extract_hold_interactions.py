@@ -24,7 +24,7 @@ import extract_gameplay_effects as effects
 import extract_input_actions as actions
 import hold_interactions as wire
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text, text_mask
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet")
 COLUMNS = [*actions.COLUMNS, "value_f64"]
@@ -59,7 +59,7 @@ def _clocks(export, queries):
     ticks = pa.array(sorted({t for _, t in queries}), type=pa.uint32())
 
     def mask(batch):
-        return pc.and_(pc.equal(text(batch, "field_name"), wire.TIME),
+        return pc.and_(text_mask(batch, "field_name", pc.equal, wire.TIME),
                        pc.is_in(batch.column("time_ms"), value_set=ticks))
 
     if queries:

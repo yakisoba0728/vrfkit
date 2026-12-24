@@ -32,7 +32,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import atomic_write_file, export_inputs, refuse_input_path
-from wire_bits import iter_selected, text
+from wire_bits import iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
 # are handled: Chamber's ult gun ("fire" in "FIreRate", 17,304 rows) by the
@@ -244,8 +244,9 @@ def _number(value):
 def tracks(export: Path) -> tuple[list[dict], Counter]:
     """`(rows, untyped rows by class)` for actor_tracks.parquet, in wire order."""
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str"]
+    names = pa.array(TRACK_FIELDS)
     selected = iter_selected(export / "fields.parquet", columns,
-                             lambda b: pc.is_in(text(b, "field_name"), value_set=pa.array(TRACK_FIELDS)))
+                             lambda b: text_mask(b, "field_name", pc.is_in, names))
     rows, untyped = [], Counter()
     for _, row in selected:
         out = dict.fromkeys(TRACK_SCHEMA.names)

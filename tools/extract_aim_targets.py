@@ -20,7 +20,7 @@ from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations
-from wire_bits import iter_selected, load_net_guids, read_parquet, text
+from wire_bits import iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -35,11 +35,12 @@ COUNTS = (*OUTPUTS, "main_rows", "checkpoint_rows", "rejected", "missing", "skel
           "matching_ticks", "permuted_ticks", "matching_tick_registrations", "different_ticks",
           "unresolved_ticks", "without_skips_ticks")
 PROBE = ("group_path", "field_name", "compatible_checksum")
+_COMPONENT_PATHS = pa.array(list(COMPONENTS))
 
 
 def _mask(batch):
-    paths = pc.is_in(text(batch, "group_path"), pa.array(list(COMPONENTS)))
-    field = pc.equal(text(batch, "field_name"), "TargetID")
+    paths = text_mask(batch, "group_path", pc.is_in, _COMPONENT_PATHS)
+    field = text_mask(batch, "field_name", pc.equal, "TargetID")
     slot = pc.equal(batch.column("compatible_checksum"), MEMBERS[19][1])
     return pc.or_kleene(paths, pc.or_kleene(field, slot))
 

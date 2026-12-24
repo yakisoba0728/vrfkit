@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import WireError, iter_selected, read_parquet, text_mask
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -72,7 +72,7 @@ def _calls(export, actors):
     ids = pa.array(sorted(actors), pa.uint32())
 
     def select(b):
-        return pc.and_(pc.is_in(b.column("actor_net_guid"), ids), pc.equal(text(b, "group_path"), CNC))
+        return pc.and_(pc.is_in(b.column("actor_net_guid"), ids), text_mask(b, "group_path", pc.equal, CNC))
 
     columns = [*COLUMNS, "value_str", "value_i64", "value_f64"]
     call, previous = [], None

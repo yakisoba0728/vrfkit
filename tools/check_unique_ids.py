@@ -22,7 +22,7 @@ import pyarrow.compute as pc
 
 from player_identity import PLAYER_STATE_GROUPS
 from replication_schema import read_declarations
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 BUILDS = frozenset(f"++Ares-Core+release-{suffix}" for suffix in (
     "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
@@ -114,8 +114,8 @@ def _check_stream(path, checkpoint, declarations, players, build):
     groups, names = pa.array(GROUPS), pa.array(list(FIELDS))
 
     def mask(batch):
-        match = pc.is_in(text(batch, "group_path"), value_set=groups)
-        return pc.and_(match, pc.is_in(text(batch, "field_name"), value_set=names))
+        match = text_mask(batch, "group_path", pc.is_in, groups)
+        return pc.and_(match, text_mask(batch, "field_name", pc.is_in, names))
 
     subjects, by_id = defaultdict(list), defaultdict(set)
     ids = []

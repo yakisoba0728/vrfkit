@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from wire_bits import iter_selected, text
+from wire_bits import iter_selected, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -78,7 +78,7 @@ def spawned_character_rows(fields_path: Path) -> list[dict]:
     # every column (146 MB for the 10 rows a 61 MB replay has).
     return [row for _, row in iter_selected(
         fields_path, _COLUMNS,
-        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"),
+        lambda batch: text_mask(batch, "field_name", pc.equal, "SpawnedCharacter"),
         probe_columns=["field_name"])]
 
 

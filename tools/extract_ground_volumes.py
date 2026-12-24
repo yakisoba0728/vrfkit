@@ -35,7 +35,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output, write_line
-from wire_bits import Bits, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import Bits, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text_mask
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -359,9 +359,10 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
 def selected_rows(path: Path, checkpoint: bool):
     """(physical row ordinal, row) for every row on a route, any handle."""
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
+    groups, names = pa.array(list(ROUTE_BY_GROUP)), pa.array(list(WINDOW_KINDS))
     return iter_selected(path, columns, lambda b: pc.and_(
-        pc.is_in(text(b, "group_path"), value_set=pa.array(list(ROUTE_BY_GROUP))),
-        pc.is_in(text(b, "field_name"), value_set=pa.array(list(WINDOW_KINDS)))))
+        text_mask(b, "group_path", pc.is_in, groups),
+        text_mask(b, "field_name", pc.is_in, names)))
 
 
 def owner_classes(export_dir: Path) -> dict:

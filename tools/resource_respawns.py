@@ -13,7 +13,7 @@ from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_event_payload
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 FORM = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
@@ -112,8 +112,8 @@ class BodySignals:
         actors = pa.array(sorted(self.bodies), pa.uint32())
 
         def select(batch):
-            group = pc.equal(text(batch, "group_path"), INVENTORY)
-            identity = pc.or_kleene(pc.equal(text(batch, "field_name"), LIFE[0]),
+            group = text_mask(batch, "group_path", pc.equal, INVENTORY)
+            identity = pc.or_kleene(text_mask(batch, "field_name", pc.equal, LIFE[0]),
                                     pc.equal(batch.column("handle"), self.handle))
             checksum = pc.equal(batch.column("compatible_checksum"), LIFE[1])
             return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), actors),

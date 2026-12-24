@@ -10,7 +10,7 @@ from effect_links import actor_ref, witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import INVENTORY, SINGLE, slot_value
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 
 def _observe(windows, row, ordinal, value, status):
@@ -22,7 +22,7 @@ def _owners(export, ids):
     actors = pa.array(sorted(ids), pa.uint32())
 
     def mask(batch):
-        return pc.and_(pc.equal(text(batch, "field_name"), "Owner"),
+        return pc.and_(text_mask(batch, "field_name", pc.equal, "Owner"),
                        pc.is_in(batch.column("actor_net_guid"), actors))
 
     return iter_selected(export / "fields.parquet", [*COLUMNS, "value_i64"], mask,
@@ -34,7 +34,8 @@ def _inventory(export, build, targets, scene, declared, guids, windows, counts):
     actors = pa.array(sorted({k[0] for k in targets}), pa.uint32())
 
     def mask(b):
-        names = pc.or_(pc.equal(text(b, "field_name"), "Contents"), pc.equal(text(b, "field_name"), "ItemSlots"))
+        names = text_mask(b, "field_name",
+                          lambda col: pc.or_(pc.equal(col, "Contents"), pc.equal(col, "ItemSlots")))
         return pc.and_(pc.is_in(b.column("actor_net_guid"), actors), names)
 
     slots, received = {}, defaultdict(list)

@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 
 import extract_section_observations
 from atomic_io import run_json_cli, sha256_file as sha
-from wire_bits import iter_selected, text
+from wire_bits import iter_selected, text_mask
 
 RESET = "MulticastSectionLifeChange"
 SIGNS = {"MulticastNotifyDamage_Base": 1, "MulticastNotifyDamage_Point": 1,
@@ -415,8 +415,8 @@ def build(raw, actor_rows, *, array=list):
 def actor_rows(path):
     """(physical row ordinal, row) for each open/close/dormant row of actors.parquet."""
     columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
-    with closing(iter_selected(path, columns, lambda b: pc.is_in(
-            text(b, "event"), value_set=pa.array(["open", "close", "dormant"])))) as selected:
+    events = pa.array(["open", "close", "dormant"])
+    with closing(iter_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, events))) as selected:
         for ordinal, row in selected:
             row["_ordinal"] = ordinal
             yield ordinal, row

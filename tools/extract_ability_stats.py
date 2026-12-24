@@ -45,7 +45,7 @@ import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
 from extract_economy import declared_members
-from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text
+from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text_mask
 
 SCHEMA_VERSION = 1
 GROUP = ("/Game/Characters/_Core/Comp_AbilityStatisticsReplicator."
@@ -336,8 +336,8 @@ def build(export: Path) -> dict:
     counts["exports whose build declares no ability statistics component"] = int(handles is None)
 
     def mask(batch):
-        return pc.and_(pc.equal(text(batch, "group_path"), GROUP),
-                       pc.starts_with(text(batch, "field_name"), ARRAY))
+        return pc.and_(text_mask(batch, "group_path", pc.equal, GROUP),
+                       text_mask(batch, "field_name", pc.starts_with, ARRAY))
 
     states, seen, current, children = defaultdict(ActorState), {}, None, 0
     columns = [*_COLUMNS, "group_path"]

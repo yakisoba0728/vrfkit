@@ -27,7 +27,7 @@ from force_tracks import History
 from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations
 from rope_evidence import Evidence
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = (*GAS_INPUTS, "events.parquet", "movement.parquet")
 OUTPUTS = ("observations.ndjson", "handles.ndjson", "ropes.ndjson", "damage.ndjson", "rope_evidence.ndjson")
@@ -44,7 +44,7 @@ def _source(export, stream):
     groups = pa.array([force.BASE, force.CNC])
 
     def mask(batch):
-        return pc.is_in(text(batch, "group_path"), groups)
+        return text_mask(batch, "group_path", pc.is_in, groups)
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
     return iter_selected(export / (stream + ".parquet"), columns, mask, probe_columns=["group_path"])

@@ -11,7 +11,7 @@ from blind_manager import ARRAY, GROUP, LONGEST, Decoder
 from combat_reports import COORDS
 from movement_evidence import checkpoint_registries
 from replication_schema import Declarations, read_declarations
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text, text_mask
 
 COLUMNS = [*COORDS, "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits",
            "value_i64", "value_bool", "value_f64", "value_str"]
@@ -25,7 +25,7 @@ class Population:
 
 def _mask(batch):
     name = text(batch, "field_name")
-    return pc.or_kleene(pc.equal(text(batch, "group_path"), GROUP),
+    return pc.or_kleene(text_mask(batch, "group_path", pc.equal, GROUP),
                         pc.or_kleene(pc.starts_with(name, ARRAY), pc.equal(name, LONGEST)))
 
 
