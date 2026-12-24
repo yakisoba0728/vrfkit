@@ -67,6 +67,8 @@ pub(super) struct GroupNames {
     group: Option<usize>,
     /// The overlay key's hash state for `path`, computed once.
     hash: GroupHashState,
+    /// Capacity hint shared by the vectors. Allocate each only on first use.
+    slots: usize,
     /// What the hot loop derives from each field's declaration, by handle.
     plans: Vec<Option<FieldPlan>>,
     /// The `"Function.Param"` pooled name and route of each RPC parameter.
@@ -138,7 +140,7 @@ impl FieldNameMemo {
     /// use and whenever the cache's schema generation has moved.
     pub(super) fn group(&mut self, cache: &NetGuidCache, path: &Arc<str>) -> &mut GroupNames {
         let generation = cache.schema_generation();
-        if self.schema_generation != generation || self.groups.len() >= MAX_GROUPS {
+        if self.schema_generation != generation {
             self.index.clear();
             self.groups.clear();
             self.last = None;
@@ -148,6 +150,10 @@ impl FieldNameMemo {
         let position = match self.last {
             Some((last_key, position)) if last_key == key => position,
             _ => {
+                if self.groups.len() >= MAX_GROUPS && !self.index.contains_key(&key) {
+                    self.index.clear();
+                    self.groups.clear();
+                }
                 let groups = &mut self.groups;
                 let position = *self.index.entry(key).or_insert_with(|| {
                     let group = cache.group_index_by_path(path);
@@ -157,10 +163,11 @@ impl FieldNameMemo {
                     groups.push(GroupNames {
                         path: Arc::clone(path),
                         group,
+                        slots,
                         hash: group_hash_state(path),
-                        plans: Vec::with_capacity(slots),
-                        params: Vec::with_capacity(slots),
-                        param_groups: Vec::with_capacity(slots),
+                        plans: Vec::new(),
+                        params: Vec::new(),
+                        param_groups: Vec::new(),
                     });
                     groups.len() - 1
                 });
@@ -247,7 +254,7 @@ impl GroupNames {
         handle: u32,
         declared: Option<(&str, u32)>,
     ) -> FieldInfo {
-        let Some(slot) = slot(&mut self.plans, handle) else {
+        let Some(slot) = slot(&mut self.plans, handle, self.slots) else {
             return FieldPlan::build(&self.path, self.hash, names, handle, declared).info();
         };
         if let Some(hit) = slot.as_ref().filter(|plan| plan.built_from(declared)) {
@@ -296,7 +303,7 @@ impl GroupNames {
             route: plan.route,
             overlay: plan.overlay,
         };
-        let Some(slot) = slot(&mut self.params, handle) else {
+        let Some(slot) = slot(&mut self.params, handle, self.slots) else {
             return info(&build(names));
         };
         if let Some(hit) = slot.as_ref().filter(|hit| {
@@ -353,7 +360,7 @@ impl GroupNames {
             route: plan.route,
             overlay: plan.overlay,
         };
-        let Some(slot) = slot(&mut self.params, handle) else {
+        let Some(slot) = slot(&mut self.params, handle, self.slots) else {
             return info(&build(names));
         };
         if let Some(hit) = slot.as_ref().filter(|hit| {
@@ -377,7 +384,7 @@ impl GroupNames {
         function: &str,
         compute: impl FnOnce() -> Option<Arc<str>>,
     ) -> Option<Arc<str>> {
-        let Some(slot) = slot(&mut self.param_groups, handle) else {
+        let Some(slot) = slot(&mut self.param_groups, handle, self.slots) else {
             return compute();
         };
         if let Some(hit) = slot.as_ref().filter(|hit| *hit.function == *function) {
@@ -393,9 +400,12 @@ impl GroupNames {
 }
 
 /// `handle`'s slot in `slots`, grown on demand; `None` past [`MAX_HANDLES`].
-fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32) -> Option<&mut Option<T>> {
+fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32, hint: usize) -> Option<&mut Option<T>> {
     let index = usize::try_from(handle).ok().filter(|&i| i < MAX_HANDLES)?;
     if slots.len() <= index {
+        if slots.capacity() == 0 {
+            slots.reserve_exact(hint.max(index + 1));
+        }
         slots.resize(index + 1, None);
     }
     slots.get_mut(index)
@@ -861,6 +871,15 @@ mod tests {
             .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
             .unwrap();
         assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
+        // A replacement removes the parameter group at that same index.
+        cache
+            .add_export_group(NetFieldExportGroup::new("/Other".into(), 2, 4))
+            .unwrap();
+        assert_eq!(find(&mut memo, &cache), None);
+        cache
+            .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
+            .unwrap();
+        assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
         // Another function at the same handle is not served the first's group.
         let other = memo.group(&cache, &block).param_group(3, "Reload", || None);
         assert_eq!(other, None);
@@ -954,5 +973,37 @@ mod tests {
         let group = NetFieldExportGroup::new(path.to_string(), 1, 4);
         cache.add_export_group(group).unwrap();
         assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
+    }
+
+    #[test]
+    fn an_alias_takeover_and_replacement_refresh_the_live_group() {
+        let path: Arc<str> = Arc::from("/Game/Characters/Jett/Jett.Jett_C");
+        let takeover = "/Game/_Core/Characters/Jett/Jett.Jett_C";
+        let mut memo = FieldNameMemo::default();
+        let mut cache = cache_with(&path, 1, &[(0, "Old")]);
+        assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
+        for (name, position) in [(takeover, Some(1)), ("/Script/G.New", Some(0))] {
+            cache
+                .add_export_group(NetFieldExportGroup::new(name.into(), 2, 1))
+                .unwrap();
+            assert_eq!(memo.group(&cache, &path).group_index(), position);
+        }
+        cache.clear();
+        assert_eq!(memo.group(&cache, &path).group_index(), None);
+    }
+
+    #[test]
+    fn a_full_memo_keeps_hits_and_caps_new_entries() {
+        let cache = NetGuidCache::new();
+        let mut memo = FieldNameMemo::default();
+        let first = Arc::from("First");
+        memo.group(&cache, &first);
+        for i in 1..MAX_GROUPS {
+            memo.group(&cache, &Arc::from(i.to_string()));
+        }
+        memo.group(&cache, &first);
+        assert_eq!(memo.groups.len(), MAX_GROUPS);
+        memo.group(&cache, &Arc::from("Last"));
+        assert_eq!(memo.groups.len(), 1);
     }
 }
