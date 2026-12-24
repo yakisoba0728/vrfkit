@@ -18,17 +18,22 @@ class Actors:
     Never infer an actor from a channel number or a later open.
     """
 
-    def __init__(self, rows, *, include_static=False):
+    def __init__(self, rows=(), *, include_static=False):
         self.opens, self.closes = {}, {}
         self.conflicts = set()
+        self._include_static = include_static
         for i, row in enumerate(rows):
-            actor = row["actor_net_guid"]
-            if not actor or (actor & 1 and not include_static) or row["event"] not in ("open", "close"):
-                continue
-            index = self.opens if row["event"] == "open" else self.closes
-            if actor in index:
-                self.conflicts.add(actor)
-            index[actor] = {**row, "physical_row_ordinal": i}
+            self.add(i, row)
+
+    def add(self, ordinal, row):
+        """Ingest a row using its position before filtering or partitioning."""
+        actor = row["actor_net_guid"]
+        if not actor or (actor & 1 and not self._include_static) or row["event"] not in ("open", "close"):
+            return
+        index = self.opens if row["event"] == "open" else self.closes
+        if actor in index:
+            self.conflicts.add(actor)
+        index[actor] = {**row, "physical_row_ordinal": ordinal}
 
     @classmethod
     def read(cls, export, *, include_static=False):
@@ -65,15 +70,10 @@ def checkpoint_registries(export, scopes, *, include_static=False):
         if row["net_guid"] in registry:
             raise ValueError("Checkpoint NetGUID repeated in one registry")
         registry[row["net_guid"]] = row["path"], row["outer_net_guid"]
-    rows = {i: [] for i in scopes}
+    actors = {i: Actors(include_static=include_static) for i in scopes}
     cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-    for pair in selected("actors", cols):
-        rows[pair[1]["checkpoint_index"]].append(pair)
-    actors = {}
-    for i, entries in rows.items():
-        actors[i] = Actors((r for _, r in entries), include_static=include_static)
-        for opening in actors[i].opens.values():
-            opening["physical_row_ordinal"] = entries[opening["physical_row_ordinal"]][0]
+    for ordinal, row in selected("actors", cols):
+        actors[row["checkpoint_index"]].add(ordinal, row)
     return guids, actors
 
 

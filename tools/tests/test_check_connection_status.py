@@ -43,6 +43,17 @@ def write_table(root, name, rows, layout=None):
 
 
 class CheckTests(TempDirTestCase):
+    def test_filtering_unrelated_actors_keeps_their_place_in_physical_order(self):
+        root = self.tmp()
+        opening = actors()[0]
+        unrelated = dict(opening, actor_net_guid=700, class_path="Other")
+        closing = dict(opening, event="close", class_path=None)
+        write_table(root, "actors", [unrelated, opening, unrelated, closing])
+        roster = checker._actors(root, False)[None]
+        self.assertEqual(roster.opens[8]["physical_row_ordinal"], 1)
+        self.assertEqual(roster.closes[8]["physical_row_ordinal"], 3)
+        self.assertNotIn(700, roster.opens)
+
     def fixture(self, *, main=None, saved=None, build=BUILD, events=None, players=PLAYERS, invalid_decl=False):
         root = self.tmp()
         declared = {**schema(), TEAM: {2: ("241", 965928656)}}

@@ -24,7 +24,7 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, string_flags
+from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, rows_at, string_flags
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -62,11 +62,11 @@ def _actors(export, saved):
     # Restrict materialization to actors with a relevant open. Include
     # their closes and any conflicting opens, regardless of class.
     selected = table.filter(pc.is_in(table["class_path"], pa.array(GROUPS)))
-    table = table.filter(pc.is_in(table["actor_net_guid"], pc.unique(selected["actor_net_guid"])))
-    buckets = defaultdict(list)
-    for row in table.to_pylist():
-        buckets[row.get("checkpoint_index")].append(row)
-    return {k: Actors(rows) for k, rows in buckets.items()}
+    positions = pc.indices_nonzero(pc.is_in(table["actor_net_guid"], pc.unique(selected["actor_net_guid"])))
+    buckets = defaultdict(Actors)
+    for ordinal, row in rows_at(table, positions, 0):
+        buckets[row.get("checkpoint_index")].add(ordinal, row)
+    return dict(buckets)
 
 
 def _teams(export, scope, rows):
