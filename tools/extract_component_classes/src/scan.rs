@@ -16,7 +16,7 @@ use crate::container::Container;
 use crate::reader::{Result, fail};
 use crate::script::{
     KIND_EXPORT, KIND_NULL, KIND_PACKAGE_IMPORT, KIND_SCRIPT_IMPORT, ScriptObjects, index_kind,
-    is_null,
+    is_null, object_path,
 };
 use crate::toc::CHUNK_EXPORT_BUNDLE_DATA;
 use crate::zen::{ExportEntry, PackageHeader, parse_package_header};
@@ -79,6 +79,13 @@ pub struct PackageScan {
     pub classes: Vec<(u64, ClassExport)>,
 }
 
+fn local_export(pkg: &PackageHeader, index: u64) -> Option<&ExportEntry> {
+    if index_kind(index) != KIND_EXPORT {
+        return None;
+    }
+    pkg.exports.get(usize::try_from(index).ok()?)
+}
+
 pub fn class_ref(pkg: &PackageHeader, package_id: u64, index: u64) -> ClassRef {
     match index_kind(index) {
         KIND_NULL => ClassRef::Null,
@@ -99,7 +106,7 @@ pub fn class_ref(pkg: &PackageHeader, package_id: u64, index: u64) -> ClassRef {
             };
             ClassRef::Package(hash_package_name(name), name.clone(), hash)
         }
-        KIND_EXPORT => match pkg.exports.get(index as usize) {
+        KIND_EXPORT => match local_export(pkg, index) {
             Some(e) => ClassRef::Local(package_id, e.public_export_hash, pkg.export_name(e)),
             None => ClassRef::Bad(format!(
                 "local export {index} outside {} exports",
@@ -133,32 +140,31 @@ pub fn scan_header(
 ) -> (Vec<Candidate>, Vec<(u64, ClassExport)>) {
     let mut candidates = Vec::new();
     let mut classes = Vec::new();
-    for export in &pkg.exports {
+    for (index, export) in pkg.exports.iter().enumerate() {
         let base = export
             .object_name
             .base(&pkg.names)
             .unwrap_or("?")
             .to_owned();
         let rendered = pkg.export_name(export);
-        let outer = if index_kind(export.outer_index) == KIND_EXPORT {
-            pkg.exports.get(export.outer_index as usize)
-        } else {
-            None
-        };
+        let outer = local_export(pkg, export.outer_index);
         let outer_name = outer.map_or_else(String::new, |o| pkg.export_name(o));
 
-        if is_class_object(script, export) && export.public_export_hash != 0 {
-            let path = match outer {
-                None => format!("{}.{rendered}", pkg.name),
-                Some(_) => format!("{}.{outer_name}:{rendered}", pkg.name),
-            };
-            classes.push((
-                export.public_export_hash,
-                ClassExport {
-                    path,
-                    super_ref: class_ref(pkg, package_id, export.super_index),
-                },
-            ));
+        if export.public_export_hash != 0 && is_class_object(script, export) {
+            // A broken outer chain cannot define a locally resolvable class.
+            let path = object_path(Some(&pkg.name), index as u64, |at| {
+                let object = local_export(pkg, at)?;
+                Some((object.outer_index, pkg.export_name(object)))
+            });
+            if let Some(path) = path {
+                classes.push((
+                    export.public_export_hash,
+                    ClassExport {
+                        path,
+                        super_ref: class_ref(pkg, package_id, export.super_index),
+                    },
+                ));
+            }
         }
 
         if let Some(stem) = base.strip_suffix(GEN_VARIABLE_SUFFIX) {
@@ -657,6 +663,52 @@ mod tests {
             r.native_class,
             "/Script/ShooterGame.EquippableStateMachineComponent"
         );
+    }
+
+    #[test]
+    fn a_class_path_includes_numbered_and_nonpublic_outers() {
+        let class = script_index("/Script/Engine.BlueprintGeneratedClass");
+        let parent = script_index("/Script/ShooterGame.AresCharacter");
+        let got = classes_of(&PackageSpec {
+            names: vec!["/Game/P", "A", "B", "C"],
+            exports: vec![
+                (1, 0, u64::MAX, u64::MAX, u64::MAX, 0),
+                (2, 3, 0, u64::MAX, u64::MAX, 0),
+                (3, 0, 1, class, parent, 0x1111),
+            ],
+            ..PackageSpec::default()
+        });
+        assert_eq!(got, [(0x1111, "/Game/P.A:B_2.C".to_owned())]);
+    }
+
+    #[test]
+    fn invalid_outer_chains_leave_the_class_unresolved() {
+        let script = script();
+        let class = script_index("/Script/Engine.BlueprintGeneratedClass");
+        let parent = script_index("/Script/ShooterGame.AresCharacter");
+        // Out of bounds, self-cycle, two-node cycle, foreign object.
+        for outer in [5, 0, 1, parent] {
+            let bytes = build_package(&PackageSpec {
+                names: vec!["/Game/P", "A", "B"],
+                exports: vec![
+                    (1, 0, outer, class, parent, 0x1111),
+                    (2, 0, 0, u64::MAX, u64::MAX, 0),
+                ],
+                ..PackageSpec::default()
+            });
+            let pkg = parse_package_header(&bytes).unwrap();
+            let table: ClassTable = scan_header(&pkg, 7, &script)
+                .1
+                .into_iter()
+                .map(|(hash, class)| ((7, hash), class))
+                .collect();
+            let r = resolve(&class_ref(&pkg, 7, 0), &script, &table);
+            assert_eq!(
+                (r.class.as_str(), r.class_kind),
+                ("?", "export_unresolved"),
+                "{outer}"
+            );
+        }
     }
 
     #[test]
