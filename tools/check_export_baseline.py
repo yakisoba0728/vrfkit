@@ -148,9 +148,9 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> l
         indices = checkpoints["checkpoint_indexed_paths"]
         resolved = checkpoints["checkpoint_resolved_path_indices"]
         guid_entries = checkpoints["checkpoint_guid_entries"]
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"checkpoint manifest omits required checkpoint quality data: {exc}"]
-    if dropped != 0:
+    if type(dropped) is not int or dropped != 0:
         return [f"checkpoint manifest says checkpoint_actor_rows_dropped={dropped}, expected 0"]
     errors = []
     values = {"cp_literal_paths": literals, "cp_indexed_paths": indices,

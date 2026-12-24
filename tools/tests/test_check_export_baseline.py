@@ -214,6 +214,21 @@ class CrossCheckTests(TempDirTestCase):
                 changed = dict(cp, checkpoint_literal_paths=value)
                 manifest.write_text(json.dumps({"quality": {"checkpoints": changed}}), encoding="utf-8")
                 self.assertIn("nonnegative integers", " ".join(guard.checkpoint_manifest_errors(root)))
+        for value in (False, 0.0):
+            with self.subTest(dropped=value):
+                changed = dict(cp, checkpoint_actor_rows_dropped=value)
+                manifest.write_text(json.dumps({"quality": {"checkpoints": changed}}), encoding="utf-8", newline="\n")
+                self.assertIn("expected 0", " ".join(guard.checkpoint_manifest_errors(root)))
+
+    def test_checkpoint_manifest_rejects_unreadable_json(self):
+        root = self.tmp()
+        manifest = root / "manifest.json"
+        for name, content in (("bad utf-8", b'{"quality": {"checkpoints": {"x": "\xff"}}}'),
+                              ("malformed JSON", b'{"quality": ')):
+            with self.subTest(name):
+                manifest.write_bytes(content)
+                self.assertIn("omits required",
+                              " ".join(guard.checkpoint_manifest_errors(root)))
 
 
 #: Checkpoint GUID declarations, independent of how an index is encoded:
