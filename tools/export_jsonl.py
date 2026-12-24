@@ -304,7 +304,7 @@ def main(argv=None) -> int:
         result = export_jsonl(args.export, args.out, table=args.table,
                               columns=args.columns, batch_size=args.batch_size)
     except (OSError, ValueError, TypeError, pa.ArrowException) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        atomic_io.console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"OK: {result['rows']} rows, {result['columns']} columns")
     return 0

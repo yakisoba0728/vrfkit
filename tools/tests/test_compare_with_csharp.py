@@ -223,10 +223,10 @@ class CliTests(TempDirTestCase):
             (directory / "manifest.json").write_text("{}", encoding="utf-8")
         return root, cs, vk
 
-    def run_main(self, *argv):
+    def run_main(self, *argv, encoding=None):
         with patch.multiple(guard, **{name: unittest.mock.Mock(return_value=value)
                                       for name, value in self.STUBS.items()}):
-            return run_cli(guard.main, *argv)
+            return run_cli(guard.main, *argv, encoding=encoding)
 
     def test_without_out_the_report_stays_in_the_vrfkit_export(self):
         _, cs, vk = self.exports()
@@ -243,6 +243,14 @@ class CliTests(TempDirTestCase):
         self.assertEqual(code, 0)
         self.assertIn("coverage", report.read_text(encoding="utf-8"))
         self.assertFalse((vk / "comparison_report.txt").exists())
+
+    def test_unencodable_out_path_is_escaped_after_publication(self):
+        root, cs, vk = self.exports()
+        report = root / "\uacb0\uacfc.txt"
+        code, stdout, stderr = self.run_main(cs, vk, "--out", report, encoding="cp1252")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("coverage", report.read_text(encoding="utf-8"))
+        self.assertIn(r"\uacb0\uacfc.txt", stdout)
 
     def test_out_cannot_replace_an_input(self):
         _, cs, vk = self.exports()

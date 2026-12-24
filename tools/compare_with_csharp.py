@@ -33,7 +33,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from atomic_io import atomic_write_text, refuse_input_path  # noqa: E402
+from atomic_io import atomic_write_text, console, refuse_input_path  # noqa: E402
 from wire_bits import column_rows, column_values, read_parquet  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
     CLASS_NET_CACHE_SUFFIX,
@@ -490,7 +490,7 @@ def main(argv=None):
             *(vk_dir / name for name in ("manifest.json", "fields.parquet", "movement.parquet")),
         ])
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     cs_events = cs_dir / "events.ndjson"
     vk_fields = vk_dir / "fields.parquet"
@@ -514,16 +514,16 @@ def main(argv=None):
     ]
 
     full_report = "\n".join(report_parts)
-    print(full_report)
+    console(full_report)
     atomic_write_text(out_path, full_report)
-    print(f"\n[Report written to {out_path}]")
+    console(f"\n[Report written to {out_path}]")
 
     # A report, but not one that finishes quietly after comparing nothing.
     if problems:
         print(f"\nFAILED: {len(problems)} reason(s) this comparison measured "
               f"nothing", file=sys.stderr)
         for line in problems:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
         return 1
     return 0
 

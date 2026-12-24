@@ -21,7 +21,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from atomic_io import atomic_write_json, refuse_input_path, sha256_file, strict_json_loads
+from atomic_io import atomic_write_json, console, refuse_input_path, sha256_file, strict_json_loads
 
 
 KEY = ("packet", "actor", "object", "channel", "update_index")
@@ -340,7 +340,7 @@ def main(argv=None):
         refuse_input_path(args.out, (args.reference, args.rust, Path(__file__),
                                     Path(__file__).with_name("atomic_io.py")))
     except (OSError, ValueError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     # Replace any earlier report before reading input: an exception this
     # handler does not name must leave `error` behind, never a previous `pass`.

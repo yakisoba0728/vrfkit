@@ -325,6 +325,20 @@ class ExportJsonlTests(TempDirTestCase):
         self.assertNotIn(replay.name, err)
         self.assertEqual(replay.read_bytes(), b"original replay")
 
+    def test_cli_diagnostics_escape_unencodable_paths(self):
+        root, export, output = self.fixture()
+        bad_out = root / "\uacb0\uacfc"
+        bad_out.mkdir()
+        bad_source = root / "\uacb0\uacfc-source"
+        (bad_source / "manifest.json").mkdir(parents=True)
+        (bad_source / "fields.parquet").write_bytes((export / "fields.parquet").read_bytes())
+        for source, out, name in ((export, bad_out, "out"), (bad_source, output, "source")):
+            with self.subTest(name=name):
+                code, stdout, stderr = run_cli(export_jsonl.main, "--export", source,
+                                               "--out", out, encoding="cp1252")
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertRegex(stderr, r"^FAILED: .*\\uacb0\\uacfc")
+
     def test_symlink_aliases_are_refused_and_hardlinks_preserve_input_bytes(self):
         root, export, output = self.fixture()
         original = export / "fields.parquet"
