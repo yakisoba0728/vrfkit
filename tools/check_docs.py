@@ -1108,37 +1108,11 @@ def pool_workers() -> int:
     return min(jobs, 16) if jobs > 0 else default
 
 
-def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]]:
-    """Run Cargo alongside the Python tools suite, one process per test module.
-
-    Every run must exit 0 and print its count. Return the Rust and Python
-    counts and any problems, including ignored Rust or skipped Python tests.
-    """
-    if modules is None:
-        modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
-    children = _Children()
-    pool = ThreadPoolExecutor(max_workers=pool_workers())
-    try:
-        # CI's toolchain and lockfile: a newer default toolchain could measure
-        # code that 1.86 rejects.
-        rust_run = pool.submit(_run, ["cargo", *cargo_toolchain(), "test", "--workspace",
-                                      "--locked", "--quiet"], 3600, children=children)
-        # `-b` keeps a passing test's output out of the capture.
-        tool_runs = [(module, pool.submit(_run, [sys.executable, "-W", "error", "-m", "unittest",
-                                                 "discover", "-b", "-s", "tools/tests", "-p",
-                                                 module], 1800, children=children))
-                     for module in modules]
-        return _test_counts(rust_run, tool_runs)
-    except BaseException:
-        children.cancel()
-        raise
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
-
-
-def _test_counts(rust_run, tool_runs):
-    problems = [] if tool_runs else ["found no tools test module"]
-    rc, out = rust_run.result()
+def _measure_rust(*, children):
+    # Match CI's toolchain and lockfile even when the default toolchain is newer.
+    rc, out = _run(["cargo", *cargo_toolchain(), "test", "--workspace", "--locked", "--quiet"],
+                   3600, children=children)
+    problems = []
     passed = re.findall(r"^test result: ok\. (\d+) passed;", out, re.M)
     rust = sum(int(n) for n in passed)
     if rc != 0:
@@ -1150,21 +1124,57 @@ def _test_counts(rust_run, tool_runs):
         # that nothing ran; a defaulted 0 would fail every quoted count wrongly.
         problems.append("cargo test exited 0 but reported no passing test; the rust "
                         "test count was not measured")
-    tools_n = 0
-    for module, run in tool_runs:
-        rc, out = run.result()
-        ran = re.search(r"^Ran (\d+) tests? in ", out, re.M)
-        if rc != 0:
-            problems.append(f"tools test module {module} did not pass\n" + out[-4000:])
-        elif ran is None or ran.group(1) == "0":
-            problems.append(f"tools test module {module} exited 0 but ran no test; "
-                            f"the tools test count was not measured")
-        else:
-            tools_n += int(ran.group(1))
-        if re.search(r"^OK \(.*skipped=[1-9]", out, re.M):
-            problems.append(f"tools test module {module} skipped tests; not every "
-                            f"reported test passed")
-    return rust, tools_n, problems
+    return rust, problems
+
+
+def _measure_module(module, *, children):
+    # Buffer passing tests so their output cannot resemble another summary.
+    rc, out = _run([sys.executable, "-W", "error", "-m", "unittest", "discover", "-b",
+                    "-s", "tools/tests", "-p", module], 1800, children=children)
+    problems = []
+    count = 0
+    ran = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+    if rc != 0:
+        problems.append(f"tools test module {module} did not pass\n" + out[-4000:])
+    elif ran is None or ran.group(1) == "0":
+        problems.append(f"tools test module {module} exited 0 but ran no test; "
+                        f"the tools test count was not measured")
+    else:
+        count = int(ran.group(1))
+    if re.search(r"^OK \(.*skipped=[1-9]", out, re.M):
+        problems.append(f"tools test module {module} skipped tests; not every "
+                        f"reported test passed")
+    return count, problems
+
+
+def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]]:
+    """Run Cargo alongside the Python tools suite, one process per test module.
+
+    Every run must exit 0 and print its count. Return the Rust and Python
+    counts and any problems, including ignored Rust or skipped Python tests.
+    """
+    if modules is None:
+        modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
+    children = _Children()
+    pool = ThreadPoolExecutor(max_workers=pool_workers())
+    try:
+        # Summarize on each worker so futures retain only counts and diagnostics.
+        rust_run = pool.submit(_measure_rust, children=children)
+        tool_runs = [pool.submit(_measure_module, module, children=children) for module in modules]
+        rust, problems = rust_run.result()
+        if not tool_runs:
+            problems.insert(0, "found no tools test module")
+        tools_n = 0
+        for run in tool_runs:
+            count, issues = run.result()
+            tools_n += count
+            problems.extend(issues)
+        return rust, tools_n, problems
+    except BaseException:
+        children.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def main() -> int:
