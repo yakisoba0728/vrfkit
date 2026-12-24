@@ -100,7 +100,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--baseline", type=Path, required=True)
     ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
-    ap.add_argument("--corpus", type=Path, default=None,
+    ap.add_argument("--corpus", type=sc.input_path, default=None,
                     help="overrides the corpus path stored in the baseline")
     ap.add_argument("--jobs", type=int, default=1,
                     help="oracle processes to run at once (default 1); the result does not depend on it")

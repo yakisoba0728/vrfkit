@@ -925,6 +925,20 @@ class MainTests(TempDirTestCase):
         stored = json.loads((root / "baseline.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["replay"], "match.vrf")
 
+    def test_an_empty_replay_is_refused_before_measure_or_update(self):
+        baseline = self.tmp() / "baseline.json"
+        original = b'{"replay": "match.vrf"}'
+        baseline.write_bytes(original)
+        err = io.StringIO()
+        argv = ["guard", "--baseline", str(baseline), "--exe", sys.executable, "--replay", "", "--update"]
+        with (patch.object(guard, "measure") as measured, patch.object(sys, "argv", argv),
+              contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised):
+            guard.main()
+        self.assertEqual(raised.exception.code, 2)
+        measured.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), original)
+        self.assertIn("--replay", err.getvalue())
+
     def test_a_missing_replay_skips_unless_required(self):
         root = self.tmp()
         (root / "baseline.json").write_text(json.dumps({"replay": "missing.vrf"}),

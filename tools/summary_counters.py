@@ -11,6 +11,7 @@ Standard library only: check_decode_errors_corpus.py runs without pyarrow.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import ntpath
 import os
@@ -500,6 +501,13 @@ def missing_sections(path: Path, stored: dict, sections) -> bool:
         return False
     console(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
     return True
+
+
+def input_path(raw: str) -> Path:
+    """Refuse an empty command-line override before Path turns it into "."."""
+    if not raw:
+        raise argparse.ArgumentTypeError("expected a non-empty input path")
+    return Path(raw)
 
 
 def baseline_input(given: Path | None, stored: str) -> Path | None:

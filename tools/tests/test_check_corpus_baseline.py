@@ -3,6 +3,7 @@ unprinted counter must not be pinned (the same rule check_metrics_baseline.py
 applies), and a baseline naming no corpus is missing input.
 """
 import contextlib
+import io
 import json
 import os
 import sys
@@ -216,6 +217,20 @@ class UpdateCorpusNameTests(TempDirTestCase):
         self.assertEqual(measured.call_args.args[1], root / "build_9999")
         stored = json.loads((root / "baseline.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["corpus"], "build_9999")
+
+    def test_an_empty_corpus_is_refused_before_measure_or_update(self):
+        baseline = self.tmp() / "baseline.json"
+        original = b'{"corpus": "build_9999"}'
+        baseline.write_bytes(original)
+        err = io.StringIO()
+        argv = ["guard", "--baseline", str(baseline), "--exe", sys.executable, "--corpus", "", "--update"]
+        with (mock.patch.object(guard, "measure") as measured, mock.patch.object(sys, "argv", argv),
+              contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised):
+            guard.main()
+        self.assertEqual(raised.exception.code, 2)
+        measured.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), original)
+        self.assertIn("--corpus", err.getvalue())
 
 
 class NoCorpusNamedTests(unittest.TestCase):

@@ -519,7 +519,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--baseline", type=Path, required=True)
     ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
-    ap.add_argument("--replay", type=Path, default=None,
+    ap.add_argument("--replay", type=sc.input_path, default=None,
                     help="overrides the replay path stored in the baseline")
     ap.add_argument("--out", type=Path, default=None,
                     help="transactionally replaced export directory "
