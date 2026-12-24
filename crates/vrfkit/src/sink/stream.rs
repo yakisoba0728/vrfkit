@@ -24,9 +24,7 @@ use vrf_net::types::{FVector, NetworkGuid};
 use super::blobs::{FieldRoute, PlayerField};
 use super::field_names::FieldInfo;
 use super::intern::push_u32;
-use super::paths::{
-    channel_archetype, combined_candidate, retire_channel_archetype, set_channel_archetype,
-};
+use super::paths::{channel_archetype, retire_channel_archetype, set_channel_archetype};
 use super::rpc::copy_raw_bits;
 use super::{ExportSink, FieldValues, MovementCapture};
 
@@ -332,15 +330,6 @@ impl ExportSink<'_> {
         };
         self.stats.record_movement_decode(result.as_ref());
         failed
-    }
-
-    /// The `(class_path, archetype_path)` an actor channel is labelled with,
-    /// shared by open and close so the two cannot drift into a join key that
-    /// silently does not join.
-    fn actor_paths(&self, archetype: Option<NetworkGuid>) -> (Option<String>, Option<String>) {
-        let (outer, arch_path) = self.archetype_paths(archetype);
-        let combined = combined_candidate(outer.as_deref(), arch_path.as_deref());
-        (combined.or(outer), arch_path)
     }
 
     /// Capture one `PlayerIdentity` field of the current BombPlayerState actor,

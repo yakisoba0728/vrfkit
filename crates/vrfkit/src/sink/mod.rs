@@ -71,6 +71,8 @@ pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
     archetypes: FxHashMap<u32, ChannelArchetype>,
     block_paths: BlockPathMemo,
+    /// Shared by block and RPC parameter lookups on memo misses.
+    path_scratch: String,
     field_names: FieldNameMemo,
     /// Temporarily taken out while a caller pushes the decoded children.
     /// An early refusal just drops the scratch and leaves an empty decoder.

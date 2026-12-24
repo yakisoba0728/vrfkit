@@ -737,7 +737,12 @@ impl ExportSink<'_> {
         let cache: &NetGuidCache = cache;
         let entry = channel_state.field_names.group(cache, current_group_path);
         entry.param_group(rpc_handle, function_name, || {
-            Self::compute_rpc_param_group_path(cache, current_group_path, function_name)
+            Self::compute_rpc_param_group_path(
+                cache,
+                current_group_path,
+                function_name,
+                &mut channel_state.path_scratch,
+            )
         })
     }
 
@@ -753,11 +758,12 @@ impl ExportSink<'_> {
         cache: &NetGuidCache,
         current_group_path: &str,
         function_name: &str,
+        scratch: &mut String,
     ) -> Option<Arc<str>> {
         if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
-            let candidate = format!("{base}:{function_name}");
+            let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
             if cache.get_group_by_path(&candidate).is_some() {
-                return Some(Arc::from(candidate));
+                return Some(Arc::from(candidate.as_ref()));
             }
         }
 
@@ -901,7 +907,12 @@ mod tests {
 
         let mut cache = NetGuidCache::new();
         let find = |cache: &NetGuidCache, function: &str| {
-            super::ExportSink::compute_rpc_param_group_path(cache, "PC_ClassNetCache", function)
+            super::ExportSink::compute_rpc_param_group_path(
+                cache,
+                "PC_ClassNetCache",
+                function,
+                &mut String::new(),
+            )
         };
         for (index, (path, expected)) in [
             ("Fire", None),
@@ -917,6 +928,34 @@ mod tests {
                 .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
                 .unwrap();
             assert_eq!(find(&cache, "Fire").as_deref(), expected);
+        }
+    }
+
+    /// A direct alias keeps its spelling even with an ambiguous suffix.
+    #[test]
+    fn rpc_group_alias_keeps_the_queried_path() {
+        use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+        let core = "/Game/Characters/_Core/Example\u{e9}_C";
+        let class = format!("{core}_ClassNetCache");
+        for length in 255..=257 {
+            let function = format!("{}\u{e9}", "f".repeat(length - core.len() - 3));
+            let direct = format!("{core}:{function}");
+            let mut cache = NetGuidCache::new();
+            for (i, path) in [direct.replace("/_Core/", "/"), format!("Rival:{function}")]
+                .into_iter()
+                .enumerate()
+            {
+                cache
+                    .add_export_group(NetFieldExportGroup::new(path, i as u32, 1))
+                    .unwrap();
+            }
+            let hit = super::ExportSink::compute_rpc_param_group_path(
+                &cache,
+                &class,
+                &function,
+                &mut String::new(),
+            );
+            assert_eq!(hit.as_deref(), Some(direct.as_str()));
         }
     }
 
