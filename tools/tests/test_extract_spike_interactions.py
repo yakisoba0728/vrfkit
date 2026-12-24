@@ -526,6 +526,36 @@ class DefuseRpcTests(SpikeFixture):
         self.assertEqual((c["defuse starts also sent as an RPC"], c["defuse starts without an RPC"],
                           c["defuse start RPCs without an attempt"]), (0, 1, 1))
 
+    def test_rpcs_with_no_defuser_do_not_match_an_attempt_with_no_defuser(self):
+        for label, rows in (
+            ("missing", [rpc(6000, 49, "BombDefuseStartRPC", bit_count=0),
+                         rpc(7000, 52, "BombDefusedRPC", bit_count=0)]),
+            ("zero", [ref(6000, 49, "BombDefuseStartRPC.Defuser", 0),
+                      ref(7000, 52, "BombDefusedRPC.DefusingCharacter", 0)]),
+        ):
+            with self.subTest(label=label):
+                document = self.build(defuse_state(6000, 50, 1), defuse_state(7000, 54, 2), rows)
+                c = document["counts"]
+                self.assertEqual((c["defuse starts also sent as an RPC"],
+                                  c["defuse completions also sent as an RPC"],
+                                  c["defuse starts without an RPC"],
+                                  c["defuse completions without an RPC"],
+                                  c["defuse start RPCs without an attempt"],
+                                  c["defused RPCs without a completion"]),
+                                 (0, 0, 1, 1, 1, 1))
+                self.assertIsNone(document["defuse_attempts"][0]["defuser_net_guid"])
+
+    def test_an_orphan_completion_with_no_defuser_is_kept_and_not_matched_to_an_rpc(self):
+        document = self.build(defuse_state(7000, 60, 2),
+                              rpc(7000, 52, "BombDefusedRPC", bit_count=0))
+        attempt, = document["defuse_attempts"]
+        self.assertEqual((attempt["outcome"], attempt["start_time_ms"], attempt["defuser_net_guid"]),
+                         ("completed", None, None))
+        c = document["counts"]
+        self.assertEqual((c["defuse completions also sent as an RPC"],
+                          c["defuse completions without an RPC"],
+                          c["defused RPCs without a completion"]), (0, 1, 1))
+
     def checkpoint(self, t, defuser=A["pawn"], number=1):
         return [ref(t, 60, "BombDefuseCheckpointReachedRPC.Defuser", defuser),
                 rpc(t, 60, "BombDefuseCheckpointReachedRPC.CheckpointNumber", bit_count=32,

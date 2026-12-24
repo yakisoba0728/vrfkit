@@ -574,7 +574,8 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
 
 def _match_defuse_rpcs(calls, defuses, counts):
     """Match the `Comp_BombEvents` defuse RPCs to the attempts the TimedBomb
-    writes built, on time and defuser; every miss on either side is counted."""
+    writes built, on time and a shared non-null defuser; every miss on either
+    side is counted."""
     rpc = defaultdict(list)
     for call in calls:
         rpc[call["rpc"]].append(call)
@@ -588,7 +589,7 @@ def _match_defuse_rpcs(calls, defuses, counts):
         if attempt["start_time_ms"] is None:
             continue
         key = (attempt["start_time_ms"], attempt["defuser_net_guid"])
-        if starts[key] > 0:
+        if attempt["defuser_net_guid"] and starts[key] > 0:
             starts[key] -= 1
             counts["defuse starts also sent as an RPC"] += 1
         else:
@@ -600,7 +601,7 @@ def _match_defuse_rpcs(calls, defuses, counts):
         if attempt["outcome"] != "completed":
             continue
         key = (attempt["end_time_ms"], attempt["defuser_net_guid"])
-        if defused[key] > 0:
+        if attempt["defuser_net_guid"] and defused[key] > 0:
             defused[key] -= 1
             counts["defuse completions also sent as an RPC"] += 1
         else:
