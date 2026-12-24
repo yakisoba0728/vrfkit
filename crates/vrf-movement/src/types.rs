@@ -93,7 +93,8 @@ pub struct MovementContext {
 pub struct RpcDecodeResult {
     /// Total moves decoded across all updates.
     pub total_moves: u32,
-    /// Declared array capacity, not the number of changed character updates.
+    /// Sum of declared capacities across all updates arrays, saturating at
+    /// `u32::MAX`. A sparse array may change fewer characters than its capacity.
     pub update_count: u32,
     /// Losses, per occurrence; nonzero keeps the batch's payload as a raw row.
     /// A failed component stream loses itself, a failed framing read the rest

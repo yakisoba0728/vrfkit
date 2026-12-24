@@ -794,6 +794,7 @@ fn movement_context_distinguishes_repeated_arrays_and_sparse_update_indices() {
         })
         .collect();
     assert_eq!(actual, expected);
+    assert_eq!(result.update_count, 16, "two declared capacities of eight");
     assert_eq!(result.total_moves, 6);
     assert_eq!(result.error_count, 0);
 
