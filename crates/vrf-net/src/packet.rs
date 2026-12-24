@@ -51,7 +51,7 @@ struct PartialState {
 /// reaches the pipeline's reassembly accumulator as `ch_sequence`.
 ///
 /// The partial tracker is advisory: the pipeline strips its outputs
-/// (`has_partial_error`, `is_partial_completed`,
+/// (`has_partial_error`, `partial_error_kind`, `is_partial_completed`,
 /// [`PacketReadResult::partial_error_count`]) and its accumulator is the one
 /// partial authority. It stays because `read_packet` is public; without it
 /// that count would be a permanent 0.
@@ -308,29 +308,24 @@ impl RawPacketReader {
 
         if header.b_partial_initial {
             let overlapping = self.partial_bunches.contains_key(&header.ch_index);
+            if overlapping {
+                *partial_error_count += 1;
+                header.has_partial_error = true;
+                header.partial_error_kind = Some(PartialSequenceKind::OverlappingInitial);
+            }
 
             // An initial that is also final is a whole bunch: nothing is left
             // in flight, so no state is admitted or kept for it.
             if header.b_partial_final {
-                if overlapping {
-                    *partial_error_count += 1;
-                    header.has_partial_error = true;
-                }
                 self.partial_bunches.remove(&header.ch_index);
                 header.is_partial_completed = !header.has_partial_error;
                 return;
             }
 
-            if !self.partial_bunches.contains_key(&header.ch_index)
-                && self.partial_bunches.len() >= self.max_channels
-            {
+            if !overlapping && self.partial_bunches.len() >= self.max_channels {
                 *partial_error_count += 1;
                 header.has_partial_error = true;
                 return;
-            }
-            if overlapping {
-                *partial_error_count += 1;
-                header.has_partial_error = true;
             }
 
             self.partial_bunches.insert(
@@ -347,6 +342,7 @@ impl RawPacketReader {
         if let Some(kind) = self.validate_continuation(header) {
             *partial_error_count += 1;
             header.has_partial_error = true;
+            header.partial_error_kind = Some(kind);
             if kind == PartialSequenceKind::MismatchedContinuation {
                 self.partial_bunches.remove(&header.ch_index);
             }
@@ -645,6 +641,10 @@ mod tests {
             assert_eq!(result.partial_error_count, 1, "last: {last}");
             assert!(!headers[0].has_partial_error);
             assert!(headers[1].has_partial_error, "last: {last}");
+            assert_eq!(
+                headers[1].partial_error_kind,
+                Some(PartialSequenceKind::OverlappingInitial)
+            );
             assert!(!headers[1].is_partial_completed, "last: {last}");
             assert_eq!(reader.partial_bunches.len(), usize::from(!last));
         }
@@ -659,6 +659,10 @@ mod tests {
         let result = reader.read_packet(&packet, 2, |h, _| headers.push(h.clone()));
         assert_eq!(result.partial_error_count, 1);
         assert!(headers[0].has_partial_error);
+        assert_eq!(
+            headers[0].partial_error_kind,
+            Some(PartialSequenceKind::MissingInitial)
+        );
     }
 
     #[test]
@@ -677,6 +681,10 @@ mod tests {
         let result = reader.read_packet(&packet, 2, |h, _| headers.push(h.clone()));
         assert_eq!(result.partial_error_count, 1);
         assert!(headers[1].has_partial_error);
+        assert_eq!(
+            headers[1].partial_error_kind,
+            Some(PartialSequenceKind::MismatchedContinuation)
+        );
     }
 
     /// The advisory tracker's continuation rule does not overflow either: an

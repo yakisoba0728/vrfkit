@@ -205,30 +205,6 @@ impl PartialBunchAccumulator {
             };
         }
 
-        if payload_bit_count == 0 {
-            // Still a fragment that arrived, counted as the non-empty path does.
-            *stats_partial_fragments += 1;
-            // An errored final is not a completion (see the non-empty path).
-            // The assembly it just started holds no bits: retiring loses none.
-            if header.b_partial_final && header.has_partial_error {
-                self.retire_channel(ch_index);
-            } else if header.b_partial_final {
-                if let Some(state) = self.fragments.get_mut(&ch_index) {
-                    state.is_complete = true;
-                    header.is_partial_completed = true;
-                    *stats_partial_completed += 1;
-                }
-            }
-            return PartialBunchResult {
-                should_process: header.b_partial_final && !header.has_partial_error,
-                header,
-                discarded_bits: sequence_discarded_bits,
-                overlapping_initial,
-                displaced,
-                ..Default::default()
-            };
-        }
-
         // Refuse the fragment: retire the channel's assembly and report it
         // after whatever `validate_sequence` displaced -- unless this is an
         // initial, whose assembly is the empty one just started for it: no
@@ -248,7 +224,10 @@ impl PartialBunchAccumulator {
                 .saturating_add(payload_bit_count);
             displaced.extend(prior.map(|p| (p, cause)));
             let (error_kind, resource_limit) = match cause {
-                PartialDiscardCause::Sequence(kind) => (Some(kind), None),
+                PartialDiscardCause::Sequence(kind) => {
+                    header.partial_error_kind = Some(kind);
+                    (Some(kind), None)
+                }
                 PartialDiscardCause::Resource(limit) => (None, Some(limit)),
             };
             PartialBunchResult {
@@ -311,9 +290,11 @@ impl PartialBunchAccumulator {
             let kind = header
                 .partial_error_kind
                 .unwrap_or(PartialSequenceKind::OverlappingInitial);
-            let removed = self.take_as(ch_index, PartialDiscardCause::Sequence(kind));
-            let bits = removed.iter().map(|(p, _)| p.bit_count).sum();
-            displaced.extend(removed);
+            // A zero-bit final can still retire an earlier payload. An
+            // empty assembly on a replacement initial carries no lost bits.
+            let removed = self.retire_channel(ch_index).filter(|p| p.bit_count != 0);
+            let bits = removed.as_ref().map_or(0, |p| p.bit_count);
+            displaced.extend(removed.map(|p| (p, PartialDiscardCause::Sequence(kind))));
             bits
         } else {
             0
@@ -856,6 +837,7 @@ mod tests {
         c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
         let rejected = c.add(&mut acc, continuation(1, 0, false), &[0x07], 3);
         assert_eq!(rejected.discarded_bits, 11);
+        assert_eq!(rejected.header.partial_error_kind, rejected.error_kind);
         assert_eq!(
             rejected.error_kind,
             Some(PartialSequenceKind::NonByteAlignedFragment)
@@ -911,7 +893,34 @@ mod tests {
         c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
         let result = c.add(&mut acc, initial(1, 0, false), &[], 0);
         assert!(result.overlapping_initial);
+        assert_eq!(
+            result.error_kind,
+            Some(PartialSequenceKind::OverlappingInitial)
+        );
+        assert_eq!(result.header.partial_error_kind, result.error_kind);
         assert_eq!(c.errs, 1);
+    }
+
+    #[test]
+    fn a_flagged_empty_final_reports_the_assembly_it_discards() {
+        let mut acc = PartialBunchAccumulator::new();
+        let mut c = Counters::default();
+        c.add(&mut acc, initial(1, 1, true), &[0xAB], 8);
+        let kind = PartialSequenceKind::MismatchedContinuation;
+        let flagged = RawBunchHeader {
+            has_partial_error: true,
+            partial_error_kind: Some(kind),
+            ..reliable_final(1)
+        };
+        let result = c.add(&mut acc, flagged, &[], 0);
+        assert!(!result.should_process);
+        assert_eq!(result.discarded_bits, 8);
+        assert_eq!(result.displaced.len(), 1);
+        assert_eq!(result.displaced[0].0.buffer, [0xAB]);
+        assert_eq!(result.displaced[0].1, PartialDiscardCause::Sequence(kind));
+        assert_eq!(result.error_kind, Some(kind));
+        assert_eq!((acc.active_count(), acc.total_buffered_bits()), (0, 0));
+        assert_eq!((c.frags, c.comps), (2, 0));
     }
 
     /// An overlapping initial that is also refused on its own (unaligned, or
@@ -943,6 +952,9 @@ mod tests {
             let result = c.add(&mut acc, initial(1, 0, false), data, bits);
             assert!(result.overlapping_initial);
             assert_eq!(result.error_kind, error_kind);
+            if let Some(kind) = error_kind {
+                assert_eq!(result.header.partial_error_kind, Some(kind));
+            }
             assert_eq!(result.resource_limit, resource_limit);
             assert_eq!(result.displaced.len(), 1);
             assert_eq!(
