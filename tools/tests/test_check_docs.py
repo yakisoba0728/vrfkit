@@ -56,7 +56,7 @@ class CrateCoverageTests(unittest.TestCase):
         self.assertTrue(any("vrfkit" in p for p in problems))
 
 
-class LinkTests(unittest.TestCase):
+class LinkTests(TempDirTestCase):
     def test_a_dead_relative_link_is_reported(self):
         problems = guard.check_links(guard.USAGE, "[x](no_such_file.md)")
         self.assertTrue(any("no_such_file.md" in p for p in problems))
@@ -123,8 +123,28 @@ class LinkTests(unittest.TestCase):
             self.assertTrue((guard.REPO / name).is_file(), name)
             self.assertEqual(guard.check_links(guard.REPO / name, guard.read(guard.REPO / name)), [])
 
+    def test_link_boundaries_report_host_paths_overlong_and_directory_md(self):
+        root = self.tmp()
+        doc, existing = root / "doc.md", root / "exists.md"
+        existing.write_text("## T\n", encoding="utf-8")
+        for name in ("dir.md", "dir"):
+            (root / name).mkdir()
+        for target in ("a" * 5000 + ".md", "dir.md", str(existing),
+                       existing.as_posix().replace("/", "%2F")):
+            with self.subTest(target=target[:20]):
+                self.assertTrue(guard.check_links(doc, f"[x](<{target}>)"))
+        self.assertEqual(guard.check_links(doc, "[x](dir/)"), [])
 
-class AnchorTests(unittest.TestCase):
+    def test_anchor_lookup_reflects_changes_between_scans(self):
+        doc = self.tmp() / "doc.md"
+        doc.write_text("## Here\n", encoding="utf-8")
+        link = "[x](#here)"
+        self.assertFalse(guard.broken_markdown_anchors(doc, link))
+        doc.write_text("## Gone\n", encoding="utf-8")
+        self.assertTrue(guard.broken_markdown_anchors(doc, link))
+
+
+class AnchorTests(TempDirTestCase):
     """`check_links` checks only that a linked file exists; these check that a
     linked or cited heading exists by GitHub's slug rules."""
 
@@ -185,6 +205,12 @@ class AnchorTests(unittest.TestCase):
         for link in ("[a](TARGET.md#%EC%96%B4%EC%A9%8C%EA%B3%A0)", "[a](TARGET.md#어쩌고)"):
             with self.subTest(link=link):
                 self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, link, lookup), [])
+
+    def test_anchor_boundaries_report_overlong_and_encoded_nul_targets(self):
+        doc = self.tmp() / "doc.md"
+        too_long = Mock(side_effect=OSError("name too long"))
+        self.assertTrue(guard.broken_markdown_anchors(doc, "[x](a.md#x)", too_long))
+        self.assertTrue(guard.broken_markdown_anchors(doc, "[x](a%00.md#x)"))
 
     def test_link_titles_angle_brackets_and_percent_encoded_paths_in_anchors(self):
         lookup = self.lookup("## Name interning\n")

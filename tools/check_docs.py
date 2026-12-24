@@ -54,7 +54,7 @@ import subprocess
 import sys
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
 from atomic_io import console, strict_json_loads
@@ -318,6 +318,14 @@ def link_targets(line: str) -> list[str]:
     return [angle or bare for _, angle, bare in LINK_RE.findall(CODE_SPAN_RE.sub(" ", line))]
 
 
+def local_target(path: Path, target: str) -> Path:
+    """Resolve local names relative to their doc on every host."""
+    target = unquote(target)
+    if PureWindowsPath(target).anchor or "\0" in target:
+        raise ValueError("expected a relative link")
+    return path.parent / target
+
+
 def check_links(path: Path, text: str) -> list[str]:
     """Relative links of one doc that do not resolve. Fenced code blocks and
     inline code spans are blanked first (as `broken_markdown_anchors` skips
@@ -329,7 +337,12 @@ def check_links(path: Path, text: str) -> list[str]:
             if target.startswith(("http://", "https://", "#", "mailto:")):
                 continue
             target = target.split("#", 1)[0]
-            if target and not (path.parent / unquote(target)).exists():
+            try:
+                dest = local_target(path, target)
+                found = dest.is_file() if dest.suffix.lower() == ".md" else dest.exists()
+            except (OSError, ValueError):
+                found = False
+            if not found:
                 problems.append(f"{path.name}: link -> {target} does not resolve")
     return problems
 
@@ -645,7 +658,6 @@ def heading_anchors(text: str) -> set[str]:
     return anchors
 
 
-@functools.lru_cache(maxsize=None)
 def anchors_of(path: Path) -> frozenset[str] | None:
     """The anchors of a markdown file on disk; `None` when it does not exist."""
     return frozenset(heading_anchors(read(path))) if path.is_file() else None
@@ -663,10 +675,14 @@ def broken_markdown_anchors(path: Path, text: str, lookup=anchors_of,
             if target.startswith(("http://", "https://", "mailto:")) or "#" not in target:
                 continue
             file_part, fragment = target.split("#", 1)
-            dest = (path.parent / unquote(file_part)).resolve() if file_part else path
-            if not fragment or dest.suffix.lower() != ".md":
+            try:
+                dest = local_target(path, file_part).resolve() if file_part else path
+                if not fragment or dest.suffix.lower() != ".md":
+                    continue
+                anchors = lookup(dest)
+            except (OSError, ValueError, RuntimeError):
+                problems.append(f"{path.name}:{i}: cannot read link target {file_part}")
                 continue
-            anchors = lookup(dest)
             if anchors is None:
                 continue
             if checked is not None:
@@ -707,8 +723,9 @@ def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
     treated as an empty one."""
     checked = {} if checked is None else checked
     docs, code = checked.setdefault("docs", []), checked.setdefault("code", [])
+    lookup = functools.cache(anchors_of)
     problems = [p for path in link_checked_docs()
-                for p in broken_markdown_anchors(path, read(path), checked=docs)]
+                for p in broken_markdown_anchors(path, read(path), lookup, checked=docs)]
     try:
         code_rc, output = _run(
             ["git", "-C", str(REPO), "ls-files", "-z",
@@ -730,7 +747,7 @@ def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
             problems.append(f"{name}: could not read tracked source ({exc}); "
                             f"its references to docs went unchecked")
             continue
-        problems += broken_code_anchors(name, text, checked=code)
+        problems += broken_code_anchors(name, text, lookup, checked=code)
     # A scan that read nothing would otherwise pass.
     problems += [f"anchor check read no {what}" for what, found in
                  (("doc links", docs), ("code references to docs", code)) if not found]
