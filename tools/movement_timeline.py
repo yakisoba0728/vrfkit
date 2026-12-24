@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
@@ -52,6 +53,46 @@ TRACK = ("character_net_guid", "time_ms", "packet_id", "timestamp", "rotation_ya
          "unused_byte", "optional_byte", "variant1_flag", "movement_mode")
 XYZ = ("pos_x", "pos_y", "pos_z")
 VELOCITY = ("vel_x", "vel_y", "vel_z")
+_BATCH_ROWS = 65536
+
+
+def _arrays(batch, names):
+    columns = {k: batch.column(k) for k in names}
+    if names == TRACK:
+        columns["valid"] = pc.is_valid(columns.pop("movement_mode"))
+        columns["posture"] = pc.fill_null(pc.cast(columns.pop("optional_byte"), "int16"), -1)
+        columns["marker"] = pc.fill_null(pc.cast(columns.pop("variant1_flag"), "int8"), -1)
+    return {k: v.to_numpy(zero_copy_only=False) for k, v in columns.items()}
+
+
+def _read_columns(path, names):
+    """Keep the track in NumPy without retaining both full Arrow tables."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        size = source.metadata.num_rows
+        if not set(names).issubset(source.schema_arrow.names):
+            # ParquetFile silently omits missing columns. Preserve read_table's error.
+            return _arrays(read_parquet(path, columns=list(names)), names)
+        if size <= _BATCH_ROWS:
+            return _arrays(source.read(columns=list(names), use_threads=False), names)
+        out = {}
+        start = 0
+        for batch in source.iter_batches(batch_size=_BATCH_ROWS, columns=list(names), use_threads=False):
+            end = start + batch.num_rows
+            for key, values in _arrays(batch, names).items():
+                if not start:
+                    out[key] = np.empty(size, dtype=values.dtype)
+                elif out[key].dtype != values.dtype:
+                    # Arrow promotes an integer column when its first null appears.
+                    dtype = np.promote_types(out[key].dtype, values.dtype)
+                    if dtype != out[key].dtype:
+                        wider = np.empty(size, dtype=dtype)
+                        wider[:start] = out[key][:start]
+                        out[key] = wider
+                out[key][start:end] = values
+            start = end
+        if start != size:
+            raise WireError("movement_timeline_length")
+        return out
 
 
 def _search(values, target, lo, hi, *, right=False):
@@ -68,15 +109,11 @@ class Timeline:
 
     @classmethod
     def read(cls, companion, export):
-        inputs = read_parquet(companion, columns=list(TRACK))
-        movement = read_parquet(export / "movement.parquet", columns=list(XYZ + VELOCITY))
-        if len(inputs) != len(movement):
+        columns = _read_columns(companion, TRACK)
+        movement = _read_columns(export / "movement.parquet", XYZ + VELOCITY)
+        if len(columns["time_ms"]) != len(movement["pos_x"]):
             raise WireError("movement_timeline_length")
-        columns = {k: inputs[k].to_numpy() for k in TRACK[:6]}
-        columns["valid"] = pc.is_valid(inputs["movement_mode"]).to_numpy(zero_copy_only=False)
-        columns["posture"] = pc.fill_null(pc.cast(inputs["optional_byte"], "int16"), -1).to_numpy()
-        columns["marker"] = pc.fill_null(pc.cast(inputs["variant1_flag"], "int8"), -1).to_numpy()
-        return cls({**columns, **{k: movement[k].to_numpy() for k in XYZ + VELOCITY}})
+        return cls({**columns, **movement})
 
     def __init__(self, columns):
         self.data = columns

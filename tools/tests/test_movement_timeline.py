@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pyarrow as pa
@@ -152,3 +153,46 @@ class MovementTimelineTests(unittest.TestCase):
             self.assertEqual(t.align(200, 80, 40, 0)["status"], "absent")
             self.assertEqual(t.bracket(f.write(), True),
                              {"previous": None, "next": None, "comparison": "unbracketed"})
+
+    def test_batched_read_preserves_nullable_types_and_order(self):
+        companion = pa.table({
+            "character_net_guid": [202, 200, 200, 202, 200],
+            "time_ms": pa.array([75, 71, 85, 86, None], pa.uint32()),
+            "packet_id": [9, 8, 11, 11, 40],
+            "timestamp": [39, 39, 40, 40, 40],
+            "rotation_yaw_multiplier": [0, 16, 2, 0, 0],
+            "unused_byte": [1, 1, 3, 1, 5],
+            "optional_byte": [20, None, 20, 40, None],
+            "variant1_flag": [False, False, True, True, None],
+            "movement_mode": [1, None, 3, 5, 0],
+        })
+        x = pa.array([1., 0., 3., 1., None], pa.float32())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            pq.write_table(companion, path / "extra", row_group_size=3)
+            pipe.table(path, moves=[pipe.MOVE] * len(x), swap={"pos_x": x}, group_size=2)
+            with mock.patch.object(mt, "_BATCH_ROWS", 2):
+                track = mt.Timeline.read(path / "extra", path)
+            for key in mt.TRACK[:6]:
+                expected = companion[key].to_numpy()
+                self.assertEqual(track.data[key].dtype, expected.dtype, key)
+                np.testing.assert_array_equal(track.data[key], expected, key)
+            self.assertEqual(track.data["pos_x"].dtype, np.float32)
+            np.testing.assert_array_equal(track.data["pos_x"], x.to_numpy(zero_copy_only=False))
+            self.assertEqual(track.data["valid"].tolist(), [True, False, True, True, True])
+            self.assertEqual(track.data["posture"].tolist(), [20, -1, 20, 40, -1])
+            self.assertEqual(track.data["marker"].tolist(), [0, 0, 1, 1, -1])
+            self.assertEqual([actor for actor, _ in track.markers()], [200, 202])
+
+    def test_missing_fields_are_rejected_before_length_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            companion = pa.table({k: [0] for k in mt.TRACK})
+            pipe.table(path, moves=())
+            pq.write_table(companion.drop(["time_ms"]), path / "extra")
+            with self.assertRaisesRegex(pa.ArrowInvalid, "time_ms"):
+                mt.Timeline.read(path / "extra", path)
+            pq.write_table(companion, path / "extra")
+            pq.write_table(pa.table({"pos_x": [1.0, 2.0]}), path / "movement.parquet")
+            with self.assertRaisesRegex(pa.ArrowInvalid, "pos_y"):
+                mt.Timeline.read(path / "extra", path)
