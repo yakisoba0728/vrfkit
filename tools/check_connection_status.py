@@ -24,7 +24,7 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, rows_at, string_flags
+from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, rows_at, text_mask
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -40,19 +40,25 @@ def _rows(export, build, saved):
     path = export / ("checkpoint_fields.parquet" if saved else "fields.parquet")
     columns = COLUMNS + (["checkpoint_index", "checkpoint_id"] if saved else [])
     handles = routes(build)
+    groups = pa.array(GROUPS)
+    references = pa.array(sorted(REFERENCES))
 
     def mask(batch):
-        group, name = batch.column("group_path"), batch.column("field_name")
-        use = string_flags(name, lambda s: s is not None and s.startswith(ARRAY))
+        parent = text_mask(batch, "field_name", lambda name: pc.starts_with(name, ARRAY))
+        use = pc.fill_null(parent, False)
         use = pc.or_kleene(use, pc.equal(batch.column("compatible_checksum"), MEMBERS[0][1]))
         for path, handle in handles.items():
-            use = pc.or_kleene(use, pc.and_kleene(pc.equal(group, path), pc.equal(batch.column("handle"), handle)))
+            group = text_mask(batch, "group_path", lambda name: pc.equal(name, path))
+            use = pc.or_kleene(use, pc.and_kleene(group, pc.equal(batch.column("handle"), handle)))
         if not saved:
-            use = pc.or_kleene(use, pc.equal(group, team_state.TEAM))
-        refs = pc.and_(string_flags(group, GROUPS.__contains__), string_flags(name, REFERENCES.__contains__))
+            team = text_mask(batch, "group_path", lambda name: pc.equal(name, team_state.TEAM))
+            use = pc.or_kleene(use, team)
+        refs = pc.and_(text_mask(batch, "group_path", lambda group: pc.is_in(group, groups)),
+                       text_mask(batch, "field_name", lambda name: pc.is_in(name, references)))
         return pc.or_kleene(use, refs)
 
-    return iter_selected(path, columns, mask, probe_columns=PROBE)
+    # Team and identity updates are sparse. Every snapshot repeats the roster.
+    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE)
 
 
 def _actors(export, saved):

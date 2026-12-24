@@ -89,6 +89,19 @@ class CheckTests(TempDirTestCase):
         write_table(root, "checkpoint_export_fields", fields)
         return root
 
+    def test_dictionary_probes_select_the_same_physical_rows_in_both_streams(self):
+        root = self.fixture(main=[field_row(), *main_rows(), field_row(field_name=ARRAY)])
+        for saved, name in ((False, "fields"), (True, "checkpoint_fields")):
+            path = root / f"{name}.parquet"
+            expected = list(checker._rows(root, BUILD, saved))
+            with pq.ParquetFile(path) as source:
+                table = source.read(use_threads=False)
+            for column in ("field_name", "group_path"):
+                table = table.set_column(table.schema.get_field_index(column), column,
+                                         table[column].dictionary_encode())
+            pq.write_table(table, path, row_group_size=3)
+            self.assertEqual(list(checker._rows(root, BUILD, saved)), expected)
+
     def test_full_export_and_repeated_checkpoint_id(self):
         export = self.fixture()
         status, stdout, stderr = run_cli(checker.main, "--export-dir", export)
