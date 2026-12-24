@@ -64,8 +64,7 @@ pub struct PartialBunchAccumulator {
 }
 
 struct AccumulatorState {
-    ch_sequence: i32,
-    reliable: bool,
+    sequence: PartialSequence,
     is_complete: bool,
     /// The initial fragment's header and the bytes appended so far.
     partial: PreservedPartial,
@@ -247,31 +246,24 @@ impl PartialBunchAccumulator {
             return refuse(self, header, displaced, cause);
         }
 
-        if let Some(state) = self.fragments.get(&ch_index) {
-            let new_state_bits = state.partial.bit_count.checked_add(payload_bit_count);
-            let new_total_bits = self.total_buffered_bits.checked_add(payload_bit_count);
-            if new_state_bits.is_none()
-                || new_total_bits.is_none_or(|bits| bits > self.max_buffered_bits)
-            {
-                let cause = PartialDiscardCause::Resource(PartialResourceLimit::BufferedBits);
-                return refuse(self, header, displaced, cause);
-            }
-        }
         if let Some(state) = self.fragments.get_mut(&ch_index) {
             let partial = &mut state.partial;
+            let new_state_bits = partial.bit_count.checked_add(payload_bit_count);
+            let new_total_bits = self
+                .total_buffered_bits
+                .checked_add(payload_bit_count)
+                .filter(|&bits| bits <= self.max_buffered_bits);
+            let (Some(state_bits), Some(total_bits)) = (new_state_bits, new_total_bits) else {
+                let cause = PartialDiscardCause::Resource(PartialResourceLimit::BufferedBits);
+                return refuse(self, header, displaced, cause);
+            };
             debug_assert!(partial.bit_count % 8 == 0, "appending after a final");
             if !append_bytes(&mut partial.buffer, payload_data, payload_bit_count) {
                 let cause = PartialDiscardCause::Resource(PartialResourceLimit::Allocation);
                 return refuse(self, header, displaced, cause);
             }
-            partial.bit_count = partial
-                .bit_count
-                .checked_add(payload_bit_count)
-                .expect("checked above");
-            self.total_buffered_bits = self
-                .total_buffered_bits
-                .checked_add(payload_bit_count)
-                .expect("checked above");
+            partial.bit_count = state_bits;
+            self.total_buffered_bits = total_bits;
             *stats_partial_fragments += 1;
 
             // An overlapping initial that is also final arrives here errored:
@@ -370,8 +362,7 @@ impl PartialBunchAccumulator {
             self.fragments.insert(
                 ch_index,
                 AccumulatorState {
-                    ch_sequence: header.ch_sequence,
-                    reliable: header.b_reliable,
+                    sequence: PartialSequence::initial(header),
                     is_complete: false,
                     partial: PreservedPartial {
                         header: header.clone(),
@@ -383,19 +374,12 @@ impl PartialBunchAccumulator {
             return (true, displaced);
         }
 
-        // Continuation: it needs an assembly in flight, of the same
-        // reliability, at the next sequence number (an unreliable one may
-        // also repeat it). The sequence is compared only once the rest holds.
-        let error = match self.fragments.get(&ch_index) {
-            None => Some(PartialSequenceKind::MissingInitial),
-            Some(state) if state.is_complete => Some(PartialSequenceKind::MissingInitial),
-            Some(state) if state.reliable != header.b_reliable => {
-                Some(PartialSequenceKind::MismatchedContinuation)
-            }
-            Some(state) => (!continues(state.reliable, state.ch_sequence, header.ch_sequence))
-                .then_some(PartialSequenceKind::MismatchedContinuation),
-        };
-        if let Some(kind) = error {
+        let previous = self
+            .fragments
+            .get_mut(&ch_index)
+            .filter(|state| !state.is_complete)
+            .map(|state| &mut state.sequence);
+        if let Err(kind) = PartialSequence::advance(previous, header) {
             *stats_partial_errors += 1;
             header.has_partial_error = true;
             header.partial_error_kind = Some(kind);
@@ -405,9 +389,6 @@ impl PartialBunchAccumulator {
             );
         }
 
-        if let Some(state) = self.fragments.get_mut(&ch_index) {
-            state.ch_sequence = header.ch_sequence;
-        }
         (true, Vec::new())
     }
 
@@ -430,10 +411,36 @@ impl Default for PartialBunchAccumulator {
     }
 }
 
-/// Whether a continuation at sequence `next` follows an assembly last at
-/// `prev`: the next number, or for an unreliable one also a repeat.
-pub(crate) fn continues(reliable: bool, prev: i32, next: i32) -> bool {
-    prev.checked_add(1) == Some(next) || (!reliable && next == prev)
+/// The packet tracker's advisory sequence and the accumulator's authoritative
+/// sequence have independent lifetimes but the same continuation rules.
+pub(crate) struct PartialSequence {
+    number: i32,
+    reliable: bool,
+}
+
+impl PartialSequence {
+    pub(crate) fn initial(header: &RawBunchHeader) -> Self {
+        Self {
+            number: header.ch_sequence,
+            reliable: header.b_reliable,
+        }
+    }
+
+    /// Only unreliable fragments may repeat the current sequence number.
+    pub(crate) fn advance(
+        previous: Option<&mut Self>,
+        header: &RawBunchHeader,
+    ) -> Result<(), PartialSequenceKind> {
+        let state = previous.ok_or(PartialSequenceKind::MissingInitial)?;
+        let next = header.ch_sequence;
+        let follows =
+            state.number.checked_add(1) == Some(next) || (!state.reliable && next == state.number);
+        if state.reliable != header.b_reliable || !follows {
+            return Err(PartialSequenceKind::MismatchedContinuation);
+        }
+        state.number = next;
+        Ok(())
+    }
 }
 
 /// Append `bit_count` bits of `src` to `dst`, which ends on a byte boundary

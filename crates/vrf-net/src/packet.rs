@@ -6,7 +6,7 @@
 
 use vrf_bitio::BitReader;
 
-use crate::bunch::{RawBunchHeader, continues};
+use crate::bunch::{PartialSequence, RawBunchHeader};
 use crate::error::{PartialSequenceKind, Result};
 use crate::types::{ChannelCloseReason, MAX_ACTIVE_CHANNELS, MAX_PACKET_SIZE_BITS};
 
@@ -36,13 +36,6 @@ pub struct PacketReadResult {
     pub channel_limit_count: u32,
 }
 
-/// Per-channel state for partial bunch tracking within the packet reader.
-#[derive(Debug, Clone)]
-struct PartialState {
-    ch_sequence: i32,
-    reliable: bool,
-}
-
 /// Stateful packet reader, one per replay stream: per-channel partial-bunch
 /// tracking and reliable sequence numbers.
 ///
@@ -56,7 +49,7 @@ struct PartialState {
 /// partial authority. It stays because `read_packet` is public; without it
 /// that count would be a permanent 0.
 pub struct RawPacketReader {
-    partial_bunches: FxHashMap<u32, PartialState>,
+    partial_bunches: FxHashMap<u32, PartialSequence>,
     in_reliable_sequence: ChannelMap<i32>,
     max_channels: usize,
 }
@@ -328,45 +321,21 @@ impl RawPacketReader {
                 return;
             }
 
-            self.partial_bunches.insert(
-                header.ch_index,
-                PartialState {
-                    ch_sequence: header.ch_sequence,
-                    reliable: header.b_reliable,
-                },
-            );
+            self.partial_bunches
+                .insert(header.ch_index, PartialSequence::initial(header));
             return;
         }
 
-        // Continuation or final
-        if let Some(kind) = self.validate_continuation(header) {
+        let previous = self.partial_bunches.get_mut(&header.ch_index);
+        if let Err(kind) = PartialSequence::advance(previous, header) {
             *partial_error_count += 1;
             header.has_partial_error = true;
             header.partial_error_kind = Some(kind);
-            if kind == PartialSequenceKind::MismatchedContinuation {
-                self.partial_bunches.remove(&header.ch_index);
-            }
-            return;
-        }
-
-        if let Some(state) = self.partial_bunches.get_mut(&header.ch_index) {
-            state.ch_sequence = header.ch_sequence;
-            if header.b_partial_final {
-                header.is_partial_completed = true;
-            }
-        }
-        if header.b_partial_final {
+            self.partial_bunches.remove(&header.ch_index);
+        } else if header.b_partial_final {
+            header.is_partial_completed = true;
             self.partial_bunches.remove(&header.ch_index);
         }
-    }
-
-    fn validate_continuation(&self, header: &RawBunchHeader) -> Option<PartialSequenceKind> {
-        let Some(state) = self.partial_bunches.get(&header.ch_index) else {
-            return Some(PartialSequenceKind::MissingInitial);
-        };
-        let ok = state.reliable == header.b_reliable
-            && continues(state.reliable, state.ch_sequence, header.ch_sequence);
-        (!ok).then_some(PartialSequenceKind::MismatchedContinuation)
     }
 
     fn retire_channel(&mut self, ch_index: u32) {
