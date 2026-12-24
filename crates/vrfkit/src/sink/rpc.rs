@@ -11,13 +11,13 @@ use vrf_decode::{
     ArrayFieldSchema, DecodeErrorKind, EffectArrayKind, EffectBlobError, FieldType,
     LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
     LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
-    apply_overlay_resolved, decode_effect_blob_json,
+    apply_overlay_resolved, decode_effect_blob_json, validate_effect_blob_reader,
 };
 use vrf_schema::{FxHashSet, NetGuidCache};
 
 use vrf_export::FieldValue;
 
-use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute};
+use super::{ChannelState, ExportSink, ExportStats, FieldValues, MeasuredArrayRoute};
 
 type DecodedLeafColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
 
@@ -32,13 +32,28 @@ pub(super) struct EffectMemo(vrf_schema::FxHashMap<Box<[u8]>, CachedEffect>);
 struct CachedEffect {
     kind: EffectArrayKind,
     bits: u32,
-    json: String,
+    // A validation hit has no display text. An export hit can serve both.
+    json: Option<String>,
 }
 
 impl EffectMemo {
     const MAX_ENTRIES: usize = 256;
     const MAX_PAYLOAD_BYTES: usize = 80;
     const MAX_JSON_BYTES: usize = 192;
+
+    fn lookup(&self, kind: EffectArrayKind, raw: &[u8], bits: u32) -> Option<&CachedEffect> {
+        // A byte comparison alone would treat padding as payload.
+        self.0
+            .get(raw)
+            .filter(|hit| hit.kind == kind && hit.bits == bits)
+    }
+
+    fn remember(&mut self, raw: &[u8], value: CachedEffect) {
+        if self.0.len() >= Self::MAX_ENTRIES {
+            self.0.clear();
+        }
+        self.0.insert(raw.into(), value);
+    }
 
     fn decode(
         &mut self,
@@ -49,27 +64,51 @@ impl EffectMemo {
         if kind == EffectArrayKind::Vector || raw.len() > Self::MAX_PAYLOAD_BYTES {
             return decode_effect_blob_json(kind, raw, bits);
         }
-        if let Some(hit) = self.0.get(raw) {
-            // A byte comparison alone would treat padding as payload.
-            if hit.kind == kind && hit.bits == bits {
-                return Ok(hit.json.clone());
-            }
+        if let Some(json) = self
+            .lookup(kind, raw, bits)
+            .and_then(|hit| hit.json.as_ref())
+        {
+            return Ok(json.clone());
         }
         let json = decode_effect_blob_json(kind, raw, bits)?;
         if json.len() <= Self::MAX_JSON_BYTES {
-            if self.0.len() >= Self::MAX_ENTRIES {
-                self.0.clear();
-            }
-            self.0.insert(
-                raw.into(),
+            self.remember(
+                raw,
                 CachedEffect {
                     kind,
                     bits,
-                    json: json.clone(),
+                    json: Some(json.clone()),
                 },
             );
         }
         Ok(json)
+    }
+
+    fn validate(
+        &mut self,
+        kind: EffectArrayKind,
+        reader: BitReader<'_>,
+    ) -> Result<(), EffectBlobError> {
+        let remaining = reader.bits_remaining();
+        if kind == EffectArrayKind::Vector || remaining > (Self::MAX_PAYLOAD_BYTES * 8) as u64 {
+            return validate_effect_blob_reader(kind, reader);
+        }
+        let bits = remaining as u32;
+        let mut key = [0; Self::MAX_PAYLOAD_BYTES];
+        let raw = &mut key[..(bits as usize).div_ceil(8)];
+        reader.clone().copy_bits_to(raw, remaining)?;
+        if self.lookup(kind, raw, bits).is_none() {
+            validate_effect_blob_reader(kind, reader)?;
+            self.remember(
+                raw,
+                CachedEffect {
+                    kind,
+                    bits,
+                    json: None,
+                },
+            );
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +177,15 @@ pub(super) struct ParamRoute {
 }
 
 impl ParamRoute {
+    /// Array routes need a copied window for their child decoders, even
+    /// when the caller retains only counters. Effects only fill the parent.
+    fn has_children(self) -> bool {
+        self.life_change.is_some()
+            || self.targeting
+            || self.projectile_path
+            || self.spotted_characters
+    }
+
     /// Whether the map-click identity matched, for the memo's tests.
     #[cfg(test)]
     pub(super) fn targeting_for_test(self) -> bool {
@@ -169,6 +217,36 @@ impl ParamRoute {
                 && param_handle == 0
                 && param_name == Some("SpottedCharactersOnDeath")
                 && param_checksum == Some(3_592_556_648),
+        }
+    }
+}
+
+impl ExportStats {
+    /// Effect arrays use the overlay's error channel, including when the
+    /// original field had no type. Validation and export count them alike.
+    fn record_effect<T>(
+        &mut self,
+        result: Result<T, EffectBlobError>,
+        group: &str,
+        field: &str,
+        bits: u32,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.effect_blobs_decoded += 1;
+                Some(value)
+            }
+            Err(err) => {
+                self.overlay.decoded_err += 1;
+                self.overlay.error_report.record(
+                    group,
+                    field,
+                    FieldType::Raw,
+                    bits,
+                    effect_error_kind(&err),
+                );
+                None
+            }
         }
     }
 }
@@ -308,17 +386,29 @@ impl ExportSink<'_> {
                 }
             };
 
-            // A parameter with an additive route still needs its copied
-            // payload, even on a stats-only walk.
+            // No child rows need these bits. A typed overlay takes priority
+            // over the effect pass, so keep that case on the full path.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
-            if !self.retain_fields_and_movement && route == ParamRoute::default() {
+            if !self.retain_fields_and_movement
+                && !route.has_children()
+                && (route.effect.is_none() || !resolution.is_typed())
+            {
                 self.stats.check_plain_field(
                     resolution,
                     overlay_group,
                     param_name,
-                    sub,
+                    sub.clone(),
                     payload_bits,
                 );
+                // copy_raw_bits supplies no payload for a zero-bit field.
+                if let Some(kind) = route.effect.filter(|_| payload_bits != 0) {
+                    self.stats.record_effect(
+                        self.channel_state.effects.validate(kind, sub),
+                        overlay_group,
+                        &full_field_name,
+                        payload_bits,
+                    );
+                }
                 emitted_any = true;
                 continue;
             }
@@ -345,25 +435,12 @@ impl ExportSink<'_> {
             {
                 if let (Some(kind), Some(raw)) = (route.effect, raw_bits.as_deref()) {
                     // `payload_bits`, not `raw.len() * 8`: the padding is not data.
-                    match self.channel_state.effects.decode(kind, raw, payload_bits) {
-                        Ok(json) => {
-                            value_str = Some(json);
-                            self.stats.effect_blobs_decoded += 1;
-                        }
-                        Err(err) => {
-                            // Reaches "Decode errors": `stats.overlay` is the only
-                            // channel that survives the packet, so "Rows offered"
-                            // over-reports by the failure count (0 measured).
-                            self.stats.overlay.decoded_err += 1;
-                            self.stats.overlay.error_report.record(
-                                overlay_group,
-                                &full_field_name,
-                                FieldType::Raw,
-                                payload_bits,
-                                effect_error_kind(&err),
-                            );
-                        }
-                    }
+                    value_str = self.stats.record_effect(
+                        self.channel_state.effects.decode(kind, raw, payload_bits),
+                        overlay_group,
+                        &full_field_name,
+                        payload_bits,
+                    );
                 }
             }
 
@@ -921,6 +998,16 @@ mod tests {
         param: &str,
         array: &BitWriter,
     ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
+        parse_array_parameter(branch, function, param, array, true)
+    }
+
+    fn parse_array_parameter(
+        branch: &str,
+        function: &str,
+        param: &str,
+        array: &BitWriter,
+        retain: bool,
+    ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
         use crate::sink::test_fixtures::Rig;
         use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 
@@ -950,6 +1037,7 @@ mod tests {
         let (raw, width) = payload.finish();
         let stats = {
             let mut sink = rig.sink();
+            sink.retain_fields_and_movement = retain;
             sink.enable_measured_array_routes(branch);
             sink.set_current_group_path(Arc::from(
                 "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache",
@@ -1134,11 +1222,52 @@ mod tests {
     }
 
     #[test]
+    fn stats_only_effect_params_match_retained_rows_and_errors() {
+        for (value, expected) in [
+            (1.5, None),
+            (f32::NAN, Some(vrf_decode::DecodeErrorKind::Rejected)),
+        ] {
+            let (blob, width) = float_effect(value);
+            let mut bits = vrf_testkit::unpack(&blob);
+            bits.truncate(width as usize);
+            let parse = |retain| {
+                parse_array_parameter(
+                    "++Ares-Core+release-13.10",
+                    "PlayEffect",
+                    "FloatValues",
+                    &bits,
+                    retain,
+                )
+            };
+            let (rows, retained) = parse(true);
+            let (empty, checked) = parse(false);
+            assert!(empty.fields.is_empty());
+            assert_eq!(rows.fields.len(), 1);
+            assert_eq!(rows.fields[0].raw_bits.as_deref(), Some(blob.as_slice()));
+            assert_eq!(rows.fields[0].value_str().is_some(), expected.is_none());
+            assert_eq!(checked.counters(), retained.counters());
+            for stats in [checked, retained] {
+                assert_eq!(stats.effect_blobs_decoded, u64::from(expected.is_none()));
+                assert_eq!(stats.overlay.decoded_err, u64::from(expected.is_some()));
+                let errors = stats.overlay.error_report.top_n(1);
+                assert_eq!(errors.first().map(|r| r.error_kind), expected);
+            }
+        }
+    }
+
+    #[test]
     fn an_effect_hit_requires_the_same_kind_bits_and_bytes() {
         use EffectArrayKind::{Float, Object};
         let (raw, bits) = float_effect(1.5);
         let mut memo = EffectMemo::default();
         let expected = r#"[{"tag":1,"value":1.5}]"#;
+        let window = || vrf_bitio::BitReader::new(&raw);
+        memo.validate(Float, window()).unwrap();
+        assert!(memo.validate(Object, window()).is_err());
+        assert!(
+            memo.validate(Float, window().sub_reader(u64::from(bits - 1)).unwrap())
+                .is_err()
+        );
         assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
         assert_eq!(memo.0.len(), 1);
         // The same four bytes under the object grammar leave payload bits.

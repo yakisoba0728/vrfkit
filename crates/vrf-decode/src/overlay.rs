@@ -570,6 +570,16 @@ pub struct OverlayResolution {
     refused: bool,
 }
 
+impl OverlayResolution {
+    /// Whether applying this resolution will attempt a typed decode. An
+    /// untyped field (unmapped, Raw or Skip) cannot supply a value column.
+    #[must_use]
+    pub fn is_typed(self) -> bool {
+        self.entry
+            .is_some_and(|(ty, _)| !matches!(ty, FieldType::Raw | FieldType::Skip))
+    }
+}
+
 /// [`apply_overlay_with_checksum`]'s resolution step alone; see
 /// [`OverlayResolution`].
 #[must_use]
@@ -712,7 +722,7 @@ fn apply_resolved<I, O: Default>(
         }
     };
 
-    if matches!(field_type, FieldType::Raw | FieldType::Skip) {
+    if !resolution.is_typed() {
         stats.raw_or_skip += 1;
         return None;
     }

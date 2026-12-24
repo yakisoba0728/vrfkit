@@ -33,7 +33,7 @@ fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, ava
         None,
     );
     let mut expected = OverlayStats::default();
-    crate::apply_overlay_resolved(
+    let applied = crate::apply_overlay_resolved(
         resolved,
         "/test",
         Some(name),
@@ -41,6 +41,7 @@ fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, ava
         bits,
         &mut expected,
     );
+    assert_eq!(resolved.is_typed(), applied.is_some(), "{name}");
     for start in 0..8 {
         let (raw, len) = BitWriter::new()
             .repeat(true, start)
@@ -60,6 +61,7 @@ fn borrowed_overlay_respects_field_boundaries_and_zero_bit_enums() {
         entry("Enum", FieldType::EnumRemainingBits),
         entry("Position", FieldType::VectorFloat),
         entry("Raw", FieldType::Raw),
+        entry("Skip", FieldType::Skip),
     ];
     let table = OverlayTable::new(ENTRIES);
     let (raw, len) = BitWriter::new()
@@ -75,6 +77,7 @@ fn borrowed_overlay_respects_field_boundaries_and_zero_bit_enums() {
     assert_in_place(&table, "Enum", &[], 0, 0);
     assert_in_place(&table, "Enum", &raw, 1, 0);
     assert_in_place(&table, "Raw", &raw, 8, len);
+    assert_in_place(&table, "Skip", &raw, 8, len);
     assert_in_place(&table, "Unknown", &raw, 8, len);
 }
 
@@ -132,6 +135,10 @@ fn run(
             table, group, state, name, handle, checksum, raw, bits, &mut stats,
         ),
     };
+    if let Some(handle) = handle {
+        let resolution = crate::resolve_overlay(table, group, state, name, handle, checksum);
+        assert_eq!(resolution.is_typed(), result.is_some(), "{group} {name:?}");
+    }
     (result, stats)
 }
 

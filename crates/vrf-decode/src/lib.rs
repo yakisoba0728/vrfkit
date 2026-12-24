@@ -127,7 +127,9 @@ pub use array::{
 #[cfg(feature = "overlay")]
 pub use checksum_table::CHECKSUM_TYPES;
 #[cfg(feature = "effect")]
-pub use effect::{EffectArrayKind, EffectBlobError, decode_effect_blob_json};
+pub use effect::{
+    EffectArrayKind, EffectBlobError, decode_effect_blob_json, validate_effect_blob_reader,
+};
 #[cfg(feature = "overlay")]
 pub use overlay::{
     DecodeErrorKind, GroupHashState, MAX_OVERLAY_ERROR_BUCKETS, OverlayEntry, OverlayErrorReport,

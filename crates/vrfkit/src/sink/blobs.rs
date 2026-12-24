@@ -557,13 +557,27 @@ fn single_object_array_bits(raw: &[u8], bit_count: u32, member_encoded: u32) -> 
 
 /// Decode a leaf a rule typed; a failure counts in `failures` and leaves the
 /// columns null.
-fn decode_leaf(leaf: Leaf, raw: &[u8], bit_count: u32, failures: &mut u64) -> DecodedColumns {
+fn decode_leaf(
+    leaf: Leaf,
+    raw: &[u8],
+    bit_count: u32,
+    failures: &mut u64,
+    retain: bool,
+) -> DecodedColumns {
     let text = match leaf {
         Leaf::Field(field_type) => {
             return decode_leaf_with_stats(field_type, raw, bit_count, failures);
         }
         Leaf::Nested => return (None, None, None, None),
         Leaf::WeaponTheme => kill_weapon_theme(raw, bit_count),
+        Leaf::Effect(kind) if !retain => {
+            let valid = BitReader::with_bit_len(raw, u64::from(bit_count))
+                .is_ok_and(|reader| vrf_decode::validate_effect_blob_reader(kind, reader).is_ok());
+            if valid {
+                return DecodedColumns::default();
+            }
+            None
+        }
         Leaf::Effect(kind) => vrf_decode::decode_effect_blob_json(kind, raw, bit_count).ok(),
     };
     if text.is_none() {
@@ -1002,7 +1016,13 @@ impl ExportSink<'_> {
             let columns = {
                 let errors = &mut self.stats.array_leaf_decode_errors;
                 match leaf {
-                    Some(leaf) => decode_leaf(leaf, &f.raw_bits, f.bit_count, errors),
+                    Some(leaf) => decode_leaf(
+                        leaf,
+                        &f.raw_bits,
+                        f.bit_count,
+                        errors,
+                        self.retain_fields_and_movement,
+                    ),
                     // CombatReport-only: handle 3 is Int32 there and an FString in
                     // AbilityCastsThisRound.
                     None if kind == ArrayKind::Rounds => {

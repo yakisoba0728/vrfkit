@@ -88,7 +88,10 @@ pub(super) fn settle_field(
 /// adjacent handles with one agreed lower handle, which is what makes the pair
 /// derivable at all.
 pub fn scan_element_handles(raw: &[u8], bit_count: u32) -> Result<Option<EffectHandles>> {
-    let mut reader = new_blob_reader(raw, bit_count)?;
+    scan_reader(new_blob_reader(raw, bit_count)?)
+}
+
+pub(super) fn scan_reader(mut reader: BitReader<'_>) -> Result<Option<EffectHandles>> {
     let count = read_array_count(&mut reader, MAX_ARRAY_COUNT)?;
     let mut base: Option<u32> = None;
 
