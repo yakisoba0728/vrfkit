@@ -391,10 +391,19 @@ with its own field and be absent from the player roster. The
   (checksum 3644336026) is a `TArray`. The [force report](USAGE.md#following-state-changes)
   reads `HandleNumber` (checksum 1457545067, 32 bits) and `ModuleType`
   (checksum 2697682273, three bits).
-* `BaseReplayPlayerState.AllPlayersObfuscatedPlayerInformation` remains raw.
-  It shares checksum 1349268968 with the `OwnerExclusivePlayerInfo` array
-  but declares parent 29 and members 30 through 32. The latter route uses
-  parent 47 and members 48 through 50.
+* `AllPlayersObfuscatedPlayerInformation` (checksum 1349268968) has
+  four parent handles. `BaseJanusPlayerState` uses 26 or 29,
+  `BaseReplayPlayerState` uses 29 and `OwnerExclusivePlayerInfo` uses
+  50 or 47. One `BaseObserverPlayerState` checkpoint also uses 29.
+  The [Rust reader](RUST_API.md#additions-after-090) and
+  `tools/connection_windows.py` read the original array, including its
+  capacity, changed indices and omitted members. Offsets 1, 2 and 3
+  hold a 408-bit subject, a one-bit AFK flag and a three-bit status.
+  Only the owner route at parent 47 also has expanded export rows.
+  The usual upper bounds are five owner slots and ten player-state
+  slots. Four replays on 13.02 and 13.05 have eleven distinct players.
+  Two on 13.04 include a separate observer. Verify these identities
+  before accepting the extra slot. Keep all account values private.
 
 ### Round 2 data typing
 

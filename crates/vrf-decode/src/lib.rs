@@ -64,6 +64,8 @@ pub mod cnc;
 
 pub mod cellular_patch;
 
+pub mod connection_status;
+
 pub mod damage_assists;
 
 /// Numeric FastArray headers, item IDs and raw property windows.
