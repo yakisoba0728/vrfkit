@@ -290,6 +290,11 @@ class ExportTests(TempDirTestCase):
         self.assertFalse((root / "absent").exists())
         self.assertFalse(list(root.glob(".combat-*")))
 
+    def test_failed_history_write_closes_the_reader(self):
+        src = fixture(self.tmp())
+        with self.assert_failed_write_closes_readers(tool, "history.ndjson") as out:
+            tool.extract(src, out)
+
 
 if __name__ == "__main__":
     unittest.main()

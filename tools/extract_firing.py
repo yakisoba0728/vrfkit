@@ -7,6 +7,7 @@ made to turn a press into a shot, or a stop into an inferred end time.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 from itertools import groupby
 
 import pyarrow as pa
@@ -128,32 +129,34 @@ class Firing:
             self.points.append(hit)
 
     def read(self, export):
-        for key, block in groupby(_source(export), key=lambda item: item[0]):
-            source = ((i, row) for _, i, row in block)
-            if key == "commands":
-                for rows in location.grouped(source, self.roster.build):
-                    self._command(rows)
-            elif key == "damage":
-                for rows in damage.grouped(source):
-                    self._damage(rows)
-            else:
-                ledger = self.roster if key == "roster" else self.equipment
-                for i, row in source:
-                    record = ledger.observe(i, row)
-                    if record:
-                        self.emit("history", record)
+        with closing(_source(export)) as selected:
+            for key, block in groupby(selected, key=lambda item: item[0]):
+                source = ((i, row) for _, i, row in block)
+                if key == "commands":
+                    for rows in location.grouped(source, self.roster.build):
+                        self._command(rows)
+                elif key == "damage":
+                    for rows in damage.grouped(source):
+                        self._damage(rows)
+                else:
+                    ledger = self.roster if key == "roster" else self.equipment
+                    for i, row in source:
+                        record = ledger.observe(i, row)
+                        if record:
+                            self.emit("history", record)
         # Reuse the complete input pair and release batch readers. Retain
         # rejected calls as well as every primary and secondary button edge.
         manifest = strict_json_loads((export / "manifest.json").read_bytes())
         errors = Counter()
         source = inputs.observations(export, manifest, Counter(), errors)
-        for _, record in annotate(source, self.roster.build):
-            self.counts["input_calls"] += 1
-            edge = self.buttons.add(record, self.roster)
-            if edge:
-                self.emit("buttons", edge)
-                self.counts["button_edges"] += edge["status"] == "decoded"
-                self.counts["body_edges"] += bool(edge.get("body"))
+        with closing(source):
+            for _, record in annotate(source, self.roster.build):
+                self.counts["input_calls"] += 1
+                edge = self.buttons.add(record, self.roster)
+                if edge:
+                    self.emit("buttons", edge)
+                    self.counts["button_edges"] += edge["status"] == "decoded"
+                    self.counts["body_edges"] += bool(edge.get("body"))
         self.counts["input_state_errors"] += sum(errors.values())
         self.reasons.update({"input_state_" + key: value for key, value in errors.items()})
 

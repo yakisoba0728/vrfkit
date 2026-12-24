@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -53,42 +54,43 @@ def _source(export, stream):
 def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons):
     for stream in ("fields", "checkpoint_fields"):
         source = _source(export, stream)
-        checkpoint = stream == "checkpoint_fields"
-        if checkpoint:
-            source = list(source)
-            guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
-        for rows in force.grouped(source):
-            index, first = rows[0]
-            scope = first.get("checkpoint_index")
-            counts["observations"] += 1
-            counts["parameter_rows"] += len(rows)
-            counts["snapshot_rows"] += len(rows) if checkpoint else 0
-            measured = None
-            try:
-                event = force.decode(rows, build, declared.get(scope), guids[scope], actors[scope])
-                status = "decoded"
-            except WireError as error:
-                status, event = str(error), None
-                counts["rejected"] += 1
-                reasons[status] += 1
-            history.observe(rows, event)
-            if event is not None:
-                counts["decoded"] += 1
-                if not checkpoint:
-                    counts[event["kind"]] += 1
-                    if event["kind"] == "cleanup":
-                        counts["cleanup_handles"] += len(event["records"])
-                    else:
-                        measured = motion.observation(first, event)
-                        counts["motion_pairs"] += measured is not None
-                        counts["clock_crossings"] += bool(measured and measured.get("clock_crossing"))
-                        if event["kind"] == "predicted":
-                            history.points[index]["motion"] = measured
-            write_line(file, {"population": stream, "checkpoint_index": scope,
-                              "checkpoint_id": first.get("checkpoint_id"), "status": status,
-                              "identity": {k: first[k] for k in force.IDENTITY},
-                              "parameters": [witness(row, i, None) for i, row in rows], "event": event,
-                              "motion": measured})
+        with closing(source):
+            checkpoint = stream == "checkpoint_fields"
+            if checkpoint:
+                source = list(source)
+                guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
+            for rows in force.grouped(source):
+                index, first = rows[0]
+                scope = first.get("checkpoint_index")
+                counts["observations"] += 1
+                counts["parameter_rows"] += len(rows)
+                counts["snapshot_rows"] += len(rows) if checkpoint else 0
+                measured = None
+                try:
+                    event = force.decode(rows, build, declared.get(scope), guids[scope], actors[scope])
+                    status = "decoded"
+                except WireError as error:
+                    status, event = str(error), None
+                    counts["rejected"] += 1
+                    reasons[status] += 1
+                history.observe(rows, event)
+                if event is not None:
+                    counts["decoded"] += 1
+                    if not checkpoint:
+                        counts[event["kind"]] += 1
+                        if event["kind"] == "cleanup":
+                            counts["cleanup_handles"] += len(event["records"])
+                        else:
+                            measured = motion.observation(first, event)
+                            counts["motion_pairs"] += measured is not None
+                            counts["clock_crossings"] += bool(measured and measured.get("clock_crossing"))
+                            if event["kind"] == "predicted":
+                                history.points[index]["motion"] = measured
+                write_line(file, {"population": stream, "checkpoint_index": scope,
+                                  "checkpoint_id": first.get("checkpoint_id"), "status": status,
+                                  "identity": {k: first[k] for k in force.IDENTITY},
+                                  "parameters": [witness(row, i, None) for i, row in rows], "event": event,
+                                  "motion": measured})
 
 
 def _handles(export, history, matches, counts):

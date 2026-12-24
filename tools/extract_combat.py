@@ -7,6 +7,7 @@ A rejected window is recorded, never used as a partial observation.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 from itertools import groupby
 from operator import itemgetter
 
@@ -146,20 +147,21 @@ class Combat:
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
     def read(self, export):
-        for key, block in groupby(_source(export), key=itemgetter(0)):
-            source = map(itemgetter(1), block)
-            if key == "history":
-                for i, row in source:
-                    self.emit(key, self.roster.observe(i, row))
-            elif key == "damage":
-                for rows in damage.grouped(source):
-                    self._damage(rows)
-            elif key == "reports":
-                for rows in reports.grouped(source):
-                    self._report(rows)
-            else:
-                for rows in reports.grouped(source, "KillData"):
-                    self._kill(rows)
+        with closing(_source(export)) as selected:
+            for key, block in groupby(selected, key=itemgetter(0)):
+                source = map(itemgetter(1), block)
+                if key == "history":
+                    for i, row in source:
+                        self.emit(key, self.roster.observe(i, row))
+                elif key == "damage":
+                    for rows in damage.grouped(source):
+                        self._damage(rows)
+                elif key == "reports":
+                    for rows in reports.grouped(source):
+                        self._report(rows)
+                else:
+                    for rows in reports.grouped(source, "KillData"):
+                        self._kill(rows)
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
         for i, row in iter_selected(export / "events.parquet", EVENTS,

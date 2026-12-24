@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -223,7 +224,7 @@ def write(export, stage):
     events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
     timeline = Timeline(actors.to_pylist(), events.to_pylist())
     rows = state_rows(export, groups, clicks["clicks"])
-    with (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
+    with closing(rows), (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
         evidence = Evidence(rows, declared, build, timeline, out)
         for i, call in enumerate(clicks["clicks"]):
             if call["ability"] not in SMOKES:

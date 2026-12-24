@@ -184,6 +184,11 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(read(out, "changes"), [])
         self.assertIsNone(read(out, "damage")[0]["event"]["element_count"])
 
+    def test_failed_observation_write_closes_the_reader(self):
+        src = fixture(self.tmp())
+        with self.assert_failed_write_closes_readers(tool, "observations.ndjson") as out:
+            tool.extract(src, out)
+
     def test_output_protection_and_replay_local_main_registry(self):
         root = self.tmp()
         src = fixture(root)

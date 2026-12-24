@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -212,7 +213,8 @@ def write(export, stage):
                 yield i, row
 
     with ndjson_files(stage, OUTPUTS) as files:
-        _observations(items(), readers, history, files["observations"], counts, reasons)
+        with closing(items()) as source:
+            _observations(source, readers, history, files["observations"], counts, reasons)
         _observations(snapshots, readers, history, files["observations"], counts, reasons)
         _damage(damage, readers[None], history, files["damage"], counts, reasons)
         _report(history, files, counts)

@@ -644,6 +644,11 @@ class ReportTests(TempDirTestCase):
             else:
                 self.assertEqual(event["transfers"], [])
 
+    def test_failed_command_write_closes_the_reader(self):
+        src = fixture(self.tmp(), rows() + stop())
+        with self.assert_failed_write_closes_readers(tool, "commands.ndjson") as out:
+            tool.extract(src, out)
+
     def test_bad_call_is_recorded_and_fails_the_cli(self):
         root = self.tmp()
         invalid = stop()

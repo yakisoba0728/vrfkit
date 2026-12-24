@@ -2,7 +2,6 @@
 import json
 import struct
 import unittest
-from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -169,13 +168,10 @@ def actions(out):
 
 class ExtractionTests(TempDirTestCase):
     def test_failed_action_write_closes_the_reader(self):
-        root = self.tmp()
         pair = call(item(8, 666))
-        src = generate(root, [*state(), *pair, *pair])
-        with patch.object(tool, "write_line", side_effect=OSError("disk full")):
-            with self.assert_parquet_error(OSError, "disk full"):
-                tool.extract(src, root / "result")
-        self.assertEqual(list(root.iterdir()), [src])
+        src = generate(self.tmp(), [*state(), *pair, *pair])
+        with self.assert_failed_write_closes_readers(tool, "actions.ndjson") as out:
+            tool.extract(src, out)
 
     def test_same_packet_and_repeated_item_references_stay_distinct(self):
         root = self.tmp()

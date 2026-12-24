@@ -7,6 +7,7 @@ An endpoint coincidence alone never extends a GAS item through a gap.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
 
 import pyarrow as pa
@@ -165,15 +166,16 @@ class Evidence:
         def identity(pair):
             return tuple(pair[1][k] for k in users.ID)
 
-        for coords, section in groupby(_selected(export, queries), identity):
-            if coords[-1] == fx.CNC:
-                for rows in fx.grouped(section, decoder.build):
-                    record("effect", rows)
-            elif coords[-1] == users.USER:
-                record("user", list(section))
-            else:
-                for pair in section:
-                    record("gas", [pair])
+        with closing(_selected(export, queries)) as selected:
+            for coords, section in groupby(selected, identity):
+                if coords[-1] == fx.CNC:
+                    for rows in fx.grouped(section, decoder.build):
+                        record("effect", rows)
+                elif coords[-1] == users.USER:
+                    record("user", list(section))
+                else:
+                    for pair in section:
+                        record("gas", [pair])
 
     def link(self, entry, points, counts):
         actor, t, end = entry["actor_net_guid"], entry["start_ms"], entry["end_ms"]

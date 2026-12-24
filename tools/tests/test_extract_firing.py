@@ -256,6 +256,12 @@ class ExportTests(TempDirTestCase):
             self.assertNotIn(str(src), stderr)
         self.assertFalse(list(root.glob(".firing-*")))
 
+    def test_failed_history_or_button_write_closes_the_reader(self):
+        src = fixture(self.tmp())
+        for name in ("history.ndjson", "buttons.ndjson"):
+            with self.subTest(name=name), self.assert_failed_write_closes_readers(tool, name) as out:
+                tool.extract(src, out)
+
 
 if __name__ == "__main__":
     unittest.main()

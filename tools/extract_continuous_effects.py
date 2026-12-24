@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -94,8 +95,8 @@ def write(export, stage):
     counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     evidence, commands = Equipment(decoder), Commands()
     with ((stage / "commands.ndjson").open("w", encoding="utf-8", newline="\n") as calls,
-          (stage / "writes.ndjson").open("w", encoding="utf-8", newline="\n") as writes):
-        source = _fields(export, evidence, writes, counts, reasons)
+          (stage / "writes.ndjson").open("w", encoding="utf-8", newline="\n") as writes,
+          closing(_fields(export, evidence, writes, counts, reasons)) as source):
         for record in _commands(source, decoder, commands, counts, reasons):
             write_line(calls, record)
     with (stage / "links.ndjson").open("w", encoding="utf-8", newline="\n") as links:

@@ -29,6 +29,21 @@ class TempDirTestCase(unittest.TestCase):
                 self.assertTrue(readers)
                 self.assertTrue(all(reader.closed for reader in readers))
 
+    @contextlib.contextmanager
+    def assert_failed_write_closes_readers(self, module, filename, *, when=None):
+        """Fail the named NDJSON output while the input iterator is suspended."""
+        write = module.write_line
+
+        def fail(handle, record):
+            if Path(handle.name).name == filename and (when is None or when(record)):
+                raise OSError("disk full")
+            write(handle, record)
+
+        root = self.tmp()
+        with mock.patch.object(module, "write_line", fail), self.assert_parquet_error(OSError, "disk full"):
+            yield root / "report"
+        self.assertEqual(list(root.iterdir()), [])
+
 
 def read_parquet(path):
     """Materialize one fixture file and close its input before returning."""

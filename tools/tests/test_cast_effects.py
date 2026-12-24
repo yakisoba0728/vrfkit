@@ -255,6 +255,12 @@ class IntegrationTests(TempDirTestCase):
         receipt = tool.extract(synthetic(root, build=old, statistic=2902927578), root / "report")
         self.assertEqual(receipt["counts"]["linked_contexts"], 1)
 
+    def test_failed_owner_state_write_closes_the_reader(self):
+        src = synthetic(self.tmp())
+        with self.assert_failed_write_closes_readers(
+                tool, "state.ndjson", when=lambda record: record["field_name"] == "Owner") as out:
+            tool.extract(src, out)
+
     def test_an_owner_write_for_another_class_cannot_link_a_cast(self):
         root = self.tmp()
         src = synthetic(root)

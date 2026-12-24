@@ -15,6 +15,7 @@ import test_gameplay_effects as gas
 import test_input_actions as inputs
 
 import extract_force_modules as tool
+import rope_evidence
 
 USER = "/Script/ShooterGame.InteractableUserComponent"
 ROPE = "FXC_Ascender_OnRope_C"
@@ -273,6 +274,17 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(receipt["counts"]["rejected_damage"], 1)
         self.assertEqual(load(out, "handles")[0]["damage_row_ordinals"], [])
         self.assertEqual(load(out, "damage")[0]["parameters"][4]["raw_bits_hex"], "01")
+
+    def test_failed_observation_write_closes_the_reader(self):
+        src = fixture(self.tmp(), rope())
+        with self.assert_failed_write_closes_readers(tool, "observations.ndjson") as out:
+            tool.extract(src, out)
+
+    def test_failed_rope_record_write_closes_the_reader(self):
+        src = fixture(self.tmp(), rope())
+        with self.assert_failed_write_closes_readers(
+                rope_evidence, "rope_evidence.ndjson", when=lambda record: record["kind"] != "input") as out:
+            tool.extract(src, out)
 
     def test_rejection_preserves_raw_and_fails_the_cli(self):
         root = self.tmp()
