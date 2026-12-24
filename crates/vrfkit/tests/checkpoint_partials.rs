@@ -17,8 +17,7 @@ fn checkpoint_partial_rows_reach_the_partials_table() {
     let frames = frame(1.0, &[], 0, &[]);
     let packet = unfinished_partial_packet();
     let snapshot = checkpoint_tables(&frame(1.5, &[], 0, &[&packet]));
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     data.extend(chunk(2, &checkpoint(0, &snapshot, 0)));
     let replay = dir.join("checkpoint_partials.vrf");

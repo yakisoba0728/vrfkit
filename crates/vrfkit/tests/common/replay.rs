@@ -79,6 +79,27 @@ pub fn checkpoint(index: u32, archive: &[u8], trailing: usize) -> Vec<u8> {
     buf
 }
 
+/// A static actor with an unresolved ClassNetCache block. Seven zero wire
+/// bits become 0x61: the 12.10 tail XOR is 0xe5 and seed is 7 ^ actor 3.
+pub fn unresolved_packet() -> Vec<u8> {
+    let mut payload = BitWriter::new();
+    payload
+        .int_packed(3)
+        .extend_bits(&[false, true]) // ClassNetCache, actor
+        .int_packed(7)
+        .extend_bits(&[false; 7]);
+    let mut bits = BitWriter::new();
+    bits.extend_bits(&[true, true, false, false, true])
+        .int_packed(2)
+        .extend_bits(&[false, false, false, false])
+        .bit(true)
+        .int_packed(1)
+        .serialized_int(payload.len() as u32, 2 * 1024 * 8)
+        .extend_bits(&payload)
+        .bit(true);
+    pack(&bits)
+}
+
 /// A packet whose one reliable bunch opens a partial reassembly on channel 2
 /// and never finishes it: 8 payload bits at end of stream.
 pub fn unfinished_partial_packet() -> Vec<u8> {

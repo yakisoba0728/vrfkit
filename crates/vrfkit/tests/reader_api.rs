@@ -11,31 +11,9 @@ use vrfkit::{
 };
 
 fn replay(frames: &[u8]) -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(frames, frames.len())));
     data
-}
-
-/// A static actor with an unresolved ClassNetCache block. Seven zero wire
-/// bits become 0x61: the 12.10 tail XOR is 0xe5 and seed is 7 ^ actor 3.
-fn unresolved_packet() -> Vec<u8> {
-    let mut payload = BitWriter::new();
-    payload
-        .int_packed(3)
-        .extend_bits(&[false, true]) // ClassNetCache, actor
-        .int_packed(7)
-        .extend_bits(&[false; 7]);
-    let mut bits = BitWriter::new();
-    bits.extend_bits(&[true, true, false, false, true])
-        .int_packed(2)
-        .extend_bits(&[false, false, false, false])
-        .bit(true)
-        .int_packed(1)
-        .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-        .extend_bits(&payload)
-        .bit(true);
-    pack(&bits)
 }
 
 fn event_chunk() -> Vec<u8> {

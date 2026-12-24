@@ -7,12 +7,6 @@ use std::io::{Seek, SeekFrom, Write};
 
 use common::*;
 
-fn preamble() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
-
 fn main_chunk() -> Vec<u8> {
     let frames = frame(1.0, &[], 0, &[]);
     chunk(1, &replay_data(&frames, frames.len()))
@@ -23,7 +17,7 @@ fn validate_seeks_over_sparse_checkpoints_and_unknown_payloads() {
     let dir = scratch("cli-input", "validate-sparse");
     let path = dir.join("replay.vrf");
     let mut file = fs::File::create(&path).unwrap();
-    file.write_all(&preamble()).unwrap();
+    file.write_all(&replay_preamble()).unwrap();
     file.write_all(&main_chunk()).unwrap();
     for kind in [2_u32, 99] {
         file.write_all(&kind.to_le_bytes()).unwrap();
@@ -48,7 +42,7 @@ fn validate_rejects_a_late_invalid_skipped_payload() {
     let path = dir.join("replay.vrf");
     for kind in [0, 2, 99] {
         for size in [-1, 64] {
-            let mut data = preamble();
+            let mut data = replay_preamble();
             data.extend(main_chunk());
             add_u32(&mut data, kind);
             add_i32(&mut data, size);
@@ -72,7 +66,7 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
     let dir = scratch("cli-input", "export-sparse");
     let compact = dir.join("compact.vrf");
     let padded = dir.join("padded.vrf");
-    let mut data = preamble();
+    let mut data = replay_preamble();
     let snapshot = checkpoint_tables(&frame(2.0, &[], 0, &[&unfinished_partial_packet()]));
     for index in 0..2 {
         data.extend(main_chunk());
@@ -136,7 +130,7 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
     let dir = scratch("cli-input", "export-rollback");
     let path = dir.join("replay.vrf");
     let out = dir.join("out");
-    fs::write(&path, preamble()).unwrap();
+    fs::write(&path, replay_preamble()).unwrap();
     let first = vrfkit(&["export", path_arg(&path), "--out", path_arg(&out)]);
     assert_eq!(first.code, Some(0), "{}", first.stderr);
     let before: Vec<_> = fs::read_dir(&out)
@@ -148,7 +142,7 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
         .collect();
 
     let snapshot = checkpoint_tables(&frame(2.0, &[], 0, &[]));
-    let mut prefix = preamble();
+    let mut prefix = replay_preamble();
     prefix.extend(main_chunk());
     prefix.extend(chunk(2, &checkpoint(0, &snapshot, 0)));
     let mut bad_header = Vec::new();
@@ -194,7 +188,7 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
         let out = dir.join(name.replace('.', "-"));
         fs::create_dir(&out).unwrap();
         let source = out.join(name);
-        let data = preamble();
+        let data = replay_preamble();
         fs::write(&source, &data).unwrap();
         let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
         assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
@@ -215,7 +209,7 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
             let run = vrfkit(&["export", path_arg(input), "--out", path_arg(destination)]);
             assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
             assert!(run.stderr.contains("input replay"), "{}", run.stderr);
-            assert_eq!(fs::read(&source).unwrap(), preamble());
+            assert_eq!(fs::read(&source).unwrap(), replay_preamble());
             assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
         }
         fs::remove_file(input_alias).unwrap();
@@ -234,7 +228,7 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     fs::create_dir(&out).unwrap();
     fs::create_dir(&source_dir).unwrap();
     let source = source_dir.join("fields.parquet");
-    let data = preamble();
+    let data = replay_preamble();
     fs::write(&source, &data).unwrap();
     fs::hard_link(&source, out.join("fields.parquet")).unwrap();
     let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
@@ -253,7 +247,7 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
 /// A replay with one ReplayData chunk and one snapshot, and nothing a streaming
 /// reader would skip.
 fn compact_replay() -> Vec<u8> {
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(main_chunk());
     data.extend(chunk(
         2,
@@ -370,7 +364,7 @@ fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
             "container error: chunk payload: needed 64 bytes, only 0 available",
         ),
     ] {
-        let mut data = preamble();
+        let mut data = replay_preamble();
         data.extend(main_chunk());
         data.extend(suffix);
         fs::write(&path, &data).unwrap();
@@ -446,7 +440,7 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
             "checkpoint checkpoint1: checkpoint tables ended at ",
         ),
     ] {
-        let mut data = preamble();
+        let mut data = replay_preamble();
         data.extend(main_chunk());
         data.extend(&good);
         data.extend(second);

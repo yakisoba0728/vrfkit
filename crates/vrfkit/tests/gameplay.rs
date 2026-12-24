@@ -414,8 +414,7 @@ fn native_chunk(group: &str, bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn optional_projection_preserves_reader_order_and_checkpoint_scope() {
-    let mut bytes = replay_info(&Info::default());
-    bytes.extend(chunk(0, &header_payload()));
+    let mut bytes = replay_preamble();
     bytes.extend(native_chunk(
         "roundStarted",
         &payload(2, &[7], "EReplayEventGroup::RoundStart", 1.25, false),
@@ -449,8 +448,7 @@ fn optional_projection_preserves_reader_order_and_checkpoint_scope() {
 
 #[test]
 fn supported_malformed_event_can_stop_consumer_without_changing_raw_reader() {
-    let mut bytes = replay_info(&Info::default());
-    bytes.extend(chunk(0, &header_payload()));
+    let mut bytes = replay_preamble();
     bytes.extend(native_chunk("roundStarted", &[0xff]));
     bytes.extend(native_chunk("futureGroup", &[1, 2]));
     let mut raw_count = 0;

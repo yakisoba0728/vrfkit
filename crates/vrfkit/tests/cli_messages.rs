@@ -11,8 +11,7 @@ use common::*;
 
 fn replay() -> Vec<u8> {
     let frames = frame(1.0, &[], 0, &[]);
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(&frames, frames.len())));
     data
 }

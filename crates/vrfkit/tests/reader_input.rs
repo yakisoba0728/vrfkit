@@ -9,12 +9,6 @@ use std::io::{Seek, SeekFrom, Write};
 use common::*;
 use vrfkit::{ReadError, ReadOptions, ReplayEvent, ReplayReader};
 
-fn preamble() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
-
 fn event() -> Vec<u8> {
     let mut bytes = Vec::new();
     add_fstring(&mut bytes, "synthetic");
@@ -28,7 +22,7 @@ fn event() -> Vec<u8> {
 }
 
 fn mixed_replay() -> Vec<u8> {
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(event());
     for time in [1.0, 2.0] {
         let packet = unfinished_partial_packet();
@@ -75,7 +69,7 @@ fn file_callbacks_and_summary_equal_slice_input_in_wire_order() {
 #[test]
 fn every_truncated_chunk_preserves_errors_and_prior_callbacks() {
     let data = mixed_replay();
-    let start = preamble().len();
+    let start = replay_preamble().len();
     let dir = scratch("reader-input", "truncation");
     let path = dir.join("replay.vrf");
     for end in start..data.len() {
@@ -106,7 +100,7 @@ fn skipped_payloads_still_refuse_negative_or_out_of_file_lengths() {
     let path = dir.join("replay.vrf");
     for kind in [0, 1, 2, 3, 99] {
         for size in [-1, i32::MAX] {
-            let mut data = preamble();
+            let mut data = replay_preamble();
             data.extend(event());
             add_u32(&mut data, kind);
             add_i32(&mut data, size);
@@ -129,7 +123,7 @@ fn skipped_payloads_still_refuse_negative_or_out_of_file_lengths() {
 
 #[test]
 fn stopping_at_an_event_preserves_original_error_over_a_later_failure() {
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend(event());
     add_u32(&mut data, 1);
     add_i32(&mut data, -1);
@@ -160,7 +154,7 @@ fn large_sparse_skipped_chunks_are_counted_without_decoding() {
     let dir = scratch("reader-input", "sparse");
     let path = dir.join("replay.vrf");
     let mut file = fs::File::create(&path).unwrap();
-    file.write_all(&preamble()).unwrap();
+    file.write_all(&replay_preamble()).unwrap();
     for kind in [2_u32, 99] {
         file.write_all(&kind.to_le_bytes()).unwrap();
         file.write_all(&(32_i32 * 1024 * 1024).to_le_bytes())
@@ -193,7 +187,7 @@ fn a_buffered_chunk_over_the_encoded_cap_is_refused_before_it_is_allocated() {
     for kind in [1_u32, 2, 3] {
         for (size, over) in [(CAP + 1, true), (CAP, false)] {
             let mut file = fs::File::create(&path).unwrap();
-            file.write_all(&preamble()).unwrap();
+            file.write_all(&replay_preamble()).unwrap();
             file.write_all(&kind.to_le_bytes()).unwrap();
             file.write_all(&size.to_le_bytes()).unwrap();
             // Sparse: the declared body exists, so truncation cannot answer first.
@@ -220,7 +214,7 @@ fn a_buffered_chunk_over_the_encoded_cap_is_refused_before_it_is_allocated() {
 fn metadata_stop_and_missing_path_keep_existing_error_categories() {
     let dir = scratch("reader-input", "metadata-stop");
     let path = dir.join("replay.vrf");
-    let mut data = preamble();
+    let mut data = replay_preamble();
     data.extend([1, 2, 3]);
     fs::write(&path, data).unwrap();
     let mut calls = 0;

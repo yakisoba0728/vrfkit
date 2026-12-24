@@ -196,8 +196,7 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
         .i32((guid.len() / 8) as i32)
         .extend_bits(&guid);
     frames.splice(8..10, pack(&exports));
-    let mut result = replay_info(&Info::default());
-    result.extend(chunk(0, &header_payload()));
+    let mut result = replay_preamble();
     result.extend(chunk(1, &replay_data(&frames, frames.len())));
     result
 }

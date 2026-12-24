@@ -308,6 +308,14 @@ pub fn header_payload_for_branch(
     buf
 }
 
+/// Build a default replay with [`replay_info`] and a single Header chunk
+/// carrying [`header_payload`].
+pub fn replay_preamble() -> Vec<u8> {
+    let mut bytes = replay_info(&Info::default());
+    bytes.extend(chunk(0, &header_payload()));
+    bytes
+}
+
 /// An Oodle archive around one uncompressed Kraken block holding `plain`, then
 /// `unread` bytes inside the declared compressed size that no block reads.
 /// `0x4C 0x06` is block-header nibble `0xC` with the uncompressed bit set, then

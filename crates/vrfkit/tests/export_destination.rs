@@ -42,12 +42,6 @@ const CHECKPOINT_TABLES: [&str; 7] = [
     "checkpoint_export_fields.parquet",
 ];
 
-fn replay() -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
-    data
-}
-
 /// The names in `dir`, sorted.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -71,7 +65,7 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
     fs::create_dir_all(out.join("sub")).expect("create the destination");
     let replay_path = out.join("match.vrf");
     let files = [
-        (replay_path.clone(), replay()),
+        (replay_path.clone(), replay_preamble()),
         (out.join("precious.txt"), b"precious".to_vec()),
         (out.join("sub").join("notes.txt"), b"notes".to_vec()),
     ];
@@ -112,7 +106,7 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
 fn export_publishes_into_a_missing_or_an_empty_destination() {
     let dir = scratch("export_destination", "fresh");
     let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay()).expect("write the replay");
+    fs::write(&replay_path, replay_preamble()).expect("write the replay");
     let empty = dir.join("empty");
     fs::create_dir(&empty).expect("create the empty destination");
 
@@ -132,7 +126,7 @@ fn export_publishes_into_a_missing_or_an_empty_destination() {
 fn a_re_export_replaces_a_prior_export_and_names_the_tables_it_drops() {
     let dir = scratch("export_destination", "reexport");
     let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay()).expect("write the replay");
+    fs::write(&replay_path, replay_preamble()).expect("write the replay");
     let out = dir.join("out");
 
     let first = vrfkit(&[

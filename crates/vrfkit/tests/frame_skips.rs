@@ -39,8 +39,7 @@ fn replay(dir: &std::path::Path) -> PathBuf {
     let main_chunk = |frames: &[u8]| chunk(1, &replay_data(frames, frames.len()));
     let checkpoint_chunk =
         |index, frames: &[u8]| chunk(2, &checkpoint(index, &checkpoint_tables(frames), 0));
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     data.extend(main_chunk(&frame(f32::NAN, &[(12, 6), (17, 9)], 4, &[])));
     data.extend(checkpoint_chunk(
         0,
