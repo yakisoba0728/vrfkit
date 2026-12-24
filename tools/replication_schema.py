@@ -45,6 +45,19 @@ def _require_keys(table, *columns):
             raise InputError(f"null {column} in a checkpoint table")
 
 
+def _coordinate(table, name):
+    """A checkpoint join coordinate is a u32 even in a wider Parquet column."""
+    values = table[name]
+    if values.type == pa.uint32():
+        return values
+    if len(values) and not pa.types.is_integer(values.type):
+        raise InputError(f"expected integer {name} in a checkpoint table")
+    try:
+        return pc.cast(values, pa.uint32())
+    except pa.ArrowInvalid as exc:
+        raise InputError(f"out of range {name} in a checkpoint table") from exc
+
+
 @dataclass
 class CheckpointGroup:
     scope: int
@@ -84,6 +97,9 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         fields = f.read(columns=field_columns, use_threads=False)
     _require_keys(groups, *group_keys, "group_path")
     _require_keys(fields, *field_columns)
+    for table, keys in ((groups, group_keys), (fields, field_keys)):
+        for name in keys:
+            _coordinate(table, name)
     # Check all group keys before filtering. An unrelated group can share
     # the same ordinal as a selected group in a damaged table.
     selected, seen, conflicts = {}, set(), set()
@@ -98,7 +114,7 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
             selected[key] = CheckpointGroup(scope, path, row[2] if cross_check else None,
                                             row[-1] if slots else None)
     if selected and len(fields):
-        ordinal = fields[field_keys[1]]
+        ordinal = _coordinate(fields, field_keys[1])
         wanted = pa.array(sorted({key[1] for key in selected}), type=ordinal.type)
         for row in column_rows(fields.filter(pc.is_in(ordinal, value_set=wanted))):
             group = selected.get(row[:2])

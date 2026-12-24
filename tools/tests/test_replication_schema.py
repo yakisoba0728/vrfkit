@@ -10,7 +10,7 @@ from replication_schema import read_declarations, registries
 
 
 class CheckpointKeys(TempDirTestCase):
-    def declarations(self, *, duplicate=False, missing=None, paths=("A",)):
+    def declarations(self, *, duplicate=False, missing=None, paths=("A",), overrides=()):
         root = self.tmp()
         groups = {"checkpoint_index": [0, 1, 1], "ordinal": [0, 0, 0 if duplicate else 1],
                   "path_name_index": [2, 2, 3], "group_path": ["A", "A", "B"],
@@ -18,6 +18,8 @@ class CheckpointKeys(TempDirTestCase):
         fields = {"checkpoint_index": [0, 1], "group_ordinal": [0, 0],
                   "path_name_index": [2, 2], "handle": [0, 0],
                   "rendered_name": ["First", "Second"], "compatible_checksum": [4, 5]}
+        for table, column, values in overrides:
+            (groups if table == "groups" else fields)[column] = values
         for key, data in (("groups", groups), ("fields", fields)):
             if missing and key == missing[0]:
                 data[missing[1]][0] = None
@@ -38,6 +40,21 @@ class CheckpointKeys(TempDirTestCase):
         normal = self.declarations()
         self.assertEqual(normal[1].members["A"], {0: ("Second", 5)})
         self.assertEqual(self.declarations(duplicate=True), {i: normal[i] for i in (None, 0)})
+
+    def test_checkpoint_coordinates_check_range_before_matching_across_widths(self):
+        narrow = ("fields", "group_ordinal", pa.array([0, 0], pa.int8()))
+        with self.subTest(width="narrow"):
+            self.assertEqual(self.declarations(paths=("B",), overrides=[
+                narrow, ("groups", "ordinal", [0, 0, 255])]), self.declarations(paths=("B",)))
+        for table, column, values in (
+            ("groups", "ordinal", [2**32, 0, 1]),
+            ("groups", "checkpoint_index", [-1, 1, 1]),
+            ("fields", "group_ordinal", [0, -1]),
+            ("fields", "path_name_index", [0, 2**32]),
+            ("fields", "checkpoint_index", [0.0, 1.0]),
+        ):
+            with self.subTest(column=column), self.assertRaisesRegex(ValueError, column):
+                self.declarations(overrides=[(table, column, values)])
 
     def test_null_keys_do_not_alias_the_main_stream_or_an_unknown_group(self):
         for table, ordinal in (("groups", "ordinal"), ("fields", "group_ordinal")):
