@@ -22,7 +22,7 @@ import tomllib
 import zipfile
 import zlib
 
-from atomic_io import display_text, strict_json_loads
+from atomic_io import display_text, sha256_file, strict_json_loads
 
 REPO = Path(__file__).resolve().parents[1]
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -83,7 +83,7 @@ def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = Fals
     validate_identity(tag, commit)
     require_workspace_version(tag, repository)
     archive = directory / archive_name(tag)
-    expected = hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n"
+    expected = f"{sha256_file(archive)}  {archive.name}\n"
     if archive.with_suffix(".zip.sha256").read_text(encoding="ascii") != expected:
         raise ValueError("ZIP checksum or checksum filename does not match")
     with zipfile.ZipFile(archive) as bundle:
@@ -136,7 +136,7 @@ def create_package(executable: Path, directory: Path, tag: str, commit: str,
                 entry.create_system = 3
                 entry.external_attr = 0o100644 << 16
                 bundle.writestr(entry, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        digest = sha256_file(archive)
         archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
         return verify_package(directory, tag, commit, smoke=True, repository=repository)
     except BaseException:
