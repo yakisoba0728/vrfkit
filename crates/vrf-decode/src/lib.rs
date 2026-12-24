@@ -142,9 +142,8 @@ pub use overlay::{
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};
 
-/// Hex fixtures for the effect and struct-blob tests; the bit encoders are
-/// `vrf_testkit`'s.
-#[cfg(all(test, any(feature = "effect", feature = "structs")))]
+/// Hex fixtures for array, effect and struct-blob tests.
+#[cfg(all(test, any(feature = "array", feature = "effect", feature = "structs")))]
 pub(crate) mod test_bits {
     /// Bytes from hex digits; whitespace between them is ignored.
     pub(crate) fn hex(digits: &str) -> Vec<u8> {
