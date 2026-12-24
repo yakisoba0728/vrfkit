@@ -259,6 +259,30 @@ class SharedCliGuardTests(TempDirTestCase):
         self.assertIn("FAILED: bad row", err)
         self.assertFalse(out.exists())
 
+    def test_shared_clis_refuse_mixed_case_export_inputs(self):
+        export = self.tmp()
+        for name in ("Fields.PARQUET", "actors.Parquet", "MANIFEST.JSON"):
+            target = export / name
+            for kind in ("json", "parquet"):
+                with self.subTest(name=name, cli=kind):
+                    target.write_bytes(b"PROTECTED")
+                    called = []
+                    if kind == "json":
+                        def cli(argv):
+                            return atomic_io.run_json_cli(
+                                "", lambda e: called.append(1) or {"n": 1},
+                                lambda d, o: [], argv)
+                    else:
+                        def cli(argv):
+                            return atomic_io.parquet_cli(
+                                "", lambda e: called.append(1) or ([], {}, []),
+                                pa_schema(), "rows", argv, source=Path(__file__))
+                    code, _, err = run_cli(cli, "--export", export, "--out", target)
+                    self.assertEqual(code, 1)
+                    self.assertIn("output aliases an input or implementation file", err)
+                    self.assertEqual(target.read_bytes(), b"PROTECTED")
+                    self.assertEqual(called, [])
+
     def test_the_spike_carrier_will_not_overwrite_its_own_source(self):
         export = self.tmp()
         source = Path(extract_spike_carrier.__file__)

@@ -68,9 +68,8 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
     if output.suffix.lower() in (".vrf", ".replay") or resolved.suffix.lower() in (".vrf", ".replay"):
         raise ValueError("output must not be a replay path")
     manifest = export / "manifest.json"
-    parquet_files = [path for path in export.iterdir() if path.suffix.lower() == ".parquet"]
-    protected = [source, manifest, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
-                 *parquet_files]
+    protected = [source, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
+                 *atomic_io.protected_tables(export)]
     if manifest.exists():
         document = json.loads(manifest.read_text(encoding="utf-8"))
         if not isinstance(document, dict):

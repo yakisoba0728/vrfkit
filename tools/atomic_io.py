@@ -27,6 +27,15 @@ def export_inputs(export: Path) -> list[Path]:
     return [export / "manifest.json", *(export / f"{name}.parquet" for name in tables)]
 
 
+def protected_tables(export: Path):
+    """Reserve the manifest and every existing table, including derived tables."""
+    yield export / "manifest.json"
+    for path in export.glob("*"):
+        name = path.name.lower()
+        if name.endswith(".parquet") or (name == "manifest.json" and name != path.name):
+            yield path
+
+
 def sha256_file(path: Path) -> str:
     """Stream a file's SHA-256."""
     with path.open("rb") as stream:
@@ -68,8 +77,7 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        refuse_input_path(args.out, [*sources, Path(__file__), *args.export.glob("*.parquet"),
-                                     args.export / "manifest.json"])
+        refuse_input_path(args.out, [*sources, Path(__file__), *protected_tables(args.export)])
         options = {"indent": None, "ensure_ascii": True, "allow_nan": False, **dumps}
         with ExitStack() as stack:
             def array():
@@ -100,8 +108,7 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     ap.add_argument("--out", type=Path, required=True, help="output .parquet path")
     args = ap.parse_args(argv)
     try:
-        refuse_input_path(args.out, [*args.export.glob("*.parquet"), args.export / "manifest.json",
-                                     source, Path(__file__)])
+        refuse_input_path(args.out, [source, Path(__file__), *protected_tables(args.export)])
         rows, counts, problems = build(args.export)
     except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)

@@ -279,11 +279,13 @@ class ExportJsonlTests(TempDirTestCase):
         other_table.write_bytes(b"other table")
         upper_table = export / "actors.PARQUET"
         upper_table.write_bytes(b"upper table")
+        upper_manifest = export / "MANIFEST.JSON"
+        upper_manifest.write_text("{}", encoding="utf-8")
         replay = root / "original.data"
         replay.write_bytes(b"original replay")
         manifest = export / "manifest.json"
         manifest.write_text(json.dumps({"source_file": str(replay)}), encoding="utf-8")
-        for target in (export / "fields.parquet", other_table, upper_table, manifest, replay,
+        for target in (export / "fields.parquet", other_table, upper_table, manifest, upper_manifest, replay,
                        root / "match.vrf", root / "match.REPLAY"):
             with self.subTest(target=target.name):
                 before = target.read_bytes() if target.exists() else None
