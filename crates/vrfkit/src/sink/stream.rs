@@ -592,9 +592,6 @@ impl ReplicationSink for ExportSink<'_> {
         } else {
             Some(header.object_net_guid.0)
         };
-        self.current_is_abilities_and_buffs = !header.is_actor
-            && self.cache.get_path_by_guid(header.object_net_guid.0)
-                == Some(ABILITIES_AND_BUFFS_COMPONENT);
         self.stats.content_blocks += 1;
         let function_count = self.resolve_block(channel_index, actor_net_guid, header);
         self.record_checkpoint_block(channel_index, actor_net_guid, header, function_count, true);
@@ -627,11 +624,14 @@ impl ReplicationSink for ExportSink<'_> {
             };
         };
 
-        if self.current_is_abilities_and_buffs {
-            // 34 is the minimum of the measured 34..=65 band, not a declared
-            // count: safe only with the direct pre-remap component identity
-            // above and the strict checks below (one handle-1 RPC, exact end,
-            // set body flag).
+        // Only tails need the direct component path, before any group remap.
+        // Actor blocks have no object GUID. The cache is stable for the walk.
+        let component = self
+            .current_object_guid
+            .and_then(|id| self.cache.get_path_by_guid(id));
+        if component == Some(ABILITIES_AND_BUFFS_COMPONENT) {
+            // 34 is the minimum of the measured 34..=65 band. Require one
+            // handle-1 RPC, an exact end and a set body flag.
             let rpcs = decode_cnc_payload(&raw_tail, bit_count, ABILITIES_AND_BUFFS_FC);
             if let Some([rpc]) = rpcs.as_deref() {
                 let body = cnc_body(&raw_tail, bit_count, rpc)
@@ -1042,40 +1042,39 @@ mod tests {
         rig.cache
             .set_net_guid_path(145, ABILITIES_AND_BUFFS_COMPONENT, None);
         let mut sink = rig.sink();
-        let known_header = subobject_block(145, true);
-        sink.on_content_block(3, NetworkGuid(89), &known_header);
-        assert!(sink.current_is_abilities_and_buffs);
-
-        let header = subobject_block(144, true);
-        sink.on_content_block(3, NetworkGuid(89), &header);
-        assert!(
-            !sink.current_is_abilities_and_buffs,
-            "a following unresolved block must clear prior provenance"
-        );
-
-        let outcome = sink.on_rep_layout_tail(
-            NetworkGuid(89),
-            tail.len() as u32,
-            BitReader::with_bit_len(&tail_bytes, tail.len() as u64).unwrap(),
-        );
-
+        let reader = BitReader::with_bit_len(&tail_bytes, tail.len() as u64).unwrap();
+        let actor = NetworkGuid(89);
+        let bits = tail.len() as u32;
+        sink.on_content_block(3, actor, &subobject_block(145, true));
         assert_eq!(
-            outcome,
-            RepLayoutTailOutcome::Preserved {
-                cause: StreamFailureCause::UnverifiedRepLayoutTail,
-            }
+            sink.on_rep_layout_tail(actor, bits, reader.clone()),
+            RepLayoutTailOutcome::Decoded { rpc_count: 1 }
         );
-        assert_eq!(sink.records.fields.len(), 1);
-        let row = &sink.records.fields[0];
-        assert_eq!(
-            row.field_name.as_deref(),
-            Some(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)
-        );
-        assert_eq!(row.bit_count, tail.len() as u32);
-        assert_eq!(row.raw_bits.as_deref(), Some(tail_bytes.as_slice()));
-        assert_untyped(row);
-        assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 0);
-        assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 1);
+
+        // Neither an unresolved block nor an actor block may carry the
+        // previous identity forward, even if the header names that object.
+        let mut actor_header = actor_block(true);
+        actor_header.object_net_guid = NetworkGuid(145);
+        for header in [subobject_block(144, true), actor_header] {
+            sink.on_content_block(3, actor, &header);
+            assert_eq!(
+                sink.on_rep_layout_tail(actor, bits, reader.clone()),
+                RepLayoutTailOutcome::Preserved {
+                    cause: StreamFailureCause::UnverifiedRepLayoutTail,
+                }
+            );
+            let row = sink.records.fields.last().unwrap();
+            assert_eq!(
+                row.field_name.as_deref(),
+                Some(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)
+            );
+            assert_eq!(row.bit_count, bits);
+            assert_eq!(row.raw_bits.as_deref(), Some(tail_bytes.as_slice()));
+            assert_untyped(row);
+        }
+        assert_eq!(sink.records.fields.len(), 3);
+        assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 1);
+        assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 2);
     }
 
     #[test]

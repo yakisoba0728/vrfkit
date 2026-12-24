@@ -704,9 +704,6 @@ pub struct ExportSink<'a> {
     current_actor_guid: u32,
     /// Subobject GUID of the block being walked; `None` for actor blocks.
     current_object_guid: Option<u32>,
-    /// True only when the replay's direct, pre-remap object path is exactly the
-    /// measured component that carries the chained fc=34 ClassNetCache stream.
-    current_is_abilities_and_buffs: bool,
     /// Interned: a block's rows share one allocation of the path ([`intern`]).
     current_group_path: Arc<str>,
     /// The half-finished overlay key hash for [`current_group_path`](Self::current_group_path),
@@ -752,7 +749,6 @@ impl<'a> ExportSink<'a> {
             current_channel: 0,
             current_actor_guid: 0,
             current_object_guid: None,
-            current_is_abilities_and_buffs: false,
             current_group_path,
             current_group_hash,
             current_group_resolution_source: "unset",
