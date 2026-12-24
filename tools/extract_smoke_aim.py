@@ -6,19 +6,12 @@ that a target was known at release. Missing links and ties stay visible.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
-import json
-from pathlib import Path
-import sys
-
-import pyarrow as pa
 
 from ability_resources import AMOUNT, TARGETING
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, sha256_file as sha, staged_output,
+                       strict_json_loads, write_line)
 import combat_stream
-from effect_links import write_line
 import extract_ability_resources as resources
 from smoke_aim import Aim, ZONE_WINDOW
 from smoke_fields import PAWNS, RELEASE
@@ -167,16 +160,13 @@ class Report:
 
 def write(export, stage, saved):
     root = stage / "resources"
-    with ExitStack() as stack:
-        handles = {name: stack.enter_context((stage / (name+".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                   for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as handles:
         report = Report(handles)
         build = report.run(export, root, saved)
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
             "counts": report.counts, "rejection_reasons": report.reasons, "windows_ms": WINDOWS,
-            "output_sha256": {p.name: sha(p) for p in stage.glob("*.ndjson")},
-            "resource_receipt_sha256": sha(root / "receipt.json"),
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES),
+            "resource_receipt_sha256": sha(root / "receipt.json")}
 
 
 def extract(export, out, *, with_checkpoints=False):
@@ -185,19 +175,7 @@ def extract(export, out, *, with_checkpoints=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--with-checkpoints", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir, with_checkpoints=args.with_checkpoints)
-    except (OSError, KeyError, TypeError, ValueError, pa.ArrowException) as error:
-        print(f"smoke input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "smoke", argv, checkpoints=True)
 
 
 if __name__ == "__main__":

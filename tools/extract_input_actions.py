@@ -17,7 +17,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
@@ -236,7 +236,7 @@ def write(export, stage):
             batches.open("w", encoding="utf-8", newline="\n") as grouped:
         for batch, record in annotate(stream, build):
             if batch is not None:
-                grouped.write(json.dumps(batch, separators=(",", ":"), allow_nan=False) + "\n")
+                write_line(grouped, batch)
                 releases["batches"] += 1
                 releases[batch["family"]] += 1
                 releases["calls"] += batch["action_count"]
@@ -246,7 +246,7 @@ def write(export, stage):
                 releases["jump"] += batch["jump_release"]
                 releases["interaction"] += batch["interaction_release"]
             counts["calls"] += 1
-            handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            write_line(handle, record)
             value = record["input"]
             if value is None:
                 counts["rejected"] += 1

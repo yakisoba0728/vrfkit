@@ -11,8 +11,9 @@ from collections import defaultdict
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import write_line
 from continuous_values import scalar, small
-from effect_links import witness, write_line
+from effect_links import witness
 from inventory_slots import BUILDS, reference
 from wire_bits import WireError, iter_selected, text
 

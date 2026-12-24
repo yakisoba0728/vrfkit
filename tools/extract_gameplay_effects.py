@@ -16,7 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
@@ -188,7 +188,7 @@ class Histories:
         item["end_reason"] = reason
         item["delete_time_ms"] = record["identity"]["time_ms"] if record else None
         item["delete_row_ordinal"] = record["physical_row_ordinal"] if record else None
-        _write_line(self.output, item)
+        write_line(self.output, item)
         self.counts[{"deleted": "deleted_histories", "stream_end": "open_at_stream_end"}.get(
             reason, "interrupted_histories")] += 1
 
@@ -244,10 +244,6 @@ class Histories:
                 self.close(item, "stream_end")
 
 
-def _write_line(handle, value):
-    handle.write(json.dumps(value, separators=(",", ":"), allow_nan=False) + "\n")
-
-
 def _tally(counts, record):
     counts["windows"] += 1
     delta = record["delta"]
@@ -275,7 +271,7 @@ def write(export, stage):
             for ordinal, row in selected_rows(export, stream):
                 i = row.get("checkpoint_index")
                 record = observation(row, ordinal, stream, build, declared.get(i), guids[i], actors[i])
-                _write_line(windows, record)
+                write_line(windows, record)
                 _tally(counts, record)
                 _tally(routes[stream][record["route"]], record)
                 if record["delta"] is None:

@@ -14,7 +14,7 @@ import sys
 
 import pyarrow as pa
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
 from check_connection_status import main_history
 from connection_changes import changes
 from connection_controllers import Assignments
@@ -78,11 +78,11 @@ def write(export, stage):
                 counts["afk_true"] += record["afk"]
                 counts["status_" + str(record["status"])] += 1
             history.member_origins(record["votes"])
-            stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
+            write_line(stream, record)
     bindings = stage / "controllers.ndjson"
     with bindings.open("w", encoding="utf-8", newline="\n") as stream:
         for record in controllers.records(history):
-            stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
+            write_line(stream, record)
     return {
         "schema_version": 1, "replay_build": build, "counts": counts,
         "conflicts": conflicts.summary(), "controllers": controllers.counts, "fields": inputs,

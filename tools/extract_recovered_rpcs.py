@@ -17,7 +17,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
@@ -190,7 +190,7 @@ def write(export, stage):
     path = stage / "calls.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as output:
         for record in observations(export, schema, registry[None], actors[None]):
-            output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            write_line(output, record)
             counts["windows"] += 1
             counts["raw_bits"] += record["identity"]["bit_count"]
             group = record["identity"]["group_path"]

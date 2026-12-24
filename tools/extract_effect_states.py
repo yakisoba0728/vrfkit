@@ -7,16 +7,10 @@ preserved with its reason and makes the command exit nonzero.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
-import json
-from pathlib import Path
-import sys
 
-import pyarrow as pa
-
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
+                       strict_json_loads, write_line)
 import charge_fields as charge
 import combat_stream
 import communication_calls as voice
@@ -24,7 +18,7 @@ from communication_links import Signals
 import continuous_effects as effects
 from effect_charge import Charges
 from effect_custody import Custody
-from effect_links import witness, write_line
+from effect_links import witness
 from effect_participants import Participants
 from effect_projectiles import Projectiles
 from effect_records import Records
@@ -221,17 +215,14 @@ class States:
 
 def write(export, stage, with_checkpoints):
     roster = combat_stream.roster(export)
-    with ExitStack() as stack:
-        files = {name: stack.enter_context((stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         states = States(roster, stream.plants(export), files)
         states.read(export, with_checkpoints)
         states.compare()
     return {"schema_version": 1, "replay_build": roster.build, "with_checkpoints": with_checkpoints,
             "counts": states.counts, "rejection_reasons": states.reasons, "link_bases": states.bases,
             "decoded_functions": states.functions,
-            "output_sha256": {path.name: sha(path) for path in stage.glob("*.ndjson")},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out, *, with_checkpoints=False):
@@ -240,19 +231,8 @@ def extract(export, out, *, with_checkpoints=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--with-checkpoints", action="store_true", help="also read the checkpoint state tables")
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir, with_checkpoints=args.with_checkpoints)
-    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
-        print(f"effect state input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "effect state", argv, checkpoints=True,
+                          checkpoint_help="also read the checkpoint state tables")
 
 
 if __name__ == "__main__":

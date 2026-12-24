@@ -18,8 +18,8 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import witness, write_line
+from atomic_io import sha256_file as sha, staged_output, write_line
+from effect_links import witness
 import extract_gameplay_effects as gas
 import levitation as wire
 import levitation_force

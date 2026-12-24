@@ -17,7 +17,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
@@ -161,7 +161,7 @@ def write(export, stage):
             counts = totals[stream] = Counter(dict.fromkeys(COUNTERS, 0))
             for record in observations(export, stream, build, declared):
                 counts["windows"] += 1
-                handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+                write_line(handle, record)
                 if record["elements"] is None:
                     counts["rejected"] += 1
                     reasons[record["status"]] += 1

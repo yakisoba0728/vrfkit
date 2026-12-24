@@ -12,9 +12,10 @@ from itertools import groupby
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import write_line
 import continuous_effects as fx
 from continuous_tracks import KEY
-from effect_links import witness, write_line
+from effect_links import witness
 from extract_continuous_effects import COLUMNS
 import extract_gameplay_effects as gas
 import extract_input_actions as actions

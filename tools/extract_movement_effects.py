@@ -16,8 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import write_line
+from atomic_io import sha256_file as sha, staged_output, write_line
 import extract_input_actions as actions
 from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement

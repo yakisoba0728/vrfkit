@@ -17,9 +17,9 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
-from effect_links import actor_ref, witness, write_line
+from effect_links import actor_ref, witness
 import extract_ability_stats as stats
 import extract_gameplay_effects as gas
 import extract_map_targeting as maps

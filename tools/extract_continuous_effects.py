@@ -15,10 +15,9 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 import continuous_effects as wire
 from continuous_tracks import Commands
-from effect_links import write_line
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
 from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text

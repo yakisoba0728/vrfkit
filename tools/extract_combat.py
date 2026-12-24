@@ -6,18 +6,13 @@ A rejected window is recorded, never used as a partial observation.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
 from itertools import groupby
-import json
-from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
 import combat_actors as actors
 from combat_compare import Reports
 from combat_history import History
@@ -26,7 +21,6 @@ import combat_reports as reports
 from combat_scores import Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
-from effect_links import write_line
 from extract_kill_observations import GROUP as KILL_GROUP
 from extract_section_observations import FIELDS
 from wire_bits import WireError, iter_selected, text
@@ -203,16 +197,13 @@ class Combat:
 
 def write(export, stage):
     roster = stream.roster(export)
-    with ExitStack() as stack:
-        files = {name: stack.enter_context((stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         data = Combat(roster, files)
         data.read(export)
         data.compare()
     return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
             "rejection_reasons": data.reasons,
-            "output_sha256": {path.name: sha(path) for path in stage.glob("*.ndjson")},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out):
@@ -220,19 +211,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        # Error text can contain a path or an identifier.
-        print(f"combat input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "combat", argv)
 
 
 if __name__ == "__main__":

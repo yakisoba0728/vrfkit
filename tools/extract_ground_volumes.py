@@ -34,7 +34,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from wire_bits import Bits, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text
 
 SCHEMA_VERSION = 2
@@ -474,11 +474,11 @@ def write(export_dir: Path, stage: Path) -> dict:
                     counts["changed_items"] += len(items)
                     for item in items:
                         out = item_record(record, item, owners, objects, declared_items, counts, build)
-                        items_out.write(json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n")
+                        write_line(items_out, out)
                 else:
                     counts["rejected"] += 1
                     reasons[record["status"]] += 1
-                windows.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+                write_line(windows, record)
     return {
         "schema_version": SCHEMA_VERSION, "replay_build": build,
         "counts": dict(counts), "rejection_reasons": dict(reasons),

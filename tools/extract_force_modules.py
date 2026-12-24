@@ -15,9 +15,9 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from continuous_effects import Decoder
-from effect_links import witness, write_line
+from effect_links import witness
 from extract_continuous_effects import COLUMNS
 from extract_gameplay_effects import INPUTS as GAS_INPUTS
 import force_damage as damage

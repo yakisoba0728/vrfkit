@@ -13,13 +13,13 @@ import sys
 
 import pyarrow as pa
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import sha256_file as sha, staged_output, write_line
 from cellular_activity import Activity
 import cellular_footsteps as steps
 import cellular_grid as grid
 from cellular_neighbors import analyze
 import cellular_stream as stream
-from effect_links import witness, write_line
+from effect_links import witness
 import extract_gameplay_effects as gas
 from extract_patch_effects import effects
 from inventory_slots import BUILDS

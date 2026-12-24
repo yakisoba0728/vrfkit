@@ -10,7 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -321,6 +321,61 @@ def atomic_write_json(path: Path, document, *, indent=2, sort_keys: bool = False
         handle.write(b"\n")
 
     atomic_write_file(path, write)
+
+
+_NDJSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+
+
+def write_line(output, value) -> None:
+    """Write one compact, ASCII-escaped record to a text stream."""
+    output.write(_NDJSON.encode(value) + "\n")
+
+
+@contextmanager
+def ndjson_files(stage: Path, names):
+    """Open the report's streams together and close all of them before hashing."""
+    with ExitStack() as stack:
+        yield {name: stack.enter_context(
+            (stage / f"{name}.ndjson").open("w", encoding="utf-8", newline="\n")
+        ) for name in names}
+
+
+def report_hashes(stage: Path, sources) -> dict:
+    """Hash this report's closed streams and the declared Python sources.
+
+    Nested reports have their own receipts and are hashed separately by
+    their caller.
+    """
+    return {
+        "output_sha256": {p.name: sha256_file(p) for p in stage.glob("*.ndjson")},
+        "source_sha256": {name: sha256_file(Path(__file__).with_name(name)) for name in sources},
+    }
+
+
+def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
+                   checkpoint_help=None, summaries=("counts", "rejection_reasons")) -> int:
+    """Run a report whose rejection tally determines its exit code.
+
+    Print only the exception type on failure. The exception text can contain
+    private replay paths or raw values.
+    """
+    import pyarrow as pa
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--export-dir", required=True, type=Path)
+    parser.add_argument("--out-dir", required=True, type=Path)
+    if checkpoints:
+        parser.add_argument("--with-checkpoints", action="store_true", help=checkpoint_help)
+    args = parser.parse_args(argv)
+    options = {"with_checkpoints": args.with_checkpoints} if checkpoints else {}
+    try:
+        receipt = extract(args.export_dir, args.out_dir, **options)
+    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
+        print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+    for key in summaries:
+        print(json.dumps(receipt[key], sort_keys=True))
+    return int(bool(receipt["rejection_reasons"]))
 
 
 def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str) -> dict:

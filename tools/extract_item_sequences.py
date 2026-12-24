@@ -15,7 +15,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
 from input_item_evidence import Evidence
@@ -80,7 +80,7 @@ def write(export, stage):
     path = stage / "runs.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         for run in evidence.sequences(records):
-            handle.write(json.dumps(run, separators=(",", ":"), allow_nan=False) + "\n")
+            write_line(handle, run)
     if errors or selected["parameter_rows"] != 2 * evidence.counts["calls"]:
         raise WireError("item_association")
     if evidence.counts["trailer1"] != sum(v["calls"] for v in evidence.runs.values()):

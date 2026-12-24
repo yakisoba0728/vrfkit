@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
@@ -18,8 +17,8 @@ import pyarrow.compute as pc
 from armor_history import History
 import armor_sections as sections
 import armor_wire as wire
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import witness, write_line
+from atomic_io import ndjson_files, report_hashes, staged_output, write_line
+from effect_links import witness
 from extract_gameplay_effects import INPUTS
 from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import Actors, checkpoint_registries
@@ -203,17 +202,14 @@ def write(export, stage):
             else:
                 yield i, row
 
-    with ExitStack() as stack:
-        files = {name: stack.enter_context((stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         _observations(items(), readers, history, files["observations"], counts, reasons)
         _observations(snapshots, readers, history, files["observations"], counts, reasons)
         _damage(damage, readers[None], history, files["damage"], counts, reasons)
         _report(history, files, counts)
     return {"schema_version": 1, "replay_build": manifest["replay_build"], "counts": counts,
             "rejection_reasons": reasons,
-            "output_sha256": {path.name: sha(path) for path in stage.glob("*.ndjson")},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out):

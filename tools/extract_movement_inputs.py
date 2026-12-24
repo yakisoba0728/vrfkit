@@ -14,8 +14,8 @@ import sys
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
-from effect_links import witness, write_line
+from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
+from effect_links import witness
 import movement_controls as controls
 import movement_cues as cues
 from movement_evidence import Actors

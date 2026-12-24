@@ -221,6 +221,51 @@ def pa_schema():
     return pa.schema([pa.field("n", pa.int64())])
 
 
+class ReportTests(TempDirTestCase):
+    def test_streams_are_compact_strict_and_closed_before_hashing(self):
+        stage = self.tmp()
+        with atomic_io.ndjson_files(stage, ("main", "empty")) as files:
+            atomic_io.write_line(files["main"], {"x": ["\u00e9\n", None]})
+            with self.assertRaises(ValueError):
+                atomic_io.write_line(files["main"], {"x": float("nan")})
+        self.assertTrue(all(stream.closed for stream in files.values()))
+        self.assertEqual((stage / "main.ndjson").read_bytes(), b'{"x":["\\u00e9\\n",null]}\n')
+        self.assertEqual((stage / "empty.ndjson").read_bytes(), b"")
+        nested = stage / "other"
+        nested.mkdir()
+        (nested / "extra.ndjson").write_bytes(b"[]\n")
+        hashes = atomic_io.report_hashes(stage, ["atomic_io.py"])
+        self.assertEqual(hashes["output_sha256"], {
+            name: atomic_io.sha256_file(stage / name) for name in ("main.ndjson", "empty.ndjson")
+        })
+        self.assertEqual(hashes["source_sha256"], {
+            "atomic_io.py": atomic_io.sha256_file(Path(atomic_io.__file__))
+        })
+
+    def test_an_open_error_closes_every_earlier_stream(self):
+        stage = self.tmp()
+        opened = io.StringIO()
+        with mock.patch.object(Path, "open", side_effect=[opened, OSError("full")]):
+            with self.assertRaisesRegex(OSError, "full"), atomic_io.ndjson_files(stage, ("first", "last")):
+                self.fail("partially opened streams must not reach the extractor")
+        self.assertTrue(opened.closed)
+
+    def test_report_cli_forwards_checkpoints_and_never_prints_private_error_text(self):
+        run = mock.Mock(return_value={"counts": {"n": 2}, "rejection_reasons": {"bad": 1}})
+
+        def cli(argv):
+            return atomic_io.run_report_cli("", run, "sample", argv, checkpoints=True)
+
+        args = ("--export-dir", "from", "--out-dir", "to")
+        code, out, err = run_cli(cli, *args, "--with-checkpoints")
+        self.assertEqual((code, out, err), (1, '{"n": 2}\n{"bad": 1}\n', ""))
+        run.assert_called_once_with(Path("from"), Path("to"), with_checkpoints=True)
+        run.side_effect = ValueError("private")
+        code, out, err = run_cli(cli, *args)
+        self.assertEqual((code, out, err), (1, "", "sample input or output failed (ValueError)\n"))
+        run.assert_called_with(Path("from"), Path("to"), with_checkpoints=False)
+
+
 class JsonStreamingTests(TempDirTestCase):
     """`atomic_write_json` writes the bytes `json.dumps` + newline would, from
     pieces no larger than a bounded container."""

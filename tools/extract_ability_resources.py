@@ -6,22 +6,16 @@ nonzero. The measured mixed round boundary retains both comparison results.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
-import json
-from pathlib import Path
 import sys
-
-import pyarrow as pa
 
 from ability_bindings import Rounds
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
+                       strict_json_loads, write_line)
 import combat_stream
-from effect_links import write_line
 import extract_ability_outcomes as outcomes
 from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
 from inventory_slots import BUILDS
@@ -203,16 +197,13 @@ class Report:
 
 
 def write(export, stage, saved):
-    with ExitStack() as opened:
-        files = {k: opened.enter_context((stage / (k+".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for k in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved)
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
             "counts": report.counts, "rejection_reasons": report.reasons,
             "timing_window_ms": WINDOW_MS, "death_window_ms": MAX_REPLICATION_LAG_MS,
-            "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
-            "output_sha256": {p.name: sha(p) for p in stage.glob("*.ndjson")}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out, *, with_checkpoints=False):
@@ -221,19 +212,7 @@ def extract(export, out, *, with_checkpoints=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--with-checkpoints", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir, with_checkpoints=args.with_checkpoints)
-    except (OSError, TypeError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"ability resource input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "ability resource", argv, checkpoints=True)
 
 
 if __name__ == "__main__":

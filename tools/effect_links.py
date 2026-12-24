@@ -1,8 +1,8 @@
 """Main-stream field evidence for the gameplay effect joins."""
 from __future__ import annotations
 
-import json
-
+# Retain this import for callers using effect_links.write_line.
+from atomic_io import write_line as write_line
 from inventory_slots import reference
 from wire_bits import WireError
 
@@ -41,7 +41,3 @@ def witness(row, ordinal, value):
     if _private(row):
         return dict(record, value=None, raw_bits_hex=None, redacted=True)
     return dict(record, value=value, raw_bits_hex=row["raw_bits"].hex() if row["raw_bits"] is not None else None)
-
-
-def write_line(output, value):
-    output.write(json.dumps(value, separators=(",", ":"), allow_nan=False) + "\n")
