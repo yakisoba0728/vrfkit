@@ -47,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
 from atomic_io import remove_tree, require_descendant  # noqa: E402
-from wire_bits import (Bits, WireError, column_values, read_net_guids,  # noqa: E402
+from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
                        read_parquet, require_projection)
 
 
@@ -1638,14 +1638,14 @@ class _EventPlan:
 
     def add_encoded(self, entries, through) -> None:
         """Drain the packet-ordered actor or timeline entries through this window."""
-        selected = []
+        packets, times, lines = [], [], []
         while entries and (through is None or entries[0][0] <= through):
-            selected.append(entries.popleft())
-        if selected:
-            lines = [_JSON.encode(event) for _, _, event in selected]
-            self.add_source(lambda slot: [lines[slot]],
-                            [packet for packet, _, _ in selected],
-                            [time_ms for _, time_ms, _ in selected])
+            packet, time_ms, line = entries.popleft()
+            packets.append(packet)
+            times.append(time_ms)
+            lines.append(line)
+        if lines:
+            self.add_source(lambda slot: [lines[slot]], packets, times)
 
 #: `actors.event` -> the bundle event type (`open` is actor_spawned). `dormant`
 #: suspends replication of a live actor, NOT a despawn: valplay pairs
@@ -1781,14 +1781,9 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
     table = read_parquet(export_dir / "events.parquet", columns=[
         "group", "time1", "time2", "word0", "word1", "payload_tag", "payload_name",
         "payload_seconds"])
-    groups = column_values(table.column("group"))
-    time1 = column_values(table.column("time1"))
-    time2 = column_values(table.column("time2"))
-    word0 = column_values(table.column("word0"))
-    word1 = column_values(table.column("word1"))
-    payload_tag = column_values(table.column("payload_tag"))
-    payload_name = table.column("payload_name").to_pylist()
-    payload_seconds = column_values(table.column("payload_seconds"))
+    groups, time1, time2, word0, word1, payload_tag, payload_name, payload_seconds = (
+        column_values(column) for column in table.columns)
+    del table
     ordered, packet_keys = _packet_order(fields, batch_size=_FIELD_BATCH_ROWS, times=time1)
     entries = []
 
@@ -1825,16 +1820,16 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
             event["payload_tag"] = tag
             event["payload_name"] = payload_enum_name
             event["payload_seconds"] = _f32_shortest(seconds)
-        entries.append((packet_key, first_time, event))
+        entries.append((packet_key, first_time, _JSON.encode(event)))
     if verbose:
-        print(f"  {len(table):,} server timeline events from events.parquet")
-    return ordered, deque(sorted(entries, key=lambda entry: entry[0]))
+        print(f"  {len(entries):,} server timeline events from events.parquet")
+    entries.sort(key=lambda entry: entry[0])
+    return ordered, deque(entries)
 
 
-def _spawn_axes(row: dict, axes: tuple):
+def _spawn_axes(values, axes):
     """Float32 spawn values written shortest; null when all are null (a
     static actor, which {0,0,0} would merge with real origin spawns)."""
-    values = [row["spawn_" + axis] for axis in axes]
     if all(value is None for value in values):
         return None
     return {axis: 0 if value is None else _f32_shortest(value)
@@ -1846,44 +1841,42 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     guid_class = {}
     entries = []
     counts = Counter(dict.fromkeys(_ACTOR_EVENT_TYPES.values(), 0))
-    rows = read_parquet(
+    rows = column_rows(read_parquet(
         export_dir / "actors.parquet",
         columns=["time_ms", "packet_id", "channel_index", "actor_net_guid", "event",
                  "class_path", "archetype_path", "spawn_x", "spawn_y", "spawn_z",
                  "spawn_pitch", "spawn_yaw", "spawn_roll"],
-    ).to_pylist()
-    for row in rows:
-        raw_event = row["event"]
+    ))
+    for (time_ms, packet, channel, actor, raw_event, class_path, archetype,
+         x, y, z, pitch, yaw, roll) in rows:
         event_type = ("actor_spawned" if raw_event == "open"
                       else _ACTOR_EVENT_TYPES.get(raw_event))
         if event_type is None:
             # A visible unknown carrying the raw value, never a plausible close.
             tally.bump("unknown_actor_lifecycle_events")
             event_type = "actor_lifecycle_unknown"
-        event = {"type": event_type, "time_ms": row["time_ms"],
-                 "actor_net_guid": row["actor_net_guid"],
-                 "channel": row["channel_index"]}
+        event = {"type": event_type, "time_ms": time_ms, "actor_net_guid": actor, "channel": channel}
         if raw_event != "open":
             counts[event_type] += 1
             event["actor_event"] = raw_event  # the wire's value, to audit the mapping
         else:
-            class_path = row["class_path"]
             if class_path:
                 # First open wins: a reused GUID keeps its first life's class.
-                guid_class.setdefault(row["actor_net_guid"], class_path)
+                guid_class.setdefault(actor, class_path)
             # The event carries the reference's package path, guid_class the
             # object path the weapon lookup matches.
             event["replication_class_path"] = (
                 _to_package_path(class_path) if class_path else None)
-            event["archetype_path"] = row["archetype_path"]
-            event["location"] = _spawn_axes(row, ("x", "y", "z"))
-            event["rotation"] = _spawn_axes(row, ("pitch", "yaw", "roll"))
-        entries.append((row["packet_id"], row["time_ms"], event))
+            event["archetype_path"] = archetype
+            event["location"] = _spawn_axes((x, y, z), ("x", "y", "z"))
+            event["rotation"] = _spawn_axes((pitch, yaw, roll), ("pitch", "yaw", "roll"))
+        entries.append((packet, time_ms, _JSON.encode(event)))
     if verbose:
-        print(f"  {len(rows):,} actor lifecycle events from actors.parquet")
+        print(f"  {len(entries):,} actor lifecycle events from actors.parquet")
         for name, count in sorted(counts.items()):
             print(f"    {name}: {count:,}")
-    return guid_class, deque(sorted(entries, key=lambda entry: entry[0]))
+    entries.sort(key=lambda entry: entry[0])
+    return guid_class, deque(entries)
 
 
 def _property_payload(cols, row_indices, tally, gp, flat_number, combat_report_names):
