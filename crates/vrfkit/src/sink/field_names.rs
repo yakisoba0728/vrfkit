@@ -12,7 +12,7 @@
 //! field itself is read live from the cache, so a field set after the memo was
 //! filled is seen: a [`FieldPlan`] is reused only after the live name text and
 //! checksum equal the ones it was built from, and a [`ParamPlan`] only after its
-//! `"Function.Param"` text and checksum do. A renamed field re-plans instead of
+//! function, parameter text and checksum do. A renamed field re-plans instead of
 //! shipping the old spelling or the old route. What the memo saves is the
 //! hashing and the string matching, not the lookup of the current value.
 //!
@@ -103,6 +103,9 @@ pub(super) struct FieldInfo {
 #[derive(Debug, Clone)]
 struct ParamPlan {
     qualified: Arc<str>,
+    /// Byte offset of the inserted dot. Either input can contain more dots,
+    /// and only the unqualified parameter keys the overlay.
+    function_len: usize,
     checksum: Option<u32>,
     route: ParamRoute,
     /// The overlay's resolution for this declared parameter name, checksum and
@@ -275,6 +278,7 @@ impl GroupNames {
                 out.push('.');
                 out.push_str(param);
             }),
+            function_len: function.len(),
             checksum,
             route: ParamRoute::classify(
                 function,
@@ -299,7 +303,9 @@ impl GroupNames {
             hit.named
                 && hit.grouped
                 && hit.checksum == checksum
-                && is_qualified(&hit.qualified, function, param)
+                && hit.function_len == function.len()
+                && hit.qualified[..hit.function_len] == *function
+                && hit.qualified[hit.function_len + 1..] == *param
         }) {
             return info(hit);
         }
@@ -329,6 +335,7 @@ impl GroupNames {
                 out.push_str("._h");
                 push_u32(out, handle);
             }),
+            function_len: function.len(),
             checksum: None,
             route: ParamRoute::classify(
                 function,
@@ -392,14 +399,6 @@ fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32) -> Option<&mut Option
         slots.resize(index + 1, None);
     }
     slots.get_mut(index)
-}
-
-/// Whether `text` is exactly `"{function}.{param}"`.
-fn is_qualified(text: &str, function: &str, param: &str) -> bool {
-    text.len() == function.len() + 1 + param.len()
-        && text.starts_with(function)
-        && text[function.len()..].starts_with('.')
-        && text.ends_with(param)
 }
 
 /// Whether `text` is exactly the canonical `"{function}._h{handle}"`.
@@ -816,6 +815,28 @@ mod tests {
             !other.route.targeting_for_test(),
             "targeting is the handle-0 parameter"
         );
+    }
+
+    #[test]
+    fn a_qualified_name_does_not_identify_the_parameter_boundary() {
+        let path: Arc<str> = Arc::from("/Script/Game.Thing:Fire");
+        let mut memo = FieldNameMemo::default();
+        let entry = memo.group(&NetGuidCache::new(), &path);
+        let mut names = NameInterner::default();
+        // A dot is allowed in both declarations. Only the unqualified
+        // parameter name determines the effect-array route.
+        for (function, param) in [
+            ("Fire", "Extra.FloatValues"),
+            ("Fire.Extra", "FloatValues"),
+            ("Fire", "Extra.FloatValues"),
+        ] {
+            let plan = entry.param(&mut names, 1, function, param, Some(7));
+            assert_eq!(&*plan.qualified, "Fire.Extra.FloatValues");
+            assert_eq!(
+                plan.route,
+                ParamRoute::classify(function, Some(param), 1, Some(7), Some(&path)),
+            );
+        }
     }
 
     /// The parameter group a handle's function names is recomputed after a
