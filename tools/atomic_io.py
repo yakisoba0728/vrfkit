@@ -70,7 +70,7 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
     try:
         refuse_input_path(args.out, [*sources, Path(__file__), *args.export.glob("*.parquet"),
                                      args.export / "manifest.json"])
-        options = {"indent": None, "ensure_ascii": True, **dumps}
+        options = {"indent": None, "ensure_ascii": True, "allow_nan": False, **dumps}
         with ExitStack() as stack:
             def array():
                 file = stack.enter_context(tempfile.SpooledTemporaryFile(
@@ -79,7 +79,7 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
 
             document = extract(args.export, array=array) if spool_arrays else extract(args.export)
             atomic_write_json(args.out, document, **options)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):

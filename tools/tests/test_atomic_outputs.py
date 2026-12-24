@@ -9,7 +9,6 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-
 from support import TempDirTestCase, run_cli
 import atomic_io
 import bench_export
@@ -442,6 +441,31 @@ class JsonStreamingTests(TempDirTestCase):
                 self.assertTrue(stream.closed)
                 self.assertEqual(target.read_bytes(), b"original")
                 self.assertEqual(list(export.iterdir()), [target])
+
+    def test_default_json_publication_refuses_nonfinite_or_excessive_nesting(self):
+        export = self.tmp()
+        target = export / "result.json"
+        target.write_bytes(b"original")
+        for spool in (False, True):
+            for nested in (False, True):
+                with self.subTest(spool=spool, nested=nested):
+                    def extract(_, *, array=list):
+                        rows = array()
+                        rows.append(1 if nested else float("nan"))
+                        return {"rows": rows}
+
+                    def cli(argv):
+                        return atomic_io.run_json_cli("", extract, lambda d, o: [], argv,
+                                                      spool_arrays=spool)
+
+                    # Simulate a platform recursion limit without exhausting the stack.
+                    with mock.patch.object(atomic_io.json, "dumps", wraps=json.dumps,
+                                           side_effect=RecursionError() if nested else None):
+                        code, out, error = run_cli(cli, "--export", export, "--out", target)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn("FAILED", error)
+                    self.assertEqual(target.read_bytes(), b"original")
+                    self.assertEqual(list(export.iterdir()), [target])
 
     def test_the_file_is_the_dumps_bytes_with_lf_and_a_final_newline(self):
         path = self.tmp() / "doc.json"
