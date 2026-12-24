@@ -20,7 +20,7 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use super::writers::TableSink;
-use crate::checkpoints::{CheckpointDecode, CheckpointOutput, decode_checkpoint};
+use crate::checkpoints::{CheckpointDecode, CheckpointMode, CheckpointOutput, decode_checkpoint};
 use crate::error::CliError;
 use crate::pass::{Replay, net_guid_record, sorted_net_guid_entries};
 use crate::sink::{ExportStats, MovementCapture};
@@ -170,9 +170,10 @@ fn process_chunk<W: Write + Send>(
         stats.chunks,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
-            movement_capture: MovementCapture::Rows,
-            failure_aggregate: None,
-            field_row_offset: stats.field_rows,
+            mode: CheckpointMode::Records {
+                movement_capture: MovementCapture::Rows,
+                field_row_offset: stats.field_rows,
+            },
             scratch: plain,
         },
         &mut stats.sink,

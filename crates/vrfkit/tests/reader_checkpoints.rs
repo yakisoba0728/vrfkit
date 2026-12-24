@@ -168,6 +168,17 @@ fn snapshots_preserve_declarations_raw_rows_order_and_independent_state() {
             Ok::<(), Infallible>(())
         })
         .unwrap();
+    // Two unresolved samples must survive even though the wire ID repeats.
+    let report = check_diagnostic_counts(&data, result.checkpoints);
+    assert_eq!(json_u64(&report, "guid_entries"), 4);
+    assert_eq!(json_u64(&report, "group_records"), 2);
+    assert_eq!(json_u64(&report, "exported_fields"), 2);
+    let (_, failures) = report.split_once("\"checkpoint\": ").unwrap();
+    assert_eq!(json_u64(failures, "total_failures"), 2);
+    assert_eq!(json_u64(failures, "preserved_unresolved"), 2);
+    assert_eq!(json_u64(failures, "real_loss"), 0);
+    assert!(failures.contains("\"reconciled\": true"));
+    assert_eq!(failures.matches("\"payload_hex\": \"61\"").count(), 2);
     drop(data); // clones survive borrowed input and per-packet buffer reuse
     assert_eq!(
         order,

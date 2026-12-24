@@ -207,7 +207,7 @@ impl FieldSink for ExportSink<'_> {
                 handle,
                 field_name,
                 bit_count,
-                raw_bits: failed
+                raw_bits: (failed && self.retain_rows)
                     .then(|| copy_raw_bits(fallback_reader, bit_count))
                     .flatten(),
                 ..FieldValues::default()
@@ -280,7 +280,13 @@ impl ExportSink<'_> {
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
         let result = if !self.retain_rows {
-            vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
+            // A hard framing error discards the decoder's result after it
+            // may already have emitted moves. Count the callbacks themselves.
+            if let Some(count) = &mut self.channel_state.discarded_movement_rows {
+                vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| *count += 1)
+            } else {
+                vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
+            }
         } else if self.records.movement_capture != MovementCapture::Rows {
             // A negative wire packet ID has no u32 identity: the source is
             // absent, never a wrapped plausible packet number.
@@ -1584,31 +1590,43 @@ mod tests {
     #[test]
     fn stats_only_movement_counts_partial_and_complete_rpcs_without_materializing_rows() {
         let mut totals = Vec::new();
-        for retain in [true, false] {
+        for (retain, count) in [(true, false), (false, true), (false, false)] {
             let mut rig = movement_test_rig();
+            rig.state.discarded_movement_rows = count.then_some(0);
             let mut sink = rig.sink();
             sink.retain_rows = retain;
             sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
-            for (count, fail) in [(2, false), (3, true)] {
-                let bits = movement_rpc_fixture(count, fail);
+            let mut truncated = movement_rpc_fixture(1, false);
+            truncated.pop(); // Short outer terminator after one complete move.
+            for bits in [
+                movement_rpc_fixture(2, false),
+                movement_rpc_fixture(3, true),
+                truncated,
+            ] {
                 sink.on_rpc(
                     0,
                     bits.len() as u32,
                     BitReader::with_bit_len(&pack(&bits), bits.len() as u64).unwrap(),
                 );
             }
-            assert_eq!(sink.stats.movement_rpc_errors, 1);
-            assert_eq!(sink.stats.fields_emitted, 2);
+            assert_eq!(sink.stats.movement_rpc_errors, 2);
+            assert_eq!(sink.stats.fields_emitted, 3);
             if retain {
-                assert_eq!(sink.records.movement.len(), 4);
-                assert_eq!(sink.records.fields.len(), 2);
+                assert_eq!(sink.records.movement.len(), 5);
+                assert_eq!(sink.records.fields.len(), 3);
+                assert!(sink.records.fields[2].raw_bits.is_some());
             } else {
+                assert_eq!(
+                    sink.channel_state.discarded_movement_rows,
+                    count.then_some(5)
+                );
                 assert_eq!(sink.records.movement.capacity(), 0);
                 assert_eq!(sink.records.fields.capacity(), 0);
             }
             totals.push(sink.stats.counters());
         }
         assert_eq!(totals[0], totals[1]);
+        assert_eq!(totals[0], totals[2]);
     }
 
     #[test]

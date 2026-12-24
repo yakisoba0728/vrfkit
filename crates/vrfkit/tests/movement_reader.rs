@@ -455,6 +455,7 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
         assert_eq!(field.raw_bits.as_deref(), Some(expected_raw.as_slice()));
     }
     assert_eq!(summary.checkpoints.movement_rows, 8);
+    check_diagnostic_counts(&combined, summary.checkpoints);
     assert_eq!(completed.len(), 2);
     for index in 0..2 {
         assert_eq!(

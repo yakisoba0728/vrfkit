@@ -20,12 +20,12 @@ use vrf_frame::FrameSkips;
 use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
-use crate::checkpoints::{CheckpointDecode, decode_checkpoint};
+use crate::checkpoints::{CheckpointDecode, CheckpointMode, decode_checkpoint};
 use crate::error::{CliError, io_at};
 use crate::json::push_json_string_ascii;
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
-use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS, MovementCapture};
+use crate::sink::{ExportStats, FailureAggregate, MAX_FAILURE_CELLS};
 
 /// The checkpoint pass's counters and per-chunk metadata.
 #[derive(Debug, Default)]
@@ -300,7 +300,7 @@ fn process_checkpoint_chunk(
 ) -> Result<(), CliError> {
     // The one checkpoint decoder `export --checkpoints` and the reader run:
     // framing, decompression, table ingestion, a fresh pass and the error
-    // labels are not restated here. Its rows are counted and dropped.
+    // labels are not restated here. Its rows are counted in place.
     let mut scratch = Vec::new();
     let mut decoded = decode_checkpoint(
         payload,
@@ -308,9 +308,7 @@ fn process_checkpoint_chunk(
         cp.chunks,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
-            movement_capture: MovementCapture::Rows,
-            failure_aggregate: Some(include_payloads),
-            field_row_offset: 0,
+            mode: CheckpointMode::Diagnostics { include_payloads },
             scratch: &mut scratch,
         },
         &mut cp.sink,

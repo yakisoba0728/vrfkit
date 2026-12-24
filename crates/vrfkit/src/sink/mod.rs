@@ -83,6 +83,8 @@ pub struct ChannelState {
     stream_failures: Vec<String>,
     /// Opt-in for `diag`; `None` elsewhere, so export pays no sampling cost.
     failures: Option<FailureAggregate>,
+    /// Only checkpoint diagnostics report the number of discarded moves.
+    pub(crate) discarded_movement_rows: Option<u64>,
     /// PlayerState actor NetGUID -> [`PlayerIdentity`], filled by `on_field`.
     players: FxHashMap<u32, PlayerIdentity>,
 }
@@ -683,7 +685,7 @@ pub struct ExportSink<'a> {
     pub time_ms: u32,
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
-    /// Only the validation and diagnostic main passes turn this off.
+    /// Only the validation and diagnostic passes turn this off.
     /// Both still run every decoder, including overlay error reporting.
     pub(crate) retain_rows: bool,
     /// The pass's running totals, lent for the sink's lifetime: counted in

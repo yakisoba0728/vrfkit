@@ -70,3 +70,22 @@ pub fn json_u64(json: &str, key: &str) -> u64 {
         .parse()
         .unwrap_or_else(|_| panic!("{needle:?} is not followed by an integer in:\n{json}"))
 }
+
+/// Check the diagnostic pass against the checkpoint rows delivered by the
+/// public Reader. Return the report for fixture-specific assertions.
+pub fn check_diagnostic_counts(data: &[u8], counts: vrfkit::CheckpointTotals) -> String {
+    let dir = scratch("checkpoint-diag", "rows");
+    let path = dir.join("input.vrf");
+    std::fs::write(&path, data).unwrap();
+    let run = vrfkit(&["diag", path_arg(&path), "--include-payloads"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    std::fs::remove_dir_all(dir).unwrap();
+    for (key, expected) in [
+        ("field_rows_dropped", counts.field_rows),
+        ("actor_rows_dropped", counts.actor_rows),
+        ("movement_rows_dropped", counts.movement_rows),
+    ] {
+        assert_eq!(json_u64(&run.stdout, key), expected, "{key}");
+    }
+    run.stdout
+}

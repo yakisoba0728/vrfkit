@@ -182,8 +182,8 @@ impl<'a> Pass<'a> {
         self.walk_inner(frames, stats, true, drain)
     }
 
-    /// The validation and diagnostic main passes consume every decode and
-    /// counter, but no fields or movement records leave the packet.
+    /// Validation and diagnostics consume every decode and counter without
+    /// retaining output rows.
     pub fn walk_for_stats(
         &mut self,
         frames: &[u8],

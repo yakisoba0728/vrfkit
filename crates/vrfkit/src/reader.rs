@@ -15,7 +15,8 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use crate::checkpoints::{
-    CheckpointDecode, CheckpointEvent, CheckpointOutput, CheckpointTotals, decode_checkpoint,
+    CheckpointDecode, CheckpointEvent, CheckpointMode, CheckpointOutput, CheckpointTotals,
+    decode_checkpoint,
 };
 use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
@@ -510,9 +511,10 @@ fn read_main_stream(
                     checkpoints.chunks,
                     CheckpointDecode {
                         schema_limits: options.schema_limits,
-                        movement_capture: options.movement_capture(),
-                        failure_aggregate: None,
-                        field_row_offset: checkpoints.field_rows,
+                        mode: CheckpointMode::Records {
+                            movement_capture: options.movement_capture(),
+                            field_row_offset: checkpoints.field_rows,
+                        },
                         scratch: &mut snapshot,
                     },
                     &mut checkpoint_stats,
