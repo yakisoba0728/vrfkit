@@ -416,12 +416,12 @@ def layout(leaf, replay_build):
         path = DAMAGE_CLASSES[leaf] + CNC
         if leaf == HEALTH:
             return path, 1, {0: LIFE}
-        return path, 3, {2: LIFE} if leaf == PREVENT else DAMAGE
+        return path, 3, {2: LIFE} if leaf == PREVENT else DAMAGE.copy()
     if leaf in MAP_CLASSES:
         if leaf == MAP and build == "12.05":
             raise WireError("unvalidated_build")
         path = MAP_CLASSES[leaf] + CNC
-        return (path, 6, MAP_OLD) if build <= "12.04" else (path, 12, MAP_NEW)
+        return (path, 6, MAP_OLD.copy()) if build <= "12.04" else (path, 12, MAP_NEW.copy())
     if leaf in KILL_ASSIST:
         # Every first timed call coincides with introduction of the base
         # cache. Both groups have the same function name, checksum and width.

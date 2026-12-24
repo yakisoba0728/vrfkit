@@ -315,6 +315,23 @@ class CallTests(unittest.TestCase):
             with self.assertRaisesRegex(WireError, "declaration_mismatch"):
                 announce(envelope)
 
+    def test_layout_function_maps_are_fresh_and_isolated(self):
+        for leaf, build in (("AttachedDamageSection", BUILD),
+                            ("MapTargetingState", EARLY), ("MapTargetingState", BUILD),
+                            ("ContractTimer", BUILD), ("DefenderAnnouncer", BUILD),
+                            ("MyButton_C_UAID_" + "A" * 18 + "_" + "1" * 10, BUILD),
+                            ("RespawningWallPlate2_2", BUILD),
+                            ("AirBendingState", BUILD)):
+            with self.subTest(leaf=leaf, build=build):
+                first = sig.layout(leaf, build)[2]
+                expected = first.copy()
+                self.assertTrue(expected)
+                try:
+                    first.clear()
+                    self.assertEqual(sig.layout(leaf, build)[2], expected)
+                finally:
+                    first.update(expected)
+
 
 STATE = SHOOTER + "EquippableStateMachineComponent"
 RESET = {STATE: {2: ("CurrentState", 4056670932)},
