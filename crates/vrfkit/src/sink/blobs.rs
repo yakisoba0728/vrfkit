@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 use vrf_decode::{
     ABILITY_CASTS_SCHEMA, ArrayDecodeStats, COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310,
-    EffectArrayKind, FieldType, FlattenedField, GroupHashState, structs,
+    EffectArrayKind, FieldType, FlattenedField, GroupHashState, StructArrayDecoder, structs,
 };
 use vrf_schema::NetFieldExportGroup;
 
@@ -816,9 +816,9 @@ impl ExportSink<'_> {
         bit_count: u32,
     ) {
         match expansion {
-            Expansion::Array(kind) => {
-                self.emit_flattened_array(handle, parent, kind, raw, bit_count)
-            }
+            Expansion::Array(kind) => self.with_array_decoder(|sink, decoder| {
+                sink.emit_flattened_array(decoder, handle, parent, kind, raw, bit_count)
+            }),
             Expansion::Blob(kind) => self.decode_struct_blob(parent, kind, raw, bit_count),
             Expansion::MultiContents => self.emit_multi_contents(raw, bit_count),
         }
@@ -827,6 +827,7 @@ impl ExportSink<'_> {
     /// Flatten a known array field, emitting nested rows after their raw containers.
     fn emit_flattened_array(
         &mut self,
+        decoder: &mut StructArrayDecoder,
         parent_handle: u32,
         parent: &str,
         kind: ArrayKind,
@@ -838,7 +839,7 @@ impl ExportSink<'_> {
                 return;
             }
             if let Some(spec) = single_object_array_spec(route) {
-                self.emit_single_object_array(parent_handle, raw, bit_count, spec);
+                self.emit_single_object_array(decoder, parent_handle, raw, bit_count, spec);
                 return;
             }
         }
@@ -848,7 +849,6 @@ impl ExportSink<'_> {
             ArrayKind::Measured(route) => Some(route),
             ArrayKind::Rounds | ArrayKind::AbilityCasts => None,
         };
-        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
         let mut walk = ArrayDecodeStats::default();
         let flattened = match route {
             None => {
@@ -909,7 +909,6 @@ impl ExportSink<'_> {
         // error. Count the work, but publish children only for a clean array.
         self.stats.array.merge_from(&walk);
         if !walk.is_clean() {
-            self.channel_state.recycle_fields(decoder);
             return;
         }
 
@@ -1060,7 +1059,6 @@ impl ExportSink<'_> {
                 }
             }
         }
-        self.channel_state.recycle_fields(decoder);
         if let Some(route) = route {
             *self.stats.route_children(route) += self.stats.fields_emitted - rows_before;
         }
@@ -1077,6 +1075,7 @@ impl ExportSink<'_> {
     /// parent handle.
     fn emit_single_object_array(
         &mut self,
+        decoder: &mut StructArrayDecoder,
         parent_handle: u32,
         raw: &[u8],
         bit_count: u32,
@@ -1108,7 +1107,6 @@ impl ExportSink<'_> {
             return;
         };
         let mut walk = ArrayDecodeStats::default();
-        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
         let flattened = decoder.decode_exact(raw, array_bits, &declared_names(group), &mut walk);
         self.stats.array.merge_from(&walk);
         if !walk.is_clean() {
@@ -1157,7 +1155,6 @@ impl ExportSink<'_> {
                 (Some(value), None, None, None),
             );
         }
-        self.channel_state.recycle_fields(decoder);
     }
 
     fn note_single_object_array_refusal(&mut self, route: MeasuredArrayRoute) {
@@ -3234,6 +3231,40 @@ mod tests {
         );
         assert_eq!(stats.tracked_rewards_opaque_empty_variants, 1);
         assert_eq!(stats.array.fields_emitted, 0);
+    }
+
+    #[test]
+    fn empty_tracked_rewards_preserves_the_array_decoder_scratch() {
+        let mut rig = array_rig(0, (OWNER, REWARDS_PARENT, REWARDS_CHECKSUM), &[]);
+        // Grow one reusable slot well beyond the next name, below the trim limit.
+        let label = "x".repeat(120);
+        let bits = one_leaf(0, &[true]);
+        let raw = pack(&bits);
+        let mut stats = ArrayDecodeStats::default();
+        rig.state.array_fields.decode_exact(
+            &raw,
+            bits.len() as u32,
+            &[Some(label.as_str())],
+            &mut stats,
+        );
+        rig.state.array_fields.trim();
+        let empty = [2, 0, 0];
+        {
+            let mut sink = rig.sink();
+            sink.set_current_group_path(Arc::from(OWNER));
+            sink.enable_measured_array_routes(MEASURED_BUILD);
+            sink.on_field(0, 24, BitReader::new(&empty));
+        }
+        assert_eq!(rig.stats.tracked_rewards_opaque_empty_variants, 1);
+        let short = rig
+            .state
+            .array_fields
+            .decode_exact(&raw, bits.len() as u32, &[], &mut stats);
+        assert_eq!(short[0].path, "[0]._h0");
+        let capacity = short[0].path.capacity();
+        assert!(capacity >= 120, "reused path capacity was {capacity}");
+        assert_eq!(rig.records.fields.len(), 1);
+        assert_eq!(rig.records.fields[0].raw_bits.as_deref(), Some(&empty[..]));
     }
 
     /// A different trailing byte, a nonempty extension, or no zero index

@@ -74,8 +74,7 @@ pub struct ChannelState {
     /// Shared by block and RPC parameter lookups on memo misses.
     path_scratch: String,
     field_names: FieldNameMemo,
-    /// Temporarily taken out while a caller pushes the decoded children.
-    /// An early refusal just drops the scratch and leaves an empty decoder.
+    /// Reused via `ExportSink::with_array_decoder`, including after a refusal.
     array_fields: vrf_decode::StructArrayDecoder,
     names: NameInterner,
     effects: rpc::EffectMemo,
@@ -92,11 +91,6 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
-    fn recycle_fields(&mut self, mut decoder: vrf_decode::StructArrayDecoder) {
-        decoder.trim();
-        self.array_fields = decoder;
-    }
-
     /// Record one stream failure, up to the cap.
     pub fn push_stream_failure(&mut self, line: String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
@@ -807,6 +801,19 @@ impl<'a> ExportSink<'a> {
         debug_assert_eq!(hash, group_hash_state(&path));
         self.current_group_hash = hash;
         self.current_group_path = path;
+    }
+
+    /// Lend the decoder separately so the sink can emit the borrowed leaves.
+    /// Route-specific early returns still trim outliers and return the scratch.
+    fn with_array_decoder<T>(
+        &mut self,
+        walk: impl FnOnce(&mut Self, &mut vrf_decode::StructArrayDecoder) -> T,
+    ) -> T {
+        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let result = walk(self, &mut decoder);
+        decoder.trim();
+        self.channel_state.array_fields = decoder;
+        result
     }
 
     /// Push one field row, stamped with the current block context. Every
