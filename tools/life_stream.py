@@ -14,7 +14,7 @@ from player_identity import PLAYER_STATE_GROUPS
 from resource_respawns import DIRECT
 from team_state import GAME
 import temporary_deaths as down
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, require_field_clock, text
 
 ROUTES = (life.RESET, life.RAISE, down.OLD)
 CACHES = {g + SUFFIX for g in GAME}
@@ -73,6 +73,7 @@ class Stream:
             return pc.or_kleene(pc.or_kleene(call, named), pc.or_kleene(pc.is_in(key, names), known))
 
         for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+            require_field_clock(i, row)
             name, g, h = row["field_name"] or "", row["group_path"], row["handle"]
             if name.startswith(ROUTES) or (g in CACHES and h in self.handles):
                 self.rows.append((i, row))

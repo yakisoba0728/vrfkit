@@ -57,6 +57,8 @@ def fixture(root, bad=None, build=BUILD):
     fields.extend(dict(z, time_ms=2408, packet_id=57) for _, z in make(r, DIRECT, damage=False))
     fields.append(field_row(group_path=PS, actor_net_guid=140, handle=20, field_name="UniqueId",
                             raw_bits=b"private", bit_count=56))
+    if bad == "clock":
+        next(row for row in fields if row["field_name"] == "PlayerState")["time_ms"] = None
     if bad in ("reset", "damage", "reference", "report", "temporary", "inventory"):
         name = {"reset": "MulticastResetForRespawn.Translation", "reference": "PlayerState", "report": "Rounds",
                 "damage": "MulticastNotifyDamage_Point.DamageOrigin", "temporary": POINT+".DamageOrigin",
@@ -206,7 +208,7 @@ class LifeReport(TempDirTestCase):
                     self.assertEqual(c["revival_reports"], 0)
 
     def test_unmeasured_or_broken_inputs_never_publish(self):
-        for bad, build in ((None, BUILD+"x"), ("round", BUILD), ("missing", BUILD)):
+        for bad, build in ((None, BUILD+"x"), ("round", BUILD), ("missing", BUILD), ("clock", BUILD)):
             root = self.tmp()
             src, dst = fixture(root, bad, build), root/"report"
             if bad == "missing":
@@ -214,5 +216,7 @@ class LifeReport(TempDirTestCase):
             code, stdout, stderr = run_cli(tool.main, "--export-dir", src, "--out-dir", dst)
             self.assertEqual((code, stdout), (1, ""))
             self.assertIn("life input or output failed", stderr)
+            if bad == "clock":
+                self.assertIn("(InputError)", stderr)
             self.assertNotIn(str(root), stderr)
             self.assertFalse(dst.exists())

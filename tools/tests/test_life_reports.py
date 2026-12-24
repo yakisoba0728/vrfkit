@@ -8,6 +8,7 @@ import support
 from life_fixtures import RAISE, roster
 import life_reports as rep
 from test_combat_reports import actor, round_start
+from wire_bits import InputError
 from wire_fixtures import FIELD_SCHEMA, field_row
 
 
@@ -27,12 +28,23 @@ def call(t=250, who=10, victim=140):
 
 
 class ReportTests(support.TempDirTestCase):
-    def read(self, r, rows):
+    def read(self, r, rows, times=None):
         out = self.tmp()
         blank = field_row(group_path="other", field_name="unrelated", packet_id=17, time_ms=240)
         pq.write_table(pa.Table.from_pylist([blank]*20+rows, schema=FIELD_SCHEMA), out/"fields.parquet",
                        row_group_size=7)
-        return list(rep.read(out, r, {250}))
+        return list(rep.read(out, r, {250} if times is None else times))
+
+    def test_null_report_clock_is_input_error(self):
+        r, rows = setup()
+        route = field_row(group_path=rep.reports.GROUP, handle=98, field_name="unrelated", packet_id=17)
+        for name, base, times in (
+            ("mixed", rows + [route], None),
+            ("single", [route], set()),
+            ("parent_packet", [dict(rows[-1], packet_id=None)], None),
+        ):
+            with self.subTest(name), self.assertRaises(InputError):
+                self.read(r, base, times)
 
     def test_round_number_and_resolution_both_matter(self):
         r, rows = setup(index=1, number=2, report=2)

@@ -7,7 +7,7 @@ import pyarrow.compute as pc
 import combat_reports as reports
 from extract_section_observations import FIELDS
 from force_damage import LATE
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import InputError, WireError, iter_selected, require_field_clock, text_mask
 
 KEY = "ResurrectorPlayerState"
 
@@ -35,6 +35,8 @@ def read(export, roster, times):
     wanted = set(times) | _times(export, roster.build)
     if not wanted:
         return
+    if None in wanted:
+        raise InputError("missing report time_ms")
     stamps = pa.array(sorted(wanted), pa.uint32())
 
     def mask(batch):
@@ -47,6 +49,8 @@ def read(export, roster, times):
     decoder = reports.Decoder(roster.build, roster.declared, roster.actors, lambda *args: None)
     source = iter_selected(export / "fields.parquet", FIELDS, mask, probe_columns=["time_ms", "group_path", "field_name"])
     for rows in reports.grouped(source):
+        for ordinal, row in rows:
+            require_field_clock(ordinal, row)
         i, parent = rows[-1]
         record = dict(first_row_ordinal=rows[0][0], last_row_ordinal=i,
                       **{key: parent[key] for key in reports.COORDS})

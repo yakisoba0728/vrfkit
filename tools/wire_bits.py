@@ -44,6 +44,14 @@ class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
 
 
+def require_field_clock(ordinal, row):
+    """A selected field must have both clocks before entering a history."""
+    for key in ("time_ms", "packet_id"):
+        value = row[key]
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            raise InputError(f"fields row {ordinal} has invalid {key}")
+
+
 def packed_guid(value: int) -> bytes:
     """Match a NetGUID in raw RPC columns even if the typed overlay disagrees."""
     if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:

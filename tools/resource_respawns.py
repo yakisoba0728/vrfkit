@@ -13,7 +13,7 @@ from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_event_payload
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import WireError, iter_selected, require_field_clock, text_mask
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 FORM = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
@@ -61,6 +61,7 @@ class BodySignals:
         return value
 
     def observe(self, i, row):
+        require_field_clock(i, row)
         a = row["actor_net_guid"]
         before = self.last.get(a)
         try:
