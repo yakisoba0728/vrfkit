@@ -76,6 +76,16 @@ def rust_name(expr: str) -> str:
 
 
 class SpecTests(unittest.TestCase):
+    def test_counters_must_be_unambiguous_whole_line_u64_values(self):
+        for text in ("Chunks:\n4", "Chunks: 4\nChunks: 7", "Chunks: 4\r\nChunks: 4",
+                     "Chunks: " + str(2**64), "Chunks: " + "9" * 5000):
+            with self.subTest(sample=text[:40]):
+                self.assertIsNone(sc.read(text, ["chunks"])["chunks"])
+        self.assertEqual(sc.read(f"\tChunks:\t{2**64-1}\r\n", ["chunks"]), {"chunks": 2**64-1})
+
+    def test_diagnostic_tail_counts_only_nonblank_lines(self):
+        self.assertEqual(sc.tail("one\n\t\ntwo\r\nthree\n\n \n", 2), "two | three")
+
     def test_every_line_is_printed_and_each_key_names_its_argument(self):
         printed = {fmt: (args, checkpoint) for fmt, args, checkpoint in printed_lines()}
         for line in sc.SPEC:

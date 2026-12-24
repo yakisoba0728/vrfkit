@@ -296,10 +296,13 @@ class Line(NamedTuple):
     pattern: re.Pattern[str]
 
 
+U64_MAX = 2**64 - 1
+
+
 def _pattern(fmt: str) -> re.Pattern[str]:
-    body = r"(\d+)".join(re.escape(part).replace(r"\ ", r"\s+")
-                         for part in PLACEHOLDER.split(fmt))
-    return re.compile(rf"(?m)^\s*{body}\s*$")
+    body = r"([0-9]{1,20})".join(re.escape(part).replace(r"\ ", r"[ \t]+")
+                                  for part in PLACEHOLDER.split(fmt))
+    return re.compile(rf"(?m)^[ \t]*{body}[ \t]*\r?$")
 
 
 SPEC = tuple(Line(fmt, tuple(keys.split()), readers, _pattern(fmt))
@@ -370,15 +373,18 @@ def movement_contract_errors(counters: dict, prefix: str = "", *,
 
 
 def read(text: str, wanted) -> dict[str, int | None]:
-    """`{key: int}` for each of `wanted`, None where its line was not printed."""
+    """`{key: int}` for each of `wanted`, None for missing or ambiguous counts."""
     found: dict[Line, re.Match[str] | None] = {}
     out = {}
     for key in wanted:
         line, index = WHERE[key]
         if line not in found:
-            found[line] = line.pattern.search(text)
+            matches = line.pattern.finditer(text)
+            first = next(matches, None)
+            found[line] = first if next(matches, None) is None else None
         match = found[line]
-        out[key] = None if match is None else int(match.group(index + 1))
+        value = int(match.group(index + 1)) if match else None
+        out[key] = value if value is not None and value <= U64_MAX else None
     return out
 
 
@@ -401,7 +407,7 @@ def render(line: Line, values: dict[str, int]) -> str:
 
 def tail(text: str, lines: int = 3, width: int = 200) -> str:
     """The last non-blank lines of a process's output, for an error message."""
-    return " | ".join(l for l in text.splitlines()[-lines:] if l.strip())[:width]
+    return " | ".join([line for line in text.splitlines() if line.strip()][-lines:])[:width]
 
 
 def run(cmd, timeout: float | None = None) -> tuple[int, str]:

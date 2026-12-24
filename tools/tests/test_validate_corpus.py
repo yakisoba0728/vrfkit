@@ -101,11 +101,24 @@ class OracleOutputTests(unittest.TestCase):
                 self.assertIn(label, error)
 
     def test_counter_values_are_whole_numbers(self):
-        for bad in ("0.5", "9" * 5000):
+        for bad in ("0.5", "9" * 5000, str(2**64)):
             text = self.SUMMARY.replace("Malformed framing:  0", "Malformed framing:  " + bad)
             parsed, error = guard.parse_oracle_output(text)
             self.assertIsNone(error)
             self.assertIsNone(parsed["malformed"])
+
+    def test_duplicate_or_out_of_range_claims_cannot_certify_a_replay(self):
+        for suffix in ("Branch: ++Ares-Core+release-13.02", "Branch:",
+                       "ORACLE PASS RATE: 0%", "ORACLE PASS RATE:", "Fields emitted: 0"):
+            with self.subTest(suffix=suffix):
+                parsed, error = guard.parse_oracle_output(self.SUMMARY + suffix)
+                self.assertIsNone(parsed)
+                self.assertIn(suffix.split(":")[0], error)
+        for counters in (f"{2**64} / 100", f"100 / {2**64}"):
+            with self.subTest(counters=counters):
+                parsed, error = guard.parse_oracle_output(self.SUMMARY.replace("100 / 100", counters))
+                self.assertIsNone(parsed)
+                self.assertIn("ORACLE PASS RATE", error)
 
 
 class ArgParsingTests(unittest.TestCase):

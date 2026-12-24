@@ -34,20 +34,21 @@ def _line(label, value=r"([0-9]{1,20})"):
     return re.compile(rf"^[ \t]*{re.escape(label)}:[ \t]+{value}[ \t]*\r?$", re.MULTILINE)
 
 
-PATTERNS = {
-    "branch": _line("Branch", r"(\S+)"),
-    "blocks": _line("Total content blocks"),
-    "malformed": _line("Malformed framing"),
-    "skipped": _line("Skipped bits"),
-    "rate": _line("ORACLE PASS RATE", r"([0-9]+(?:\.[0-9]+)?)%"
-                  r"(?:[ \t]+\(([0-9]{1,20}) / ([0-9]{1,20}) blocks passed\))?"),
-    "fields": _line("Fields emitted"),
-    "rpcs": _line("RPCs emitted"),
-}
+LABELS = {"branch": "Branch", "blocks": "Total content blocks", "malformed": "Malformed framing",
+          "skipped": "Skipped bits", "rate": "ORACLE PASS RATE", "fields": "Fields emitted",
+          "rpcs": "RPCs emitted"}
+PATTERNS = {key: _line(label) for key, label in LABELS.items()}
+PATTERNS["branch"] = _line(LABELS["branch"], r"(\S+)")
+PATTERNS["rate"] = _line(LABELS["rate"], r"([0-9]+(?:\.[0-9]+)?)%"
+                         r"(?:[ \t]+\(([0-9]{1,20}) / ([0-9]{1,20}) blocks passed\))?")
+_CLAIM = re.compile(r"^[ \t]*(" + "|".join(map(re.escape, LABELS.values())) + r"):", re.MULTILINE)
 
 
 def parse_oracle_output(output: str):
     """Parse one oracle summary, requiring identity and pass-rate lines."""
+    for label, count in collections.Counter(_CLAIM.findall(output)).items():
+        if count > 1:
+            return None, f"the oracle printed multiple {label} lines"
     matches = {key: pattern.search(output) for key, pattern in PATTERNS.items()}
     if matches["branch"] is None:
         return None, "the oracle did not print Branch"
@@ -55,6 +56,11 @@ def parse_oracle_output(output: str):
         return None, "the oracle did not print ORACLE PASS RATE"
     if not 0.0 <= float(matches["rate"].group(1)) <= 100.0:
         return None, "the oracle printed an out-of-range ORACLE PASS RATE"
+    if any(token and int(token) > sc.U64_MAX for token in matches["rate"].group(2, 3)):
+        return None, "the oracle printed out-of-range ORACLE PASS RATE counters"
+    for key, match in matches.items():
+        if key not in ("branch", "rate") and match and int(match[1]) > sc.U64_MAX:
+            matches[key] = None
     return matches, None
 
 
