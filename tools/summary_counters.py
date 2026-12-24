@@ -300,6 +300,11 @@ class Line(NamedTuple):
 U64_MAX = 2**64 - 1
 
 
+def is_u64_count(value) -> bool:
+    """A Rust counter in a JSON object, excluding booleans."""
+    return type(value) is int and 0 <= value <= U64_MAX
+
+
 def _pattern(fmt: str) -> re.Pattern[str]:
     body = r"([0-9]{1,20})".join(re.escape(part).replace(r"\ ", r"[ \t]+")
                                   for part in PLACEHOLDER.split(fmt))
@@ -345,8 +350,7 @@ def movement_contract_errors(counters: dict, prefix: str = "", *,
     if obsolete_movement_contract(counters, prefix):
         return [OBSOLETE_MOVEMENT_CONTRACT]
     names = (*MOVEMENT_COUNTERS, "movement_rpc_errors")
-    invalid = [prefix + key for key in names
-               if type(counters.get(prefix + key)) is not int or counters[prefix + key] < 0]
+    invalid = [prefix + key for key in names if not is_u64_count(counters.get(prefix + key))]
     if invalid:
         return [f"missing or invalid native movement counter: {key}" for key in invalid]
     values = {key.removeprefix("movement_component_"): counters[prefix + key]

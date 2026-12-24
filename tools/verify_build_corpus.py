@@ -48,7 +48,7 @@ SINK_NET_EQUAL = (
 
 def require_count(obj, key):
     value = obj[key]
-    if type(value) is not int or value < 0:
+    if not summary_counters.is_u64_count(value):
         raise ValueError(f"invalid counter: {key}")
     return value
 

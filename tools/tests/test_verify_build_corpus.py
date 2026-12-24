@@ -137,6 +137,19 @@ class ManifestTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit.manifest_counts(data)
 
+    def test_counters_above_u64_are_rejected(self):
+        max_u64 = audit.summary_counters.U64_MAX
+        self.assertEqual(audit.require_count({"count": max_u64}, "count"), max_u64)
+        with self.assertRaises(ValueError):
+            audit.require_count({"count": max_u64 + 1}, "count")
+
+    def test_native_movement_counter_above_u64_is_invalid(self):
+        counters = manifest()["quality"]["sink"]
+        self.assertEqual(audit.summary_counters.movement_contract_errors(counters), [])
+        counters["movement_component_payload_bytes"] = audit.summary_counters.U64_MAX + 1
+        self.assertIn("movement_component_payload_bytes",
+                      " ".join(audit.summary_counters.movement_contract_errors(counters)))
+
     def test_every_counter_the_manifest_carries_is_recorded_and_required(self):
         """Each is recorded under its pass's prefix, and deleting any one raises
         rather than reading as 0."""
@@ -159,6 +172,9 @@ class ManifestTests(unittest.TestCase):
                 target = data["quality"]
                 for part in path:
                     target = target[part]
+                target[key] = 2**64
+                with self.assertRaises(ValueError):
+                    audit.manifest_counts(data)
                 del target[key]
                 with self.assertRaises(KeyError):
                     audit.manifest_counts(data)
@@ -551,8 +567,10 @@ class AuditCommandTests(TempDirTestCase):
         self.args = ["--exe", str(self.exe), "--corpus", str(self.corpus),
                      "--work-dir", str(self.root / "work"), "--output", str(self.output)]
 
-    def run_command(self, *, checkpoint=True, failure=False, mutate_exe=False):
+    def run_command(self, *, checkpoint=True, failure=False, mutate_exe=False, remove_exe=False):
         def inspect(entry, *args):
+            if remove_exe:
+                self.exe.unlink()
             if mutate_exe:
                 self.exe.write_bytes(b"changed executable")
             return {"sha256": entry[0], "branch": "++Ares-Core+release-11.06",
@@ -635,6 +653,14 @@ class AuditCommandTests(TempDirTestCase):
         code, report = self.run_command(mutate_exe=True)
         self.assertEqual(code, 1)
         self.assertTrue(report["executable_changed"])
+
+    def test_executable_lost_during_final_provenance_hash_is_controlled(self):
+        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            self.run_command(remove_exe=True)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.exe.exists())
+        self.assertNotIn(str(self.root), errors.getvalue())
+        self.assertFalse(self.output.exists())
 
     def test_existing_output_is_never_overwritten(self):
         self.output.write_text("keep me", encoding="utf-8")
