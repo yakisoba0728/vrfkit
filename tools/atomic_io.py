@@ -332,6 +332,13 @@ def write_line(output, value) -> None:
 
 
 @contextmanager
+def ndjson_reader(stage: Path, name: str, *, loads=json.loads):
+    """Keep the stream's lifetime independent of a suspended row iterator."""
+    with (stage / f"{name}.ndjson").open(encoding="utf-8") as stream:
+        yield map(loads, stream)
+
+
+@contextmanager
 def ndjson_files(stage: Path, names):
     """Open the report's streams together and close all of them before hashing."""
     with ExitStack() as stack:

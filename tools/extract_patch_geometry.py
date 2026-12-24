@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -157,13 +158,14 @@ def write(export, stage):
             write_line(sink, dict(record, population=stream, checkpoint_index=row.get("checkpoint_index")))
     groups = defaultdict(list)
     unassigned = []
-    for i, _, identity, data in volumes(stage / "ground"):
-        actor = identity["actor_net_guid"]
-        if actor in patches:
-            groups[actor].append(data)
-        elif data[0]["status"] == "decoded_exact":
-            reasons["unassigned_window"] += 1
-            unassigned.append(i)
+    with closing(volumes(stage / "ground")) as records:
+        for i, _, identity, data in records:
+            actor = identity["actor_net_guid"]
+            if actor in patches:
+                groups[actor].append(data)
+            elif data[0]["status"] == "decoded_exact":
+                reasons["unassigned_window"] += 1
+                unassigned.append(i)
     with (stage / "components.ndjson").open("w", encoding="utf-8", newline="\n") as summaries, \
             (stage / "fragments.ndjson").open("w", encoding="utf-8", newline="\n") as output:
         for actor, patch in patches.items():

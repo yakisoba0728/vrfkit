@@ -8,13 +8,12 @@ disables healing comparisons and makes the command exit nonzero.
 from __future__ import annotations
 
 from collections import Counter
-import json
 
 from ability_bindings import Rounds
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
 from ability_views import Casts, first_heal
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, sha256_file as sha, staged_output,
+from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
                        write_line)
 import combat_stream
 import extract_health as health
@@ -36,20 +35,15 @@ EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_nam
           "payload_seconds", "raw_payload"]
 
 
-def _lines(root, name):
-    with (root / (name + ".ndjson")).open(encoding="utf-8") as src:
-        for line in src:
-            yield json.loads(line)
-
-
 def _read_heals(root, reader):
-    calls = (x for x in _lines(root, "calls") if x["function"] in health_calls.CALLS)
-    for call, link in zip(calls, _lines(root, "links"), strict=True):
-        if call["first_row_ordinal"] != link["first_row_ordinal"]:
-            raise WireError("ability_health_order")
-        if call["function"] == health_calls.HEAL:
-            reader.offer(call, link)
-            yield call["first_row_ordinal"], (reader.heals[-1], link["transform_time"])
+    with ndjson_reader(root, "calls") as rows, ndjson_reader(root, "links") as links:
+        calls = (x for x in rows if x["function"] in health_calls.CALLS)
+        for call, link in zip(calls, links, strict=True):
+            if call["first_row_ordinal"] != link["first_row_ordinal"]:
+                raise WireError("ability_health_order")
+            if call["function"] == health_calls.HEAL:
+                reader.offer(call, link)
+                yield call["first_row_ordinal"], (reader.heals[-1], link["transform_time"])
 
 
 class Outcomes:

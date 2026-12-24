@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing, nullcontext
 from heapq import merge
 from itertools import islice
 import json
@@ -186,11 +187,12 @@ def write(export, stage):
     changes = list(effects(stage / "effects", actors))
     items = {item["context"]["associated_net_guid"] for _, _, _, item in changes}
     items.discard(None)
-    sources = (fields(export, actors, items) if actors else (), changes, volumes(stage / "ground"))
+    source = closing(fields(export, actors, items)) if actors else nullcontext(())
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     errors = Counter()
-    with (stage / "rejections.ndjson").open("w", encoding="utf-8", newline="\n") as out:
-        for ordinal, kind, row, data in merge(*sources, key=itemgetter(0)):
+    with (source as writes, closing(volumes(stage / "ground")) as windows,
+          (stage / "rejections.ndjson").open("w", encoding="utf-8", newline="\n") as out):
+        for ordinal, kind, row, data in merge(writes, changes, windows, key=itemgetter(0)):
             try:
                 links.apply(ordinal, kind, row, data)
             except WireError as exc:

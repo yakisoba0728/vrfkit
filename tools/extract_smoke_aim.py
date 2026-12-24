@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 
 from ability_resources import AMOUNT, TARGETING
-from atomic_io import (ndjson_files, report_hashes, run_report_cli, sha256_file as sha, staged_output,
+from atomic_io import (ndjson_files, ndjson_reader, report_hashes, run_report_cli, sha256_file as sha, staged_output,
                        strict_json_loads, write_line)
 import combat_stream
 import extract_ability_resources as resources
@@ -39,9 +39,7 @@ WINDOWS = dict(shift=SHIFT, control=WINDOW, spend=SPEND_LAG, cast=CAST_LAG,
 
 
 def _load(root, name):
-    with (root / (name+".ndjson")).open("rb") as handle:
-        for line in handle:
-            yield strict_json_loads(line)
+    return ndjson_reader(root, name, loads=strict_json_loads)
 
 
 class Report:
@@ -120,13 +118,15 @@ class Report:
         rows = list(smoke_stream.observed(export, roster))
         for row in rows:
             self.emit("observations", row)
-        main = [r for r in _load(root, "resources")
-                if r["actor_net_guid"] in items and r["field_name"] in (AMOUNT, TARGETING)]
-        for pop in (main, _load(root, "snapshots")):
-            for row in smoke_steps.report(roster.build, pop):
-                self.emit("steps", row)
-                self.counts["snapshot_steps"] += row["checkpoint_index"] is not None
-                self.counts["reversal_values"] += bool(row["coordinate"] and row["coordinate"]["direct_error"])
+        with _load(root, "resources") as source:
+            main = [r for r in source
+                    if r["actor_net_guid"] in items and r["field_name"] in (AMOUNT, TARGETING)]
+        with _load(root, "snapshots") as snapshots:
+            for pop in (main, snapshots):
+                for row in smoke_steps.report(roster.build, pop):
+                    self.emit("steps", row)
+                    self.counts["snapshot_steps"] += row["checkpoint_index"] is not None
+                    self.counts["reversal_values"] += bool(row["coordinate"] and row["coordinate"]["direct_error"])
 
         manifest = strict_json_loads((export / "manifest.json").read_bytes())
         edges = Edges.read(export, manifest, pawns)
@@ -140,15 +140,17 @@ class Report:
         if self.reasons:
             return roster.build
 
-        owners = (r for r in _load(root, "owners") if r["actor_net_guid"] in items)
-        machines = Machines(roster.actors, rows, owners, main)
+        with _load(root, "owners") as source:
+            owners = (r for r in source if r["actor_net_guid"] in items)
+            machines = Machines(roster.actors, rows, owners, main)
         for state in machines.states:
             self.emit("states", state)
         if self.reasons:
             return roster.build
         self._controls(edges.compare(machines.states))
         flights = Flights(roster.actors, spawns, rows)
-        casts = CastLinks(_load(root, "casts"), _load(root, "placements"), machines.releases)
+        with _load(root, "casts") as source, _load(root, "placements") as placements:
+            casts = CastLinks(source, placements, machines.releases)
         if machines.releases:
             aim = Aim(machines, flights, casts, smoke_stream.Samples.read(export))
             for row in flights.launches(machines.releases):

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -134,9 +135,10 @@ def write(export, stage):
             source = sha(folder / "receipt.json")
             nested = receipt["rejection_reasons"]
             counts["effect_rejections"] = receipt["counts"]["rejected"]
-            for i, _, row, item in effects(folder, activity.patches):
-                write_line(output, activity.effect(i, row, item, actors))
-                counts["causers"] += 1
+            with closing(effects(folder, activity.patches)) as records:
+                for i, _, row, item in records:
+                    write_line(output, activity.effect(i, row, item, actors))
+                    counts["causers"] += 1
     activity.compare(Movement.read(export) if activity.steps else None)
     for kind, records in reports.items():
         with (stage / (kind + ".ndjson")).open("w", encoding="utf-8", newline="\n") as output:
