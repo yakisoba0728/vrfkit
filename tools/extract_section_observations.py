@@ -296,10 +296,14 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
             emitted[(int(index), name_to_handle[member])] = by[name][0]
         parsed = {(i,h):(w,b) for i,h,w,b in leaves}
         if len(parsed) != len(leaves) or set(parsed) != set(emitted): raise InputError("parent/child leaf set mismatch")
+        if not ordered_ordinals and any(type(ordinal) is not int for ordinal, _ in rows):
+            raise InputError("invalid physical row order")
         child_ordinals = sorted(x[0] for x in emitted.values())
         if child_ordinals and (child_ordinals != list(range(child_ordinals[0], child_ordinals[0]+len(child_ordinals))) or parent[0][0] != child_ordinals[-1]+1): raise InputError("children are not contiguous immediately before parent")
+        # Duplicate ordinals are already ambiguous. Never compare their payloads.
+        ordered_rows = rows if ordered_ordinals else sorted(rows, key=itemgetter(0))
         order = []
-        for _, r in (rows if ordered_ordinals else sorted(rows)):
+        for _, r in ordered_rows:
             identity = children.get(r[_NAME] if isinstance(r, tuple) else r.get("field_name"))
             if identity:
                 index, member = identity
@@ -403,7 +407,8 @@ def _grouped_rows(rows, ordered):
             route = route_name(row[_NAME])
             key = row[:_NAME]
             group = groups.setdefault((route, key), [])
-            if not group or group[-1][0] + 1 != ordinal:
+            if (not group or type(ordinal) is not int
+                    or type(group[-1][0]) is not int or group[-1][0] + 1 != ordinal):
                 segments[(route, key)] += 1
             group.append(item)
         for route, key in list(groups):

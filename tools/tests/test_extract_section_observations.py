@@ -1,6 +1,7 @@
 import copy
 import json
 import struct
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -73,7 +74,8 @@ def fixture(route="MulticastNotifyHeal", sections=None, *, build=None, shifted=F
 def parse_fixture(data, paths=None, segments=1):
     route, rows, manifest = data
     r = rows[0][1]
-    key = tuple(r[k] for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle"))
+    key = (r[:len(tool.COORDINATE_COLUMNS)] if isinstance(r, tuple)
+           else tuple(r[k] for k in tool.COORDINATE_COLUMNS))
     return tool.parse_group(route, key, rows, {1: "HealthDamageSection"} if paths is None else paths,
                             segments, tool.declarations(manifest))
 
@@ -311,6 +313,60 @@ class SectionObservationTests(support.TempDirTestCase):
         rows = [(o + (1 if o >= 3 else 0), r) for o, r in rows]
         result = parse_fixture((route, rows, manifest))
         self.assertEqual(result["section_state"]["error"], "children are not contiguous immediately before parent")
+
+    def test_duplicate_ordinals_order_by_ordinal_not_payload(self):
+        route, rows, manifest = fixture()
+        manifest["net_field_export_groups"][1]["fields"].append(
+            {"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
+        token = row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+        for label, extra in (
+            ("child", [(1, token)]),
+            ("payload", [(20, token), (20, {**token, "value_i64": 0})]),
+        ):
+            for tuples in (False, True):
+                with self.subTest(kind=label, tuples=tuples):
+                    changed = [*rows, *extra]
+                    if tuples:
+                        changed = as_tuples(changed)
+                    result = parse_fixture((route, changed, manifest))
+                    self.assertEqual(result["section_state"]["status"], "validated_array")
+                    self.assertIn("invalid_physical_row_order", result["ambiguity_reasons"])
+                    self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+
+    def test_noncomparable_ordinals_are_invalid_not_type_errors(self):
+        route, rows, manifest = fixture()
+        for label, changed in (
+            ("mixed", [(("x" if i == 1 else o), r) for i, (o, r) in enumerate(rows)]),
+            ("none", [(None, r) for _, r in rows]),
+            ("str", [(chr(97 + i), r) for i, (_, r) in enumerate(rows)]),
+        ):
+            for tuples in (False, True):
+                with self.subTest(kind=label, tuples=tuples):
+                    group = as_tuples(changed) if tuples else changed
+                    result = parse_fixture((route, group, manifest))
+                    self.assertEqual(result["section_state"]["status"], "invalid")
+                    self.assertEqual(result["section_state"]["error"], "invalid physical row order")
+                    self.assertIn("invalid_physical_row_order", result["ambiguity_reasons"])
+
+    def test_extract_rejects_unsortable_ordinals_without_type_errors(self):
+        route, rows, manifest = fixture()
+        manifest["net_field_export_groups"][1]["fields"].append(
+            {"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
+        token = row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+        export = self.export(rows, manifest)
+        for label, changed in (
+            ("duplicate", [*rows, (20, token), (20, {**token, "value_i64": 0})]),
+            ("mixed", [(("x" if i == 1 else o), r) for i, (o, r) in enumerate(rows)]),
+            ("none", [(None, r) for _, r in rows]),
+        ):
+            with self.subTest(kind=label):
+                def altered(path, columns, *, as_tuple=False):
+                    yield from ((o, tuple(r[name] for name in tool.FIELDS)) for o, r in changed)
+                with mock.patch.object(tool, "selected_rows", altered):
+                    result = tool.extract(export, hash_inputs=False, timeline_only=True)
+                observation = result["observations"][0]
+                self.assertIn("invalid_physical_row_order", observation["ambiguity_reasons"])
+                self.assertFalse(observation["section_state"]["eligible_for_state_comparison"])
 
     def test_changed_coordinates_do_not_authorize_state(self):
         for name in tool.COORDINATE_COLUMNS:
