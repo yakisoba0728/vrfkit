@@ -146,6 +146,19 @@ class MovementProvenanceComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(comparator.ComparisonError, "missing provenance member"):
             self.compare()
 
+    def test_malformed_rust_header_closes_input_while_traceback_is_retained(self):
+        self.write(header={"type": "move"})
+        with self.rust.open("rb") as handle, mock.patch.object(
+                comparator, "open", create=True, return_value=handle):
+            try:
+                comparator.load_rust(None, self.rust, {}, 10, 1024)
+            except comparator.ComparisonError as exc:
+                # assertRaises clears the traceback and could conceal a leaked generator.
+                self.assertIn("header", str(exc))
+                self.assertTrue(handle.closed)
+            else:
+                self.fail("accepted a move as a header")
+
     def test_schema_version_requires_an_integer(self):
         for version in (True, 1.0, 2):
             with self.subTest(version=version):
