@@ -175,26 +175,28 @@ pub(crate) fn dict_interned_opt<'a>(
     // for the whole build, so an address names one allocation throughout.
     let mut by_address: FxMap<usize> =
         FxMap::with_capacity_and_hasher(distinct.min(values.len()), BuildHasherDefault::default());
-    // Rows repeat the previous row's group often enough to skip even that.
-    let mut previous: Option<(usize, i32)> = None;
+    // Adjacent rows often use the same name. Even an empty Arc<str> has
+    // a non-null data pointer, so zero marks a cold cache.
+    let mut previous = (0, 0);
     for value in values {
         let Some(name) = value else {
             dictionary.keys.append_null();
             continue;
         };
         let address = Arc::as_ptr(name).cast::<u8>() as usize;
-        let key = match previous {
-            Some((last, key)) if last == address => key,
-            _ => match by_address.entry(address) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let key = dictionary.key_of(name)?;
-                    entry.insert(key);
-                    key
-                }
-            },
+        if previous.0 == address {
+            dictionary.keys.append_value(previous.1);
+            continue;
+        }
+        let key = match by_address.entry(address) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let key = dictionary.key_of(name)?;
+                entry.insert(key);
+                key
+            }
         };
-        previous = Some((address, key));
+        previous = (address, key);
         dictionary.keys.append_value(key);
     }
     drop(by_address);
@@ -285,7 +287,7 @@ mod tests {
         let a: Arc<str> = Arc::from("a");
         let b: Arc<str> = Arc::from("b");
         let a_again: Arc<str> = Arc::from("a");
-        let rows: Vec<Vec<Option<&Arc<str>>>> = vec![
+        let mut rows: Vec<Vec<Option<&Arc<str>>>> = vec![
             vec![None],
             vec![None, None, None],
             vec![
@@ -300,6 +302,17 @@ mod tests {
             ],
             vec![Some(&b), Some(&a), None],
         ];
+        let many: Vec<Arc<str>> = (0..2049).map(|i| Arc::from(format!("v{i}"))).collect();
+        let equal: Vec<Arc<str>> = (0..2049).map(|i| Arc::from(format!("v{i}"))).collect();
+        let mut large: Vec<Option<&Arc<str>>> = Vec::new();
+        for name in &many {
+            large.push(None);
+            large.push(Some(name));
+            large.push(Some(name));
+        }
+        large.extend(many.iter().map(Some));
+        large.extend(equal.iter().map(Some));
+        rows.push(large);
         for values in rows {
             let texts: Vec<Option<&str>> = values.iter().map(|v| v.map(|s| s.as_ref())).collect();
             let expected = reference(&texts, 128, 30);
