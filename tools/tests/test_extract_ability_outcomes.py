@@ -22,6 +22,7 @@ import test_phase_samples as clocks
 from wire_fixtures import field_row
 from wire_bits import WireError
 
+import ability_stream
 import extract_ability_outcomes as tool
 
 
@@ -88,6 +89,38 @@ def sha(value):
 
 
 class OutcomeTests(TempDirTestCase):
+    def test_arrow_filter_keeps_damaged_names_by_route_and_skips_unrelated_calls(self):
+        roster, _, _ = phase.phase_fixture()
+        roster.declared[phase.GAME].update(clocks.DECL)
+        routes = phase.Decoder(roster).routes.keys() | clocks.Samples(roster).routes.keys()
+        controller = phase.REPLAY + phase.CNC
+        for teams in (False, True):
+            mask = ability_stream._mask(routes, teams)
+            rows = [
+                (controller, 0, "InputEvent", False),
+                (controller, 3, "Movement", False),
+                (controller, 20, "Renamed", True),
+                (controller, 21, None, True),
+                (controller, 3, phase.START, True),
+                (phase.GAME, 60, None, True),
+                (phase.GAME, 21, "Renamed", True),
+                (phase.GAME, 115, None, True),
+                (phase.GAME, 69, "DisplayRemainingTime", False),
+                (phase.GAME, 70, "TeamEconomy", teams),
+                (ability_stream.PLAYER_STATE_GROUPS[0], 20, None, True),
+                (ability_stream.GROUP, 4, None, True),
+            ]
+            groups, slots, fields, expected = zip(*rows)
+            for dictionary in (True, False):
+                def strings(values):
+                    column = pa.array(["unused", *values])
+                    return (column.dictionary_encode() if dictionary else column).slice(1)
+
+                batch = pa.record_batch([strings(groups), pa.array(slots, pa.uint32()), strings(fields)],
+                                        names=["group_path", "handle", "field_name"])
+                with self.subTest(teams=teams, dictionary=dictionary):
+                    self.assertEqual(mask(batch).fill_null(False).to_pylist(), list(expected))
+
     def report(self, rows, *, code=0, **opts):
         root = self.tmp()
         src, dst = fixture(root, rows, **opts), root / "result"
