@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 from pathlib import Path
 
 
@@ -161,3 +162,52 @@ class BaselineSchemaTests(TempDirTestCase):
         for expected in ("replays.12.10", "kills", "players", "damage_dealt",
                          "team_score.Red"):
             self.assertIn(expected, joined)
+
+    def _copy_baselines(self) -> Path:
+        root = self.tmp()
+        for path in schemas.BASELINES.glob("*.json"):
+            (root / path.name).write_bytes(path.read_bytes())
+        return root
+
+    def test_invalid_objects_do_not_hide_other_cross_file_problems(self):
+        root = self._copy_baselines()
+        cases = {
+            "export_02d4d478.json": dict(counters=[], parquet=None),
+            "checkpoint_02d4d478.json": dict(counters=[1], parquet=[]),
+            "metrics_builds.json": dict(replays={"12.10": 12, "13.01": None}, metrics=[]),
+            "build_1311.json": dict(per_file=[{}], branches=[], totals=[]),
+            "build_1106.json": dict(branches={}),
+            "bench.json": dict(replay="other.vrf"),
+        }
+        for name, changes in cases.items():
+            path = root / name
+            data = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps(data | changes), encoding="utf-8", newline="\n")
+        problems = "\n".join(schemas.validate_repository(root))
+        for expected in ("export_02d4d478.json: counters", "checkpoint_02d4d478.json: counters",
+                         "export_02d4d478.json: parquet", "checkpoint_02d4d478.json: parquet",
+                         "metrics must be an object", "replays.12.10 must name", "replays.13.01 must name",
+                         "per_file must be an object", "totals must be an object", "branches must be an object",
+                         "build_1106.json: branch does not identify build 11.06",
+                         "bench/export baselines name different replays"):
+            self.assertIn(expected, problems)
+
+    def test_overflowing_corpus_rate_is_not_a_percentage(self):
+        path = schemas.BASELINES / "build_1311.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        next(iter(data["per_file"].values()))["rate"] = 10**400
+        self.assertIn("rate is not a percentage", "\n".join(schemas.validate_corpus_baseline(path, data)))
+
+    def test_bad_json_is_reported_alongside_other_problems(self):
+        root = self.tmp()
+        cases = {"nested": "[" * 10000 + "]" * 10000,
+                 "duplicate": '{"export":1,"export":2}', "overflow": '{"export":1e999}'}
+        limit = sys.get_int_max_str_digits()
+        if 0 < limit <= 100000:
+            cases["huge"] = "9" * (limit + 1)
+        for name, payload in cases.items():
+            (root / (name + ".json")).write_text(payload, encoding="utf-8", newline="\n")
+        problems = "\n".join(schemas.validate_repository(root))
+        for name in cases:
+            self.assertIn(f"{name}.json: invalid JSON:", problems)
+        self.assertIn("missing committed baselines", problems)

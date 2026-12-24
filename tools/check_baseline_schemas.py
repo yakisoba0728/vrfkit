@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import re
 import sys
 from collections import Counter
 from pathlib import Path, PureWindowsPath
 
+from atomic_io import strict_json_loads
 from check_export_baseline import (
     CHECKPOINT_COUNTERS, CHECKPOINT_PARQUET_FILES, COUNTERS, PARQUET_FILES,
 )
@@ -66,6 +66,14 @@ def _keys(path: Path, value: dict, expected: set[str], problems: list[str]) -> N
         )
 
 
+def _object(path: Path, data: dict, key: str, problems: list[str]) -> dict:
+    value = data.get(key)
+    if isinstance(value, dict):
+        return value
+    problems.append(f"{path.name}: {key} must be an object")
+    return {}
+
+
 def _nonnegative_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -90,8 +98,8 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
     _keys(path, data, {"note", "replays", "metrics"}, problems)
     if not isinstance(data.get("note"), str) or not data.get("note"):
         problems.append(f"{path.name}: note must be a non-empty string")
-    replays = data.get("replays") if isinstance(data.get("replays"), dict) else {}
-    metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+    replays = _object(path, data, "replays", problems)
+    metrics = _object(path, data, "metrics", problems)
     _keys(path, replays, set(BUILDS), problems)
     _keys(path, metrics, set(BUILDS), problems)
     for build, replay in replays.items():
@@ -140,10 +148,7 @@ def validate_export_baseline(path: Path, data: dict) -> list[str]:
 
     checkpoint = path.name.startswith("checkpoint_")
     expected_counters = MAIN_COUNTERS | (CHECKPOINT_ONLY_COUNTERS if checkpoint else set())
-    counters = data.get("counters")
-    if not isinstance(counters, dict):
-        problems.append(f"{path.name}: counters must be an object")
-        counters = {}
+    counters = _object(path, data, "counters", problems)
     # Named, not only a key mismatch: its tail/trailer numbers must be
     # remeasured with a current executable, never converted.
     if sc.obsolete_baseline(counters):
@@ -154,10 +159,7 @@ def validate_export_baseline(path: Path, data: dict) -> list[str]:
             problems.append(f"{path.name}: counters.{key} must be a non-negative integer")
 
     expected_tables = set(MAIN_PARQUET) | (set(CHECKPOINT_PARQUET_FILES) if checkpoint else set())
-    parquet = data.get("parquet")
-    if not isinstance(parquet, dict):
-        problems.append(f"{path.name}: parquet must be an object")
-        parquet = {}
+    parquet = _object(path, data, "parquet", problems)
     _keys(path, parquet, expected_tables, problems)
     for name, record in parquet.items():
         if not isinstance(record, dict):
@@ -180,9 +182,9 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
     _keys(path, data, {"corpus", "branches", "totals", "per_file"}, problems)
     if not isinstance(data.get("corpus"), str) or not data.get("corpus"):
         problems.append(f"{path.name}: corpus must be a non-empty string")
-    branches = data.get("branches") if isinstance(data.get("branches"), dict) else {}
-    totals = data.get("totals") if isinstance(data.get("totals"), dict) else {}
-    per_file = data.get("per_file") if isinstance(data.get("per_file"), dict) else {}
+    branches = _object(path, data, "branches", problems)
+    totals = _object(path, data, "totals", problems)
+    per_file = _object(path, data, "per_file", problems)
     _keys(path, totals, set(CORPUS_TOTALS), problems)
     summed = Counter({key: 0 for key in CORPUS_TOTALS})
     seen_branches: Counter[str] = Counter()
@@ -200,7 +202,7 @@ def validate_corpus_baseline(path: Path, data: dict) -> list[str]:
             problems.append(f"{path.name}: {name}.branch must be a non-empty string")
         try:
             rate = float(entry.get("rate"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             rate = -1
         if not 0 <= rate <= 100:
             problems.append(f"{path.name}: {name}.rate is not a percentage")
@@ -226,8 +228,8 @@ def validate_repository(root: Path = BASELINES) -> list[str]:
     loaded: dict[str, dict] = {}
     for path in sorted(root.glob("*.json")):
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            value = strict_json_loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
             problems.append(f"{path.name}: invalid JSON: {exc}")
             continue
         if not isinstance(value, dict):
@@ -254,17 +256,23 @@ def validate_repository(root: Path = BASELINES) -> list[str]:
     checkpoint = loaded["checkpoint_02d4d478.json"]
     if export.get("replay") != checkpoint.get("replay"):
         problems.append("export/checkpoint baselines name different replays")
-    main_keys = set(export.get("counters", {})) | {
-        key for key in checkpoint.get("counters", {}) if not key.startswith("cp_")}
-    for key in main_keys:
-        if export.get("counters", {}).get(key) != checkpoint.get("counters", {}).get(key):
-            problems.append(f"export/checkpoint counter {key} disagrees")
-    for name in MAIN_PARQUET:
-        # partials.parquet holds both streams under --checkpoints.
-        if name == "partials":
-            continue
-        if export.get("parquet", {}).get(name) != checkpoint.get("parquet", {}).get(name):
-            problems.append(f"export/checkpoint {name}.parquet disagrees")
+    export_counters = export.get("counters", {})
+    checkpoint_counters = checkpoint.get("counters", {})
+    if isinstance(export_counters, dict) and isinstance(checkpoint_counters, dict):
+        main_keys = set(export_counters) | {
+            key for key in checkpoint_counters if not key.startswith("cp_")}
+        for key in main_keys:
+            if export_counters.get(key) != checkpoint_counters.get(key):
+                problems.append(f"export/checkpoint counter {key} disagrees")
+    export_parquet = export.get("parquet", {})
+    checkpoint_parquet = checkpoint.get("parquet", {})
+    if isinstance(export_parquet, dict) and isinstance(checkpoint_parquet, dict):
+        for name in MAIN_PARQUET:
+            # partials.parquet holds both streams under --checkpoints.
+            if name == "partials":
+                continue
+            if export_parquet.get(name) != checkpoint_parquet.get(name):
+                problems.append(f"export/checkpoint {name}.parquet disagrees")
 
     bench = loaded["bench.json"]
     if bench.get("replay") != export.get("replay"):
@@ -276,12 +284,16 @@ def validate_repository(root: Path = BASELINES) -> list[str]:
     for build, filename in CORPUS_BASELINES.items():
         corpus = loaded[filename]
         expected_branch = f"++Ares-Core+release-{build}"
-        if corpus.get("branches") != {expected_branch: len(corpus.get("per_file", {}))}:
+        per_file = corpus.get("per_file")
+        per_file = per_file if isinstance(per_file, dict) else {}
+        if corpus.get("branches") != {expected_branch: len(per_file)}:
             problems.append(f"{filename}: branch does not identify build {build}")
-        corpus_names = set(corpus.get("per_file", {}))
-        if build in BUILDS and _basename(replays.get(build, "")) not in corpus_names:
-            problems.append(f"metrics/build baseline replay disagrees for {build}")
-    if _basename(replays.get("13.01", "")) != export.get("replay"):
+        if build in BUILDS:
+            replay = replays.get(build, "")
+            if isinstance(replay, str) and _basename(replay) not in per_file:
+                problems.append(f"metrics/build baseline replay disagrees for {build}")
+    replay_1301 = replays.get("13.01", "")
+    if isinstance(replay_1301, str) and _basename(replay_1301) != export.get("replay"):
         problems.append("metrics/export baseline replay disagrees for 13.01")
     return problems
 
