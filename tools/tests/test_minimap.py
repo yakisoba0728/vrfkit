@@ -43,6 +43,12 @@ class MinimapTests(TempDirTestCase):
     def test_pos_y_drives_u_and_pos_x_drives_v(self):
         self.assertEqual(minimap.project(1.0, 100.0, CONSTANTS), (210.0, 23.0))
 
+    def test_invalid_movement_coordinates_are_refused(self):
+        export, maps = self.write_export()
+        pq.write_table(pa.table({"pos_x": [{"x": 1}], "pos_y": [1], "pos_z": [1]}),
+                       export / "movement.parquet")
+        self.assert_refused(export, maps)
+
     def test_batched_scan_equals_the_whole_column_computation(self):
         import random
         import numpy as np

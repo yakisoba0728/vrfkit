@@ -110,7 +110,7 @@ def main(argv=None) -> int:
         constants = load_constants(args.maps, map_url)
         with np.errstate(over="raise"):
             total, live, inside, bounds = scan(args.export / "movement.parquet", constants)
-    except (OSError, ValueError, KeyError, IndexError, FloatingPointError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, IndexError, FloatingPointError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     share = inside / live if live else 0.0
