@@ -420,6 +420,17 @@ def vrfkit(exe: Path, verb: str, replay: Path, out: Path | None = None,
                 *(("--checkpoints",) if checkpoints else ())], timeout)
 
 
+def export_or_exit(exe: Path, replay: Path, out: Path, checkpoints: bool, *,
+                   timeout: float | None = None) -> tuple[int, str]:
+    """Single-replay baseline tools stop if the export process cannot run."""
+    try:
+        return vrfkit(exe, "export", replay, out, checkpoints, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"export timed out after {exc.timeout} seconds") from exc
+    except OSError as exc:
+        raise SystemExit(f"could not start export: {exc}") from exc
+
+
 def no_exe(exe: Path) -> bool:
     """Whether the vrfkit binary is missing (a usage error, exit 2), said so."""
     if exe.is_file():

@@ -436,7 +436,7 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     """Export one replay; its summary counters and Parquet shape. The exporter
     replaces `out_dir` transactionally, so a failed export leaves the previous
     complete one."""
-    code, text = sc.vrfkit(exe, "export", replay, out_dir, checkpoints, timeout=1800)
+    code, text = sc.export_or_exit(exe, replay, out_dir, checkpoints, timeout=1800)
     if code != 0:
         raise SystemExit(f"export failed (exit {code}): {sc.tail(text, 5, 400)}")
     pinned = COUNTERS + (CHECKPOINT_COUNTERS if checkpoints else ())

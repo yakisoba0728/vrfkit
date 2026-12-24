@@ -71,7 +71,7 @@ def time_export(exe: Path, replay: Path, repeats: int,
         out = Path(tempfile.mkdtemp(prefix="vrfkit-bench-"))
         try:
             start = time.perf_counter()
-            code, text = sc.vrfkit(exe, "export", replay, out, checkpoints)
+            code, text = sc.export_or_exit(exe, replay, out, checkpoints)
             elapsed = time.perf_counter() - start
             if code != 0:
                 raise SystemExit(f"export failed ({code}):\n{text[-2000:]}")

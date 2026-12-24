@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -821,6 +822,27 @@ class MainTests(TempDirTestCase):
         self.assertIn("FAILED:", output)
         self.assertNotIn("Traceback", output)
         measured.assert_not_called()
+
+    def test_export_process_failure_is_reported_without_touching_the_baseline(self):
+        root = self.tmp()
+        exe = root / "vrfkit"
+        exe.write_bytes(b"exe")
+        (root / "match.vrf").write_bytes(b"replay")
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps({"replay": "match.vrf"}), encoding="utf-8")
+        original = baseline.read_bytes()
+        for exc in (subprocess.TimeoutExpired(["vrfkit"], 1800), OSError("no vrfkit")):
+            with self.subTest(exc=exc), patch.object(
+                    guard.sc, "vrfkit", side_effect=exc), \
+                    patch.dict(os.environ, {"VRFKIT_CORPUS_DIR": str(root)}):
+                with self.assertRaises(SystemExit) as raised:
+                    run_cli(guard.main, "--baseline", baseline, "--exe", exe,
+                            "--replay", "match.vrf", "--update",
+                            prog="check_export_baseline.py", merged=True)
+                message = str(raised.exception)
+                self.assertIn("export", message)
+                self.assertNotIn("\n", message)
+                self.assertEqual(baseline.read_bytes(), original)
 
     def test_obsolete_baseline_fails_before_missing_input_can_skip(self):
         for name, prefixes in (("export_02d4d478.json", ("",)),

@@ -7,6 +7,7 @@ regression pointed the other way.
 """
 import json
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -219,3 +220,20 @@ class MainTests(TempDirTestCase):
                 self.assertIn("replay must be a string", output)
                 self.assertNotIn("Traceback", output)
                 timed.assert_not_called()
+
+    def test_export_process_failure_is_reported_without_touching_the_baseline(self):
+        self.baseline.write_text(json.dumps({"export": 1.0, "replay": "m.vrf"}),
+                                 encoding="utf-8")
+        original = self.baseline.read_bytes()
+        replay = self.replay("m.vrf")
+        for exc in (subprocess.TimeoutExpired(["vrfkit"], 10), OSError("no vrfkit")):
+            with self.subTest(exc=exc), mock.patch.object(
+                    bench.sc, "vrfkit", side_effect=exc):
+                with self.assertRaises(SystemExit) as raised:
+                    run_cli(bench.main, "--exe", self.exe, "--replay", replay,
+                            "--baseline", self.baseline, "--repeats", "1", "--update",
+                            prog="bench_export.py", merged=True)
+                message = str(raised.exception)
+                self.assertIn("export", message)
+                self.assertNotIn("\n", message)
+                self.assertEqual(self.baseline.read_bytes(), original)
