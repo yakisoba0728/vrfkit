@@ -330,13 +330,50 @@ conflicting `ReplicatedMovement` checksum was excluded; `checksum_table.rs` now 
   3019321445 reproduces as `TArray`, the member checksum 2423962200 is exact
   identity only.
 
-### Investigated and not typed
+### Reading fields outside the overlay
 
-- `StopEffectType` (`EffectManagerComponent_ClassNetCache :: MulticastStopContinuousEffect.StopEffectType`, checksum 2591136279): 2 bits on all 961,215 rows of the 218-replay 13.01 export, every value 1; no scalar spelling reproduces the checksum and the enum meaning is unestablished.
-- `BombTeamComponent.241` (hardcoded FName `Team`, checksum 965928656): 8 bits, values 0/1, no scalar spelling reproduces the checksum.
-- `AimTooling*.TargetID` (checksum 2097128563): 8 bits, enum-like values 0..16, no scalar spelling reproduces the checksum.
-- `BombPlayerState.UniqueId` (checksum 1496955607): 408 bits, matching `FUniqueNetIdRepl` (one byte then two FStrings, e.g. `Riot` and a UUID), but no decoder is added.
-- `AresInventory.SlotModifiers`: the parent checksum reproduces as `TArray`, but its element member checksums do not reproduce as scalar types and the layout has three forms (11.06-12.03 one member, 12.04-13.08 two members at 26/27, 13.09+ shifted to 27/28).
+The following fields have separate readers. Their source windows stay
+in the export. The readers check the source declaration before using
+a measured wire shape.
+
+* `MulticastStopContinuousEffect.StopEffectType` has checksum
+  2591136279. All 4,509,232 transmitted parameters in the 1,073-recording
+  scan contained the two-bit value 1. `extract_continuous_effects.py`
+  preserves an omitted parameter separately. One value cannot establish
+  the enum labels.
+* `BombTeamComponent.241` (hardcoded FName `Team`, checksum 965928656)
+  is a byte selecting index 0 or 1. `extract_effect_states.py` compares
+  it with the earlier `RedTeam` or `BlueTeam` component and later-build
+  team actor and roster evidence. A team index can keep its value while
+  the attacking and defending roles change.
+* `AimTooling*.TargetID` (checksum 2097128563) is a registration byte.
+  `extract_aim_targets.py` preserves it and tests reuse in a circular
+  range from 0 through 254. Compare registrations in opening time and
+  actor NetGUID order. Skip an occupied value until its prior actor has
+  a strictly earlier close packet. Keep the transmitted ID even when the
+  prediction differs. Checkpoints have their own attachment records.
+* `AresInventory.SlotModifiers` has [three layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts).
+  The early form points to components. The two inline forms carry
+  `TargetSlot` and `AddedCompatibility` bytes at different handles.
+  `extract_slot_modifiers.py` checks both sides of the slot references.
+
+#### Checking PlayerState account identity
+
+`UniqueId` at handle 20 has the `FUniqueNetIdRepl` checksum 1496955607.
+The measured form occupies 408 bits. Read byte `0xf8`, then two
+positive-length NUL-terminated narrow FStrings, `Riot` and a lowercase
+hyphenated account UUID. Require exact consumption. The reader accepts
+this form only. Do not publish the returned string.
+
+Use `tools/check_unique_ids.py --export-dir <checkpoint-export>` for
+a counts-only comparison. Check the separate 328-bit `Subject` on the
+same actor and class within the same stream and checkpoint index, then
+check the manifest's player entry. All 10,673 main and 199,834 checkpoint
+IDs matched the separate Rust and Python readings and passed their
+identity checks. This includes two main and 32 snapshot observations
+of `BaseObserverPlayerState` on 13.04. An observer's subject must agree
+with its own field and be absent from the player roster. The
+[Rust API](RUST_API.md#additions-after-090) redacts debug formatting.
 
 ## Player identity
 
@@ -387,7 +424,7 @@ criterion: 1,236 pawns carry a player's PlayerState without being a
 | Which round | `time_ms` vs `events.roundStarted` | ◐ derivable |
 | Cost | Temporally matched credit changes and item evidence | ◐ ambiguous grants/refunds and unmatched candidates must remain explicit |
 | Source (buy/ability/etc.) | `PurchasableTransactionSource` | ◐ partial (some rows) |
-| Inventory slot → item | `ItemSlot.Contents`, `AresInventory.ItemSlots` (`ObjectNetGuid` since 0.9.0) | ✅ / ◐ (MultiItemSlot raw) |
+| Inventory slot → item | `ItemSlot.Contents`, `AresInventory.ItemSlots` (`ObjectNetGuid` since 0.9.0) | ✅ single item. [Slot histories](INPUT_EVENTS.md#slots-and-item-references) also follow sparse multi-item writes outside Parquet |
 | Charges purchasable this round | `EquipmentChargeComponent.TotalChargesAllowedToPurchaseThisRound` | ✅ |
 | Inventory correction counters | `AresInventory.CorrectionIndex` / `LastSeenClientCorrectionIndex` | ✅ Int32; strictly increasing per inventory, `LastSeen` always below `Correction`. What they count is inferred from the names only |
 
@@ -522,11 +559,11 @@ with 100.
 | Ultimate cast corroboration | `events.characterUltimateUsed` (word0 resolves to a character on 15,699/15,768 rows) | ◐ do not count Event rows as casts: they outnumber `UltimateActive` False→True transitions by 51.5%; use the transition as authority and Event only as a ±100 ms cross-check |
 | Cooldown / start time | `Comp_Ability_CooldownComponent` | ✅ Double |
 | Ability cast observations | `Comp_AbilityStatisticsReplicator.AbilityCastsThisRound[]` — `Player` (subject UUID), `Slot`, `Round`, `RoundPhase`, `CastTime`, `CastLocation` | ✅ cast records repeated in array snapshots; deduplicate by cast identity before counting. In the reference sample, `Player` matches a manifest subject 352/352. |
-| Ability state stream | `AbilitiesAndBuffsComponent` (`_cnc_h1`); bodies recovered from RepLayout tails: `/Script/ShooterGame.AresAbilitySystemComponent` (`__vrfkit_chained_cnc_h1__`) | ◐ FastArray numeric structure: replication keys, deleted/changed item IDs and raw field boundaries. On 1,018 exports all 3,999,493 `_cnc_h1` main windows (22 builds) and all 250,053 main and 181,108 checkpoint chained windows (24 builds) were consumed exactly. Available through `extract_fastarray_observations.py` on those routes, streams and builds. 12.10 and 12.11 have only chained rows; `_cnc_h1` checkpoint rows were never observed and remain unvalidated. Ability/effect names and field meanings remain unverified. |
+| Ability state stream | `AbilitiesAndBuffsComponent._cnc_h1` and `AresAbilitySystemComponent.__vrfkit_chained_cnc_h1__` | ◐ `extract_gameplay_effects.py` reads all [seven route and stream combinations](GAS_AND_PATCHVOLUME_INVESTIGATION.md#finding-the-right-window). The 4,733,600 windows include 4,106,844 changed items and 1,347,127 explicit deletions. See the report for the roles of whole payloads and tails |
 | GAS owner / avatar / attribute sets | `AresAbilitySystemComponent` (OwnerActor, AvatarActor, SpawnedAttributes, CachedAttributeSet) | ◐ Component remap exposes these names. OwnerActor/AvatarActor are typed `ObjectNetGuid` since 0.9.0, but all 629,578 measured packed values equal the enclosing actor GUID, so they are not a separately established player owner; `SpawnedAttributes` is a measured array route ([0.9.0](#structured-array-routes)); `CachedAttributeSet` is typed `ObjectNetGuid` (455,121 rows, all 29 builds; [What's new in this branch](#whats-new-in-this-branch)). See [the reference audit](GAS_AND_PATCHVOLUME_INVESTIGATION.md). |
 | Status effects on a player (nearsight / slow / detain / ...) | `EffectManagerComponent:MulticastPlayContinuousEffect` + `MulticastStopContinuousEffect`, on the **affected** player's actor | ✅ named, with start and end — see below |
-| Active effects on a component | `EffectManagerComponent.ServerActiveEffects[i]` children (`FloatValues`, `ObjectValues`, `VectorValues`) | ✅ `FloatValues` / `ObjectValues` carry the effect decoder's JSON in `value_str`, raw bits kept; `VectorValues` stays raw |
-| Active gameplay effects (GAS array) | `AresAbilitySystemComponent.ActiveGameplayEffects` | ◐ No named rows in the ordinary property group in a 714-file audit (checkpoints included). Entries with that name and child handles occur under `AresAbilitySystemComponent_ClassNetCache` (49,076 rows). CNC framing can carry custom-delta properties as well as RPCs, so this location does not prove a function or an absent replicated array. This named array's item decoding remains unverified. |
+| Active effects on a component | `EffectManagerComponent.ServerActiveEffects[i]` children (`FloatValues`, `ObjectValues`, `VectorValues`) | ✅ `FloatValues` / `ObjectValues` carry the effect decoder's JSON in `value_str`, raw bits kept; `extract_effect_states.py` reads the raw `VectorValues` within their parent, including the observed sparse checkpoint form |
+| Active gameplay effects (GAS array) | `AresAbilitySystemComponent_ClassNetCache.ActiveGameplayEffects` | ◐ 34,430 named main-stream parents contain [FastArray bodies](GAS_AND_PATCHVOLUME_INVESTIGATION.md#body-grammar). Read the full parent for definition, start time, attribute and modifier values and effect context. Item IDs are local to the component |
 | GAS attribute values | `AresAttributeSet.{BaseValue,CurrentValue}` per handle | ◐ **checkpoints only.** The live stream sends each attribute once when the channel opens and never updates it; `CurrentValue` does move (Reyna's ultimate puts handles at 1.1/0.9) but only checkpoint snapshots show it, and those are written at round transitions, so transient debuffs are gone by then |
 | Persistent effect position (smoke/wall/molly/slow/trap) | `actors.parquet` class_path + spawn xyz | ✅ every spawned effect actor |
 | Ground-area volume footprint (molotov, slow, net and wire patches; one circular `X` patch) | GroundVolumeComponent `FragmentInfo` cells, raw in `fields.parquet` (`PatchVolume` and the declared class) | ◐ decoded by `extract_ground_volumes.py`, not typed in Parquet: 36,661 of 36,661 windows exact in 1,018 exports, 346,186 cell updates with world polygon, floor, ceiling and grid cell, checked against a second reader and the owner's spawn. `Status` and `bIsActive` meanings unestablished. See [GROUND_VOLUMES.md](GROUND_VOLUMES.md). |
@@ -1179,11 +1216,13 @@ every row.
   them (pinned in `crates/vrfkit/src/sink/paths.rs`). The map comes from the
   game's class hierarchy, not from names; a bare group on a new build needs
   "Reading component classes out of the game" below.
-- **AbilitiesAndBuffsComponent** — the replay never declares its `_ClassNetCache`
-  group, so `function_count` is brute-forced (fc=34). The outer RPC framing is
-  fully recovered, and the inner payload is a FastArray body whose property
-  meanings are unknown; the words stay in `raw_bits`
-  ([FastArray observations](GAS_AND_PATCHVOLUME_INVESTIGATION.md)).
+- **AbilitiesAndBuffsComponent** uses several physical routes. Read
+  the [complete FastArray](GAS_AND_PATCHVOLUME_INVESTIGATION.md) with
+  the measured 37-slot cache declaration. The bare handle-1 child and
+  its preserved parent contain the same body. A named
+  `ActiveGameplayEffects` parent has the whole array even where an RPC
+  parameter walk stopped early. Count only the parent there. Keep
+  histories component-local and leave an unobserved expiry open.
 - **FName instance numbers are part of the name.** Number 0 means no suffix
   and N the suffix N-1, and the readers (`scalar::read_fname`) render it, so
   `MyEquippable` on `EquippableGroundPickup_C` and `MyEquippable_0` on
@@ -1395,22 +1434,14 @@ not a table entry.
 
 ### Closed: what the three mechanisms cannot reach
 
-Most rows still untyped after the table, the engine-reference names and
-checksum propagation are declared `Raw`/`Skip` on purpose
-(`BaseReplayController`'s 4-kbit blob alone is 225,844 rows on 02d4d478); the
-rest carry a checksum no declared field donates, or none at all (the
-unresolved `AbilitiesAndBuffs` payload). The largest remaining item does not
-yield to a `FieldType` at all:
-
-`ClientReplayReceiveInputEventProcessingCapture.InputEventData` (53,605 rows,
-one per `PlayerID` row) is a **tagged union**, not a scalar. The leading byte is
-a one-byte `IntPacked` length `n`, followed by exactly
-`ceil((n + 8) / 8) * 8` bits whose first four bits are a subtype tag and fifth
-bit is a flag; `n` fixes the total width. The framing was revalidated on the
-full 1,073-replay corpus (29 builds): **58,595,804 InputEventData windows**
-(117,191,608 selected rows), zero framing failures, zero unrecognised members,
-zero unpaired rows. The seven measured `n` values, five widths, six subtype
-tags and two flags had no exception:
+Some windows need a route and a build before their bits have an
+interpretation. In particular, `ClientReplayReceiveInputEventProcessingCapture.InputEventData`
+is a **tagged union**. The first byte is an IntPacked body length `n`.
+The first four body bits hold a tag. The next bit has a tag-dependent
+role. Zero padding rounds the body up to a whole byte, followed by a
+separate trailer byte. The six tags and seven lengths were checked in
+58,595,804 calls (117,191,608 paired parameter rows) across the
+1,073-replay corpus. Every measured call framed and decoded completely.
 
 | n | total width | windows | | n | total width | windows |
 |---|---|---|---|---|---|---|
@@ -1419,15 +1450,13 @@ tags and two flags had no exception:
 | 6 | 24 | 6,627,093 | | 28 | 48 | 3,398,445 |
 | | | | | 13 | 32 | 755,888 |
 
-Tag 0 always has `n == 41` and a 36-bit value with the bits above it zero; the
-tool reports it as `sequence` without naming a game action. The subtype tags
-observed are 0, 1, 3, 4, 8 and 10; flags are 0 and 1. The framing is settled;
-**what is missing is what any of it means.** Nothing names the tags -- the RPC
-carries only `PlayerID` beside it, no declaration or checksum donor exists, and
-this is engine-side input capture, not a Blueprint property -- so a decoder now
-would produce anonymous payloads, which is what `raw_bits` already gives.
-`extract_input_events.py` reports the framing, subtype/flag distributions and
-per-player sequence tallies; no tag is given a game meaning.
+The [input report](INPUT_EVENTS.md) separates timed button codes
+(tag 0), slot selections (1), jump edges (3), equip and ownership
+observations (4 and 8), and interaction edges (10). Tag 0 splits the
+older framing tool's `sequence` into a four-bit code and a binary32
+movement clock. Compare each edge with equipment, controller and movement
+evidence. One held input can yield several shots. Many releases occur in
+contiguous batches. Neither is a reliable count of deliberate actions.
 
 Two time fields are `Float`, in `value_f64` with their raw payloads kept:
 
