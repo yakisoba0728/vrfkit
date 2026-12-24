@@ -62,13 +62,19 @@ class FootstepTests(unittest.TestCase):
         self.assertEqual(q, {"recipient_net_guid": 100, "recipient_class": PC, "is_character": True,
                              "patch_net_guid": 200, "context_tag": 180, "start_movement_time": 1.,
                              "movement_tick": 128, "container_net_guid": 141, "container_path": FOOT,
+                             "wait_on_actor_net_guid": 0,
+                             "transform": {"249": (0., 0., 0.), "Translation": (0., 0., 0.), "Scale3D": (1., 1., 1.)},
                              "container_package": PACKAGE, "alliance_filter": 3})
         decl = dict(SCHEMA, **{TAGS: {306: ("FXC.EffectContext", 0)}})
         early = read(footstep(tag=306, clock=0.), schema=decl, build=BUILD + "11.06")
         self.assertEqual((early["context_tag"], early["movement_tick"]), (306, 0))
         pawn = read(opened=(OPEN, OPEN_PC | {"class_path": PAWN}))
         self.assertEqual((pawn["recipient_class"], pawn["is_character"]), (PAWN, False))
-        self.assertIsNone(f.compare(pawn, footstep()[0][1], movement(), None))
+        own = f.compare(pawn, footstep()[0][1], movement(), None)
+        self.assertEqual(own["next"]["character_net_guid"], pawn["recipient_net_guid"])
+        self.assertEqual(own["next"]["clock_difference"], 0)
+        other = movement(sample(character_net_guid=202), sample(128, 11, 908, character_net_guid=202))
+        self.assertIsNone(f.compare(pawn, footstep()[0][1], other, None))
 
     def test_open_is_unique_in_scope_for_both_actors(self):
         for version in ("13.01", BUILD + "13.12", BUILD + "12.11"):
@@ -85,6 +91,8 @@ class FootstepTests(unittest.TestCase):
                        {141: (FOOT.lower()[:-2] + "_C", 143)}, {143: (PACKAGE, 145)}):
             self.assertRaises(WireError, read, registry=REG | change)
         self.assertRaises(WireError, read, registry={})
+        static = [(i, r | {"object_net_guid": 103}) for i, r in footstep()]
+        self.assertRaises(WireError, read, static, registry=REG | {103: ("EffectManager", 100)})
 
     def test_call_is_complete_and_contiguous(self):
         rows = footstep()
@@ -122,6 +130,9 @@ class FootstepTests(unittest.TestCase):
             self.assertRaises(WireError, read, rows)
 
     def test_transform_filter_and_tick(self):
+        signed = struct.pack("<ddd", 0., -0., 0.)
+        raw = read(footstep(changed={22: signed}))
+        self.assertEqual(struct.pack("<ddd", *raw["transform"]["249"]), signed)
         changed = struct.pack("<ddd", .1, 0., 0.)
         for h in (22, 23, 24):
             self.assertRaises(WireError, read, footstep(changed={h: changed}))

@@ -24,7 +24,7 @@ SLOTS = {k: effects.BEFORE[k] for k in (0, 1, 10, 22, 23, 24)}
 SLOTS.update({27: effects.AFTER[31], 28: effects.AFTER[32]})
 NEEDED = frozenset(k for k, _ in SLOTS.values())
 # These pawns also carry the exact footstep container and patch reference.
-# Keep their actor identity separate from movement.parquet characters.
+# movement.parquet can contain their own NetGUID as character_net_guid.
 PAWNS = frozenset(
     f"/Game/Characters/{owner}/S0/Ability_{slot}/{name}.{name}_C"
     for owner, slot, name in (
@@ -67,7 +67,7 @@ def footstep(rows, build, declared, actors, registry):
             or declared.get(effects.CNC, {}).get(1) != (SHOT, 1392462116)
             or not opened or opened["channel_index"] != first["channel_index"]
             or not (character or path in PAWNS)
-            or not obj or registry.get(obj) != ("EffectManager", actor)):
+            or not obj or obj & 1 or registry.get(obj) != ("EffectManager", actor)):
         raise WireError("cellular_footstep_actor")
     sig = effects.signature(SHOT, SLOTS, declared.get(effects.BASE + ":" + SHOT, {}))
     fields = effects.parameters(rows, sig, NEEDED)
@@ -93,13 +93,12 @@ def footstep(rows, build, declared, actors, registry):
         raise WireError("cellular_footstep_values")
     return {**container, "context_tag": tag, "patch_net_guid": patch, "recipient_net_guid": actor,
             "recipient_class": path, "is_character": character,
+            "wait_on_actor_net_guid": 0, "transform": {"249": rotation, "Translation": translation, "Scale3D": scale},
             "start_movement_time": clock, "movement_tick": int(clock * 128), "alliance_filter": alliance}
 
 
 def compare(step, row, movement, grid):
     """Keep both packet neighbors, including clock or geometry disagreements."""
-    if not step["is_character"]:
-        return None
     bracket = movement.bracket(step["recipient_net_guid"], row)
     if not bracket:
         return None
