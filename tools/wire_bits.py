@@ -168,17 +168,6 @@ class Bits:
             value = int.from_bytes(self.raw[start:(self.pos + 7) >> 3], "little")
         return (value >> shift) & ((1 << width) - 1)
 
-    def _next_byte(self) -> int:
-        """One byte after the caller checked its own bit limit."""
-        pos = self.pos
-        index = pos >> 3
-        shift = pos & 7
-        byte = self.raw[index]
-        if shift:
-            byte = ((byte | self.raw[index + 1] << 8) >> shift) & 0xff
-        self.pos = pos + 8
-        return byte
-
     def read(self, width: int) -> int:
         if width < 0 or width > 64 or self.pos + width > self.end:
             raise WireError(self.TRUNCATED)
@@ -229,22 +218,35 @@ class Bits:
         Evidence validation calls a fifth continuing byte a runaway even
         when its payload also overflows. Other readers report overflow first.
         """
-        if self.pos + 8 > self.end:
+        # Most handles and widths occupy a single byte. Any continuation
+        # starts at the same bit offset in the next byte.
+        raw, pos, end = self.raw, self.pos, self.end
+        if pos + 8 > end:
             raise WireError(self.TRUNCATED)
-        byte = self._next_byte()
+        index, shift = pos >> 3, pos & 7
+        byte = raw[index]
+        if shift:
+            byte = ((byte | raw[index + 1] << 8) >> shift) & 0xff
+        pos += 8
+        self.pos = pos
         value = byte >> 1
         if not byte & 1:
             return value
-        for shift in (7, 14, 21, 28):
-            if self.pos + 8 > self.end:
+        for offset in (7, 14, 21, 28):
+            if pos + 8 > end:
                 raise WireError(self.TRUNCATED)
-            byte = self._next_byte()
-            if shift == 28:
+            index += 1
+            byte = raw[index]
+            if shift:
+                byte = ((byte | raw[index + 1] << 8) >> shift) & 0xff
+            pos += 8
+            self.pos = pos
+            if offset == 28:
                 if runaway_first and byte & 1:
                     raise WireError(self.PACKED_UNTERMINATED)
                 if byte > 31:
                     raise WireError(self.PACKED_OVERFLOW)
-            value |= (byte >> 1) << shift
+            value |= (byte >> 1) << offset
             if not byte & 1:
                 if not byte and self.REQUIRE_MINIMAL:
                     raise WireError("nonminimal_packed")

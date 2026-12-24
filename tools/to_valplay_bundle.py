@@ -493,14 +493,10 @@ class _BitReader(Bits):
     and absolute bit offsets), and a read past the end ends the reader with
     EOFError where `Bits.read` raises WireError."""
 
+    __slots__ = ()
+
     def __init__(self, data: bytes, bit_len: int):
         self.raw, self.pos, self.end = data, 0, bit_len
-
-    def at_end(self) -> bool:
-        return self.pos >= self.end
-
-    def bits_remaining(self) -> int:
-        return max(0, self.remaining())
 
     def tell(self) -> int:
         return self.pos
@@ -583,13 +579,13 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
     # residual check; count 0 enters the loop to consume Rust's terminator.
     framed = count is not None and count <= 256
     elements = [(None, None)] * count if framed else []
-    while framed and not r.at_end():
+    while framed and r.pos < r.end:
         try:
             enc_idx = r.read_int_packed()
         except (EOFError, ValueError):
             break
         if enc_idx == 0:
-            if r.bits_remaining() == 8:
+            if r.end - r.pos == 8:
                 try:
                     r.read_int_packed()
                 except (EOFError, ValueError):
@@ -600,7 +596,7 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
             break
         tag = None
         val = None
-        while not r.at_end():
+        while r.pos < r.end:
             try:
                 enc_h = r.read_int_packed()
             except (EOFError, ValueError):
@@ -612,12 +608,9 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
                 payload_bits = r.read_int_packed()
             except (EOFError, ValueError):
                 break
-            if payload_bits > r.bits_remaining():
+            if payload_bits > r.end - r.pos:
                 break
-            # Share the bytes and absolute bit offsets, but not the array's end.
-            payload = _BitReader(data, r.tell() + payload_bits)
-            payload.skip_bits(r.tell())
-            r.skip_bits(payload_bits)
+            payload = r.take(payload_bits)
             if handle == spec.tag_handle:
                 try:
                     tag = payload.read_int_packed()
@@ -635,7 +628,7 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
     if half_read:
         _bump(tally, "effect_half_read_pairs", half_read)
     # Any bit left is Rust's `ResidualBits`: bit_count is exact, not padded.
-    if r.bits_remaining():
+    if r.pos < r.end:
         _bump(tally, "effect_array_residual_bits")
     return elements
 

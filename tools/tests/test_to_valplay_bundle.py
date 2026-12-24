@@ -1098,6 +1098,12 @@ class EffectBlobBitLengthTests(unittest.TestCase):
     def test_absent_blob_decodes_to_an_empty_mapping(self):
         self.assertEqual(bundle._decode_effect_blob(None, self.SPEC, {}), {})
 
+    def test_a_none_tag_label_is_kept_and_unmapped_tags_fall_back(self):
+        decoded = bundle._decode_effect_blob(
+            bundle._EffectBlob(self.BLOB, 400), self.SPEC, {284: None})
+        self.assertEqual(decoded, {None: 1.0, "263": 5.0, "286": 1.0,
+                                   "285": -1509722752.0})
+
 
 class EffectFramingTallyTests(unittest.TestCase):
     """Bits a blob's framing leaves unaccounted for reach
@@ -1158,6 +1164,11 @@ class EffectFramingTallyTests(unittest.TestCase):
         # the Rust decoder also accepts.
         self.assertEqual(self.residual(b"\x00"), ([], 0))
         self.assertEqual(self.residual(b"\x00\x00"), ([], 0))
+
+    def test_a_non_target_handle_is_skipped_with_its_payload(self):
+        # Handle 9 carries an 8-bit payload between tag 7 and value 8.
+        data = bytes.fromhex("0202102039041410ff12400000803f0000")
+        self.assertEqual(self.residual(data), ([(284, 1.0)], 0))
 
     def test_a_declared_element_that_never_arrives_is_a_half_read_pair(self):
         # Count 2, but only element 0 arrives before the array terminator.

@@ -176,6 +176,29 @@ class DecoderTests(unittest.TestCase):
             with self.subTest(suffix=h), self.assertRaises(WireError):
                 read(body(changes=[(1, bad.items())]))
 
+    def test_residual_bits_are_deferred_within_items_but_not_within_arrays(self):
+        outer = fields()
+        outer[26].write(0, 1)
+        outer[33] = number(float("inf"))
+        with self.assertRaisesRegex(WireError, "nonfinite_float"):
+            read(body(changes=[(1, outer.items())]))
+
+        nested = fields()
+        nested[27] = BitWriter().packed(1).packed(1).extend(members([
+            (28, BitWriter().extend(string("Example")).write(0, 1)),
+            (29, BitWriter().write(1, 32).write(0, 1).extend(string("Example"))
+             .write(0, 32).packed(333)),
+            (30, BitWriter().packed(333)), (31, number(-0.25))])).packed(0)
+        nested[51] = number(float("inf"))
+        with self.assertRaisesRegex(WireError, "residual_bits"):
+            read(body(changes=[(1, nested.items())]))
+
+        array = fields()
+        array[27].write(0, 1)
+        array[33] = number(float("inf"))
+        with self.assertRaisesRegex(WireError, "nonfinite_float"):
+            read(body(changes=[(1, array.items())]))
+
     def test_conflicting_replication_ids_do_not_create_ambiguous_histories(self):
         change = (7, fields().items())
         for data in (body(changes=[], deleted=(2, 2)), body(deleted=(7,)),
