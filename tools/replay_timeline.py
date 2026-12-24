@@ -9,12 +9,14 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
+import math
 from pathlib import Path
 import sys
 
+import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import atomic_write_json, export_inputs, refuse_input_path
+from atomic_io import atomic_write_json, console, export_inputs, refuse_input_path
 from wire_bits import iter_selected, read_parquet
 
 #: Event groups the export emits (crates/vrf-container/src/event.rs); a name
@@ -85,6 +87,9 @@ def build(export, start=0, end=None, pawn=None, abilities=False, effects=False):
         # Row groups whose time_ms range misses the window are never read.
         for ordinal, row in iter_selected(export / "movement.parquet", MOVEMENT, selected,
                                           window=("time_ms", start, end)):
+            for name, value in row.items():
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise ValueError(f"movement row {ordinal} has nonfinite {name}")
             movement.append(dict(row, source_index=ordinal, round_number=number(row["time_ms"])))
         movement.sort(key=lambda r: (r["time_ms"], r["packet_id"], r["source_index"]))
     return dict(schema_version=1, from_ms=start, to_ms=end, pawn=pawn,
@@ -106,8 +111,8 @@ def main(argv=None):
         refuse_input_path(args.out, [Path(__file__), *export_inputs(args.export)])
         result = build(args.export, args.from_ms, args.to_ms, args.pawn, args.abilities, args.effects)
         atomic_write_json(args.out, result, indent=None, ensure_ascii=True, allow_nan=False)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"wrote {len(result['timeline'])} markers and {len(result['movement'])} movement samples")
     return 0

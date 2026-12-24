@@ -40,6 +40,29 @@ class TimelineTests(TempDirTestCase):
         self.assertEqual(run_cli(timeline.main, "--export", root, "--out", source)[0], 1)
         self.assertEqual(source.read_bytes(), b"unchanged")
 
+    def test_bad_movement_keeps_the_previous_report(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"time1": [0], "word0": [1], "word1": [0], "group": ["roundStarted"]}),
+                       root / "events.parquet")
+        out = root / "report"
+        out.write_bytes(b"previous")
+        for bad, reason in (({"character_net_guid": "1"}, "FAILED:"),
+                            ({"pos_z": float("inf")}, "movement row 0")):
+            with self.subTest(bad=bad):
+                row = dict.fromkeys(timeline.MOVEMENT, 1)
+                pq.write_table(pa.Table.from_pylist([row | bad]), root / "movement.parquet")
+                code, _, err = run_cli(timeline.main, "--export", root, "--out", out, "--pawn", 1)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, err)
+                self.assertEqual(out.read_bytes(), b"previous")
+
+    def test_missing_input_diagnostic_escapes_paths_on_a_restricted_console(self):
+        root = self.tmp()
+        code, _, err = run_cli(timeline.main, "--export", root / "\uacb0\uacfc",
+                               "--out", root / "out", encoding="cp1252")
+        self.assertEqual(code, 1)
+        self.assertIn(r"\uacb0\uacfc", err)
+
 
 def child_process(waits):
     child = mock.MagicMock()
