@@ -120,7 +120,7 @@ class MeasurementTests(TempDirTestCase):
         self.assertGreater(result["measurements"]["wall_seconds"], 0)
 
     def test_worker_timeout_fails_and_reaps_the_process(self):
-        result = bench.run_worker([sys.executable, "-c", "import time; time.sleep(10)"], self.tmp(), 0.1)
+        result = bench.run_worker([MEASURED_PYTHON, "-c", "import time; time.sleep(10)"], self.tmp(), 0.1)
         self.assertEqual(result["status"], "timeout")
         self.assertNotEqual(result["exit_code"], 0)
         self.assertLess(result["measurements"]["wall_seconds"], 5)
@@ -379,7 +379,7 @@ class MainTests(TempDirTestCase):
         real_worker = bench.run_worker
 
         def python_script(command, directory, timeout):
-            return real_worker([sys.executable, *command], directory, timeout)
+            return real_worker([MEASURED_PYTHON, *command], directory, timeout)
 
         argv = ["--baseline-exe", str(baseline), "--candidate-exe", str(candidate),
                 "--replay", str(self.replay), "--work-dir", str(work), "--output", str(output),
@@ -401,7 +401,8 @@ class MainTests(TempDirTestCase):
         self.assertEqual(report["provenance_before"], report["provenance_after"])
         self.assertEqual(self.replay.read_bytes(), b"replay")
         combined = json.dumps(report) + stdout
-        for marker in (str(self.root), "private-replay-marker", "private-player-marker"):
+        for marker in (str(self.root), json.dumps(str(self.root))[1:-1],
+                       "private-replay-marker", "private-player-marker"):
             self.assertNotIn(marker, combined)
         work = self.root / "private-work"
         self.assertFalse(list(work.glob("*/export")))

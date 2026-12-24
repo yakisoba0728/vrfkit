@@ -332,7 +332,7 @@ class TracksTests(TempDirTestCase):
         replace = os.replace
 
         def refuse_tracks(src, dst):
-            if Path(dst) == tracks:
+            if Path(dst).resolve() == tracks.resolve():
                 raise OSError("tracks in use")
             replace(src, dst)
 

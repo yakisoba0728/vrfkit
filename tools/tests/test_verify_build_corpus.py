@@ -1,6 +1,7 @@
 """Ensure a uniform audit cannot turn missing work or preserved loss into a pass."""
 from copy import deepcopy
 import hashlib
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -627,6 +628,9 @@ class AuditCommandTests(TempDirTestCase):
         with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir) as create:
             self.run_command()
         create.assert_any_call((self.root / "work").resolve(), parents=True, mode=0o700)
+        if os.name != "nt":
+            # The mode bits check POSIX permissions. Windows uses ACLs.
+            self.assertEqual((self.root / "work").stat().st_mode & 0o077, 0)
 
     def test_private_work_write_error_never_echoes_an_input_path(self):
         with (patch.object(audit, "atomic_write_text", side_effect=OSError(str(self.root))),
