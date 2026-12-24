@@ -155,7 +155,7 @@ def main() -> int:
     for replay_id in args.only or discover():
         unique.setdefault(os.path.normcase(replay_id), replay_id)
     ids = list(unique.values())
-    if args.limit:
+    if args.limit is not None:
         ids = ids[: args.limit]
     if not ids:
         print("no replays with both a reference bundle and a source .vrf",

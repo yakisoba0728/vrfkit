@@ -285,6 +285,8 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from this run")
     args = ap.parse_args()
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
 
     try:
         replays, document = _inputs(args.baseline)

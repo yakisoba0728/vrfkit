@@ -300,6 +300,13 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertFalse(self.run_calls)
 
+    def test_zero_limit_fails_before_workers_or_summary(self):
+        code, output = self.run_main(extra=["--limit", "0"])
+        self.assertEqual(code, 2, output)
+        self.assertIn("no replays", output)
+        self.assertFalse(self.run_calls)
+        self.assertFalse((self.root / "out" / "xval_summary.json").exists())
+
     def test_deduplicate_before_limit_and_keep_requested_order(self):
         code, output = self.run_main(("a", "a", "b"), ["--limit", "2"])
         self.assertEqual(code, 1, output)

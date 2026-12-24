@@ -666,6 +666,14 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 2, output)
         self.assertIn("baseline not found", output)
 
+    def test_invalid_jobs_fail_before_starting_workers(self):
+        for jobs in ("0", "-1"):
+            with self.subTest(jobs=jobs), mock.patch.object(guard, "ThreadPoolExecutor") as pool:
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_main(["--jobs", jobs, "--baseline", str(self.root / "new.json"), "--update"])
+                self.assertEqual(raised.exception.code, 2)
+                pool.assert_not_called()
+
     def test_a_missing_baseline_fails_before_running_pipelines(self):
         with mock.patch.object(guard, "run_pipeline",
                                return_value=(None, "export", "should not run")) as run:
