@@ -720,6 +720,16 @@ pub(super) enum Expansion {
     MultiContents,
 }
 
+/// The two component arrays also occur under class names with a Blueprint
+/// suffix. A function name or the package prefix cannot supply the class.
+fn component_class(group: &str) -> Option<&str> {
+    if group.contains(':') {
+        return None;
+    }
+    let class = group.rsplit_once('.').map_or(group, |(_, name)| name);
+    Some(class.strip_suffix("_C").unwrap_or(class))
+}
+
 /// Classify a field of `group` named `name` with declared `checksum`. Must stay
 /// the one place these tests live: the memo's cached copy and the differential
 /// test both call it.
@@ -753,11 +763,19 @@ pub(super) fn classify_field_route(
         "RoundInfos" if canonical == OWNER_EXCLUSIVE_PLAYER_INFO => {
             Some(Expansion::Blob(StructBlob::RoundInfos))
         }
-        "MultiContents" if group.contains("MultiItemSlot") => Some(Expansion::MultiContents),
-        "Rounds" if group.contains("CombatReportComponent") => {
+        "MultiContents" if canonical == "/Script/ShooterGame.MultiItemSlot" => {
+            Some(Expansion::MultiContents)
+        }
+        "Rounds"
+            if component_class(canonical).is_some_and(|class| {
+                class == "CombatReportComponent" || class.ends_with("_CombatReportComponent")
+            }) =>
+        {
             Some(Expansion::Array(ArrayKind::Rounds))
         }
-        "AbilityCastsThisRound" if group.contains("Comp_AbilityStatisticsReplicator") => {
+        "AbilityCastsThisRound"
+            if component_class(canonical) == Some("Comp_AbilityStatisticsReplicator") =>
+        {
             Some(Expansion::Array(ArrayKind::AbilityCasts))
         }
         _ => measured_array_route(group, parent, checksum)
@@ -4338,6 +4356,35 @@ mod tests {
             leaf_rule(LEAF_RULES, effects, 30, 192, member, None, None),
             None
         );
+    }
+
+    #[test]
+    fn array_routes_require_the_component_or_slot_class() {
+        let bits = one_leaf(2, &unpack(&[10]));
+        let mut unexpected = Vec::new();
+        for (class, name) in [
+            ("/Script/ShooterGame.MultiItemSlot", "MultiContents"),
+            (
+                "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
+                "Rounds",
+            ),
+            (ABILITY_GROUP, "AbilityCastsThisRound"),
+        ] {
+            for suffix in ["", "_ClassNetCache", ":SomeFunction", "Extra"] {
+                let group = format!("{class}{suffix}");
+                let (records, stats) = export_array((&group, name, 0), &[], &bits, None);
+                let parent = records.fields.last().unwrap();
+                assert_eq!(parent.field_name.as_deref(), Some(name));
+                assert_eq!(parent.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
+                assert_eq!(parent.bit_count as usize, bits.len());
+                if suffix.is_empty() {
+                    assert_eq!(records.fields.len(), 2, "{group}");
+                } else if records.fields.len() != 1 || stats.array.fields_emitted != 0 {
+                    unexpected.push(group);
+                }
+            }
+        }
+        assert!(unexpected.is_empty(), "{unexpected:?}");
     }
 
     #[test]
