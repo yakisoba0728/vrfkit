@@ -17,6 +17,7 @@ import sys
 
 import pyarrow as pa
 
+from atomic_io import console
 from export_scan import discover_exports
 from replication_schema import registries
 from validate_type_evidence import decode_exact, exported_value
@@ -286,7 +287,7 @@ def main(argv=None):
         if args.checkpoints:
             rejected += sum(inspect_checkpoints(export, snapshot, args.compare_typed) for export in exports)
     except (OSError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"paprika-movement: {error}", file=sys.stderr)
+        console(f"paprika-movement: {error}", file=sys.stderr)
         return 2
     report = {"exports": len(exports), "classes": counts, "rejected": rejected}
     if args.checkpoints:

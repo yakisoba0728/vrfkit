@@ -27,6 +27,7 @@ from pathlib import Path
 
 import corpus_scan
 import summary_counters as sc
+from atomic_io import console
 
 # Only complete, individual summary lines are evidence. Do not let a
 # missing value consume the next line. Rust's integer counters fit in u64.
@@ -134,7 +135,7 @@ def main(argv: list[str]) -> int:
     exe, root, jobs = args.exe, args.corpus, args.jobs
 
     scan = corpus_scan.discover(root, args.recursive)
-    print(corpus_scan.scope_line(scan, args.redact_identifiers))
+    console(corpus_scan.scope_line(scan, args.redact_identifiers))
     files = scan.files
     if args.limit is not None:
         files = files[: args.limit]
@@ -144,7 +145,7 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"no .vrf under {where}")
 
     executable = "<vrfkit>" if args.redact_identifiers else str(exe)
-    print(f"\nvalidating {len(files)} replays with {executable} ({jobs} workers)\n")
+    console(f"\nvalidating {len(files)} replays with {executable} ({jobs} workers)\n")
     ok = 0
     failures: list[tuple[str, str]] = []
     branches: collections.Counter[str] = collections.Counter()
@@ -182,7 +183,7 @@ def main(argv: list[str]) -> int:
     print(f"succeeded: {ok}/{len(files)}")
     print(f"failed   : {len(failures)}")
     for name, why in failures[:15]:
-        print(f"    {name}: {why}")
+        console(f"    {name}: {why}")
 
     if missing:
         print("\nWARNING: counters the oracle did not print (NOT counted as 0):")
@@ -191,32 +192,32 @@ def main(argv: list[str]) -> int:
 
     print("\nbranches seen:")
     for b, c in branches.most_common():
-        print(f"  {c:>4}  {b}")
+        console(f"  {c:>4}  {b}")
 
     if rates:
         rates.sort()
         print("\noracle pass rate:")
-        print(f"  min    {rates[0][0]:.6f}%  ({rates[0][1]})")
+        console(f"  min    {rates[0][0]:.6f}%  ({rates[0][1]})")
         print(f"  median {rates[len(rates) // 2][0]:.6f}%")
         print(f"  max    {rates[-1][0]:.6f}%")
         below = [(r, n) for r, n in rates if r < 99.99]
         print(f"  below 99.99%: {len(below)}")
         for r, n in below[:10]:
-            print(f"    {r:.6f}%  {n}")
+            console(f"    {r:.6f}%  {n}")
 
     print("\ncorpus totals:")
     for key in COUNTERS:
         print(f"  {key:<10} {totals[key]:>14,}")
     print(f"\nreplays that skip bits: {len(skipping)}")
     for skipped, malformed, rate, label in sorted(skipping, key=lambda item: -item[0]):
-        print(f"  {skipped:>12,} bits  malformed={malformed}  rate={rate:.6f}%  {label}")
+        console(f"  {skipped:>12,} bits  malformed={malformed}  rate={rate:.6f}%  {label}")
 
     found = problems(failures, missing)
     if found:
         print(f"\nFAILED: {len(found)} problem(s) across {len(files)} replays",
               file=sys.stderr)
         for line in found[:20]:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
         return 1
     print(f"\nOK: {ok}/{len(files)} replays validated, every counter printed on "
           f"every one. Pass rates are reported above, not gated -- "

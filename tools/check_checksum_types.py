@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import overlay_mirror
-from atomic_io import atomic_write_text, export_inputs, refuse_input_path, strict_json_loads
+from atomic_io import atomic_write_text, console, export_inputs, refuse_input_path, strict_json_loads
 import export_scan
 from export_scan import is_generated_sibling
 
@@ -1173,7 +1173,7 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
     every mismatch is unexpected."""
     if outcome is None:
         outcome = ExpectedOutcome.unlisted(report, table_bad)
-    p = print
+    p = console
     p(f"inputs: {declared_counts['exports']} export(s), {declared_counts['main declarations']} main "
       f"declarations, {declared_counts['checkpoint declarations']} checkpoint declarations "
       f"({declared_counts['exports with checkpoint declarations']} exports carry them, "
@@ -1333,7 +1333,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     if args.corpus is not None and not args.corpus.is_dir():
-        print(f"FAILED: --corpus {args.corpus} is not a directory", file=sys.stderr)
+        console(f"FAILED: --corpus {args.corpus} is not a directory", file=sys.stderr)
         return 2
     dirs, skipped = export_dirs(args.corpus, args.export)
     if args.json:
@@ -1341,46 +1341,46 @@ def main(argv=None) -> int:
             refuse_input_path(args.json, [args.expected, Path(__file__), *(
                 p for d in dirs for p in export_inputs(d))])
         except (ValueError, OSError) as exc:
-            print(f"FAILED: {exc}", file=sys.stderr)
+            console(f"FAILED: {exc}", file=sys.stderr)
             return 2
     if not dirs:
         print("FAILED: no export to read (give --export or --corpus)", file=sys.stderr)
         return 2
     missing = [d for d in dirs if not (d / "manifest.json").is_file()]
     if missing:
-        print(f"FAILED: no manifest.json in {missing[0]}", file=sys.stderr)
+        console(f"FAILED: no manifest.json in {missing[0]}", file=sys.stderr)
         return 2
 
     try:
         resolver = Resolver.from_repo()
         variants = parse_field_type_variants(DECODE_RS.read_text(encoding="utf-8"))
     except TableError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     unknown = sorted(set(variants) - set(CPP_TYPES) - set(UNTYPED_VARIANTS))
     if unknown:
-        print(f"FAILED: FieldType variant(s) {unknown} are not classified in CPP_TYPES; "
-              f"add their C++ spelling (or an untestable reason) first", file=sys.stderr)
+        console(f"FAILED: FieldType variant(s) {unknown} are not classified in CPP_TYPES; "
+                f"add their C++ spelling (or an untestable reason) first", file=sys.stderr)
         return 2
     tabled = {parse_field_type(t)[0] for t in (*resolver.entries.values(), *resolver.scoped.values(),
                                                *resolver.checksums.values())}
     stray = sorted(tabled - set(variants))
     if stray:
-        print(f"FAILED: the tables use FieldType variant(s) {stray} that decode.rs does not "
-              f"declare", file=sys.stderr)
+        console(f"FAILED: the tables use FieldType variant(s) {stray} that decode.rs does not "
+                f"declare", file=sys.stderr)
         return 2
 
     seeds = Seeds()
     try:
         expected = load_expected(args.expected, {label for label, _ in seeds.named})
     except ExpectedListError as exc:
-        print(f"FAILED: expected list: {exc}", file=sys.stderr)
+        console(f"FAILED: expected list: {exc}", file=sys.stderr)
         return 2
 
     try:
         ids, declared_counts = load_declarations(dirs)
     except TableError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     checker = Checker(seeds, object_spellings(class_candidates({i.group for i in ids.values()})))
     siblings = SiblingSeeds(spelling_universe(checker.objects))
@@ -1414,7 +1414,7 @@ def main(argv=None) -> int:
     if args.require_complete and (orphans or not tested):
         print(f"FAILED: {orphans} orphan checkpoint fields, {tested} testable identities", file=sys.stderr)
         return 1
-    print(message, file=sys.stderr if code else sys.stdout)
+    console(message, file=sys.stderr if code else sys.stdout)
     return code
 
 

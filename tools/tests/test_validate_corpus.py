@@ -7,7 +7,7 @@ import sys
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase, run_cli
+from support import CONSOLE_CASES, TempDirTestCase, run_cli
 import validate_corpus as guard
 
 
@@ -196,9 +196,11 @@ class MainWiringTests(TempDirTestCase):
     def make_replay(self, name: str) -> None:
         (self.corpus / name).write_bytes(b"not a real replay")
 
-    def run_main(self, limit: str | None = None):
+    def run_main(self, limit: str | None = None, *, encoding=None, corpus=None, extra_args=()):
+        root = self.corpus if corpus is None else corpus
         extra = () if limit is None else (limit,)
-        code, out, _ = run_cli(guard.main, "validate_corpus.py", sys.executable, self.corpus, *extra, merged=True)
+        code, out, _ = run_cli(guard.main, "validate_corpus.py", sys.executable, root,
+                               *extra, *extra_args, merged=True, encoding=encoding)
         return code, out
 
     def test_a_clean_sweep_exits_zero(self):
@@ -246,6 +248,27 @@ class MainWiringTests(TempDirTestCase):
         self.assertNotEqual(code, 0, output)
         self.assertIn("FAILED", output)
         self.assertIn("malformed", output)
+
+    def test_non_ascii_paths_and_labels_on_a_restricted_console(self):
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                root = self.root / encoding / name
+                root.mkdir(parents=True)
+                (root / "a.vrf").write_bytes(b"not a real replay")
+                code, out = self.run_main(encoding=encoding, corpus=root)
+                self.assertEqual(code, 0, out)
+                self.assertIn(escaped, out)
+                (root / "a.vrf").unlink()
+                (root / f"badexit-{name}.vrf").write_bytes(b"not a real replay")
+                code, out = self.run_main(encoding=encoding, corpus=root)
+                self.assertEqual(code, 1, out)
+                self.assertIn("badexit-" + escaped, out)
+                self.assertNotIn("Traceback", out)
+                code, out = self.run_main(encoding=encoding, corpus=root,
+                                          extra_args=["--redact-identifiers"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("replay-0001", out)
+                self.assertNotIn(escaped, out)
 
     def test_an_empty_corpus_is_a_controlled_failure_not_a_silent_pass(self):
         with self.assertRaises(SystemExit) as caught:

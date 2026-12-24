@@ -17,6 +17,7 @@ import sys
 import pyarrow as pa
 
 from check_rep_movement_levels import FIELD, LEVELS, MIN_SPAWN, SPAWN_SLACK
+from atomic_io import console
 from export_scan import discover_exports
 from validate_type_evidence import decode_exact, exported_value
 from wire_bits import iter_text_matches
@@ -122,7 +123,7 @@ def main(argv=None):
         for export in exports:
             inspect(export, args.group, counts, args.compare_typed)
     except (OSError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"spawn-rotations: {error}", file=sys.stderr)
+        console(f"spawn-rotations: {error}", file=sys.stderr)
         return 2
     choices = supported(counts)
     print(json.dumps({"group": args.group, "exports": len(exports), **counts, "supported": choices}, sort_keys=True))

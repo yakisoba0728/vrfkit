@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import CONSOLE_CASES, TempDirTestCase, run_cli
 import check_decode_errors_corpus as guard
 
 #: The main-pass sink lines, failure counters at zero. Values from a real 13.02
@@ -476,11 +476,12 @@ class MainWiringTests(TempDirTestCase):
         self.corpus.mkdir()
         self.enterContext(contextlib.chdir(self.root))
 
-    def run_main(self, *names, extra_args=()):
+    def run_main(self, *names, extra_args=(), encoding=None, corpus=None):
+        root = self.corpus if corpus is None else corpus
         for name in names:
-            (self.corpus / name).write_bytes(b"not a real replay")
-        code, out, _ = run_cli(guard.main, sys.executable, self.corpus, "--jobs", "1", *extra_args,
-                               prog="check_decode_errors_corpus.py", merged=True)
+            (root / name).write_bytes(b"not a real replay")
+        code, out, _ = run_cli(guard.main, sys.executable, root, "--jobs", "1", *extra_args,
+                               prog="check_decode_errors_corpus.py", merged=True, encoding=encoding)
         return code, out
 
     def test_a_clean_checkpoint_run_prints_every_total_and_what_backs_its_zeros(self):
@@ -640,6 +641,24 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("a.vrf: timeout", output)
         self.assertNotIn("could not start process", output)
+
+    def test_non_ascii_paths_and_labels_on_a_restricted_console(self):
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                root = self.root / encoding / name
+                root.mkdir(parents=True)
+                code, out = self.run_main(encoding=encoding, corpus=root)
+                self.assertEqual(code, 2, out)
+                self.assertIn(escaped, out)
+                code, out = self.run_main(f"badexit-{name}.vrf", encoding=encoding, corpus=root)
+                self.assertEqual(code, 1, out)
+                self.assertIn("badexit-" + escaped, out)
+                self.assertNotIn("Traceback", out)
+                code, out = self.run_main(f"badexit-{name}.vrf", encoding=encoding, corpus=root,
+                                          extra_args=["--redact-identifiers"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("replay-0001", out)
+                self.assertNotIn(escaped, out)
 
     def test_no_vrf_files_is_a_controlled_failure(self):
         code, output = self.run_main()

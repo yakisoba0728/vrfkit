@@ -5,7 +5,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
+from support import CONSOLE_CASES, TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 import check_paprika_movement as check
 
@@ -159,6 +159,14 @@ class AnchorTests(TempDirTestCase):
                                                    dictionary=dictionary,
                                                    row_group_size=row_group_size), *args)
                 self.assertEqual(got, expected)
+
+    def test_missing_root_escapes_on_a_restricted_console(self):
+        root = self.tmp()
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                code, out, err = run_cli(check.main, root / name, encoding=encoding)
+                self.assertEqual((code, out, "Traceback" in err), (2, "", False))
+                self.assertIn(escaped, err)
 
     def test_missing_field_columns_are_input_errors(self):
         root = export(self.tmp(), launch())

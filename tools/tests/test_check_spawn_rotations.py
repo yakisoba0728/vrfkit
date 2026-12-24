@@ -2,7 +2,7 @@
 import json
 import math
 
-from support import TempDirTestCase, run_cli, write_rows
+from support import CONSOLE_CASES, TempDirTestCase, run_cli, write_rows
 from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row
 import check_spawn_rotations as check
 
@@ -153,3 +153,11 @@ class RotationTests(TempDirTestCase):
         self.assertEqual(self.check([actor], [before], "--compare-typed")[0], 1)
         self.assertEqual(self.check([actor], [dict(field, value_str=sample(SHORT)[1]["value_str"])],
                                     "--compare-typed")[0], 1)
+
+    def test_missing_root_escapes_on_a_restricted_console(self):
+        root = self.tmp()
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                code, out, err = run_cli(check.main, root / name, encoding=encoding)
+                self.assertEqual((code, out, "Traceback" in err), (2, "", False))
+                self.assertIn(escaped, err)

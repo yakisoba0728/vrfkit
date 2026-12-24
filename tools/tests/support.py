@@ -13,6 +13,12 @@ TOOLS = Path(__file__).resolve().parents[1]
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 
+# Each console must leave one part of the label intact and escape the other.
+CONSOLE_CASES = (
+    ("cp1252", "café-결과", "café-\\uacb0\\uacfc"),
+    ("cp949", "café-결과", "caf\\xe9-결과"),
+)
+
 
 def malformed_manifests(valid):
     """Invalid JSON documents with otherwise valid export metadata."""

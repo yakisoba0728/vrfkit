@@ -237,14 +237,14 @@ def main() -> int:
         return 2
 
     scan = corpus_scan.discover(args.corpus, args.recursive)
-    print(corpus_scan.scope_line(scan, args.redact_identifiers))
+    console(corpus_scan.scope_line(scan, args.redact_identifiers))
     files = scan.files
     if args.limit:
         files = files[: args.limit]
         print(f"limited to the first {len(files)} of {len(scan.files)} discovered")
     if not files:
         where = "<private corpus>" if args.redact_identifiers else str(args.corpus)
-        print(f"no .vrf files under {where}", file=sys.stderr)
+        console(f"no .vrf files under {where}", file=sys.stderr)
         return 2
 
     if args.checkpoints:
@@ -295,14 +295,14 @@ def main() -> int:
         print(f"\nFAILED: {len(unreadable)} replay(s) did not report the counter",
               file=sys.stderr)
         for name, err in unreadable[:15]:
-            print(f"    {name}: {err}", file=sys.stderr)
+            console(f"    {name}: {err}", file=sys.stderr)
         return 1
     if failing:
         failing.sort(key=lambda item: -sum(count for _key, count in item[1]))
         print(f"\nFAILED: {len(failing)} replay(s) reported a nonzero failure "
               f"counter", file=sys.stderr)
         for name, failures in failing[:20]:
-            print(f"    {name}: " + ", ".join(
+            console(f"    {name}: " + ", ".join(
                 f"{sc.label(key)}={count:,}" for key, count in failures), file=sys.stderr)
         print("  Re-run one by hand and read its summary: the 'Struct blob err:', "
               "'Movement err:' and 'Checkpoint blob error:' lines name the "
@@ -314,7 +314,7 @@ def main() -> int:
             print(f"\nFAILED: {len(dead)} {'checkpoint ' * cp}counter(s) never moved, so the "
                   f"clean failure counters beside them are vacuous", file=sys.stderr)
             for line in dead:
-                print(f"    {line}", file=sys.stderr)
+                console(f"    {line}", file=sys.stderr)
             return 1
 
     mismatch = reconcile(totals)

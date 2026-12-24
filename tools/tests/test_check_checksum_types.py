@@ -713,6 +713,31 @@ class MainTests(TempDirTestCase):
         self.assertEqual(run_main("--export", str(empty))[0], 2)
         self.assertEqual(run_main()[0], 2)
 
+    def test_dynamic_labels_and_paths_escape_on_restricted_console(self):
+        root = self.tmp()
+        d = write_export(root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+        bad = root / "\uacb0\uacfc"
+        bad.mkdir()
+        (bad / "manifest.json").write_text("{not json", encoding="utf-8")
+        expected = bad / "valid.json"
+        expected.write_text('{"expected": []}', encoding="utf-8")
+        labelled = write_export(root, "l", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]},
+                                build="++Ares-Core+release-\uacb0\uacfc")
+        with repo_resolver():
+            for argv, want, stream in (
+                    (("--corpus", root / "\uacb0\uacfc-missing"), 2, "err"),
+                    (("--export", root / "\uacb0\uacfc-missing"), 2, "err"),
+                    (("--export", bad), 2, "err"),
+                    (("--export", labelled), 0, "out"),
+                    (("--export", d, "--expected", expected), 0, "out")):
+                with self.subTest(argv=argv):
+                    code, out, err = run_cli(cct.main, *argv, encoding="cp1252")
+                    text = out if stream == "out" else err
+                    self.assertEqual(code, want, out + err)
+                    self.assertIn(r"\uacb0\uacfc", text)
+                    self.assertNotIn("Traceback", out + err)
+                    self.assertEqual("FAILED:" in text, want == 2)
+
     def assert_unreadable(self, d: Path, expected=None):
         """Exit 2 with a FAILED line: the code the docstring gives an input
         that cannot be read, never a traceback with a mismatch's 1."""

@@ -9,7 +9,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TOOLS, TempDirTestCase
+from support import TOOLS, TempDirTestCase, run_cli
 from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
@@ -528,6 +528,28 @@ class SpecificationFileTests(TempDirTestCase):
             written = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(written["status"], "error")
             self.assertIn(message, written["error"])
+
+    def test_unusable_paths_escape_on_restricted_console(self):
+        root = self.tmp()
+        spec = TOOLS / "fixtures" / "public_fixture_type_evidence.json"
+        cafe = root / "caf\u00e9-spec.json"
+        cafe.write_text("[]", encoding="utf-8")
+
+        def code(argv):
+            try:
+                return main(argv)
+            except SystemExit as exc:
+                return exc.code
+
+        for argv, encoding, token in (
+                ([str(root / "\uacb0\uacfc"), str(spec)], "cp1252", r"\uacb0\uacfc"),
+                ([str(root / "caf\u00e9"), str(spec)], "cp949", r"caf\xe9"),
+                ([str(root / "a"), str(spec), "--output", str(cafe)], "cp949", r"caf\xe9"),
+                ([str(root / "a"), str(cafe), "--output", str(cafe)], "cp949", r"caf\xe9")):
+            with self.subTest(encoding=encoding, token=token):
+                got, out, err = run_cli(code, *argv, encoding=encoding)
+                self.assertEqual((got, out, err.count("error:"), "Traceback" in err), (2, "", 1, False))
+                self.assertIn(token, err)
 
     def test_duplicate_and_nonfinite_evidence_json_is_rejected(self):
         root = self.tmp()

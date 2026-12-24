@@ -46,7 +46,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import atomic_write_text, output_entry, refuse_input_path, strict_json_loads
+from atomic_io import (atomic_write_text, console, display_text, output_entry,
+                       refuse_input_path, strict_json_loads)
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
 
@@ -728,9 +729,10 @@ def main(argv=None):
         try:
             refuse_input_path(args.output, (args.evidence, Path(__file__)))
         except ValueError as exc:
-            parser.error(str(exc))
+            parser.error(display_text(exc, sys.stderr))
         if args.output.exists() and not is_own_report(args.output):
-            parser.error(f"--output {args.output} exists and is not a {REPORT_NAME} report; "
+            shown = display_text(args.output, sys.stderr)
+            parser.error(f"--output {shown} exists and is not a {REPORT_NAME} report; "
                          "refusing to replace it")
         # Before reading any input: a run that raises must leave this behind,
         # never an earlier pass.
@@ -741,7 +743,7 @@ def main(argv=None):
     except InputError as exc:
         if args.output:
             atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
-        print(f"error: {exc}", file=sys.stderr)
+        console(f"error: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
         if args.output:

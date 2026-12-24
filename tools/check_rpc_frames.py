@@ -19,7 +19,7 @@ import sys
 import pyarrow as pa
 
 import extract_recovered_rpcs as rpc
-from atomic_io import load_manifest
+from atomic_io import console, load_manifest
 from export_scan import is_u32
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
@@ -205,7 +205,7 @@ def main():
     try:
         print(json.dumps(check(args.export_dir, args.trace), sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        print(f"check-rpc-frames: {error}", file=sys.stderr)
+        console(f"check-rpc-frames: {error}", file=sys.stderr)
         return 1
     return 0
 
