@@ -123,6 +123,33 @@ class FramingTests(EventsFixture):
                 self.assertEqual(events.decode_window(raw, 40),
                                  "framing: length prefix is not one byte")
 
+    def test_tiny_byte_fixtures_frame_exact_values_and_reason_order(self):
+        self.assertEqual(events.decode_window(b"\x0a\xba\xaa", 24), (5, 10, 1, 11, 0x555))
+        self.assertEqual(events.decode_window(b"\x52" + b"\x00" * 7, 64), (41, 0, 0, 51, 0))
+        self.assertEqual(events.decode_window(b"\x08", 8),
+                         "framing: bit length below the tag and flag bits")
+        self.assertEqual(events.decode_window(b"\x0a", 8),
+                         "framing: remaining bits differ from ceil((n + 8) / 8) * 8")
+
+    def test_malformed_widths_and_types_return_the_short_or_prefix_reason(self):
+        short = "framing: window too short for the length prefix"
+        prefix = "framing: length prefix is not one byte"
+        for raw, count in (
+                (b"", 0), (b"\x00", 7), (b"\x01", 8), (b"\x01\x00", 15),
+                (b"\x01\x01\x01\x01", 32), (b"\x01" * 5, 39),
+                (b"\x00", 16), (b"\x01", 16), (None, 8), (True, 8),
+                (bytearray(b"\x00\x00"), 16), (memoryview(b"\x00\x00"), 16),
+                (b"\x00", True), (b"\x00", False), (b"\x00", -8), (b"\x00", 8.0),
+                (b"\x00", None)):
+            with self.subTest(raw=raw, count=count):
+                self.assertEqual(events.decode_window(raw, count), short)
+        for raw, count in (
+                (b"\x01\x00", 16), (b"\x01\x01\x00", 24), (b"\x01\x01\x01\x00", 32),
+                (b"\x01" * 4 + b"\x00", 40), (b"\x01" * 4 + b"\x1f", 40),
+                (b"\x01" * 4 + b"\xff", 40), (b"\x01" * 5, 40)):
+            with self.subTest(raw=raw, count=count):
+                self.assertEqual(events.decode_window(raw, count), prefix)
+
     def test_an_unframed_event_is_kept_with_null_framing_fields(self):
         document = self.build(call(1000, 1, 256, window(41, 1, 0, 0, remaining=48)), include_events=True)
         event = document["events"][0]

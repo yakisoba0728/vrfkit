@@ -45,7 +45,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, WireError, iter_selected, text_mask
+from wire_bits import Bits, InputError, WireError, iter_selected, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -76,22 +76,23 @@ COUNT_KEYS = (
 def decode_window(raw, bit_count):
     """(n, tag, flag, payload_bits, payload) of one InputEventData window, or the
     reason it does not frame: the lengths are checked before any field is read."""
-    try:
-        bits = Bits(raw, bit_count)
-    except WireError:
+    if not valid_window(raw, bit_count) or bit_count < 8:
         return "framing: window too short for the length prefix"
-    try:
-        n = bits.packed()
-    except WireError as error:
-        if str(error) in (Bits.PACKED_OVERFLOW, Bits.PACKED_UNTERMINATED):
-            return "framing: length prefix is not one byte"
-        return "framing: window too short for the length prefix"
-    if bits.pos != 8:
+    first = raw[0]
+    if first & 1:
+        # The common one-byte prefix needs no reader. Let the shared decoder
+        # distinguish truncated continuations from other unsupported lengths.
+        try:
+            Bits(raw, bit_count).packed()
+        except WireError as error:
+            if str(error) == Bits.TRUNCATED:
+                return "framing: window too short for the length prefix"
         return "framing: length prefix is not one byte"
+    n = first >> 1
     if n < TAG_BITS + FLAG_BITS:
         return "framing: bit length below the tag and flag bits"
-    remaining = bits.remaining()
-    if remaining != -(-(n + 8) // 8) * 8:
+    remaining = bit_count - 8
+    if remaining != ((n + 15) // 8) * 8:
         return "framing: remaining bits differ from ceil((n + 8) / 8) * 8"
     # A one-byte length bounds this byte-aligned body to 17 bytes.
     # Read it once, including every padding bit counted in the payload.
