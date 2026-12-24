@@ -424,9 +424,9 @@ def _parse_rotation(val, tally=None) -> dict:
 # NetGUID outer-chain resolution (weapon identity and fire mode)
 # ---------------------------------------------------------------------------
 def _has_alternate_marker(value) -> bool:
-    if not value:
+    if not isinstance(value, str) or not value:
         return False
-    lowered = str(value).lower()
+    lowered = value.lower()
     return any(marker in lowered for marker in ALTERNATE_FIRE_MARKERS)
 
 

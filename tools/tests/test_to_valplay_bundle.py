@@ -2026,6 +2026,8 @@ class AdapterMappingTests(unittest.TestCase):
                          ("alternate", "firing-state:ZoomedFiringState"))
         self.assertEqual(mode("FiringState", "Gun_AltFire_1"),
                          ("alternate", "source:Gun_AltFire_1"))
+        self.assertEqual(mode("FiringState", {"BitCount": 48, "Data": "altfireA"}),
+                         ("primary", "firing-state:FiringState"))
         self.assertEqual(mode(None), ("unknown", None))
 
     def test_package_path_drops_only_the_class_suffix(self):
