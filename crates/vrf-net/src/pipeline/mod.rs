@@ -627,8 +627,7 @@ impl ReplicationReader {
             }
 
             if result.should_process {
-                if let Some((buf, total_bits, stored_header)) = accumulator.take_completed(ch_index)
-                {
+                if let Some((buf, total_bits, initial)) = accumulator.take_completed(ch_index) {
                     let Ok(mut payload_reader) = BitReader::with_bit_len(&buf, total_bits as u64)
                     else {
                         // Unreachable: the buffer holds `total_bits`. Also
@@ -636,8 +635,22 @@ impl ReplicationReader {
                         stage.stats.partial_errors += 1;
                         return;
                     };
+                    // Actor-open provenance and preambles belong to the first
+                    // fragment. Framing sees the whole payload and the final
+                    // fragment's close, with completion coordinates in `ids`.
+                    const _: () =
+                        assert!(crate::bunch::MAX_BUFFERED_PARTIAL_BITS <= i32::MAX as usize);
+                    let assembled = RawBunchHeader {
+                        payload_bit_count: total_bits as i32,
+                        b_partial_final: true,
+                        b_close: header.b_close,
+                        b_dormant: header.b_dormant,
+                        close_reason: header.close_reason,
+                        raw_close_reason: header.raw_close_reason,
+                        ..initial
+                    };
                     Self::process_complete_payload(
-                        &stored_header,
+                        &assembled,
                         &mut payload_reader,
                         stage,
                         sink,
@@ -652,9 +665,7 @@ impl ReplicationReader {
             Self::process_complete_payload(header, &mut payload, stage, sink, ids);
         }
 
-        // A partial bunch's close flag is its final fragment's, not
-        // `stored_header`'s: `UChannel::SendBunch` puts `bOpen` on the first
-        // fragment and `bClose` on the last.
+        // Even a refused fragment can carry a close.
         if header.b_close {
             Self::close_channel(header, stage, accumulator, sink);
         }
@@ -1191,6 +1202,68 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A framing failure in a three-fragment partial names the completing
+    /// bunch, the reassembled length and both ends' flags, with payload-local
+    /// bit bounds.
+    #[test]
+    fn partial_diagnostic_uses_completion_provenance_and_reassembled_bounds() {
+        use crate::stats::SkipReason;
+
+        let mut assembled = guid(3);
+        assembled.extend(truncated_subobject_header());
+        assert_eq!(assembled.len(), 20);
+        let closing = BunchSpec {
+            ch_index: 2,
+            b_close: true,
+            b_partial: true,
+            b_partial_final: true,
+            ..Default::default()
+        };
+        let mut completion = Vec::new();
+        write_bunch(
+            &mut completion,
+            &BunchSpec {
+                ch_index: 9,
+                ..Default::default()
+            },
+            &[],
+        );
+        write_bunch(&mut completion, &closing, &assembled[16..]);
+        let (mut reader, mut sink) = (reader(), TestSink::default());
+        for (packet_id, packet) in [
+            (7, partial_packet(true, true, false, &assembled[..8])),
+            (19, partial_packet(false, false, false, &assembled[8..16])),
+            (41, build_packet(&completion)),
+        ] {
+            reader.process_packet(&packet, packet_id, &mut sink);
+        }
+
+        let stats = reader.stats();
+        assert_eq!(stats.partial_completed, 1);
+        assert_eq!(stats.partial_errors, 0);
+        assert_eq!(stats.content_block_framing_failures, 1);
+        assert_eq!(stats.skipped_bits, 12);
+        assert_eq!(stats.diagnostics.len(), 1);
+        let ev = &stats.diagnostics[0];
+        assert!(matches!(ev.reason, SkipReason::HeaderReadError));
+        assert_eq!(
+            (
+                ev.packet_id,
+                ev.bunch_index_in_packet,
+                ev.global_bunch_index,
+                ev.channel_bunch_index
+            ),
+            (41, 1, 3, 3)
+        );
+        assert_eq!(ev.payload_bit_count, 20);
+        assert_eq!((ev.consumed_bits, ev.remaining_bits), (8, 0));
+        assert_eq!(ev.bits_skipped, 12);
+        assert!(ev.bunch_flags.b_open);
+        assert!(ev.bunch_flags.b_close);
+        assert!(ev.bunch_flags.b_partial);
+        assert!(ev.bunch_flags.b_partial_final);
     }
 
     /// A partial final with no initial is one error, counted once, by the

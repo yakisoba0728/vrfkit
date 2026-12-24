@@ -277,7 +277,8 @@ pub enum SkipReason {
 pub struct DiagnosticEvent {
     /// Why this event was recorded.
     pub reason: SkipReason,
-    /// Packet index (0-based, global across the replay).
+    /// Packet index (0-based, global across the replay). For an assembled
+    /// partial, this and the bunch indexes identify its final fragment.
     pub packet_id: i32,
     /// Bunch index within this packet (0-based).
     pub bunch_index_in_packet: u32,
@@ -298,9 +299,10 @@ pub struct DiagnosticEvent {
     /// The archetype's path in the sink's GUID cache (not a class path,
     /// despite the name), when it has one.
     pub class_path: Option<String>,
-    /// Bunch header flags.
+    /// Bunch header flags. A partial opens on the initial fragment and
+    /// carries its close and dormancy flags on the final fragment.
     pub bunch_flags: BunchFlagSnapshot,
-    /// Declared bunch payload bit count (from bunch header).
+    /// Bunch payload length in bits, summed over all fragments of a partial.
     pub payload_bit_count: i32,
     /// Bits consumed in the bunch payload before this event.
     pub consumed_bits: u64,

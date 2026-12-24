@@ -191,7 +191,7 @@ fn record<S: ReplicationSink + ?Sized>(
         let path = |guid: NetworkGuid| sink.path_for_guid(guid.0).map(str::to_owned);
         DiagnosticEvent {
             reason,
-            packet_id: h.packet_id,
+            packet_id: ctx.ids.packet_id,
             bunch_index_in_packet: ctx.ids.bunch_index_in_packet,
             global_bunch_index: ctx.ids.global_bunch_index,
             channel_bunch_index: ctx.ids.channel_bunch_index,
