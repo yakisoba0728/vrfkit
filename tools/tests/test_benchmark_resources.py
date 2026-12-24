@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import signal
 import sys
 from types import SimpleNamespace
 import unittest
@@ -110,6 +111,152 @@ class MeasurementTests(TempDirTestCase):
             self.assertGreater(values["wall_seconds"], 0)
             self.assertTrue(all(values[key] is None for key in bench.resource_metrics(None, 1.0, "Windows")))
             bench.validate_measurements(values)
+
+    @contextlib.contextmanager
+    def mock_measurement(self, wait, *, nt=False, fire=False):
+        popen = mock.MagicMock()
+        process = popen.return_value
+        process.__enter__.return_value = process
+        process.pid, process.returncode, process.poll.return_value = 4321, None, None
+        process.wait.side_effect = wait
+        # Keep pathlib on its host platform while exercising both group APIs.
+        system = SimpleNamespace(name="nt" if nt else "posix", killpg=mock.Mock())
+        with mock.patch.object(bench.subprocess, "Popen", popen), \
+                mock.patch.object(bench.threading, "Timer") as timer, \
+                mock.patch.object(signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(bench.subprocess, "run") as taskkill, \
+                mock.patch.object(sc, "os", system), \
+                mock.patch.object(bench.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True), \
+                mock.patch.object(bench.sys, "platform", "win32" if nt else "linux"), \
+                mock.patch.object(bench.platform, "system", return_value="Windows" if nt else "Linux"), \
+                mock.patch.object(bench, "windows_usage") as windows_usage:
+            windows_usage.return_value = None
+            if fire:
+                timer.return_value.start.side_effect = lambda: timer.call_args.args[1]()
+            yield popen, process, timer, system.killpg, taskkill, windows_usage
+
+    def _assert_killed(self, popen, process, killpg, taskkill, nt):
+        options = popen.call_args.kwargs
+        if nt:
+            self.assertEqual(options.get("creationflags"), 0x200)
+            self.assertNotIn("start_new_session", options)
+            taskkill.assert_called_once()
+            self.assertEqual(taskkill.call_args.args[0],
+                             ["taskkill", "/T", "/F", "/PID", str(process.pid)])
+            self.assertGreater(taskkill.call_args.kwargs["timeout"], 0)
+        else:
+            self.assertIs(options.get("start_new_session"), True)
+            killpg.assert_any_call(process.pid, signal.SIGKILL)
+        process.kill.assert_called()
+
+    def test_cleanup_on_timeout_and_interrupt(self):
+        for nt in (False, True):
+            for outcome in ("timeout", "interrupt"):
+                with self.subTest(windows=nt, outcome=outcome):
+                    log = self.tmp() / "m.log"
+                    wait = (mock.Mock(return_value=9) if outcome == "timeout"
+                            else mock.Mock(side_effect=[KeyboardInterrupt, 0]))
+                    with self.mock_measurement(wait, nt=nt, fire=outcome == "timeout") as mocks:
+                        popen, process, timer, killpg, taskkill, _ = mocks
+                        if outcome == "timeout":
+                            result = bench.measure(["measured"], log, 30)
+                            self.assertEqual((result["status"], result["exit_code"]), ("timeout", 9))
+                            self.assertEqual(timer.call_args.args[0], 30)
+                            process.wait.assert_called_once_with()
+                        else:
+                            with self.assertRaises(KeyboardInterrupt):
+                                bench.measure(["measured"], log, 30)
+                            self.assertEqual(process.wait.call_count, 2)
+                            self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
+                        self._assert_killed(popen, process, killpg, taskkill, nt)
+
+    def test_measure_timer_setup_interrupt_kills_group(self):
+        with self.mock_measurement(mock.Mock(return_value=0)) as mocks:
+            popen, process, timer, killpg, taskkill, _ = mocks
+            timer.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                bench.measure(["measured"], self.tmp() / "m.log", 30)
+            self._assert_killed(popen, process, killpg, taskkill, False)
+
+    def test_signal_during_popen_stops_the_worker_or_its_measured_group(self):
+        for nt in (False, True):
+            for worker in (False, True):
+                handlers = {signal.SIGINT: signal.default_int_handler}
+                with (self.subTest(windows=nt, worker=worker),
+                      self.mock_measurement(mock.Mock(return_value=0), nt=nt) as mocks,
+                      mock.patch.multiple(signal, signal=handlers.__setitem__, getsignal=handlers.get,
+                                          SIGHUP=1, SIGBREAK=21, create=True),
+                      sc.termination_signals()):
+                    popen, process, _, killpg, taskkill, _ = mocks
+
+                    def start(*args, **kwargs):
+                        handlers[signal.SIGINT](signal.SIGINT, None)
+                        return process
+
+                    popen.side_effect = start
+                    with self.assertRaises(KeyboardInterrupt):
+                        if worker:
+                            bench.run_worker(["measured"], self.tmp(), 30)
+                        else:
+                            bench.measure(["measured"], self.tmp() / "m.log", 30)
+                    if worker:
+                        self.assertFalse(taskkill.called or killpg.called or process.kill.called)
+                        self.assertEqual(process.terminate.call_count, int(not nt))
+                    else:
+                        self._assert_killed(popen, process, killpg, taskkill, nt)
+                    self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
+
+    def test_windows_measure_reads_usage_before_exit_and_does_not_kill(self):
+        log = self.tmp() / "m.log"
+        usage = SimpleNamespace(ru_utime=1.5, ru_stime=0.5, ru_maxrss=2048,
+                                ru_inblock=None, ru_oublock=None)
+        with self.mock_measurement(mock.Mock(return_value=0), nt=True) as mocks:
+            popen, process, timer, killpg, taskkill, windows_usage = mocks
+
+            def read_usage(proc):
+                self.assertIs(proc, process)
+                self.assertFalse(popen.return_value.__exit__.called)
+                return usage
+
+            windows_usage.side_effect = read_usage
+            result = bench.measure(["measured"], log, 30)
+        self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
+        self.assertEqual(popen.call_args.kwargs.get("creationflags"), 0x200)
+        self.assertNotIn("start_new_session", popen.call_args.kwargs)
+        self.assertEqual(result["measurements"]["peak_rss_bytes"], 2048)
+        self.assertEqual(result["measurements"]["cpu_total_seconds"], 2.0)
+        self.assertFalse(taskkill.called or killpg.called or process.kill.called)
+
+    def test_run_worker_parent_interruption_stops_only_worker_with_bounded_grace(self):
+        for nt in (False, True):
+            for failure in (None, bench.subprocess.TimeoutExpired("worker", 1), OSError("wait")):
+                with self.subTest(windows=nt, failure=failure):
+                    directory = self.tmp()
+                    popen = mock.MagicMock()
+                    worker = popen.return_value
+                    worker.__enter__.return_value = worker
+                    worker.pid, worker.returncode, worker.poll.return_value = 4321, None, None
+                    waits = [KeyboardInterrupt()]
+                    if failure:
+                        waits.append(failure)
+                    worker.wait.side_effect = waits + [0]
+                    with (mock.patch.object(bench.subprocess, "Popen", popen),
+                          mock.patch.object(bench.subprocess, "run") as run,
+                          mock.patch.object(bench.os, "killpg", create=True) as killpg,
+                          mock.patch.object(bench.sys, "platform", "win32" if nt else "linux")):
+                        with self.assertRaises(KeyboardInterrupt):
+                            bench.run_worker(["measured"], directory, 30)
+                    run.assert_not_called()
+                    killpg.assert_not_called()
+                    worker.__exit__.assert_called_once()
+                    if nt:
+                        worker.terminate.assert_not_called()
+                    else:
+                        worker.terminate.assert_called_once_with()
+                    self.assertGreater(worker.wait.call_args_list[1].kwargs["timeout"], 0)
+                    self.assertEqual(worker.kill.call_count, int(failure is not None))
+                    if failure:
+                        self.assertGreater(worker.wait.call_args_list[2].kwargs["timeout"], 0)
 
     def test_worker_captures_private_output_and_process_failure(self):
         directory = self.tmp()

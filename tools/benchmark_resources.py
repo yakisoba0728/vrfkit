@@ -9,6 +9,7 @@ fixed counter names and aggregate measurements. See docs/RESOURCE_BENCHMARKS.md.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -203,28 +204,26 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
     start = time.perf_counter()
     with log.open("xb") as stream:
         try:
-            with subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT) as process:
+            with sc.managed_process(command, stdout=stream, stderr=subprocess.STDOUT) as process:
                 expired = threading.Event()
 
                 def stop():
                     if process.poll() is None:
                         expired.set()
-                        try:
-                            process.kill()
-                        except ProcessLookupError:
-                            pass
+                        sc.kill_tree(process)
 
                 # wait(timeout) polls with increasing sleeps on POSIX, adding up
                 # to 50 ms to short runs. A watchdog permits a blocking wait.
                 timer = threading.Timer(timeout, stop)
                 timer.daemon = True
-                timer.start()
                 try:
+                    timer.start()
                     code = process.wait()
                     elapsed = time.perf_counter() - start
                 finally:
                     timer.cancel()
-                    timer.join()
+                    if timer.ident is not None:
+                        timer.join()
                 status = "timeout" if expired.is_set() else "completed"
                 if sys.platform == "win32":
                     # Before the context exit can release the process handle.
@@ -241,13 +240,29 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
     return {"status": status, "exit_code": code, "measurements": values}
 
 
+def _stop_worker(worker):
+    """Give the worker time to stop its own child before a forced exit."""
+    # Windows console signals reach both processes. terminate() would
+    # stop the worker without running its cleanup.
+    if sys.platform != "win32":
+        with suppress(OSError):
+            worker.terminate()
+    try:
+        worker.wait(timeout=20)  # covers taskkill (10 s) and reap (5 s)
+    except (OSError, subprocess.SubprocessError):
+        with suppress(OSError, subprocess.SubprocessError):
+            worker.kill()
+        with suppress(OSError, subprocess.SubprocessError):
+            worker.wait(timeout=5)
+
+
 def run_worker(command: list[str], directory: Path, timeout: float) -> dict:
     request, result, log = (directory / name for name in ("request.json", "measurement.json", "parser.log"))
     request.write_text(json.dumps({"command": command, "timeout": timeout}), encoding="utf-8")
+    args = [sys.executable, str(Path(__file__).resolve()), "--worker", str(request), str(result), str(log)]
     with (directory / "worker.log").open("xb") as errors:
-        process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker",
-                                  str(request), str(result), str(log)],
-                                 stdout=errors, stderr=subprocess.STDOUT, check=False)
+        with sc.managed_process(args, stop=_stop_worker, stdout=errors, stderr=subprocess.STDOUT) as process:
+            process.wait()
     if process.returncode or not result.is_file():
         return {"status": "worker_error", "exit_code": None, "measurements": {}}
     return strict_json(result.read_text(encoding="utf-8"))
@@ -447,10 +462,15 @@ def main(argv=None) -> int:
         return 1
 
 
-if __name__ == "__main__":
+def cli():
     if len(sys.argv) == 5 and sys.argv[1] == "--worker":
         request = strict_json(Path(sys.argv[2]).read_text(encoding="utf-8"))
         result = measure(request["command"], Path(sys.argv[4]), request["timeout"])
         atomic_write_json(Path(sys.argv[3]), result, indent=None, ensure_ascii=True, allow_nan=False)
-    else:
-        raise SystemExit(main())
+        return 0
+    return main()
+
+
+if __name__ == "__main__":
+    with sc.termination_signals():
+        raise SystemExit(cli())

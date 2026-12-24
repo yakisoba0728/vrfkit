@@ -281,6 +281,39 @@ class PinOrDiffTests(unittest.TestCase):
         self.assertIn("baseline-\\uacb0\\uacfc.json", out)
 
 
+class TerminationSignalTests(unittest.TestCase):
+    def test_only_default_handlers_are_replaced_and_the_first_signal_wins(self):
+        sig = sc.signal
+        interrupt, terminate = sig.SIGINT, sig.SIGTERM
+        hangup, ctrl_break = 1, 21
+        custom = mock.Mock()
+        for platform, other in (("posix", hangup), ("nt", ctrl_break)):
+            original = {interrupt: sig.default_int_handler, other: sig.SIG_DFL,
+                        terminate: sig.SIG_DFL if platform == "posix" else custom}
+            for trigger in original:
+                if original[trigger] is custom:
+                    continue
+                current = original.copy()
+                with (self.subTest(platform=platform, trigger=trigger),
+                      mock.patch.object(os, "name", platform),
+                      mock.patch.multiple(sig, signal=current.__setitem__, getsignal=current.get,
+                                          SIGHUP=hangup, SIGBREAK=ctrl_break, create=True)):
+                    with sc.termination_signals():
+                        error = KeyboardInterrupt if trigger == interrupt else SystemExit
+                        with self.assertRaises(error) as caught:
+                            current[trigger](trigger, None)
+                        if error is SystemExit:
+                            self.assertEqual(caught.exception.code, 128 + trigger)
+                        current[interrupt](interrupt, None)  # cleanup is already in progress
+                    self.assertEqual(current, original)
+        with (mock.patch.object(os, "name", "posix"),
+              mock.patch.multiple(sig, getsignal={interrupt: sig.SIG_IGN, terminate: custom,
+                                                 hangup: sig.SIG_IGN}.get, SIGHUP=hangup, create=True),
+              mock.patch.object(sig, "signal") as change,
+              sc.termination_signals()):
+            change.assert_not_called()
+
+
 class LoadBaselineTests(TempDirTestCase):
     def test_missing_file_is_an_empty_baseline(self):
         self.assertEqual(sc.load_baseline(self.tmp() / "absent.json"), {})

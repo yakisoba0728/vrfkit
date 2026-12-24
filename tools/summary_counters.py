@@ -17,8 +17,12 @@ import math
 import ntpath
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
@@ -439,6 +443,103 @@ def tail(text: str, lines: int = 3, width: int = 200) -> str:
     if lines <= 0 or width <= 0:
         return ""
     return " | ".join([line for line in text.splitlines() if line.strip()][-lines:])[-width:]
+
+
+# While Popen is starting, the child may already exist but the caller still
+# has no handle to stop it. Only the launching context defers interruption.
+_launching = ContextVar("launching", default=None)
+
+
+@contextmanager
+def termination_signals():
+    """Let a CLI unwind its child processes on the first catchable interruption."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        if stopping:
+            return  # A second signal must not interrupt the cleanup.
+        stopping = True
+        error = KeyboardInterrupt() if signum == signal.SIGINT else SystemExit(128 + signum)
+        pending = _launching.get()
+        if pending is None:
+            raise error
+        pending.append(error)
+
+    signals = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, *signals):
+            current = signal.getsignal(signum)
+            if current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL):
+                previous[signum] = current
+                signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def spawn_options() -> dict:
+    """Give the child its own process group so the parent controls cancellation."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def kill_tree(process: subprocess.Popen, *, reap=False) -> None:
+    """Stop a group created with spawn_options, falling back to its direct child.
+
+    A watchdog leaves the wait to the owner. When the owner itself is
+    interrupted, reap here without hiding the original exception.
+    """
+    if process.returncode is not None:
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    with suppress(OSError):
+        process.kill()
+    if reap:
+        with suppress(OSError, subprocess.SubprocessError):
+            process.wait(timeout=5)
+
+
+@contextmanager
+def managed_process(cmd, *, stop=None, **options):
+    """Reap an interrupted child before Popen's context exit can block on it.
+
+    A worker with its own cleanup gets a custom stop callback and stays in
+    the parent's group. Other commands get a private process group.
+    """
+    if stop is None:
+        options.update(spawn_options())
+    with ExitStack() as stack:
+        process = None
+        try:
+            pending = []
+            token = _launching.set(pending)
+            try:
+                process = stack.enter_context(subprocess.Popen(cmd, **options))
+            finally:
+                _launching.reset(token)
+                if pending:
+                    raise pending[0]
+            yield process
+        except BaseException:
+            if process is not None:
+                if stop is None:
+                    kill_tree(process, reap=True)
+                else:
+                    stop(process)
+            raise
 
 
 def run(cmd, timeout: float | None = None) -> tuple[int, str]:

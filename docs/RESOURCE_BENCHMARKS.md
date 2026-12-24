@@ -113,9 +113,12 @@ fabricating zero usage.
 
 Child peak RSS is the largest reported process peak, **not the sum of
 simultaneously resident processes**. The harness is intended for the vrfkit
-process and its threads. It does not manage detached descendants or terminate
-an arbitrary process tree on timeout. Do not pass a launcher that daemonizes
-its actual work.
+process and its threads. On timeout or Ctrl+C the worker tries to stop the
+measured process group on POSIX or the process tree with `taskkill /T /F`
+on Windows. It also handles SIGTERM and SIGHUP on POSIX and Ctrl+Break on
+Windows. Forced termination of the worker can bypass cleanup, and a detached
+descendant can survive. Run the executable directly and avoid launchers
+that daemonize the work.
 
 Allocation counts, allocated bytes, separate I/O time and independent semantic
 correctness are explicitly listed as unmeasured. A faster wall time can cost
