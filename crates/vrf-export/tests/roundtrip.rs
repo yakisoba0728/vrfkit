@@ -100,6 +100,25 @@ fn zero_row_group_size_returns_a_controlled_error() {
     assert!(FieldWriter::with_row_group_size(file, 0).is_err());
 }
 
+#[cfg(feature = "checkpoint-context")]
+#[test]
+fn repeated_checkpoint_id_cannot_overflow_an_arrow_string_column() {
+    use vrf_export::{
+        CheckpointActorRecord, CheckpointActorsTable, CheckpointIdentity, ExportError,
+    };
+
+    // One shared allocation, but the Arrow column would need 2^31 bytes.
+    let row = CheckpointActorRecord {
+        checkpoint: CheckpointIdentity::new(0, "x".repeat(256 * 1024)),
+        actor: ActorRecord::default(),
+    };
+    let rows = vec![row; 8192];
+    assert!(matches!(
+        CheckpointActorsTable::build_batch(&rows),
+        Err(ExportError::Usage(_))
+    ));
+}
+
 /// Read all record batches from a Parquet file.
 fn read_all_batches(path: &Path) -> Vec<RecordBatch> {
     let file = fs::File::open(path).unwrap();

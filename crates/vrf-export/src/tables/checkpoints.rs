@@ -68,7 +68,7 @@ fn checkpoint_batch<'a>(
     identities: impl ExactSizeIterator<Item = &'a CheckpointIdentity> + Clone,
     columns: Vec<ArrayRef>,
 ) -> Result<RecordBatch, ExportError> {
-    let mut all = CheckpointIdentity::columns(identities);
+    let mut all = CheckpointIdentity::columns(identities)?;
     all.extend(columns);
     batch(schema, all)
 }
@@ -94,7 +94,7 @@ macro_rules! checkpoint_table {
             }
             $($($extra)*)?
             fn build_batch($rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
-                let columns = $columns;
+                let columns = $columns?;
                 checkpoint_batch(Self::schema(), $rows.iter().map(|r| &r.checkpoint), columns)
             }
         }

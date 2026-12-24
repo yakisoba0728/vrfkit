@@ -34,6 +34,6 @@ impl Table for ActorsTable {
         4096
     }
     fn build_batch(rows: &[ActorRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), ActorRecord::columns(rows.iter()))
+        batch(Self::schema(), ActorRecord::columns(rows.iter())?)
     }
 }

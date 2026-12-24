@@ -43,6 +43,6 @@ impl Table for EventsTable {
         256
     }
     fn build_batch(rows: &[EventRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), EventRecord::columns(rows.iter()))
+        batch(Self::schema(), EventRecord::columns(rows.iter())?)
     }
 }

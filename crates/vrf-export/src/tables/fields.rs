@@ -40,6 +40,6 @@ impl Table for FieldsTable {
         fields_schema_ref()
     }
     fn build_batch(rows: &[FieldRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), FieldRecord::columns(rows.iter()))
+        batch(Self::schema(), FieldRecord::columns(rows.iter())?)
     }
 }

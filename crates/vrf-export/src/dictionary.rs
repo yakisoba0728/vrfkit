@@ -25,6 +25,9 @@ use arrow_array::DictionaryArray;
 use arrow_array::builder::{PrimitiveBuilder, StringBuilder};
 use arrow_array::types::Int32Type;
 
+use crate::ExportError;
+use crate::schema::offset_overflow;
+
 /// `rustc_hash`'s multiplier (2^64 / pi, rounded), the mixing rustc exercises.
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
@@ -101,16 +104,19 @@ impl<'a> Dictionary<'a> {
 
     /// The key of `text`, adding it to the dictionary if it is new.
     #[inline]
-    fn key_of(&mut self, text: &'a str) -> i32 {
+    fn key_of(&mut self, text: &'a str) -> Result<i32, ExportError> {
         let next_key = self.by_text.len();
         match self.by_text.entry(text) {
-            Entry::Occupied(entry) => *entry.get(),
+            Entry::Occupied(entry) => Ok(*entry.get()),
             Entry::Vacant(entry) => {
-                let key = i32::try_from(next_key)
-                    .expect("a dictionary column cannot hold 2^31 distinct strings");
+                let key = i32::try_from(next_key).map_err(|_| offset_overflow())?;
+                // Repeated strings have keys but no additional value bytes.
+                if self.values.values_slice().len().saturating_add(text.len()) > i32::MAX as usize {
+                    return Err(offset_overflow());
+                }
                 self.values.append_value(text);
                 entry.insert(key);
-                key
+                Ok(key)
             }
         }
     }
@@ -133,18 +139,18 @@ pub(crate) fn dict_strs<'a>(
     values: impl ExactSizeIterator<Item = Option<&'a str>>,
     distinct: usize,
     bytes_per_value: usize,
-) -> DictionaryArray<Int32Type> {
+) -> Result<DictionaryArray<Int32Type>, ExportError> {
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
     for value in values {
         match value {
             Some(text) => {
-                let key = dictionary.key_of(text);
+                let key = dictionary.key_of(text)?;
                 dictionary.keys.append_value(key);
             }
             None => dictionary.keys.append_null(),
         }
     }
-    dictionary.finish()
+    Ok(dictionary.finish())
 }
 
 #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
@@ -153,7 +159,7 @@ pub(crate) fn dict_interned<'a>(
     values: impl ExactSizeIterator<Item = &'a Arc<str>>,
     distinct: usize,
     bytes_per_value: usize,
-) -> DictionaryArray<Int32Type> {
+) -> Result<DictionaryArray<Int32Type>, ExportError> {
     dict_interned_opt(values.map(Some), distinct, bytes_per_value)
 }
 
@@ -163,7 +169,7 @@ pub(crate) fn dict_interned_opt<'a>(
     values: impl ExactSizeIterator<Item = Option<&'a Arc<str>>>,
     distinct: usize,
     bytes_per_value: usize,
-) -> DictionaryArray<Int32Type> {
+) -> Result<DictionaryArray<Int32Type>, ExportError> {
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
     // Every allocation seen so far and its key. The column holds each `Arc`
     // for the whole build, so an address names one allocation throughout.
@@ -182,7 +188,7 @@ pub(crate) fn dict_interned_opt<'a>(
             _ => match by_address.entry(address) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    let key = dictionary.key_of(name);
+                    let key = dictionary.key_of(name)?;
                     entry.insert(key);
                     key
                 }
@@ -192,7 +198,7 @@ pub(crate) fn dict_interned_opt<'a>(
         dictionary.keys.append_value(key);
     }
     drop(by_address);
-    dictionary.finish()
+    Ok(dictionary.finish())
 }
 
 #[cfg(test)]
@@ -258,12 +264,15 @@ mod tests {
         for values in interned_cases() {
             let texts: Vec<Option<&str>> = values.iter().map(|v| Some(v.as_ref())).collect();
             let expected = reference(&texts, 256, 20);
-            assert_same(&dict_interned(values.iter(), 256, 20), &expected);
+            assert_same(&dict_interned(values.iter(), 256, 20).unwrap(), &expected);
             assert_same(
-                &dict_interned_opt(values.iter().map(Some), 256, 20),
+                &dict_interned_opt(values.iter().map(Some), 256, 20).unwrap(),
                 &expected,
             );
-            assert_same(&dict_strs(texts.iter().copied(), 256, 20), &expected);
+            assert_same(
+                &dict_strs(texts.iter().copied(), 256, 20).unwrap(),
+                &expected,
+            );
         }
     }
 
@@ -295,10 +304,13 @@ mod tests {
             let texts: Vec<Option<&str>> = values.iter().map(|v| v.map(|s| s.as_ref())).collect();
             let expected = reference(&texts, 128, 30);
             assert_same(
-                &dict_interned_opt(values.iter().copied(), 128, 30),
+                &dict_interned_opt(values.iter().copied(), 128, 30).unwrap(),
                 &expected,
             );
-            assert_same(&dict_strs(texts.iter().copied(), 128, 30), &expected);
+            assert_same(
+                &dict_strs(texts.iter().copied(), 128, 30).unwrap(),
+                &expected,
+            );
         }
     }
 
@@ -319,9 +331,9 @@ mod tests {
         ];
         for column in columns {
             let expected = reference(column, 8, 4);
-            assert_same(&dict_strs(column.iter().copied(), 8, 4), &expected);
+            assert_same(&dict_strs(column.iter().copied(), 8, 4).unwrap(), &expected);
         }
-        let all_null = dict_strs([None, None].into_iter(), 4, 4);
+        let all_null = dict_strs([None, None].into_iter(), 4, 4).unwrap();
         assert_eq!((all_null.values().len(), all_null.null_count()), (0, 2));
     }
 
@@ -332,7 +344,7 @@ mod tests {
         let texts: Vec<String> = (0..3000).map(|i| format!("value-{}", i % 2500)).collect();
         let refs: Vec<Option<&str>> = texts.iter().map(|t| Some(t.as_str())).collect();
         assert_same(
-            &dict_strs(refs.iter().copied(), 16, 1),
+            &dict_strs(refs.iter().copied(), 16, 1).unwrap(),
             &reference(&refs, 16, 1),
         );
     }
