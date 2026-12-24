@@ -25,7 +25,7 @@ Physical row ratios are not semantic completeness.
 | What changed in 0.9.0 and since | [What's new in 0.9.0](#whats-new-in-090), [What's new after 0.9.0](#whats-new-after-090) |
 | Who is in the match | [Player identity](#player-identity), [Replay metadata](#replay-metadata) |
 | Economy, weapons and loadout | [Economy](#economy), [Purchase and inventory observations](#purchase-and-inventory-observations), [Weapons & loadout](#weapons--loadout) |
-| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
+| Fights | [Kills & deaths](#combat--kills--deaths), [Damage](#combat--damage), [Resets, revivals and life numbers](LIVES.md), [Blind recipients and durations](BLINDS.md), [Health is absolute, not a subtraction](#health-is-absolute-not-a-subtraction) |
 | Abilities and effects | [Abilities](#abilities), [`CastTime` is not measured from `roundStarted`](#casttime-is-not-measured-from-roundstarted), [Status effects](#status-effects-and-where-they-actually-live), [Callout regions](#callout-regions-the-export-names-the-actor-not-the-callout), [Slows in the movement data](#slows-are-visible-in-the-movement-data-itself) |
 | Position and time | [Movement & position](#movement--position), [The 128 Hz tick](#the-tick-is-128-hz-by-a-313-pattern-not-by-alternating), [Minimap projection](#minimap-projection), [World units](#replicatedmovementlocation-is-world-units-at-a-per-class-level), [Rotation quaternions](#rpc-transforms-249-is-a-rotation-quaternion-not-a-rotator) |
 | Rounds, score and the spike | [Rounds & score](#rounds--score), [Spike & objective](#spike--objective) |
@@ -171,19 +171,80 @@ with and without it, because the target group is not declared where the rows
 are bare. It would also make `check_component_remaps.py`, whose contract is
 exactly zero bare rows, read `broken` on those 627 replays.
 
-### `ReplicatedMovement` classes left raw
+### Seven more `ReplicatedMovement` classes
 
-Seven classes of the nine untyped ones were measured and stay raw, each for a
-reason the wire cannot settle (the other two are the Cypher cages, typed above):
+For all seven the field is handle 10, checksum 2749104612. The group
+path selects the decoder. Each location is in whole units. The three
+stationary forms leave the rotation width unknown. Their
+`StationaryRepMovement` reader requires clear flags, a scaled packed
+location, three absent angles and a scaled, one-bit-per-axis zero
+velocity. A present zero angle still requires a width and is rejected.
 
-| Class | Rows | Reason |
-|---|---:|---|
-| `GameObject_Iris_E_Smoke_C` | 8,702 | whole units on all 8,702 joins (13 builds), but it never sends a rotation: the rotator width is a prior, not a measurement |
-| `GameObject_Cashew_E_AirStrikeMortar_C` | 1,911 | same (1,911 joins, 5 builds) |
-| `Zone_Gumshoe_4_Cage_C` | 146 | same (146 joins, 7 builds) |
-| `Projectile_NetToss_Underhand_C` | 32 | same (2 joins, 1 build) |
-| `Projectile_Paprika_E_RedirectPull_Underhand_C`, `Projectile_Paprika_Q_RedirectFlash_Underhand_C` | 372, 568 | byte rotator measured (222 and 321 byte-only rows), no spawn join, so the location level is unmeasured |
-| `Actor_Paprika_X_ForceModuleProxy_C` | 13,652 | 13,613 short-only rows, no spawn join: level unmeasured |
+| Class | Main rows | Checkpoint rows | Independent evidence |
+|---|---:|---:|---|
+| `GameObject_Iris_E_Smoke_C` | 8,702 | 0 | Stationary, 8,702 same-packet spawns |
+| `GameObject_Cashew_E_AirStrikeMortar_C` | 1,911 | 0 | Stationary, 1,911 same-packet spawns |
+| `Zone_Gumshoe_4_Cage_C` | 146 | 0 | Stationary, 146 same-packet spawns |
+| `Projectile_NetToss_Underhand_C` | 32 | 0 | Byte angles on two throws, checked against their spawns |
+| `Projectile_Paprika_E_RedirectPull_Underhand_C` | 372 | 0 | 222 byte-only rows, 91 explosion indicators |
+| `Projectile_Paprika_Q_RedirectFlash_Underhand_C` | 568 | 0 | 321 byte-only rows, 157 explosion indicators |
+| `Actor_Paprika_X_ForceModuleProxy_C` | 13,652 | 132 | 13,613 short-only main rows and 129 short-only snapshot rows |
+
+**Stationary actors.** All 10,759 movement observations have a single
+opening at the same tick, packet, class, actor and channel. Each
+coordinate agrees within 0.5 units. Dividing the packed location by 10
+or 100 instead fails on every join, allowing for rounding at both ends.
+The reverse join leaves 619 mortar openings without movement. Never
+create a movement write for an opening.
+
+**Cable.** Byte and short rotations both consume every underhand sample
+in the measured 11.08 recording. They give different angles. Only byte
+rotations with whole units pass the separate opening location, velocity
+and angle checks on both throws and the eleven overhand controls.
+Use `tools/check_spawn_rotations.py <export-root> --compare-typed`.
+
+**Paprika.** The projectiles begin attached. A force proxy can open at
+the origin. `tools/check_paprika_movement.py <export-root> --checkpoints --compare-typed`
+checks other actors' coordinates and reports missing evidence separately.
+With a root covering all three classes, add `--require-all`.
+
+* On 88 Pull and 153 Flash launches the first motion, clear attachment
+  and selected point share a packet. Speed is within 1 unit/s of 3,500.
+  The forward ray passes within 5 units of the selected point.
+* Require the explosion indicator and stop on the same tick. For Flash
+  the final movement at most 200 ms **after** the indicator matches each
+  axis within 0.5 units. For Pull, project from the last moving sample
+  at most 200 ms **before** the indicator. One travel time must satisfy
+  all three axes. Allow 1 ms of timestamp rounding and up to two 128 Hz
+  ticks before the stop, with 0.5 units of position and 0.5 units/s of
+  velocity uncertainty per axis. Direct position comparison fails on all
+  91 Pull indicators. The forward projection fits 86.
+* In five Pull cases the last motion already falls beyond the indicator
+  7 or 8 ms before the stop. Check the previous sample independently
+  wherever both packets precede the indicator and stop, their times and
+  packets increase, the velocities agree and the previous sample is at
+  most 200 ms old. Of 84 eligible pairs, all 84 support a forward
+  projection from the earlier sample. Exactly five also bracket the
+  indicator on the closed segment between samples, requiring a single
+  fraction for all axes within 0.5 packed units. These five are exactly
+  the final-sample misses. Keep the two checks separate. Neither gives
+  a collision timestamp.
+* Use a pickup that opens and attaches at the proxy movement tick.
+  Of 58 pickups, 31 supply this comparison and 27 open earlier. Another
+  35 checks use non-origin [proxy snapshot](LEVITATION.md) coordinates.
+  Both comparisons allow 0.06 extra units for the spawn coordinates.
+* Dividing the packed position by 10 or 100 passes none of the measured
+  launch, indicator, simultaneous pickup or snapshot tests.
+
+**Export comparison.** Across 1,073 replays on 29 builds, all 10,754,671
+main-stream movement field rows on 98 classes have typed renderings.
+Comparing all 13,949 Parquet files with the earlier exports found changes
+in 398 main and 24 checkpoint field files. Of the 539,460,185 rows in
+those files, only 25,383 main and 132 checkpoint `value_str` cells
+changed, all from null to independently verified movement JSON. Other
+columns, including raw windows, matched. The manifest comparison
+accounts for the change from untyped to decoded counts and excludes
+elapsed run time. All 684,075,264 scored blocks passed validation.
 
 ### Shared Event validation and typed projections (Rust)
 
@@ -235,8 +296,8 @@ with the checksums of scoped identities excluded, so a scoped type never
 becomes reachable by checksum alone (the scoped invariant test enforces this).
 That added 154 checksum mappings from existing table donors and 96 more in
 Round 2; the one conflicting `ReplicatedMovement` checksum was excluded;
-`checksum_table.rs` now holds 716 mappings. The scoped evidence file keeps 251
-scoped identities (the eight `bInPersistentData` identities and the nine
+`checksum_table.rs` now holds 716 mappings. The scoped evidence file keeps 258
+scoped identities including seven additional movement classes (the eight `bInPersistentData` identities and the nine
 `AttachComponent`/`CosmeticRandomSeed` identities moved to the global checksum
 mapping).
 
@@ -271,15 +332,86 @@ mapping).
   3019321445 reproduces as `TArray`, the member checksum 2423962200 is exact
   identity only.
 
-### Investigated and not typed
+### Additional wire readers
 
-- `StopEffectType` (`EffectManagerComponent_ClassNetCache :: MulticastStopContinuousEffect.StopEffectType`, checksum 2591136279): 2 bits on all 961,215 rows of the 218-replay 13.01 export, every value 1; no scalar spelling reproduces the checksum and the enum meaning is unestablished.
-- `BombTeamComponent.241` (hardcoded FName `Team`, checksum 965928656): 8 bits, values 0/1, no scalar spelling reproduces the checksum.
-- `AimTooling*.TargetID` (checksum 2097128563): 8 bits, enum-like values 0..16, no scalar spelling reproduces the checksum.
-- `AresInventory.SlotModifiers`: the parent checksum 94312920 reproduces as `TArray`, but its element member checksums (92768346, 117149320, 615017706) do not reproduce as scalar types and the layout has three forms: 11.06-12.03 parent 25 with one member 26 named `SlotModifiers` (16/24-bit IntPacked-like payloads); 12.04-13.08 parent 25 with members `TargetSlot` 26 and `AddedCompatibility` 27 (both 8 bits, values 15/16 and 0/1); 13.09+ parent 26 with members 27/28. It stays raw.
-- `DamageableComponent:MulticastNotifyDamage_{Point,Base}.AssistsList`: the parent checksum 785905880 reproduces as `TArray`, but its element members (`AssistType` 5 bits, `Assister` IntPacked, `AssistingEquippableClass` / `AssistingEquippable` IntPacked, `AssistTag` 16/24 bits) do not reproduce as scalar types; it stays raw.
-- `ForceModuleManagerComponent:NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer`: the parent checksum 3644336026 reproduces as `TArray`; element `HandleNumber` is 32 bits and `ModuleType` 3 bits, but their checksums 1457545067 and 2697682273 do not reproduce as scalar types; it stays raw.
-- `BaseReplayPlayerState.AllPlayersObfuscatedPlayerInformation` (checksum 1349268968, the same array checksum as `OwnerExclusivePlayerInfo`) stays raw: it declares the parent at handle 29 and members 30-32 instead of the route's handles 47/48-50, and the route identity is exact to `OwnerExclusivePlayerInfo`.
+The following fields have separate readers. Their source windows stay
+in the export. The readers check the source declaration before using
+a measured wire shape.
+
+* `MulticastStopContinuousEffect.StopEffectType` has checksum
+  2591136279. All 4,509,232 transmitted parameters in the 1,073-recording
+  scan contained the two-bit value 1. `extract_continuous_effects.py`
+  preserves an omitted parameter separately. One value cannot establish
+  the enum labels.
+* `BombTeamComponent.241` (hardcoded FName `Team`, checksum 965928656)
+  is a byte selecting index 0 or 1. `extract_effect_states.py` compares
+  it with the earlier `RedTeam` or `BlueTeam` component and later-build
+  team actor and roster evidence. A team index can keep its value while
+  the attacking and defending roles change.
+* `AimTooling*.TargetID` (checksum 2097128563) is a registration byte.
+  `extract_aim_targets.py` preserves it and tests reuse in a circular
+  range from 0 through 254. [Compare a whole millisecond](REPLAY_EVIDENCE.md#follow-a-reusable-id)
+  before inferring an allocation order from actor NetGUIDs. Skip an
+  occupied value until its prior actor has a strictly earlier close
+  packet. Keep the transmitted ID even when the prediction differs.
+  Checkpoints have their own attachment records.
+* `AresInventory.SlotModifiers` has [three layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts).
+  The early form points to components. The two inline forms carry
+  `TargetSlot` and `AddedCompatibility` bytes at different handles.
+  `extract_slot_modifiers.py` checks both sides of the slot references.
+
+#### Checking PlayerState account identity
+
+`UniqueId` at handle 20 has the `FUniqueNetIdRepl` checksum 1496955607.
+The measured form occupies 408 bits. Read byte `0xf8`, then two
+positive-length NUL-terminated narrow FStrings, `Riot` and a lowercase
+hyphenated account UUID. Require exact consumption. The reader accepts
+this form only. Do not publish the returned string.
+
+Use `tools/check_unique_ids.py --export-dir <checkpoint-export>` for
+a counts-only comparison. Check the separate 328-bit `Subject` on the
+same actor and class within the same stream and checkpoint index, then
+check the manifest's player entry. All 10,673 main and 199,834 checkpoint
+IDs matched the separate Rust and Python readings and passed their
+identity checks. This includes two main and 32 snapshot observations
+of `BaseObserverPlayerState` on 13.04. The checker also compares the
+compact JSON in `value_str` when present. An observer's subject must agree
+with its own field and be absent from the player roster. The
+[Rust API](RUST_API.md#additions-after-090) redacts debug formatting.
+
+### Raw arrays with separate readers
+
+* `DamageableComponent:MulticastNotifyDamage_{Point,Base}.AssistsList`
+  (checksum 785905880) is a `TArray`. The [combat report](REPLAY_EVIDENCE.md)
+  and the [Rust reader](RUST_API.md#additions-after-090) distinguish
+  `AssistingEquippableClass` from `AssistingEquippable` and retain omitted
+  fields. Each entry also has a five-bit `AssistType` and an IntPacked
+  `Assister`. The measured `AssistTag` windows are 16 or 24 bits.
+* `ForceModuleManagerComponent:NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer`
+  (checksum 3644336026) is a `TArray`. The [force report](USAGE.md#following-state-changes)
+  reads `HandleNumber` (checksum 1457545067, 32 bits) and `ModuleType`
+  (checksum 2697682273, three bits).
+* `AllPlayersObfuscatedPlayerInformation` (checksum 1349268968) has
+  four parent handles. `BaseJanusPlayerState` uses 26 or 29,
+  `BaseReplayPlayerState` uses 29 and `OwnerExclusivePlayerInfo` uses
+  50 or 47. One `BaseObserverPlayerState` checkpoint also uses 29.
+  The [Rust reader](RUST_API.md#additions-after-090) and
+  `tools/connection_windows.py` read the original array, including its
+  capacity, changed indices and omitted members. Offsets 1, 2 and 3
+  hold a 408-bit subject, a one-bit AFK flag and a three-bit status.
+  Only the owner route at parent 47 also has expanded export rows.
+  The usual upper bounds are five owner slots and ten player-state
+  slots. Four replays on 13.02 and 13.05 have eleven distinct players.
+  Two on 13.04 include a separate observer. Verify these identities
+  before accepting the extra slot. Keep all account values private.
+  [Compare the copies](CONNECTIONS.md) by owner and team before
+  using a connection code or AFK observation. The [per-player report](CONNECTIONS.md#reconstruct-changes-without-checkpoints)
+  preserves all conflicting copies and explicit member origins. Its
+  main-stream predictions matched 108,009 base and 199,800 owner
+  observations at checkpoint times. The accompanying
+  [controller report](CONNECTIONS.md#compare-controller-assignments)
+  preserves each player owner write, its previous reference and
+  all views at the same millisecond.
 
 ### Round 2 data typing
 
@@ -339,7 +471,7 @@ left under the five bare groups and 0 target rows without a field name.
 (checksum 924082277), `CosmeticRandomSeed` (2863861815) and `UniqueId`
 (1496955607) teach `checksum_table.rs` 96 new mappings (620 -> 716); the nine
 superseded scoped entries for `AttachComponent` and `CosmeticRandomSeed` were
-removed (260 -> 251 scoped identities). Every row below was independently
+removed (260 -> 251 scoped identities before the seven movement additions). Every row below was independently
 decoded from `raw_bits` on all 1,073 replays; Rows is main plus checkpoint,
 Builds is the number of corpus builds declaring the identity.
 
@@ -492,7 +624,7 @@ criterion: 1,236 pawns carry a player's PlayerState without being a
 | Which round | `time_ms` vs `events.roundStarted` | ◐ derivable |
 | Cost | Temporally matched credit changes and item evidence | ◐ ambiguous grants/refunds and unmatched candidates must remain explicit |
 | Source (buy/ability/etc.) | `PurchasableTransactionSource` | ◐ partial (some rows) |
-| Inventory slot → item | `ItemSlot.Contents`, `AresInventory.ItemSlots` (`ObjectNetGuid` since 0.9.0) | ✅ / ◐ (MultiItemSlot raw) |
+| Inventory slot → item | `ItemSlot.Contents`, `AresInventory.ItemSlots` (`ObjectNetGuid` since 0.9.0) | ✅ single item. [Slot histories](INPUT_EVENTS.md#slots-and-item-references) also follow sparse multi-item writes outside Parquet |
 | Charges purchasable this round | `EquipmentChargeComponent.TotalChargesAllowedToPurchaseThisRound` | ✅ |
 | Inventory correction counters | `AresInventory.CorrectionIndex` / `LastSeenClientCorrectionIndex` | ✅ Int32; strictly increasing per inventory, `LastSeen` always below `Correction`. What they count is inferred from the names only |
 
@@ -516,9 +648,17 @@ corpus) out of its purchase evidence.
 | Multikill level | `MulticastNotifyKilledEnemy.MultikillLevel` | ✅ single/double/triple/quad |
 | Kill timeline | `events.characterDeath` time_ms | ✅ |
 
-Deaths count every `bDied`. After a resurrect (Clove's self-revive, Sage's
-raise) Riot's trackers drop some, so deaths can exceed theirs by up to the
-resurrection count; `Rounds[N].Reports[1]` existing marks such a round.
+Deaths count every `bDied`. A player can die again after a revival.
+Use [the life report](LIVES.md#identify-a-resurrection) to compare
+the current body, the reset and resurrection calls, the combat report
+and the caster's ultimate marker. The 2,789 matched revivals include
+20 at report index 2. An index-1 report also occurred with a null
+resurrector. A report index alone cannot identify a revival.
+
+For a direct-body hit, follow `life.preceding_reset` in `damage.ndjson`.
+Both life numbers matched the count of previous resets on that body on
+all 595,626 hits. Temporary deaths have [their own evidence](LIVES.md#separate-temporary-deaths-from-kills).
+Keep them separate from `characterDeath` records.
 
 ## Combat — damage
 
@@ -627,18 +767,19 @@ with 100.
 | Ultimate cast corroboration | `events.characterUltimateUsed` (word0 resolves to a character on 15,699/15,768 rows) | ◐ do not count Event rows as casts: they outnumber `UltimateActive` False→True transitions by 51.5%; use the transition as authority and Event only as a ±100 ms cross-check |
 | Cooldown / start time | `Comp_Ability_CooldownComponent` | ✅ Double |
 | Ability cast observations | `Comp_AbilityStatisticsReplicator.AbilityCastsThisRound[]` — `Player` (subject UUID), `Slot`, `Round`, `RoundPhase`, `CastTime`, `CastLocation` | ✅ cast records repeated in array snapshots; deduplicate by cast identity before counting. In the reference sample, `Player` matches a manifest subject 352/352. |
-| Ability state stream | `AbilitiesAndBuffsComponent` (`_cnc_h1`); bodies recovered from RepLayout tails: `/Script/ShooterGame.AresAbilitySystemComponent` (`__vrfkit_chained_cnc_h1__`) | ◐ FastArray numeric structure: replication keys, deleted/changed item IDs and raw field boundaries. On 1,018 exports all 3,999,493 `_cnc_h1` main windows (22 builds) and all 250,053 main and 181,108 checkpoint chained windows (24 builds) were consumed exactly. Available through `extract_fastarray_observations.py` on those routes, streams and builds. 12.10 and 12.11 have only chained rows; `_cnc_h1` checkpoint rows were never observed and remain unvalidated. Ability/effect names and field meanings remain unverified. |
+| Ability state stream | `AbilitiesAndBuffsComponent._cnc_h1` and `AresAbilitySystemComponent.__vrfkit_chained_cnc_h1__` | ◐ `extract_gameplay_effects.py` reads all [seven route and stream combinations](GAS_AND_PATCHVOLUME_INVESTIGATION.md#finding-the-right-window). The 4,733,600 windows include 4,106,844 changed items and 1,347,127 explicit deletions. See the report for the roles of whole payloads and tails |
 | GAS owner / avatar / attribute sets | `AresAbilitySystemComponent` (OwnerActor, AvatarActor, SpawnedAttributes, CachedAttributeSet) | ◐ Component remap exposes these names. OwnerActor/AvatarActor are typed `ObjectNetGuid` since 0.9.0, but all 629,578 measured packed values equal the enclosing actor GUID, so they are not a separately established player owner; `SpawnedAttributes` is a measured array route ([0.9.0](#structured-array-routes)); `CachedAttributeSet` is typed `ObjectNetGuid` (455,121 rows, all 29 builds; [What's new in this branch](#whats-new-in-this-branch)). See [the reference audit](GAS_AND_PATCHVOLUME_INVESTIGATION.md). |
 | Status effects on a player (nearsight / slow / detain / ...) | `EffectManagerComponent:MulticastPlayContinuousEffect` + `MulticastStopContinuousEffect`, on the **affected** player's actor | ✅ named, with start and end — see below |
-| Active effects on a component | `EffectManagerComponent.ServerActiveEffects[i]` children (`FloatValues`, `ObjectValues`, `VectorValues`) | ✅ `FloatValues` / `ObjectValues` carry the effect decoder's JSON in `value_str`, raw bits kept; `VectorValues` stays raw |
-| Active gameplay effects (GAS array) | `AresAbilitySystemComponent.ActiveGameplayEffects` | ◐ No named rows in the ordinary property group in a 714-file audit (checkpoints included). Entries with that name and child handles occur under `AresAbilitySystemComponent_ClassNetCache` (49,076 rows). CNC framing can carry custom-delta properties as well as RPCs, so this location does not prove a function or an absent replicated array. This named array's item decoding remains unverified. |
+| Active effects on a component | `EffectManagerComponent.ServerActiveEffects[i]` children (`FloatValues`, `ObjectValues`, `VectorValues`) | ✅ `FloatValues` / `ObjectValues` carry the effect decoder's JSON in `value_str`, raw bits kept; `extract_effect_states.py` reads the raw `VectorValues` within their parent, including the observed sparse checkpoint form |
+| Active gameplay effects (GAS array) | `AresAbilitySystemComponent_ClassNetCache.ActiveGameplayEffects` | ◐ 34,430 named main-stream parents contain [FastArray bodies](GAS_AND_PATCHVOLUME_INVESTIGATION.md#body-grammar). Read the full parent for definition, start time, attribute and modifier values and effect context. Item IDs are local to the component |
 | GAS attribute values | `AresAttributeSet.{BaseValue,CurrentValue}` per handle | ◐ **checkpoints only.** The live stream sends each attribute once when the channel opens and never updates it; `CurrentValue` does move (Reyna's ultimate puts handles at 1.1/0.9) but only checkpoint snapshots show it, and those are written at round transitions, so transient debuffs are gone by then |
 | Persistent effect position (smoke/wall/molly/slow/trap) | `actors.parquet` class_path + spawn xyz | ✅ every spawned effect actor |
-| Ground-area volume footprint (molotov, slow, net and wire patches; one circular `X` patch) | GroundVolumeComponent `FragmentInfo` cells, raw in `fields.parquet` (`PatchVolume` and the declared class) | ◐ decoded by `extract_ground_volumes.py`, not typed in Parquet: 36,661 of 36,661 windows exact in 1,018 exports, 346,186 cell updates with world polygon, floor, ceiling and grid cell, checked against a second reader and the owner's spawn. `Status` and `bIsActive` meanings unestablished. See [GROUND_VOLUMES.md](GROUND_VOLUMES.md). |
+| Ground-area volume footprint (molotov, slow, net and wire patches; one circular `X` patch) | GroundVolumeComponent `FragmentInfo` cells, raw in `fields.parquet` (`PatchVolume` and the declared class) | ◐ [The ground reader](GROUND_VOLUMES.md) decodes 37,811 windows and 357,024 cell writes across 1,073 exports. [Patch geometry and effects](PATCH_GEOMETRY.md) resolve 80,093 prefix writes, same-delta replacements, point travel and direct damage or gameplay effect causers. A false cell bit does not rule out observed damage. |
+| Thorne slow fields and early Pandemic circular patches | `NetMulticastUpdateNodeGrid` and `CallPlayerMovingInSlowField`, plus `MulticastPlayOneShotEffect` on recipients | [Cellular patches](CELLULAR_PATCHES.md) reads bounds, heights, quantized normals, distances and numeric states. It links slow-field footsteps to explicit patch and recipient NetGUIDs, including summoned pawns. |
 | Persistent effect lifetime | `actors.time_ms` paired across `event` `open`/`close` (non-fuel; a `dormant` event does not end the instance); `CurrentFuelLevel`+`WallActivated` (Viper) | ✅ |
 | Smoke live position | `ReplicatedMovement.location` (world units, [per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)) / `MulticastAddSmokeScreenPoint.Translation` | ✅ as a track: `extract_active_effects.py --tracks` |
 | Raze ability items (owner, persistence, attachment, seed) | `Ability_Clay_{4,E,Q,X}_*`: `CreatedByCharacter`, `bInPersistentData`, `AttachComponent`, `RelativeScale3D`, `CosmeticRandomSeed` | ✅ exact group/name/checksum; `CreatedByCharacter` resolves to the `Clay_PC_C` actor on every non-null main row. `bInPersistentData` is now typed globally by checksum 4104327948 (`Bool`, 189 groups; see [What's new in this branch](#whats-new-in-this-branch)) |
-| Hush (Paprika) ability owner and projectiles | `Ability_Paprika_*_C.CreatedByCharacter`; `ReplicatedMovement` on `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash,X_FullBendPop}_C`; `Selected Point` on the Flashbulb and Displacement projectiles, overhand and underhand | ✅ exact group/name/checksum, measured on one 13.09 replay: `CreatedByCharacter` resolves to the `Paprika_PC_C` actor on all 53 rows; movement in whole units with byte rotators ([per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)); `Selected Point` is VectorDouble (world units), at a median 75-560 units from its own projectile's path against 400-2,971 from the others'. What the point selects is not established. The underhand projectiles' movement stays raw |
+| Hush (Paprika) ability owner and projectiles | `Ability_Paprika_*_C.CreatedByCharacter`; `ReplicatedMovement` on `Projectile_Paprika_{E_RedirectPull,Q_RedirectFlash,X_FullBendPop}_C`; `Selected Point` on the Flashbulb and Displacement projectiles, overhand and underhand | ✅ exact group/name/checksum, measured on one 13.09 replay: `CreatedByCharacter` resolves to the `Paprika_PC_C` actor on all 53 rows; movement in whole units with byte rotators ([per-class level](#replicatedmovementlocation-is-world-units-at-a-per-class-level)); `Selected Point` is VectorDouble (world units), at a median 75-560 units from its own projectile's path against 400-2,971 from the others'. What the point selects is not established. The [underhand projectiles and force proxy](#seven-more-replicatedmovement-classes) also decode. See the [levitation report](LEVITATION.md) for affected characters and pickups |
 | Raze satchel attachment | `Projectile_Clay_Q_Satchel_Arming`: `AttachComponent`, `LocationOffset`, `RotationOffset`, `RelativeScale3D` | ✅ exact identity; offsets are relative to the attach component, which resolves to world geometry or a character capsule |
 | Raze Boom Bot position | `Pawn_Clay_E_Boomba.ReplicatedMovement` (short rotation) / `bAIControlled` | ✅ location in centimetres, checked against spawn; `bAIControlled` is true on every observed row |
 | Cypher trapwire armed, trap owner | `GameObject_Gumshoe_{E,4}_TripWire(_SecondWire)_C.Deployed`; `CreatedByCharacter` on the trapwire and cage ability items; the cage item's `RelativeScale3D` | ✅ on both sides of the 13.01 rename (`Ability_E` trapwire -> `Ability_4`, `Ability_4` cage -> `Ability_Q`; typed at the new paths). `Deployed` is sent once per wire, always true: false is the class default and is never replicated, so the row's `time_ms` is when that wire went live. `CreatedByCharacter` resolves to the `Gumshoe_PC_C` actor. The cage projectile's `HasStopped` has no 13.01 successor field |
@@ -832,9 +973,10 @@ crouch speed is ~190 cm/s.
 | Velocity | movement vel_x/y/z | ✅ exact |
 | Time (128 Hz tick, resets per round) / global | movement `timestamp` / `time_ms` | ✅ — `timestamp` is a **tick counter**, not milliseconds |
 | Posture (crouch) | `fields.bCrouchHeld` (not movement_state) | ✅ |
+| Extra per-move fields | [`MovementWire` and the movement input report](MOVEMENT_INPUTS.md) | Opt in to keep the three input words, header bytes, optional byte and flags. Match by physical movement row ordinal |
 | Trajectory | movement time series per character | ✅ |
 | Force modules on a character (tagging, knockback, movement modifiers) | `ForceModuleManagerComponent` RPCs: `NetMulticastApplyForceModule` -- `Module` (→ `net_guids`, a `ForceModule_*` class), `ModuleType`, `Character` (equals the row's actor), `RespawnNumber`, `NetTimestamp`, `HandleNumber`, `SourceLocation`, `Source`, `Duration`; `NetMulticastRemoveForceModule` -- `HandleNumber`, `ModuleType` | ✅ typed: `Source` and `Duration` by exact group/name/checksum, Remove's `ModuleType` through Apply's checksum, the rest by name. `ModuleType` names are unknown: 0 is most modules and 2 the six displacement ones on Apply; Remove's 1 has no established meaning. `NetTimestamp` is a per-actor/per-life clock, not replay time |
-| Ability projectile, smoke, deployable, pawn (turret, bot, decoy) and dropped-weapon position | `fields.ReplicatedMovement` `location` / `linear_velocity` (JSON in `value_str`) | ✅ world units on the 89 classes the overlay types (26 in the table, 63 scoped) -- [see below](#replicatedmovementlocation-is-world-units-at-a-per-class-level) |
+| Ability projectile, smoke, deployable, pawn (turret, bot, decoy) and dropped-weapon position | `fields.ReplicatedMovement` `location` / `linear_velocity` (JSON in `value_str`) | ✅ world units on the 98 measured classes (28 in the table, 70 scoped) -- [see below](#replicatedmovementlocation-is-world-units-at-a-per-class-level) |
 
 ### The tick is 128 Hz by a 3:13 pattern, not by alternating
 
@@ -954,33 +1096,29 @@ replays that declare their movement, are at `GAME_OBJECT_BYTE_ROTATOR_GROUPS`
 in `tools/apply_type_corrections.py`. A rotator flag, if one ever appears,
 decides by exact consumption.
 
-Every class the table types was observed, so no entry rests on the default
-alone. Sixty-three more are exact scoped identities
-(`tools/fixtures/scoped_type_evidence.json`, each entry with its own
-figures): the Boom Bot, measured on the 1,018 replays, 59 measured by the
-tool on 123 (every replay of the 11.06-12.09 folders, 15 per 13.x build),
-where the Boom Bot reads the same, and three Hush projectiles measured on one
-13.09 replay (18 joins, within 0.5; speed 0.98-1.00). The ten `Pawn_*`/`AIPawn_*` classes --
-`Pawn_Killjoy_E_Turret_C` and `Pawn_Killjoy_Q_StealthAlarmbot_C` among them --
-pack two decimals with short rotators (ratio 99.998-100.003, every join within
-0.0504 of spawn); the other 53, Raze's satchel, Paint Shells and rocket among
-them, pack whole units with byte rotators (0.9997-1.0004, within 0.5).
+The table and scoped overlays together cover 98 observed classes.
+The 28 table entries include both Cypher cage projectiles
+(`Projectile_Gumshoe_4_CageTrap_C` and its 13.01 successor
+`Projectile_Gumshoe_Q_CageTrap_C`). Their 266 and 5,704 spawn joins
+on seven builds agree with whole units, and the speed ratios are
+1.00 on 1,553 pairs and 1.01 on 27,025 pairs.
 
-What the evidence does **not** cover:
+Of the 70 exact scoped identities in
+`tools/fixtures/scoped_type_evidence.json`, ten `Pawn_*` or `AIPawn_*`
+classes pack two decimals with short rotators. They include
+`Pawn_Killjoy_E_Turret_C` and `Pawn_Killjoy_Q_StealthAlarmbot_C`. Their
+ratios range from 99.998 to 100.003, with every join within 0.0504 of
+spawn. Fifty-six classes pack whole units with byte rotators, including
+Raze's satchel, Paint Shells and rocket. The Paprika proxy uses short
+rotators and whole units. Three classes use the stationary form.
+See the [seven additional measurements](#seven-more-replicatedmovement-classes)
+for the separate snapshot comparison and the limits of the angle tests.
 
-- **SeekerNade's velocity level.** All 932 of its velocities are the zero vector,
-  which reads the same at any divisor, so its speed check has nothing to measure.
-  The reader uses whole units for every velocity.
-- **Checkpoints.** No checkpoint table in the 1,018 exports holds a single
-  `ReplicatedMovement` row, so every figure above is main-stream only.
-- **Classes left raw** ([list and reasons](#whats-new-after-090)). Four never send
-  a rotation, so the wire cannot choose the rotator width; Hush's two underhand
-  throws and `Actor_Paprika_X_ForceModuleProxy_C` have no spawn join, so their
-  level is unmeasured. Cypher's two cage projectiles
-  (`Projectile_Gumshoe_4_CageTrap_C` and its 13.01 successor
-  `Projectile_Gumshoe_Q_CageTrap_C`) are typed byte / whole units: 266 and 5,704
-  joins on 7 builds, ratio p1-p99 0.9999-1.0002 and 0.9999-1.0001, speed 1.00
-  (1,553 pairs) and 1.01 (27,025).
+All 932 SeekerNade velocities in the original comparison were zero.
+The format cannot establish a velocity divisor from those samples. The
+reader uses whole units for velocity. The initial 1,018-replay sample
+also lacked checkpoint `ReplicatedMovement`. The expanded corpus
+contains 132 such rows for the Paprika proxy.
 
 **New entries.** Every `RepMovement` entry in `table.rs` is whole units --
 Unreal's own `FRepMovement` default -- except SeekerNade, which
@@ -1288,11 +1426,13 @@ every row.
   them (pinned in `crates/vrfkit/src/sink/paths.rs`). The map comes from the
   game's class hierarchy, not from names; a bare group on a new build needs
   "Reading component classes out of the game" below.
-- **AbilitiesAndBuffsComponent** — the replay never declares its `_ClassNetCache`
-  group, so `function_count` is brute-forced (fc=34). The outer RPC framing is
-  fully recovered, and the inner payload is a FastArray body whose property
-  meanings are unknown; the words stay in `raw_bits`
-  ([FastArray observations](GAS_AND_PATCHVOLUME_INVESTIGATION.md)).
+- **AbilitiesAndBuffsComponent** uses several physical routes. Read
+  the [complete FastArray](GAS_AND_PATCHVOLUME_INVESTIGATION.md) with
+  the measured 37-slot cache declaration. The bare handle-1 child and
+  its preserved parent contain the same body. A named
+  `ActiveGameplayEffects` parent has the whole array even where an RPC
+  parameter walk stopped early. Count only the parent there. Keep
+  histories component-local and leave an unobserved expiry open.
 - **FName instance numbers are part of the name.** Number 0 means no suffix
   and N the suffix N-1, and the readers (`scalar::read_fname`) render it, so
   `MyEquippable` on `EquippableGroundPickup_C` and `MyEquippable_0` on
@@ -1447,7 +1587,7 @@ Not added, and why:
 
 | group | rows | why not |
 |---|---:|---|
-| `PatchVolume` | 113,654 | Class `/Script/DynamicVolume.GroundVolumeComponent`, declared in 955 replays -- but in 915 of them its RepLayout rows include handle 0 (the preserved tails, 2,166 to 36,538 bits), which the target never declares, and handles 20-22 change meaning between builds. Not a name remap. It is a lead for the [PatchVolume investigation](GAS_AND_PATCHVOLUME_INVESTIGATION.md): the declared handle set contains exactly the twelve FastArray item handles that investigation left unassigned (23, 24, 25, 26, 30, 33, 36, 39, 40, 41, 42, 43). |
+| `PatchVolume` | 113,654 | Class `/Script/DynamicVolume.GroundVolumeComponent`, declared in 955 replays -- but in 915 of them its RepLayout rows include handle 0 (the preserved tails, 2,166 to 36,538 bits), which the target never declares, and handles 20-22 change meaning between builds. A [separate reader](PATCH_GEOMETRY.md#reading-the-component) resolves prefix handles against that replay's declarations and separates the [item grammar](GROUND_VOLUMES.md#wire-grammar) from these rows. |
 | `MapTargetingState` | 1,086,282 | Two classes share the instance name: the Blueprint `StateComponent_RangeLimited_MultiMapTargeting_C` and the native `MapTargetingStateComponent`. A remap changes no row on any of 1,068 replays (661,474 stay bare on 627) and would read `broken` in `check_component_remaps.py` (see [Component remap](#component-remap)). |
 | `DefenderAnnouncer`, `AttackerAnnouncer` | 52,239 / 41,964 | Blueprint `AnnouncerVOComponent_C`, declared in none of 1,018 replays; every row is ClassNetCache. |
 | `BeforePostRoundTransitionSyncTimer` | 36,376 | `SyncedTimerComponent`, declared in 2 of 1,018 replays; every main-stream row is ClassNetCache. |
@@ -1504,22 +1644,14 @@ not a table entry.
 
 ### Closed: what the three mechanisms cannot reach
 
-Most rows still untyped after the table, the engine-reference names and
-checksum propagation are declared `Raw`/`Skip` on purpose
-(`BaseReplayController`'s 4-kbit blob alone is 225,844 rows on 02d4d478); the
-rest carry a checksum no declared field donates, or none at all (the
-unresolved `AbilitiesAndBuffs` payload). The largest remaining item does not
-yield to a `FieldType` at all:
-
-`ClientReplayReceiveInputEventProcessingCapture.InputEventData` (53,605 rows,
-one per `PlayerID` row) is a **tagged union**, not a scalar. The leading byte is
-a one-byte `IntPacked` length `n`, followed by exactly
-`ceil((n + 8) / 8) * 8` bits whose first four bits are a subtype tag and fifth
-bit is a flag; `n` fixes the total width. The framing was revalidated on the
-full 1,073-replay corpus (29 builds): **58,595,804 InputEventData windows**
-(117,191,608 selected rows), zero framing failures, zero unrecognised members,
-zero unpaired rows. The seven measured `n` values, five widths, six subtype
-tags and two flags had no exception:
+Some windows need a route and a build before their bits have an
+interpretation. In particular, `ClientReplayReceiveInputEventProcessingCapture.InputEventData`
+is a **tagged union**. The first byte is an IntPacked body length `n`.
+The first four body bits hold a tag. The next bit has a tag-dependent
+role. Zero padding rounds the body up to a whole byte, followed by a
+separate trailer byte. The six tags and seven lengths were checked in
+58,595,804 calls (117,191,608 paired parameter rows) across the
+1,073-replay corpus. Every measured call framed and decoded completely.
 
 | n | total width | windows | | n | total width | windows |
 |---|---|---|---|---|---|---|
@@ -1528,15 +1660,17 @@ tags and two flags had no exception:
 | 6 | 24 | 6,627,093 | | 28 | 48 | 3,398,445 |
 | | | | | 13 | 32 | 755,888 |
 
-Tag 0 always has `n == 41` and a 36-bit value with the bits above it zero; the
-tool reports it as `sequence` without naming a game action. The subtype tags
-observed are 0, 1, 3, 4, 8 and 10; flags are 0 and 1. The framing is settled;
-**what is missing is what any of it means.** Nothing names the tags -- the RPC
-carries only `PlayerID` beside it, no declaration or checksum donor exists, and
-this is engine-side input capture, not a Blueprint property -- so a decoder now
-would produce anonymous payloads, which is what `raw_bits` already gives.
-`extract_input_events.py` reports the framing, subtype/flag distributions and
-per-player sequence tallies; no tag is given a game meaning.
+The [input report](INPUT_EVENTS.md) separates timed button codes
+(tag 0), slot selections (1), jump edges (3), equip and ownership
+observations (4 and 8), and interaction edges (10). Tag 0 splits the
+older framing tool's `sequence` into a four-bit code and a binary32
+movement clock. Compare each edge with equipment, controller and movement
+evidence. One held input can yield several shots. Many releases occur in
+contiguous batches. Neither is a reliable count of deliberate actions.
+The [item sequence report](INPUT_EVENTS.md#item-sequences) distinguishes
+566,595 runs of tag-4 calls with trailer 1. Only 20,264 of 3,997,995
+null references in those runs agreed with the preceding inventory write.
+Keep a null capture separate from an observed inventory clear.
 
 Two time fields are `Float`, in `value_f64` with their raw payloads kept:
 

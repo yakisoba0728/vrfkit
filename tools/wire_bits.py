@@ -31,6 +31,18 @@ class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
 
 
+def packed_guid(value: int) -> bytes:
+    """Match a NetGUID in raw RPC columns even if the typed overlay disagrees."""
+    if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+        raise WireError("invalid_guid")
+    data = bytearray()
+    while value >= 128:
+        data.append((value & 127) * 2 + 1)
+        value >>= 7
+    data.append(value * 2)
+    return bytes(data)
+
+
 class Bits:
     """LSB-first reader over a window, bounded to [pos, end). The class
     attributes are the rejection reasons a tool records; subclasses rename them."""
@@ -138,6 +150,21 @@ class Bits:
         return value
 
 
+class ExactBits(Bits):
+    """Require minimal IntPacked widths and let callers assert full consumption."""
+
+    def packed(self):
+        start = self.pos
+        value = super().packed()
+        if self.pos - start != max(1, (value.bit_length() + 6) // 7) * 8:
+            raise WireError("nonminimal_packed")
+        return value
+
+    def finish(self):
+        if self.remaining():
+            raise WireError("residual_bits")
+
+
 class ArrayBits(Bits):
     """The reasons the replicated-array readers report."""
 
@@ -147,7 +174,7 @@ class ArrayBits(Bits):
     PACKED_UNTERMINATED = "unterminated IntPacked"
 
 
-def fastarray_header(bits: Bits):
+def fastarray_header(bits: Bits, *, max_items: int | None = None):
     """(array key, base key, deleted item IDs, changed item count) after the
     FastArray support bit; the rest of `bits` holds the changed items."""
     if bits.read(1) != 1:
@@ -155,18 +182,23 @@ def fastarray_header(bits: Bits):
     array_key, base_key, deletes, changed = [bits.i32() for _ in range(4)]
     if min(deletes, changed) < 0:
         raise WireError("negative_count")
+    if max_items is not None and max(deletes, changed) > max_items:
+        raise WireError("item_count")
     # A deleted ID is 32 bits; a changed item at least 32 + 8.
     if deletes * 32 + changed * 40 > bits.remaining():
         raise WireError("count_bounds")
     return array_key, base_key, [bits.i32() for _ in range(deletes)], changed
 
 
-def parse_array(raw, bit_count, allowed=None):
+def parse_array(raw, bit_count, allowed=None, *, canonical=False):
     """A replicated array window as (capacity, elements, [(index, handle,
-    width, payload)]); every bit must be consumed."""
+    width, payload)]). Every bit must be consumed. Canonical mode also
+    requires minimal packed integers and zero high padding bits."""
     if raw is None or type(bit_count) is not int or bit_count <= 0 or len(raw) != (bit_count + 7) // 8:
         raise InputError("invalid raw array window")
-    bits = ArrayBits(raw, bit_count)
+    bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
+    if canonical and bit_count % 8 and raw[-1] >> (bit_count % 8):
+        raise WireError("array_padding")
     capacity = bits.packed()
     if capacity > MAX_ELEMENTS:
         raise InputError("array capacity exceeds limit")

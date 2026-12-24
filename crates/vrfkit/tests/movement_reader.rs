@@ -8,7 +8,10 @@ use common::*;
 use vrf_transform::helpers::{advance_state, initial_prng_b, swap_adjacent_bits_u64};
 use vrf_transform::versions::V12_10;
 use vrf_transform::{SeededTransform, TransformVersion, seed_for};
-use vrfkit::{CheckpointEvent, ReadOptions, ReplayEvent, ReplayReader, ValidationVerdict};
+use vrfkit::{
+    CheckpointEvent, MovementWire, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords,
+    ValidationVerdict,
+};
 
 const ACTOR: u32 = 3;
 const CHARACTER: u32 = 53;
@@ -21,22 +24,25 @@ fn movement_rpc(input_body: &[bool]) -> BitWriter {
     for index in 0..2 {
         data.bits(index + 1, 3)
             .bit(true)
-            .u8(0)
+            .u8(16 + 2 * index as u8)
             .u8(3)
-            .u8(0)
-            .u16(0)
-            .u16(0)
-            .u16(0)
+            .u8(1 + 2 * index as u8)
+            .u16(32_768)
+            .u16(65_535 - index as u16)
+            .u16(32_768)
             .int_packed(500 + index as u32)
             .serialized_int(0, 128)
             .f32(1.0 + index as f32)
             .f32(-2.0)
             .f32(3.0)
-            .bit(false)
-            .bit(false)
+            .bit(index == 1);
+        if index == 1 {
+            data.u8(7);
+        }
+        data.bit(index == 0)
             .u16(8_192)
             .u16(16_384)
-            .bit(false)
+            .bit(index == 1)
             .serialized_int(0, 128)
             .f32(4.0)
             .f32(5.0)
@@ -204,6 +210,7 @@ fn reader_delivers_paired_movement_provenance_after_real_partial_reassembly() {
     let summary = ReplayReader::new()
         .read(&data, |event| {
             if let ReplayEvent::Records(batch) = event {
+                assert!(batch.movement_wire.is_none());
                 assert_eq!(batch.movement.len(), batch.movement_provenance.len());
                 if !batch.movement.is_empty() {
                     movement_batches += 1;
@@ -299,9 +306,7 @@ fn reader_preserves_the_whole_rpc_when_input_component_body_is_unresolved() {
     assert_eq!(summary.block_verdict(), ValidationVerdict::Passed);
 }
 
-#[test]
-fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
-    let main = replay(&[true]);
+fn with_snapshots(main: Vec<u8>) -> Vec<u8> {
     let preamble = vrf_container::parse_preamble(&main).unwrap();
     let mut chunks = vrf_container::ChunkIterator::new(&main, preamble.remaining_offset);
     let data = chunks.next_chunk().unwrap().unwrap();
@@ -309,10 +314,83 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
     let (frames, unread) =
         vrf_container::decompress_replay_data_with_trailing(payload, false, false).unwrap();
     assert_eq!(unread, 0);
-    let mut combined = main.clone();
+    let mut combined = main;
     for index in 0..2 {
         combined.extend(chunk(2, &checkpoint(index, &checkpoint_tables(&frames), 0)));
     }
+    combined
+}
+
+fn check_move_wire(batch: ReplayRecords<'_>, enabled: bool) {
+    let Some(wire) = batch.movement_wire else {
+        assert!(!enabled);
+        return;
+    };
+    assert!(enabled);
+    assert_eq!(wire.len(), batch.movement.len());
+    assert_eq!(wire.len(), batch.movement_provenance.len());
+    for (i, raw) in wire.iter().enumerate() {
+        let j = batch.movement_provenance[i].move_index;
+        assert_eq!(batch.movement[i].timestamp, 500 + j);
+        assert_eq!(
+            *raw,
+            MovementWire {
+                rotation_input: 0x8000_ffff_8000 - (u64::from(j) << 16),
+                rotation_yaw_multiplier: 16 + 2 * j as u8,
+                unused_byte: 1 + 2 * j as u8,
+                optional_byte: (j == 1).then_some(7),
+                flag48: j == 0,
+                variant1_flag: Some(j == 1),
+            }
+        );
+    }
+}
+
+#[test]
+fn movement_wire_is_optional_and_tracks_prefixes_in_each_pass() {
+    for input in [&[][..], &[true][..]] {
+        let data = with_snapshots(replay(input));
+        let mut observations = Vec::new();
+        for enabled in [false, true] {
+            let options = ReadOptions::default()
+                .with_movement_wire(true)
+                .with_checkpoints(true)
+                .with_movement_wire(enabled);
+            let mut batches = Vec::new();
+            let summary = ReplayReader
+                .read_with_options(&data, options, |event| {
+                    let batch = match event {
+                        ReplayEvent::Records(rows) => rows,
+                        ReplayEvent::Checkpoint(CheckpointEvent::Records { records, .. }) => {
+                            records
+                        }
+                        _ => return Ok::<(), Infallible>(()),
+                    };
+                    check_move_wire(batch, enabled);
+                    batches.push(format!(
+                        "{:?} {:?} {:?}",
+                        batch.fields, batch.movement, batch.movement_provenance
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                (summary.movement_rows, summary.checkpoints.movement_rows),
+                (4, 8)
+            );
+            assert_eq!(
+                summary.decode_counters["movement_rpc_errors"],
+                if input.is_empty() { 0 } else { 2 }
+            );
+            observations.push((batches, summary.decode_counters, summary.network.counters()));
+        }
+        assert_eq!(observations[0], observations[1]);
+    }
+}
+
+#[test]
+fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
+    let combined = with_snapshots(replay(&[true]));
     let mut main_moves = Vec::new();
     let mut checkpoint_moves = [Vec::new(), Vec::new()];
     let mut main_fields = Vec::new();

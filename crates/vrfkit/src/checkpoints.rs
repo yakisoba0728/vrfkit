@@ -18,7 +18,7 @@ use vrf_schema::{
 use crate::error::CliError;
 use crate::pass::{Pass, Replay, net_guid_rows};
 use crate::reader::ReplayRecords;
-use crate::sink::{ExportStats, RecordBuffers};
+use crate::sink::{ExportStats, MovementCapture, RecordBuffers};
 
 /// The wire identity and times of one independent snapshot.
 ///
@@ -259,7 +259,7 @@ impl<F: FnMut(CheckpointOutput<'_>) -> Result<(), CliError>> CheckpointTableSink
 /// How [`decode_checkpoint`] builds the snapshot's pass, beyond the chunk.
 pub(crate) struct CheckpointDecode<'s> {
     pub schema_limits: SchemaLimits,
-    pub capture_movement_provenance: bool,
+    pub movement_capture: MovementCapture,
     /// `Some(include_payloads)` turns on the pass's failure aggregate before
     /// the walk (`diag`).
     pub failure_aggregate: Option<bool>,
@@ -282,7 +282,7 @@ pub(crate) fn decode_checkpoint<'a>(
 ) -> Result<DecodedCheckpoint<'a>, CliError> {
     let CheckpointDecode {
         schema_limits,
-        capture_movement_provenance,
+        movement_capture,
         failure_aggregate,
         field_row_offset,
         scratch: plain,
@@ -301,7 +301,7 @@ pub(crate) fn decode_checkpoint<'a>(
         trailing_bytes: (cp.trailing_bytes + unread) as u64,
     };
     let mut pass = Pass::with_schema_limits(replay, schema_limits)?;
-    pass.buffers.capture_movement_provenance = capture_movement_provenance;
+    pass.buffers.movement_capture = movement_capture;
     if let Some(include_payloads) = failure_aggregate {
         pass.channels.enable_failure_aggregate(include_payloads);
     }

@@ -13,7 +13,8 @@
 //! ```text
 //! RPC:
 //!   firstBit          : 1 bit, value discarded (0 in every RPC seen); none -> empty
-//!   properties        : handle 1 = RemoteCharacterUpdates array
+//!   properties        : optional handle 0 = bIsReplayFastForwardImportant
+//!                       handle 1 = RemoteCharacterUpdates array
 //!
 //! RemoteCharacterUpdates array:
 //!   updateCount       : IntPacked
@@ -54,7 +55,7 @@
 //!     [1..9]   rotationYawMultiplier (u8)
 //!     [9..17]  movementState (u8)
 //!     [17..25] unusedByte (u8)
-//!   rotationInput     : FixedVector (3 x u16 -> signed x 1/65536)
+//!   rotationInput     : 3 x u16, in stream order (see MovementWire)
 //!   timestamp         : VLQ (u32)
 //!   position          : QuantizedVector (scaleFactor=100)
 //!   hasOptionalByte   : 1 bit

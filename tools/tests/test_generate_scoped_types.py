@@ -81,6 +81,10 @@ class ScopedTypeGenerationTests(TempDirTestCase):
                              "location_quantization": "RoundTwoDecimals"}])
         self.assertIn("RotatorQuantization::ShortComponents", short)
         self.assertIn("location: VectorQuantization::RoundTwoDecimals }", short)
+        still = gen.render([{**base, "type": "RepMovementStationary"}])
+        self.assertIn("use crate::types::VectorQuantization;", still)
+        self.assertNotIn("RotatorQuantization", still)
+        self.assertIn("FieldType::StationaryRepMovement { location: VectorQuantization::RoundWholeNumber }", still)
         plain = gen.render([{"group": "/G.G_C", "field": "Scale", "checksum": 2749104612,
                              "observed_builds": ["b"], "evidence": "e",
                              "type": "VectorNetQuantize100"}])
@@ -113,6 +117,7 @@ class ScopedTypeGenerationTests(TempDirTestCase):
         path = temp / "evidence.json"
         for entry, message in (
             (base, "needs a measured location_quantization"),
+            ({**base, "type": "RepMovementStationary"}, "needs a measured location_quantization"),
             ({**base, "location_quantization": "RoundHalves"}, "needs a measured"),
             ({**scalar, "location_quantization": "RoundWholeNumber"}, "only to RepMovement"),
         ):

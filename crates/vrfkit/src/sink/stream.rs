@@ -28,7 +28,7 @@ use super::paths::{
     channel_archetype, combined_candidate, retire_channel_archetype, set_channel_archetype,
 };
 use super::rpc::copy_raw_bits;
-use super::{ExportSink, FieldValues};
+use super::{ExportSink, FieldValues, MovementCapture};
 
 /// The RPC whose payload is a movement batch rather than a parameter list.
 const MOVEMENT_RPC: &str = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous";
@@ -192,7 +192,7 @@ impl FieldSink for ExportSink<'_> {
 
     fn on_rpc(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>) {
         let rpc_index = self.next_rpc_index;
-        if self.records.capture_movement_provenance {
+        if self.records.movement_capture != MovementCapture::Rows {
             self.next_rpc_index += 1;
         }
         let field_name = self.resolve_field_info(handle).name;
@@ -264,14 +264,12 @@ fn movement_record(mv: vrf_movement::MovementMove, time_ms: u32, packet_id: u32)
 /// manifest `players` array (see `PlayerIdentity`).
 pub(super) const BOMB_PLAYER_STATE: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
 
-/// The ClassNetCache function count for `AbilitiesAndBuffsComponent`, whose
-/// `_ClassNetCache` group no VALORANT replay declares: the minimum fc that walks
-/// all 9,274 payloads of a reference replay as one handle-1 RPC (every fc in
-/// 34-65 gives handle 1 the same 6-bit width). One constant, not a per-payload
-/// search: smaller fc values also walk simple payloads, with garbage handles.
-/// A clean walk proves neither the width nor the group (the inner FastArray
-/// framing is the stronger evidence: `tools/extract_fastarray_observations.py`),
-/// so consumers keep the raw parent and validate the inner structure.
+/// Legacy framing for the unresolved instance name `AbilitiesAndBuffsComponent`.
+/// The minimum count that framed all 9,274 reference bodies as handle 1 was 34.
+/// Each count from 34 through 65 gives that handle the same six bits, including
+/// the 37 declared slots of AresAbilitySystemComponent_ClassNetCache. Keep
+/// the original parent and framing. The opt-in gameplay-effect decoder checks
+/// the inner FastArray independently (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
 const ABILITIES_AND_BUFFS_FC: u32 = 34;
 
 impl ExportSink<'_> {
@@ -283,7 +281,7 @@ impl ExportSink<'_> {
         let movement = &mut self.records.movement;
         let result = if !self.retain_fields_and_movement {
             vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
-        } else if self.records.capture_movement_provenance {
+        } else if self.records.movement_capture != MovementCapture::Rows {
             // A negative wire packet ID has no u32 identity: the source is
             // absent, never a wrapped plausible packet number.
             let source = self.current_movement_context.and_then(|context| {
@@ -300,7 +298,7 @@ impl ExportSink<'_> {
                 })
             });
             let provenance = &mut self.records.movement_provenance;
-            vrf_movement::decode_movement_rpc_with_context(&mut rpc_reader, |mv, context| {
+            let mut emit = |mv, context: vrf_movement::MovementContext| {
                 movement.push(movement_record(mv, time_ms, packet_id));
                 provenance.push(MovementProvenance {
                     source,
@@ -310,7 +308,16 @@ impl ExportSink<'_> {
                     component_ordinal: context.component_ordinal,
                     move_index: context.move_index,
                 });
-            })
+            };
+            if self.records.movement_capture == MovementCapture::Wire {
+                let wire = &mut self.records.movement_wire;
+                vrf_movement::decode_movement_rpc_raw(&mut rpc_reader, |raw, context| {
+                    emit(raw.movement, context);
+                    wire.push(raw.wire);
+                })
+            } else {
+                vrf_movement::decode_movement_rpc_with_context(&mut rpc_reader, emit)
+            }
         } else {
             vrf_movement::decode_movement_rpc(&mut rpc_reader, |mv| {
                 movement.push(movement_record(mv, time_ms, packet_id));
@@ -600,7 +607,7 @@ impl ReplicationSink for ExportSink<'_> {
         context: &ContentBlockContext,
     ) -> u32 {
         let function_count = self.on_content_block(channel_index, actor_net_guid, header);
-        if self.records.capture_movement_provenance {
+        if self.records.movement_capture != MovementCapture::Rows {
             self.current_movement_context = Some(*context);
         }
         function_count
@@ -1605,9 +1612,13 @@ mod tests {
         let bits = movement_rpc_fixture(2, false);
         let bytes = pack(&bits);
         let mut observed = Vec::new();
-        for enabled in [false, true] {
+        for mode in [
+            MovementCapture::Rows,
+            MovementCapture::Provenance,
+            MovementCapture::Wire,
+        ] {
             let mut rig = movement_test_rig();
-            rig.records.capture_movement_provenance = enabled;
+            rig.records.movement_capture = mode;
             let mut sink = rig.sink();
             sink.packet_id = 41;
             sink.time_ms = 900;
@@ -1639,7 +1650,7 @@ mod tests {
                     .iter()
                     .all(|movement| movement.packet_id == 41 && movement.time_ms == 900)
             );
-            if enabled {
+            if mode != MovementCapture::Rows {
                 assert_eq!(sink.records.movement_provenance.len(), 4);
                 for (index, provenance) in sink.records.movement_provenance.iter().enumerate() {
                     assert_eq!(
@@ -1668,16 +1679,23 @@ mod tests {
                 assert_eq!(sink.records.movement_provenance.capacity(), 0);
                 assert!(sink.records.movement_provenance.is_empty());
             }
+            if mode == MovementCapture::Wire {
+                assert_eq!(sink.records.movement_wire.len(), 4);
+            } else {
+                assert_eq!(sink.records.movement_wire.capacity(), 0);
+            }
             observed.push((
                 format!("{:?}", sink.records.movement),
                 format!("{:?}", sink.records.fields),
                 sink.stats.counters(),
             ));
         }
-        assert_eq!(
-            observed[0], observed[1],
-            "collection cannot change existing rows or counters"
-        );
+        for sample in &observed[1..] {
+            assert_eq!(
+                sample, &observed[0],
+                "collection cannot change existing rows or counters"
+            );
+        }
     }
 
     #[test]
@@ -1685,7 +1703,7 @@ mod tests {
         let bits = movement_rpc_fixture(1, false);
         let bytes = pack(&bits);
         let mut rig = movement_test_rig();
-        rig.records.capture_movement_provenance = true;
+        rig.records.movement_capture = MovementCapture::Provenance;
         let starting_rpc_total = u64::from(u32::MAX) + 7;
         // Pass::walk lends cumulative stats to each newly constructed sink.
         rig.stats = ExportStats {
@@ -1737,7 +1755,7 @@ mod tests {
         let bytes = pack(&bits);
         for (initial, completion) in [(-1, 41), (7, -1), (i32::MIN, i32::MIN)] {
             let mut rig = movement_test_rig();
-            rig.records.capture_movement_provenance = true;
+            rig.records.movement_capture = MovementCapture::Provenance;
             let mut sink = rig.sink();
             sink.packet_id = 41;
             sink.on_content_block_with_context(
@@ -1771,7 +1789,7 @@ mod tests {
         let bits = movement_rpc_fixture(3, true);
         let bytes = pack(&bits);
         let mut rig = movement_test_rig();
-        rig.records.capture_movement_provenance = true;
+        rig.records.movement_capture = MovementCapture::Provenance;
         let mut sink = rig.sink();
         sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
         sink.on_rpc(
@@ -1798,7 +1816,7 @@ mod tests {
             let bits = movement_rpc_fixture_with_body(2, false, Some(body));
             let bytes = pack(&bits);
             let mut rig = movement_test_rig();
-            rig.records.capture_movement_provenance = true;
+            rig.records.movement_capture = MovementCapture::Provenance;
             let mut sink = rig.sink();
             sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
             sink.on_rpc(

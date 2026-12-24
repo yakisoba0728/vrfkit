@@ -1,0 +1,92 @@
+"""Select resource components and support rows in their original populations."""
+from __future__ import annotations
+
+from collections import defaultdict
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from ability_resources import COMPONENTS, Decoder
+from combat_actors import COUNTERS, SCORES
+from effect_links import REFERENCES
+from extract_section_observations import CP_FIELDS, FIELDS
+from movement_evidence import checkpoint_registries
+from replication_schema import read_declarations
+from resource_links import KILLS
+from wire_bits import WireError, iter_selected, read_parquet, text
+
+NAMES = {p for paths in COMPONENTS.values() for p in paths}
+CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
+               "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
+PROBE = ("group_path", "actor_net_guid", "object_net_guid", "field_name", "handle")
+
+
+def _components(registry):
+    return {obj: actor for obj, (path, actor) in registry.items() if path in NAMES}
+
+
+def _mask(objects, items=None):
+    guids = pa.array(sorted(objects), type=pa.uint32())
+    actors = pa.array(sorted(items or ()), type=pa.uint32())
+    groups = pa.array(sorted(COMPONENTS))
+
+    def select(batch):
+        path, obj = text(batch, "group_path"), batch.column("object_net_guid")
+        route = pc.or_kleene(pc.is_in(path, groups), pc.is_in(obj, guids))
+        if items is None:
+            return route
+        name, handle = text(batch, "field_name"), batch.column("handle")
+        actor = pc.is_in(batch.column("actor_net_guid"), actors)
+        owner = pc.or_kleene(pc.equal(name, "Owner"), pc.equal(handle, REFERENCES["Owner"][0]))
+        score = pc.and_kleene(pc.equal(path, SCORES), pc.equal(handle, COUNTERS[KILLS][0]))
+        counters = pc.or_kleene(pc.equal(name, KILLS), score)
+        return pc.or_kleene(route, pc.or_kleene(counters, pc.and_kleene(actor, owner)))
+
+    return select
+
+
+def main(export, roster, context, emit):
+    objects = _components(roster.registry)
+    items = {a for a in objects.values() if a}
+    decoder = Decoder(roster.build, roster.declared, roster.registry, roster.actors)
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(objects, items), probe_columns=PROBE):
+        a, g = row["actor_net_guid"], row["group_path"]
+        if g in COMPONENTS or row["object_net_guid"] in objects:
+            yield decoder.observe(i, row)
+        elif row["field_name"] == KILLS or g == SCORES:
+            emit("scores", context.score(i, row))
+        elif a in items and (row["field_name"] == "Owner" or g == roster.actors.opens.get(a, {}).get("class_path")):
+            emit("owners", context.owner(i, row))
+
+
+def _scopes(export):
+    # One text ID may occur at two indices. A single index must agree
+    # across all five tables, including rows outside the selected subset.
+    names = {}
+    keys = ["checkpoint_index", "checkpoint_id"]
+    for table in CHECKPOINTS:
+        source = read_parquet(export / table, columns=keys)
+        source = source.set_column(1, keys[1], pc.cast(source[keys[1]], pa.string()))
+        for row in source.group_by(keys, use_threads=False).aggregate([]).to_pylist():
+            i, identity = row["checkpoint_index"], row["checkpoint_id"]
+            if i is None or identity is None or names.setdefault(i, identity) != identity:
+                raise WireError("resource_checkpoint_identity")
+    return set(names)
+
+
+def snapshots(export, manifest, history):
+    scopes = _scopes(export)
+    schema = read_declarations(export, manifest, COMPONENTS)
+    registries, actors = checkpoint_registries(export, scopes)
+    objects = {i: _components(registries[i]) for i in scopes}
+    mask = _mask({k for group in objects.values() for k in group})
+    pending = defaultdict(list)
+    path = export / "checkpoint_fields.parquet"
+    for i, row in iter_selected(path, CP_FIELDS, mask, probe_columns=("group_path", "object_net_guid")):
+        k = row["checkpoint_index"]
+        if row["group_path"] in COMPONENTS or row["object_net_guid"] in objects[k]:
+            pending[k].append((i, row))
+    for k in sorted(scopes):
+        declared = schema[k].members if k in schema else {}
+        decoder = Decoder(manifest["replay_build"], declared, registries[k], actors[k], k)
+        yield history.compare(k, actors[k], (decoder.observe(i, row) for i, row in pending[k]))

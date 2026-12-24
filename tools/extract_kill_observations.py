@@ -235,6 +235,11 @@ def validate_direct(row, handle, raw, width):
 
 
 def extract_table(export, table, declared, refs):
+    return extract_rows(selected(export / f"{table}.parquet"), table, declared, refs)
+
+
+def extract_rows(rows, table, declared, refs):
+    """Validate ordered physical rows, including the children before each parent."""
     observations = []
     pending = []
     counts = {
@@ -245,7 +250,7 @@ def extract_table(export, table, declared, refs):
         "unresolved_actor_refs": 0,
         "unresolved_guid_refs": 0,
     }
-    for ordinal, row in selected(export / f"{table}.parquet"):
+    for ordinal, row in rows:
         if row["field_name"] == "KillData" and row["compatible_checksum"] == PARENT[1]:
             scope = row.get("checkpoint_index")
             scope_decl = declared.get(scope)

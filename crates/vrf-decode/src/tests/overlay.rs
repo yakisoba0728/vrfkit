@@ -770,12 +770,13 @@ fn the_error_report_names_the_cause_of_each_failure() {
         UnsignedOverflow,
         NonFiniteComponent,
         InvalidQuantizationScale,
+        UnsupportedStationaryMovement,
         InvalidFNameNumber,
         UnsupportedTextHistory,
         ByteArrayLengthCapExceeded,
         FTextTree,
     );
-    static ENTRIES: [OverlayEntry; 16] = [
+    static ENTRIES: [OverlayEntry; 17] = [
         entry("BadTextBool", FieldType::FTextTree),
         entry("BadUtf8", FieldType::FString),
         entry("ByteArrayOverCap", FieldType::ByteArray { max_bytes: 1 }),
@@ -791,6 +792,12 @@ fn the_error_report_names_the_cause_of_each_failure() {
         entry("OverlongPrefix", FieldType::FString),
         entry("RunawayIntPacked", FieldType::ObjectNetGuid),
         entry("ShortInt", FieldType::Int32),
+        entry(
+            "StationaryWithPhysics",
+            FieldType::StationaryRepMovement {
+                location: VectorQuantization::RoundWholeNumber,
+            },
+        ),
         entry("U64PastI64", FieldType::UInt64),
         entry("UnseenTextHistory", FieldType::FTextTree),
         entry(
@@ -880,6 +887,13 @@ fn the_error_report_names_the_cause_of_each_failure() {
             "ZeroQuantizeScale",
             bytes(&[0x00]),
             "InvalidQuantizationScale",
+            "Rejected",
+        ),
+        // A physics flag is already outside the measured subset.
+        (
+            "StationaryWithPhysics",
+            bytes(&[0x02]),
+            "UnsupportedStationaryMovement",
             "Rejected",
         ),
         // A valid empty tree: no string-table key to return.
@@ -1142,8 +1156,21 @@ fn a_declared_entry_outranks_the_engine_and_checksum_fallbacks() {
     }
 }
 
+const NET_TOSS: &str = "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C";
+const IRIS_SMOKE: &str =
+    "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C";
+const CASHEW_MORTAR: &str = "/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_AirStrikeMortar.GameObject_Cashew_E_AirStrikeMortar_C";
+const GUMSHOE_CAGE: &str =
+    "/Game/Characters/Gumshoe/S0/Ability_4/Zone_Gumshoe_4_Cage.Zone_Gumshoe_4_Cage_C";
+const STATIONARY: [&str; 3] = [IRIS_SMOKE, CASHEW_MORTAR, GUMSHOE_CAGE];
+const PAPRIKA_PROXY: &str = "/Game/Characters/Paprika/S0/Ability_X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C";
+const PAPRIKA_PULL: &str = "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C";
+const PAPRIKA_FLASH: &str = "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C";
+
 /// Every group the overlay assigns a `RepMovement` type (table or scoped), by
-/// the location level `tools/check_rep_movement_levels.py` measures for it.
+/// the level measured with `tools/check_rep_movement_levels.py`. Paprika uses
+/// `tools/check_paprika_movement.py`. When both widths consume a NetToss throw,
+/// `tools/check_spawn_rotations.py` resolves the width against its spawn.
 const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
     (
         VectorQuantization::RoundTwoDecimals,
@@ -1174,7 +1201,11 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
             "/Game/Characters/Breach/S0/Ability_Q/Projectile_Breach_Q_ThroughWalls_Flash.Projectile_Breach_Q_ThroughWalls_Flash_C",
             "/Game/Characters/Cable/S0/Ability_4/Projectile_Cable_4_NetToss.Projectile_Cable_4_NetToss_C",
             "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss.Projectile_NetToss_C",
+            NET_TOSS,
             "/Game/Characters/Cable/S0/Ability_E/Projectile_CableJam_InAir.Projectile_CableJam_InAir_C",
+            CASHEW_MORTAR,
+            GUMSHOE_CAGE,
+            IRIS_SMOKE,
             "/Game/Characters/Cashew/S0/Ability_Q/Projectile_Cashew_Q_ShellShockGrenade.Projectile_Cashew_Q_ShellShockGrenade_C",
             "/Game/Characters/Cashew/S0/Ability_Q/Projectile_Cashew_Q_ShellShockGrenade_Bounce.Projectile_Cashew_Q_ShellShockGrenade_Bounce_C",
             "/Game/Characters/Cashew/S0/Ability_X/GameObject_Cashew_X_SegmentManager.GameObject_Cashew_X_SegmentManager_C",
@@ -1215,7 +1246,10 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
             "/Game/Characters/Pandemic/S0/Ability_E/Projectile_Pandemic_E_SmokeScreen_NoCollision.Projectile_Pandemic_E_SmokeScreen_NoCollision_C",
             "/Game/Characters/Pandemic/S0/Ability_Q/Projectile_Pandemic_Q_AcidGrenade.Projectile_Pandemic_Q_AcidGrenade_C",
             "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull.Projectile_Paprika_E_RedirectPull_C",
+            PAPRIKA_PULL,
             "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash.Projectile_Paprika_Q_RedirectFlash_C",
+            PAPRIKA_FLASH,
+            PAPRIKA_PROXY,
             "/Game/Characters/Paprika/S0/Ability_X/Projectile_Paprika_X_FullBendPop.Projectile_Paprika_X_FullBendPop_C",
             "/Game/Characters/Phoenix/S0/Ability_4/Production/Projectile_Phoenix_4_Molotov_Production.Projectile_Phoenix_4_Molotov_Production_C",
             "/Game/Characters/Phoenix/S0/Ability_E/Production/Projectile_Phoenix_E_FlareCurve_Synced.Projectile_Phoenix_E_FlareCurve_Synced_C",
@@ -1252,7 +1286,7 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
 /// and no unlisted group gets one: the level is not on the wire, so Unreal's
 /// default (`RoundWholeNumber`) is a prior, not a measurement. The table and the
 /// scoped types are held to the list by group, checksum propagation by admitting
-/// no `RepMovement`. Short rotators and two-decimal locations go together (pawns).
+/// no `RepMovement`. The force proxy sends short components with whole units.
 #[test]
 fn every_rep_movement_entry_carries_its_measured_location_level() {
     let table = OVERLAY_TABLE.iter().map(|e| (e.group_path, e.field_type));
@@ -1261,18 +1295,28 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
         .map(|&(_, group, _, field_type)| (group, field_type));
     let mut declared: BTreeMap<&str, VectorQuantization> = BTreeMap::new();
     let mut short = BTreeSet::new();
+    let mut stationary = BTreeSet::new();
     for (group, field_type) in table.chain(scoped) {
-        if let FieldType::RepMovement { rotation, location } = field_type {
-            let previous = declared.insert(group, location);
-            assert!(
-                previous.is_none() || previous == Some(location),
-                "{group}: RepMovement declared at two location levels"
-            );
-            if rotation == RotatorQuantization::ShortComponents {
-                short.insert(group);
+        let location = match field_type {
+            FieldType::RepMovement { rotation, location } => {
+                if rotation == RotatorQuantization::ShortComponents {
+                    short.insert(group);
+                }
+                location
             }
-        }
+            FieldType::StationaryRepMovement { location } => {
+                stationary.insert(group);
+                location
+            }
+            _ => continue,
+        };
+        let previous = declared.insert(group, location);
+        assert!(
+            previous.is_none() || previous == Some(location),
+            "{group}: RepMovement declared at two location levels"
+        );
     }
+    assert_eq!(stationary, BTreeSet::from(STATIONARY));
     let mut measured = BTreeMap::new();
     for (level, groups) in REP_MOVEMENT_LOCATION_EVIDENCE {
         for &group in groups {
@@ -1280,14 +1324,15 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
             assert!(!twice, "{group}: the evidence list names it twice");
         }
     }
-    let two_decimals: BTreeSet<&str> = measured
+    let expected_short: BTreeSet<&str> = measured
         .iter()
         .filter(|&(_, &level)| level == VectorQuantization::RoundTwoDecimals)
         .map(|(&group, _)| group)
+        .chain([PAPRIKA_PROXY])
         .collect();
     assert_eq!(
-        short, two_decimals,
-        "short rotators and two decimals differ"
+        short, expected_short,
+        "short rotators differ from the measured pawns and force proxy"
     );
     for (group, level) in &declared {
         assert_eq!(
@@ -1303,13 +1348,98 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
         );
     }
     // The name rule the checksum map would apply is closed for this field
-    // (donors disagree), so the table is the only route to a RepMovement type.
+    // (donors disagree), leaving only the two per-class routes above.
     assert!(
-        CHECKSUM_TYPES
-            .iter()
-            .all(|(_, t)| !matches!(t, FieldType::RepMovement { .. })),
+        CHECKSUM_TYPES.iter().all(|(_, t)| !matches!(
+            t,
+            FieldType::RepMovement { .. } | FieldType::StationaryRepMovement { .. }
+        )),
         "a checksum-propagated RepMovement type would bypass the per-class evidence"
     );
+}
+
+#[test]
+fn scoped_rep_movement_needs_the_exact_class_field_and_checksum() {
+    let field = "ReplicatedMovement";
+    let checksum = Some(2_749_104_612);
+    for (group, rotation) in [
+        (NET_TOSS, RotatorQuantization::ByteComponents),
+        (PAPRIKA_PULL, RotatorQuantization::ByteComponents),
+        (PAPRIKA_FLASH, RotatorQuantization::ByteComponents),
+        (PAPRIKA_PROXY, RotatorQuantization::ShortComponents),
+    ] {
+        assert_eq!(
+            resolve(group, field, checksum),
+            Some(FieldType::RepMovement {
+                rotation,
+                location: VectorQuantization::RoundWholeNumber,
+            }),
+            "{group}"
+        );
+        assert_eq!(resolve(group, field, None), None);
+        assert_eq!(resolve(group, field, Some(2_749_104_613)), None);
+        assert_eq!(resolve(group, "OtherMovement", checksum), None);
+        assert_eq!(resolve(&format!("{group}Other"), field, checksum), None);
+    }
+}
+
+#[test]
+fn stationary_rep_movement_accepts_only_absent_rotation_on_the_three_scoped_groups() {
+    let name = "ReplicatedMovement";
+    let checksum = Some(2_749_104_612);
+    let mut head = vec![false; 4];
+    head.serialized_int(64 + 12, 128);
+    for x in [-530_i64, 1538, 370] {
+        head.bits(x as u64, 12);
+    }
+    let mut bits = head.clone();
+    bits.repeat(false, 3)
+        .serialized_int(65, 128)
+        .repeat(false, 3);
+    let (raw, n) = bits.finish();
+    let expected = concat!(
+        r#"{"linear_velocity":{"x":0,"y":0,"z":0},"angular_velocity":null,"#,
+        r#""location":{"x":-530,"y":1538,"z":370},"rotation":{"pitch":0,"yaw":0,"roll":0},"#,
+        r#""simulated_physics_sleep":false,"rep_physics":false,"#,
+        r#""server_frame":null,"server_physics_handle":null}"#
+    );
+    for group in STATIONARY {
+        assert_eq!(
+            resolve(group, name, checksum),
+            Some(FieldType::StationaryRepMovement {
+                location: VectorQuantization::RoundWholeNumber
+            })
+        );
+        let apply =
+            |raw: &[u8], n| run(&TABLE, group, Some(name), Some(10), checksum, Some(raw), n);
+        let (result, stats) = apply(&raw, n);
+        assert_eq!((stats.decoded_ok, stats.decoded_err), (1, 0), "{group}");
+        assert_eq!(result.unwrap().value_str.as_deref(), Some(expected));
+        assert_eq!(resolve(group, name, None), None);
+        assert_eq!(resolve(group, name, Some(2_749_104_613)), None);
+        assert_eq!(resolve(group, "OtherMovement", checksum), None);
+        assert_eq!(resolve(&format!("{group}Other"), name, checksum), None);
+        // A present component with value zero is still a width choice.
+        for axis in 0..3 {
+            for width in [8, 16] {
+                let mut present = head.clone();
+                present
+                    .repeat(false, axis)
+                    .bit(true)
+                    .bits(0, width)
+                    .repeat(false, 2 - axis);
+                present.serialized_int(65, 128).repeat(false, 3);
+                let (raw, n) = present.finish();
+                let (result, stats) = apply(&raw, n);
+                assert_eq!((stats.decoded_ok, stats.decoded_err), (0, 1));
+                assert_eq!(result.unwrap().value_str, None);
+                assert_eq!(
+                    stats.error_report.top_n(1)[0].error_kind,
+                    crate::DecodeErrorKind::Rejected
+                );
+            }
+        }
+    }
 }
 
 /// The map is only useful if it holds something; a silently empty generated

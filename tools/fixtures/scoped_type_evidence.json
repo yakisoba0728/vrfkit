@@ -394,6 +394,15 @@
       "evidence": "Declared handle 54 bAIControlled Bool for Pawn_Clay_E_Boomba_C. audit-main raw audit of all 1,018 unique corpus exports (11.06-13.06); tools/validate_type_evidence.py consumed every observed payload exactly under this type: 2,296 rows (2,296 main, 0 checkpoint), exactly 1 bit; true on every row (2,296); the Boom Bot is AI-driven."
     },
     {
+      "group": "/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_AirStrikeMortar.GameObject_Cashew_E_AirStrikeMortar_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementStationary",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11"],
+      "evidence": "Across the 1,073-replay corpus, 1,911 main rows on 5 builds. A separate integer reader and both rotator widths agree on every field. Four clear flags, a scaled integer position, three absent rotation components, scaled one-bit zero velocities and no residue. tools/check_rep_movement_levels.py measures whole units on 1,911 actor spawn joins. The stationary reader refuses a present angle, even an encoded zero. No rotation width or velocity level is inferred."
+    },
+    {
       "group": "/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C",
       "field": "ReplicatedMovement",
       "checksum": 2749104612,
@@ -1246,6 +1255,24 @@
       "evidence": "tools/check_rep_movement_levels.py over a 123-replay sample: 307 spawn joins on 15 builds, ratio p1-p99 99.9983-100.0021, every join within 0.0504 of its spawn at /100; ShortComponents consumes all 307 rows, ByteComponents fails 167."
     },
     {
+      "group": "/Game/Characters/Gumshoe/S0/Ability_4/Zone_Gumshoe_4_Cage.Zone_Gumshoe_4_Cage_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementStationary",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-11.06", "++Ares-Core+release-11.07", "++Ares-Core+release-11.10", "++Ares-Core+release-11.11", "++Ares-Core+release-12.02", "++Ares-Core+release-12.06", "++Ares-Core+release-12.08"],
+      "evidence": "Across the 1,073-replay corpus, 146 main rows on 7 builds. A separate integer reader and both rotator widths agree on every field. Four clear flags, a scaled integer position, three absent rotation components, scaled one-bit zero velocities and no residue. tools/check_rep_movement_levels.py measures whole units on 146 actor spawn joins. The stationary reader refuses a present angle, even an encoded zero. No rotation width or velocity level is inferred."
+    },
+    {
+      "group": "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementStationary",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-12.05", "++Ares-Core+release-12.06", "++Ares-Core+release-12.07", "++Ares-Core+release-12.08", "++Ares-Core+release-12.09", "++Ares-Core+release-13.01", "++Ares-Core+release-13.02", "++Ares-Core+release-13.04", "++Ares-Core+release-13.05", "++Ares-Core+release-13.06", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "Across the 1,073-replay corpus, 8,702 main rows on 13 builds. A separate integer reader and both rotator widths agree on every field. Four clear flags, a scaled integer position, three absent rotation components, scaled one-bit zero velocities and no residue. tools/check_rep_movement_levels.py measures whole units on 8,702 actor spawn joins. The stationary reader refuses a present angle, even an encoded zero. No rotation width or velocity level is inferred."
+    },
+    {
       "group": "/Game/Characters/Killjoy/S0/Ability_E/Pawn_Killjoy_E_Turret.Pawn_Killjoy_E_Turret_C",
       "field": "ReplicatedMovement",
       "checksum": 2749104612,
@@ -1343,6 +1370,15 @@
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-11.08", "++Ares-Core+release-12.01", "++Ares-Core+release-12.09"],
       "evidence": "tools/check_rep_movement_levels.py over a 123-replay sample: 69 spawn joins on 3 builds, ratio p1-p99 0.9998-1.0002, every join within 0.5000 of its spawn at /1, speed check 1.00 over 1,297 pairs; ByteComponents consumes all 1,366 rows, ShortComponents fails 884."
+    },
+    {
+      "group": "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementByte",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-11.08"],
+      "evidence": "tools/check_spawn_rotations.py on the one 11.08 replay with this class. Both widths consume all 32 main rows and give different angles on every row. On the first update in each of two actor-open packets, all three byte angles agree with the separately sent spawn rotations within both rounding errors. Short angles fail on both. Locations and velocities match the spawns at whole units. Neither /10 nor /100 matches either location. All 11 overhand NetToss spawns in this replay also agree at byte and whole units."
     },
     {
       "group": "/Game/Characters/Cable/S0/Ability_E/Projectile_CableJam_InAir.Projectile_CableJam_InAir_C",
@@ -1756,7 +1792,7 @@
       "type": "RepMovementByte",
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-13.09"],
-      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09, the only build with Hush): 181 rows: 13 spawn joins, ratio p1-p99 0.9999-1.0000, every join within 0.5000 of its spawn at /1, speed check 1.00 over 155 pairs; ByteComponents consumes all 181 rows, ShortComponents fails 112. The underhand Flashbulb and Displacement projectiles have no spawn join, so their level is unmeasured and they stay raw."
+      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09): 181 rows: 13 spawn joins, ratio p1-p99 0.9999-1.0000, every join within 0.5000 of its spawn at /1, speed check 1.00 over 155 pairs; ByteComponents consumes all 181 rows, ShortComponents fails 112."
     },
     {
       "group": "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash.Projectile_Paprika_Q_RedirectFlash_C",
@@ -1765,7 +1801,7 @@
       "type": "RepMovementByte",
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-13.09"],
-      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09, the only build with Hush): 47 rows: 2 spawn joins, ratio 1.0000, every join within 0.4000 of its spawn at /1, speed check 0.99 over 43 pairs; ByteComponents consumes all 47 rows, ShortComponents fails 25. The underhand Flashbulb and Displacement projectiles have no spawn join, so their level is unmeasured and they stay raw."
+      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09): 47 rows: 2 spawn joins, ratio 1.0000, every join within 0.4000 of its spawn at /1, speed check 0.99 over 43 pairs; ByteComponents consumes all 47 rows, ShortComponents fails 25."
     },
     {
       "group": "/Game/Characters/Paprika/S0/Ability_X/Projectile_Paprika_X_FullBendPop.Projectile_Paprika_X_FullBendPop_C",
@@ -1774,7 +1810,34 @@
       "type": "RepMovementByte",
       "location_quantization": "RoundWholeNumber",
       "observed_builds": ["++Ares-Core+release-13.09"],
-      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09, the only build with Hush): 270 rows: 3 spawn joins, ratio 1.0000, every join within 0.5000 of its spawn at /1, speed check 0.98 over 230 pairs; ByteComponents consumes all 270 rows, ShortComponents fails 20. The underhand Flashbulb and Displacement projectiles have no spawn join, so their level is unmeasured and they stay raw."
+      "evidence": "tools/check_rep_movement_levels.py on 1 replay (13.09): 270 rows: 3 spawn joins, ratio 1.0000, every join within 0.5000 of its spawn at /1, speed check 0.98 over 230 pairs; ByteComponents consumes all 270 rows, ShortComponents fails 20."
+    },
+    {
+      "group": "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementByte",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "tools/check_paprika_movement.py across 44 replays with relevant declarations. ByteComponents consumes all 372 main rows and ShortComponents fails on 222. At whole units 88 of 88 eligible detached launches aim within 5 cm of Selected Point. Of 91 final positions, 86 reach the same-actor indicator under the forward time and rounding bounds. Five do not fit. Neither /10 nor /100 fits any of the 88 launches or 91 impacts."
+    },
+    {
+      "group": "/Game/Characters/Paprika/S0/Ability_Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementByte",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "tools/check_paprika_movement.py across 44 replays with relevant declarations. ByteComponents consumes all 568 main rows and ShortComponents fails on 321. At whole units 153 of 153 eligible detached launches aim within 5 cm of Selected Point. All 157 final positions match the same-actor indicator to within 0.5 cm per component. Neither /10 nor /100 matches any launch or impact."
+    },
+    {
+      "group": "/Game/Characters/Paprika/S0/Ability_X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C",
+      "field": "ReplicatedMovement",
+      "checksum": 2749104612,
+      "type": "RepMovementShort",
+      "location_quantization": "RoundWholeNumber",
+      "observed_builds": ["++Ares-Core+release-13.09", "++Ares-Core+release-13.10", "++Ares-Core+release-13.11", "++Ares-Core+release-china-13.11"],
+      "evidence": "tools/check_paprika_movement.py across 44 replays with relevant declarations. ShortComponents consumes 13,652 main and 132 checkpoint rows. ByteComponents fails on 13,613 main and 129 checkpoint rows. All 31 same-time newly spawned ground pickups referencing the proxy through AttachParent match the proxy position at whole units. Exclude 27 older pickups. A separate checkpoint actor-open and first-update comparison matches all 35 non-origin joins. Neither /10 nor /100 matches any of the 66 joins."
     },
     {
       "group": "/Game/Characters/Paprika/S0/Ability_E/Projectile_Paprika_E_RedirectPull.Projectile_Paprika_E_RedirectPull_C",

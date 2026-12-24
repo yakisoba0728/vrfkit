@@ -1,0 +1,214 @@
+"""Corroborate blind entries with independent continuous effect commands.
+
+Managers have different NetGUIDs. Match their common actor, the complete
+effect ID, the exact asset and packet order. Clock differences, including
+an omitted play clock, are observations and never decide a tie.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+import math
+import struct
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from blind_assets import EFFECTS
+from blind_manager import UNOBSERVED
+from blind_populations import COLUMNS, _window
+from combat_reports import _typed
+import continuous_effects as fx
+from wire_bits import WireError, iter_selected, packed_guid, text
+
+LOCATION = "FXC.FinalLocation"
+CONTAINER = fx.PLAY + ".EffectContainer"
+IDS = (fx.PLAY + ".EffectID", fx.STOP + ".EffectID")
+TYPES = {
+    "EffectContainer": "value_i64", "WaitOnReplicationActor": "value_i64", "VectorValues": "value_str",
+    "249": "value_str", "Translation": "value_str", "Scale3D": "value_str", "EffectID": "value_i64",
+    "SourceID": "value_str", "bLocalEffect": "value_bool", "bTransient": "value_bool",
+    "ClientControllerThatTriggered": "value_i64", "StartMovementTime": "value_f64",
+    "AllianceFilter": "value_i64", "StopMovementTime": "value_f64",
+}
+
+
+def _selector(names, checksum, numbers, encode):
+    labels = pa.array(names)
+    typed = pa.array(sorted(numbers), pa.int64())
+    raw = pa.array([encode(n) for n in numbers], pa.binary())
+
+    def matches(batch):
+        field = pc.or_kleene(pc.is_in(text(batch, "field_name"), labels),
+                             pc.equal(batch.column("compatible_checksum"), checksum))
+        value = pc.or_kleene(pc.is_in(batch.column("value_i64"), typed), pc.is_in(batch.column("raw_bits"), raw))
+        return pc.and_kleene(field, value)
+
+    return matches
+
+
+def selected(export, roster, entries):
+    """Seek by either representation, then recover the complete contiguous calls."""
+    ids = {e["values"]["EffectID"] for e in entries if e["checkpoint_index"] is None}
+    assets = {n for n, (name, _) in roster.registry.items() if name in EFFECTS}
+    if not ids and not assets:
+        return
+    asset = _selector([CONTAINER], fx.BEFORE[0][1], assets, packed_guid)
+    effect = _selector(IDS, fx.ID[0][1], ids, lambda n: struct.pack("<q", n))
+
+    def mask(batch):
+        return pc.or_kleene(asset(batch), effect(batch))
+
+    yield from _packets(export, mask, lambda rows: fx.grouped(rows, roster.build))
+
+
+def _packets(export, mask, split):
+    """Resolve selector hits to whole RPC windows without reading unrelated packets."""
+    path = export / "fields.parquet"
+    columns = ["field_name", "compatible_checksum", "value_i64", "raw_bits", "packet_id"]
+    markers = {i: r["packet_id"] for i, r in iter_selected(path, columns, mask)}
+    if not markers:
+        return
+    packets = pa.array(sorted(set(markers.values())), pa.uint32())
+
+    def packet(batch):
+        return pc.is_in(batch.column("packet_id"), packets)
+
+    rows = iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])
+    for group in split(rows):
+        found = [i for i, _ in group if i in markers]
+        if found:
+            for i in found:
+                del markers[i]
+            yield group
+    if markers:
+        raise WireError("blind_effect_boundary")
+
+
+def _decode(decoder, rows):
+    if decoder.build in UNOBSERVED:
+        raise WireError("blind_effect_build")
+    for _, row in rows:
+        key = (row["field_name"] or "").partition(".")[2]
+        if key not in TYPES:
+            raise WireError("blind_effect_parameter")
+        _typed(row, TYPES[key])
+    event = decoder.decode(rows)
+    clock = event["movement_time"]
+    if clock is None:
+        if event["function"] == fx.STOP:
+            raise WireError("blind_effect_clock")
+    elif not (event["function"] == fx.STOP and clock == -1.):
+        if (clock*128) % 1 or not 0 <= clock*128 <= 0xFFFFFFFF:
+            raise WireError("blind_effect_clock")
+    if event["local"] or event["transient"]:
+        raise WireError("blind_effect_flags")
+    if event["function"] == fx.PLAY:
+        rule = EFFECTS.get(event["container_path"])
+        if not rule or event["container_package"] != rule.effect[1]:
+            raise WireError("blind_effect_asset")
+        controller = event["controller_net_guid"]
+        transform = event["transform"]
+        if (event["wait_on_actor_net_guid"] != 0 or event["alliance_filter"] != 3
+                or controller is not None and (not controller or controller & 1)
+                or transform["249"] != (0., 0., 0.) or transform["Translation"] != (0., 0., 0.)
+                or transform["Scale3D"] != (1., 1., 1.) or event["vectors"].keys() != {LOCATION}):
+            raise WireError("blind_effect_values")
+    return event
+
+
+def _numbers(rows):
+    # A broken duplicate must still participate in ambiguity checks, even
+    # when its raw and typed columns point at two different entries.
+    numbers = set()
+    for _, row in rows:
+        if row["field_name"] in IDS or row["compatible_checksum"] == fx.ID[0][1]:
+            numbers.add(row["value_i64"])
+            raw = row["raw_bits"]
+            if raw is not None and len(raw) == 8:
+                numbers.add(int.from_bytes(raw, "little", signed=True))
+    return numbers
+
+
+def _match(commands, entry, when, ordinal):
+    if not when or len(commands) != 1:
+        return None
+    record, = commands
+    event = record["event"]
+    if (not event or record["entry_candidates"] != [entry["entry_index"]]
+            or record["time_ms"] != when["time_ms"] or record["packet_id"] >= when["packet_id"]
+            or record["last_row_ordinal"] >= ordinal or record["channel_index"] != entry["channel_index"]
+            or event["target_net_guid"] != entry["actor_net_guid"]):
+        return None
+    values = entry["values"]
+    for param, (key, _) in zip(("effect_id", "source_id", "local", "transient"), fx.ID, strict=True):
+        if event[param] != values[key]:
+            return None
+    return record
+
+
+class Effects:
+    def __init__(self, roster, entries, groups):
+        decoder = fx.Decoder(roster.build, roster.declared, roster.registry, roster.actors)
+        by_id = defaultdict(list)
+        for entry in entries:
+            if entry["checkpoint_index"] is None:
+                by_id[entry["values"]["EffectID"]].append(entry["entry_index"])
+        self.calls = []
+        self.by_entry = defaultdict(list)
+        for rows in groups:
+            first = rows[0][1]
+            indices = sorted(idx for n in _numbers(rows) for idx in by_id.get(n, ()))
+            record = dict(first_row_ordinal=rows[0][0], last_row_ordinal=rows[-1][0], entry_candidates=indices,
+                          windows=[_window(*pair) for pair in rows], event=None,
+                          **{k: first[k] for k in fx.COORDINATES})
+            try:
+                record["event"] = _decode(decoder, rows)
+                record["status"] = "decoded"
+                for window, (_, r) in zip(record["windows"], rows, strict=True):
+                    window["raw_bits_hex"] = r["raw_bits"].hex()
+            except WireError as exc:
+                record["status"] = str(exc)
+            self.calls.append(record)
+            # Even a rejected rival is evidence against uniqueness. A
+            # damaged function name can still leave an intact RPC slot.
+            functions = {(first["field_name"] or "").partition(".")[0]}
+            if first["group_path"] == fx.CNC:
+                functions.update(fn for fn in (fx.PLAY, fx.STOP) if first["handle"] in fx.ROUTES[fn][0])
+            for index in indices:
+                for fn in functions:
+                    self.by_entry[index, fn].append(record)
+
+    @classmethod
+    def read(cls, export, roster, entries):
+        return cls(roster, entries, selected(export, roster, entries))
+
+    def connect(self, entry, rule):
+        index, values = entry["entry_index"], entry["values"]
+        plays, stops = (self.by_entry[index, fn] for fn in (fx.PLAY, fx.STOP))
+        nominal = math.ceil(values["InitialDuration"] * 128)
+        link = dict(play_candidates=[p["first_row_ordinal"] for p in plays],
+                    stop_candidates=[s["first_row_ordinal"] for s in stops],
+                    play_row=None, stop_row=None, location=None, start_tick=None, start_difference=None,
+                    stop_time=None, stop_tick=None, nominal_ticks=nominal, stop_difference=None)
+        if rule is None or entry["checkpoint_index"] is not None or entry["invalidated_at"] is not None:
+            return link
+        play = _match(plays, entry, entry, entry["first_parent_ordinal"])
+        if not play or play["event"]["container_path"] != rule.effect[0]:
+            return link
+        event = play["event"]
+        link.update(play_row=play["first_row_ordinal"], location=event["vectors"][LOCATION])
+        start = int(values["StartNetMovementTime"] * 128)
+        if event["movement_time"] is not None:
+            tick = int(event["movement_time"] * 128)
+            link.update(start_tick=tick, start_difference=tick-start)
+        end = entry["end"]
+        stop = _match(stops, entry, end, end and end["parent_row_ordinal"])
+        if (stop and stop["event"]["manager_net_guid"] == event["manager_net_guid"]
+                and stop["first_row_ordinal"] > entry["first_parent_ordinal"]
+                and stop["packet_id"] > entry["packet_id"] and stop["time_ms"] > entry["time_ms"]):
+            clock = stop["event"]["movement_time"]
+            link.update(stop_row=stop["first_row_ordinal"], stop_time=clock)
+            if clock != -1.:
+                tick = int(clock * 128)
+                link.update(stop_tick=tick, stop_difference=tick-start-nominal)
+        return link

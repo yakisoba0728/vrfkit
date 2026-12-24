@@ -4,6 +4,13 @@ The item schema of the `PatchVolume` windows, and a separate tool that decodes
 them; Parquet output is unchanged. Figures are from the 1,018 exports of the
 common audit (builds 11.06 to 13.06, checkpoints on).
 
+For the 1,073-replay extension see
+[Patch components, fragment changes and observed effects](PATCH_GEOMETRY.md).
+The extension reads the bare prefix and follows same-delta replacements,
+reproduces the per-point mean in f32 and compares direct causers with
+the polygons and player position. The measurements below describe the
+original audit.
+
 ```bash
 python tools/extract_ground_volumes.py --export-dir <export-directory> --out-dir <new-output-directory>
 ```
@@ -31,7 +38,7 @@ note, both shown by the declared checksums ([Types](#types)): `253` is the
 engine's name index for the member `ID`, and `X`/`Y` are the members of
 `GridPos`, not of the cell itself.
 
-On the whole corpus:
+The original comparison covered these rows.
 
 | Population | Count |
 |---|---:|
@@ -265,7 +272,7 @@ zeros included. These are names, not measured behaviour.
 from the grammar above (no replay bytes), and each test is named for the
 property it breaks when the tool is mutated.
 
-## What is not established
+## Limits of the original cell reader
 
 - What the `Status` states do in play -- only their 13.06 names are known
   ([Names](#names)) -- and the meaning of `bIsActive` (true on 994 of 340,994

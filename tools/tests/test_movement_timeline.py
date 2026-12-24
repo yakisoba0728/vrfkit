@@ -1,0 +1,137 @@
+"""Movement clocks repeat, packet gates and field declarations are independent."""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+import support  # Puts tools/ on sys.path.
+import movement_input_fixtures as f
+import movement_pipe_fixtures as pipe
+import movement_timeline as mt
+from wire_bits import WireError
+
+
+class MovementTimelineTests(unittest.TestCase):
+    def field(self, r, build=f.BUILD):
+        return mt.field(r, build, {f.BODY: {r["handle"]: (r["field_name"], r["compatible_checksum"])}}, f.roster())
+
+    def test_build_slot_changes_and_raw_values(self):
+        for prefix, m, h in (("11.06", 27, 51), ("11.11", 27, 51), ("12.00", 27, 53), ("12.03", 27, 53),
+                             ("12.04", 30, 58), ("13.11", 30, 58), ("china-13.11", 30, 58)):
+            build = "++Ares-Core+release-" + prefix
+            for v in (0, 1, 3, 5):
+                self.assertEqual(self.field(f.write(mt.MODE, v) | {"handle": m}, build), v)
+            self.assertIs(self.field(f.write() | {"handle": h}, build), True)
+        self.assertIs(self.field(f.write() | {"raw_bits": b"\0", "value_bool": None}), False)
+        self.assertEqual(self.field(f.write(mt.MODE), mt.PREFIX + "12.11"), 3)
+        for build in (mt.PREFIX + "12.11", "other"):
+            with self.assertRaisesRegex(WireError, "scope"):
+                self.field(f.write(), build)
+
+    def test_declared_slot_actor_and_one_bit_padding(self):
+        for change in ({"field_name": "other"}, {"channel_index": 11}, {"actor_net_guid": 201}, {"packet_id": 0},
+                       {"time_ms": 1}, {"group_path": f.PAWN}, {"object_net_guid": 0}, {"handle": 51},
+                       {"compatible_checksum": 1}, {"bit_count": 8}, {"raw_bits": b"\x81"}, {"raw_bits": None},
+                       {"raw_bits": b"\1\0"}, {"value_bool": False}, {"value_i64": 1}, {"value_str": ""}):
+            with self.subTest(change=change), self.assertRaises(WireError):
+                self.field(f.write() | change)
+        for change in ({"value_i64": 1}, {"handle": 27}, {"bit_count": 2}, {"compatible_checksum": 0},
+                       {"raw_bits": b"\x06", "value_i64": 6}):
+            with self.assertRaises(WireError):
+                self.field(f.write(mt.MODE) | change)
+        with self.assertRaisesRegex(WireError, "declaration"):
+            mt.field(f.write(), f.BUILD, {f.BODY: {58: (mt.HELD, 1)}}, f.roster())
+        known = {k: {58: (mt.HELD, 1111509696)} for k in (f.BODY, f.PAWN)}
+        for change in ({"group_path": f.PAWN}, {"handle": 51}, {"compatible_checksum": 1},
+                       {"raw_bits": b"\x81", "value_bool": None}):
+            with self.assertRaises(WireError):
+                mt.field(f.write() | change, f.BUILD, known, f.roster())
+
+    def test_track_identity_same_packet_and_neighbors(self):
+        t = f.tracks()
+        seen = t.bracket(f.write(), True)
+        self.assertEqual(seen["comparison"], "edge")
+        self.assertEqual(seen["previous"]["movement_row_ordinal"], 0)
+        self.assertEqual(seen["next"]["movement_row_ordinal"], 2)
+        self.assertFalse(seen["previous"]["held_bit"])
+        self.assertTrue(seen["next"]["held_bit"])
+        self.assertEqual(t.bracket(f.write(mt.MODE), 3)["comparison"], "edge")
+        self.assertEqual(t.bracket(f.write(mt.MODE), 1)["comparison"], "disagrees")
+        self.assertEqual(t.bracket(f.write(), False)["comparison"], "disagrees")
+        for change, result in (({"packet_id": 7}, "unbracketed"), ({"packet_id": 11}, "same_packet"),
+                               ({"packet_id": 12}, "gap"), ({"actor_net_guid": 999}, "unbracketed"),
+                               ({"actor_net_guid": 202}, "already_set"), ({"time_ms": 70}, "gap"),
+                               ({"time_ms": 86}, "gap"), ({"time_ms": 85}, "edge")):
+            self.assertEqual(t.bracket(f.write() | change, change.get("actor_net_guid") != 202)["comparison"], result)
+        for end, status in ((96, "edge"), (97, "gap")):
+            track = f.tracks(time_ms=[71, 75, end, 86, 1400])
+            self.assertEqual(track.bracket(f.write(), True)["comparison"], status)
+        missed = f.tracks(timestamp=[38, 39, 40, 40, 40])
+        self.assertEqual(missed.bracket(f.write(), True)["comparison"], "gap")
+
+    def test_marker_even_when_zero_motion_or_no_neighbor(self):
+        a, b = list(f.tracks().markers())
+        self.assertEqual((a[0], b[0]), (200, 202))
+        self.assertEqual(a[1]["displacement_cm"], 5.)
+        self.assertEqual(b[1]["displacement_cm"], 0.)
+        self.assertEqual(a[1]["posture_step"], 20)
+        self.assertEqual(b[1]["posture_step"], 20)
+        self.assertEqual(a[1]["current"]["velocity_cm_s"], [1., 2., 3.])
+        self.assertEqual(a[1]["previous"]["position_cm"], [0., 0., 15.])
+        self.assertIsNone(a[1]["previous"]["optional_byte"])
+        t = f.tracks(marker=[1, 0, 0, 0, 1])
+        early, late = list(t.markers())
+        self.assertIsNone(early[1]["previous"])
+        self.assertIsNone(early[1]["displacement_cm"])
+        self.assertIsNone(late[1]["displacement_cm"])
+        self.assertIsNone(late[1]["posture_step"])
+
+    def test_effect_clock_requires_offset_and_local_time(self):
+        t = f.tracks()
+        for time, tick, offset in ((85, 39, 1), (85, 41, -1), (85 + 100, 40, 0), (85 - 100, 40, 0),
+                                   (85 - 500, 40 - 64, 64)):
+            value = t.align(200, time, tick, offset)
+            self.assertEqual(value["status"], "matched")
+            self.assertEqual(value["motion"]["current"]["movement_row_ordinal"], 2)
+        self.assertEqual(t.align(202, 85, 40, 0)["motion"]["current"]["movement_row_ordinal"], 3)
+        self.assertIsNone(t.align(200, 1400, 40, 0)["motion"]["current"]["variant1_flag"])
+        for a, time, tick in [(203, 80, 40), (200, 186, 40), (200, -16, 40), (202, 86, 41)]:
+            self.assertEqual(t.align(a, time, tick, 0), {"status": "absent", "motion": None})
+        dup = f.tracks(time_ms=[71, 75, 85, 86, 90])
+        self.assertEqual(dup.align(200, 80, 40, 0), {"status": "ambiguous", "motion": None})
+
+    def test_invalid_samples_are_visible_and_never_fill_a_gap(self):
+        for i in (0, 2):
+            t = f.tracks(valid=[j != i for j in range(5)])
+            self.assertEqual(t.bracket(f.write(), True)["comparison"], "invalid_sample")
+            self.assertIsNone(next(t.markers())[1]["displacement_cm"])
+        self.assertEqual(t.align(200, 85, 40, 0)["status"], "invalid_sample")
+        for change in ({"packet_id": [8, 9, 7, 11, 40]}, {"time_ms": [71, 75, 68, 86, 1490]}):
+            with self.assertRaisesRegex(WireError, "track_order"):
+                f.tracks(**change)
+
+    def test_read_null_option_and_absent_variant_from_arrow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            fields = dict(zip(pipe.NAMES, pipe.MOVE))
+            fields.update(rotation_yaw_multiplier=16, unused_byte=1, optional_byte=0, variant1_flag=None,
+                          movement_mode=None)
+            mini = pa.table({k: [fields[k]] for k in mt.TRACK})
+            pq.write_table(mini, path / "extra")
+            pipe.table(path)
+            result = mt.Timeline.read(path / "extra", path).sample(0, motion=True)
+            self.assertEqual(result["position_cm"], [1., -2., 3.])
+            self.assertEqual(result["optional_byte"], 0)
+            self.assertIsNone(result["variant1_flag"])
+            self.assertFalse(result["valid"])
+            pq.write_table(mini.slice(0, 0), path / "extra")
+            with self.assertRaisesRegex(WireError, "timeline_length"):
+                mt.Timeline.read(path / "extra", path)
+            pipe.table(path, moves=())
+            t = mt.Timeline.read(path / "extra", path)
+            self.assertEqual(list(t.markers()), [])
+            self.assertEqual(t.align(200, 80, 40, 0)["status"], "absent")

@@ -646,6 +646,16 @@ mod stats_tests {
     }
 }
 
+/// Readers always retain source context, including when they ask for wire
+/// values. The CLI allocates neither companion buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MovementCapture {
+    #[default]
+    Rows,
+    Provenance,
+    Wire,
+}
+
 /// The record buffers a sink fills for one packet, lent so their capacity
 /// survives it (docs/PERFORMANCE_NOTES.md#recordbuffers-are-lent-not-owned).
 /// [`ExportSink::new`] clears them, so a caller that never drains them does not
@@ -656,7 +666,8 @@ pub struct RecordBuffers {
     pub movement: Vec<MovementRecord>,
     /// Companion rows are collected only for consumers that request them.
     pub movement_provenance: Vec<MovementProvenance>,
-    pub capture_movement_provenance: bool,
+    pub movement_wire: Vec<vrf_movement::MovementWire>,
+    pub movement_capture: MovementCapture,
     pub actors: Vec<ActorRecord>,
     pub partials: Vec<PartialRecord>,
     pub checkpoint_blocks: Vec<CheckpointBlockRecord>,
@@ -720,6 +731,7 @@ impl<'a> ExportSink<'a> {
         records.fields.clear();
         records.movement.clear();
         records.movement_provenance.clear();
+        records.movement_wire.clear();
         records.actors.clear();
         records.partials.clear();
         records.checkpoint_blocks.clear();

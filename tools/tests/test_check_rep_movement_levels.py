@@ -17,6 +17,7 @@ TURRET = ("/Game/Characters/Killjoy/S0/Ability_E/Pawn_Killjoy_E_Turret."
           "Pawn_Killjoy_E_Turret_C")
 UNTYPED = "/Test/Projectile_Untyped.Projectile_Untyped_C"
 PAWN = "/Test/Pawn_Untyped.Pawn_Untyped_C"
+IRIS = "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C"
 ACTORS = pa.schema([("time_ms", pa.uint32()), ("channel_index", pa.uint32()),
                     ("actor_net_guid", pa.uint32()), ("class_path", pa.string()),
                     ("event", pa.string()), ("spawn_x", pa.float32()),
@@ -113,6 +114,28 @@ class LevelTests(TempDirTestCase):
                 self.assertEqual(table[PICKUP][9], counts, out)
                 self.assertEqual((code, table[PICKUP][11]),
                                  (1, "FAILED: ByteComponents does not consume every row"), out)
+
+    def test_stationary_is_stricter_than_both_widths_consuming_the_row(self):
+        spawn = (1500, -700, 200)
+        base = BitWriter().write(0, 4).write(64 + 12, 7)
+        for v in spawn:
+            base.write(v, 12)
+        def payload(angles):
+            bits = BitWriter().raw(*base.to_bytes())
+            for v, n in angles:
+                bits.write(v, n)
+            return bits.write(65, 7).write(0, 3).to_bytes()
+        valid = payload([(0, 3)])
+        ambiguous = payload([(1, 1), (16, 8), (1, 1), (60, 8), (0, 1)])
+        self.assertEqual(levels.declared_types()[IRIS], ("Stationary", "RoundWholeNumber"))
+        for raw, want in [(valid, 0), (ambiguous, 1), (movement(spawn), 1)]:
+            self.assertEqual(levels.decode(*raw)[2], "either")
+            code, _, out = self.run_tool([(100, 1, 10, IRIS, spawn)], [(100, 1, 10, IRIS, raw, "{}")])
+            self.assertEqual(code, want, out)
+            self.assertIn("stationary layout" if want else "typed, agrees", out)
+        code, _, out = self.run_tool([(100, 1, 10, IRIS, spawn)], [(100, 1, 10, IRIS, valid)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 of 1 rows have no typed value", out)
 
     def test_an_unscaled_row_does_not_vote(self):
         """Whole units at any level: joined, it would read SEEKER as whole."""

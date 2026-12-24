@@ -190,7 +190,10 @@ impl<'a> Pass<'a> {
         stats: &mut ExportStats,
     ) -> Result<(), CliError> {
         debug_assert!(self.block_scope.is_none());
-        debug_assert!(!self.buffers.capture_movement_provenance);
+        debug_assert_eq!(
+            self.buffers.movement_capture,
+            crate::sink::MovementCapture::Rows
+        );
         self.walk_inner(frames, stats, false, |_| Ok(()))
     }
 

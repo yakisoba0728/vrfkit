@@ -464,8 +464,8 @@ last-resort type lookup). Bucket the untyped rows by it:
 array children have null checksums though their member declaration is checked
 before decoding). Over 20 replays on 13.02 the split is 0.5% / 48.6% / 51.0% of
 10,062,142 untyped rows, and barely moves replay to replay. The middle bucket is
-a work list, not a bug list (`InputEventData`, a tagged union with no meaning
-source, is its largest member). Among RPCs: one whose parameters were resolved
+a work list. Its largest member, `InputEventData`, now has a separate
+[variant reader](INPUT_EVENTS.md). An RPC whose parameters were resolved
 gets a checksum per parameter and lands in the second bucket; one whose payload
 could not be split is emitted whole with no declared handle and lands in the
 third (`ClientPlayOneShotEffectAtLocation.249` is a parameter -- the hardcoded
@@ -824,14 +824,18 @@ Scoped types require the exact group, field name and compatible checksum. They
 never propagate to an unobserved class alias or globally by checksum, and they
 are not checksum donors. Besides the primitives, the fixture accepts
 `VectorDouble`, `FTextTree`, `EnumRemainingBits`, `RotationShort`,
-`VectorNetQuantize100`, `RepMovementByte` and `RepMovementShort`, each with an
+`VectorNetQuantize100`, `RepMovementByte`, `RepMovementShort` and
+`RepMovementStationary`, each with an
 independent decoder in `validate_type_evidence.py` (`test_generate_scoped_types.py`
 fails on a type name without one). A `RepMovement` entry must also state its
 `location_quantization` (`RoundWholeNumber`, `RoundOneDecimal` or
-`RoundTwoDecimals`), measured by the [spawn join](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level):
-exact consumption cannot see a wrong level, and the Rust test
-`every_rep_movement_entry_carries_its_measured_location_level` fails on a
-`RepMovement` type whose group it does not list.
+`RoundTwoDecimals`), measured by the
+[spawn join](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level)
+or [independent coordinates](DATA.md#seven-more-replicatedmovement-classes).
+Exact consumption cannot see a wrong level. The Rust test
+`every_rep_movement_entry_carries_its_measured_location_level` covers
+each declared group. The stationary form rejects every present angle
+and accepts only the measured packed zero velocity.
 
 ### Validation
 
@@ -850,12 +854,22 @@ exact consumption cannot see a wrong level, and the Rust test
 | `check_checksum_types.py` | Whether each overlay type hashes to the replay's own `compatible_checksum`: recomputes Unreal's checksum from the C++ type vrfkit decodes and sorts every typed identity into match / mismatch / untestable (enums, object references of an unknown class and members whose parent checksum is unknown are untestable, never a match), and checks every `checksum_table.rs` checksum under the names that carry it. Needs only manifests (`--export`, or `--corpus`). A mismatch kept on purpose is listed with reason and evidence in `tools/fixtures/checksum_types_expected.json` by exact shape; exit 1 on an unlisted mismatch or a listed item that applies but covers nothing (STALE), 2 on a malformed list. Method and limits: [CHECKSUM_TYPES.md](CHECKSUM_TYPES.md) |
 | `check_entry_survival.py` | Whether every name-keyed entry (`table.rs`, `scoped_types.rs`, `checksum_table.rs`, the measured array routes, component-remap targets, group aliases) is still declared build after build, from the manifests and checkpoint declaration tables of a directory of exports. Separates a field a group stopped declaring, a group that moved (naming the successor and whether its field is still typed) and a class nobody used, judging each absence by the chance it is sampling so a three-replay build never fails. `--region {global,china}` keeps regional lineages apart. Fails on an evidenced loss neither still typed nor listed with its reason in `tools/fixtures/entry_survival_expected.json`. Run it on every new build ([section 7](#checking-a-new-build-still-matches-every-entry)) |
 | `check_rep_movement_levels.py` | Each class's `ReplicatedMovement` location level from the first update joined to its spawn ([DATA.md](DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level)), a speed check and the rotator width that consumes each row. Exits 1 when a typed class measures another level, no clean level, an unconsumed row or a row with no typed value; 2 on no `ReplicatedMovement` row. A typed class absent from the input is only counted (`--require-all` fails on it) |
+| `check_paprika_movement.py` | Cross-checks the three Paprika classes whose first movement cannot be joined to their own spawn. Takes the same export roots. Use `anchor_1` for the final sample and `segment_1` for an indicator between the last two moving samples. `--checkpoints` includes snapshot proxy spawns. `--compare-typed` checks the exact whole-unit rendering. `--require-all` requires width and world-space evidence for every class. See [the movement evidence](DATA.md#seven-more-replicatedmovement-classes) |
+| `check_spawn_rotations.py` | Tests both movement encodings against independently sent spawn angles, position and velocity. Takes one or more export roots. Defaults to Cable underhand NetToss. Use `--group <full-class-path>` for another class or `--compare-typed` to check its rendering |
+| `check_unique_ids.py` | `--export-dir <checkpoint-export>` checks the measured Riot `UniqueId` form, PlayerState subject witnesses and distinct observer cases in both streams. Only counters are printed. Keep the source export private |
+| [`check_connection_status.py`](CONNECTIONS.md) | `--export-dir <checkpoint-export>` checks raw arrays, typed children, players and owner views against team and event records. It prints counts only. |
+| [Connection readers](CONNECTIONS.md#read-an-original-array) | `connection_windows.py` reads parent bits. `connection_children.py` checks expanded copies. `connection_scope.py` verifies identities and controllers. `connection_history.py` compares sparse writes to snapshots. `connection_events.py` compares roster changes and AFK flags to independent events. |
+| [Connection changes](CONNECTIONS.md#reconstruct-changes-without-checkpoints) | `extract_connection_changes.py --export-dir <export> --out-dir <changes>` writes `changes.ndjson`. `connection_votes.py` looks up the owner and slot histories. `connection_changes.py` retains conflicts and `connection_predictions.py` checks the predictions against separate snapshots. `connection_controllers.py` compares assignments with owner views in [`controllers.ndjson`](CONNECTIONS.md#compare-controller-assignments). |
 | `overlay_mirror.py` | Not a check: the Python mirror of the overlay shared by `check_checksum_types.py` and `check_entry_survival.py`. It parses `table.rs`, the generated `scoped_types.rs` and `checksum_table.rs` and the `overlay.rs` constants, refuses any table that does not parse whole, and follows `overlay::resolve_entry`'s order |
 | `check_metrics_baseline.py` | **Semantics**: rounds, score, K/D/A |
 | `compare_combat_report.py` | Metrics-input multiset |
 | `compare_rpc_params.py` | RPC parameters and records against the C# export, with its listed expected differences |
 | `compare_with_csharp.py` | Same-input C# comparison with matching count units and unique packet/character/movement-time joins. `--out` writes the report outside the export directory (omitting it writes `comparison_report.txt` inside, which makes a later `vrfkit export --out` refuse that directory). Unknown and ambiguous matches stay explicit; exit 0 is report coverage, not value equality ([scope](REFERENCE_COMPARISON.md)) |
 | `compare_movement_provenance.py` | Gates complete latest-update correspondence on actual initial-packet, actor/object/channel and wire update identities: unique groups, contiguous move counts, exact scalar and f32-bit parity; aggregates only ([MOVEMENT_COMPARISON.md](MOVEMENT_COMPARISON.md)) |
+| `movement_wire.py` | Checks the `movement_wire` Rust example against every main movement column and the final counters before publication ([movement inputs](MOVEMENT_INPUTS.md)) |
+| `extract_movement_inputs.py` | Add a [main movement companion](MOVEMENT_INPUTS.md), individual posture and mode witnesses, slide cues and flagged positions with the original replay and a trusted local `movement_wire` executable |
+| `movement_controls.py`, `movement_timeline.py` | Check controller declarations, direction intervals and actor lifetimes, then compare individual field writes between movement packets |
+| `movement_cues.py`, `movement_cue_routes.py` | Check one-shot and continuous effect containers, clock offsets and explicit recipient managers |
 | `check_effect_decoder.py` | Effect decoder (12 cases), run by `tools/tests/test_check_effect_decoder.py`; no command line of its own |
 | `check_ascii.py` | Rust source ASCII sweep |
 | `check_docs.py` | This document itself (below) |
@@ -938,6 +952,150 @@ python tools/generate_scoped_types.py --check
 magazine's outer NetGUID lie within 300 ms, tallied with zeros); it does not
 classify the RPC as a shot.
 
+### Reading preserved windows
+
+Start with a `vrfkit export` made with `--checkpoints` to use all of these
+readers. The action reader and plain hold reader also accept a main-only
+export. Give each command its own **new** output directory outside the
+export. The commands publish NDJSON and a receipt with input and output
+hashes. A rejected window stays available for inspection, and the command
+returns nonzero. Check the receipt even when the process succeeds. A replay
+can lack a stream or a particular kind of actor entirely.
+
+```bash
+python tools/extract_gameplay_effects.py --export-dir <export> --out-dir <effects>
+python tools/extract_cast_effects.py --export-dir <export> --out-dir <casts>
+python tools/extract_patch_effects.py --export-dir <export> --out-dir <patches>
+python tools/extract_patch_geometry.py --export-dir <export> --out-dir <geometry>
+python tools/extract_cellular_patches.py --export-dir <export> --out-dir <cellular>
+python tools/extract_levitation.py --export-dir <export> --out-dir <lift> [--with-effects]
+python tools/extract_input_actions.py --export-dir <export> --out-dir <actions>
+python tools/extract_item_sequences.py --export-dir <export> --out-dir <sequences>
+python tools/extract_slot_modifiers.py --export-dir <export> --out-dir <modifiers>
+python tools/extract_hold_interactions.py --export-dir <export> --out-dir <holds> [--with-effects]
+python tools/extract_recovered_rpcs.py --export-dir <export> --out-dir <calls>
+```
+
+| Reader | What to open |
+|---|---|
+| [Gameplay effects](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `windows.ndjson` contains changes and deletions from six routes. `histories.ndjson` follows replication IDs within a main-stream actor and component. `gameplay_effects.py` checks the item layout. `replication_schema.py` keeps checkpoint declarations and registries separate |
+| [Cast effects](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `contexts.ndjson` links effects to unique quantized cast locations with owner, inventory and round evidence. `casts.ndjson`, `state.ndjson`, `map_points.ndjson` and `map_windows.ndjson` retain the supporting observations. `effect_casts.py` handles ambiguity and ordering. `effect_links.py` records raw reference writes |
+| [Patch effects](PATCH_GEOMETRY.md) | `patches.ndjson` and `observations.ndjson` relate direct effect and damage causers to ground cells and preceding movement. `patch_effects.py` measures the geometry. Both source reports are included |
+| [Patch geometry](PATCH_GEOMETRY.md) | `prefix.ndjson` keeps component writes, `components.ndjson` compares counts and fitted grids and `fragments.ndjson` links replacement items and point distances to `ground/` records. `patch_components.py` reads the two prefix routes. `patch_profile.py` checks counts and timing. `patch_fragments.py` follows both item IDs. `patch_geometry.py` and `fragment_paths.py` compare vertices and paths across the component's full history |
+| [Cellular patches](CELLULAR_PATCHES.md) | `cellular_stream.py` selects calls. `cellular_grid.py` and `cellular_neighbors.py` produce `grids.ndjson`, including explicit invalid grids. `cellular_footsteps.py` and `cellular_activity.py` link `pulses.ndjson` and `footsteps.ndjson` to patch references, movement samples and gameplay-effect observations in `causers.ndjson` |
+| [Paprika levitation](LEVITATION.md) | `zones.ndjson` and `pickups.ndjson` link casts, character positions, forces and item transfers. `levitation.py` reads the two arrays. `levitation_tracks.py`, `levitation_force.py` and `levitation_items.py` check actor tracks, force lifetimes and reciprocal ownership. `--with-effects` adds the buff histories |
+| [Input actions](INPUT_EVENTS.md) | `actions.ndjson` keeps both parameter rows and the preceding player, character and slot evidence. `input_event.py` reads each variant. `input_releases.py` marks contiguous release batches and writes their ranges to `release_batches.ndjson` |
+| [Item sequences](INPUT_EVENTS.md#item-sequences) | `runs.ndjson` groups repeated tag-4 inputs per character. `input_item_runs.py` retains the next input, `input_equipment.py` finds the surrounding inventory writes and `input_item_evidence.py` compares both trailer values with inventory, round and death evidence |
+| [Slot modifiers](INPUT_EVENTS.md) | `modifiers.ndjson` contains target slots and observed compatibility values in both streams. `inventory_slots.py` also tracks sparse slot contents for the action and cast readers |
+| [Hold interactions](INPUT_EVENTS.md) | `users.ndjson` and `holds.ndjson` follow starts, clock changes and clears. `hold_interactions.py` checks user, target and progress values. `--with-effects` includes an effects report and same-tick buff observations |
+| [Recovered RPCs](RECOVERED_RPCS.md) | `calls.ndjson` contains raw windows with parameter bit ranges or a rejection. `rpc_signatures.py` selects candidate declarations and `recovered_rpcs.py` checks the call grammar |
+
+The same evidence can occur in several reports. For example, a nested
+`effects/` report repeats the gameplay effects that the parent joins to its
+observations. Use the population and zero-based physical row ordinal within
+the same export to find the source. Keep output private like the export.
+
+### Following state changes
+
+See [comparing replay observations](REPLAY_EVIDENCE.md) for corpus counts,
+alternative explanations and examples of how to check a match.
+
+The following readers use the same `--export-dir <export> --out-dir <new-dir>`
+arguments. Armor and force modules require a checkpoint export. Aim targets,
+effect states, ability resources, smoke aim, blinds and life histories read
+the main stream by default. Give any of these `--with-checkpoints` to read snapshots as
+well. A snapshot can corroborate an earlier observation. Its contents
+never advance a main-stream history.
+
+For example, to examine a heal, start with the cast's target updates in
+`changes.ndjson`. Follow the call references in `heals.ndjson` into
+`health/calls.ndjson`. That file records what was sent even if a player,
+cast or section could not be linked. Use `health/balances.ndjson` to check
+the section, and `clocks.ndjson` to look up a sampled game time.
+
+```bash
+python tools/extract_ability_outcomes.py --export-dir <export> --out-dir <outcomes>
+python tools/extract_effect_states.py --export-dir <export> --out-dir <timeline> --with-checkpoints
+python tools/extract_aim_targets.py --export-dir <export> --out-dir <targets> --with-checkpoints
+python tools/extract_ability_resources.py --export-dir <export> --out-dir <resources> --with-checkpoints
+python tools/extract_smoke_aim.py --export-dir <export> --out-dir <smokes> --with-checkpoints
+python tools/extract_blinds.py --export-dir <export> --out-dir <blinds> --with-checkpoints
+python tools/extract_lives.py --export-dir <export> --out-dir <lives> --with-checkpoints
+```
+
+For a smoke release, start with `releases.ndjson` and follow its
+`physical_row_ordinal` to `release_row` in `aim.ndjson`. Use the first
+matching placement's parent and lag to see when a location became
+observable. Use `projectile_net_guid` and `zone_net_guid` to follow the
+flight and deployment. The smoke command includes the whole resource
+report under `resources/`, so it needs just one invocation.
+
+| Script | Where to start in the report |
+|---|---|
+| [`extract_blinds.py`](BLINDS.md) | `entries.ndjson` for the source, target, lifetime, duration and motion of each blind. `bursts.ndjson` compares actor cues with recipient counts |
+| [`extract_lives.py`](LIVES.md) | `calls.ndjson` for resets, revivals and temporary deaths. `damage.ndjson` checks both life numbers. `episodes.ndjson` groups temporary calls by body and ultimate time |
+| `extract_health.py` | `calls.ndjson` for damage, healing, decay and section changes, `links.ndjson` for sources, `balances.ndjson` and `intervals.ndjson` for consecutive section observations |
+| `extract_ability_outcomes.py` | `casts.ndjson` and `changes.ndjson` for sparse ability statistics, `heals.ndjson` for target totals compared with ordered heal calls. Includes the health report |
+| `extract_ability_resources.py` | `resources.ndjson` for signed counter changes and cooldown writes, `spending.ndjson` for both cast clocks, `placements.ndjson` for successive cast locations and `cooldowns.ndjson` for renewals and gains. Check `snapshots.ndjson` and `missing.ndjson` together |
+| `extract_smoke_aim.py` | `states.ndjson` and `controls.ndjson` for Wraith and Mage targeting and input observations, `steps.ndjson` for charge coordinates, `paths.ndjson` for motion residuals and `shields.ndjson` for reactivation and timing |
+| `extract_combat.py` | `damage.ndjson` for point and base damage, `comparisons.ndjson` for both combat reports, `deaths.ndjson` and `scores.ndjson` for independent kill, assist and scoreboard evidence |
+| `extract_firing.py` | `shots.ndjson` for firing commands, equipment, button and movement evidence. `points.ndjson` retains the damage-side alternatives even for an ambiguous match |
+| `extract_armor.py` | `ownership.ndjson` for transfers, `changes.ndjson` for section life, `pool_steps.ndjson` and `markers.ndjson` for plasma regeneration, depletion and break observations |
+| `extract_force_modules.py` | `handles.ndjson` for applications, removals and cleanup, `damage.ndjson` for tagging and death, `ropes.ndjson` and `rope_evidence.ndjson` for predicted movement and corroborating inputs, plays and effects |
+| `extract_movement_effects.py` | `effects.ndjson` for footsteps and jumps, with emitting actors, nearby movement and input observations. Hearing range is unknown |
+| `extract_continuous_effects.py` | `commands.ndjson` and `links.ndjson` for component play and stop calls, `reloads.ndjson` for ammunition transfers and `beam.ndjson` for changes around kills |
+| `extract_effect_states.py` | `commands.ndjson`, `snapshots.ndjson` and `links.ndjson` for manager and controller effects and updates. `custody.ndjson` follows items. `charges.ndjson`, `plants.ndjson`, `attempts.ndjson`, `signals.ndjson` and `pings.ndjson` contain comparisons with other streams |
+| [`extract_aim_targets.py`](REPLAY_EVIDENCE.md#follow-a-reusable-id) | `registrations.ndjson` for attachments and transmitted target IDs, `allocations.ndjson` for ID reuse, `ticks.ndjson` for ID sets at the same millisecond and `snapshots.ndjson` for independent checkpoint comparisons |
+
+The libraries behind these commands can help when investigating a rejected
+record. Start with the module that reads the window, then check which
+observations were available before it.
+
+| Question | Implementation |
+|---|---|
+| Which life is this? | `life_stream.py` selects candidates. `life_calls.py` reads resets and revivals, `life_motion.py` checks poses and `life_history.py` counts prior resets. `life_snapshots.py` checks saved counters |
+| Was there a revival or a temporary death? | `life_links.py` connects `life_events.py` and `life_reports.py` evidence. `temporary_signatures.py`, `temporary_deaths.py` and `temporary_sections.py` read nested responses. `life_damage.py` checks separate damage calls |
+| Did a form affect a charge limit? | `resource_respawns.py` checks life numbers, `resource_forms.py` tracks post-death actors and `resource_boundaries.py` identifies mixed checkpoint comparisons |
+| When was the blind active? | `blind_manager.py` reads sparse writes. `blind_history.py` follows identities across slots. `blind_populations.py` separates checkpoint histories. `blind_effects.py` matches play and stop calls |
+| Who received the blind? | `blind_assets.py` checks paths. `blind_sources.py` and `blind_targets.py` follow actors. `blind_cues.py` and `blind_bursts.py` compare cues with recipients. `blind_casts.py` checks cast statistics, `blind_motion.py` and `blind_geometry.py` compare observed duration with movement |
+| What did the damage call contain? | `combat_stream.py` selects complete candidate calls. `damage_calls.py` reads the parameters and `damage_arrays.py` checks the life changes and assists. `combat_actors.py` follows reciprocal body and controller references |
+| How were kills attributed? | `combat_reports.py` verifies expanded report rows against the parent. `combat_history.py` applies sparse updates. `combat_compare.py` compares both players' totals. `combat_kills.py` and `combat_scores.py` check kill credit, assistants, events and score changes |
+| Which shots could have hit? | `firing_geometry.py` compares directions and impacts, `firing_motion.py` compares views and origins, and `firing_context.py` follows equipment, ammunition, input and burst sequences |
+| Which section changed? | `health_calls.py` reads whole calls. `health_sources.py` checks source evidence. `health_history.py` compares successive balances. `armor_wire.py` reads armor fields, `armor_history.py` tracks ownership and `armor_sections.py` selects the corresponding damage-array element |
+| Which cast changed? | `ability_stream.py` gathers the observations. `ability_updates.py` verifies the arrays, `ability_history.py` replays changes and `ability_views.py` attaches prior evidence. `ability_bindings.py` checks rounds and slots. `ability_totals.py` and `ability_healing.py` compare ordered call prefixes to target counters |
+| Which resource changed? | `ability_resources.py` verifies the component owner and declaration, then checks each purchase, amount, targeting and cooldown write. Undeclared Nox wall words stay separate from named counters |
+| What coincided with the change? | `resource_stream.py` selects the rows. `resource_history.py` compares snapshots in both directions. `resource_links.py` checks earlier inventory and owner evidence, deaths and scores. `resource_timing.py` compares two cast clocks and `resource_intervals.py` follows cooldown timestamps |
+| How was a smoke placed? | `smoke_stream.py` selects movement and state witnesses. `smoke_fields.py` checks their wire values, `smoke_links.py` pairs the targeting machines, `smoke_inputs.py` checks controller edges and `smoke_steps.py` recovers charge coordinates. `smoke_flights.py` links actors independently of location. `smoke_aim.py` compares the observed placements using the models in `smoke_geometry.py` |
+| Which time was sampled? | `phase_clocks.py` pairs controller and game-state phase changes and separates repeats. `phase_samples.py` compares timestamps to game clocks observed at the same tick |
+| Did a force persist? | `force_modules.py` reads both array formats and the calls. `force_tracks.py` checks handle lifetimes and replacements. `force_motion.py`, `force_damage.py` and `rope_evidence.py` check movement, damage and rope evidence independently |
+| Which actor emitted a sound or registered a target? | `movement_effects.py` checks sound calls. `movement_evidence.py` indexes actors and movement. `aim_targets.py` reads opening target fields. `aim_history.py` compares allocation order, closes and checkpoint identities |
+| What played or stopped? | `effect_sources.py` delimits windows. `continuous_effects.py` and `continuous_values.py` read component commands and their nested values, `location_effects.py` reads controller commands and `effect_updates.py` reads updates and replay records. `continuous_tracks.py` links plays and stops on one manager. `reload_evidence.py` checks reloads |
+| Where did an effect come from? | `effect_stream.py` selects observations. `effect_snapshots.py` reads active items. `effect_timeline.py` compares initial state with subsequent commands. `effect_custody.py` follows carried items. `effect_projectiles.py` checks ownership across managers |
+| Who could be linked at that tick? | `team_state.py` and `team_history.py` track roster, score, role and loadout writes. `controlled_pawns.py` checks possession. `effect_participants.py` retrieves participant evidence. `communication_calls.py` and `communication_links.py` compare voice requests, pulses and pings |
+| Which other streams agree? | `charge_fields.py` and `effect_charge.py` compare Fissure release, equipment and charge evidence. `spike_calls.py` and `effect_records.py` compare timed bomb writes, calls and replay effects |
+
+### Auditing unresolved calls
+
+Both checks below print JSON counts and exit nonzero on failure. Use a
+checkpoint export and generate the trace from **the same replay**. The
+numeric IDs in a trace cannot establish source identity. Keep it private.
+
+```bash
+python tools/check_preserved_windows.py --export-dir <export>
+cargo run --release --locked -p vrfkit --example field_exports -- <file.vrf> > <trace.tsv>
+python tools/check_rpc_frames.py --export-dir <export> --trace <trace.tsv>
+```
+
+`check_preserved_windows.py` accounts for whole unresolved ClassNetCache
+payloads and post-RepLayout tails against the manifest in each stream.
+`check_rpc_frames.py` compares recovered calls with the declaration
+chronology. Several commands can fit the same envelope. The
+[RPC audit](RECOVERED_RPCS.md) explains the additional evidence.
+`state_rpc_signatures.py` limits empty calls to measured routes.
+`state_rpc_evidence.py` checks surrounding actor and state observations.
+`level_evidence.py`, `level_objects.py` and `level_panels.py` check static
+actor identities, related commands and panel state.
+
 ### Downstream conversion tools
 
 | Script | What it does |
@@ -1011,7 +1169,7 @@ python tools/extract_player_profiles.py --export <export-directory> --out player
 python tools/extract_unique_ids.py --export <export-directory> --out unique_ids.json
 python tools/extract_gunfight_state.py --export <export-directory> --out gunfight_state.json
 python tools/extract_spike_interactions.py --export <export-directory> --out spike_interactions.json
-python tools/extract_map_targeting.py --export <export-directory> --out map_targeting.json
+python tools/extract_map_targeting.py --export <export-directory> --out map_targeting.json [--recover-unresolved]
 python tools/extract_input_events.py --export <export-directory> --out input_events.json [--include-events]
 python tools/extract_damage_events.py --export <export-directory> --out damage_events.parquet
 python tools/extract_active_effects.py --export <export-directory> --out active_effects.parquet --tracks actor_tracks.parquet
@@ -1046,15 +1204,15 @@ place. Calls to the Python library functions still return lists in memory.
 | `extract_unique_ids.py` (new) | `unique_ids.json`: the decoded `FUniqueNetIdRepl` evidence of `UniqueId` and `*SubjectUniqueId` rows from main `fields.parquet` and optional `checkpoint_fields.parquet`, streamed in batches. Each raw window must be exactly 408 bits: one u8 prefix byte and two FStrings (UTF-8 or UTF-16-LE, null-terminated, exact consumption). Malformed windows are counted by reason (wrong width, invalid raw window, truncated, missing terminator, residual bits, bad UTF-8) and never decoded. Typed `value_str` compact JSON (`{"prefix":248,"type":"Riot","id":"<uuid>"}`) is parsed and compared, with malformed JSON counted rather than fatal; decoded ids are compared with `manifest.players.subject` (matched/unmatched rows, distinct ids, duplicate subject/id counts). Tallies prefix bytes, type strings, group paths, field names and main/checkpoint rows; prints every counter including zeros. Ids are identity evidence only, never a player name or team; a readable export exits 0 and unusable input exits 1 |
 | `extract_gunfight_state.py` (new) | `gunfight_state.json`: per-weapon magazine and reserve ammo changes (`AmmoComponent` `AuthResourceAmount`, component named through `net_guids`: `MagazineAmmo`, `ReserveAmmo`), `ZoomMultiplierComponent` writes (`TargetFov`, `TargetZoomLevel`, `TotalTransitionTimeDuration`, plus `TransitionState` and `CooldownOption` as raw integers with no enum names), and `EquippableStateMachineComponent` transitions with the `ClientResetStateMachine` resets. The holder is the time-aware `Owner` at or before the packet, joined to a subject through `SpawnedCharacter`; a null, zero or non-player owner stays null and is counted. Same-packet writes stay separate records; per-player summaries |
 | `extract_spike_interactions.py` (new) | `spike_interactions.json`: plant attempts (`BombPlantStartRPC`, `BombPlantCancelRPC`, `BombPlantedRPC`) and defuse attempts (`TimedBomb_C` `BombDefuseState` 1/0/2, `CurrentDefuser`, `CurrentDefuseSection`, `DefuseProgress`, `TimeRemainingToExplode`, `BombHasBeenDefused`), each paired with its cancel or completion and carrying duration, round and subject. The site letter comes from the replicated `PlantedAtSite`/`PlantSite` values (omitted default = A), with a `BombDestination_<letter>` name matched on the same `time_ms` and exact `x,y,z` only as diagnostic path evidence; a differing name and conflicting replicated values are counted, never used to pick a wrong site. The defuse RPCs are cross-checked against the property path and the agreement is counted. Attempts whose player has no named body, and ambiguous site names, are tallied |
-| `extract_map_targeting.py` (new) | `map_targeting.json`: `MapTargetingStateComponent.CursorWorldLocation` samples (builds that name no member read the bare group's 192-bit handle-2 row as three little-endian doubles and say so in `source`), `MulticastRespondToValidSingleMapClick.ClickedLocation` and `MulticastRespondToValidMapClick.WorldLocation` clicks with exact x/y/z, the caster from the ability's `Owner`, and per-player summaries. A multi-click is read from its child rows and from its raw array window; disagreements are counted and the child rows kept. Unresolved RPC payloads are counted, never decoded |
-| `extract_input_events.py` (new) | `input_events.json`: the `ClientReplayReceiveInputEventProcessingCapture` RPC (`PlayerID`, `InputEventData`). Each window is framed as a one-byte `IntPacked` length `n`, a 4-bit tag, a 1-bit flag and the payload, and must hold exactly `ceil((n + 8) / 8) * 8` bits after the prefix; failures are counted by reason and never decoded. Tag 0 (always `n == 41`) carries a 36-bit value reported as `sequence` with step, repeat, jump and decrease tallies (it is not a strict counter). No tag is named. `PlayerID` is a 256..265 index, reported as is and never joined to a player. Summary only by default; `--include-events` adds every event |
+| `extract_map_targeting.py` (new) | `map_targeting.json`: `MapTargetingStateComponent.CursorWorldLocation` samples (builds that name no member read the bare group's 192-bit handle-2 row as three little-endian doubles and say so in `source`), `MulticastRespondToValidSingleMapClick.ClickedLocation` and `MulticastRespondToValidMapClick.WorldLocation` clicks with exact x/y/z, the caster from the ability's `Owner`, and per-player summaries. A multi-click is read from its child rows and from its raw array window; disagreements are counted and the child rows kept. The default counts unresolved payloads. `--recover-unresolved` on a checkpoint export adds declaration-checked [map and teleport calls](RECOVERED_RPCS.md), their raw evidence and rejection counts in schema 2 |
+| `extract_input_events.py` | The original framing and distribution report for `ClientReplayReceiveInputEventProcessingCapture`. `--include-events` includes raw slices per call. Its fifth bit and tag-0 `sequence` are mechanical slices. For the variant-specific readings and same-replay player associations use [the action reader](INPUT_EVENTS.md) |
 | `extract_match_observations.py` | Evidence-labelled ammo changes, equip/reload intervals, round balances, team loadouts, defuse observations and economic state. Money decreases and transaction snapshots stay separate; temporal association is not a purchase ledger. A decrease between `switchTeams` and the next `roundStarted` (the team-switch credit reset) is published as `money_decreases_in_team_switch_window` and is never a snapshot's nearest decrease |
 | `extract_kill_observations.py` | Main and checkpoint KillData element snapshots with physical parent-row identity, independently checked raw values, nullable missing members and scoped reference status. All clocks kept apart; updates are not deduplicated kills. Accepts 11.06-12.09, 13.01-13.06 and 13.08-13.11 plus china-13.11 (`MEASURED_BUILDS`), refusing 12.10, 12.11, 13.00 and any other build before reading a row ([KILL_OBSERVATIONS.md](KILL_OBSERVATIONS.md#measured-builds)) |
 | `extract_kill_ledger.py` | Character-death events, component-local KillData state and mutually unique same-round PlayerState links; unmatched events and observations preserved. Same measured builds ([ledger](KILL_OBSERVATIONS.md#ledger)) |
 | `extract_healing_observations.py` | Serialized heal amounts, section state, raw source rows and separate identity corroboration; sums do not establish effective HP restored or healing credit ([SECTION_OBSERVATIONS.md](SECTION_OBSERVATIONS.md#healing)) |
 | `extract_section_observations.py` | Damage, healing, overheal-decay and reset section observations with raw parent/child checks; separates parentless records, known non-health sections and unresolved references ([SECTION_OBSERVATIONS.md](SECTION_OBSERVATIONS.md)) |
 | `section_timeline.py` | The main-stream section timeline: each state's exact predecessor with explicit ordering/lifetime gaps, a strict (time-ordered) and a packet-ordered continuity decision, separate eligibility and arithmetic counters ([timeline](SECTION_OBSERVATIONS.md#timeline)) |
-| `extract_fastarray_observations.py` | Numeric AbilitiesAndBuffs FastArray headers, deleted/changed item IDs and raw field offsets as NDJSON with each input window and physical row identity. Reads two routes, `_cnc_h1` under `AbilitiesAndBuffsComponent` and `__vrfkit_chained_cnc_h1__` under `/Script/ShooterGame.AresAbilitySystemComponent`, labelled with `route` and stream (`population`); accepts only what was measured (`_cnc_h1` main rows on 22 builds, chained rows in both streams on all 24, and the later builds whose windows decoded exactly). Anything else keeps its raw bits with a rejection reason and exits nonzero. Field meanings stay unknown ([investigation](GAS_AND_PATCHVOLUME_INVESTIGATION.md)) |
+| `extract_fastarray_observations.py` | Numeric AbilitiesAndBuffs FastArray headers, deleted/changed item IDs and raw field offsets as NDJSON with each input window and physical row identity. Reads two routes, `_cnc_h1` under `AbilitiesAndBuffsComponent` and `__vrfkit_chained_cnc_h1__` under `/Script/ShooterGame.AresAbilitySystemComponent`, labelled with `route` and stream (`population`); accepts only what was measured (`_cnc_h1` main rows on 22 builds, chained rows in both streams on all 24, and the later builds whose windows decoded exactly). Anything else keeps its raw bits with a rejection reason and exits nonzero. For item values, additional routes and lifetimes see `extract_gameplay_effects.py` ([investigation](GAS_AND_PATCHVOLUME_INVESTIGATION.md)) |
 | `extract_ground_volumes.py` | Cells of ground-area volumes (GroundVolumeComponent `FragmentInfo` items, including bare `PatchVolume` rows) with the names and checksums each replay declares: world-space polygon, floor, ceiling, grid cell, travel distances, status, owner class. Writes items, every source window with raw bits and status, and a receipt with zero-inclusive counts; exits nonzero on any rejected window. Measured builds only (through china-13.11). `Status` gets its enumerator name on 13.06 replays only ([GROUND_VOLUMES.md](GROUND_VOLUMES.md)) |
 | `extract_ability_lifecycle.py` | Ability-path actor candidates with observed open/close/dormant events and explicit Owner/Instigator references. Player links are identity evidence, not proof of casts, and reach every `SpawnedCharacter` pawn of a player (`player_reference_provenance`). Missing closes stay censored; no nearest-player attribution or fixed duration |
 | `extract_player_effects.py` | `BlindManagerComponent.ActiveBlinds` updates and `EffectManagerComponent` continuous-effect start/stop observations (nearsight containers included), each with `target_identity` and its typed members. Only a `SpawnedCharacter` value admits `player_body` (any value of the manifest's `character_net_guids`; `identity_provenance` says which and `player_body_via_non_final_spawned_character` counts earlier pawns); a controlled camera, drone or targeting form does not become a player by possession, ownership or its own `PlayerState`. Non-player observations stay, preserving flash source evidence. Main stream only; totals count observations, not unique hits (array re-replication is retained, no cast attribution or start/stop join is inferred, and untyped members and ambiguous identities print even at zero). `totals.blind_coverage_counts` breaks down each parent: `verified` (matches its children), `empty_delta`, `unknown`; re-export if `missing_or_partial` or `totals.blind_orphan_child_rows` is nonzero (an unverified zero does not show a player was never blinded) |
@@ -1088,13 +1246,14 @@ proposals decoded from Unreal's wire layout rather than by the Rust readers:
 each specification names an exact group and field, the decoder requires full
 payload consumption, and it checks structure and observed ranges, not gameplay
 meaning. Use it before adding overlay types and with `--compare-typed` on fresh
-exports. It reads the byte-aligned primitives (`UInt32`, `VectorDouble` as 192
-bits of three finite doubles) and eight bit-level types (`EnumByte`,
-`EnumRemainingBits`, `FName`, `FTextTree`, `RotationShort`,
-`VectorNetQuantize100`, `RepMovementByte`, `RepMovementShort`) with its own
-LSB-first reader rather than `vrf-bitio`'s, requiring zero padding above
-`bit_count`; a `ReplicatedMovement` `location` is accepted at either scale the
-packed integers allow (the per-class level is pinned by the Rust test, not here).
+exports. It reads byte-aligned primitives such as `UInt32` and `VectorDouble`
+(three finite doubles in 192 bits). The independent LSB-first reader
+handles `Bool`, `FString`, `ObjectNetGuid`, `EnumByte`, `EnumRemainingBits`,
+`FName`, `FTextTree`, `RotationShort`, `VectorNetQuantize100`,
+`RepMovementByte`, `RepMovementShort` and `RepMovementStationary`.
+It requires zero padding above `bit_count`. Its location check accepts
+the scales allowed by the packed integers. The Rust test pins the
+measured level per class.
 Its recursive search skips an interrupted export's leftovers and refuses a table
 without `manifest.json`; unusable input is one `error:` line and exit 2.
 
@@ -1163,7 +1322,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1066 Rust tests (Windows), 1065 Rust tests (non-Windows), and 1940 Python tests.
+1136 Rust tests (Windows), 1135 Rust tests (non-Windows), and 3249 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
@@ -1333,14 +1492,14 @@ Build acceptance and preservation are separate from semantic completeness; the
 historical corpus audits, current public checks, raw-window availability and
 the gameplay layer's deliberately unresolved identities.
 
-- **Untyped residual** -- the [`export`](#export) `Typed` is ~84.4% (denominator
+- **Untyped residual** -- the [`export`](#export) `Typed` is 85.3% on the reference export (denominator
   including RPC parameters). **Untyped != lost** (`raw_bits` preserved); each
   remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
   corrections are conservative").
-- **`AbilitiesAndBuffsComponent`** -- the replay declares no ClassNetCache group
-  for that class (4,024 of 4,024 checkpoints of a 13.01 sweep). Its complete
-  block payload is preserved in one marked raw row, so the gap does not lower
-  the `validate` score.
+- **`AbilitiesAndBuffsComponent`** has no native ClassNetCache declaration
+  on the bare instance route. Use the [gameplay effects reader](GAS_AND_PATCHVOLUME_INVESTIGATION.md)
+  on a checkpoint export. It checks the preserved parent and its body
+  against the measured schema. Count the parent and child only once.
 - **Scoreboard stats** -- release-13.02 replicates cumulative K/D/A through
   `BasicCombatStatsComponent` and combat score through `PlayerScoreComponent`,
   all typed `Int32`; valplay computes ACS as final Score over played rounds.

@@ -11,6 +11,10 @@ windows raw, and an element's index is not an identity (the array
 shifts when casts are removed). This tool replays the writes into per-actor array state and
 reads the nested array lengths (so a shrinking array drops its stale
 elements) from each raw window with the member handles the export declares.
+An empty AffectedTargetsArray update can carry a second zero byte after
+the capacity. Its length still bounds the previously observed targets.
+On a complete cast initializer an occupied index can still hold the
+previous round's effects and locations. An omitted array starts empty.
 `EffectLocations` is a raw array of FVector (3 little-endian doubles); it is
 decoded from its window. Newer exports also type each element as a child row
 `...EffectLocations_<n>_<GUID>[j]`; those rows add nothing the window lacks,
@@ -22,6 +26,10 @@ the end of the array) among elements sharing them: two casts of one slot at one
 instant stay two. A later state of the same cast replaces an
 earlier one, so effects added after the cast are kept. An element missing an
 identity member is counted, not emitted.
+
+Three short 13.01 recordings declare no target array. Two of those also
+declare no effects array. For those two exact declaration layouts the
+output lists undeclared_arrays, and a write to an absent array is an error.
 """
 
 from __future__ import annotations
@@ -54,10 +62,22 @@ EFFECT_MEMBERS = {"Statistic": "statistic", "LocalizedStat": "localized_stat", "
 TARGET_MEMBERS = {"AffectedPlayer": "affected_player", "Value": "value"}
 IDENTITY = ("player", "slot", "round", "cast_time")
 VECTOR_WIDTH = 192
+CAST_SIGNATURE = {
+    2: (ARRAY, 576266545), 3: ("Player", 1654862958), 4: ("Slot", 4228208913),
+    5: ("Round", 2136933654), 6: ("RoundPhase", 2267879547), 7: ("CastTime", 3411988874),
+    8: ("CastLocation", 2086392256), 9: ("EffectLocations", 4177120669),
+    10: ("EffectLocations", 157437919), 12: ("DestroyedCount", 3570241064),
+}
+EFFECT_SIGNATURE = {
+    13: ("Effects", 4212215710), 14: ("Statistic", 1046360960), 15: ("LocalizedStat", 1501442154),
+    16: ("Value", 1381242086), 17: ("Time", 3277153980),
+}
+INITIAL_WIDTHS = {3: 328, 4: 8, 5: 32, 6: 8, 7: 32, 8: 192, 12: 32}
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "field_name", "bit_count", "raw_bits",
             "value_i64", "value_f64", "value_str"]
 COUNT_KEYS = (
     "child rows", "array windows", "array windows that did not parse",
+    "AffectedTargetsArray windows with a zero trailer",
     "array windows with no child rows", "EffectLocations windows",
     "EffectLocations windows with a spared empty trailer",
     "EffectLocations windows that did not decode", "EffectLocations element rows",
@@ -98,6 +118,20 @@ class ActorState:
         return items[index]
 
 
+def _short_declaration(manifest, members):
+    """Allow only an exact measured prefix, with no extra checkpoint members."""
+    if manifest.get("replay_build") != "++Ares-Core+release-13.01":
+        return False
+    groups = [g for g in manifest["net_field_export_groups"] if g["path"] == GROUP]
+    if len(groups) != 1:
+        return False
+    fields = groups[0]["fields"]
+    if len(fields) != len(members) or {f["handle"] for f in fields} != set(members):
+        return False
+    actual = {f["handle"]: (members[f["handle"]], f["compatible_checksum"]) for f in fields}
+    return actual == CAST_SIGNATURE or actual == CAST_SIGNATURE | EFFECT_SIGNATURE
+
+
 def _handles(export: Path, manifest: dict) -> dict:
     members = declared_members(export, manifest, "Comp_AbilityStatisticsReplicator_C")
     if not members:
@@ -107,29 +141,64 @@ def _handles(export: Path, manifest: dict) -> dict:
     for handle, name in sorted(members.items()):
         if name in wanted:
             by_name[name].append(handle)
+    if not by_name["AffectedTargetsArray"] and _short_declaration(manifest, members):
+        return {"effects": 13 if by_name["Effects"] else None, "targets": None, "locations": 9, "location": 10}
     for name in ("Effects", "AffectedTargetsArray"):
         if len(by_name[name]) != 1:
             raise ValueError(f"the export declares {len(by_name[name])} {name} handles, not 1")
     if len(by_name["EffectLocations"]) != 2:
         raise ValueError("the export does not declare EffectLocations as an array and its element")
-    return {"effects": by_name["Effects"][0], "targets": by_name["AffectedTargetsArray"][0],
+    main = {f["handle"]: (members.get(f["handle"]), f["compatible_checksum"])
+            for group in manifest["net_field_export_groups"] if group["path"] == GROUP for f in group["fields"]}
+    initial = all(main.get(h) == pair for h, pair in (CAST_SIGNATURE | {13: EFFECT_SIGNATURE[13]}).items())
+    return {"effects": by_name["Effects"][0], "targets": by_name["AffectedTargetsArray"][0], "initial": initial,
             "locations": by_name["EffectLocations"][0],
             "location": by_name["EffectLocations"][1]}
 
 
-def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) -> None:
-    """Truncate the replayed array to the lengths the raw window declares."""
+def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) -> int:
+    """Apply declared lengths atomically. Return the number of target trailers."""
     capacity, _, leaves = parse_array(raw, bit_count)
     nested = []
+    initializers = defaultdict(dict)
+    located = set()
+    trailers = 0
     for index, handle, width, payload in leaves:
+        if handles["targets"] is None and handle not in (3, 4, 5, 6, 7, 8, 9, 12, handles["effects"]):
+            raise ValueError("undeclared cast member in short 13.01 layout")
+        if handles.get("initial") and handle in INITIAL_WIDTHS:
+            initializers[index][handle] = width
+        if handle == handles.get("locations"):
+            located.add(index)
         if handle != handles["effects"]:
             continue
         effects, _, effect_leaves = parse_array(payload, width)
         targets = []
         for effect_index, effect_handle, effect_width, effect_payload in effect_leaves:
+            if handles["targets"] is None and effect_handle not in (14, 15, 16, 17):
+                raise ValueError("undeclared effect member in short 13.01 layout")
             if effect_handle == handles["targets"]:
-                targets.append((effect_index, parse_array(effect_payload, effect_width)[0]))
+                # The depth-two form accepted by vrf-decode/src/array.rs.
+                # All measured windows have a one-byte capacity and no
+                # changed indices. Keep the generic array reader strict.
+                if effect_width == 24 and _spared_empty_delta(effect_payload, effect_width):
+                    target_count = effect_payload[0] >> 1
+                    trailers += 1
+                else:
+                    target_count = parse_array(effect_payload, effect_width)[0]
+                targets.append((effect_index, target_count))
         nested.append((index, effects, targets))
+    # A new round can reuse several positions without an empty array in
+    # between. A sibling's effect write or partial initializer has no bearing
+    # on this position. Validate every nested window before clearing anything.
+    explicit = {index for index, _, _ in nested}
+    for index, widths in initializers.items():
+        if index >= len(state.casts) or widths != INITIAL_WIDTHS:
+            continue
+        if index not in explicit:
+            state.casts[index]["effects"].clear()
+        if index not in located:
+            state.casts[index]["locations"].clear()
     del state.casts[capacity:]
     for index, effects, targets in nested:
         if index < len(state.casts):
@@ -138,11 +207,11 @@ def _apply_counts(state: ActorState, raw: bytes, bit_count: int, handles: dict) 
             for effect_index, count in targets:
                 if effect_index < len(cast["effects"]):
                     del cast["effects"][effect_index]["targets"][count:]
+    return trailers
 
 
 def _spared_empty_delta(raw, bit_count: int) -> bool:
-    """The measured empty EffectLocations delta with one trailing zero byte,
-    spared by the Rust route (blobs.rs `active_blind_array_bits`)."""
+    """An empty delta with one exact zero byte after the index terminator."""
     if raw is None or bit_count <= 8 or len(raw) != (bit_count + 7) // 8:
         return False
     try:
@@ -267,11 +336,17 @@ def build(export: Path) -> dict:
         state = states[actor]
         state.last_ms = row["time_ms"]
         name = row["field_name"]
+        if handles["targets"] is None and (".AffectedTargetsArray" in name or
+                                           (handles["effects"] is None and ".Effects" in name)):
+            raise ValueError("undeclared child in short 13.01 layout")
         if name == ARRAY:
             counts["array windows"] += 1
             try:
-                _apply_counts(state, row["raw_bits"], row["bit_count"], handles)
+                trailers = _apply_counts(state, row["raw_bits"], row["bit_count"], handles)
+                counts["AffectedTargetsArray windows with a zero trailer"] += trailers
             except InputError:
+                if handles["targets"] is None:
+                    raise ValueError("cannot verify the short 13.01 layout against its raw window") from None
                 counts["array windows that did not parse"] += 1
             counts["array windows with no child rows"] += children == 0 and row["bit_count"] > 16
             continue
@@ -341,12 +416,17 @@ def build(export: Path) -> dict:
                "effect_locations": sum(len(c["effect_locations"]) for c in casts),
                "players": len({c["player_uuid"] for c in casts}),
                "effects_by_localized_stat": dict(sorted(stats.items(), key=lambda kv: str(kv[0])))}
-    return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
-            "casts": casts, "summary": summary, "counts": {k: counts[k] for k in COUNT_KEYS}}
+    result = {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
+              "casts": casts, "summary": summary, "counts": {k: counts[k] for k in COUNT_KEYS}}
+    if handles is not None and handles["targets"] is None:
+        result["undeclared_arrays"] = (["Effects"] if handles["effects"] is None else []) + ["AffectedTargetsArray"]
+    return result
 
 
 def summarize(document: dict, out: Path):
     s = document["summary"]
+    if "undeclared_arrays" in document:
+        yield "  not declared in this export: " + ", ".join(document["undeclared_arrays"])
     yield (f"{s['casts']} cast(s) by {s['players']} player(s): {s['effects']} effect(s), "
            f"{s['affected_targets']} affected target(s), {s['effect_locations']} effect location(s)")
     for key, value in document["counts"].items():

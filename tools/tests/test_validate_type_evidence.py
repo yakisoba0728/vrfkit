@@ -169,6 +169,37 @@ class BitLevelTypeTests(TempDirTestCase):
             decoded = decode_exact(bytes.fromhex(hex_bits), bits, type_name)
             self.assertEqual(rep_movement_matches(text, decoded, type_name), (True, "/100"), type_name)
 
+    def test_stationary_movement_checks_presence_bits_before_assigning_zero(self):
+        t = "RepMovementStationary"
+        loc = [(64 + 12, 7), (-530, 12), (1538, 12), (370, 12)]
+        end = [(0, 3), (65, 7), (0, 3)]
+        raw, n = pack_bits((0, 4), *loc, *end)
+        base = decode_exact(raw, n, t)
+        self.assertEqual(base["location"], {"scaled": True, "packed": (-530, 1538, 370)})
+        self.assertEqual(base["linear_velocity"], (0., 0., 0.))
+        self.assertEqual(base["rotation"], (0., 0., 0.))
+        self.assertEqual(base, decode_exact(raw, n, "RepMovementByte"))
+        self.assertEqual(base, decode_exact(raw, n, "RepMovementShort"))
+        # Flip every flag, the scale bit, the presence bits and each bit of
+        # the ten-bit velocity, including repeated zero components.
+        for bit in [*range(4), 10, *range(n - 13, n)]:
+            data = bytearray(raw)
+            data[bit // 8] ^= 1 << (bit % 8)
+            with self.subTest(bit=bit), self.assertRaises(ValueError):
+                decode_exact(bytes(data), n, t)
+        for k in range(n):
+            with self.assertRaises(ValueError):
+                decode_exact((int.from_bytes(raw, "little") % (1 << k)).to_bytes((k + 7) // 8, "little"), k, t)
+        for parts in (
+            [(0, 4), *loc, *end, (0, 1)],
+            [(0, 4), *loc, (0, 3), (66, 7), (0, 6)],
+            [(0, 4), (64, 7), (0, 64), (0, 64), (0, 64), *end],
+            [(0, 4), *loc, (1, 1), (0, 8), (0, 2), *end[1:]],
+            [(0, 4), *loc, (0, 2), (1, 1), (0, 16), *end[1:]],
+        ):
+            with self.subTest(parts=parts), self.assertRaises(ValueError):
+                decode_exact(*pack_bits(*parts), t)
+
     def test_the_location_scale_is_reported_not_assumed(self):
         """The same bits exported in world units still match, at "/1"; a
         scale nobody uses, or two scales in one vector, does not."""

@@ -7,7 +7,7 @@
 //! AbilitiesAndBuffs uses [`crate::fastarray::ChecksumMode::Absent`]. Both
 //! modes can consume the same body, so the mode must come from independent
 //! evidence, never from whichever fits. Field offsets address the caller's
-//! bytes; neither handles nor item IDs carry established game meaning.
+//! bytes. See [`crate::gameplay_effects`] for the measured handle-1 schema.
 
 use vrf_bitio::BitReader;
 
@@ -68,6 +68,24 @@ pub struct FastArrayDelta {
     pub consumed_bits: u32,
 }
 
+/// Both the numeric walk and the item decoder require support for struct
+/// deltas. Check the signed counts against the window before any allocation.
+pub(crate) fn read_header(r: &mut BitReader<'_>, checksum_mode: ChecksumMode) -> Option<Header> {
+    if !r.read_bit().ok()? {
+        return None;
+    }
+    let header = Header {
+        array_replication_key: r.read_i32().ok()?,
+        base_replication_key: r.read_i32().ok()?,
+        num_deletes: u32::try_from(r.read_i32().ok()?).ok()?,
+        num_changed: u32::try_from(r.read_i32().ok()?).ok()?,
+    };
+    let checksum_bits = u64::from(checksum_mode == ChecksumMode::Present);
+    let minimum =
+        u64::from(header.num_deletes) * 32 + u64::from(header.num_changed) * (40 + checksum_bits);
+    (minimum <= r.bits_remaining()).then_some(header)
+}
+
 /// Read a complete FastArray body with an explicitly chosen checksum mode.
 ///
 /// Returns `None` for malformed windows, unsupported feature flags, negative
@@ -83,27 +101,13 @@ pub fn decode_fast_array_delta(
         return None;
     }
     let mut r = BitReader::with_bit_len(payload, u64::from(bit_count)).ok()?;
-    let supports_delta_struct = r.read_bit().ok()?;
-    if !supports_delta_struct {
-        return None;
-    }
-    let array_replication_key = r.read_i32().ok()?;
-    let base_replication_key = r.read_i32().ok()?;
-    let deletes_i32 = r.read_i32().ok()?;
-    let changed_i32 = r.read_i32().ok()?;
-    let num_deletes = u32::try_from(deletes_i32).ok()?;
-    let num_changed = u32::try_from(changed_i32).ok()?;
-    let checksum_bits = u64::from(checksum_mode == ChecksumMode::Present);
-    let minimum = u64::from(num_deletes) * 32 + u64::from(num_changed) * (40 + checksum_bits);
-    if minimum > r.bits_remaining() {
-        return None;
-    }
+    let header = read_header(&mut r, checksum_mode)?;
     let mut deleted_replication_ids = Vec::new();
-    for _ in 0..num_deletes {
+    for _ in 0..header.num_deletes {
         deleted_replication_ids.push(r.read_i32().ok()?);
     }
     let mut changed_items = Vec::new();
-    for _ in 0..num_changed {
+    for _ in 0..header.num_changed {
         let replication_id = r.read_i32().ok()?;
         if checksum_mode == ChecksumMode::Present {
             r.read_bit().ok()?;
@@ -127,13 +131,8 @@ pub fn decode_fast_array_delta(
         return None;
     }
     Some(FastArrayDelta {
-        supports_delta_struct,
-        header: Header {
-            array_replication_key,
-            base_replication_key,
-            num_deletes,
-            num_changed,
-        },
+        supports_delta_struct: true,
+        header,
         deleted_replication_ids,
         changed_items,
         consumed_bits: u32::try_from(r.position()).ok()?,

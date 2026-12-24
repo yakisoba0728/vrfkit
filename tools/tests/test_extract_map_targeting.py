@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
-from wire_fixtures import FIELD_SCHEMA, array, field_row
+from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row
 import extract_map_targeting as targeting
 
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -168,7 +168,88 @@ class CursorTests(TargetingFixture):
         self.assertEqual((b["cursor_samples"], list(b["abilities"])), (1, ["Other_C"]))
 
 
+class RecoveredClickTests(TargetingFixture):
+    def make_export(self):
+        def raw_call(handle, width, data=None, actor=ABILITY):
+            arg = BitWriter()
+            if data is not None:
+                raw, n = data
+                arg.write(0, 1).packed(1).packed(n).raw(raw, n).packed(0)
+            bits = BitWriter().write(handle, width).packed(len(arg)).extend(arg)
+            raw, n = bits.to_bytes()
+            return row(2000, 8, actor, targeting.UNNAMED_GROUP, targeting.UNRESOLVED_PAYLOAD,
+                       channel_index=3, bit_count=n, raw_bits=raw, handle=0xffffffff)
+
+        click = raw_call(4, 3, (struct.pack("<ddd", *P1), 192))
+        coords = array([(i, [(1, 192, struct.pack("<ddd", *p))]) for i, p in enumerate((P1, P2))])
+        rows = [*self.base_rows(), cursor(1950, 7, P1), click, raw_call(3, 4, coords),
+                raw_call(5, 3), dict(click, bit_count=243), owner(2000, 8, B["pawn"]), click,
+                single(2500, 9, P3)]
+        self.write(rows)
+        cache = ("/Game/Characters/States/StateComponent_RangeLimited_MultiMapTargeting."
+                 "StateComponent_RangeLimited_MultiMapTargeting_C_ClassNetCache")
+        one, many = "MulticastRespondToValidSingleMapClick", "MulticastRespondToValidMapClick"
+        declarations = {
+            cache: [(3, many, 963423239), (4, one, 3690958569), (5, "MulticastStopClickedLocationsFXCs", 1508343430)],
+            targeting.COMPONENT_GROUP + ":" + one: [(0, "ClickedLocation", 975869058)],
+            targeting.COMPONENT_GROUP + ":" + many: [(0, "WorldLocation", 2052180909),
+                                                      (1, "WorldLocation", 3965480401)],
+        }
+        path = self.export / "manifest.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["replay_build"] = "++Ares-Core+release-13.11"
+        doc["net_field_export_groups"] = [
+            dict(path=p, fields=[dict(handle=h, name=n, compatible_checksum=c) for h, n, c in entries])
+            for p, entries in declarations.items()]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        pq.write_table(pa.table({"actor_net_guid": [ABILITY], "event": ["open"], "class_path": [SMOKE]}),
+                       self.export / "actors.parquet")
+        pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
+                                 "outer_net_guid": [ABILITY]}), self.export / "net_guids.parquet")
+        pq.write_table(pa.table({"group_path": [cache], "declared_slots": [12]}),
+                       self.export / "checkpoint_export_groups.parquet")
+        return click["raw_bits"]
+
+    def test_opt_in_merges_confirmed_clicks_and_keeps_rejected_envelopes(self):
+        raw = self.make_export()
+        old = targeting.build(self.export)
+        self.assertNotIn("recovery", old)
+        self.assertEqual((old["schema_version"], old["summary"]["click_events"]), (1, 1))
+        doc = targeting.build(self.export, recover_unresolved=True)
+        self.assertEqual(doc["schema_version"], 2)
+        self.assertEqual(doc["summary"]["click_locations"], 5)
+        self.assertEqual([r["locations"] for r in doc["clicks"]],
+                         [[xyz(P1)], [xyz(P1), xyz(P2)], [xyz(P1)], [xyz(P3)]])
+        self.assertEqual([r["subject"] for r in doc["clicks"]],
+                         ["subject-a", "subject-a", "subject-b", "subject-b"])
+        self.assertEqual([r["source_row_ordinal"] for r in doc["clicks"][:3]], [4, 5, 9])
+        recovered = doc["recovery"]
+        self.assertEqual(recovered["rejected"], 1)
+        self.assertEqual(recovered["decoded"], 4)
+        self.assertEqual(recovered["windows"][3]["raw_bits_hex"], raw.hex())
+        self.assertEqual(recovered["windows"][3]["status"], "call_length")
+        self.assertEqual(self.player(doc, "subject-a")["stop_fx_rpcs"], 1)
+
+    def test_cli_requires_checkpoint_groups_only_for_recovery(self):
+        self.make_export()
+        out = self.root / "targeting.json"
+        args = ["--export", self.export, "--out", out]
+        self.assertEqual(run_cli(targeting.main, *args, "--recover-unresolved")[0], 0)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["recovery"]["decoded"], 4)
+        (self.export / "checkpoint_export_groups.parquet").unlink()
+        self.assertEqual(run_cli(targeting.main, *args, "--recover-unresolved")[0], 1)
+        self.assertEqual(run_cli(targeting.main, *args)[0], 0)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["schema_version"], 1)
+
+
 class ClickTests(TargetingFixture):
+    def test_opt_in_ordinals_index_the_first_source_row_before_sorting_by_time(self):
+        src = self.write([*self.base_rows(), *multi(2000, 5, [P1, P2]), single(2000, 5, P3)])
+        without = targeting.build(src)
+        with_rows = targeting.build(src, include_ordinals=True)
+        self.assertEqual([q.pop("source_row_ordinal") for q in with_rows["clicks"]], [3, 6])
+        self.assertEqual(without, with_rows)
+
     def test_a_single_click_is_one_location_for_the_caster(self):
         document = self.build(single(2000, 5, P1))
         click = document["clicks"][0]

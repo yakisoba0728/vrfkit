@@ -1,0 +1,134 @@
+"""Scoreboard writes and event payloads supply separate, fallible witnesses."""
+from __future__ import annotations
+
+import struct
+import unittest
+
+import support  # Puts tools/ on sys.path.
+from test_combat_kills import damage
+import combat_scores as scores
+
+SPIKE = "DmgType_ObjectiveBombPlantExplosion"
+REGISTRY = {115: (SPIKE + "_C", 119), 119: ("/Game/" + SPIKE, None)}
+
+
+def death(killer=20, target=80, seconds=.5):
+    label = "EReplayEventGroup::CharacterDeath"
+    text = label.encode() + b"\0"
+    raw = struct.pack("<IIIi", 8, killer, target, len(text)) + text + struct.pack("<f", seconds)
+    return dict(group="characterDeath", raw_payload=raw, payload_size=len(raw), word0=killer, word1=target,
+                payload_tag=8, payload_name=label, payload_seconds=seconds, time1=round(seconds * 1000))
+
+
+def mark(totals, i=75, tm=100, credit=30, *, blast=True, reported=True, who=200):
+    hit = damage(i, tm=tm, credit=credit)
+    if not blast:
+        hit["parameters"]["DamageType"] = 111
+    hit["parameters"]["EventInstigatorPawn"] = 20
+    links = {"credit_player_state_net_guid": credit,
+             "assists": [{"Assister": who, "reports": [dict(type=14)] if reported else []}]}
+    totals.mark(hit, links)
+
+
+def score(time, i, value):
+    return dict(time_ms=time, physical_row_ordinal=i, value=value)
+
+
+class CounterTests(unittest.TestCase):
+    def test_all_body_deaths_and_distinct_killer_hypothesis(self):
+        s = scores.Totals(REGISTRY)
+        mark(s, credit=90)
+        mark(s, i=110, tm=180, credit=90, blast=False, reported=False)
+        mark(s, i=160, tm=220, credit=30, blast=False)
+        writes = {(90, "AggregateDeaths", 250): [score(250, 290, 2)],
+                  (30, "AggregateKills", 220): [score(220, 199, 1)],
+                  (200, "AggregateAssists", 220): [score(220, 201, 2)]}
+        records = {(r["player_state_net_guid"], r["counter"]): r for r in s.compare(writes)}
+        self.assertEqual(len(records), 4)
+        deaths = records[90, "AggregateDeaths"]
+        self.assertEqual(deaths["score"], 2)
+        self.assertEqual(deaths["raw_total"], 3)
+        self.assertFalse(deaths["raw_agrees"])
+        self.assertTrue(deaths["candidate_agrees"])
+        self.assertEqual(deaths["candidate_total"], 2)
+        self.assertEqual(deaths["candidate_row_ordinals"], [110, 160])
+        self.assertEqual(deaths["other_row_ordinals"], [75])
+        self.assertEqual(deaths["delay_ms"], [70, 30])
+        self.assertEqual(records[90, "AggregateKills"]["other_row_ordinals"], [75, 110])
+        self.assertEqual(records[30, "AggregateKills"]["candidate_row_ordinals"], [160])
+        assists = records[200, "AggregateAssists"]
+        self.assertEqual(assists["candidate_row_ordinals"], [75, 160])
+        self.assertEqual(assists["other_row_ordinals"], [110])
+        self.assertEqual(assists["delay_ms"], [120, 0])
+
+    def test_untrusted_class_name_and_missing_writes_cannot_hide_candidates(self):
+        for reg in ({}, {**REGISTRY, 119: ("/Game/Other", None)}, {**REGISTRY, 119: ("/Other/" + SPIKE, None)},
+                    {**REGISTRY, 119: ("/Game/" + SPIKE, 121)}):
+            s = scores.Totals(reg)
+            mark(s, credit=90)
+            deaths, = [x for x in s.compare({}) if x["counter"] == "AggregateDeaths"]
+            self.assertEqual(deaths["candidate_total"], 1)
+            self.assertIsNone(deaths["score"])
+            self.assertIsNone(deaths["candidate_agrees"])
+            self.assertIsNone(deaths["raw_agrees"])
+            self.assertEqual(deaths["delay_ms"], [])
+        named = scores.Totals({**REGISTRY, 119: ("/Game/GameModes/Bomb/" + SPIKE, None)})
+        mark(named, credit=90)
+        deaths, = [x for x in named.compare({}) if x["counter"] == "AggregateDeaths"]
+        self.assertEqual(deaths["candidate_total"], 0)
+        mark(named, i=130, tm=200, credit=30)
+        deaths, = [x for x in named.compare({}) if x["counter"] == "AggregateDeaths"]
+        self.assertEqual(deaths["candidate_row_ordinals"], [130])
+
+    def test_multiple_hits_delay_and_rows_after_last_write(self):
+        s = scores.Totals(REGISTRY)
+        for i in (70, 150, 210):
+            mark(s, i=i)
+        src = {(30, "AggregateKills", 100): [score(100, 110, 1), score(100, 190, 3)]}
+        a, b, c = [r for r in s.compare(src) if r["counter"] == "AggregateKills"]
+        self.assertTrue(a["raw_agrees"])
+        self.assertEqual((a["raw_total"], b["raw_total"], c["raw_total"]), (1, 2, 3))
+        self.assertEqual((a["score"], b["score"], c["score"]), (1, 3, None))
+        self.assertEqual(b["previous_score_row_ordinal"], 110)
+        self.assertFalse(b["candidate_agrees"])
+        self.assertIsNone(c["candidate_agrees"])
+        self.assertEqual(c["candidate_row_ordinals"], [210])
+        self.assertEqual(c["previous_score_row_ordinal"], 190)
+        self.assertEqual(a["candidate_row_ordinals"], [70])
+
+    def test_filter_nonfatal_and_unresolved_bodies(self):
+        s = scores.Totals(REGISTRY)
+        for hit in (damage(target=None), damage(fatal=False)):
+            s.mark(hit, {})
+        self.assertFalse(list(s.compare({})))
+        only, = s.compare({(30, "AggregateKills", 100): [score(100, 199, 1)]})
+        self.assertFalse(only["candidate_agrees"])
+        self.assertEqual(only["candidate_total"], 0)
+
+
+class EventTests(unittest.TestCase):
+    def test_only_time_and_victim_match_then_compare_instigator(self):
+        events = scores.Deaths()
+        for i, row in enumerate((death(), death(killer=92), death(target=82), death(seconds=2.5))):
+            self.assertEqual(events.add(i, row)["status"], "decoded")
+        hit = damage(tm=508)
+        hit["parameters"]["EventInstigatorPawn"] = 20
+        links = events.for_hit(hit)
+        self.assertEqual([e["event_row_ordinal"] for e in links["death_events"]], [0, 1])
+        self.assertEqual([e["instigator_agrees"] for e in links["death_events"]], [True, False])
+        self.assertEqual(links["death_events"][0]["lag_ms"], 8)
+        self.assertEqual([e["event_row_ordinal"] for e in links["plus_2s_death_events"]], [3])
+        for when in (499, 551):
+            self.assertFalse(events.for_hit(hit | {"time_ms": when})["death_events"])
+        self.assertEqual(len(events.for_hit(hit | {"time_ms": 550})["death_events"]), 2)
+        hit["parameters"]["bDamageKilledTarget"] = False
+        self.assertFalse(events.for_hit(hit)["death_events"])
+
+    def test_malformed_event_stays_visible_and_cannot_match(self):
+        events = scores.Deaths()
+        for changes in ({"word1": 2}, {"group": "other"}, {"raw_payload": b"\1\2"}, {"payload_seconds": .625}):
+            row = death() | changes
+            rejected = events.add(0, row)
+            self.assertNotEqual(rejected["status"], "decoded")
+            self.assertEqual(rejected["raw_payload_hex"], row["raw_payload"].hex())
+        self.assertFalse(events.for_hit(damage(tm=510))["death_events"])

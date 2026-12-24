@@ -21,7 +21,7 @@ use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
 use crate::pass::{Chunk, Pass, Replay, for_each_chunk, net_guid_rows};
 use crate::reader_input::FileInput;
-use crate::sink::{ExportStats, RecordBuffers};
+use crate::sink::{ExportStats, MovementCapture, RecordBuffers};
 
 /// An input limit, parser/I/O failure, or original consumer callback error.
 #[derive(Debug, Error)]
@@ -50,6 +50,8 @@ pub enum ReadError<E> {
 pub struct ReadOptions {
     pub schema_limits: SchemaLimits,
     pub checkpoints: bool,
+    /// Include the extra per-move fields in [`ReplayRecords::movement_wire`].
+    pub movement_wire: bool,
 }
 
 impl ReadOptions {
@@ -65,6 +67,22 @@ impl ReadOptions {
     pub const fn with_checkpoints(mut self, checkpoints: bool) -> Self {
         self.checkpoints = checkpoints;
         self
+    }
+
+    /// Retain the six [`crate::MovementWire`] fields in main and enabled
+    /// checkpoint callbacks. This is off by default.
+    #[must_use]
+    pub const fn with_movement_wire(mut self, enabled: bool) -> Self {
+        self.movement_wire = enabled;
+        self
+    }
+
+    fn movement_capture(self) -> MovementCapture {
+        if self.movement_wire {
+            MovementCapture::Wire
+        } else {
+            MovementCapture::Provenance
+        }
     }
 }
 
@@ -83,11 +101,28 @@ pub struct ReplayRecords<'a> {
     /// Captured by every Reader call; ordinary CLI Parquet output is unchanged.
     /// Like the rows, these identities remain provisional until success.
     pub movement_provenance: &'a [MovementProvenance],
+    /// Exactly one entry per [`Self::movement`] row, in the same order,
+    /// when [`ReadOptions::with_movement_wire`] is enabled. An enabled
+    /// batch with no moves has an empty slice. This includes any decoded
+    /// prefix of a failed component whose full RPC remains in the fields.
+    pub movement_wire: Option<&'a [crate::MovementWire]>,
     pub actors: &'a [ActorRecord],
     pub partials: &'a [PartialRecord],
 }
 
-impl ReplayRecords<'_> {
+impl<'a> ReplayRecords<'a> {
+    fn from_buffers(buffers: &'a RecordBuffers) -> Self {
+        Self {
+            fields: &buffers.fields,
+            movement: &buffers.movement,
+            movement_provenance: &buffers.movement_provenance,
+            movement_wire: (buffers.movement_capture == MovementCapture::Wire)
+                .then_some(buffers.movement_wire.as_slice()),
+            actors: &buffers.actors,
+            partials: &buffers.partials,
+        }
+    }
+
     /// Whether this batch contains no emitted rows.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -422,13 +457,7 @@ impl RowCounts {
         for partial in &mut buffers.partials {
             partial.source = "main";
         }
-        let batch = ReplayRecords {
-            fields: &buffers.fields,
-            movement: &buffers.movement,
-            movement_provenance: &buffers.movement_provenance,
-            actors: &buffers.actors,
-            partials: &buffers.partials,
-        };
+        let batch = ReplayRecords::from_buffers(buffers);
         if !batch.is_empty() {
             consumer(ReplayEvent::Records(batch))?;
             self.fields += batch.fields.len() as u64;
@@ -451,7 +480,7 @@ fn read_main_stream(
 ) -> Result<ReplaySummary, CliError> {
     let replay = Replay::new(&metadata);
     let mut pass = Pass::with_schema_limits(&replay, options.schema_limits)?;
-    pass.buffers.capture_movement_provenance = true;
+    pass.buffers.movement_capture = options.movement_capture();
     consumer(ReplayEvent::Metadata(&metadata))?;
 
     let mut stats = ExportStats::default();
@@ -484,7 +513,7 @@ fn read_main_stream(
                     index,
                     CheckpointDecode {
                         schema_limits: options.schema_limits,
-                        capture_movement_provenance: true,
+                        movement_capture: options.movement_capture(),
                         failure_aggregate: None,
                         field_row_offset: checkpoints.field_rows,
                         scratch: &mut snapshot,
@@ -511,13 +540,7 @@ fn read_main_stream(
                                 ));
                             }
                             CheckpointOutput::Records(checkpoint, buffers) => {
-                                let records = ReplayRecords {
-                                    fields: &buffers.fields,
-                                    movement: &buffers.movement,
-                                    movement_provenance: &buffers.movement_provenance,
-                                    actors: &buffers.actors,
-                                    partials: &buffers.partials,
-                                };
+                                let records = ReplayRecords::from_buffers(buffers);
                                 if records.is_empty() && buffers.checkpoint_blocks.is_empty() {
                                     return Ok(());
                                 }

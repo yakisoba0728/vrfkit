@@ -314,11 +314,41 @@ sparse update index, property occurrences and move ordinal. Every Reader call
 captures this companion slice; consumers can borrow it or clone selected rows.
 The CLI's existing Parquet schema and collection path remain unchanged.
 
+With [`ReadOptions::with_movement_wire(true)`](MOVEMENT_PROVENANCE.md#optional-move-fields),
+`movement_wire` adds one `MovementWire` per move in main and enabled
+checkpoint batches. This includes successfully decoded prefixes even when
+the full RPC is also preserved. The field is `None` by default.
+
 See [Movement provenance](MOVEMENT_PROVENANCE.md) for field definitions,
 repeated-property limits and the streaming diagnostic example. Numeric values
 and timestamps are not used to guess transport identities. A context describes
 the emission observed by this decoder; later empty replacement properties or
 failed streams must not be treated as proof of a final gameplay state.
+
+## Field declaration chronology
+
+`vrf_schema::read_net_field_exports_with` visits each complete
+`FieldExportCommand` in order, including index references and commands
+without a field. Its borrowed `group` includes any size increase by this
+command and still holds the previous entry at the handle. Inspect `field`
+to see the incoming descriptor, including out-of-range handles. The ordinary
+reader still consumes, stores and counts entries as before. A later failure
+does not retract earlier callbacks.
+
+`vrf_frame::walk_frames_with_exports` takes the same arguments as
+`walk_frames_detailed` with one additional callback before the packet
+callback. It receives a `FrameExport` with the command, frame index, time
+and first packet index. Both indices restart at zero per decompressed
+ReplayData chunk. Commands precede the frame's packets. Distinct frames
+can have equal times or no packets. Accumulate the returned `FrameWalk`
+counts across chunks to compare with `fields.packet_id`. Checkpoints
+carry their own tables.
+
+See [field_exports.rs](../crates/vrfkit/examples/field_exports.rs) for a
+complete walk with exclusive packet ends and a final accounting check.
+The [RPC audit](RECOVERED_RPCS.md) joins these commands to the final
+manifest. The frame containing a declaration can hold many unrelated
+calls.
 
 ## Compatibility
 
@@ -459,7 +489,7 @@ revision and fix these at compile time:
 | `vrf-export` | `FieldRecord.value_i64` / `value_f64` / `value_bool` / `value_str` fields became getters over one `FieldRecord.value: FieldValue` (`None`, `I64`, `F64`, `Bool`, `Str`). Replace `rec.value_i64` with `rec.value_i64()` and construct with `value: FieldValue::I64(..)`. `CheckpointBlockRecord`'s six path fields are `Option<Arc<str>>` (shared with `NetGuidCache`; `get_path_arc_by_guid` / `get_outer_path_arc` are new) instead of `Option<String>`: deref or `.to_string()` where a `String` was expected. |
 | `vrf-net` | `ReplicationReader::process_packet`, `finish_with_sink`, `parse_rep_layout`, `parse_class_net_cache`, `read_content_block_header` and `internal_load_object` take `S: Trait + ?Sized` instead of `&mut dyn Trait`, so the pipeline monomorphizes over its sink; `&mut dyn Trait` callers still compile. New `ReplicationReader::into_stats` consumes the reader and returns `NetStats`. `RawBunchHeader.raw_close_reason: u8` sits beside the folded `close_reason`. |
 | `vrf-container` | New `MAX_ENCODED_CHUNK_SIZE`, `decompress_replay_data_into` and `decompress_checkpoint_into` (reuse one plaintext buffer across chunks), `ReplayInfo.custom_versions`, `ReplayHeader.custom_versions` (`Vec<([u32; 4], i32)>`), `valorant_header_extension_raw` (bytes, 12.06+) and `valorant_header_extension` (text only when exactly one NUL-terminated string). Removed `ContainerError::UnregisteredCustomVersion`: match arms naming it must go. |
-| `vrf-movement` | Opt-in `MovementWire`, `MovementMoveRaw` and `decode_movement_rpc_raw` keep the raw rotation-input, yaw-multiplier and flag bytes (their meaning is not established); the ordinary `decode_movement_rpc` path is unchanged. Removed the dead `MovementUpdate`, `MovementError::UpdateIndexOutOfRange` and `MovementMove::mode_flags`. |
+| `vrf-movement` | Opt-in `MovementWire`, `MovementMoveRaw` and `decode_movement_rpc_raw` keep the [raw movement inputs and flags](MOVEMENT_INPUTS.md). The ordinary `decode_movement_rpc` path is unchanged. Removed the dead `MovementUpdate`, `MovementError::UpdateIndexOutOfRange` and `MovementMove::mode_flags`. |
 | `vrf-frame` | New `FrameMeta` (frame index, exact `timeSeconds`, level index, streaming levels), `DetailedPacket` and `walk_frames_detailed`; `walk_demo_frames` is a wrapper over the same walk. |
 
 `vrfkit` itself adds `inspect --json` (see [USAGE](USAGE.md#inspect)) and the
@@ -468,6 +498,13 @@ is re-exported from the crate root. The 0.6.0 notes above still apply to older
 consumers. For output differences, read the [changelog](../CHANGELOG.md).
 
 ## Additions after 0.9.0
+
+Existing `ReplayReader` calls still compile. Consumers matching every
+`vrf_decode::FieldType` variant need arms for `UniqueNetIdRepl` and
+`StationaryRepMovement { location }`. The latter accepts only the measured
+flags, absent rotation axes and zero velocity. Handle the new
+`vrf_decode::DecodeError::UnsupportedStationaryMovement` variant and
+keep the raw window on rejection.
 
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
@@ -479,5 +516,14 @@ or check values it has no reason to retain.
 | `vrf-container` | `read_replay_data` reads a size-checked chunk from a reader and returns plaintext and the unused byte count. The caller checks the file extent first. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
 | `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
 | `vrf-export` | `TableWriter::push_buffer` consumes the rows of a mutable vector in order, leaving its allocation available to the caller on success. It preserves the batch and byte limits of `push_batch`. |
+| `vrf-schema`, `vrf-frame` | [Field declaration observers](#field-declaration-chronology). Existing walks can continue without callbacks for field declarations. |
+| `vrf-decode` | `gameplay_effects::decode(raw, bit_count, Window::Body)` takes one complete handle-1 delta. Use `Window::ClassNetCache` for a window that includes the CNC handle and length. Select by [source route](GAS_AND_PATCHVOLUME_INVESTIGATION.md) before reading. |
+| `vrf-decode` | `input_event::decode(raw, bit_count, branch)` reads a complete [input parameter](INPUT_EVENTS.md). Supply the full `++Ares-Core+release-...` branch because item index bits moved. The caller checks parameter and player identities. |
+| `vrf-decode` | `unique_net_id::decode(raw, bit_count)` returns a borrowed `RiotUniqueNetId` for the measured PlayerState form. `Debug` redacts the identifier. `subject()` exposes sensitive data. Keep it private. |
+| `vrf-decode` | `connection_status::decode(raw, bit_count, parent)` returns one `Delta` for a verified `AllPlayersObfuscatedPlayerInformation` declaration. Supply the zero-based parent handle. For the larger [array layouts](DATA.md#raw-arrays-with-separate-readers), use `decode_with_roster` or `decode_with_observer` with the full build and independently verified `RiotUniqueNetId` values. Each `Change` preserves the slot index and omitted members. `Subject::as_str()` is sensitive and `Debug` redacts it. |
+| `vrf-decode` | `damage_assists::decode(raw, bit_count, branch, route)` reads one complete `AssistsList` parameter in wire order. Select `Route::Point` or `Route::Base` using the damage call declaration. The full replay build distinguishes an omitted field from an explicit null and an equippable instance from a class. Resolve player states and tag indices in the original population. |
+| `vrf-decode` | `cellular_patch::decode(&params, branch, route)` reads an ordered [node grid RPC](CELLULAR_PATCHES.md#reading-a-grid), including its bounds, per-node heights, normals, distances, flags and explicit invalid form. |
+| `vrf-decode` | `reset_pose::decode(build, windows)` takes `[(&[u8], u32); 4]` in the order `ShooterCharacter`, `249`, `Translation`, `Scale3D`. It returns a [yaw-only reset pose](LIVES.md#read-a-reset-pose). Check the game-state function, declarations and body history separately. |
+| `vrf-decode` | `temporary_death::decode(raw, bit_count, build, route)` returns changed sections from a complete [temporary-death](LIVES.md#separate-temporary-deaths-from-kills) `LifeChangeEvents` window. Use `Route::Base` or `Route::Point` on the measured full branch. Resolve section references in the same replay. |
 | `vrf-container` | `validate_known_event(&EventChunk, EventValidation) -> Result<EventPayload, EventValidationError>`, with `EventValidation::{Layout, Strict}` and the `#[non_exhaustive]` `EventValidationError::{PayloadSize, TrailingBytes, UnknownGroup, Layout, Time}`. `Layout` is the check the export's `events` table counts; `Strict` adds exact payload size, no trailing bytes and a NUL-terminated enum name. |
 | `vrfkit` | `vrfkit::gameplay::{damage_events, round_result_events, team_economy_events, kill_events, round_info_events}` and their item types (`Projection<T>`, `RecordProvenance`, `DamageEvent`, `DamageKind`, `LifeChange`, `RoundResultEvent`, `TeamResult`, `TeamEconomyEvent`, `KillEvent`, `RoundInfoEvent`); see [GAMEPLAY_API.md](GAMEPLAY_API.md#typed-record-projections). `native_event` now delegates to `validate_known_event(.., Strict)` and returns the same results as before. |

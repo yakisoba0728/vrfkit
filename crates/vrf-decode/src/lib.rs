@@ -29,7 +29,14 @@
 //! | `structs` | The three named struct blobs, one module each |
 //! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
-//! | `fastarray` | FastArray custom-delta framing, with no in-tree caller |
+//! | `fastarray` | FastArray custom-delta framing |
+//! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
+//! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
+//! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
+//! | `input_event` | Opt-in input capture variant decoder |
+//! | `reset_pose` | Opt-in reader for character reset transforms |
+//! | `temporary_death` | Opt-in reader for temporary-death section changes |
+//! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
 //!
 //! # Feature flags
 //!
@@ -55,10 +62,24 @@ mod types;
 
 pub mod cnc;
 
-/// Numeric FastArray headers, item IDs and raw property windows. No in-tree
-/// caller: `tools/extract_fastarray_observations.py` reads the same grammar in
-/// Python, kept in step (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
+pub mod cellular_patch;
+
+pub mod connection_status;
+
+pub mod damage_assists;
+
+/// Numeric FastArray headers, item IDs and raw property windows.
 pub mod fastarray;
+
+pub mod gameplay_effects;
+
+pub mod input_event;
+
+pub mod reset_pose;
+
+pub mod temporary_death;
+
+pub mod unique_net_id;
 
 #[cfg(feature = "array")]
 mod array;

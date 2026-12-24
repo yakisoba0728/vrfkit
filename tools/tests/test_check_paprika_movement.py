@@ -1,0 +1,275 @@
+"""Independent synthetic projectile, detonation and attached pickup anchors."""
+import json
+import struct
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, run_cli
+from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
+import check_paprika_movement as check
+
+ROOT = "/Game/Characters/Paprika/S0/Ability_"
+PROXY = ROOT + "X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C"
+E = ROOT + "E/Projectile_Paprika_E_RedirectPull_Underhand.Projectile_Paprika_E_RedirectPull_Underhand_C"
+Q = ROOT + "Q/Projectile_Paprika_Q_RedirectFlash_Underhand.Projectile_Paprika_Q_RedirectFlash_Underhand_C"
+PICK = "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPickup_C"
+BLAST = "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C_ClassNetCache"
+CNC = "_ClassNetCache"
+MOVEMENT = "ReplicatedMovement"
+INDICATOR = "MulticastTriggerExplodeIndicator.IndicatorLocation"
+
+
+def field(g, n, h, checksum, a, t, raw, width=None, **more):
+    return field_row(dict(time_ms=t, packet_id=t + 5, channel_index=a + 2, actor_net_guid=a,
+                          group_path=g, field_name=n, handle=h, compatible_checksum=checksum,
+                          raw_bits=raw, bit_count=width if width is not None else 8 * len(raw)), **more)
+
+
+def movement(g, a, t, p, velocity, *, yaw_bits=None):
+    bits = BitWriter().write(0, 4).write(64 + 19, 7)
+    for x in p:
+        bits.write(x, 19)
+    width = yaw_bits or (16 if g == PROXY else 8)
+    bits.write(0, 1).write(1, 1).write(1 << (width - 2), width).write(0, 1).write(64 + 17, 7)
+    for x in velocity:
+        bits.write(x, 17)
+    value = dict(location=dict(zip("xyz", p)), linear_velocity=dict(zip("xyz", velocity)),
+                 angular_velocity=None, rotation=dict(pitch=0, yaw=90, roll=0),
+                 simulated_physics_sleep=False, rep_physics=False, server_frame=None, server_physics_handle=None)
+    return field(g, MOVEMENT, 10, 2749104612, a, t, *bits.to_bytes(), value_str=json.dumps(value))
+
+
+def point(x=1800, y=-2000.2, z=350):
+    return struct.pack("<ddd", x, y, z)
+
+
+def launch(g=E, a=100):
+    rows = [
+        field(g, "AttachParent", 4, 3846863854, a, 50, packed(0)),
+        movement(g, a, 50, (1000, -2000, 350), (3500, 0, 0)),
+        field(g, "Selected Point", 15, 2469525580, a, 50, point()),
+        field(g + CNC, "MulticastStopProjectile", 9, None, a, 100, None, 0),
+        field(BLAST, INDICATOR, 0, 2537364069, a, 100, point(1175.25), object_net_guid=700 + a),
+    ]
+    if g == Q:
+        rows.append(movement(Q, a, 111, (1175, -2000, 350), (-1400, 0, 0)))
+    return rows
+
+
+def pickup(**kw):
+    return [movement(PROXY, 40, 500, (-200, 900, 150), (0, 0, 0)),
+            field(PICK, "AttachParent", 4, 3846863854, 80, 500, packed(40), **kw)]
+
+
+def export(root, rows, *, spawn_time=500, spawn=(-200.5, 900.2, 149.9), parent=100):
+    (root / "manifest.json").write_text("{}", encoding="utf-8")
+    pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root / "fields.parquet")
+    actors = [dict(actor_net_guid=a, event="open", class_path=g, channel_index=a + 2,
+                   time_ms=spawn_time if g == PICK else 0,
+                   **dict(zip(("spawn_x", "spawn_y", "spawn_z"), spawn if g == PICK else (0., 0., 0.))))
+              for a, g in ((100, E), (102, Q), (40, PROXY), (80, PICK))]
+    pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
+    pq.write_table(pa.table({"net_guid": [800, 802], "path": ["GrenadeExplodeIndicator"] * 2,
+                             "outer_net_guid": [parent, 102]}), root / "net_guids.parquet")
+    return root
+
+
+def snapshot(root, *, change=None, actor_change=None, duplicate=False):
+    export(root, pickup() + launch() + launch(Q, 102))
+    actors = [dict(checkpoint_index=i, checkpoint_id="same", actor_net_guid=40, channel_index=42,
+                   class_path=PROXY, event="open", time_ms=100, spawn_x=x, spawn_y=0., spawn_z=0.)
+              for i, x in enumerate((0., 601.5))]
+    rows = [dict(movement(PROXY, 40, 100, (x, 0, 0), (0, 0, 0)),
+                 checkpoint_index=i, checkpoint_id="same")
+            for i, x in enumerate((0, 602))]
+    actors[1].update(actor_change or {})
+    rows[1].update(change or {})
+    if duplicate:
+        actors.append(actors[1].copy())
+    pq.write_table(pa.Table.from_pylist(actors), root / "checkpoint_actors.parquet")
+    pq.write_table(pa.Table.from_pylist(rows, schema=CHECKPOINT_FIELD_SCHEMA), root / "checkpoint_fields.parquet")
+    return root
+
+
+class AnchorTests(TempDirTestCase):
+    def run_check(self, rows, *args, **kw):
+        status, out, err = run_cli(check.main, export(self.tmp(), rows, **kw), *args)
+        self.assertTrue(out, err)
+        return status, json.loads(out)
+
+    def test_independent_anchors_and_wrong_level_controls(self):
+        rows = launch() + launch(Q, 102) + pickup()
+        status, doc = self.run_check(rows, "--require-all", "--compare-typed")
+        self.assertEqual(status, 0, doc)
+        for group in (E, Q, PROXY):
+            summary = doc["classes"][group]
+            self.assertEqual([summary["anchor_" + scale] for scale in ("1", "10", "100")], [1, 0, 0])
+            self.assertEqual(summary["one_width"], summary["rows"])
+            self.assertEqual(summary["anchors"], 1)
+        self.assertEqual(doc["classes"][E]["aim_1"], 1)
+
+    def test_checkpoint_proxy_uses_the_open_in_that_snapshot_and_excludes_the_origin(self):
+        status, out, err = run_cli(check.main, snapshot(self.tmp()), "--checkpoints", "--compare-typed",
+                                   "--require-all")
+        self.assertEqual(status, 0, err)
+        counts = json.loads(out)["checkpoint_proxy"]
+        self.assertEqual([counts[k] for k in ("rows", "compared", "one_width")], [2, 2, 2])
+        self.assertEqual([counts[k] for k in ("anchors", "anchor_1", "anchor_10", "anchor_100")], [1, 1, 0, 0])
+        for kw in (dict(change=dict(checkpoint_index=2)), dict(change=dict(channel_index=41)),
+                   dict(change=dict(time_ms=102)), dict(change=dict(compatible_checksum=1)),
+                   dict(change=dict(object_net_guid=40)), dict(actor_change=dict(class_path=PICK)),
+                   dict(duplicate=True), dict(change=dict(value_str=None))):
+            with self.subTest(kw=kw):
+                status, _, _ = run_cli(check.main, snapshot(self.tmp(), **kw), "--checkpoints", "--compare-typed")
+                self.assertEqual(status, 1)
+        # Wrong divisor can still give a perfect fit at the wrong scale.
+        status, out, _ = run_cli(check.main, snapshot(self.tmp(), actor_change=dict(spawn_x=60.2)),
+                                 "--checkpoints")
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out)["checkpoint_proxy"]["contradictions"], 1)
+        status, out, _ = run_cli(check.main, snapshot(self.tmp(), actor_change=dict(spawn_x=100.)),
+                                 "--checkpoints", "--require-all")
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out)["checkpoint_proxy"]["anchor_1"], 0)
+
+    def test_proxy_needs_the_open_at_the_time_of_the_parent_write(self):
+        for kw in (dict(time_ms=501), dict(channel_index=81), dict(raw_bits=packed(42))):
+            rows = pickup()
+            rows[1].update(kw)
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][PROXY]["anchors"], 0)
+        _, doc = self.run_check(pickup(), spawn_time=470)
+        self.assertEqual(doc["classes"][PROXY]["anchors"], 0)
+        status, doc = self.run_check(pickup(), spawn=(-20., 90., 15.))
+        self.assertEqual(status, 1)
+        self.assertEqual(doc["classes"][PROXY]["anchor_10"], 1)
+
+    def test_no_join_to_similar_component_different_stop_or_wrong_packet(self):
+        for edits in (dict(time_ms=101), dict(channel_index=200), dict(actor_net_guid=102)):
+            rows = launch()
+            rows[-1].update(edits)
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][E]["anchors"], 0)
+        _, doc = self.run_check(launch(), parent=102)
+        self.assertEqual(doc["classes"][E]["anchors"], 0)
+        for i in (0, 2):
+            rows = launch()
+            rows[i]["packet_id"] += 1
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][E]["aim_1"], 0)
+        _, doc = self.run_check([field(E, "AttachParent", 4, 3846863854, 100, 50, packed(88)), *launch()])
+        self.assertEqual(doc["classes"][E]["aim_1"], 0)
+        _, doc = self.run_check(launch() + launch()[-1:])
+        self.assertEqual(doc["classes"][E]["anchors"], 0)
+
+    def test_bad_width_padding_and_checksum_fail(self):
+        for i, changes in ((2, dict(compatible_checksum=0)), (0, dict(bit_count=7)),
+                           (4, dict(raw_bits=point(y=float("nan")))), (1, dict(bit_count=1))):
+            rows = launch()
+            rows[i].update(changes)
+            status, doc = self.run_check(rows)
+            self.assertEqual(status, 1)
+            self.assertGreater(doc["rejected"], 0)
+        rows = launch()
+        rows[1] = movement(E, 100, 50, (1000, -2000, 350), (3500, 0, 0), yaw_bits=16)
+        self.assertEqual(self.run_check(rows)[0], 1)
+
+    def test_typed_rendering_must_use_whole_units(self):
+        rows = pickup()
+        shown = json.loads(rows[0]["value_str"])
+        for k in "xyz":
+            shown["location"][k] /= 100
+        rows[0]["value_str"] = json.dumps(shown)
+        status, doc = self.run_check(rows, "--compare-typed")
+        self.assertEqual(status, 1)
+        self.assertEqual(doc["classes"][PROXY]["typed_mismatches"], 1)
+        rows[0]["value_str"] = None
+        self.assertEqual(self.run_check(rows, "--compare-typed")[0], 1)
+        self.assertEqual(self.run_check(pickup(), "--require-all")[0], 1)
+
+    def test_pull_indicator_can_precede_the_final_position(self):
+        rows = launch()
+        rows.insert(3, movement(E, 100, 92, (1147, -2000, 350), (3500, 0, 0)))
+        rows[-1].update(raw_bits=point(1140.25))
+        keys = ("anchors", "anchor_1", "pairs", "pair_1", "pair_10", "pair_100",
+                "segments", "segment_1", "segment_10", "segment_100", "overlap_1")
+        status, doc = self.run_check(rows, "--compare-typed")
+        self.assertEqual(status, 0, doc)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0])
+        # Both projections can fit a point in the last rounded position.
+        rows[-1].update(raw_bits=point(1147.25))
+        status, doc = self.run_check(rows)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1])
+        rows[-1].update(raw_bits=point(1175.25))
+        _, doc = self.run_check(rows)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0])
+        # Inside the segment but far too early for the stop clock.
+        rows[-1].update(raw_bits=point(1010))
+        _, doc = self.run_check(rows)
+        self.assertEqual([doc["classes"][E][k] for k in keys], [1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0])
+
+    def test_pull_needs_adjacent_ordered_packets_with_equal_velocity(self):
+        for change in ("same_packet", "same_time", "different_speed", "too_old", "intervening",
+                       "stop_packet", "marker_packet", "stop_time"):
+            rows = launch()
+            rows.insert(3, movement(E, 100, 92, (1147, -2000, 350), (3500, 0, 0)))
+            rows[-1].update(raw_bits=point(1140.25))
+            if change == "same_packet":
+                rows[1]["packet_id"] = rows[3]["packet_id"]
+            elif change == "same_time":
+                rows[1]["time_ms"] = rows[3]["time_ms"]
+            elif change == "different_speed":
+                rows[1] = movement(E, 100, 50, (1000, -2000, 350), (3499, 0, 0))
+            elif change == "too_old":
+                rows[3].update(time_ms=246, packet_id=251)
+                for r in rows[-2:]:
+                    r.update(time_ms=255, packet_id=260)
+            elif change == "intervening":
+                rows.insert(3, movement(E, 100, 65, (1052, -2000, 350), (3499, 0, 0)))
+            elif change == "stop_time":
+                rows[3]["time_ms"] = rows[-1]["time_ms"]
+            else:
+                rows[-2 if change == "stop_packet" else -1]["packet_id"] = rows[3]["packet_id"]
+            _, doc = self.run_check(rows)
+            self.assertEqual(doc["classes"][E]["pairs"], 0, change)
+            self.assertEqual(doc["classes"][E]["segments"], 0, change)
+
+    def test_boundary_and_wrong_scale_on_the_previous_motion(self):
+        for scale in (1, 10, 100):
+            rows = launch()
+            for i in (-2, -1):
+                rows[i].update(time_ms=250, packet_id=255)
+            rows[-1].update(raw_bits=point(1690, -2000))
+            rows[1] = movement(E, 100, 50, (1000 * scale, -2000 * scale, 350 * scale), (3500, 0, 0))
+            rows.insert(3, movement(E, 100, 248, (1693 * scale, -2000 * scale, 350 * scale), (3500, 0, 0)))
+            del rows[2]  # Isolate the indicator checks from the launch aim.
+            status, doc = self.run_check(rows)
+            counts = doc["classes"][E]
+            self.assertEqual(status, int(scale != 1))
+            self.assertEqual(counts["pair_" + str(scale)], 1)
+            self.assertEqual(counts["segment_" + str(scale)], 1)
+            self.assertEqual(counts["overlap_1"], 0)
+            self.assertEqual(counts["contradictions"], 2 * int(scale != 1))
+
+    def test_one_segment_fraction_has_to_fit_all_three_packed_axes(self):
+        start, end = (10, 110, 0), (110, 10, 0)
+        for p, scale, ok in [((25., 96., .5), 1, True), ((25., 96.01, .5), 1, False),
+                             ((25., 94., -.5), 1, True), ((25., 93.99, -.5), 1, False),
+                             ((25., 95., .5001), 1, False), ((2.5, 9.5, 0), 10, True),
+                             ((2.5, 9.5, 0), 100, False), ((9.49, 110, 0), 1, False),
+                             ((111, 9, 0), 1, False), ((20, 90, 0), 1, False)]:
+            self.assertEqual(check.segment_fit(start, end, p, scale), ok, p)
+            self.assertEqual(check.segment_fit(end, start, p, scale), ok, p)
+        self.assertFalse(check.segment_fit(start, start, start, 1))
+
+    def test_timed_line_fit_requires_one_common_flight_time_and_a_nonzero_velocity(self):
+        p = (1000, -2000, 350)
+        for v, d, gap, expected in (
+                ((3500, 0, 0), (1175.51, -2000, 350), 50, True),
+                ((3500, 0, 0), (1175, -1999, 350), 50, False),
+                ((3500, 0, 0), (1175, -2000, 350), 2000, False),
+                ((0, 0, 0), p, 0, False),
+                ((-2600, 2000, 0), (870, -1900, 350), 50, True),
+                ((-2600, 2000, 0), (870, -1920, 350), 50, False)):
+            self.assertEqual(check.impact_fit(p, v, d, 1, gap), expected)

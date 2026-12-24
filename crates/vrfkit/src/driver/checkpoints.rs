@@ -23,7 +23,7 @@ use super::writers::TableSink;
 use crate::checkpoints::{CheckpointDecode, CheckpointOutput, decode_checkpoint};
 use crate::error::CliError;
 use crate::pass::{Replay, net_guid_record, sorted_net_guid_entries};
-use crate::sink::ExportStats;
+use crate::sink::{ExportStats, MovementCapture};
 
 /// Counters for the optional checkpoint pass, kept together so the summary
 /// cannot report one and quietly omit another.
@@ -172,7 +172,7 @@ fn process_chunk<W: Write + Send>(
         checkpoint_index,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
-            capture_movement_provenance: false,
+            movement_capture: MovementCapture::Rows,
             failure_aggregate: None,
             field_row_offset: stats.field_rows,
             scratch: plain,

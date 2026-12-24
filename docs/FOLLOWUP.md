@@ -16,46 +16,57 @@ private-corpus limits) and the
 `OwnerExclusivePlayerInfo.AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId`
 are typed `FUniqueNetIdRepl` (408 bits: one u8 prefix byte then two FStrings;
 `value_str` compact JSON `{"prefix":248,"type":"Riot","id":"<uuid>"}`). The
-decoded id equals `manifest.players.subject`, not a display name; measured on
-all 1,073 replays (210,507 `UniqueId` rows on 29 builds and 2,037,181
-`SubjectUniqueId` rows on 19 builds; all 96,657 rows of the 29-build sample
-matched a manifest subject with 0 mismatches). `tools/extract_unique_ids.py`
-independently decodes the raw windows and cross-checks the typed values and
-manifest subjects.
+full scan of 1,073 replays yielded 210,507 `UniqueId` rows on 29 builds
+and 2,037,181 `SubjectUniqueId` rows on 19 builds. All 96,657 rows in a
+29-build sample matched a manifest subject. The full scan also identified
+[34 observer records](DATA.md#checking-playerstate-account-identity)
+outside the player roster. `tools/extract_unique_ids.py` compares typed
+values and subjects. `tools/check_unique_ids.py` checks the PlayerState
+and observer identities and reports counts only.
+The [connection comparison](CONNECTIONS.md) also verifies subjects in
+all six array routes, including the extra player and observer slots.
 
 ## Remaining work
 
-- Establish meanings before adding typed fields or game-action labels: the
-  AbilitiesAndBuffs FastArray item/property schema
-  ([GAS observations](GAS_AND_PATCHVOLUME_INVESTIGATION.md)), the
-  `InputEventData` tags (framing revalidated on all 58,595,804 windows /
-  117,191,608 selected rows of the 1,073-replay corpus with zero failures; the
-  meanings are still unnamed), whole raw post-RepLayout tails, unresolved RPC
-  payloads, `StopEffectType` (2 bits on all 961,215 13.01 rows, all value 1;
-  no scalar spelling reproduces its checksum 2591136279),
-  `BombTeamComponent.241` (hardcoded FName `Team`, 8 bits, values 0/1, no
-  scalar checksum match), and `AimTooling*.TargetID` (8 bits, enum-like domain,
-  no scalar checksum match). A bit walk that closes is not evidence: pilot with
-  an exact raw/value comparison and malformed controls, then a full-corpus
-  comparison that keeps every previous value and prints zero and nonzero
-  failures.
+- Seek independent labels for the four [connection codes](CONNECTIONS.md).
+  The per-player history agrees on all 162 base slots that differed
+  after aligning roster indices. The five [open disagreements](CONNECTIONS.md#reconstruct-changes-without-checkpoints)
+  started in the last 1,702 ms. A matching owner view explicitly
+  wrote code 4 on all 10,858 [nonzero assignments](CONNECTIONS.md#compare-controller-assignments).
+  Test the clear with code 3 before interpreting code 1 as a disconnect.
+  Keep omitted and null owner references distinct.
+- Investigate the exceptions in the [item sequence comparison](INPUT_EVENTS.md#item-sequences).
+  Of 330,090 non-null runs followed by the same item with trailer 0,
+  324,247 have a matching intervening write. Test the remaining runs
+  before assigning an engine name to the trailer. Timed code 3 has
+  several associations and the release-only codes still have no
+  independent press evidence.
+- Test [effect contexts](GAS_AND_PATCHVOLUME_INVESTIGATION.md) that have no
+  unique cast match. Keep conflicting owner, avatar, causer and damage
+  references distinct. An effect can stay open after the last observation.
+- Find independent evidence for the `StopEffectType` labels. All 4,509,232
+  transmitted values are the two-bit value 1. Keep omitted arguments
+  separate. Investigate the one [target registration group](REPLAY_EVIDENCE.md#follow-a-reusable-id)
+  that disagrees with circular allocation on 13.11. Reordering equal-time
+  registrations accounts for the other 34 individual misses.
+- Check each new build against the [preserved window inventory](RECOVERED_RPCS.md).
+  The measured routes account for the 5,872,420 main markers and 1,682
+  checkpoint tails. Verify the declaration, component and body in each
+  stream before admitting another route.
 - Do not claim effective HP or healing totals from the section views: the
   packet-eligible arithmetic disagreements and scalar warnings are wire
   clamping/accumulation semantics, and the full-corpus recheck is recorded in
   [section observations](SECTION_OBSERVATIONS.md).
-- Associate healing, ability and GAS `OwnerActor`/`AvatarActor` references
-  with their role conflicts, missing references and lifecycle uncertainty
-  kept; an association is not player credit.
-- Type the seven `ReplicatedMovement` classes still raw
-  ([DATA.md](DATA.md#whats-new-after-090)): four need their rotator width
-  from the native class (they never send a rotation), three have no spawn join
-  to measure a location level against.
-- The two single-object array routes added in this branch
-  (`ActorListTransitionContext.Actors` and `PlayspaceComponent.AuthPlayspaces`)
-  are admitted on the builds that carry them; `AresInventory.SlotModifiers`
-  stays raw because its element member types (`TargetSlot` 117149320 and
-  `AddedCompatibility` 615017706) do not reproduce as scalar types and its
-  layout has three forms across builds.
+- Investigate unresolved [heal prefixes and cast clocks](REPLAY_EVIDENCE.md)
+  and the [mixed life snapshots](LIVES.md). Keep the original amounts,
+  timestamps and body counters on disagreement.
+- Check new `ReplicatedMovement` layouts against independent positions.
+  The [seven additional classes](DATA.md#seven-more-replicatedmovement-classes)
+  include stationary actors that have never transmitted a rotation. A
+  nonzero rotation on that route still needs width evidence.
+- Extend the measured [slot modifier layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts)
+  and [account forms](DATA.md#checking-playerstate-account-identity) only
+  when observed. Keep unknown forms available as raw bits.
 - The property-array routes are off where a build never carried them
   (`AuthUsingCharacters` on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides`
   on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00; `SoundTheAlarm` and
