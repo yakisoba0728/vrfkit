@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -73,6 +74,18 @@ class MovementTimelineTests(unittest.TestCase):
         missed = f.tracks(timestamp=[38, 39, 40, 40, 40])
         self.assertEqual(missed.bracket(f.write(), True)["comparison"], "gap")
 
+    def test_search_retains_packet_range_and_byte_order(self):
+        high = f.tracks(packet_id=range(2**32 - 5, 2**32))
+        self.assertEqual(high.bracket(f.write() | {"packet_id": 2**32 - 3}, True)["comparison"], "same_packet")
+        for packet in (-1, 2**31, 2**32, 2**40):
+            self.assertEqual(high.bracket(f.write() | {"packet_id": packet}, True)["comparison"], "unbracketed")
+        for dtype in (np.uint32, np.int32, np.uint64, np.int64, np.dtype(">u4")):
+            columns = {k: (v.astype(dtype) if k in ("character_net_guid", "packet_id", "time_ms", "timestamp") else v)
+                       for k, v in f.tracks().data.items()}
+            track = mt.Timeline(columns)
+            self.assertEqual(track.bracket(f.write(), True)["comparison"], "edge")
+            self.assertEqual(track.align(200, 85, 40, 0)["motion"]["current"]["movement_row_ordinal"], 2)
+
     def test_marker_even_when_zero_motion_or_no_neighbor(self):
         a, b = list(f.tracks().markers())
         self.assertEqual((a[0], b[0]), (200, 202))
@@ -103,6 +116,8 @@ class MovementTimelineTests(unittest.TestCase):
             self.assertEqual(t.align(a, time, tick, 0), {"status": "absent", "motion": None})
         dup = f.tracks(time_ms=[71, 75, 85, 86, 90])
         self.assertEqual(dup.align(200, 80, 40, 0), {"status": "ambiguous", "motion": None})
+        for time in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(t.align(200, time, 40, 0), {"status": "absent", "motion": None})
 
     def test_invalid_samples_are_visible_and_never_fill_a_gap(self):
         for i in (0, 2):
@@ -135,3 +150,5 @@ class MovementTimelineTests(unittest.TestCase):
             t = mt.Timeline.read(path / "extra", path)
             self.assertEqual(list(t.markers()), [])
             self.assertEqual(t.align(200, 80, 40, 0)["status"], "absent")
+            self.assertEqual(t.bracket(f.write(), True),
+                             {"previous": None, "next": None, "comparison": "unbracketed"})

@@ -1,6 +1,7 @@
 """Compare control writes and effect clocks with per-actor movement tracks."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import math
 
 import numpy as np
@@ -53,6 +54,15 @@ XYZ = ("pos_x", "pos_y", "pos_z")
 VELOCITY = ("vel_x", "vel_y", "vel_z")
 
 
+def _search(values, target, lo, hi, *, right=False):
+    # np.searchsorted can promote the entire uint32 track to match a
+    # Python int or fractional time. Bisect only compares log(n) values.
+    # Keep NumPy's ordering of NaN after all integer keys.
+    if target != target:
+        return hi
+    return (bisect_right if right else bisect_left)(values, target, lo, hi)
+
+
 class Timeline:
     """Index by actor and physical row. The movement tick resets between rounds."""
 
@@ -75,6 +85,10 @@ class Timeline:
         ids = actor[self.order]
         self.times = columns["time_ms"][self.order]
         self.packets = columns["packet_id"][self.order]
+        # Native integer buffers expose Python ints without NumPy scalar
+        # promotion. Non-native arrays require NumPy's byte-order handling.
+        self._times = self.times.data if self.times.dtype.isnative else self.times
+        self._packets = self.packets.data if self.packets.dtype.isnative else self.packets
         if np.any((ids[1:] == ids[:-1]) & ((self.times[1:] < self.times[:-1])
                                           | (self.packets[1:] < self.packets[:-1]))):
             raise WireError("movement_track_order")
@@ -98,7 +112,7 @@ class Timeline:
         """Keep both witnesses. Never infer packet order for co-packet rows."""
         lo, hi = self.bounds.get(row["actor_net_guid"], (0, 0))
         p, t = row["packet_id"], row["time_ms"]
-        k = lo + int(np.searchsorted(self.packets[lo:hi], p))
+        k = _search(self._packets, p, lo, hi)
         before = self.sample(k - 1) if k > lo else None
         after = self.sample(k) if k < hi else None
         status = "unbracketed"
@@ -140,9 +154,8 @@ class Timeline:
         """An exact tick in a local time window, never a nearest-tick fallback."""
         center = time_ms + offset * TICK_MS
         lo, hi = self.bounds.get(actor, (0, 0))
-        times = self.times[lo:hi]
-        left = lo + int(np.searchsorted(times, center - 100))
-        right = lo + int(np.searchsorted(times, center + 100, side="right"))
+        left = _search(self._times, center - 100, lo, hi)
+        right = _search(self._times, center + 100, lo, hi, right=True)
         ids = self.order[left:right]
         matches = np.flatnonzero(self.data["timestamp"][ids] == tick + offset)
         if len(matches) != 1:
