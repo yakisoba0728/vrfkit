@@ -166,6 +166,44 @@ class VoiceTests(unittest.TestCase):
                 self.assertEqual(cmd["character_net_guid"], 20)
                 self.assertEqual(cmd["character_open_ordinal"], 0)
 
+    def test_random_seed_keeps_unsigned_raw_and_validates_signed_overlay(self):
+        cases = ((1732312, 1732312), (0x7FFFFFFF, 2147483647),
+                 (0x80000000, -2147483648), (0xFFFFFFFF, -1))
+        for build in (OLD, MID, NEW):
+            for fn in (TEAM, ALL):
+                for raw_value, signed in cases:
+                    with self.subTest(build=build, fn=fn, raw=raw_value):
+                        raw = struct.pack("<I", raw_value)
+                        typed = decode(mutate(voice(build, fn), "RandomSeed", raw_bits=raw,
+                                              value_i64=signed), build)
+                        self.assertEqual(typed["random_seed"], raw_value)
+                        bare = decode(mutate(voice(build, fn), "RandomSeed", raw_bits=raw), build)
+                        self.assertEqual(bare["random_seed"], raw_value)
+        for raw_value, typed in ((0xFFFFFFFF, 0xFFFFFFFF), (0xFFFFFFFF, -2),
+                                 (0x80000000, -1), (1732312, -1732312),
+                                 (1, True), (1, 1.0), (1732312, 1732312.0)):
+            with self.subTest(raw=raw_value, typed=typed), self.assertRaisesRegex(
+                    WireError, "effect_scalar_value"):
+                decode(mutate(voice(), "RandomSeed", raw_bits=struct.pack("<I", raw_value), value_i64=typed))
+        rows = mutate(voice(), "RandomSeed", raw_bits=struct.pack("<I", 0xFFFFFFFF), value_i64=-1)
+        with self.assertRaises(WireError):
+            decode(mutate(rows, "RandomSeed", raw_bits=struct.pack("<I", 0xFFFFFFFE)))
+        for change in (dict(bit_count=31), dict(bit_count=33, raw_bits=b"\0" * 5),
+                       dict(raw_bits=b"\0" * 3), dict(raw_bits=None),
+                       dict(compatible_checksum=421145255, value_i64=-1,
+                            raw_bits=struct.pack("<I", 0xFFFFFFFF))):
+            with self.subTest(change=change), self.assertRaises(WireError):
+                decode(mutate(voice(), "RandomSeed", **change))
+        with self.assertRaises(WireError):
+            decode(omit(voice(), "RandomSeed"))
+
+    def test_seed_rejects_multiple_overlays(self):
+        for col, value in (("value_str", "1"), ("value_bool", False), ("value_f64", 1.0)):
+            for typed in (None, 1):
+                with self.subTest(column=col, projection=typed), self.assertRaises(WireError):
+                    decode(mutate(voice(), "RandomSeed", raw_bits=struct.pack("<i", 1),
+                                  value_i64=typed, **{col: value}))
+
     def test_empty_pair_differs_from_absent_array_and_omitted_flags(self):
         for build in (OLD, MID, NEW):
             cmd = decode(voice(build, ALL), build)

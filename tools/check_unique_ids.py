@@ -61,6 +61,27 @@ def decode(raw, bit_count):
     return account.decode("ascii")
 
 
+def check_typed(account, value_str):
+    """Compare the exact optional projection after checking the UUID alphabet."""
+    if value_str is None:
+        return
+    # A canonical projection is completely determined by the verified
+    # wire ID. Comparing the rendering also rejects duplicate JSON keys.
+    if type(value_str) is not str or value_str != '{"prefix":248,"type":"Riot","id":"' + account + '"}':
+        raise WireError("unique_id_typed")
+
+
+def decode_checked(raw, bit_count, value_str):
+    account = decode(raw, bit_count)
+    check_typed(account, value_str)
+    return account
+
+
+def _no_other_typed(row, reason):
+    if any(row.get(key) is not None for key in ("value_bool", "value_f64", "value_i64")):
+        raise WireError(reason)
+
+
 def _identity(row, declarations):
     group, name = row["group_path"], row["field_name"]
     handle, checksum = FIELDS[name]
@@ -74,6 +95,7 @@ def _identity(row, declarations):
 
 def _subject(row, declarations):
     _identity(row, declarations)
+    _no_other_typed(row, "subject_columns")
     raw, value = row["raw_bits"], row["value_str"]
     if not isinstance(raw, bytes) or row["bit_count"] != 328 or len(raw) != 41:
         raise WireError("subject_framing")
@@ -85,7 +107,8 @@ def _subject(row, declarations):
 
 def _check_stream(path, checkpoint, declarations, players, build):
     columns = ["group_path", "actor_net_guid", "object_net_guid", "field_name", "handle",
-               "compatible_checksum", "raw_bits", "bit_count", "value_str"]
+               "compatible_checksum", "raw_bits", "bit_count", "value_bool", "value_f64",
+               "value_i64", "value_str"]
     if checkpoint:
         columns.append("checkpoint_index")
     groups, names = pa.array(GROUPS), pa.array(list(FIELDS))
@@ -123,8 +146,10 @@ def _check_stream(path, checkpoint, declarations, players, build):
             if checkpoint and index is None:
                 raise WireError("missing_checkpoint_index")
             _identity(row, declarations)
+            _no_other_typed(row, "unique_id_columns")
             account = decode(row["raw_bits"], row["bit_count"])
             decoded += 1
+            check_typed(account, row["value_str"])
             other += bool(by_id[index, account] - {actor})
             if len(subjects[key]) != 1:
                 raise WireError("missing_or_ambiguous_subject")

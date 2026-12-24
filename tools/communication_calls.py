@@ -33,6 +33,7 @@ FIRST = effects.SOURCE_FIRST | {effects.PREFIX + n for n in ("12.05", "12.06", "
 SWITCH_FIELDS = (("Group_4_2284C73E48C4CFE92376BB9EBCB23D16", 4015796765),
                  ("State_5_0CB1F7E342A29E59B5B9D880FA5BEB5A", 90970890))
 REQUIRED = {"Event", "Priority", "RandomSeed"}
+SEED_CHECKSUM = 421145256
 TEAM_RANGE, ALL_RANGE = "MustBeInRangeToStart", "Must Be in Range to Start"
 TEAM_SWITCH, ALL_SWITCH = "AKSwitchArray", "AkSwitchArray"
 
@@ -45,7 +46,7 @@ def _layout(build, fn, args, switch, seed):
     """Only admit an array argument when its child declarations agree too."""
     slots = {0: ("Event", 2578340958), 1: ("Priority", 3577416193 if build in FIRST else 2146801015),
              2: ("ToSelf", 733345932), 3: ("ToAllies", 1572189330),
-             switch - 2: ("QueueTimeout", 2140361407), seed: ("RandomSeed", 421145256)}
+             switch - 2: ("QueueTimeout", 2140361407), seed: ("RandomSeed", SEED_CHECKSUM)}
     if build not in effects.INDEXED_SOURCE:
         slots[12] = ("InitialDelay", 591136853)
     if fn == ALL:
@@ -94,6 +95,16 @@ def _switches(row, slot):
 
 def _guid(row):
     return reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+
+
+def _random_seed(row):
+    # _layout verifies the RandomSeed checksum. The optional Int32
+    # projection is signed, but the report preserves the unsigned word.
+    typed = row["value_i64"]
+    if ((typed is not None and type(typed) is not int)
+            or any(row[k] is not None for k in ("value_str", "value_bool", "value_f64"))):
+        raise WireError("effect_scalar_value")
+    return payload.scalar(row, "<i", "value_i64") & 0xFFFFFFFF
 
 
 class Decoder:
@@ -178,7 +189,7 @@ class Decoder:
         switch = TEAM_SWITCH if fn == TEAM else ALL_SWITCH
         return {**self._event(args["Event"], fn, character), "component_net_guid": obj, "component_path": label,
                 "priority": payload.small(args["Priority"], 3, "value_i64"),
-                "random_seed": payload.scalar(args["RandomSeed"], "<I", "value_i64"),
+                "random_seed": _random_seed(args["RandomSeed"]),
                 "to_self": flag("ToSelf"), "to_allies": flag("ToAllies"), "to_enemies": flag("ToEnemies"),
                 "to_specific_allies": flag("ToSpecificAllies"), "specific_allies": allies,
                 "waits_on_announcer": flag("WaitsOnAnnouncer"), "wait_component_net_guid": wait,

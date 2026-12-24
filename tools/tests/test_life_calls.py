@@ -114,7 +114,7 @@ class LifeTests(unittest.TestCase):
     def test_values_padding_and_typed_conflicts(self):
         for call in (reset(scale=(1., .9, 1.)), reset(rotation=(0., 0., -1.01)),
                      reset(rotation=(0., 1., 0.)), reset(rotation=(.001, 0., 0.)),
-                     reset(rotation=(0., 0., float("nan"))), edit(reset(), 0, value_i64=300),
+                     reset(rotation=(0., 0., float("nan"))),
                      edit(reset(), 0, raw_bits=b"\x59\x05\x00", bit_count=24),
                      edit(reset(), 2, value_str="(0,0,0)"), edit(reset(), 1, value_str=None),
                      edit(revive(), 3, value_i64=2), revive(left=-1), revive(right=0),
@@ -122,3 +122,28 @@ class LifeTests(unittest.TestCase):
                      edit(revive(), 0, raw_bits=packed(140), bit_count=16)):
             with self.assertRaises(WireError):
                 calls.decode(roster(), call)
+
+    def test_reset_character_accepts_only_exact_typed_reference(self):
+        for a in (66, 300, 17544):
+            r = roster(target=a)
+            self.assertEqual(calls.decode(r, edit(reset(target=a), 0, value_i64=a)),
+                             calls.decode(r, reset(target=a)))
+        for changed in (dict(value_i64=301), dict(value_i64=True), dict(value_i64="300"),
+                        dict(value_i64=300.), dict(value_bool=True), dict(value_bool=False),
+                        dict(value_i64=300, value_bool=True), dict(value_i64=300, value_f64=300.),
+                        dict(value_i64=300, value_str="300"),
+                        dict(value_i64=300, compatible_checksum=11),
+                        dict(value_i64=300, raw_bits=packed(140)),
+                        dict(value_i64=300, bit_count=24)):
+            with self.assertRaises(WireError):
+                calls.decode(roster(), edit(reset(), 0, **changed))
+        r = roster()
+        r.declared[RESET_ARGS][0] = ("ShooterCharacter", 3160740818)
+        with self.assertRaises(WireError):
+            calls.decode(r, edit(reset(), 0, value_i64=300))
+        for wrong in (dict(group_path="impostor"), dict(object_net_guid=20), dict(handle=34)):
+            r = roster()
+            r.declared["impostor"] = r.declared[CNC].copy()
+            call = [(i, dict(row, **wrong)) for i, row in edit(reset(), 0, value_i64=300)]
+            with self.assertRaises(WireError):
+                calls.decode(r, call)

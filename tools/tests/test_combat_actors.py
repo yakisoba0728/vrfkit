@@ -7,7 +7,7 @@ import unittest
 import support  # Puts tools/ on sys.path.
 from effect_links import witness
 from movement_evidence import Actors
-from test_check_unique_ids import ONE, TWO, account
+from test_check_unique_ids import ONE, TWO, account, projection
 from test_combat_reports import actor
 from wire_fixtures import field_row, packed
 import combat_actors as roster
@@ -96,6 +96,55 @@ class ActorTests(unittest.TestCase):
             self.assertNotIn(account(TWO).hex(), repr(item))
         sample = witness(dict(original, field_name="Other", group_path=None, raw_bits=b"*", bit_count=8), 12, None)
         self.assertEqual(sample["raw_bits_hex"], "2a")
+
+    def test_accepts_canonical_typed_unique_id_and_keeps_redaction(self):
+        typed = projection(subject=ONE)
+        src = [dict(row(30, "UniqueId", ONE), value_str=typed), *records()[1:]]
+        idx, out = read(src)
+        self.assertEqual({r["status"] for r in out}, {"decoded"})
+        self.assertEqual(idx.resolve(ONE, AT, 1), {"player_state_net_guid": 30,
+                                                   "identity_row_ordinal": 0})
+        for private in (ONE, TWO, typed, account(ONE).hex(), account(TWO).hex()):
+            self.assertNotIn(private, repr(out))
+
+    def test_rejects_disagreeing_typed_unique_id_without_leaking(self):
+        bad_values = [
+            projection(prefix=7), projection(prefix=249), projection(kind="Steam"),
+            projection(subject=TWO),
+            '{"prefix":248,"type":"Riot"}',
+            '{"prefix":248,"type":"Riot","id":"' + ONE + '","extra":1}',
+            '{"prefix":248,"prefix":248,"type":"Riot","id":"' + ONE + '"}',
+            '{"prefix":248.0,"type":"Riot","id":"' + ONE + '"}',
+            '{"prefix":"248","type":"Riot","id":"' + ONE + '"}',
+            '{"prefix":248,"type":"Riot","id":248}',
+            '{"type":"Riot","prefix":248,"id":"' + ONE + '"}',
+            '{"prefix": 248, "type": "Riot", "id": "' + ONE + '"}',
+            "{not json", "[]", "null",
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad[:40]):
+                idx, out = read([dict(row(30, "UniqueId", ONE), value_str=bad)])
+                self.assertNotEqual(out[0]["status"], "decoded")
+                self.assertIsNone(out[0]["value"])
+                self.assertIsNone(idx.resolve(ONE, AT, 1))
+                for private in (ONE, TWO, bad, account(ONE).hex()):
+                    self.assertNotIn(private, repr(out))
+
+    def test_other_typed_columns_remain_fail_closed(self):
+        typed = projection()
+        for extra in ({"value_i64": 1}, {"value_bool": True}, {"value_f64": 1.0}):
+            with self.subTest(extra=extra):
+                idx, out = read([dict(row(30, "UniqueId", ONE), value_str=typed, **extra)])
+                self.assertNotEqual(out[0]["status"], "decoded")
+                self.assertIsNone(idx.resolve(ONE, AT, 1))
+                self.assertNotIn(typed, repr(out))
+        for item in records():
+            if item["field_name"] == "UniqueId":
+                continue
+            with self.subTest(field=item["field_name"], actor=item["actor_net_guid"]):
+                idx, out = read([dict(item, value_str=typed)])
+                self.assertNotEqual(out[0]["status"], "decoded")
+                self.assertNotIn(typed, repr(out))
 
     def test_renamed_identity_cuts_an_earlier_binding(self):
         for name in ("Renamed", "Owner", "SpawnedCharacter"):

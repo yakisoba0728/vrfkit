@@ -49,11 +49,32 @@ class PulseTests(unittest.TestCase):
                             dict(raw_bits=b"\0\1"), dict(raw_bits=b""), dict(bit_count=width),
                             dict(compatible_checksum=22), dict(field_name="CallAnother"), dict(handle=1),
                             dict(actor_net_guid=202), dict(channel_index=42), dict(object_net_guid=202),
-                            dict(group_path=P + C), dict(value_i64=1), dict(value_f64=1.), dict(value_bool=True),
+                            dict(group_path=P + C), dict(value_i64=1), dict(value_f64=1.),
                             dict(value_str="true")):
                 with self.subTest(present=present, change=changed), self.assertRaises(WireError):
                     f.pulse(pulse(present) | changed, VERSION, SCHEMA, actor())
             self.assertRaises(WireError, f.pulse, pulse(present), VERSION, SCHEMA, actor(P))
+
+    def test_exact_typed_true_is_optional_but_never_on_empty_marker(self):
+        typed = pulse() | {"value_bool": True}
+        self.assertIs(f.pulse(typed, VERSION, SCHEMA, actor()), True)
+        self.assertRaises(WireError, f.pulse, pulse(False) | {"value_bool": True}, VERSION, SCHEMA, actor())
+        for present in (True, False):
+            for changed in (dict(value_bool=False), dict(value_bool=1), dict(value_bool="true"),
+                            dict(value_i64=1), dict(value_i64=True), dict(value_f64=1.),
+                            dict(value_str="true"), dict(value_bool=True, value_i64=1),
+                            dict(value_bool=True, value_f64=1.), dict(value_bool=True, value_str="true")):
+                with self.subTest(present=present, change=changed), self.assertRaises(WireError):
+                    f.pulse(pulse(present) | changed, VERSION, SCHEMA, actor())
+        self.assertRaises(WireError, f.pulse, typed, VERSION, SCHEMA, actor(P))
+        for change in (dict(raw_bits=b"\0"), dict(compatible_checksum=22),
+                       dict(field_name="CallAnother"), dict(handle=1), dict(actor_net_guid=202),
+                       dict(channel_index=42), dict(object_net_guid=202), dict(group_path=P + C)):
+            self.assertRaises(WireError, f.pulse, typed | change, VERSION, SCHEMA, actor())
+        for decl in ({**SCHEMA, T + C: {0: (PULSE, 12)}},
+                     {**SCHEMA, T + ":" + PULSE: {0: ("Another", 2424469202)}},
+                     {**SCHEMA, T + ":" + PULSE: {0: ("PlayerMovingInSlowField", 0)}}):
+            self.assertRaises(WireError, f.pulse, typed, VERSION, decl, actor())
 
 
 class FootstepTests(unittest.TestCase):

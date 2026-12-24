@@ -26,6 +26,10 @@ def account(value):
     return bytes([248]) + string("Riot") + string(value)
 
 
+def projection(prefix=248, kind="Riot", subject=ONE):
+    return json.dumps({"prefix": prefix, "type": kind, "id": subject}, separators=(",", ":"))
+
+
 def pair(actor=8, account_id=ONE, subject=ONE):
     defaults = dict(time_ms=80, packet_id=7, channel_index=3, actor_net_guid=actor,
                     group_path=GROUP, checkpoint_id="shared", checkpoint_index=4)
@@ -69,7 +73,7 @@ class CheckTests(TempDirTestCase):
         if observer:
             doc["net_field_export_groups"].append(dict(path=OBSERVER, fields=decl))
             doc["replay_build"] = "++Ares-Core+release-13.04"
-        (root / "manifest.json").write_text(json.dumps(doc))
+        (root / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
         groups = [dict(checkpoint_index=i, ordinal=2, path_name_index=9, group_path=GROUP, declared_slots=220)
                   for i in (4, 5)]
         fields = [dict(checkpoint_index=i, group_ordinal=2, path_name_index=9, handle=f["handle"],
@@ -107,6 +111,63 @@ class CheckTests(TempDirTestCase):
             self.assertEqual(report["observer_verified"], 0)
         report = checker.check(self.fixture(obs, []))["fields"]
         self.assertEqual(report["reasons"], {"unvalidated_observer_build": 1})
+
+    def test_accepts_canonical_typed_unique_id_overlay_on_both_streams(self):
+        typed = projection()
+        uid, subject = pair()
+        row = dict(uid, value_str=typed)
+        src = self.fixture([row, subject], [row, subject])
+        status, printed, error = run_cli(checker.main, "--export-dir", src)
+        self.assertEqual((status, error), (0, ""))
+        for private in (ONE, typed, account(ONE).hex()):
+            self.assertNotIn(private, printed + error)
+        report = json.loads(printed)
+        for stream in ("fields", "checkpoint_fields"):
+            self.assertEqual((report[stream]["checked"], report[stream]["decoded"],
+                              report[stream]["verified"]), (1, 1, 1))
+            self.assertEqual(report[stream]["reasons"], {})
+
+    def test_rejects_noncanonical_or_disagreeing_typed_unique_id_without_leaking(self):
+        bad_values = [
+            projection(prefix=7), projection(prefix=249), projection(kind="Steam"),
+            projection(subject=TWO),
+            '{"prefix":248,"type":"Riot"}',
+            '{"prefix":248,"type":"Riot","id":"' + ONE + '","extra":1}',
+            '{"prefix":248,"prefix":248,"type":"Riot","id":"' + ONE + '"}',
+            '{"prefix":248.0,"type":"Riot","id":"' + ONE + '"}',
+            '{"prefix":"248","type":"Riot","id":"' + ONE + '"}',
+            '{"prefix":248,"type":"Riot","id":248}',
+            '{"type":"Riot","prefix":248,"id":"' + ONE + '"}',
+            '{"prefix": 248, "type": "Riot", "id": "' + ONE + '"}',
+            "{not json", "[]", "null",
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad[:40]):
+                uid, subject = pair()
+                rows = [dict(uid, value_str=bad), subject]
+                src = self.fixture(rows, rows)
+                status, printed, error = run_cli(checker.main, "--export-dir", src)
+                self.assertEqual(status, 1)
+                for private in (ONE, TWO, account(ONE).hex(), bad):
+                    self.assertNotIn(private, printed + error)
+                report = json.loads(printed)
+                for stream in ("fields", "checkpoint_fields"):
+                    self.assertEqual(report[stream]["decoded"], 1)
+                    self.assertEqual(report[stream]["verified"], 0)
+                    self.assertEqual(sum(report[stream]["reasons"].values()), 1)
+
+    def test_other_typed_columns_on_identity_rows_remain_fail_closed(self):
+        for key, value in (("value_i64", 1), ("value_bool", True), ("value_f64", 1.0)):
+            for target in ("UniqueId", "Subject"):
+                with self.subTest(key=key, target=target):
+                    uid, subject = pair()
+                    if target == "UniqueId":
+                        rows = [dict(uid, value_str=projection(), **{key: value}), subject]
+                    else:
+                        rows = [uid, dict(subject, **{key: value})]
+                    report = checker.check(self.fixture(rows, []))["fields"]
+                    self.assertEqual(report["verified"], 0)
+                    self.assertEqual(sum(report["reasons"].values()), 1)
 
     def test_counts_only_even_when_the_decoded_identities_disagree(self):
         for bad in (False, True):
@@ -149,14 +210,14 @@ class CheckTests(TempDirTestCase):
     def test_wrong_manifest_and_unknown_build_cannot_confirm_a_valid_pair(self):
         src = self.fixture(pair(), [])
         path = src / "manifest.json"
-        doc = json.loads(path.read_text())
+        doc = json.loads(path.read_text(encoding="utf-8"))
         doc["players"][0]["subject"] = TWO
-        path.write_text(json.dumps(doc))
+        path.write_text(json.dumps(doc), encoding="utf-8")
         self.assertEqual(checker.check(src)["fields"]["reasons"], {"manifest_mismatch": 1})
         doc["replay_build"] = "++Ares-Core+release-99.99"
-        path.write_text(json.dumps(doc))
+        path.write_text(json.dumps(doc), encoding="utf-8")
         self.assertEqual(checker.check(src)["fields"]["reasons"], {"unvalidated_build": 1})
-        path.write_text(json.dumps({ONE: TWO}))
+        path.write_text(json.dumps({ONE: TWO}), encoding="utf-8")
         status, printed, error = run_cli(checker.main, "--export-dir", src)
         self.assertEqual(status, 1)
         self.assertNotIn(ONE, error + printed)

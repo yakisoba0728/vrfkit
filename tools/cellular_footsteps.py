@@ -46,11 +46,15 @@ def pulse(row, build, declared, actors):
     """Return true for the transmitted bit or None for the empty argument list."""
     cg.route(build, row, actors, declared, PULSE, {cg.THORNE: 0}, 3422081457)
     args = declared.get(cg.THORNE + ":" + PULSE)
-    if any(row[k] is not None for k in ("value_bool", "value_i64", "value_f64", "value_str")):
+    typed = row["value_bool"]
+    if ((typed is not None and typed is not True)
+            or any(row[k] is not None for k in ("value_i64", "value_f64", "value_str"))):
         raise WireError("cellular_pulse_overlay")
     name, ck = row["field_name"], row["compatible_checksum"]
     pair = row["bit_count"], row["raw_bits"]
     if name == PULSE and ck is None and pair == (9, b"\0\0") and args in (None, {0: ARG}):
+        if typed:
+            raise WireError("cellular_pulse_overlay")
         return None
     if name == PULSE + "." + ARG[0] and ck == ARG[1] and pair == (1, b"\1") and args == {0: ARG}:
         return True

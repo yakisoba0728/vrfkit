@@ -49,7 +49,8 @@ class Roster:
         if (self.build not in BUILDS or not opening or actor & 1
                 or opening["channel_index"] != row["channel_index"] or not relevant(row)):
             raise WireError("combat_actor")
-        if (any(row.get(k) is not None for k in ("value_bool", "value_f64", "value_str"))
+        if (any(row.get(k) is not None for k in ("value_bool", "value_f64"))
+                or (name != "UniqueId" and row.get("value_str") is not None)
                 or (row["value_i64"] is not None and type(row["value_i64"]) is not int)):
             raise WireError("combat_columns")
         if name in COUNTERS:
@@ -71,7 +72,7 @@ class Roster:
         if name == "UniqueId":
             if row["value_i64"] is not None:
                 raise WireError("combat_identity_columns")
-            return accounts.decode(row["raw_bits"], row["bit_count"])
+            return accounts.decode_checked(row["raw_bits"], row["bit_count"], row["value_str"])
         return scalar(row, "<i", "value_i64")
 
     def observe(self, i, row):

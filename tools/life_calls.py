@@ -65,10 +65,10 @@ def player(roster, first, i, row):
 
 def _reset(roster, first, i, args):
     row = args["ShooterCharacter"]
-    _typed(row, None)
+    _typed(row, "value_i64" if row["value_i64"] is not None else None)
     if row["bit_count"] not in (8, 16, 24):
         raise WireError("life_character_width")
-    target = _body(roster, first, i, reference(row["raw_bits"], row["bit_count"]))
+    target = _body(roster, first, i, reference(row["raw_bits"], row["bit_count"], row["value_i64"]))
     for name in ("249", "Translation", "Scale3D"):
         _typed(args[name], "value_str")
     xyz, point, scale = (transform(args[k]) for k in ("249", "Translation", "Scale3D"))
