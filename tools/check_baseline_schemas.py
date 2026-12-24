@@ -48,14 +48,6 @@ KNOWN_BASELINES = {
     "bench.json", "metrics_builds.json", "export_02d4d478.json",
     "checkpoint_02d4d478.json", *CORPUS_BASELINES.values(),
 }
-METRIC_INT_FIELDS = {
-    "ability_spawns", "assists", "client_round_starts", "combat_players",
-    "deaths", "defuses", "distinct_weapons", "economy_rounds",
-    "first_bloods", "headshots", "kast_rounds", "kills", "movement_samples",
-    "plants", "players", "rounds_objective", "rounds_rpc", "shot_rays",
-    "shots", "trade_kills", "ultimate_casts",
-}
-METRIC_FIELDS = METRIC_INT_FIELDS | {"damage_dealt", "team_score"}
 
 
 def _keys(path: Path, value: dict, expected: set[str], problems: list[str]) -> None:
@@ -110,37 +102,7 @@ def validate_metrics_baseline(path: Path, data: dict) -> list[str]:
         if not _replay_name(replay):
             problems.append(f"{path.name}: replays.{build} must name a .vrf file")
     for build, values in metrics.items():
-        if not isinstance(values, dict):
-            problems.append(f"{path.name}: metrics.{build} must be an object")
-            continue
-        _keys(path, values, METRIC_FIELDS, problems)
-        for field in METRIC_INT_FIELDS:
-            if not _nonnegative_int(values.get(field)):
-                problems.append(
-                    f"{path.name}: metrics.{build}.{field} must be a "
-                    "non-negative integer"
-                )
-        damage = values.get("damage_dealt")
-        if (
-            not isinstance(damage, float)
-            or not math.isfinite(damage)
-            or damage < 0
-        ):
-            problems.append(
-                f"{path.name}: metrics.{build}.damage_dealt must be a "
-                "non-negative finite float"
-            )
-        score = values.get("team_score")
-        if not isinstance(score, dict):
-            problems.append(f"{path.name}: metrics.{build}.team_score must be an object")
-            continue
-        _keys(path, score, {"Blue", "Red"}, problems)
-        for team in ("Blue", "Red"):
-            if not _nonnegative_int(score.get(team)):
-                problems.append(
-                    f"{path.name}: metrics.{build}.team_score.{team} must be a "
-                    "non-negative integer"
-                )
+        problems.extend(f"{path.name}: {problem}" for problem in sc.metric_problems(build, values))
     return problems
 
 

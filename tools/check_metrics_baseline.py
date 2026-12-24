@@ -329,6 +329,17 @@ def main() -> int:
     if not args.update and sc.missing_sections(args.baseline, document, ("metrics",)):
         return 2
     stored = document.get("metrics", {})
+    # Only a scoped update copies existing records. A full run can retire a
+    # build, and either kind of update can repair the records it replaces.
+    if args.update and args.only:
+        for build in sorted(stored.keys() - builds.keys()):
+            if build not in replays:
+                console(f"FAILED: metrics.{build} has no replay", file=sys.stderr)
+                return 2
+            problems = sc.metric_problems(build, stored[build])
+            if problems:
+                console(f"FAILED: {problems[0]}", file=sys.stderr)
+                return 2
 
     print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
           f"{args.jobs}-wide")
@@ -356,6 +367,8 @@ def main() -> int:
     for build, values in sorted(results.items()):
         for msg in invariants(values):
             broken.append(f"{build}: {msg}")
+        if args.update:
+            broken.extend(sc.metric_problems(build, values))
 
     if broken:
         print(f"\nFAILED: {len(broken)} invariant violation(s)", file=sys.stderr)

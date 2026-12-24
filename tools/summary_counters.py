@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import ntpath
 import os
 import re
@@ -482,6 +483,41 @@ def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
                 if not isinstance(record, dict):
                     raise ValueError(f"baseline {path}: {key}.{name} must be an object")
     return document
+
+
+METRIC_INT_FIELDS = {
+    "ability_spawns", "assists", "client_round_starts", "combat_players",
+    "deaths", "defuses", "distinct_weapons", "economy_rounds",
+    "first_bloods", "headshots", "kast_rounds", "kills", "movement_samples",
+    "plants", "players", "rounds_objective", "rounds_rpc", "shot_rays",
+    "shots", "trade_kills", "ultimate_casts",
+}
+METRIC_FIELDS = METRIC_INT_FIELDS | {"damage_dealt", "team_score"}
+
+
+def metric_problems(build: str, values: dict) -> list[str]:
+    """Check a single pinned record for both custom and committed baselines."""
+    name = f"metrics.{build}"
+    if not isinstance(values, dict):
+        return [f"{name} must be an object"]
+    problems = []
+    if values.keys() != METRIC_FIELDS:
+        problems.append(f"{name}: keys are {sorted(values)}, expected {sorted(METRIC_FIELDS)}")
+    for field in sorted(METRIC_INT_FIELDS):
+        value = values.get(field)
+        if type(value) is not int or value < 0:
+            problems.append(f"{name}.{field} must be a non-negative integer")
+    damage = values.get("damage_dealt")
+    if type(damage) is not float or not math.isfinite(damage) or damage < 0:
+        problems.append(f"{name}.damage_dealt must be a non-negative finite float")
+    score = values.get("team_score")
+    if not isinstance(score, dict) or score.keys() != {"Blue", "Red"}:
+        problems.append(f"{name}.team_score must be an object with Blue and Red scores")
+    else:
+        for team in ("Blue", "Red"):
+            if type(score[team]) is not int or score[team] < 0:
+                problems.append(f"{name}.team_score.{team} must be a non-negative integer")
+    return problems
 
 
 def field_changed(stored: dict, current: dict, key: str) -> bool:

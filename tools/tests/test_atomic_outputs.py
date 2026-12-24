@@ -16,6 +16,7 @@ import check_metrics_baseline
 import compare_with_csharp
 import extract_active_effects
 import extract_spike_carrier
+import summary_counters as sc
 
 
 class AtomicOutputTests(TempDirTestCase):
@@ -224,14 +225,9 @@ class AtomicOutputTests(TempDirTestCase):
         for path in (executable, compute_metrics, replay):
             path.write_bytes(b"fixture")
         baseline = root / "metrics.json"
-        healthy = {
-            "rounds_rpc": 1,
-            "rounds_objective": 1,
-            "team_score": {"Blue": 1},
-            "players": 1,
-            "kills": 0,
-            "damage_dealt": 0,
-        }
+        healthy = dict.fromkeys(sc.METRIC_INT_FIELDS, 0)
+        healthy.update(rounds_rpc=1, rounds_objective=1, players=1,
+                       team_score={"Blue": 1, "Red": 0}, damage_dealt=0.0)
 
         def update():
             with mock.patch.multiple(check_metrics_baseline, COMPUTE_METRICS=compute_metrics,

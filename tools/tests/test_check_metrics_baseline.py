@@ -603,6 +603,50 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(written["replays"], replays)
                 self.assertEqual(set(written["metrics"]), {"custom"})
 
+    def test_scoped_update_refuses_invalid_unselected_stored_records(self):
+        replays = {"test": str(self.replay), "other": str(self.replay)}
+        baseline = self.root / "bad.json"
+        for build, record in (
+                ("other", dict(HEALTHY, kills=True)), ("other", dict(HEALTHY, kills=1.0)),
+                ("other", dict(HEALTHY, damage_dealt=0)), ("other", dict(HEALTHY, damage_dealt=True)),
+                ("other", dict(HEALTHY, team_score={"Blue": 6})),
+                ("other", dict(HEALTHY, team_score={"Blue": 6, "Red": 0, "Green": 0})),
+                ("other", dict(HEALTHY, team_score={"Blue": True, "Red": 5})),
+                ("other", dict(HEALTHY, team_score=[])),
+                ("other", {k: v for k, v in HEALTHY.items() if k != "shot_rays"}),
+                ("other", dict(HEALTHY, extra=1)), ("ghost", HEALTHY)):
+            with self.subTest(build=build, record=record), mock.patch.object(guard, "ThreadPoolExecutor") as workers:
+                original = json.dumps({"replays": replays, "metrics": {build: record}}).encode()
+                baseline.write_bytes(original)
+                code, output = self.run_main(["--baseline", baseline, "--update"])
+                self.assertEqual(code, 2, output)
+                self.assertIn(f"metrics.{build}", output)
+                self.assertEqual(baseline.read_bytes(), original)
+                workers.assert_not_called()
+
+    def test_scoped_update_keeps_valid_unselected_records_and_repairs_the_target(self):
+        baseline = self.root / "keep.json"
+        replays = {"test": str(self.replay), "other": str(self.replay)}
+        stored = {"test": {"kills": False}, "other": HEALTHY}
+        baseline.write_text(json.dumps({"replays": replays, "metrics": stored}), encoding="utf-8")
+        with mock.patch.object(guard, "run_pipeline", return_value=(RAW_METRICS, "ok", "")):
+            code, output = self.run_main(["--baseline", baseline, "--update"])
+        self.assertEqual(code, 0, output)
+        written = json.loads(baseline.read_text(encoding="utf-8"))
+        self.assertEqual(written["metrics"], {"test": guard.extract(RAW_METRICS), "other": HEALTHY})
+
+    def test_update_refuses_a_malformed_fresh_team_score_shape(self):
+        fresh = copy.deepcopy(RAW_METRICS)
+        fresh["objective"]["team_score"] = {"Blue": 6}
+        original = json.dumps({"metrics": {"test": guard.extract(RAW_METRICS)}})
+        baseline = self.root / "fresh.json"
+        baseline.write_text(original, encoding="utf-8")
+        with mock.patch.object(guard, "run_pipeline", return_value=(fresh, "ok", "")):
+            code, output = self.run_main(["--baseline", baseline, "--update"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("team_score", output)
+        self.assertEqual(baseline.read_text(encoding="utf-8"), original)
+
     def test_a_stored_windows_label_resolves_by_separator_without_rewriting_its_key(self):
         """Resolve the pinned directory separately from the bare replay root."""
         self.stage_metrics(RAW_METRICS)
