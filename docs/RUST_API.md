@@ -542,6 +542,13 @@ buckets, it admits them in the incoming report's `top_n` order. Other
 failures still count toward `overflow_errors()` and `total_errors()`.
 For reproducible attribution, merge reports in the same order.
 
+One struct-array walk emits at most 65,536 leaves and 16 MiB of combined
+UTF-8 paths (`MAX_TOTAL_LEAVES` and `MAX_TOTAL_PATH_BYTES`). The first
+excess stops emission and increments `ArrayDecodeStats::truncations` once.
+The walker checks the remaining framing. A new walk starts with both
+budgets restored, including when reusing a `StructArrayDecoder`. Keep the
+raw parent and check `is_clean()` before treating the leaves as complete.
+
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
 or check values it has no reason to retain.

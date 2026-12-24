@@ -10,9 +10,9 @@
 //!
 //! Limits: [`MAX_ELEMENTS`] 4096 (real data peaks ~50), [`MAX_FIELDS_PER_ELEMENT`]
 //! 128 and [`MAX_RECURSION_DEPTH`] 12 (real data is 4-5 deep). A limit hit keeps
-//! the remaining bits and counts a truncation; nothing panics. The leaves of
-//! one decode are capped too ([`MAX_TOTAL_LEAVES`]): the per-level limits
-//! multiply across nesting, so they alone bound nothing.
+//! the remaining bits and counts a truncation. Per-level limits multiply
+//! across nesting. [`MAX_TOTAL_LEAVES`] and [`MAX_TOTAL_PATH_BYTES`] bound
+//! the output of a whole walk, which can repeat one declaration many times.
 //!
 //! One [`FlattenedField`] per leaf, with a path such as
 //! `Rounds[3].Reports[1].DamageDealt`, or `Rounds[0]._h18` where no name is known.
@@ -40,6 +40,11 @@ pub const MAX_RECURSION_DEPTH: u32 = 12;
 /// truncation, bounding the output of a payload that nests many full levels.
 pub const MAX_TOTAL_LEAVES: usize = 65_536;
 
+/// Combined UTF-8 bytes of all emitted paths, including indices and separators.
+/// The first leaf that would exceed either output limit ends emission for
+/// this walk and counts one truncation. Framing and error counting continue.
+pub const MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
+
 /// A single flattened field emitted from array decoding.
 #[derive(Debug, Clone, Default)]
 pub struct FlattenedField {
@@ -61,7 +66,7 @@ pub struct ArrayDecodeStats {
     pub elements_decoded: u64,
     /// Total leaf fields emitted.
     pub fields_emitted: u64,
-    /// Number of times a limit was hit (element count, field count, or depth).
+    /// Number of times a count, depth or output limit was hit.
     pub truncations: u64,
     /// Read failures or declared-vs-available overruns; the walk abandons the
     /// rest of the stream, so this is the only sign leaves were lost.
@@ -222,7 +227,7 @@ impl StructArrayDecoder {
             path: &mut self.path,
             output: &mut self.fields,
             used: 0,
-            leaf_cap_hit: false,
+            path_bytes_left: Some(MAX_TOTAL_PATH_BYTES),
         };
         walk_root(data, bit_count, &mut sink, stats);
         let used = sink.used;
@@ -447,8 +452,8 @@ struct StructSink<'a, 'd> {
     output: &'a mut Vec<FlattenedField>,
     /// Previous calls may have left more rows in the vector.
     used: usize,
-    /// The leaf cap was reached and its truncation already counted.
-    leaf_cap_hit: bool,
+    /// None after either output limit has counted its truncation.
+    path_bytes_left: Option<usize>,
 }
 
 impl StructSink<'_, '_> {
@@ -460,17 +465,20 @@ impl StructSink<'_, '_> {
         mut sub: BitReader<'_>,
         label: impl FnOnce(&mut String),
     ) {
-        if self.used >= MAX_TOTAL_LEAVES {
-            // One truncation however many leaves follow: the walk goes on
-            // without allocating, so the rest of the stream is still tallied.
-            stats.truncations += u64::from(!self.leaf_cap_hit);
-            self.leaf_cap_hit = true;
+        let Some(remaining) = self.path_bytes_left else {
             return;
-        }
-        let bit_count = sub.bits_remaining();
+        };
         let prefix_len = self.path.len();
         self.path.push('.');
         label(self.path);
+        if self.used >= MAX_TOTAL_LEAVES || self.path.len() > remaining {
+            self.path.truncate(prefix_len);
+            self.path_bytes_left = None;
+            stats.truncations += 1;
+            return;
+        }
+        self.path_bytes_left = Some(remaining - self.path.len());
+        let bit_count = sub.bits_remaining();
         if self.output.len() == self.used {
             self.output.push(FlattenedField::default());
         }
@@ -1640,6 +1648,24 @@ mod tests {
         assert_eq!(stats.truncations, 1, "{stats:?}");
         assert_eq!(stats.elements_decoded, 4096);
         assert_eq!(stats.errors, 0, "{stats:?}");
+    }
+
+    #[test]
+    fn total_path_bytes_are_capped_and_counted_once() {
+        // The 4-byte prefix and a multibyte name take exactly 1 MiB per leaf.
+        let name = "\u{e9}".repeat((1 << 19) - 2);
+        let expected = format!("[0].{name}");
+        let declared = [Some(name.as_str())];
+        let mut decoder = StructArrayDecoder::default();
+        for (count, truncations) in [(18, 1), (16, 0)] {
+            let (data, bits) = many_leaves(1, count);
+            let mut stats = ArrayDecodeStats::default();
+            let fields = decoder.decode(&data, bits, None, &declared, &mut stats);
+            assert_eq!(fields.len(), 16);
+            assert!(fields.iter().all(|f| f.path == expected));
+            assert_eq!(stats.fields_emitted, 16);
+            assert_eq!(anomalies(&stats), [0, truncations, 0, 0, 0], "{stats:?}");
+        }
     }
 
     #[test]
