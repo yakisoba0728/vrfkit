@@ -231,12 +231,10 @@ fn walk_chunks(
                 }
             },
             ChunkType::Event => {
-                main.read_payload(size, &mut payload)?;
-                on_chunk(Chunk::Event(&payload))?;
+                on_chunk(Chunk::Event(main.read_payload(size, &mut payload)?))?;
             }
             ChunkType::Checkpoint if checkpoints => {
-                main.read_payload(size, &mut payload)?;
-                on_chunk(Chunk::Checkpoint(&payload))?;
+                on_chunk(Chunk::Checkpoint(main.read_payload(size, &mut payload)?))?;
             }
             ChunkType::Checkpoint => {
                 // Main-only callers count snapshots without buffering.
@@ -264,8 +262,7 @@ impl CheckpointInput {
         let mut payload = Vec::new();
         while let Some((kind, size)) = chunks.next_header()? {
             if kind == ChunkType::Checkpoint {
-                chunks.read_payload(size, &mut payload)?;
-                on_checkpoint(&payload)?;
+                on_checkpoint(chunks.read_payload(size, &mut payload)?)?;
             } else {
                 chunks.skip_payload(size)?;
             }
@@ -305,14 +302,15 @@ impl FileChunks {
         Ok(header)
     }
 
-    /// Read the `size`-byte body the last header declared into `buf`, which
-    /// is resized and reused without zeroing initialized bytes. Only bodies
-    /// that are buffered are bounded:
-    /// a skipped one is seeked over and costs no memory, which keeps the
-    /// errors of a walk identical to the slice path's. The bound and the
-    /// reservation are checked before any byte is read, so a crafted header
-    /// on a large file is an error, not a multi-gigabyte allocation.
-    fn read_payload(&mut self, size: usize, buf: &mut Vec<u8>) -> Result<(), CliError> {
+    /// Return just the body declared by the last header. Keep any initialized
+    /// suffix so a small Event between large ReplayData chunks does not force
+    /// the serial decoder to zero those bytes again. Only buffered bodies
+    /// need the size cap. Check it and reserve before reading any bytes.
+    fn read_payload<'a>(
+        &mut self,
+        size: usize,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], CliError> {
         if size > MAX_ENCODED_CHUNK_SIZE as usize {
             return Err(ContainerError::InvalidChunkSize {
                 size: i32::try_from(size).unwrap_or(i32::MAX),
@@ -327,14 +325,12 @@ impl FileChunks {
                 )
             })?;
             buf.resize(size, 0);
-        } else {
-            buf.truncate(size);
         }
         if let Err(error) = self.file.read_exact(&mut buf[..size]) {
             buf.clear();
             return Err(error.into());
         }
-        Ok(())
+        Ok(&buf[..size])
     }
 
     fn skip_payload(&mut self, size: usize) -> Result<(), CliError> {
@@ -343,5 +339,57 @@ impl FileChunks {
             self.file.seek(SeekFrom::Start(self.position))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pass::replay_fixtures::replay_data;
+    use vrf_testkit::{
+        Info, TestDir, archive_with_unread_input, chunk, header_payload, replay_info,
+    };
+
+    #[test]
+    fn mixed_chunk_walk_exposes_only_the_current_payload() {
+        let dir = TestDir::temp();
+        let path = dir.join("walk.vrf");
+        let data_chunk = |plain: &[u8], unread: usize| {
+            let archive = archive_with_unread_input(plain, unread);
+            chunk(1, &replay_data(&archive, plain.len()))
+        };
+        let info = Info {
+            compressed: true,
+            ..Info::default()
+        };
+        let mut data = replay_info(&info);
+        data.extend(chunk(0, &header_payload()));
+        data.extend(data_chunk(b"large replay data", 0));
+        data.extend(chunk(3, b"small event"));
+        data.extend(chunk(2, b"cp"));
+        data.extend(chunk(3, b""));
+        data.extend(data_chunk(b"short", 3));
+        std::fs::write(&path, data).unwrap();
+        for serial in [true, false] {
+            let (preamble, input) = FileInput::open(&path).unwrap();
+            let replay = Replay::new(&preamble);
+            let mut index = 0;
+            let mut check = |chunk: Chunk<'_>| {
+                match (index, chunk) {
+                    (0, Chunk::ReplayData(d, 0)) => assert_eq!(d, b"large replay data"),
+                    (1, Chunk::Event(d)) => assert_eq!(d, b"small event"),
+                    (2, Chunk::Checkpoint(d)) => assert_eq!(d, b"cp"),
+                    (3, Chunk::Event(d)) => assert!(d.is_empty()),
+                    (4, Chunk::ReplayData(d, 3)) => assert_eq!(d, b"short"),
+                    _ => panic!("unexpected chunk {index} with serial={serial}"),
+                }
+                index += 1;
+                Ok(())
+            };
+            let unknown = input
+                .walk(&replay, true, serial, &mut |_, _| Ok(()), &mut check)
+                .unwrap();
+            assert_eq!((unknown, index), (0, 5));
+        }
     }
 }
