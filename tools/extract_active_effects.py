@@ -28,7 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, export_inputs, refuse_input_path, staged_pair
+from atomic_io import atomic_write_file, console, export_inputs, refuse_input_path, staged_pair
 from wire_bits import iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -323,7 +323,7 @@ def main(argv=None) -> int:
             if any(target in path.resolve().parents for path in outputs[:i]):
                 raise ValueError("one output cannot contain the other")
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
     rows, tally = build_with_tally(args.export)
@@ -338,25 +338,25 @@ def main(argv=None) -> int:
 
     by_type = Counter(r["effect_type"] for r in rows)
     by_kind = Counter(r["actor_kind"] for r in rows)
-    print(f"wrote {args.out} ({len(rows)} effect instances)")
+    console(f"wrote {args.out} ({len(rows)} effect instances)")
     # Zeros included: a family that stopped matching must read as 0.
     for t in EFFECT_TYPES:
         print(f"  {t:12s} {by_type[t]}")
     print("  by actor kind (class leaf prefix):")
     for k in ACTOR_KIND_ORDER:
-        print(f"    {k:12s} {by_kind[k]}")
+        console(f"    {k:12s} {by_kind[k]}")
     open_ended = sum(1 for r in rows if r["close_ms"] is None)
     print(f"  {'open-ended':12s} {open_ended}")
     print(f"  {'':12s} ({tally['went_dormant']} instance(s) went dormant at "
           f"some point, open-ended or not)")
     if args.tracks:
-        print(f"wrote {args.tracks} ({len(track_rows)} track rows)")
+        console(f"wrote {args.tracks} ({len(track_rows)} track rows)")
         for field in TRACK_FIELDS:
             source = field.split(".", 1)[0]
             print(f"  {source}: {sum(r['source'] == source for r in track_rows)}")
         print(f"  untyped rows, kept with null coordinates: {sum(untyped.values())}")
         for name, count in untyped.most_common():
-            print(f"    {name}: {count}")
+            console(f"    {name}: {count}")
     return 0
 
 

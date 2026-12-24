@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_text, strict_json_loads
+from atomic_io import atomic_write_text, console, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = sc.DEFAULT_EXE
@@ -289,31 +289,31 @@ def main() -> int:
     try:
         replays, stored = _inputs(args.baseline)
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     unknown = sorted(set(args.only or ()) - set(replays))
     if unknown:
-        print(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
+        console(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
         return 2
 
     if not args.exe.is_file():
-        print(f"executable not found: {args.exe}\n"
-              f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
+        console(f"executable not found: {args.exe}\n"
+                f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
         return 2
     if not COMPUTE_METRICS.is_file():
-        print(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n"
-              f"set VRFKIT_VALPLAY_DIR to the valplay checkout root",
-              file=sys.stderr)
+        console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n"
+                f"set VRFKIT_VALPLAY_DIR to the valplay checkout root",
+                file=sys.stderr)
         return 2
 
     builds = {k: v for k, v in replays.items()
               if args.only is None or k in args.only}
     if not builds:
-        print(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
+        console(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
         return 2
     if not args.update and not args.baseline.is_file():
-        print(f"\nbaseline not found: {args.baseline}\n"
-              f"create it with --update", file=sys.stderr)
+        console(f"\nbaseline not found: {args.baseline}\n"
+                f"create it with --update", file=sys.stderr)
         return 2
 
     print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
@@ -327,13 +327,13 @@ def main() -> int:
         ):
             if values is None:
                 failures.append(f"{build}: {err}")
-                print(f"  {build}  PIPELINE FAILED  {err}")
+                console(f"  {build}  PIPELINE FAILED  {err}")
             else:
                 results[build] = values
-                print(f"  {build}  rounds={values['rounds_objective']:>3} "
-                      f"score={values['team_score']} "
-                      f"players={values['players']:>2} "
-                      f"kills={values['kills']:>4}")
+                console(f"  {build}  rounds={values['rounds_objective']:>3} "
+                        f"score={values['team_score']} "
+                        f"players={values['players']:>2} "
+                        f"kills={values['kills']:>4}")
     elapsed = time.time() - started
     print(f"elapsed {elapsed:.1f}s")
 
@@ -346,16 +346,16 @@ def main() -> int:
     if broken:
         print(f"\nFAILED: {len(broken)} invariant violation(s)", file=sys.stderr)
         for msg in broken:
-            print(f"    {msg}", file=sys.stderr)
+            console(f"    {msg}", file=sys.stderr)
         if args.update:
-            print("  baseline NOT updated -- refusing to pin a broken run.",
-                  file=sys.stderr)
+            console("  baseline NOT updated -- refusing to pin a broken run.",
+                    file=sys.stderr)
         return 1
     if failures:
         print(f"\nFAILED: {len(failures)} build(s) did not complete the pipeline",
               file=sys.stderr)
         for msg in failures:
-            print(f"    {msg}", file=sys.stderr)
+            console(f"    {msg}", file=sys.stderr)
         return 1
 
     if args.update:
@@ -370,9 +370,9 @@ def main() -> int:
         atomic_write_text(
             args.baseline, json.dumps(payload, indent=1, sort_keys=True) + "\n")
         kept = sorted(set(metrics) - set(results))
-        print(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
-              + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
-                 if kept else ""))
+        console(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
+                + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
+                   if kept else ""))
         return 0
 
     want = stored
@@ -388,10 +388,10 @@ def main() -> int:
             drift.append(f"{build}: in the baseline, MISSING from this run")
 
     if drift:
-        print(f"\nFAILED: {len(drift)} metric(s) drifted from "
-              f"{args.baseline.name}", file=sys.stderr)
+        console(f"\nFAILED: {len(drift)} metric(s) drifted from "
+                f"{args.baseline.name}", file=sys.stderr)
         for msg in drift:
-            print(f"    {msg}", file=sys.stderr)
+            console(f"    {msg}", file=sys.stderr)
         print("  If the change is intended, re-pin with --update.", file=sys.stderr)
         return 1
 

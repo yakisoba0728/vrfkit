@@ -81,6 +81,12 @@ class BatchTests(TempDirTestCase):
             self.assertEqual(modified.read_bytes(), b"manual")
             self.assertEqual(child.call_count, 2)
 
+    def test_an_unencodable_replay_name_is_escaped_on_a_strict_console(self):
+        self.replay = self.replay.rename(self.corpus / "match-\uacb0\uacfc.vrf")
+        with mock.patch.object(batch, "export_one", return_value="exported"):
+            code, out, err = run_cli(batch.main, *self.args, encoding="cp1252")
+        self.assertEqual((code, out, err), (0, "exported match-\\uacb0\\uacfc.vrf\n", ""))
+
     def test_interrupted_or_changed_input_never_publishes(self):
         def change(command, cancel):
             self.replay.write_bytes(b"changed")

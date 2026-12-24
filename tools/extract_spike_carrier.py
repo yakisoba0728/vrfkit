@@ -37,7 +37,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, export_inputs, refuse_input_path
+from atomic_io import atomic_write_file, console, export_inputs, refuse_input_path
 from player_identity import EARLIER_PROVENANCE, player_bodies
 from wire_bits import column_values, iter_selected, text_mask
 
@@ -347,7 +347,7 @@ def main() -> int:
         refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
         rows, events, malformed_round_meta, identity = build(args.export)
     except (ValueError, KeyError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
     cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
@@ -355,7 +355,7 @@ def main() -> int:
     atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
 
     by_kind = Counter(r["holder_kind"] for r in rows)
-    print(f"wrote {args.out} ({len(rows)} custody intervals)")
+    console(f"wrote {args.out} ({len(rows)} custody intervals)")
     for k in sorted(HOLDER_KINDS):
         print(f"  {k:8s} {by_kind.get(k, 0)}")
     print(f"  malformed roundStarted metadata: {malformed_round_meta} "
@@ -378,12 +378,12 @@ def main() -> int:
             f"{(who['carrier_subject'] or '?')[:8]} pawn={who['carrier_pawn_guid']}"
             + (f" via {who['via_proxy_class']}" if who["via_proxy_class"] else ""))
         round_disp = who["round_number"] if who and who["round_number"] is not None else "?"
-        print(f"  plant t={t1:>8}  round {round_disp}  {tag}")
+        console(f"  plant t={t1:>8}  round {round_disp}  {tag}")
 
     if args.show:
         print()
         for r in held:
-            print("  r%-3s %8d-%-8s %-6s %-8s pawn=%-5s %s%s" % (
+            console("  r%-3s %8d-%-8s %-6s %-8s pawn=%-5s %s%s" % (
                 r["round_number"], r["from_ms"], r["to_ms"], r["holder_kind"],
                 (r["carrier_subject"] or "?")[:8], r["carrier_pawn_guid"],
                 "in-hand " if r["in_hand"] else "",
@@ -395,7 +395,7 @@ def main() -> int:
         print(f"\nFAILED: {len(problems)} thing(s) this export could not "
               f"resolve", file=sys.stderr)
         for line in problems:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
         return 1
     return 0
 

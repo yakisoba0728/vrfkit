@@ -559,9 +559,9 @@ class MainWiringTests(TempDirTestCase):
         self.assertIn("PIPELINE FAILED", output)
         self.assertIn("'kills'", output)
 
-    def run_custom(self, *args):
+    def run_custom(self, *args, encoding=None):
         code, out, _ = run_cli(guard.main, "--exe", sys.executable, "--jobs", "1", *args,
-                               prog="check_metrics_baseline.py", merged=True)
+                               prog="check_metrics_baseline.py", merged=True, encoding=encoding)
         return code, out
 
     def test_a_custom_baseline_supplies_its_own_replays(self):
@@ -606,6 +606,15 @@ class MainWiringTests(TempDirTestCase):
         written = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertEqual(written["replays"], {"test": label})
         self.assertEqual(set(written["metrics"]), {"test"})
+
+    def test_update_writes_and_reports_an_unencodable_path_on_a_strict_console(self):
+        self.stage_metrics(RAW_METRICS)
+        baseline = self.root / "baseline-\uacb0\uacfc.json"
+        code, output = self.run_custom(
+            "--baseline", str(baseline), "--only", "test", "--update", encoding="cp1252")
+        self.assertEqual(code, 0, output)
+        self.assertTrue(baseline.is_file())
+        self.assertIn("\\uacb0\\uacfc.json", output)
 
     def test_a_baseline_without_replays_falls_back_to_the_default_map(self):
         self.stage_metrics(RAW_METRICS)

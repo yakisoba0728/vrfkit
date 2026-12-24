@@ -77,10 +77,11 @@ class MainTests(TempDirTestCase):
         path.write_bytes(b"replay")
         return path
 
-    def run_bench(self, replay: Path, extra=(), seconds=1.0) -> tuple[int, str]:
+    def run_bench(self, replay: Path, extra=(), seconds=1.0, encoding=None) -> tuple[int, str]:
         with mock.patch.object(bench, "time_export", return_value=[seconds]):
             return run_cli(bench.main, "--exe", self.exe, "--replay", replay, "--baseline", self.baseline,
-                           "--repeats", "1", *extra, prog="bench_export.py", merged=True)[:2]
+                           "--repeats", "1", *extra, prog="bench_export.py", merged=True,
+                           encoding=encoding)[:2]
 
     def read(self) -> dict:
         return json.loads(self.baseline.read_text(encoding="utf-8"))
@@ -114,6 +115,14 @@ class MainTests(TempDirTestCase):
                 self.baseline.write_text(json.dumps(stored), encoding="utf-8")
                 self.run_bench(self.replay(replay), ["--update"], seconds=7.5)
                 self.assertEqual(self.read(), want)
+
+    def test_update_writes_and_reports_an_unencodable_path_on_a_strict_console(self):
+        baseline = self.root / "bench-\uacb0\uacfc.json"
+        self.baseline = baseline
+        code, output = self.run_bench(self.replay("m.vrf"), ["--update"], encoding="cp1252")
+        self.assertEqual(code, 0, output)
+        self.assertTrue(baseline.is_file())
+        self.assertIn("\\uacb0\\uacfc.json", output)
 
     def test_a_run_compares_against_its_own_slot(self):
         self.baseline.write_text(json.dumps({"export": 1.0, "export_checkpoints": 2.5,

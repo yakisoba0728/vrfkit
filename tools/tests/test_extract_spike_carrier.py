@@ -330,6 +330,15 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 counts[parts[0]] = int(parts[1])
         self.assertEqual(counts, {"player": 2, "loose": 1, "proxy": 0, "unknown": 0})
 
+    def test_cli_escapes_an_unencodable_output_path_after_publishing(self):
+        root = self.export()
+        out = root / "\uacb0\uacfc.parquet"
+        code, stdout, err = run_cli(spike.main, "--export", root, "--out", out,
+                                    prog="extract_spike_carrier.py", encoding="cp1252")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(read_parquet(out)["owner_net_guid"].to_pylist(), [1510, 950, 45530])
+        self.assertIn(r"\uacb0\uacfc.parquet", stdout)
+
     def test_an_untyped_owner_row_is_refused_not_silently_dropped(self):
         root = self.export()
         table = read_parquet(root / "fields.parquet")

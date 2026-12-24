@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from atomic_io import atomic_write_json, export_inputs, sha256_file
+from atomic_io import atomic_write_json, console, export_inputs, sha256_file
 from corpus_scan import find_replays
 
 
@@ -101,10 +101,10 @@ def main(argv=None):
                         continue
                     result = export_one(source, root, exe, binary_hash, args.checkpoints, args.low_resource)
                     done[source] = stamp
-                    print(f"{result} {source.name}", flush=True)
+                    console(f"{result} {source.name}", flush=True)
                 except (OSError, ValueError) as exc:
                     failures += 1
-                    print(f"FAILED {source.name}: {exc}", file=sys.stderr)
+                    console(f"FAILED {source.name}: {exc}", file=sys.stderr)
             if not args.watch:
                 return int(bool(failures))
             previous = seen

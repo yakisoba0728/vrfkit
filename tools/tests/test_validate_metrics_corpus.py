@@ -220,10 +220,10 @@ class MainWiringTests(TempDirTestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def run_main(self, only=("a", "b"), extra=()):
+    def run_main(self, only=("a", "b"), extra=(), encoding=None):
         only = [arg for r in only for arg in ("--only", r)]
         code, out, _ = run_cli(guard.main, "--jobs", "1", *extra, *only,
-                               prog="validate_metrics_corpus.py", merged=True)
+                               prog="validate_metrics_corpus.py", merged=True, encoding=encoding)
         return code, out
 
     def test_one_completed_replay_does_not_mask_a_dead_one(self):
@@ -324,6 +324,14 @@ class MainWiringTests(TempDirTestCase):
                 pinned.write_text(json.dumps({"always_exact": expected}), encoding="utf-8")
                 got, output = self.run_main(("a",), ["--expect-exact", str(pinned)])
                 self.assertEqual(got, code, output)
+
+    def test_summary_writes_and_reports_an_unencodable_path_on_a_strict_console(self):
+        repo = self.root / "\uacb0\uacfc"
+        with mock.patch.object(guard, "REPO", repo):
+            code, output = self.run_main(only=("a",), encoding="cp1252")
+        self.assertEqual(code, 0, output)
+        self.assertTrue((repo / "out" / "xval_summary.json").is_file())
+        self.assertIn("\\uacb0\\uacfc", output)
 
     def test_all_replays_completing_exits_zero(self):
         code, output = self.run_main(only=("a",))

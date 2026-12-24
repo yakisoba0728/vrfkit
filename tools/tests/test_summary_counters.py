@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import REPO, TempDirTestCase
+from support import REPO, TempDirTestCase, run_cli
 import summary_counters as sc
 
 DRIVER = REPO / "crates" / "vrfkit" / "src"
@@ -105,6 +105,17 @@ class BaselineInputs(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(sc.machine_path(Path(path), "", "replay", Path("baseline.json")))
         self.assertIsNone(sc.machine_path(Path("match.vrf"), "", "replay", Path("baseline.json")))
+
+    @mock.patch.dict(os.environ, VRFKIT_REQUIRE_CORPUS="")
+    def test_missing_input_escapes_an_unencodable_path_for_skip_and_required(self):
+        message = "replay not present (corpus-\uacb0\uacfc/match.vrf)"
+        for require, code, marker in ((False, 0, "SKIP:"), (True, 2, "REQUIRED INPUT MISSING")):
+            with self.subTest(require=require):
+                got, out, err = run_cli(lambda args: sc.missing_input(message, require),
+                                        encoding="cp1252")
+                self.assertEqual((got, bool(err)), (code, require))
+                self.assertIn(marker, out + err)
+                self.assertIn("\\uacb0\\uacfc", out + err)
 
 
 class SpecTests(unittest.TestCase):
@@ -228,6 +239,14 @@ class PinOrDiffTests(unittest.TestCase):
             stored = sc.load_baseline(path)
             self.assertIsNone(sc.pin_or_diff(path, stored, {"n": 1}, False, [], diff))
             self.assertEqual(sc.pin_or_diff(path, stored, {"n": 2}, False, [], diff), 1)
+
+    def test_update_escapes_an_unencodable_baseline_on_a_strict_console(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "baseline-\uacb0\uacfc.json"
+        code, out, err = run_cli(
+            lambda args: sc.pin_or_diff(path, {}, {"n": 1}, True, [], lambda a, b: []),
+            encoding="cp1252")
+        self.assertEqual((code, err, path.is_file()), (0, "", True))
+        self.assertIn("baseline-\\uacb0\\uacfc.json", out)
 
 
 class LoadBaselineTests(TempDirTestCase):

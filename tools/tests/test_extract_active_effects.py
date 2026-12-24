@@ -13,7 +13,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
 import extract_active_effects as effects
 
 
@@ -251,6 +251,16 @@ class TracksTests(TempDirTestCase):
         with pq.ParquetFile(out / "tracks.parquet", pre_buffer=False) as source:
             self.assertEqual(source.read().num_rows, 3)
         self.assertIn("untyped rows, kept with null coordinates: 1", stdout.getvalue())
+
+    def test_cli_escapes_unencodable_output_paths_after_publishing(self):
+        out, tracks = self.root / "\uacb0\uacfc.parquet", self.root / "\ud2b8\ub799.parquet"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.export,
+                                       "--out", out, "--tracks", tracks, encoding="cp1252")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(read_parquet(out)["effect_type"].to_pylist(), ["smoke"])
+        self.assertEqual(read_parquet(tracks).num_rows, 3)
+        self.assertIn(r"\uacb0\uacfc.parquet", stdout)
+        self.assertIn(r"\ud2b8\ub799.parquet", stdout)
 
     def test_an_output_naming_an_export_table_or_the_other_output_is_refused(self):
         inputs = {path: path.read_bytes() for path in self.export.iterdir()}

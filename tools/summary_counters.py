@@ -20,7 +20,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
-from atomic_io import atomic_write_text, strict_json_loads
+from atomic_io import atomic_write_text, console, strict_json_loads
 
 DEFAULT_EXE = (Path(__file__).resolve().parents[1] / "target" / "release"
                / ("vrfkit.exe" if os.name == "nt" else "vrfkit"))
@@ -449,7 +449,7 @@ def no_exe(exe: Path) -> bool:
     """Whether the vrfkit binary is missing (a usage error, exit 2), said so."""
     if exe.is_file():
         return False
-    print(f"build the release binary first: {exe}", file=sys.stderr)
+    console(f"build the release binary first: {exe}", file=sys.stderr)
     return True
 
 
@@ -494,7 +494,7 @@ def missing_sections(path: Path, stored: dict, sections) -> bool:
     missing = [key for key in sections if key not in stored]
     if not stored or not missing:
         return False
-    print(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
+    console(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
     return True
 
 
@@ -532,9 +532,9 @@ def missing_input(message: str, require: bool) -> int:
     or VRFKIT_REQUIRE_CORPUS makes it fatal (2): a guard that fails on someone
     else's machine gets disabled."""
     if require or os.environ.get("VRFKIT_REQUIRE_CORPUS"):
-        print(f"REQUIRED INPUT MISSING: {message}", file=sys.stderr)
+        console(f"REQUIRED INPUT MISSING: {message}", file=sys.stderr)
         return 2
-    print(f"SKIP: {message}")
+    console(f"SKIP: {message}")
     return 0
 
 
@@ -548,18 +548,18 @@ def pin_or_diff(baseline: Path, stored: dict, current: dict, update: bool,
             print(f"FAILED: refusing to pin a run with {len(refusals)} figure(s) never "
                   f"measured", file=sys.stderr)
             for line in refusals[:15]:
-                print(f"  {line}", file=sys.stderr)
+                console(f"  {line}", file=sys.stderr)
             return 1
         atomic_write_text(baseline, json.dumps(current, indent=1) + "\n")
-        print(f"wrote {baseline}")
+        console(f"wrote {baseline}")
         return 0
     if not stored:
-        print(f"no baseline at {baseline} -- run with --update", file=sys.stderr)
+        console(f"no baseline at {baseline} -- run with --update", file=sys.stderr)
         return 2
     problems = diff(stored, current)
     if problems:
-        print(f"DRIFT: {len(problems)} difference(s) from {baseline.name}")
+        console(f"DRIFT: {len(problems)} difference(s) from {baseline.name}")
         for line in problems:
-            print(f"  {line}")
+            console(f"  {line}")
         return 1
     return None

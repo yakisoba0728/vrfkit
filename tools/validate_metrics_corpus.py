@@ -27,7 +27,7 @@ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import check_metrics_baseline as cmb
-from atomic_io import atomic_write_text, remove_tree, require_descendant, strict_json_loads
+from atomic_io import atomic_write_text, console, remove_tree, require_descendant, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
 VALPLAY = Path(os.environ.get("VRFKIT_VALPLAY_DIR", ""))
@@ -44,12 +44,12 @@ REPLAY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 def discover():
     """Replay ids that have both a reference metrics.json and a source .vrf."""
     if not EXPORTS.is_dir():
-        print(f"set VRFKIT_VALPLAY_DIR to the valplay checkout root; "
-              f"exports dir not found at {EXPORTS}", file=sys.stderr)
+        console(f"set VRFKIT_VALPLAY_DIR to the valplay checkout root; "
+                f"exports dir not found at {EXPORTS}", file=sys.stderr)
         return []
     if not VRF_DIR.is_dir():
-        print(f"set VRFKIT_VALPLAY_DIR to the valplay checkout root; "
-              f"corpus dir not found at {VRF_DIR}", file=sys.stderr)
+        console(f"set VRFKIT_VALPLAY_DIR to the valplay checkout root; "
+                f"corpus dir not found at {VRF_DIR}", file=sys.stderr)
         return []
     have_vrf = {p.stem for p in VRF_DIR.glob("*.vrf")}
     out = []
@@ -164,7 +164,7 @@ def main() -> int:
 
     for replay_id in ids:
         if not REPLAY_ID_RE.fullmatch(replay_id):
-            print(f"invalid replay id: {replay_id!r}", file=sys.stderr)
+            console(f"invalid replay id: {replay_id!r}", file=sys.stderr)
             return 2
     summary = REPO / "out" / "xval_summary.json"
     expected = []
@@ -175,7 +175,7 @@ def main() -> int:
             if not isinstance(expected, list) or not all(isinstance(s, str) for s in expected):
                 raise TypeError("always_exact must be a list of section names")
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            print(f"--expect-exact {args.expect_exact}: {exc!r}", file=sys.stderr)
+            console(f"--expect-exact {args.expect_exact}: {exc!r}", file=sys.stderr)
             return 2
     if cmb.sc.no_exe(VRFKIT):
         return 2
@@ -192,11 +192,11 @@ def main() -> int:
                        "error": f"{type(exc).__name__}: {exc}"}
             results.append(res)
             if res["stage"] != "ok":
-                print(f"  {res['id']}  FAILED at {res['stage']}: {res['error'][:160]}")
+                console(f"  {res['id']}  FAILED at {res['stage']}: {res['error'][:160]}")
             else:
                 n_exact = sum(1 for v in res["sections"].values() if v == "EXACT")
-                print(f"  {res['id']}  {n_exact}/{len(res['sections'])} exact"
-                      f"  ({res['elapsed_s']}s)")
+                console(f"  {res['id']}  {n_exact}/{len(res['sections'])} exact"
+                        f"  ({res['elapsed_s']}s)")
 
     ok = [r for r in results if r["stage"] == "ok"]
     if not ok:
@@ -207,7 +207,7 @@ def main() -> int:
     order = sorted(ok, key=lambda r: r["id"])
 
     print()
-    print(f"{'section':18s} " + " ".join(r["id"][:8] for r in order) + "   all-exact")
+    console(f"{'section':18s} " + " ".join(r["id"][:8] for r in order) + "   all-exact")
     print("-" * (19 + 9 * len(order) + 12))
     always = []
     for s in all_sections:
@@ -218,12 +218,12 @@ def main() -> int:
         every = all(r["sections"].get(s) == "EXACT" for r in order)
         if every:
             always.append(s)
-        print(f"{s:18s} " + "".join(marks) + ("   YES" if every else "   no"))
+        console(f"{s:18s} " + "".join(marks) + ("   YES" if every else "   no"))
 
     print()
     print(f"replays compared        : {len(ok)} of {len(ids)}")
-    print(f"sections exact on ALL {len(ok):>2}: {len(always)} / {len(all_sections)}")
-    print(f"  {', '.join(always) if always else '(none)'}")
+    console(f"sections exact on ALL {len(ok):>2}: {len(always)} / {len(all_sections)}")
+    console(f"  {', '.join(always) if always else '(none)'}")
     if len(ok) < 2:
         # "EXACT on all" over one replay is the claim this tool exists to
         # test, not evidence for it.
@@ -232,7 +232,7 @@ def main() -> int:
 
     atomic_write_text(summary, json.dumps(
         {"replays": order, "always_exact": always}, indent=1))
-    print(f"\nwrote {summary}")
+    console(f"\nwrote {summary}")
 
     lost = sorted(set(expected) - set(always))
     if args.expect_exact:
@@ -242,10 +242,10 @@ def main() -> int:
         print(f"\nFAILED: {len(dead)} of {len(ids)} replay(s) did not complete "
               f"the pipeline", file=sys.stderr)
         for line in dead[:15]:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
     if lost:
-        print(f"\nFAILED: expected EXACT on every replay, and not: {', '.join(lost)}",
-              file=sys.stderr)
+        console(f"\nFAILED: expected EXACT on every replay, and not: {', '.join(lost)}",
+                file=sys.stderr)
     return 1 if dead or lost else 0
 
 

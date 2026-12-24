@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_json
+from atomic_io import atomic_write_json, console
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "bench.json"
@@ -111,13 +111,13 @@ def main() -> int:
     try:
         stored = sc.load_baseline(args.baseline, label="replay")
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     same_replay = stored.get("replay") == args.replay.name
     if args.update and args.checkpoints and not (same_replay and "export" in stored):
         # check_baseline_schemas rejects a bench.json without `export`.
-        print(f"record the export slot for {args.replay.name} first (--update without "
-              f"--checkpoints)", file=sys.stderr)
+        console(f"record the export slot for {args.replay.name} first (--update without "
+                f"--checkpoints)", file=sys.stderr)
         return 2
     try:
         # Reject an unusable baseline before spending time on an export.
@@ -129,7 +129,7 @@ def main() -> int:
         for sample in samples:
             positive_finite(sample, "measured time")
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     seconds = statistics.median(samples)
     print(f"{key}: median {seconds:.3f}s over {args.repeats} runs "
@@ -140,7 +140,7 @@ def main() -> int:
         data = {k: v for k, v in stored.items() if k in TIMINGS} if same_replay else {}
         data.update({key: seconds, "replay": args.replay.name})
         atomic_write_json(args.baseline, dict(sorted(data.items())), indent=2, ensure_ascii=True)
-        print(f"wrote {args.baseline}")
+        console(f"wrote {args.baseline}")
         return 0
     if not same_replay or key not in stored:
         return sc.missing_input(
