@@ -54,14 +54,21 @@ pub(crate) struct FName {
     /// The index in decimal, or [`render_fname`] of `base` and `number`.
     pub(crate) rendered: String,
     pub(crate) kind: u8,
-    pub(crate) base: Option<String>,
+    // render_fname only appends a suffix, leaving this UTF-8 prefix intact.
+    base_len: usize,
     pub(crate) index: Option<u32>,
     pub(crate) number: Option<i32>,
 }
 
+#[cfg(any(feature = "checkpoint", test))]
+impl FName {
+    pub(crate) fn base(&self) -> Option<&str> {
+        self.number.map(|_| &self.rendered[..self.base_len])
+    }
+}
+
 /// A u8 kind, then an IntPacked index (nonzero kind) or an FString and i32
 /// number (kind 0).
-#[cfg_attr(not(feature = "checkpoint"), allow(dead_code))]
 pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
     let kind = reader.read_u8()?;
     if kind != 0 {
@@ -69,7 +76,7 @@ pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
         return Ok(FName {
             rendered: index.to_string(),
             kind,
-            base: None,
+            base_len: 0,
             index: Some(index),
             number: None,
         });
@@ -77,22 +84,12 @@ pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
     let base = reader.read_fstring(MAX_FSTRING_BYTES)?;
     let number = reader.read_i32()?;
     Ok(FName {
-        rendered: render_fname(base.clone(), number),
+        base_len: base.len(),
+        rendered: render_fname(base, number),
         kind,
-        base: Some(base),
         index: None,
         number: Some(number),
     })
-}
-
-/// [`read_fname`], keeping only the rendered name: no copy of the base string.
-pub(crate) fn read_fname_rendered(reader: &mut BitReader<'_>) -> Result<String> {
-    if reader.read_u8()? != 0 {
-        return Ok(reader.read_int_packed()?.to_string());
-    }
-    let base = reader.read_fstring(MAX_FSTRING_BYTES)?;
-    let number = reader.read_i32()?;
-    Ok(render_fname(base, number))
 }
 
 /// Read one frame's net-field export commands (new groups, and fields added to
@@ -174,7 +171,7 @@ pub fn read_net_field_exports_with(
             Some(NetFieldExport {
                 handle: reader.read_int_packed()?,
                 compatible_checksum: reader.read_u32()?,
-                name: read_fname_rendered(reader)?,
+                name: read_fname(reader)?.rendered,
             })
         };
         observe(FieldExportCommand {
@@ -512,6 +509,19 @@ mod tests {
         assert_eq!(group.len(), 1);
         assert_eq!(group.get_field(0).unwrap().name, "InRange");
         assert_eq!(group.populated_fields().count(), 1);
+    }
+
+    #[test]
+    fn fname_base_is_the_original_utf8_prefix_even_with_a_numeric_suffix() {
+        for (number, suffix) in [(0, ""), (1, "_0"), (-1, "_-1"), (i32::MIN, "_-2147483648")] {
+            let mut w = BitWriter::new();
+            w.u8(0).fstring("V_1_\u{03bb}").i32(number);
+            let bytes = pack(&w);
+            let name = read_fname(&mut BitReader::new(&bytes)).unwrap();
+            assert_eq!(name.rendered, format!("V_1_\u{03bb}{suffix}"));
+            assert_eq!(name.base(), Some("V_1_\u{03bb}"));
+            assert_eq!(name.number, Some(number));
+        }
     }
 
     /// The number is part of the name: 0 renders bare, 1 renders `_0`.

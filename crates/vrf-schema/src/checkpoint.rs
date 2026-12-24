@@ -429,7 +429,7 @@ fn read_checkpoint_tables_with_path_limit<S: CheckpointTableSink>(
                 &name.rendered,
                 exported_flag,
                 name.kind,
-                name.base.as_deref(),
+                name.base(),
                 name.index,
                 name.number,
             )
