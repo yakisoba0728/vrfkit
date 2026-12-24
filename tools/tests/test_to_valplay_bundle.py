@@ -721,27 +721,103 @@ class TransactionalConversionTests(TempDirTestCase):
 
     def test_backup_cleanup_failure_does_not_turn_a_committed_publish_into_failure(self):
         root = self.tmp()
-        staging = root / ".bundle.staging"
+        transaction = root / ".bundle.staging"
+        staging = transaction / "new"
         output = root / "bundle"
         export = write_export(root / "export")
         bundle.convert(export, output)
         before = self.snapshot(output)
         key = json.loads(before["manifest.json"])["adapter"]["source_key"]
-        staging.mkdir()
+        staging.mkdir(parents=True)
         (staging / "manifest.json").write_text("new", encoding="utf-8")
 
         stderr = io.StringIO()
         with (mock.patch.object(bundle, "_remove_old_bundle", side_effect=OSError("busy")),
               contextlib.redirect_stderr(stderr)):
-            bundle._publish_bundle(staging, output, key)
+            bundle._publish_bundle(transaction, output, key)
 
         self.assertEqual(
             (output / "manifest.json").read_text(encoding="utf-8"), "new"
         )
-        backups = list(root.glob(".bundle.backup.*"))
-        self.assertEqual(len(backups), 1, backups)
-        self.assertEqual(self.snapshot(backups[0]), before)
+        self.assertEqual(self.snapshot(transaction / "old"), before)
+        self.assertIn(str(transaction / "old"), stderr.getvalue())
         self.assertIn("backup", stderr.getvalue().lower())
+
+    def existing_bundle(self):
+        root = self.tmp().resolve()
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        (export / "manifest.json").write_text(json.dumps({**MANIFEST, "replay_version": "changed"}),
+                                              encoding="utf-8")
+        return root, export, output, before
+
+    def test_interrupt_after_moving_old_bundle_restores_it(self):
+        root, export, output, before = self.existing_bundle()
+        real_replace = os.replace
+
+        def interrupt_after_old(src, dst):
+            real_replace(src, dst)
+            if Path(src).resolve() == output.resolve():
+                raise KeyboardInterrupt
+
+        with (mock.patch.object(bundle, "_convert_into", return_value={}),
+              mock.patch.object(bundle.os, "replace", side_effect=interrupt_after_old),
+              self.assertRaises(KeyboardInterrupt)):
+            bundle.convert(export, output)
+        self.assertEqual((self.snapshot(output), sorted(p.name for p in root.iterdir())),
+                         (before, ["bundle", "export"]))
+
+    def test_interrupt_after_final_rename_keeps_new_and_names_previous_bundle(self):
+        root, export, output, before = self.existing_bundle()
+        replace = os.replace
+
+        def interrupt(src, dst):
+            replace(src, dst)
+            if Path(dst) == output:
+                raise KeyboardInterrupt
+
+        stderr = io.StringIO()
+        with (mock.patch.object(bundle.os, "replace", side_effect=interrupt),
+              contextlib.redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt)):
+            bundle.convert(export, output)
+        self.assertNotEqual(self.snapshot(output)["manifest.json"], before["manifest.json"])
+        old, = (p.parent for p in root.rglob("manifest.json") if p.read_bytes() == before["manifest.json"])
+        self.assertIn(str(old), stderr.getvalue())
+        self.assertEqual(self.snapshot(old), before)
+
+    def test_publish_does_not_need_a_backup_placeholder_rmdir(self):
+        root, real_rmdir = self.tmp(), Path.rmdir
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+
+        def refuse_backup_rmdir(path):
+            if path.name.startswith(".bundle.backup."):
+                raise OSError("busy")
+            return real_rmdir(path)
+
+        with mock.patch.object(Path, "rmdir", refuse_backup_rmdir):
+            bundle.convert(export, output)
+        self.assertEqual((self.snapshot(output), sorted(p.name for p in root.iterdir())),
+                         (before, ["bundle", "export"]))
+
+    def test_failed_rollback_keeps_old_bundle_and_names_its_path(self):
+        root, export, output, before = self.existing_bundle()
+        real_replace = os.replace
+
+        def fail_publish(src, dst):
+            if Path(dst).resolve() == output:
+                raise OSError("rename failed")
+            return real_replace(src, dst)
+        stderr = io.StringIO()
+        with (mock.patch.object(bundle.os, "replace", side_effect=fail_publish),
+              contextlib.redirect_stderr(stderr),
+              self.assertRaises(OSError) as raised):
+            bundle.convert(export, output)
+        old, = (p.parent for p in root.rglob("manifest.json") if p.read_bytes() == before["manifest.json"])
+        self.assertEqual(self.snapshot(old), before)
+        self.assertIn(str(old), f"{raised.exception}\n{stderr.getvalue()}")
 
 
 class DefaultOutputTests(TempDirTestCase):

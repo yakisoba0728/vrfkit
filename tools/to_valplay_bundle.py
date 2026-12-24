@@ -2599,29 +2599,38 @@ def _remove_old_bundle(backup: Path) -> None:
     backup.rmdir()
 
 
-def _publish_bundle(staging: Path, output_dir: Path, source_key: str) -> None:
+def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> None:
     """Publish a verified staged bundle, rolling back an existing bundle."""
     parent = output_dir.parent.resolve()
-    require_descendant(staging, parent)
+    staging, backup = transaction / "new", transaction / "old"
+    _reject_link(transaction)
+    _reject_link(staging)
+    _reject_link(output_dir)
+    require_descendant(transaction, parent)
     require_descendant(output_dir, parent)
-    backup = Path(tempfile.mkdtemp(prefix=".bundle.backup.", dir=parent))
-    # mkdtemp reserves a collision-free name; os.replace requires it absent.
-    backup.rmdir()
-    moved_old = False
+    if os.path.lexists(backup):
+        raise ValueError(f"backup already exists: {backup}")
+    replacing = output_dir.exists()
     try:
-        _reject_link(output_dir)
-        if output_dir.exists():
+        if replacing:
             os.replace(output_dir, backup)
-            moved_old = True
             # Conversion can take minutes. Recheck the exact tree moved
             # aside, rolling it back if its contents changed meanwhile.
             _check_destination(backup, source_key)
         os.replace(staging, output_dir)
     except BaseException:
-        if moved_old and backup.exists() and not output_dir.exists():
-            os.replace(backup, output_dir)
+        # An interrupt can arrive as soon as either rename completes.
+        # The two paths reveal which move took effect.
+        if replacing and os.path.lexists(backup):
+            if os.path.lexists(output_dir):
+                print(f"warning: previous bundle remains at {backup}", file=sys.stderr)
+            else:
+                try:
+                    os.replace(backup, output_dir)
+                except OSError as exc:
+                    raise OSError(f"could not restore previous bundle from {backup}: {exc}") from exc
         raise
-    if moved_old:
+    if replacing:
         try:
             _remove_old_bundle(backup)
         except OSError as exc:
@@ -2650,14 +2659,26 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     parent = output_dir.parent.resolve()
     require_descendant(output_dir, parent)
-    staging = Path(tempfile.mkdtemp(prefix=".bundle.", dir=parent))
+    transaction = Path(tempfile.mkdtemp(prefix=".bundle.", dir=parent))
+    staging = transaction / "new"
     try:
+        if transaction == output_dir:
+            raise ValueError("temporary bundle directory collides with output")
+        staging.mkdir()
         result = _convert_into(export_dir, staging, manifest, source_key, verbose=verbose)
-        _publish_bundle(staging, output_dir, source_key)
-    except BaseException:
-        if staging.exists():
-            remove_tree(staging, parent)
-        raise
+        _publish_bundle(transaction, output_dir, source_key)
+    finally:
+        # Remove only our own staging tree. A failed rollback or a late
+        # addition to the previous bundle must leave the old tree intact.
+        try:
+            _reject_link(transaction)
+            _reject_link(staging)
+            if staging.exists():
+                remove_tree(staging, transaction)
+            if not os.path.lexists(transaction / "old"):
+                transaction.rmdir()
+        except (OSError, ValueError) as exc:
+            print(f"warning: could not clean up {transaction}: {exc}", file=sys.stderr)
     _print_summary(output_dir, result)
     return result
 
