@@ -14,38 +14,35 @@ private-corpus limits) and the
 
 ## Remaining work
 
-- Establish meanings before adding typed fields or game-action labels: the
-  AbilitiesAndBuffs FastArray item/property schema
-  ([GAS observations](GAS_AND_PATCHVOLUME_INVESTIGATION.md)), the
-  `InputEventData` tags (framing revalidated on all 58,595,804 windows /
-  117,191,608 selected rows of the 1,073-replay corpus with zero failures; the
-  meanings are still unnamed), whole raw post-RepLayout tails, unresolved RPC
-  payloads, `StopEffectType` (2 bits on all 961,215 13.01 rows, all value 1;
-  no scalar spelling reproduces its checksum 2591136279),
-  `BombTeamComponent.241` (hardcoded FName `Team`, 8 bits, values 0/1, no
-  scalar checksum match), `AimTooling*.TargetID` (8 bits, enum-like domain, no
-  scalar checksum match), and `BombPlayerState.UniqueId` (checksum 1496955607
-  reproduces as `FUniqueNetIdRepl`; 408 bits = one byte then two FStrings, no
-  decoder yet). A bit walk that closes is not evidence: pilot with an exact
-  raw/value comparison and malformed controls, then a full-corpus comparison
-  that keeps every previous value and prints zero and nonzero failures.
+- Resolve the remaining [input](INPUT_EVENTS.md) ambiguities. In particular,
+  tag 4's trailer occurs on both null and non-null references. Timed code
+  3 has several associations and the release-only codes still have no
+  independent press evidence. The six tag layouts are measured.
+- Test [effect contexts](GAS_AND_PATCHVOLUME_INVESTIGATION.md) that have no
+  unique cast match. Keep conflicting owner, avatar, causer and damage
+  references distinct. An effect can stay open after the last observation.
+- Find independent evidence for the `StopEffectType` labels. All 4,509,232
+  transmitted values are the two-bit value 1. Keep omitted arguments
+  separate. Investigate the 35 [target registrations](REPLAY_EVIDENCE.md)
+  that disagree with circular allocation.
+- Check each new build against the [preserved window inventory](RECOVERED_RPCS.md).
+  The measured routes account for the 5,872,420 main markers and 1,682
+  checkpoint tails. Verify the declaration, component and body in each
+  stream before admitting another route.
 - Do not claim effective HP or healing totals from the section views: the
   packet-eligible arithmetic disagreements and scalar warnings are wire
   clamping/accumulation semantics, and the full-corpus recheck is recorded in
   [section observations](SECTION_OBSERVATIONS.md).
-- Associate healing, ability and GAS `OwnerActor`/`AvatarActor` references
-  with their role conflicts, missing references and lifecycle uncertainty
-  kept; an association is not player credit.
-- Type the seven `ReplicatedMovement` classes still raw
-  ([DATA.md](DATA.md#whats-new-after-090)): four need their rotator width
-  from the native class (they never send a rotation), three have no spawn join
-  to measure a location level against.
-- The two single-object array routes added in this branch
-  (`ActorListTransitionContext.Actors` and `PlayspaceComponent.AuthPlayspaces`)
-  are admitted on the builds that carry them; `AresInventory.SlotModifiers`
-  stays raw because its element member types (`TargetSlot` 117149320 and
-  `AddedCompatibility` 615017706) do not reproduce as scalar types and its
-  layout has three forms across builds.
+- Investigate unresolved [heal prefixes and cast clocks](REPLAY_EVIDENCE.md)
+  and the [mixed life snapshots](LIVES.md). Keep the original amounts,
+  timestamps and body counters on disagreement.
+- Check new `ReplicatedMovement` layouts against independent positions.
+  The [seven additional classes](DATA.md#seven-more-replicatedmovement-classes)
+  include stationary actors that have never transmitted a rotation. A
+  nonzero rotation on that route still needs width evidence.
+- Extend the measured [slot modifier layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts)
+  and [account forms](DATA.md#checking-playerstate-account-identity) only
+  when observed. Keep unknown forms available as raw bits.
 - The property-array routes are off where a build never carried them
   (`AuthUsingCharacters` on 12.10, 12.11 and 13.00; `VisibleCharacterOverrides`
   on 11.09, 12.06, 12.09, 12.10, 12.11 and 13.00; `SoundTheAlarm` and

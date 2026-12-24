@@ -992,6 +992,9 @@ the same export to find the source. Keep output private like the export.
 
 ### Following state changes
 
+See [comparing replay observations](REPLAY_EVIDENCE.md) for corpus counts,
+alternative explanations and examples of how to check a match.
+
 The following readers use the same `--export-dir <export> --out-dir <new-dir>`
 arguments. Armor and force modules require a checkpoint export. Aim targets,
 effect states, ability resources, smoke aim, blinds and life histories read
@@ -1304,7 +1307,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1080 Rust tests (Windows), 1079 Rust tests (non-Windows), and 2977 Python tests.
+1080 Rust tests (Windows), 1079 Rust tests (non-Windows), and 2981 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.
@@ -1478,10 +1481,10 @@ the gameplay layer's deliberately unresolved identities.
   including RPC parameters). **Untyped != lost** (`raw_bits` preserved); each
   remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
   corrections are conservative").
-- **`AbilitiesAndBuffsComponent`** -- the replay declares no ClassNetCache group
-  for that class (4,024 of 4,024 checkpoints of a 13.01 sweep). Its complete
-  block payload is preserved in one marked raw row, so the gap does not lower
-  the `validate` score.
+- **`AbilitiesAndBuffsComponent`** has no native ClassNetCache declaration
+  on the bare instance route. Use the [gameplay effects reader](GAS_AND_PATCHVOLUME_INVESTIGATION.md)
+  on a checkpoint export. It checks the preserved parent and its body
+  against the measured schema. Count the parent and child only once.
 - **Scoreboard stats** -- release-13.02 replicates cumulative K/D/A through
   `BasicCombatStatsComponent` and combat score through `PlayerScoreComponent`,
   all typed `Int32`; valplay computes ACS as final Score over played rounds.

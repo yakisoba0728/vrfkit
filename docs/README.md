@@ -37,6 +37,7 @@ and `DATA.md`) is newer than the README's summary.
 | [`SECTION_OBSERVATIONS.md`](SECTION_OBSERVATIONS.md) | Section, healing and timeline views of the `DamageableComponent` routes |
 | [`BLINDS.md`](BLINDS.md) | Active blind lifetimes, recipients, hit cues and comparisons with movement and cast statistics |
 | [`LIVES.md`](LIVES.md) | Body-specific life numbers, reset poses, revivals and temporary-death episodes |
+| [`REPLAY_EVIDENCE.md`](REPLAY_EVIDENCE.md) | How to compare damage, firing rays, ability costs, healing, target IDs and effect lifetimes |
 
 A runnable Python read of an export is in
 [`examples/summarize_fields.py`](examples/summarize_fields.py).
