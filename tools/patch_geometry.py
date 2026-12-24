@@ -47,6 +47,8 @@ def _frame(fields, spawn, step):
             tag = tuple(round(q, 3) for q in xy)
             bins[tag] += 1
             points.append((tag, xy))
+    if not bins:
+        raise WireError("fragment_origin_ambiguous")
     first, *others = bins.most_common(2)
     best, count = first
     second = others[0][1] if others else 0

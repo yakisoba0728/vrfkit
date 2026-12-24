@@ -118,6 +118,19 @@ class ReportTests(TempDirTestCase):
             self.assertIsNone(p["frame"])
             self.assertFalse(lines(out, "fragments"))
 
+    def test_empty_hull_points_are_rejected_before_a_frame(self):
+        data = {"bIsActive": False, "253": 7, "Status": 0, "X": 0, "Y": 0, "Floor": 15.,
+                "Ceiling": 60., "ConvexHullCeilings": [], "ExteriorSegments": [],
+                "ConvexHullPoints": [], "ConvexHullTravelDistances": [], "TravelDistance": 0.}
+        raw, count = ground.window([(1, ground.item_bits(data))], keys=(1, 0))
+        bad = row(0xFFFFFFFF, raw, field_name="__vrfkit_unresolved_class_net_cache_payload__",
+                  bit_count=count, time_ms=50, packet_id=8)
+        receipt, out = self.run_report([*component(), bad])
+        self.assertEqual(receipt["rejection_reasons"], {"patch_cell_shape": 1})
+        self.assertEqual(receipt["counts"]["rejected"], 1)
+        self.assertFalse(lines(out, "fragments"))
+        self.assertEqual(lines(out, "components")[0]["status"], "patch_cell_shape")
+
     def test_damaged_prefix_retains_raw_bits_and_prevents_a_partial_summary(self):
         writes = component()
         writes[1].update(raw_bits=packed(204) + bytes(1), bit_count=24)
