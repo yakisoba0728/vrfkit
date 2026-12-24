@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from support import REPO
+from support import REPO, TempDirTestCase
 import summary_counters as sc
 
 DRIVER = REPO / "crates" / "vrfkit" / "src"
@@ -186,3 +186,23 @@ class PinOrDiffTests(unittest.TestCase):
             stored = sc.load_baseline(path)
             self.assertIsNone(sc.pin_or_diff(path, stored, {"n": 1}, False, [], diff))
             self.assertEqual(sc.pin_or_diff(path, stored, {"n": 2}, False, [], diff), 1)
+
+
+class LoadBaselineTests(TempDirTestCase):
+    def test_missing_file_is_an_empty_baseline(self):
+        self.assertEqual(sc.load_baseline(self.tmp() / "absent.json"), {})
+
+    def test_unreadable_or_non_object_baseline_raises_value_error(self):
+        path = self.tmp() / "baseline.json"
+        for name, content in (
+                ("bad utf-8", b'{"replay": "\xff"}'),
+                ("malformed JSON", b'{"replay": '),
+                ("array", b"[1]"),
+                ("string", b'"x"'),
+                ("null", b"null")):
+            with self.subTest(name):
+                path.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    sc.load_baseline(path)
+        path.write_text('{"replay": "m.vrf"}', encoding="utf-8")
+        self.assertEqual(sc.load_baseline(path), {"replay": "m.vrf"})

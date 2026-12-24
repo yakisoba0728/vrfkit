@@ -456,6 +456,9 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     return {"counters": {key: counters[key] for key in pinned}, "parquet": parquet}
 
 
+BASELINE_SECTIONS = ("counters", "parquet")
+
+
 def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the pinned numbers and the current ones disagree."""
     if sc.obsolete_baseline(baseline["counters"]):
@@ -501,7 +504,12 @@ def main() -> int:
 
     if sc.no_exe(args.exe):
         return 2
-    stored = sc.load_baseline(args.baseline)
+    try:
+        stored = sc.load_baseline(args.baseline, label="replay",
+                                  sections=BASELINE_SECTIONS, records="parquet")
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     obsolete = sc.obsolete_baseline(stored.get("counters", {}))
     if not args.update and obsolete:
         print(sc.OBSOLETE_MOVEMENT_CONTRACT, file=sys.stderr)
@@ -516,6 +524,8 @@ def main() -> int:
         return sc.missing_input("no replay named (pass --replay or store one in the baseline)"
                                 if replay is None else f"replay not present ({replay})",
                                 args.require_input or obsolete)
+    if not args.update and sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
+        return 2
 
     current = measure(args.exe, replay, args.out or REPO / "out" / "export_check",
                       checkpoints=args.checkpoints)

@@ -235,3 +235,58 @@ class NoCorpusNamedTests(unittest.TestCase):
                     self.assertIn("no corpus named", output)
                     self.assertEqual(baseline.read_bytes() if baseline.exists() else None,
                                      before, "the baseline must not be written")
+
+
+class MalformedBaselineTests(TempDirTestCase):
+    def run_main(self, baseline: Path, *extra: str):
+        with mock.patch.object(guard, "measure") as measured:
+            code, output, _ = run_cli(
+                guard.main, "--baseline", baseline, "--exe", sys.executable,
+                *extra, prog="check_corpus_baseline.py", merged=True)
+        return code, output, measured
+
+    def test_unreadable_or_non_object_baseline_fails_before_measuring(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for name, content in (
+                ("bad utf-8", b'{"corpus": "\xff"}'),
+                ("malformed JSON", b'{"corpus": '),
+                ("array", b"[1]"),
+                ("null", b"null")):
+            with self.subTest(name):
+                baseline.write_bytes(content)
+                code, output, measured = self.run_main(baseline)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_invalid_baseline_field_types_fail_before_measuring(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for name, stored in (
+                ("corpus not a string", {"corpus": 5}),
+                ("totals not an object", {"corpus": "build", "totals": []}),
+                ("branches not an object", {"corpus": "build", "branches": []}),
+                ("per_file not an object", {"corpus": "build", "per_file": []}),
+                ("per_file entry not an object",
+                 {"corpus": "build", "per_file": {"a.vrf": 5}})):
+            with self.subTest(name):
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output, measured = self.run_main(baseline)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_an_incomplete_baseline_with_a_present_corpus_is_rejected(self):
+        root = self.tmp()
+        corpus = root / "corpus"
+        corpus.mkdir()
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps({"corpus": "corpus"}), encoding="utf-8")
+        code, output, measured = self.run_main(baseline, "--corpus", str(corpus))
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()

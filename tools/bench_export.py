@@ -107,9 +107,12 @@ def main() -> int:
         return 2
     if not args.replay.exists():
         return sc.missing_input(f"no replay at {args.replay}", False)
-
     key = TIMINGS[args.checkpoints]
-    stored = sc.load_baseline(args.baseline)
+    try:
+        stored = sc.load_baseline(args.baseline, label="replay")
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     same_replay = stored.get("replay") == args.replay.name
     if args.update and args.checkpoints and not (same_replay and "export" in stored):
         # check_baseline_schemas rejects a bench.json without `export`.

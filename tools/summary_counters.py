@@ -428,8 +428,41 @@ def no_exe(exe: Path) -> bool:
     return True
 
 
-def load_baseline(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
+    """Read one baseline, checking supplied fields before any measurement.
+
+    An absent file is valid for an initial update. A partial baseline may
+    still describe an input installed only on another machine, so check its
+    required comparison sections once the input is available.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"cannot read baseline {path}: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"baseline {path} is not a JSON object")
+    if label and not isinstance(document.get(label, ""), str):
+        raise ValueError(f"baseline {path}: {label} must be a string")
+    for key in sections:
+        section = document.get(key, {})
+        if not isinstance(section, dict):
+            raise ValueError(f"baseline {path}: {key} must be an object")
+        if key == records:
+            for name, record in section.items():
+                if not isinstance(record, dict):
+                    raise ValueError(f"baseline {path}: {key}.{name} must be an object")
+    return document
+
+
+def missing_sections(path: Path, stored: dict, sections) -> bool:
+    """Report an incomplete comparison baseline after checking input availability."""
+    missing = [key for key in sections if key not in stored]
+    if not stored or not missing:
+        return False
+    print(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
+    return True
 
 
 def baseline_input(given: Path | None, stored: str) -> Path | None:

@@ -185,3 +185,37 @@ class MainTests(TempDirTestCase):
                     "--repeats", "1", "--update", prog="bench_export.py", merged=True)[:2]
                 self.assertEqual(code, 2, output)
                 self.assertFalse(self.baseline.exists())
+
+    def test_unreadable_or_non_object_baseline_fails_without_spawning(self):
+        replay = self.replay("m.vrf")
+        for name, content in (
+                ("bad utf-8", b'{"replay": "\xff"}'),
+                ("malformed JSON", b'{"export": '),
+                ("array", b"[1]"),
+                ("null", b"null")):
+            with self.subTest(name), mock.patch.object(bench, "time_export") as timed:
+                self.baseline.write_bytes(content)
+                code, output = run_cli(
+                    bench.main, "--exe", self.exe, "--replay", replay,
+                    "--baseline", self.baseline, "--repeats", "1",
+                    prog="bench_export.py", merged=True)[:2]
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                timed.assert_not_called()
+
+    def test_invalid_stored_replay_type_is_rejected_before_spawning(self):
+        replay = self.replay("m.vrf")
+        for stored in (5, ["m.vrf"], None):
+            with self.subTest(stored=stored), mock.patch.object(
+                    bench, "time_export", return_value=[1.0]) as timed:
+                self.baseline.write_text(
+                    json.dumps({"export": 1.0, "replay": stored}), encoding="utf-8")
+                code, output = run_cli(
+                    bench.main, "--exe", self.exe, "--replay", replay,
+                    "--baseline", self.baseline, "--repeats", "1",
+                    prog="bench_export.py", merged=True)[:2]
+                self.assertEqual(code, 2, output)
+                self.assertIn("replay must be a string", output)
+                self.assertNotIn("Traceback", output)
+                timed.assert_not_called()

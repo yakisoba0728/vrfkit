@@ -778,6 +778,50 @@ class MainTests(TempDirTestCase):
                 self.assertIn(marker, output)
                 measured.assert_not_called()
 
+    def test_unreadable_or_non_object_baseline_fails_before_the_export_runs(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for name, content in (
+                ("bad utf-8", b'{"replay": "\xff"}'),
+                ("malformed JSON", b'{"replay": '),
+                ("array", b"[1]"),
+                ("null", b"null")):
+            with self.subTest(name):
+                baseline.write_bytes(content)
+                code, output, measured = self.run_main(root)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_invalid_baseline_field_types_fail_before_the_export_runs(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for name, stored in (
+                ("replay not a string", {"replay": 5}),
+                ("counters not an object", {"replay": "match.vrf", "counters": []}),
+                ("parquet not an object", {"replay": "match.vrf", "parquet": []}),
+                ("parquet entry not an object",
+                 {"replay": "match.vrf", "parquet": {"fields": 5}})):
+            with self.subTest(name):
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output, measured = self.run_main(root)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_an_incomplete_baseline_with_a_present_replay_is_rejected(self):
+        root = self.tmp()
+        (root / "match.vrf").write_bytes(b"replay")
+        (root / "baseline.json").write_text(
+            json.dumps({"replay": "match.vrf"}), encoding="utf-8")
+        code, output, measured = self.run_main(root, corpus_dir=str(root))
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+
     def test_obsolete_baseline_fails_before_missing_input_can_skip(self):
         for name, prefixes in (("export_02d4d478.json", ("",)),
                                ("checkpoint_02d4d478.json", ("", "cp_")),

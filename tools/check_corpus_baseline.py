@@ -87,6 +87,9 @@ def unpinnable(current: dict) -> list[str]:
     return reasons
 
 
+BASELINE_SECTIONS = ("branches", "totals", "per_file")
+
+
 def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the two disagree, as human-readable lines."""
     out = []
@@ -128,7 +131,12 @@ def main() -> int:
         ap.error("--jobs must be at least 1")
     if sc.no_exe(args.exe):
         return 2
-    stored = sc.load_baseline(args.baseline)
+    try:
+        stored = sc.load_baseline(args.baseline, label="corpus",
+                                  sections=BASELINE_SECTIONS, records="per_file")
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     refusal = args.update and sc.machine_path(args.corpus, stored.get("corpus"), "corpus",
                                               args.baseline)
     if refusal:
@@ -139,6 +147,8 @@ def main() -> int:
         return sc.missing_input("no corpus named (pass --corpus or store one in the baseline)"
                                 if corpus is None else f"corpus not present ({corpus})",
                                 args.require_input)
+    if not args.update and sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
+        return 2
     current = measure(args.exe, corpus, args.jobs)
     if not current["per_file"]:
         return sc.missing_input(f"no .vrf under {corpus}", args.require_input)
