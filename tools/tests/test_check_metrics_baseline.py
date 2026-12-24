@@ -589,6 +589,24 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(written["replays"], {"custom": str(self.replay)})
         self.assertEqual(set(written["metrics"]), {"custom"})
 
+    def test_a_stored_windows_label_resolves_by_separator_without_rewriting_its_key(self):
+        """Resolve the pinned directory separately from the bare replay root."""
+        self.stage_metrics(RAW_METRICS)
+        corpus = self.root / "vrfkit" / "baseline-corpora" / "build_test"
+        corpus.mkdir(parents=True)
+        (corpus / "match.vrf").write_bytes(b"not a real replay")
+        label = r"%VRFKIT_SYNTHETIC_ROOT%\vrfkit\baseline-corpora\build_test\match.vrf"
+        baseline = self.root / "custom.json"
+        baseline.write_text(json.dumps({"replays": {"test": label}, "metrics": {}}),
+                            encoding="utf-8")
+        with mock.patch.dict(os.environ, {"VRFKIT_SYNTHETIC_ROOT": str(self.root),
+                                          "VRFKIT_CORPUS_DIR": str(self.root / "other")}):
+            code, output = self.run_custom("--baseline", str(baseline), "--update")
+        self.assertEqual(code, 0, output)
+        written = json.loads(baseline.read_text(encoding="utf-8"))
+        self.assertEqual(written["replays"], {"test": label})
+        self.assertEqual(set(written["metrics"]), {"test"})
+
     def test_a_baseline_without_replays_falls_back_to_the_default_map(self):
         self.stage_metrics(RAW_METRICS)
         baseline = self.root / "fresh.json"   # not yet written: --update creates it

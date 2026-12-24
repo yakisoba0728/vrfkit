@@ -12,11 +12,12 @@ Standard library only: check_decode_errors_corpus.py runs without pyarrow.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
 from atomic_io import atomic_write_text, strict_json_loads
@@ -487,7 +488,14 @@ def baseline_input(given: Path | None, stored: str) -> Path | None:
     variables expanded, a relative path joined to VRFKIT_CORPUS_DIR. None when
     neither names one -- decided on the text, since Path("") is Path("."),
     which exists."""
-    named = given or os.path.expandvars(stored)
+    # The committed labels include Windows separators and %LOCALAPPDATA%.
+    # Explicit overrides remain native paths and are never expanded.
+    named = given
+    if named is None:
+        if "\\" in stored or "%" in stored:
+            named = ntpath.expandvars(stored.replace("\\", os.sep))
+        else:
+            named = os.path.expandvars(stored)
     if not named:
         return None
     path, corpus_dir = Path(named), os.environ.get("VRFKIT_CORPUS_DIR", "")
@@ -497,7 +505,7 @@ def baseline_input(given: Path | None, stored: str) -> Path | None:
 def machine_path(given: Path | None, stored: str, what: str, baseline: Path) -> str | None:
     """Why `--update` must not pin `given` into a new baseline: a path would
     put one machine's directory into a committed file."""
-    if stored or given is None or not given.anchor:
+    if stored or given is None or not PureWindowsPath(given).anchor:
         return None
     return (f"FAILED: --update would write the path {given} into {baseline.name}; a "
             f"baseline names its {what} relative to VRFKIT_CORPUS_DIR. Set "

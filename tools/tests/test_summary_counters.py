@@ -4,10 +4,12 @@ Every line must be one summary.rs prints, each key must name the argument at
 its position (read off summary.rs, not the spec), each pattern must match
 exactly one printed line, and a line that is not printed must read as missing.
 """
+import os
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support import REPO, TempDirTestCase
 import summary_counters as sc
@@ -73,6 +75,22 @@ def rust_name(expr: str) -> str:
     expr = re.sub(r"^&?(totals|net_stats|cp)\.", "", expr)
     expr = re.sub(r"^(sink|net)\.", "", expr).replace("skips.", "frame_")
     return expr.replace(".", "_")
+
+
+class BaselineInputs(unittest.TestCase):
+    def test_both_stored_separator_styles_resolve_under_the_corpus_directory(self):
+        root = Path("corpus")
+        with mock.patch.dict(os.environ, {"VRFKIT_CORPUS_DIR": str(root)}):
+            for label in (r"build_0000\match.vrf", "build_0000/match.vrf"):
+                with self.subTest(label=label):
+                    self.assertEqual(sc.baseline_input(None, label), root / "build_0000" / "match.vrf")
+                    self.assertEqual(sc.baseline_input(Path("other.vrf"), label), root / "other.vrf")
+
+    def test_cross_platform_anchors_do_not_get_written_to_a_new_baseline(self):
+        for path in ("/local/match.vrf", r"C:\local\match.vrf", r"\\host\path\match.vrf"):
+            with self.subTest(path=path):
+                self.assertTrue(sc.machine_path(Path(path), "", "replay", Path("baseline.json")))
+        self.assertIsNone(sc.machine_path(Path("match.vrf"), "", "replay", Path("baseline.json")))
 
 
 class SpecTests(unittest.TestCase):
