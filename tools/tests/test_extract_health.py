@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, dictionary_columns, run_cli
+from support import TempDirTestCase, rewrite_parquet, run_cli
 import test_combat_actors as players
 import test_damage_calls as hits
 from test_extract_combat import call as hit, load
@@ -112,11 +112,7 @@ class HealthTests(TempDirTestCase):
         rows = sequence() + [field_row()]
         plain_root, encoded_root = self.tmp(), self.tmp()
         plain, encoded = fixture(plain_root, rows), fixture(encoded_root, rows)
-        path = encoded / "fields.parquet"
-        with pq.ParquetFile(path) as reader:
-            data = reader.read(use_threads=False)
-        data = dictionary_columns(data, "group_path", "field_name")
-        pq.write_table(data, path, row_group_size=3)
+        rewrite_parquet(encoded / "fields.parquet", "group_path", "field_name", row_group_size=3)
         left = tool.extract(plain, plain_root / "out")
         right = tool.extract(encoded, encoded_root / "out")
         self.assertEqual((left["counts"], left["rejection_reasons"]),

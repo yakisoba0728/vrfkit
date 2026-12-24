@@ -4,10 +4,7 @@ from __future__ import annotations
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, dictionary_columns
+from support import TempDirTestCase, write_rows
 import blind_cues as cues
 from blind_cue_fixtures import AT, BASE, CNC, MODERN, PLAY, REPLAY, TAG, command, edit, roster
 from wire_bits import WireError
@@ -129,7 +126,7 @@ class CueStream(TempDirTestCase):
         for group in (command(), command(305), command(309), edit(command(), 0, value_i64=None),
                       edit(command(), 0, raw_bits=b"\0"), edit(command(), 0, field_name="other")):
             rows.extend(r for _, r in group)
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), out / "fields.parquet", row_group_size=3)
+        write_rows(out / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=3)
         report = cues.Cues.read(out, roster(MODERN))
         self.assertEqual([x["first_row_ordinal"] for x in report.calls], [1, 8, 15, 22, 29, 36])
         self.assertEqual([x["status"] == "decoded" for x in report.calls], [True]*3+[False]*3)
@@ -148,10 +145,8 @@ class CueStream(TempDirTestCase):
         results = []
         for encoded in (False, True):
             out = self.tmp()
-            table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
-            if encoded:
-                table = dictionary_columns(table, "group_path", "field_name")
-            pq.write_table(table, out / "fields.parquet", row_group_size=3)
+            write_rows(out / "fields.parquet", rows, FIELD_SCHEMA,
+                       dictionary=("group_path", "field_name") if encoded else (), row_group_size=3)
             report = cues.Cues.read(out, roster(MODERN))
             results.append((report.calls, report.one(130), report.one(200), report.invalid))
         self.assertEqual(results[0], results[1])

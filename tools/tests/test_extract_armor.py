@@ -4,9 +4,8 @@ import struct
 import unittest
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, run_cli, write_rows
 from test_armor_sections import LIVE, call, scope
 from test_armor_wire import (BASIC, BUILD, CNC, NATIVE, PLASMA, REGISTRY, body, command, direct,
                              full_pool, lives, opening, pool, preserved, source)
@@ -31,7 +30,7 @@ def fixture(root, fields=None, corrupt=None):
     src.mkdir()
 
     def write(key, rows, schema=None):
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), src / (key + ".parquet"), row_group_size=3)
+        write_rows(src / (key + ".parquet"), rows, schema, row_group_size=3)
 
     decl, sizes = scope()
     groups = [dict(path=g, fields=[dict(handle=h, name=n, compatible_checksum=c)

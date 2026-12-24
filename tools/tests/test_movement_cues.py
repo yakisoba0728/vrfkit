@@ -2,15 +2,9 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 import struct
-import tempfile
-import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-import support  # Puts tools/ on sys.path.
+from support import TempDirTestCase, write_rows
 import movement_cue_fixtures as fx
 import movement_cues as cues
 import movement_input_fixtures as f
@@ -18,7 +12,7 @@ from wire_bits import WireError
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 
 
-class MovementCueTests(unittest.TestCase):
+class MovementCueTests(TempDirTestCase):
     def decode(self, rows, *, registry=fx.REG, build=f.BUILD, groups=fx.DECL):
         decoder = cues.Decoder(build, groups, registry, f.roster())
         return decoder.decode(list(enumerate(rows, 99)))
@@ -105,10 +99,9 @@ class MovementCueTests(unittest.TestCase):
             self.decode(rows + rows[-1:])
 
     def select(self, fields, reg=fx.REG):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)
-            pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), p / "fields.parquet", row_group_size=3)
-            return list(cues.selected(p, reg))
+        p = self.tmp()
+        write_rows(p / "fields.parquet", fields, FIELD_SCHEMA, row_group_size=3)
+        return list(cues.selected(p, reg))
 
     def test_selection_shares_packet_and_handles_batches(self):
         shot, slide = fx.cue(True), fx.cue()
@@ -135,14 +128,12 @@ class MovementCueTests(unittest.TestCase):
         write = field_row(f.write())
         shot, slide = fx.cue(True), fx.cue()
         fields = [write, *shot, *slide, *shot, write | {"field_name": None, "raw_bits": None}]
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)
-            table = pa.Table.from_pylist(fields, schema=FIELD_SCHEMA)
-            pq.write_table(support.dictionary_columns(table, "group_path", "field_name"),
-                           p / "fields.parquet", row_group_size=3)
-            for reg in (fx.REG, {}):
-                with self.subTest(registry=bool(reg)):
-                    self.assertEqual(list(cues.selected(p, reg)), self.select(fields, reg))
+        p = self.tmp()
+        write_rows(p / "fields.parquet", fields, FIELD_SCHEMA, dictionary=("group_path", "field_name"),
+                   row_group_size=3)
+        for reg in (fx.REG, {}):
+            with self.subTest(registry=bool(reg)):
+                self.assertEqual(list(cues.selected(p, reg)), self.select(fields, reg))
         self.assertEqual([k for k, _ in self.select(fields)], ["writes", "writes", "cues", "cues", "cues"])
 
     def test_gap_and_wire_or_overlay_disagreement_are_visible(self):

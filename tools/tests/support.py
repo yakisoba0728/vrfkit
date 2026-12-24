@@ -50,6 +50,25 @@ def dictionary_columns(table, *names):
     return table
 
 
+def write_rows(path, rows, schema=None, *, dictionary=(), row_group_size=None):
+    """Write rows to Parquet, optionally dictionary-encoding named columns."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.Table.from_pylist(rows, schema=schema)
+    if dictionary:
+        table = dictionary_columns(table, *dictionary)
+    pq.write_table(table, path, row_group_size=row_group_size)
+
+
+def rewrite_parquet(path, *columns, row_group_size=None):
+    """Rewrite a Parquet file with `columns` dictionary-encoded."""
+    import pyarrow.parquet as pq
+
+    pq.write_table(dictionary_columns(read_parquet(path), *columns), path,
+                   row_group_size=row_group_size)
+
+
 @contextlib.contextmanager
 def retained_parquet_readers():
     """Keep real readers alive until ownership assertions have run."""

@@ -8,7 +8,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, dictionary_columns, run_cli
+from support import TempDirTestCase, rewrite_parquet, run_cli
 import test_combat_actors as a
 from test_combat_kills import DECL, GROUP, REGISTRY, killdata
 import test_combat_reports as r
@@ -91,11 +91,7 @@ class ExportTests(TempDirTestCase):
         plain_root, encoded_root = self.tmp(), self.tmp()
         plain, encoded = fixture(plain_root, fields), fixture(encoded_root, fields)
         for table, names in (("fields", ("group_path", "field_name", "value_str")), ("events", ("group",))):
-            path = encoded / f"{table}.parquet"
-            with pq.ParquetFile(path) as reader:
-                data = reader.read(use_threads=False)
-            data = dictionary_columns(data, *names)
-            pq.write_table(data, path)
+            rewrite_parquet(encoded / f"{table}.parquet", *names)
         left = tool.extract(plain, plain_root / "out")
         right = tool.extract(encoded, encoded_root / "out")
         self.assertEqual((left["counts"], left["rejection_reasons"]),

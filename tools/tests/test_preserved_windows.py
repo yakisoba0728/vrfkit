@@ -5,9 +5,8 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, read_parquet, run_cli, write_rows
 import check_preserved_windows as audit
 from test_gameplay_effects import GROUP, body, generate, native, row, tail
 from test_extract_ground_volumes import manifest_groups, window_row
@@ -54,7 +53,7 @@ def setup(root, main, checkpoints=(), **kwargs):
     def extend(name, extra):
         path = source / (name + ".parquet")
         table = read_parquet(path)
-        pq.write_table(pa.Table.from_pylist([*table.to_pylist(), *extra], table.schema), path)
+        write_rows(path, [*table.to_pylist(), *extra], table.schema)
 
     extend("checkpoint_export_groups", [
         dict(checkpoint_index=0, ordinal=3, path_name_index=71, group_path=PATCH + "_ClassNetCache",

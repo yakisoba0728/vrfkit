@@ -4,9 +4,8 @@ from __future__ import annotations
 import math
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TempDirTestCase, dictionary_columns, read_parquet
+from support import TempDirTestCase, rewrite_parquet
 import test_smoke_fields as f
 from test_extract_aim_targets import write
 from test_smoke_geometry import movement
@@ -81,14 +80,10 @@ class Stream(TempDirTestCase):
         plain, encoded = self.tmp(), self.tmp()
         write(plain, "fields", rows, FIELD_SCHEMA)
         write(encoded, "fields", rows, FIELD_SCHEMA)
-        path = encoded / "fields.parquet"
-        table = dictionary_columns(read_parquet(path), "group_path", "field_name")
-        pq.write_table(table, path, row_group_size=2)
+        rewrite_parquet(encoded / "fields.parquet", "group_path", "field_name", row_group_size=2)
         for root_dir in (plain, encoded):
             write(root_dir, "actors", opens)
-        path = encoded / "actors.parquet"
-        table = dictionary_columns(read_parquet(path), "class_path", "event")
-        pq.write_table(table, path, row_group_size=2)
+        rewrite_parquet(encoded / "actors.parquet", "class_path", "event", row_group_size=2)
         left = list(observed(plain, root))
         self.assertEqual(list(observed(encoded, root)), left)
         self.assertEqual(spawns(encoded, root.actors), spawns(plain, root.actors))

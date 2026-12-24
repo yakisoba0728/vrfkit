@@ -5,10 +5,7 @@ import math
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, dictionary_columns
+from support import TempDirTestCase, write_rows
 from blind_assets import DECOY, GUIDE
 from blind_effect_fixtures import LOCATION, PLAY, REG, STOP, at, change, command, entry, fx, roster
 import blind_effects as be
@@ -180,8 +177,7 @@ class SelectionTests(TempDirTestCase):
     def select(self, batches, *, entries=None, reg=REG, build=fx.BUILD, group_size=4):
         out = self.tmp()
         rows = [row for group in batches for _, row in group]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), out / "fields.parquet",
-                       row_group_size=group_size)
+        write_rows(out / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=group_size)
         return be.Effects.read(out, roster(build, reg), [entry(build)] if entries is None else entries)
 
     def test_both_orders_and_two_back_to_back_calls_across_row_groups(self):
@@ -234,10 +230,8 @@ class SelectionTests(TempDirTestCase):
         results = []
         for encoded in (False, True):
             out = self.tmp()
-            table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
-            if encoded:
-                table = dictionary_columns(table, "group_path", "field_name")
-            pq.write_table(table, out / "fields.parquet", row_group_size=4)
+            write_rows(out / "fields.parquet", rows, FIELD_SCHEMA,
+                       dictionary=("group_path", "field_name") if encoded else (), row_group_size=4)
             effects = be.Effects.read(out, roster(), [entry()])
             results.append((effects.calls, effects.connect(entry(), GUIDE)))
         self.assertEqual(results[0], results[1])

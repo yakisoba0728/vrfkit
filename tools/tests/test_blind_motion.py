@@ -3,10 +3,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, dictionary_columns
+from support import TempDirTestCase, write_rows
 from blind_assets import DECOY, GUIDE
 from blind_fixtures import BODY, MODERN, actor
 from blind_motion import Motion
@@ -54,10 +51,10 @@ class PoseTests(TempDirTestCase):
                   hold(time_ms=2001, packet_id=91, field_name="other")]
         # Move the last hold after the write in physical field order too.
         e = entry(first_parent_ordinal=3)
-        pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), out / "fields.parquet", row_group_size=1)
+        write_rows(out / "fields.parquet", fields, FIELD_SCHEMA, row_group_size=1)
         moves = [sample(126), sample(127), sample(128, character_net_guid=204), sample(128),
                  sample(143), sample(144, yaw=180.), sample(128, time_ms=15000, packet_id=500)]
-        pq.write_table(pa.Table.from_pylist(moves), out / "movement.parquet", row_group_size=2)
+        write_rows(out / "movement.parquet", moves, row_group_size=2)
         motion = Motion.read(out, roster(), [e])
         self.assertEqual([r["physical_row_ordinal"] for r in motion.holds], [2, 3, 4])
         self.assertEqual(motion.holds[2]["status"], "movement_write_scope")
@@ -115,11 +112,9 @@ class PoseTests(TempDirTestCase):
         results = []
         for encoded in (False, True):
             out = self.tmp()
-            table = pa.Table.from_pylist(fields, schema=FIELD_SCHEMA)
-            if encoded:
-                table = dictionary_columns(table, "field_name")
-            pq.write_table(table, out / "fields.parquet", row_group_size=2)
-            pq.write_table(pa.Table.from_pylist(moves), out / "movement.parquet", row_group_size=1)
+            write_rows(out / "fields.parquet", fields, FIELD_SCHEMA,
+                       dictionary=("field_name",) if encoded else (), row_group_size=2)
+            write_rows(out / "movement.parquet", moves, row_group_size=1)
             motion = Motion.read(out, roster(), [e])
             results.append((motion.holds, motion.compare(e)))
         self.assertEqual(results[0], results[1])

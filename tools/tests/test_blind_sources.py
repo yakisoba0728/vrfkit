@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from blind_assets import CONFIGS, DECOY, GUIDE
 from blind_fixtures import actor
@@ -229,7 +226,7 @@ class ReferenceSelection(support.TempDirTestCase):
         gap = field_row(group_path="other", field_name="Owner", actor_net_guid=34)
         rows = [gap, *s.fields, gap, dict(s.fields[-1], field_name="Other"),
                 dict(s.fields[0], handle=99), dict(s.fields[0], group_path="Other")]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), export / "fields.parquet", row_group_size=3)
+        support.write_rows(export / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=3)
         reader = Sources.read(export, s.run().roster, s)
         self.assertEqual([r["physical_row_ordinal"] for r in reader.references], [1, 2, 3, 4, 5, 6, 8, 9, 10])
         self.assertEqual(sum(r["status"] == "decoded" for r in reader.references), 6)
@@ -243,10 +240,8 @@ class ReferenceSelection(support.TempDirTestCase):
         results = []
         for encoded in (False, True):
             export = self.tmp()
-            table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
-            if encoded:
-                table = support.dictionary_columns(table, "group_path", "field_name")
-            pq.write_table(table, export / "fields.parquet", row_group_size=3)
+            support.write_rows(export / "fields.parquet", rows, FIELD_SCHEMA,
+                               dictionary=("group_path", "field_name") if encoded else (), row_group_size=3)
             reader = Sources.read(export, s.run().roster, s)
             results.append((reader.references, reader.tracks, reader.connect(s.entry, GUIDE)))
         self.assertEqual(results[0], results[1])

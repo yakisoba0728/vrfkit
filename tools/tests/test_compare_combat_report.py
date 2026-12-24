@@ -155,12 +155,7 @@ class DeclaredLayoutTests(support.TempDirTestCase):
         export = write_export(self.tmp() / "export", fields)
         path = export / "fields.parquet"
         expected = guard.load_ours(path)
-        with pq.ParquetFile(path) as reader:
-            data = reader.read(use_threads=False)
-        for name in ("group_path", "field_name", "value_str"):
-            data = data.set_column(data.schema.get_field_index(name), name,
-                                   data[name].dictionary_encode())
-        pq.write_table(data, path, row_group_size=2)
+        support.rewrite_parquet(path, "group_path", "field_name", "value_str", row_group_size=2)
         self.assertEqual(guard.load_ours(path), expected)
         self.assertEqual(expected["Rounds[].Reports[].Interactions[].DamageDealt"], {35: 1})
         self.assertEqual(expected["Rounds[].Reports[].Interactions[].DidKill"], {1: 1})

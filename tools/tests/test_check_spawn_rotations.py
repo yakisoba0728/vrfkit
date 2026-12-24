@@ -2,10 +2,7 @@
 import json
 import math
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, dictionary_columns, run_cli
+from support import TempDirTestCase, run_cli, write_rows
 from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row
 import check_spawn_rotations as check
 
@@ -53,13 +50,11 @@ class RotationTests(TempDirTestCase):
     def check(self, actors, fields, *args, dictionary=False, row_group_size=None):
         root = self.tmp()
         (root / "manifest.json").write_text("{}", encoding="utf-8")
-        tables = ((pa.Table.from_pylist(actors), ("class_path", "event")),
-                  (pa.Table.from_pylist(fields, schema=FIELD_SCHEMA),
-                   ("group_path", "field_name", "value_str")))
-        for name, (table, columns) in zip(("actors.parquet", "fields.parquet"), tables):
-            if dictionary:
-                table = dictionary_columns(table, *columns)
-            pq.write_table(table, root / name, row_group_size=row_group_size)
+        write_rows(root / "actors.parquet", actors,
+                   dictionary=("class_path", "event") if dictionary else (), row_group_size=row_group_size)
+        write_rows(root / "fields.parquet", fields, FIELD_SCHEMA,
+                   dictionary=("group_path", "field_name", "value_str") if dictionary else (),
+                   row_group_size=row_group_size)
         code, out, err = run_cli(check.main, root, *args)
         self.assertTrue(out, err)
         return code, json.loads(out)
