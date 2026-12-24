@@ -1381,6 +1381,10 @@ def _group_path_ids(column, group_index, flags) -> bytes:
     in place) and, appended to `flags`, a byte per row: 1 when the path holds
     `_ClassNetCache`. Both are decided once per distinct path of the batch."""
     arr = _flat_array(column)
+    if pa.types.is_dictionary(arr.type) and arr.dictionary.null_count:
+        # Only referenced values matter. Normalize null dictionary values to
+        # null indices before assigning a group id or inspecting the path.
+        arr = arr.dictionary_decode()
     if not pa.types.is_dictionary(arr.type):
         arr = pc.dictionary_encode(arr)
     if arr.null_count or arr.indices.null_count:

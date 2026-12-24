@@ -1636,6 +1636,16 @@ class TypedColumnTallyTests(unittest.TestCase):
     """More than one typed column set is counted as `multi_typed_rows`;
     raw_bits beside one typed value is not."""
 
+    def test_group_path_validity_follows_referenced_dictionary_entries(self):
+        column = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0, None], pa.int8()),
+                                                 pa.array(["A_ClassNetCache", None]))
+        for sample in (column.slice(1, 1), column.slice(3, 1)):
+            with self.assertRaisesRegex(ValueError, "group_path.*null"):
+                bundle._group_path_ids(sample, {}, bytearray())
+        index, flags = {}, bytearray()
+        ids = bundle._group_path_ids(column.slice(2, 1), index, flags)
+        self.assertEqual((index, flags, ids), ({"A_ClassNetCache": 0}, b"\1", bytes(8)))
+
     @staticmethod
     def _value(i64, f64, boolean, text, raw, bits, tally):
         row = pa.record_batch([pa.array([v]) for v in (i64, f64, boolean, text)],
