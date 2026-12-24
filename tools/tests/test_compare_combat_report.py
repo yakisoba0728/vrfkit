@@ -164,3 +164,52 @@ class DeclaredLayoutTests(support.TempDirTestCase):
         self.assertEqual(guard.load_ours(path), expected)
         self.assertEqual(expected["Rounds[].Reports[].Interactions[].DamageDealt"], {35: 1})
         self.assertEqual(expected["Rounds[].Reports[].Interactions[].DidKill"], {1: 1})
+
+
+class ReferenceInputTests(support.TempDirTestCase):
+    def test_reference_input_errors_and_tolerances(self):
+        from test_to_valplay_bundle import write_export
+
+        export = write_export(self.tmp() / "export", [{
+            "group_path": "/Game/Test.CombatReportComponent_C",
+            "field_name": "Rounds[0].Reports[0].Interactions[0].DamageDealt",
+            "handle": 18, "value_i64": 35}])
+        valid = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports":[{"Interactions":[{"DamageDealt":35.0}]}]}]}}'
+        bracket = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports[0]":{"Interactions[0]":{"DamageDealt":35.0}}}]}}'
+        deep = '{"CombatReportComponent":1,"payload":{"Rounds":' + "[" * 2000 + "35.0" + "]" * 2000 + "}}"
+        cases = [
+            ("valid, missing manifest keys", valid, 0),
+            ("utf-8 bom", "\ufeff" + valid, 0),
+            ("missing leaf key", valid + "\n" + valid.replace('"DamageDealt":35.0', '"Unrelated":35.0'), 0),
+            ("null leaf", valid + "\n" + valid.replace("35.0", "null"), 0),
+            ("bracket key", bracket, 2),
+            ("wrong rounds shape", valid + '\n{"CombatReportComponent":1,"payload":{"Rounds":{}}}', 2),
+            ("duplicate key", valid.replace("35.0", '1,"DamageDealt":35.0'), 2),
+            *((f"nonfinite {t}", valid.replace("35.0", t), 2)
+              for t in ("NaN", "Infinity", "1e309")),
+            ("deep nesting", deep, 2),
+            ("undecoded RPC", valid + '\n{"CombatReportComponent":1,"payload":null}', 0),
+            ("invalid payload", valid + '\n{"CombatReportComponent":1,"payload":[]}', 2),
+        ]
+        for label, text, expected in cases:
+            with self.subTest(label=label):
+                reference = self.tmp() / "reference.ndjson"
+                reference.write_text(text + "\n", encoding="utf-8")
+                code, _, error = support.run_cli(
+                    lambda args: guard.main(argv=args, interesting={SHAPE}),
+                    "--reference", reference, "--ours", export / "fields.parquet")
+                self.assertEqual(code, expected)
+                if expected:
+                    self.assertIn("FAILED:", error)
+
+    def test_legacy_missing_manifest_and_present_malformed_manifest(self):
+        from test_to_valplay_bundle import write_export
+
+        root = write_export(self.tmp() / "export", [])
+        manifest = root / "manifest.json"
+        manifest.unlink()
+        self.assertEqual(guard.load_ours(root / "fields.parquet"), {})
+        for data in ('{"x":0,"x":1}', '[]', '{"net_field_export_groups":false}'):
+            manifest.write_text(data, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                guard.load_ours(root / "fields.parquet")

@@ -819,6 +819,67 @@ class TransactionalConversionTests(TempDirTestCase):
         self.assertEqual(self.snapshot(old), before)
         self.assertIn(str(old), f"{raised.exception}\n{stderr.getvalue()}")
 
+    def test_ambiguous_nonfinite_and_malformed_manifests_are_refused(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        field = {"handle": 20, "name": "DamageRecieved"}
+        combat = {"path": CombatReportLeafNameTests.GROUP, "fields": [field]}
+        tags = {"path": "NetworkGameplayTagNodeIndex", "fields": [field]}
+        bad_groups = [
+            {}, [None], [{}], [dict(combat, fields={})], [dict(combat, path=None)],
+            [dict(combat, path=1)], [combat, combat], [tags, tags],
+            [dict(tags, fields=[{"handle": 0}])],
+            [dict(combat, fields=[field, dict(field, name="HitsRecieved")])],
+            [dict(combat, fields=[{"name": "missing handle"}])],
+            [dict(combat, fields=[dict(field, name=7)])],
+            *([dict(combat, fields=[dict(field, handle=h)])] for h in (True, -1, 1 << 32, "20")),
+        ]
+        for text in ('{"x":1,"x":2}', '{"x":NaN}', '{"x":1e309}', '[]', '{"guid":1}',
+                     '{"guid":[0,0,0,false]}', '{"source_file":7}',
+                     *(json.dumps({"net_field_export_groups": g}) for g in bad_groups)):
+            with self.subTest(text=text):
+                (export / "manifest.json").write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    bundle.convert(export, output)
+                self.assertFalse(output.exists())
+                self.assertFalse(list(root.glob(".bundle.*")))
+
+    def test_existing_bundle_must_have_an_unambiguous_integer_schema_version(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        bundle.convert(export, output)
+        path = output / "manifest.json"
+        previous = json.loads(path.read_bytes())
+        version = previous["bundle_schema_version"]
+        for text in (json.dumps(dict(previous, bundle_schema_version=float(version))),
+                     '{"converter":"foreign",' + json.dumps(previous)[1:]):
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(text=text[:40]):
+                with self.assertRaisesRegex(ValueError, "refusing to replace"):
+                    bundle.convert(export, output)
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_duplicate_key_manifest_does_not_replace_existing_bundle(self):
+        root = self.tmp()
+        export = write_export(root / "export", manifest={
+            "source_file": "match.vrf", "guid": [1, 2, 3, 4], "replay_version": "5.3.2"})
+        output = root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        (export / "manifest.json").write_text(
+            '{"source_file":"match.vrf","guid":[1,2,3,4],'
+            '"replay_version":"5.3.2","replay_version":"changed"}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            bundle.convert(export, output)
+        with mock.patch.object(bundle.gc, "disable"), self.assertRaises(SystemExit) as raised:
+            run_cli(bundle.main, export, "-o", output, prog="to_valplay_bundle.py")
+        self.assertNotIn(raised.exception.code, (0, None))
+        self.assertIn("FAILED:", str(raised.exception))
+        self.assertEqual(self.snapshot(output), before)
+        self.assertFalse(list(root.glob(".bundle.*")))
+
 
 class DefaultOutputTests(TempDirTestCase):
     def test_a_windows_source_file_names_the_bundle_directory_on_any_os(self):

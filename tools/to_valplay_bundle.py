@@ -46,7 +46,8 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
-from atomic_io import console, display_text, remove_tree, require_descendant  # noqa: E402
+from atomic_io import console, display_text, load_manifest, remove_tree, require_descendant  # noqa: E402
+from export_scan import declaration_groups  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
                        read_parquet, require_projection)
 
@@ -656,15 +657,6 @@ def _decode_effect_blob(blob: _EffectBlob | None, spec: _EffectArraySpec,
     return decoded
 
 
-def _build_tag_table(manifest: dict) -> dict:
-    """Build tag_index -> tag_name from the manifest's gameplay tag group."""
-    groups = manifest.get("net_field_export_groups", [])
-    for g in groups:
-        if g.get("path") == "NetworkGameplayTagNodeIndex":
-            return {f["handle"]: f["name"] for f in g.get("fields", [])}
-    return {}
-
-
 def _decode_rotation_short(data: bytes, bit_count: int):
     """A UE4 RotationShort: per axis a non-zero bit, then 16 bits of
     value * 360 / 65536 degrees. None on a short read, so the caller counts a
@@ -850,6 +842,7 @@ def _build_shot_event(
 # to the reference's member names; unknown members remain `_h{handle}`.
 # ---------------------------------------------------------------------------
 COMBAT_REPORT_GROUP = "CombatReportComponent"
+TAG_GROUP = "NetworkGameplayTagNodeIndex"
 
 # Legacy handle -> the member name the reference format uses. Leaf handles only: the
 # containers (4 Reports, 10 Interactions, 26 DealtInteractions,
@@ -906,21 +899,30 @@ COMBAT_REPORT_CONTAINER_NAMES = frozenset({
 })
 
 
-def _combat_report_declared_names(manifest: dict) -> dict[str, dict[int, str]]:
-    """Use this replay's descriptor handles; repeated unknown names stay distinct.
+def _declared_names(manifest: dict, *, include_tags=False) -> dict[str, dict[int, str]]:
+    """Resolve the handles used by combat reports and optionally gameplay tags.
 
-    The legacy handle table remains only for exports without a declaration.
-    Adding a member shifts later handles, including otherwise unchanged names.
+    Legacy exports can omit declarations. An ambiguous declaration cannot
+    safely use the legacy table since adding a member shifts later handles.
     """
-    return {
-        group["path"]: {
-            field["handle"]: COMBAT_REPORT_WIRE_NAMES.get(
-                field.get("name"), f"_h{field['handle']}")
-            for field in group.get("fields", [])
-        }
-        for group in manifest.get("net_field_export_groups") or []
-        if COMBAT_REPORT_GROUP in group.get("path", "")
-    }
+    names = {}
+    if "net_field_export_groups" not in manifest:
+        return names
+    for path, fields in declaration_groups(manifest, allow_missing_fields=True):
+        if COMBAT_REPORT_GROUP not in path and not (include_tags and path == TAG_GROUP):
+            continue
+        if path in names:
+            raise ValueError(f"duplicate declaration for {path}")
+        table = names[path] = {}
+        for field in fields:
+            handle, name = field.get("handle"), field.get("name")
+            if type(handle) is not int or not 0 <= handle < 1 << 32 or handle in table:
+                raise ValueError(f"invalid or repeated handle in {path}")
+            if not isinstance(name, str) and (name is not None or path == TAG_GROUP):
+                raise ValueError(f"invalid name in {path}")
+            table[handle] = (name if path == TAG_GROUP else
+                             COMBAT_REPORT_WIRE_NAMES.get(name, f"_h{handle}"))
+    return names
 
 
 def _combat_report_leaf_name(group_path: str, field_name: str, handle,
@@ -2391,8 +2393,8 @@ def _convert_into(export_dir: Path, output_dir: Path, manifest: dict,
     t0 = time.time()
     guid_outer, guid_path, net_guid_rows_read = _load_net_guids(export_dir)
     guid_class, actors = _build_actor_events(export_dir, verbose, tally)
-    shot_ctx = _ShotContext(_build_tag_table(manifest), guid_outer, guid_path, guid_class)
-    combat_report_names = _combat_report_declared_names(manifest)
+    combat_report_names = _declared_names(manifest, include_tags=True)
+    shot_ctx = _ShotContext(combat_report_names.pop(TAG_GROUP, {}), guid_outer, guid_path, guid_class)
     rpc_counts = _RpcCounts()
     field_count = unresolved_cnc_rows = events_written = time_ms_regressions = 0
     previous_time = None
@@ -2519,12 +2521,19 @@ def _source_key(export_dir: Path, manifest: dict) -> str:
     )}
     # Old/minimal exports can lack the replay identifiers. Scope those to
     # their export path without copying that path into the bundle.
-    if not identity["timestamp_ticks"] and not any(identity["guid"] or ()):
+    guid = identity["guid"]
+    if guid is not None and (not isinstance(guid, list) or len(guid) != 4 or
+                             any(type(n) is not int or not 0 <= n < 1 << 32 for n in guid)):
+        raise ValueError("manifest guid must contain four unsigned 32-bit words")
+    if identity["source_file"] is not None and not isinstance(identity["source_file"], str):
+        raise ValueError("manifest source_file must be a string")
+    if not identity["timestamp_ticks"] and not any(guid or ()):
         identity["export_dir"] = str(export_dir)
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def _default_output(export_dir: Path, manifest: dict) -> Path:
+    key = _source_key(export_dir, manifest)
     source = manifest.get("source_file")
     stem = PureWindowsPath(source).stem if source else export_dir.name
     # A manifest can contain a drive-qualified leaf even after taking the
@@ -2533,7 +2542,7 @@ def _default_output(export_dir: Path, manifest: dict) -> Path:
     # Reserve space for the separator and digest within a 255-byte component.
     # The digest still identifies the full, untruncated source.
     stem = stem.encode("utf-8")[:255 - 13].decode("utf-8", errors="ignore")
-    name = f"{stem or 'replay'}-{_source_key(export_dir, manifest)[:12]}"
+    name = f"{stem or 'replay'}-{key[:12]}"
     return Path(__file__).resolve().parent.parent / "out" / "valplay_bundle" / name
 
 
@@ -2580,11 +2589,11 @@ def _check_destination(output_dir: Path, source_key: str) -> None:
     if names != set(BUNDLE_FILES):
         raise ValueError(error)
     try:
-        previous = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+        previous = load_manifest(output_dir)
     except ValueError as exc:
         raise ValueError(error) from exc
-    if not (isinstance(previous, dict)
-            and previous.get("converter") == BUNDLE_CONVERTER
+    if not (previous.get("converter") == BUNDLE_CONVERTER
+            and type(previous.get("bundle_schema_version")) is int
             and previous.get("bundle_schema_version") == BUNDLE_SCHEMA_VERSION
             and isinstance(previous.get("adapter"), dict)
             and previous["adapter"].get("source_key") == source_key):
@@ -2653,7 +2662,7 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
         if not (export_dir / name).is_file():
             raise FileNotFoundError(f"{name} not found in {export_dir}")
 
-    manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export_dir)
     source_key = _source_key(export_dir, manifest)
     _check_destination(output_dir, source_key)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -2706,7 +2715,7 @@ def main():
         export_dir = args.export_dir.resolve()
         output_dir = args.output
         if output_dir is None:
-            manifest = json.loads((export_dir / "manifest.json").read_text(encoding='utf-8'))
+            manifest = load_manifest(export_dir)
             output_dir = _default_output(export_dir, manifest)
         convert(export_dir, output_dir, verbose=args.verbose)
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:

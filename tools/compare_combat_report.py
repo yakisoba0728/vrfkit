@@ -22,17 +22,19 @@ Usage:
 
 import argparse
 import collections
-import json
+import math
 import os
 import sys
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.compute as pc
+from atomic_io import console, iter_json_objects, load_manifest
 from wire_bits import iter_selected, text_mask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from to_valplay_bundle import (  # noqa: E402
-    _combat_report_declared_names, _combat_report_leaf_name,
+    _combat_report_leaf_name, _declared_names,
 )
 
 #: The C# reference parser's export of replay 02d4d478.
@@ -64,6 +66,8 @@ def flatten(prefix, node, out):
             flatten(f"{prefix}[{i}]", item, out)
     elif isinstance(node, dict):
         for k, v in node.items():
+            if "." in k or "[" in k or "]" in k:
+                raise ValueError("a CombatReport member contains a path separator")
             flatten(f"{prefix}.{k}" if prefix else k, v, out)
     else:
         out[prefix] = node
@@ -91,6 +95,8 @@ def norm(v):
     if isinstance(v, bool):
         return int(v)
     if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError("nonfinite CombatReport value")
         return round(v, FLOAT_PLACES)
     if isinstance(v, int):
         return v
@@ -99,27 +105,28 @@ def norm(v):
 
 def load_cs(path):
     cs = collections.defaultdict(collections.Counter)
-    with path.open("rb") as f:
-        for line in f:
-            if b"CombatReportComponent" not in line:
-                continue
-            o = json.loads(line)
-            rounds = (o.get("payload") or {}).get("Rounds")
-            if not rounds:
-                continue
-            leaves = {}
-            flatten("Rounds", rounds, leaves)
-            for p, v in leaves.items():
-                s = shape(p)
-                if s in INTERESTING and v is not None:
-                    cs[s][norm(v)] += 1
+    for obj in iter_json_objects(path, "CombatReportComponent"):
+        payload = obj.get("payload")
+        if payload is None:
+            continue
+        if not isinstance(payload, dict):
+            raise ValueError("expected a CombatReport object")
+        rounds = payload.get("Rounds", [])
+        if not isinstance(rounds, list):
+            raise ValueError("expected a Rounds list")
+        leaves = {}
+        flatten("Rounds", rounds, leaves)
+        for p, v in leaves.items():
+            s = shape(p)
+            if s in INTERESTING and v is not None:
+                cs[s][norm(v)] += 1
     return cs
 
 
 def load_ours(parquet=DEFAULT_OURS):
     manifest_path = Path(parquet).with_name("manifest.json")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
-    declared_names = _combat_report_declared_names(manifest)
+    manifest = load_manifest(manifest_path.parent) if manifest_path.is_file() else {}
+    declared_names = _declared_names(manifest)
     columns = ["group_path", "field_name", "handle",
                "value_i64", "value_f64", "value_bool", "value_str"]
 
@@ -187,13 +194,13 @@ def parse_args(argv, doc, reference, lines):
 def missing_input(reference, parquet) -> bool:
     """Report the first input that is not a file (None skips one)."""
     if reference is not None and not reference.is_file():
-        print(f"C# reference not found at {reference}; produce it with the "
-              f"commands in docs/USAGE.md section 6, or pass --reference",
-              file=sys.stderr)
+        console(f"C# reference not found at {reference}; produce it with the "
+                f"commands in docs/USAGE.md section 6, or pass --reference",
+                file=sys.stderr)
         return True
     if parquet is not None and not Path(parquet).is_file():
-        print(f"vrfkit fields.parquet not found at {parquet}; export the "
-              f"same replay, or pass --ours", file=sys.stderr)
+        console(f"vrfkit fields.parquet not found at {parquet}; export the "
+                f"same replay, or pass --ours", file=sys.stderr)
         return True
     return False
 
@@ -210,8 +217,12 @@ def main(cs=None, ours=None, interesting=None, argv=None):
         if missing_input(reference if cs is None else None,
                          parquet if ours is None else None):
             return 2
-        cs = load_cs(reference) if cs is None else cs
-        ours = load_ours(parquet) if ours is None else ours
+        try:
+            cs = load_cs(reference) if cs is None else cs
+            ours = load_ours(parquet) if ours is None else ours
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, pa.ArrowException) as exc:
+            console(f"FAILED: {exc}", file=sys.stderr)
+            return 2
 
     shapes = interesting or INTERESTING
     rows, all_match, checked = compare(cs, ours, shapes)
