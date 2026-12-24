@@ -148,7 +148,7 @@ def decode(rows, build, declared, actors):
         if (min(q["floor_z"] for q in state_three) != low or max(q["ceiling_z"] for q in state_three) != high
                 or all(q["distance"] != distance for q in state_three)):
             raise WireError("cellular_extrema")
-    elif (valid or 7 in values or pandemic or build.removeprefix(PREFIX) not in ("11.09", "13.05")
+    elif (valid or 7 in values or pandemic or build.removeprefix(PREFIX) not in ("11.09", "13.01", "13.05")
           or (area, low, high, distance) != (1, MAX_FLOAT, -MAX_FLOAT, 0)):
         raise WireError("cellular_invalid_form")
     return {"open": opened, "min": lo, "max": hi, "line_size": stride, "patch_is_valid": valid,

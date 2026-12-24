@@ -292,7 +292,7 @@ pub fn decode(params: &[Parameter<'_>], branch: &str, route: Route) -> Result<Gr
         }
         (false, [])
             if route == Route::Thorne
-                && matches!(v, "11.09" | "13.05")
+                && matches!(v, "11.09" | "13.01" | "13.05")
                 && area == 1
                 && grid.lowest_node == f32::MAX
                 && grid.highest_node == -f32::MAX

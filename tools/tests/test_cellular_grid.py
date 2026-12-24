@@ -100,7 +100,7 @@ class CellularGridTests(unittest.TestCase):
             self.assertRaises(WireError, read, rows)
 
     def test_absent_array_only_on_explicit_invalid_form(self):
-        for v in ("11.09", "13.05"):
+        for v in ("11.09", "13.01", "13.05"):
             d = read(grid(valid=False), v)
             self.assertIsNone(d["nodes"])
             self.assertFalse(d["patch_is_valid"])

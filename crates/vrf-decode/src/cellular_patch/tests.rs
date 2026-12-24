@@ -184,6 +184,7 @@ fn invalid_flag_is_a_separate_layout_with_sentinels() {
     assert!(!g.patch_is_valid && g.nodes.is_none());
     assert_eq!((g.lowest_node, g.highest_node), (f32::MAX, f32::MIN));
     assert!(read(&rows, "11.09", Route::Thorne).is_ok());
+    assert!(read(&rows, "13.01", Route::Thorne).is_ok());
     assert!(read(&rows, "11.09", Route::Pandemic).is_err());
     assert!(read(&rows, "12.00", Route::Thorne).is_err());
     for i in [4, 5, 6, 7] {
