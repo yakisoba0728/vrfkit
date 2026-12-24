@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import iter_selected, read_parquet
+from wire_bits import InputError, iter_selected, read_parquet
 
 
 class Actors:
@@ -55,11 +55,14 @@ class Actors:
 def checkpoint_registries(export, scopes, *, include_static=False):
     """Load selected snapshots, retaining global actor row ordinals."""
     guids = {i: {} for i in scopes}
-    if not scopes:
+    if not guids:
         return {}, {}
+    if None in guids:
+        raise InputError("null checkpoint_index in requested snapshots")
+    wanted = pa.array(sorted(guids))
 
     def mask(batch):
-        return pc.is_in(batch.column("checkpoint_index"), pa.array(sorted(scopes)))
+        return pc.is_in(batch.column("checkpoint_index"), wanted)
 
     def selected(name, columns):
         return iter_selected(export / ("checkpoint_" + name + ".parquet"), ["checkpoint_index", *columns],
@@ -70,7 +73,7 @@ def checkpoint_registries(export, scopes, *, include_static=False):
         if row["net_guid"] in registry:
             raise ValueError("Checkpoint NetGUID repeated in one registry")
         registry[row["net_guid"]] = row["path"], row["outer_net_guid"]
-    actors = {i: Actors(include_static=include_static) for i in scopes}
+    actors = {i: Actors(include_static=include_static) for i in guids}
     cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
     for ordinal, row in selected("actors", cols):
         actors[row["checkpoint_index"]].add(ordinal, row)

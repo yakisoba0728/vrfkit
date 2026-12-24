@@ -1,0 +1,54 @@
+"""A checkpoint must never contribute evidence to another stream."""
+from __future__ import annotations
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from movement_evidence import checkpoint_registries
+from replication_schema import read_declarations, registries
+from support import TempDirTestCase
+
+
+class CheckpointKeys(TempDirTestCase):
+    def declarations(self, *, duplicate=False, missing=None):
+        root = self.tmp()
+        groups = {"checkpoint_index": [0, 1, 1], "ordinal": [0, 0, 0 if duplicate else 1],
+                  "path_name_index": [2, 2, 3], "group_path": ["A", "A", "B"],
+                  "declared_slots": [1, 1, 1]}
+        fields = {"checkpoint_index": [0, 1], "group_ordinal": [0, 0],
+                  "path_name_index": [2, 2], "handle": [0, 0],
+                  "rendered_name": ["First", "Second"], "compatible_checksum": [4, 5]}
+        for key, data in (("groups", groups), ("fields", fields)):
+            if missing and key == missing[0]:
+                data[missing[1]][0] = None
+            pq.write_table(pa.table(data), root / f"checkpoint_export_{key}.parquet")
+        main = {"net_field_export_groups": [{"path": "A", "fields": []}]}
+        return read_declarations(root, main, {"A"})
+
+    def test_duplicate_ordinal_hidden_by_path_filter_invalidates_only_its_scope(self):
+        normal = self.declarations()
+        self.assertEqual(normal[1].members["A"], {0: ("Second", 5)})
+        self.assertEqual(self.declarations(duplicate=True), {i: normal[i] for i in (None, 0)})
+
+    def test_null_keys_do_not_alias_the_main_stream_or_an_unknown_group(self):
+        for table, ordinal in (("groups", "ordinal"), ("fields", "group_ordinal")):
+            for key in ("checkpoint_index", ordinal, "path_name_index"):
+                with self.subTest(table=table, key=key), self.assertRaisesRegex(ValueError, key):
+                    self.declarations(missing=(table, key))
+
+    def test_null_checkpoint_cannot_supply_guids_or_actor_classes(self):
+        for bad in ("net_guids", "actors"):
+            root = self.tmp()
+            for name, columns in (("net_guids", {"net_guid": [2], "path": ["a"], "outer_net_guid": [0]}),
+                                  ("actors", {"actor_net_guid": [2], "event": ["open"], "class_path": ["A"]})):
+                columns["checkpoint_index"] = pa.array([None if bad == name else 0], pa.uint32())
+                pq.write_table(pa.table(columns), root / f"checkpoint_{name}.parquet")
+            with self.subTest(table=bad), self.assertRaisesRegex(ValueError, "checkpoint_index"):
+                registries(root, True)
+
+    def test_snapshot_lookup_refuses_the_main_stream_as_a_scope(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"checkpoint_index": [0], "net_guid": [2], "path": ["a"],
+                                 "outer_net_guid": [0]}), root / "checkpoint_net_guids.parquet")
+        with self.assertRaisesRegex(ValueError, "checkpoint_index"):
+            checkpoint_registries(root, {None, 0})

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import read_parquet
+from wire_bits import InputError, column_values, read_parquet
 
 
 @dataclass
@@ -35,6 +35,12 @@ def main_declarations(manifest):
                 raise ValueError("repeated member handle in main declarations")
             members[handle] = (f["name"], f["compatible_checksum"])
     return groups
+
+
+def _require_keys(table, *columns):
+    for column in columns:
+        if table[column].null_count:
+            raise InputError(f"null {column} in a checkpoint table")
 
 
 def read_declarations(export, manifest, paths):
@@ -65,18 +71,25 @@ def read_declarations(export, manifest, paths):
     groups = read_parquet(export / "checkpoint_export_groups.parquet",
                           columns=["checkpoint_index", "ordinal", "path_name_index", "group_path",
                                    "declared_slots"])
+    _require_keys(groups, "checkpoint_index", "ordinal", "path_name_index")
+    # Another path can share a selected key in a damaged table. Detect
+    # collisions before filtering, and reject only the affected snapshots.
+    seen = set()
+    for key in zip(column_values(groups["checkpoint_index"]), column_values(groups["ordinal"])):
+        if key in seen:
+            conflicts.add(key[0])
+        seen.add(key)
     groups = groups.filter(pc.is_in(groups["group_path"], value_set=pa.array(sorted(paths))))
     selected = {}
     for row in groups.to_pylist():
         i, path = row["checkpoint_index"], row["group_path"]
         key = (i, row["ordinal"])
-        if key in selected:
-            conflicts.add(i)
         selected[key] = (path, row["path_name_index"])
         group(i, path, row["declared_slots"])
     fields = read_parquet(export / "checkpoint_export_fields.parquet",
                           columns=["checkpoint_index", "group_ordinal", "path_name_index",
                                    "handle", "rendered_name", "compatible_checksum"])
+    _require_keys(fields, "checkpoint_index", "group_ordinal", "path_name_index")
     # Reduce the rows in Arrow, then recheck both coordinates in Python.
     fields = fields.filter(pc.is_in(fields["group_ordinal"], value_set=pc.unique(groups["ordinal"])))
     for row in fields.to_pylist():
@@ -99,6 +112,7 @@ def registries(export, checkpoint):
     actors = defaultdict(dict)
     table = read_parquet(export / f"{prefix}net_guids.parquet",
                          columns=[*keys, "net_guid", "path", "outer_net_guid"])
+    _require_keys(table, *keys)
     for row in table.to_pylist():
         registry = guids[row.get("checkpoint_index")]
         guid = row["net_guid"]
@@ -107,6 +121,7 @@ def registries(export, checkpoint):
         registry[guid] = (row["path"], row["outer_net_guid"])
     table = read_parquet(export / f"{prefix}actors.parquet",
                          columns=[*keys, "actor_net_guid", "event", "class_path"])
+    _require_keys(table, *keys)
     conflicts = set()
     for row in table.to_pylist():
         if row["event"] == "open":
