@@ -1381,7 +1381,11 @@ def _group_path_ids(column, group_index, flags) -> bytes:
     """A batch's group_path as int64 ids into `group_index` (path -> id, grown
     in place) and, appended to `flags`, a byte per row: 1 when the path holds
     `_ClassNetCache`. Both are decided once per distinct path of the batch."""
-    arr = _flat_array(column)
+    # Dictionary indices are local to a chunk. Unification fails for null
+    # words and for a combined dictionary larger than the local index type.
+    if isinstance(column, pa.ChunkedArray):
+        return b"".join(_group_path_ids(chunk, group_index, flags) for chunk in column.chunks)
+    arr = column
     if pa.types.is_dictionary(arr.type) and arr.dictionary.null_count:
         # Only referenced values matter. Normalize null dictionary values to
         # null indices before assigning a group id or inspecting the path.

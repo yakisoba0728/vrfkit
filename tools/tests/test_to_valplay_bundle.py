@@ -1724,6 +1724,25 @@ class TypedColumnTallyTests(unittest.TestCase):
         ids = bundle._group_path_ids(column.slice(2, 1), index, flags)
         self.assertEqual((index, flags, ids), ({"A_ClassNetCache": 0}, b"\1", bytes(8)))
 
+    def test_group_paths_resolve_local_dictionaries_before_combining_chunks(self):
+        def words(values, ids):
+            return pa.DictionaryArray.from_arrays(pa.array(ids, pa.int8()), pa.array(values))
+
+        first = words(["A_ClassNetCache", None], [0])
+        second = words(["B", "A_ClassNetCache"], [0, 1])
+        index, flags = {}, bytearray()
+        ids = bundle._group_path_ids(pa.chunked_array([first, second]), index, flags)
+        self.assertEqual((index, flags), ({"A_ClassNetCache": 0, "B": 1}, b"\1\0\1"))
+        self.assertEqual(numpy.frombuffer(ids, dtype="<i8").tolist(), [0, 1, 0])
+        with self.assertRaisesRegex(ValueError, "group_path.*null"):
+            bundle._group_path_ids(pa.chunked_array([second, words([None, "B"], [0])]), {}, bytearray())
+
+        # Two local int8 dictionaries need more than 128 ids together.
+        groups = pa.chunked_array([words([str(start + i) for i in range(80)], range(80))
+                                   for start in (0, 80)])
+        ids = bundle._group_path_ids(groups, {}, bytearray())
+        self.assertEqual(numpy.frombuffer(ids, dtype="<i8").tolist(), list(range(160)))
+
     @staticmethod
     def _value(i64, f64, boolean, text, raw, bits, tally):
         row = pa.record_batch([pa.array([v]) for v in (i64, f64, boolean, text)],
