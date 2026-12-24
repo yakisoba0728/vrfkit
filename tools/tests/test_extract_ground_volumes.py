@@ -780,6 +780,12 @@ class CliTests(TempDirTestCase):
         source = make_export(root, [window_row()])
         manifest = source / "manifest.json"
         base = {"replay_build": "++Ares-Core+release-13.02"}
+        def bad_field(key, value):
+            groups = manifest_groups()
+            groups[0]["fields"][0][key] = value
+            return json.dumps({**base, "net_field_export_groups": groups})
+        bad_identity = [("handle", v) for v in (True, 1.0, 1.9, "1")] + [
+            ("compatible_checksum", v) for v in (True, 2967469237.0, 2967469237.5, "2967469237")]
         cases = (
             *malformed_manifests(json.loads(manifest.read_text(encoding="utf-8"))),
             ("non-object group", json.dumps({**base, "net_field_export_groups": [1]})),
@@ -788,6 +794,7 @@ class CliTests(TempDirTestCase):
             ("null handle", json.dumps({**base, "net_field_export_groups": manifest_groups(cnc=(None, *CNC_IDENTITY))})),
             ("malformed unrelated group", json.dumps({**base, "net_field_export_groups": [
                 {"path": "\u754c", "fields": {}}]})),
+            *((f"{key}={value!r}", bad_field(key, value)) for key, value in bad_identity),
         )
         for i, (name, text) in enumerate(cases):
             with self.subTest(name):
@@ -819,3 +826,14 @@ class CliTests(TempDirTestCase):
                          ({}, {}, 2, None))
         self.assertEqual((out / "items.ndjson").read_text(encoding="utf-8"), "")
         self.assertEqual((out / "windows.ndjson").read_text(encoding="utf-8"), "")
+
+    def test_repeated_identical_declarations_still_succeed(self):
+        root = self.tmp()
+        groups = manifest_groups()
+        groups[0]["fields"].append(groups[0]["fields"][0])
+        groups.append(groups[0])
+        source = make_export(root, [], groups=groups)
+        code, _, stderr = run_cli(gv.main, "--export-dir", source, "--out-dir", root / "result", prog="extract")
+        self.assertEqual(code, 0, stderr)
+        receipt = json.loads((root / "result" / "receipt.json").read_text(encoding="utf-8"))
+        self.assertIsNone(receipt["declarations"]["schema_error"])

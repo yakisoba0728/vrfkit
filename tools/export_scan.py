@@ -200,3 +200,17 @@ def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
         if not isinstance(fields, list) or any(not isinstance(f, dict) for f in fields):
             raise ValueError(f"{path}: expected a list of field declarations")
         yield path, fields
+
+
+def is_u32(value) -> bool:
+    """An unsigned 32-bit JSON integer. Booleans and floats can compare equal."""
+    return type(value) is int and 0 <= value < 1 << 32
+
+
+def declaration_members(fields):
+    """Yield complete identities for readers that need both a handle and a checksum."""
+    for field in fields:
+        handle, name, checksum = field["handle"], field["name"], field["compatible_checksum"]
+        if not (is_u32(handle) and isinstance(name, str) and is_u32(checksum)):
+            raise ValueError("invalid field declaration")
+        yield handle, name, checksum

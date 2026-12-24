@@ -6,11 +6,12 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase
 from movement_evidence import checkpoint_registries
-from replication_schema import read_declarations, registries
+from replication_schema import main_declarations, read_declarations, registries
 
 
 class CheckpointKeys(TempDirTestCase):
-    def declarations(self, *, duplicate=False, missing=None, paths=("A",), overrides=()):
+    def declarations(self, *, duplicate=False, missing=None, paths=("A",), overrides=(),
+                     main_fields=()):
         root = self.tmp()
         groups = {"checkpoint_index": [0, 1, 1], "ordinal": [0, 0, 0 if duplicate else 1],
                   "path_name_index": [2, 2, 3], "group_path": ["A", "A", "B"],
@@ -24,11 +25,22 @@ class CheckpointKeys(TempDirTestCase):
             if missing and key == missing[0]:
                 data[missing[1]][0] = None
             pq.write_table(pa.table(data), root / f"checkpoint_export_{key}.parquet")
-        main = {"net_field_export_groups": [{"path": "A", "fields": []}]}
+        main = {"net_field_export_groups": [{"path": "A", "fields": list(main_fields)}]}
         return read_declarations(root, main, paths)
 
     def test_main_and_snapshots_use_the_same_paths_from_an_iterator(self):
         self.assertEqual(self.declarations(paths=iter(["A"])), self.declarations())
+
+    def test_aliased_main_handles_and_checksums_are_rejected(self):
+        for key, value in (("handle", True), ("handle", 1.0), ("handle", 2**32),
+                           ("compatible_checksum", True), ("compatible_checksum", 1.0),
+                           ("compatible_checksum", -1), ("name", [])):
+            fields = [{"handle": 1, "name": "X", "compatible_checksum": 1, key: value}]
+            manifest = {"net_field_export_groups": [{"path": "A", "fields": fields}]}
+            with self.subTest(api="main", key=key, value=value), self.assertRaises(ValueError):
+                main_declarations(manifest)
+            with self.subTest(api="read", key=key, value=value), self.assertRaises(ValueError):
+                self.declarations(main_fields=fields)
 
     def test_declarations_require_non_null_identities(self):
         for table, key in (("groups", "group_path"), ("fields", "rendered_name"),

@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest
-from export_scan import declaration_groups
+from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
 from wire_bits import iter_selected, text_mask
 
@@ -141,11 +141,12 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
 
 
 def check_declarations(export: Path, rows: Counter) -> None:
-    groups = dict(declaration_groups(load_manifest(export)))
+    paths = {group for route, (_, group, _) in DECLARATIONS.items() if rows[route]}
+    groups = main_declarations(load_manifest(export), paths=paths)
     for route, (label, group, wanted) in DECLARATIONS.items():
         if not rows[route]:
             continue
-        observed = {field["handle"]: (field["name"], field["compatible_checksum"]) for field in groups[group]}
+        observed = groups[group]
         for handle, declaration in wanted.items():
             if observed.get(handle) != declaration:
                 raise ValueError(f"{label} handle {handle}: {observed.get(handle)} != {declaration}")

@@ -162,6 +162,13 @@ class FrameTraceTests(TempDirTestCase):
             with self.assertRaises(ValueError):
                 read(source=m)
 
+    def test_manifest_rejects_aliased_path_name_index(self):
+        for index, value, data in ((0, 21.0, DATA), (1, True, DATA.replace("\t1\t3\t2\t2", "\t1\t1\t2\t2"))):
+            m = manifest()
+            m["net_field_export_groups"][index]["path_name_index"] = value
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                read(data, m)
+
     def test_function_must_already_exist_at_exact_packet_and_time(self):
         for key, value in [("packet_id", 2), ("packet_id", 13), ("time_ms", 119),
                            ("time_ms", 121), ("time_ms", 332)]:

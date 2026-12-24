@@ -152,10 +152,11 @@ def export_rows(parent):
     return rows + [{**parent, "handle": 1, "compatible_checksum": PATH_KEY[2]}]
 
 
-def manifest_text(declaration=None, declared=True):
+def manifest_text(declaration=None, declared=True, groups=None):
     fields = declaration or [
         {"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
-    groups = [{"path": evidence.PATH_GROUP, "fields": fields}] if declared else []
+    if groups is None:
+        groups = [{"path": evidence.PATH_GROUP, "fields": fields}] if declared else []
     return json.dumps({"net_field_export_groups": groups})
 
 
@@ -172,11 +173,11 @@ def write_export(export, rows, manifest):
     }), export / "fields.parquet")
 
 
-def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None):
+def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None, groups=None):
     """main() over one synthetic export: `(exit code, stdout)`."""
     with tempfile.TemporaryDirectory() as directory:
         export = Path(directory)
-        write_export(export, rows, manifest_text(declaration, declared))
+        write_export(export, rows, manifest_text(declaration, declared, groups))
         return run_cli(evidence.main, export, *flags)[:2]
 
 
@@ -283,3 +284,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("child path", out)
         self.assertIn("typed_children={'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 0}", out)
+
+    def test_ambiguous_or_coerced_path_declarations_fail(self):
+        rows = export_rows(path_point())
+        good = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
+        base = {"path": evidence.PATH_GROUP}
+        def edit(match, **changes):
+            return [{**f, **changes} if f["handle"] == match else f for f in good]
+        cases = (
+            ("duplicate group", [{**base, "fields": edit(1, name="Other")}, {**base, "fields": good}]),
+            ("duplicate handle", [{**base, "fields": edit(1, name="Other") + good[1:2]}]),
+            ("bool handle", [{**base, "fields": edit(1, handle=True)}]),
+            ("float handle", [{**base, "fields": edit(1, handle=1.0)}]),
+            ("integral float checksum", [{**base, "fields": edit(1, compatible_checksum=float(good[1]["compatible_checksum"]))}]),
+        )
+        for label, groups in cases:
+            with self.subTest(label=label):
+                code, out = run_main(rows, flags=["--compare-typed"], groups=groups)
+                self.assertEqual(code, 1, out)
+                self.assertIn("declaration mismatch", out)

@@ -20,6 +20,7 @@ import pyarrow as pa
 
 import extract_recovered_rpcs as rpc
 from atomic_io import load_manifest
+from export_scan import is_u32
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
 from wire_bits import ExactBits, WireError
@@ -81,7 +82,7 @@ class Trace:
             raise ValueError("incomplete main stream")
         members = main_declarations(manifest)
         paths = {g["path_name_index"]: g["path"] for g in manifest["net_field_export_groups"]}
-        if len(paths) != len(members) or len(paths) != quality["export_groups"]:
+        if not all(map(is_u32, paths)) or len(paths) != len(members) or len(paths) != quality["export_groups"]:
             raise ValueError("ambiguous group index or inconsistent group count")
         if stream.readline().rstrip("\r\n") != "vrfkit-field-exports\t1":
             raise ValueError("expected field_exports version 1")

@@ -35,7 +35,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
-from export_scan import declaration_groups
+from export_scan import declaration_groups, declaration_members
 from wire_bits import (Bits, InputError, WireError, checkpoint_groups, fastarray_header,
                        iter_selected, load_net_guids, read_parquet, text_mask)
 
@@ -327,8 +327,8 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
     if "net_field_export_groups" in manifest:
         for path, fields in declaration_groups(manifest):
             if path in declared:
-                for field in fields:
-                    add(path, field["handle"], (field["name"], int(field["compatible_checksum"])))
+                for handle, name, checksum in declaration_members(fields):
+                    add(path, handle, (name, checksum))
     slots = set()
     try:
         groups, invalid = checkpoint_groups(export_dir, declared.__contains__, slots=True,

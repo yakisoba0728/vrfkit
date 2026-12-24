@@ -10,6 +10,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import repeat
 
+from export_scan import declaration_groups, declaration_members
 from wire_bits import (checkpoint_groups, column_rows, column_values, read_parquet,
                        require_checkpoint_keys)
 
@@ -20,19 +21,19 @@ class Declarations:
     slots: dict = field(default_factory=dict)
 
 
-def main_declarations(manifest):
-    """All main-stream groups. Both a path and a handle must be unique."""
+def main_declarations(manifest, *, paths=None):
+    """Main-stream groups with unique paths and handles, optionally scoped."""
     groups = {}
-    for group in manifest["net_field_export_groups"]:
-        path = group["path"]
+    for path, fields in declaration_groups(manifest):
+        if paths is not None and path not in paths:
+            continue
         if path in groups:
             raise ValueError("repeated group path in main declarations")
         members = groups[path] = {}
-        for f in group["fields"]:
-            handle = f["handle"]
+        for handle, name, checksum in declaration_members(fields):
             if handle in members:
                 raise ValueError("repeated member handle in main declarations")
-            members[handle] = (f["name"], f["compatible_checksum"])
+            members[handle] = (name, checksum)
     return groups
 
 
@@ -55,12 +56,11 @@ def read_declarations(export, manifest, paths):
             conflicts.add(scope)
         members[handle] = (name, checksum)
 
-    for entry in manifest["net_field_export_groups"]:
-        path = entry["path"]
+    for path, fields in declaration_groups(manifest):
         if path in paths:
             group(None, path, None)
-            for f in entry["fields"]:
-                add(None, path, f["handle"], f["name"], f["compatible_checksum"])
+            for handle, name, checksum in declaration_members(fields):
+                add(None, path, handle, name, checksum)
 
     for entry in checkpoints:
         group(entry.scope, entry.path, entry.slots)
