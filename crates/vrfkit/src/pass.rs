@@ -344,38 +344,17 @@ pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
 }
 
 #[cfg(test)]
-#[path = "../tests/common/replay.rs"]
-pub(crate) mod replay_fixtures;
-
-#[cfg(test)]
 mod tests {
     use vrf_container::parse_preamble;
-    use vrf_testkit::{
-        BitWrite, BitWriter, Info, add_i32, add_u32, chunk, header_payload, pack, replay_info,
-    };
+    use vrf_testkit::replay::{frame, replay_data, unresolved_packet_with};
+    use vrf_testkit::{chunk, header_payload, replay_preamble, unpack};
 
-    use super::replay_fixtures::frame;
     use super::*;
 
     /// An unresolved actor ClassNetCache block emits one opaque field,
     /// regardless of how the branch interprets the byte of payload.
     fn open_packet(channel: u32) -> Vec<u8> {
-        let mut payload = BitWriter::new();
-        payload
-            .int_packed(3)
-            .extend_bits(&[false, true])
-            .int_packed(8)
-            .bits(42, 8);
-        let mut bits = BitWriter::new();
-        bits.extend_bits(&[true, true, false, false, true]) // control, open, close, paused, reliable
-            .int_packed(channel)
-            .extend_bits(&[false, false, false, false]) // exports, must be mapped, partial, Valorant
-            .bit(true) // hardcoded channel name
-            .int_packed(1)
-            .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-            .extend_bits(&payload)
-            .bit(true); // end-of-packet marker
-        pack(&bits)
+        unresolved_packet_with(channel, &unpack(&[42]))
     }
 
     /// Every packet's sink counts into the one `ExportStats` the caller lent,
@@ -407,9 +386,7 @@ mod tests {
     }
 
     fn test_preamble() -> Preamble {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
-        parse_preamble(&data).unwrap()
+        parse_preamble(&replay_preamble()).unwrap()
     }
 
     #[test]
@@ -452,24 +429,11 @@ mod tests {
         assert_eq!(pass.frames, u32::MAX);
     }
 
-    /// An uncompressed ReplayData chunk of 4 frame bytes declaring
-    /// `memory_size`: anything but 4 fails decompression.
-    fn replay_data(memory_size: i32) -> Vec<u8> {
-        let mut buf = Vec::new();
-        add_u32(&mut buf, 0);
-        add_u32(&mut buf, 60_000);
-        add_i32(&mut buf, 4);
-        add_i32(&mut buf, memory_size);
-        buf.extend([0; 4]);
-        chunk(1, &buf)
-    }
-
     /// A chunk type no reader knows is counted, never handed over.
     #[test]
     fn unknown_chunk_types_are_counted() {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
-        data.extend(replay_data(4));
+        let mut data = replay_preamble();
+        data.extend(chunk(1, &replay_data(&[0; 4], 4)));
         data.extend(chunk(4, &[0; 64]));
         data.extend(chunk(0, &header_payload()));
         let preamble = parse_preamble(&data).unwrap();
@@ -485,10 +449,9 @@ mod tests {
     /// after the chunk before it, and an `on_chunk` error wins over it.
     #[test]
     fn errors_arrive_at_their_own_chunk_and_on_chunk_errors_stop_the_walk() {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
+        let mut data = replay_preamble();
         for memory_size in [4, 5, 4] {
-            data.extend(replay_data(memory_size));
+            data.extend(chunk(1, &replay_data(&[0; 4], memory_size)));
         }
         let preamble = parse_preamble(&data).unwrap();
         let replay = Replay::new(&preamble);

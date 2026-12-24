@@ -158,7 +158,7 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use vrf_testkit::{BitWrite, BitWriter, Info, chunk, header_payload, pack, replay_info};
+    use vrf_testkit::{BitWrite, BitWriter, chunk, pack, replay_preamble};
 
     fn frame(declare: bool, handle: Option<u32>, packets: u32) -> Vec<u8> {
         let mut w = BitWriter::new();
@@ -188,8 +188,7 @@ mod tests {
     }
 
     fn replay(handle: u32) -> Vec<u8> {
-        let mut bytes = replay_info(&Info::default());
-        bytes.extend(chunk(0, &header_payload()));
+        let mut bytes = replay_preamble();
         for data in [
             frame(true, Some(1), 3),
             [

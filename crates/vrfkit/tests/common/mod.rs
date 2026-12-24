@@ -1,15 +1,13 @@
 //! What the binary-level tests share: the real `vrfkit` binary, scratch
-//! directories, readers for its text and JSON, and [`replay`]'s pieces.
+//! directories, readers for its text and JSON, and synthetic replays.
 
 // Each test crate uses a different subset.
 #![allow(dead_code, unused_imports)]
 
-mod replay;
-
 use std::path::Path;
 use std::process::Command;
 
-pub use replay::*;
+pub use vrf_testkit::replay::*;
 pub use vrf_testkit::*;
 
 pub struct Run {

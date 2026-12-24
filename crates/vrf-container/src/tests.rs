@@ -407,8 +407,7 @@ fn chunk_iter_negative_size_rejected() {
 
 #[test]
 fn preamble_valid_file() {
-    let mut data = replay_info(&Info::default());
-    data.extend_from_slice(&chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     let after_header = data.len();
     data.extend_from_slice(&chunk(1, &[0xDE; 16]));
 

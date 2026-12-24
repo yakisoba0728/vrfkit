@@ -126,7 +126,7 @@ fn records_and_native_events_preserve_raw_data_and_file_order() {
 #[test]
 fn diagnostic_payload_samples_match_the_first_96_decoded_bytes() {
     for len in [96, 97] {
-        let packet = unresolved_packet_with(&vec![false; len * 8]);
+        let packet = unresolved_packet_with(2, &vec![false; len * 8]);
         let data = replay(&frame(1.0, &[], 0, &[&packet]));
         let mut raw = Vec::new();
         ReplayReader

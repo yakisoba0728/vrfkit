@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod replay;
 mod test_dir;
 pub use test_dir::TestDir;
 

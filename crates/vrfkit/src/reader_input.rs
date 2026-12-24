@@ -345,7 +345,7 @@ impl FileChunks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pass::replay_fixtures::replay_data;
+    use vrf_testkit::replay::replay_data;
     use vrf_testkit::{
         Info, TestDir, archive_with_unread_input, chunk, header_payload, replay_info,
     };

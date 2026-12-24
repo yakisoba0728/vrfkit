@@ -250,10 +250,10 @@ fn process_chunk<W: Write + Send>(
 #[cfg(test)]
 mod tests {
     use vrf_container::{ChunkType, parse_preamble};
-    use vrf_testkit::{Info, chunk, header_payload, replay_info};
+    use vrf_testkit::replay::{checkpoint, checkpoint_tables, frame, unfinished_partial_packet};
+    use vrf_testkit::{chunk, replay_preamble};
 
     use super::*;
-    use crate::pass::replay_fixtures::*;
 
     /// The main thread writes these rows as they come back, so each must
     /// already name its own snapshot; no measured replay has one.
@@ -261,8 +261,7 @@ mod tests {
     fn partial_rows_come_back_labelled_with_their_own_checkpoint() {
         let packet = unfinished_partial_packet();
         let snapshot = checkpoint_tables(&frame(1.5, &[], 0, &[&packet]));
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
+        let mut data = replay_preamble();
         for index in 0..2 {
             data.extend(chunk(2, &checkpoint(index, &snapshot, 0)));
         }
