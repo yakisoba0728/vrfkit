@@ -11,6 +11,7 @@ import json
 import re
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 import check_entry_survival as guard
@@ -52,6 +53,12 @@ def judge(replays, cat):
 
 def run(replays, cat, expected=()):
     return run_cli(lambda _: guard.run(replays, cat, list(expected), guard.LoadStats()))
+
+
+def repo_catalog():
+    """Parse the same repository tables once for repeated CLI calls within one test."""
+    catalog = guard.load_catalog(guard.Sources.from_repo())
+    return mock.patch.object(guard, "load_catalog", return_value=catalog)
 
 
 def categories(judgement):
@@ -552,6 +559,7 @@ class RegionTests(TempDirTestCase):
         return root
 
     def test_a_china_export_in_the_root_does_not_fail_a_global_run(self):
+        self.enterContext(repo_catalog())
         root = self.write_mixed_root()
         report = root.parent / "report.json"
         for argv in (["--json", str(report)], ["--compare", "13.01", "13.02"]):
@@ -589,6 +597,7 @@ class RegionTests(TempDirTestCase):
                 guard.parse_compare(values, region)
 
     def test_a_china_compare_selects_the_china_exports_not_the_global_ones(self):
+        self.enterContext(repo_catalog())
         root = self.write_mixed_root()
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
@@ -737,6 +746,7 @@ class LoadTests(TempDirTestCase):
         self.assertIn("without a name or checksum -- the input is inconsistent", err.getvalue())
 
     def test_malformed_manifest_does_not_replace_a_survival_report(self):
+        self.enterContext(repo_catalog())
         root = self.tmp()
         for build in ("13.01", "13.02"):
             write_export(root / build, build, {STATE: [("bArmed", 11, 3)]})
@@ -811,6 +821,7 @@ class LoadTests(TempDirTestCase):
     def test_duplicate_version_and_compare_errors_keep_their_precedence(self):
         """A wrong compare set still reports the compare error before the
         duplicate-version error the same input raises on a normal run."""
+        self.enterContext(repo_catalog())
         tmp = self.tmp()
         root = tmp / "exports"
         write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
@@ -836,6 +847,7 @@ class LoadTests(TempDirTestCase):
         """End to end: every committed item names a finding this input
         reproduces through the real tables, so each reads `expected`; with an
         empty list the run fails."""
+        self.enterContext(repo_catalog())
         tmp = self.tmp()
         root = tmp / "exports"
         write_committed_findings(root)
@@ -895,6 +907,7 @@ class LoadTests(TempDirTestCase):
     def test_each_committed_item_is_needed(self):
         """Drop either committed item and its finding fails the run by name --
         the list honours HasStopped only while the item is there."""
+        self.enterContext(repo_catalog())
         items = json.loads(guard.EXPECTED_JSON.read_text(encoding="utf-8"))["expected"]
         # Not a size pin: `write_committed_findings` must reproduce every
         # committed item, so an item added to the list fails here naming what

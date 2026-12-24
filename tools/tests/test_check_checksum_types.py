@@ -619,6 +619,12 @@ def run_main(*argv):
     return run_cli(cct.main, *argv)
 
 
+def repo_resolver():
+    """Parse the same repository tables once for repeated CLI calls within one test."""
+    resolver = cct.Resolver.from_repo()
+    return mock.patch.object(cct.Resolver, "from_repo", return_value=resolver)
+
+
 # Identities typed by the committed tables in ways no pending change touches:
 # `AresInventory.CorrectionIndex` (Int32, by name) and the engine reference
 # `Owner` (ObjectNetGuid).
@@ -651,6 +657,7 @@ class MainTests(TempDirTestCase):
         self.root = self.tmp()
 
     def test_a_clean_export_exits_0_and_prints_its_zeros(self):
+        self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX),
                                                       (2, "Owner", OWNER)]})
         code, out, _ = run_main("--export", str(d))
@@ -700,6 +707,7 @@ class MainTests(TempDirTestCase):
         self.assertIn("nothing checked", err)
 
     def test_unreadable_input_exits_2(self):
+        self.enterContext(repo_resolver())
         empty = self.root / "empty"
         empty.mkdir()
         self.assertEqual(run_main("--export", str(empty))[0], 2)
@@ -718,6 +726,7 @@ class MainTests(TempDirTestCase):
             self.assertIn(expected, err)
 
     def test_a_malformed_manifest_exits_2(self):
+        self.enterContext(repo_resolver())
         good = {"handle": 30, "name": "CorrectionIndex", "compatible_checksum": CORRECTION_INDEX}
 
         def groups(value):
@@ -772,6 +781,7 @@ class MainTests(TempDirTestCase):
         """The checkpoint tables are held to the manifest's shape: each case
         differs from the control in one column, on a row that joins its
         group (an orphan never reaches the check)."""
+        self.enterContext(repo_resolver())
         import pyarrow as pa
 
         def export(name, handle=pa.array([30], pa.uint32()),
@@ -803,6 +813,7 @@ class MainTests(TempDirTestCase):
         self.assertIn("1 generated sibling dir(s) skipped", out)
 
     def test_checkpoint_declarations_are_read_and_a_duplicate_group_key_refused(self):
+        self.enterContext(repo_resolver())
         import pyarrow as pa
         d = write_export(self.root, "e", {})
         fields = {"group_ordinal": pa.array([0, 1], pa.uint32()), "handle": pa.array([30, 31], pa.uint32()),
@@ -821,6 +832,7 @@ class MainTests(TempDirTestCase):
     def test_unreferenced_duplicate_or_null_checkpoint_keys_are_refused(self):
         """The join-row guard missed duplicate group keys no field referenced
         and null checkpoint_index, so empty or unreferenced tables passed."""
+        self.enterContext(repo_resolver())
         import pyarrow as pa
         empty = {"group_ordinal": pa.array([], pa.uint32()),
                  "handle": pa.array([], pa.uint32()),
@@ -1129,6 +1141,7 @@ class ExpectedMainTests(TempDirTestCase):
     def test_a_mismatch_the_list_does_not_name_still_fails(self):
         """Beside a listed mismatch, one the list lacks fails the run -- with
         the list given explicitly, and with the committed list."""
+        self.enterContext(repo_resolver())
         d = self.rotations()
         code, out, err = run_main("--export", str(d), "--expected", str(self.write_list(listed())))
         self.assertEqual(code, 1)
@@ -1165,6 +1178,7 @@ class ExpectedMainTests(TempDirTestCase):
         """`Foo` carries 747197698: the checksum table types it VectorDouble,
         nothing reproduces it, so it is untestable -- no mismatch. The item
         applies (the checksum is declared) and covers nothing: STALE."""
+        self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {"/Game/X/Foo.Foo_C": [(1, "Foo", ROTATION)]})
         code, out, err = run_main("--export", str(d))
         self.assertEqual(code, 1, out)
@@ -1179,6 +1193,7 @@ class ExpectedMainTests(TempDirTestCase):
         self.assertEqual(run_main("--export", str(d), "--expected", str(empty))[0], 0)
 
     def test_an_unreadable_list_exits_2(self):
+        self.enterContext(repo_resolver())
         d = self.rotations()
         no_reason = listed()
         del no_reason["reason"]
