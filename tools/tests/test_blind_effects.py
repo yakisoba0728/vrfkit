@@ -87,6 +87,16 @@ class CallTests(unittest.TestCase):
             self.assertIsNone(result["stop_row"])
             self.assertIsNone(result["stop_tick"])
 
+    def test_numbers_keeps_typed_and_bytes_ids_but_ignores_nonbinary_raw(self):
+        row = field_row(field_name=PLAY + ".EffectID", value_i64=9,
+                        raw_bits=struct.pack("<q", 11), bit_count=64)
+        self.assertEqual(be._numbers([(0, row)]), {9, 11})
+        for bits in (0, 63, 64.0):
+            self.assertEqual(be._numbers([(0, {**row, "bit_count": bits})]), {9, 11}, bits)
+        for raw in (list(row["raw_bits"]), tuple(row["raw_bits"]), "12345678"):
+            with self.subTest(raw=type(raw).__name__):
+                self.assertEqual(be._numbers([(0, {**row, "raw_bits": raw})]), {9})
+
     def test_repeated_and_conflicting_ids_never_pick_a_winner(self):
         first = entry()
         second = first | {"entry_index": 1}

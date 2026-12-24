@@ -124,7 +124,7 @@ def _numbers(rows):
         if row["field_name"] in IDS or row["compatible_checksum"] == fx.ID[0][1]:
             numbers.add(row["value_i64"])
             raw = row["raw_bits"]
-            if raw is not None and len(raw) == 8:
+            if isinstance(raw, (bytes, bytearray, memoryview)) and len(raw) == 8:
                 numbers.add(int.from_bytes(raw, "little", signed=True))
     return numbers
 
