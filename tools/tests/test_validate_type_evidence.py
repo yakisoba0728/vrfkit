@@ -251,6 +251,12 @@ class BitLevelTypeTests(TempDirTestCase):
         decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
         self.assertEqual(rep_movement_matches("{not json", decoded), (False, None))
 
+    def test_a_huge_finite_exported_rotation_is_a_mismatch_not_a_crash(self):
+        hex_bits, bits, text = DIVEBOMB_BYTE
+        decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
+        huge = text.replace('"pitch":16.875', '"pitch":1e300')
+        self.assertEqual(rep_movement_matches(huge, decoded), (False, None))
+
     def test_compare_typed_checks_every_bit_level_type(self):
         rows = [
             row("g", "e", bytes.fromhex("05"), 3, value_i64=5),
@@ -769,6 +775,10 @@ class ShapedTypeTests(TempDirTestCase):
         self.assertEqual(decode_exact(*pack_bits((6, 3)), "EnumRemainingBits"), 6)
         with self.assertRaisesRegex(ValueError, "wider than 32"):
             decode_exact(b"\0" * 5, 33, "EnumRemainingBits")
+
+    def test_a_huge_finite_exported_rotation_string_is_a_mismatch(self):
+        rotation = (90.0, 284.0350341796875, 359.989013671875)
+        self.assertFalse(exported_matches("RotationShort", "rot(90,1e300,359.989)", rotation))
 
     def test_compare_typed_parses_geometry_strings(self):
         self.assertTrue(exported_matches("VectorNetQuantize100", "(1,1,-1)", (1.0, 1.0, -1.0)))

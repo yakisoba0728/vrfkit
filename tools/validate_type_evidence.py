@@ -425,8 +425,12 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
             return False
     if type_name == "RotationShort":
         parsed = _parse_triple(exported, "rot(")
-        return parsed is not None and all(
-            _f32(a) == _f32(b) for a, b in zip(parsed, decoded))
+        if parsed is None:
+            return False
+        try:
+            return all(_f32(a) == _f32(b) for a, b in zip(parsed, decoded))
+        except OverflowError:
+            return False
     return exported == decoded
 
 
@@ -458,7 +462,7 @@ def exported_value(row: dict, type_name: str):
     if type_name.startswith("RepMovement") and value is not None:
         try:
             return _exported_rep_movement(value)
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OverflowError):
             return {"unparseable value_str": value}
     return value
 
