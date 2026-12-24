@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
-from wire_fixtures import FIELD_SCHEMA, array, field_row
+from wire_fixtures import FIELD_SCHEMA, array, field_row, write_checkpoint_declarations
 import extract_economy as economy
 
 PS_GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -321,6 +321,45 @@ class RoundSnapshotTests(EconomyFixture):
                        export / "checkpoint_export_groups.parquet")
         with self.assertRaisesRegex(ValueError, "must exist together"):
             economy.build(export)
+
+    GROUP = {"checkpoint_index": 0, "ordinal": 4, "path_name_index": 5,
+             "group_path": economy.OEPI_GROUP}
+    FIELD = {"checkpoint_index": 0, "group_ordinal": 4, "path_name_index": 5,
+             "handle": 40, "rendered_name": "RoundNumber"}
+
+    def declarations(self, groups, fields):
+        export = self.tmp()
+        write_checkpoint_declarations(export, groups, fields)
+        return economy.declared_members(export, {}, "OwnerExclusivePlayerInfo",
+                                        names=set(economy.ROUND_INFO_MEMBERS))
+
+    def test_duplicate_checkpoint_group_key_with_an_unrelated_path_fails_in_either_order(self):
+        other = {**self.GROUP, "path_name_index": 9, "group_path": "/Game/Unrelated.Other_C"}
+        for groups in ([self.GROUP, other], [other, self.GROUP]):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                self.declarations(groups, [self.FIELD])
+
+    def test_mismatched_path_name_index_between_group_and_field_fails(self):
+        with self.assertRaises(ValueError):
+            self.declarations([self.GROUP], [{**self.FIELD, "path_name_index": 6}])
+
+    def test_null_group_declaration_coordinates_fail(self):
+        for group in ({**self.GROUP, "checkpoint_index": None},
+                      {**self.GROUP, "group_path": None}):
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                self.declarations([group], [{**self.FIELD, "checkpoint_index": group["checkpoint_index"]}])
+
+    def test_null_field_identity_fails(self):
+        for field in ({**self.FIELD, "handle": None}, {**self.FIELD, "rendered_name": None}):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.declarations([self.GROUP], [field])
+
+    def test_valid_path_name_index_and_ordinal_in_multiple_checkpoints(self):
+        groups = [self.GROUP, {**self.GROUP, "checkpoint_index": 1, "path_name_index": 6}]
+        fields = [self.FIELD, {**self.FIELD, "checkpoint_index": 1, "path_name_index": 6,
+                               "handle": 41, "rendered_name": "StartOfRoundMoney"}]
+        self.assertEqual(self.declarations(groups, fields),
+                         {40: "RoundNumber", 41: "StartOfRoundMoney"})
 
 
 class PurchaseTests(EconomyFixture):

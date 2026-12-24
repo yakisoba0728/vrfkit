@@ -5,7 +5,8 @@ import pyarrow as pa, pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 import extract_kill_observations as tool
-from wire_fixtures import EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row, write_empty_tables
+from wire_fixtures import (EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row,
+                           write_checkpoint_declarations, write_empty_tables)
 
 
 def row(**kw):
@@ -166,6 +167,47 @@ class HashingAndDeclarationTests(unittest.TestCase):
                            export / "checkpoint_export_fields.parquet")
             with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
                 tool.declarations(export)
+
+    def test_checkpoint_declaration_defects_are_refused(self):
+        group = {"checkpoint_index": 0, "ordinal": 3, "path_name_index": 7, "group_path": tool.GROUP}
+        field = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
+                 "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
+        cases = [
+            ("duplicate key under another path", [group, dict(group, group_path="Other")], []),
+            ("mismatched path_name_index", [group], [dict(field, path_name_index=8)]),
+            ("null group_path", [dict(group, group_path=None)], []),
+            ("null handle", [group], [dict(field, handle=None)]),
+            ("null checksum", [group], [dict(field, compatible_checksum=None)]),
+        ]
+        for label, groups, fields in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as t:
+                export = build_export(Path(t) / "export", self.BUILD)
+                write_checkpoint_declarations(export, groups, fields)
+                with self.assertRaises(ValueError):
+                    tool.declarations(export)
+        with self.subTest("empty fields missing a required column"), tempfile.TemporaryDirectory() as t:
+            export = build_export(Path(t) / "export", self.BUILD)
+            write_checkpoint_declarations(export, [group], [])
+            path = export / "checkpoint_export_fields.parquet"
+            schema = pq.read_schema(path)
+            pq.write_table(schema.remove(schema.get_field_index("handle")).empty_table(), path)
+            with self.assertRaises(ValueError):
+                tool.declarations(export)
+
+    def test_checkpoint_declaration_positive_control(self):
+        group = {"checkpoint_index": 0, "ordinal": 3, "path_name_index": 7, "group_path": tool.GROUP}
+        field = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
+                 "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
+        with tempfile.TemporaryDirectory() as t:
+            export = build_export(Path(t) / "export", self.BUILD)
+            write_checkpoint_declarations(
+                export,
+                [group, dict(group, ordinal=4, path_name_index=8, group_path="Other")],
+                [field, dict(field, group_ordinal=4, path_name_index=8, handle=1)],
+            )
+            _, declared = tool.declarations(export)
+            self.assertEqual(declared[0], {15: ("bDidKillTriggerFinisher", tool.DECL[15][1])})
+            self.assertEqual(set(declared), {0, None})
 
 
 class ExtractionTests(TempDirTestCase):

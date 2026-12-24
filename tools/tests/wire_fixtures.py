@@ -106,6 +106,17 @@ EMPTY_TABLE_SCHEMAS = {
 }
 
 
+def write_checkpoint_declarations(root, groups, fields):
+    """Write the coordinates shared by both checkpoint declaration tables."""
+    index = ("path_name_index", pa.uint32())
+    for name, rows, extra in (
+        ("checkpoint_export_groups", groups, [index, ("declared_slots", pa.uint32())]),
+        ("checkpoint_export_fields", fields, [index]),
+    ):
+        schema = pa.schema([*EMPTY_TABLE_SCHEMAS[name], *extra])
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / f"{name}.parquet")
+
+
 def write_empty_tables(root) -> None:
     for name, schema in EMPTY_TABLE_SCHEMAS.items():
         pq.write_table(pa.Table.from_pylist([], schema=schema), root / f"{name}.parquet")

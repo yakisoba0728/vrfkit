@@ -51,6 +51,7 @@ import pyarrow.compute as pc
 from atomic_io import run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
+from replication_schema import checkpoint_groups
 from wire_bits import InputError, iter_selected, read_parquet, read_selected, text, parse_array
 
 SCHEMA_VERSION = 1
@@ -125,21 +126,14 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
         raise ValueError(f"{group_suffix} checkpoint declaration tables are incomplete: "
                          "checkpoint_export_groups.parquet and "
                          "checkpoint_export_fields.parquet must exist together")
-    if groups_path.exists() and fields_path.exists():
-        groups = read_parquet(groups_path, columns=["checkpoint_index", "ordinal", "group_path"])
-        wanted = {(c, o) for c, o, p in zip(groups.column("checkpoint_index").to_pylist(),
-                                            groups.column("ordinal").to_pylist(),
-                                            groups.column("group_path").to_pylist())
-                  if p.endswith(group_suffix)}
-        if wanted:
-            table = read_parquet(fields_path, columns=["checkpoint_index", "group_ordinal",
-                                                       "handle", "rendered_name"])
-            for c, o, handle, name in zip(table.column("checkpoint_index").to_pylist(),
-                                          table.column("group_ordinal").to_pylist(),
-                                          table.column("handle").to_pylist(),
-                                          table.column("rendered_name").to_pylist()):
-                if (c, o) in wanted:
-                    add(handle, name)
+    if groups_path.exists():
+        groups, conflicts = checkpoint_groups(export, lambda path: path.endswith(group_suffix),
+                                               checksum=False, optional_key="path_name_index")
+        if conflicts:
+            raise InputError(f"{group_suffix} checkpoint declarations conflict")
+        for group in groups:
+            for handle, name in group.fields:
+                add(handle, name)
     return found
 
 

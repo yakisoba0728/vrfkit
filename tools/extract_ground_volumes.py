@@ -35,7 +35,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output, write_line
-from wire_bits import Bits, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text_mask
+from replication_schema import checkpoint_groups
+from wire_bits import Bits, InputError, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text_mask
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -326,27 +327,19 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
         if group.get("path") in declared:
             for field in group["fields"]:
                 add(group["path"], field["handle"], (field["name"], int(field["compatible_checksum"])))
-    wanted, slots = {}, set()
-    groups = read_parquet(export_dir / "checkpoint_export_groups.parquet",
-                           columns=["checkpoint_index", "path_name_index", "group_path", "declared_slots"])
-    for row in groups.to_pylist():
-        if row["group_path"] in declared:
-            wanted[(row["checkpoint_index"], row["path_name_index"])] = row["group_path"]
-            if row["group_path"] == CNC_GROUP:
-                slots.add(row["declared_slots"])
-    if wanted:
-        fields = read_parquet(export_dir / "checkpoint_export_fields.parquet",
-                               columns=["checkpoint_index", "path_name_index", "handle",
-                                        "compatible_checksum", "rendered_name"])
-        indexes = sorted({key[1] for key in wanted})
-        fields = fields.filter(pc.is_in(fields["path_name_index"], value_set=pa.array(
-            indexes, type=fields.schema.field("path_name_index").type)))
-        for row in fields.to_pylist():
-            group = wanted.get((row["checkpoint_index"], row["path_name_index"]))
-            if group is not None:
-                add(group, row["handle"], (row["rendered_name"], int(row["compatible_checksum"])))
+    slots = set()
+    try:
+        groups, invalid = checkpoint_groups(export_dir, declared.__contains__, slots=True,
+                                             optional_key="ordinal")
+    except InputError:
+        return ReplaySchema(declared[CLASS_GROUP], declared[CNC_GROUP], None, "declaration_conflict")
+    for group in groups:
+        if group.path == CNC_GROUP:
+            slots.add(group.slots)
+        for handle, name, checksum in group.fields:
+            add(group.path, handle, (name, int(checksum)))
     error = None
-    if conflicts:
+    if invalid or conflicts:
         error = "declaration_conflict"
     elif len(slots) > 1:
         error = "cnc_slots_conflict"

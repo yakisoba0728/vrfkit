@@ -12,6 +12,7 @@ from itertools import repeat
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from wire_bits import InputError, column_rows, column_values, read_parquet
 
@@ -44,10 +45,77 @@ def _require_keys(table, *columns):
             raise InputError(f"null {column} in a checkpoint table")
 
 
+@dataclass
+class CheckpointGroup:
+    scope: int
+    path: str
+    path_index: int | None
+    slots: int | None
+    fields: list = field(default_factory=list)
+
+
+def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None):
+    """Return selected groups and the checkpoint indices with conflicting joins.
+
+    Match by ordinal, cross-checking the path index. Some readers accept a
+    reduced pair of tables with one coordinate omitted on *both* sides. A
+    one-sided omission or a null key can never establish a declaration.
+    Each reader decides how to handle conflicting scopes and repeated handles.
+    """
+    with (pq.ParquetFile(export / "checkpoint_export_groups.parquet", pre_buffer=False) as g,
+          pq.ParquetFile(export / "checkpoint_export_fields.parquet", pre_buffer=False) as f):
+        group_keys, field_keys = ["checkpoint_index"], ["checkpoint_index"]
+        for left, right in (("ordinal", "group_ordinal"), ("path_name_index", "path_name_index")):
+            if left in g.schema_arrow.names and right in f.schema_arrow.names:
+                group_keys.append(left)
+                field_keys.append(right)
+            elif left != optional_key or left in g.schema_arrow.names or right in f.schema_arrow.names:
+                raise InputError(f"missing checkpoint declaration key {left} or {right}")
+        group_columns = [*group_keys, "group_path"]
+        field_columns = [*field_keys, "handle", "rendered_name"]
+        if checksum:
+            field_columns.append("compatible_checksum")
+        if slots:
+            group_columns.append("declared_slots")
+        for source, names in ((g, group_columns), (f, field_columns)):
+            if missing := set(names).difference(source.schema_arrow.names):
+                raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
+        groups = g.read(columns=group_columns, use_threads=False)
+        fields = f.read(columns=field_columns, use_threads=False)
+    _require_keys(groups, *group_keys, "group_path")
+    _require_keys(fields, *field_columns)
+    # Check all group keys before filtering. An unrelated group can share
+    # the same ordinal as a selected group in a damaged table.
+    selected, seen, conflicts = {}, set(), set()
+    cross_check = len(group_keys) == 3
+    for row in column_rows(groups):
+        scope, ordinal = key = row[:2]
+        if key in seen:
+            conflicts.add(scope)
+        seen.add(key)
+        path = row[len(group_keys)]
+        if select(path):
+            selected[key] = CheckpointGroup(scope, path, row[2] if cross_check else None,
+                                            row[-1] if slots else None)
+    if selected and len(fields):
+        ordinal = fields[field_keys[1]]
+        wanted = pa.array(sorted({key[1] for key in selected}), type=ordinal.type)
+        for row in column_rows(fields.filter(pc.is_in(ordinal, value_set=wanted))):
+            group = selected.get(row[:2])
+            if group is None:
+                continue
+            if cross_check and group.path_index != row[2]:
+                conflicts.add(group.scope)
+                continue
+            group.fields.append(row[len(field_keys):])
+    return selected.values(), conflicts
+
+
 def read_declarations(export, manifest, paths):
     """Return declarations by checkpoint index, using None for the main stream."""
+    paths = frozenset(paths)
     scopes = {None: Declarations()}
-    conflicts = set()
+    checkpoints, conflicts = checkpoint_groups(export, paths.__contains__, slots=True)
 
     def group(scope, path, slots):
         target = scopes.setdefault(scope, Declarations())
@@ -69,35 +137,10 @@ def read_declarations(export, manifest, paths):
             for f in entry["fields"]:
                 add(None, path, f["handle"], f["name"], f["compatible_checksum"])
 
-    groups = read_parquet(export / "checkpoint_export_groups.parquet",
-                          columns=["checkpoint_index", "ordinal", "path_name_index", "group_path",
-                                   "declared_slots"])
-    _require_keys(groups, "checkpoint_index", "ordinal", "path_name_index")
-    # Another path can share a selected key in a damaged table. Detect
-    # collisions before filtering, and reject only the affected snapshots.
-    seen = set()
-    for key in zip(column_values(groups["checkpoint_index"]), column_values(groups["ordinal"])):
-        if key in seen:
-            conflicts.add(key[0])
-        seen.add(key)
-    groups = groups.filter(pc.is_in(groups["group_path"], value_set=pa.array(sorted(paths))))
-    selected = {}
-    for i, ordinal, index, path, slots in column_rows(groups):
-        selected[i, ordinal] = (path, index)
-        group(i, path, slots)
-    fields = read_parquet(export / "checkpoint_export_fields.parquet",
-                          columns=["checkpoint_index", "group_ordinal", "path_name_index",
-                                   "handle", "rendered_name", "compatible_checksum"])
-    _require_keys(fields, "checkpoint_index", "group_ordinal", "path_name_index")
-    # Reduce the rows in Arrow, then recheck both coordinates in Python.
-    fields = fields.filter(pc.is_in(fields["group_ordinal"], value_set=pc.unique(groups["ordinal"])))
-    for i, ordinal, name_index, handle, name, checksum in column_rows(fields):
-        pair = selected.get((i, ordinal))
-        if pair is not None:
-            path, index = pair
-            if index != name_index:
-                conflicts.add(i)
-            add(i, path, handle, name, checksum)
+    for entry in checkpoints:
+        group(entry.scope, entry.path, entry.slots)
+        for handle, name, checksum in entry.fields:
+            add(entry.scope, entry.path, handle, name, checksum)
     return {scope: declarations for scope, declarations in scopes.items() if scope not in conflicts}
 
 

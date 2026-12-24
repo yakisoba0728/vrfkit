@@ -7,10 +7,10 @@ members remain null and all three serialized clocks remain independent.
 from __future__ import annotations
 import hashlib, json, math, struct
 from pathlib import Path
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli, sha256_file as sha
+from replication_schema import checkpoint_groups
 from wire_bits import (InputError, column_values, exact_ref, iter_selected, parse_array,
                        read_parquet, text_mask, weapon_theme)
 
@@ -101,44 +101,18 @@ def declarations(export):
     ):
         raise InputError("main KillData declarations differ from measured identities")
     out[None] = main
-    groups = read_parquet(
-        export / "checkpoint_export_groups.parquet",
-        columns=["checkpoint_index", "ordinal", "group_path"],
-        filters=[("group_path", "=", GROUP)],
-        use_threads=False,
-    ).to_pylist()
-    owners = {}
-    for g in groups:
-        key = (g["checkpoint_index"], g["ordinal"])
-        if key in owners or (g["checkpoint_index"] in out):
+    groups, conflicts = checkpoint_groups(export, lambda path: path == GROUP,
+                                           optional_key="path_name_index")
+    if conflicts:
+        raise InputError("conflicting checkpoint declaration groups")
+    for group in groups:
+        if group.scope in out:
             raise InputError("duplicate checkpoint declaration group")
-        owners[key] = g["checkpoint_index"]
-        out.setdefault(g["checkpoint_index"], {})
-
-    def declared_here(batch):
-        # Arrow-side prefilter: only rows of the KillData declaration groups
-        # reach Python; the exact (checkpoint, ordinal) key is rechecked below.
-        mask = None
-        for column, wanted in (("checkpoint_index", {k[0] for k in owners}),
-                               ("group_ordinal", {k[1] for k in owners})):
-            kind = batch.schema.field(column).type
-            hit = pc.is_in(batch[column], value_set=pa.array(sorted(wanted), type=kind))
-            mask = hit if mask is None else pc.and_(mask, hit)
-        return mask
-
-    for _, f in iter_selected(
-        export / "checkpoint_export_fields.parquet",
-        ["checkpoint_index", "group_ordinal", "handle", "rendered_name", "compatible_checksum"],
-        declared_here,
-    ):
-        key = (f["checkpoint_index"], f["group_ordinal"])
-        if key not in owners:
-            continue
-        scope = owners[key]
-        target = out[scope]
-        if f["handle"] in target:
-            raise InputError("duplicate checkpoint declaration handle")
-        target[f["handle"]] = (f["rendered_name"], f["compatible_checksum"])
+        target = out[group.scope] = {}
+        for handle, name, checksum in group.fields:
+            if handle in target:
+                raise InputError("duplicate checkpoint declaration handle")
+            target[handle] = (name, checksum)
     return manifest, out
 
 

@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 from support import TempDirTestCase, read_parquet, run_cli
 import extract_ground_volumes as gv
 from check_checksum_types import chain_checksum
-from wire_fixtures import BitWriter
+from wire_fixtures import BitWriter, write_checkpoint_declarations
 
 CNC_IDENTITY = ("FragmentInfo", 2225407835)
 #: 13.02-shaped declaration: handle -> (name, compatible_checksum).
@@ -439,6 +439,23 @@ def make_export(root, window_rows, build="13.02", slots=(2,), cp_fields=(), acto
     return source
 
 
+def full_checkpoint(cp, decl=DECL, class_index=7, cnc_index=8):
+    groups = [
+        {"checkpoint_index": cp, "ordinal": 2, "path_name_index": class_index,
+         "group_path": gv.CLASS_GROUP, "declared_slots": 46},
+        {"checkpoint_index": cp, "ordinal": 0, "path_name_index": cnc_index,
+         "group_path": gv.CNC_GROUP, "declared_slots": 2},
+    ]
+    fields = [
+        {"checkpoint_index": cp, "group_ordinal": 2, "path_name_index": class_index,
+         "handle": h, "compatible_checksum": c, "rendered_name": n}
+        for h, (n, c) in sorted(decl.items())
+    ] + [{"checkpoint_index": cp, "group_ordinal": 0, "path_name_index": cnc_index,
+          "handle": 0, "compatible_checksum": CNC_IDENTITY[1],
+          "rendered_name": CNC_IDENTITY[0]}]
+    return groups, fields
+
+
 def window_row(stream_items=None, **extra):
     raw, count = window(stream_items or [(1, item_bits())])
     return dict({"raw_bits": raw, "bit_count": count}, **extra)
@@ -478,6 +495,46 @@ class SchemaTests(TempDirTestCase):
              "compatible_checksum": 99, "rendered_name": "SomethingElse"}])
         manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(gv.load_schema(source, manifest).error, "declaration_conflict")
+
+    def test_ordinal_join_merges_two_groups_and_checkpoints(self):
+        manifest_decl = {h: i for h, i in DECL.items() if h not in (42, 43)}
+        groups, fields = [], []
+        for cp, decl in ((0, {42: DECL[42]}), (1, {43: DECL[43]})):
+            cp_groups, cp_fields = full_checkpoint(cp, decl, class_index=7 + cp, cnc_index=10 + cp)
+            groups += cp_groups
+            fields += cp_fields
+        source = self.tmp()
+        write_checkpoint_declarations(source, groups, fields)
+        manifest = {"net_field_export_groups": manifest_groups(manifest_decl)}
+        loaded = gv.load_schema(source, manifest)
+        self.assertIsNone(loaded.error)
+        self.assertEqual(loaded.members, DECL)
+        self.assertEqual((loaded.cnc, loaded.cnc_slots), ({0: CNC_IDENTITY}, 2))
+
+    def test_ordinal_join_conflicts(self):
+        base_groups, base_fields = full_checkpoint(0)
+        manifest_decl = {h: i for h, i in DECL.items() if h != base_fields[0]["handle"]}
+        duplicate = {"checkpoint_index": 0, "ordinal": base_groups[0]["ordinal"],
+                     "path_name_index": 99, "group_path": "/Script/Unrelated.Other_C",
+                     "declared_slots": 1}
+
+        cases = [
+            ([duplicate, *base_groups], base_fields),
+            ([*base_groups, duplicate], base_fields),
+            (base_groups, [dict(base_fields[0], path_name_index=base_groups[1]["path_name_index"])]),
+            (base_groups, [dict(base_fields[0], group_ordinal=base_groups[1]["ordinal"])]),
+        ]
+        for key in ("checkpoint_index", "ordinal", "path_name_index", "group_path"):
+            cases.append(([dict(base_groups[0], **{key: None})], base_fields))
+        for key in ("checkpoint_index", "group_ordinal", "path_name_index",
+                    "handle", "rendered_name", "compatible_checksum"):
+            cases.append((base_groups, [dict(base_fields[0], **{key: None})]))
+        source = self.tmp()
+        manifest = {"net_field_export_groups": manifest_groups(manifest_decl)}
+        for groups, fields in cases:
+            with self.subTest(group=groups[0], field=fields[0]):
+                write_checkpoint_declarations(source, groups, fields)
+                self.assertEqual(gv.load_schema(source, manifest).error, "declaration_conflict")
 
     def test_cnc_slot_count_must_be_declared_and_agree(self):
         for slots, error in (((), "cnc_slots_undeclared"), ((2, 3), "cnc_slots_conflict"), ((2, 2), None)):

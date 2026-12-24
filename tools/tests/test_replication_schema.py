@@ -10,7 +10,7 @@ from replication_schema import read_declarations, registries
 
 
 class CheckpointKeys(TempDirTestCase):
-    def declarations(self, *, duplicate=False, missing=None):
+    def declarations(self, *, duplicate=False, missing=None, paths=("A",)):
         root = self.tmp()
         groups = {"checkpoint_index": [0, 1, 1], "ordinal": [0, 0, 0 if duplicate else 1],
                   "path_name_index": [2, 2, 3], "group_path": ["A", "A", "B"],
@@ -23,7 +23,16 @@ class CheckpointKeys(TempDirTestCase):
                 data[missing[1]][0] = None
             pq.write_table(pa.table(data), root / f"checkpoint_export_{key}.parquet")
         main = {"net_field_export_groups": [{"path": "A", "fields": []}]}
-        return read_declarations(root, main, {"A"})
+        return read_declarations(root, main, paths)
+
+    def test_main_and_snapshots_use_the_same_paths_from_an_iterator(self):
+        self.assertEqual(self.declarations(paths=iter(["A"])), self.declarations())
+
+    def test_declarations_require_non_null_identities(self):
+        for table, key in (("groups", "group_path"), ("fields", "rendered_name"),
+                           ("fields", "handle"), ("fields", "compatible_checksum")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.declarations(missing=(table, key))
 
     def test_duplicate_ordinal_hidden_by_path_filter_invalidates_only_its_scope(self):
         normal = self.declarations()
