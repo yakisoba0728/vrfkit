@@ -223,6 +223,36 @@ class EquivalenceTests(TempDirTestCase):
                 with self.assertRaises(ValueError):
                     bench.fingerprint(directory, log, False, 6)
 
+    def test_manifest_count_is_a_u64_and_not_a_bool(self):
+        self.assertEqual(bench.count({"x": sc.U64_MAX}, "x"), sc.U64_MAX)
+        for value in (sc.U64_MAX + 1, True, False, -1, 1.0, "0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                bench.count({"x": value}, "x")
+
+    def test_manifest_u64_overflow_is_rejected(self):
+        for value, accepted in ((sc.U64_MAX, True), (sc.U64_MAX + 1, False)):
+            with self.subTest(value=value):
+                directory, log = self.make_export()
+                manifest = valid_manifest()
+                net, sink = manifest["quality"]["net"], manifest["quality"]["sink"]
+                net["content_blocks"] = sink["sink_content_blocks"] = value
+                (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                if accepted:
+                    bench.fingerprint(directory, log, False, 6)
+                else:
+                    with self.assertRaises(ValueError):
+                        bench.fingerprint(directory, log, False, 6)
+
+    def test_raw_manifest_is_strictly_parsed_before_count_checks(self):
+        directory, log = self.make_export()
+        manifest = (directory / "manifest.json").read_text(encoding="utf-8")
+        for raw in (manifest.replace('"source_size_bytes": 6',
+                                     '"source_size_bytes": 6, "source_size_bytes": 6'),
+                    manifest.replace('"elapsed_ms": 1', '"elapsed_ms": NaN')):
+            (directory / "manifest.json").write_text(raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bench.fingerprint(directory, log, False, 6)
+
     def test_missing_invalid_and_error_counters_are_rejected(self):
         for mutation in ("missing", "negative", "boolean", "error", "lost_rpc", "no_work", "unused_bits", "tally"):
             with self.subTest(mutation=mutation):

@@ -55,7 +55,7 @@ def json_hash(value) -> str:
 
 def count(obj, key: str) -> int:
     value = obj[key]
-    if type(value) is not int or value < 0:
+    if not sc.is_u64_count(value):
         raise ValueError("invalid required counter")
     return value
 
