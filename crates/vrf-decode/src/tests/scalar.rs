@@ -3,7 +3,7 @@
 use super::str_value;
 use crate::FTextTreeError;
 use crate::decode::{DecodeError, DecodedValue, FieldType, decode_field};
-use vrf_bitio::BitError;
+use vrf_bitio::{BitError, BitReader};
 use vrf_testkit::{BitWrite, BitWriter};
 
 #[test]
@@ -433,4 +433,47 @@ fn unique_net_id_repl_json_escapes_both_strings() {
         result,
         str_value(r#"{"prefix":7,"type":"a\"b\\c\n\r\t\u0001","id":"id\"\\"}"#)
     );
+}
+
+/// `validate_field_reader` must accept and reject exactly what `decode_field`
+/// does, with the same error, at every bit cut and starting alignment.
+#[test]
+fn validate_field_reader_matches_decode_field_at_every_cut_and_alignment() {
+    let vector_nan = BitWriter::new()
+        .serialized_int(0, 1 << 7)
+        .f32(f32::NAN)
+        .f32(0.0)
+        .f32(0.0)
+        .finish();
+    let cases = [
+        (FieldType::Int32, ((-42i32).to_le_bytes().to_vec(), 32)),
+        (FieldType::VectorNetQuantize { scale: 100 }, vector_nan),
+        (
+            FieldType::FString,
+            BitWriter::new().i32(1).u8(0xFF).finish(),
+        ),
+        (FieldType::FName, inline_fname_bits("Source", 1)),
+        (FieldType::FName, inline_fname_bits("Source", -1)),
+    ];
+    for (ft, (raw, payload_bits)) in cases {
+        for offset in 0..8 {
+            let (bytes, _) = BitWriter::new()
+                .repeat(true, offset)
+                .bytes(&raw)
+                .u8(0xFF)
+                .finish();
+            for cut in 0..=payload_bits {
+                let mut reader =
+                    BitReader::with_bit_len(&bytes, offset as u64 + u64::from(cut)).unwrap();
+                reader.skip_bits(offset as u64).unwrap();
+                let actual = crate::validate_field_reader(ft, reader);
+                let expected = decode_field(ft, &raw, cut).map(drop);
+                assert_eq!(
+                    format!("{actual:?}"),
+                    format!("{expected:?}"),
+                    "{ft:?}/{offset}/{cut}"
+                );
+            }
+        }
+    }
 }

@@ -106,7 +106,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 
-pub use decode::{DecodeError, DecodedValue, FieldType, decode_field};
+pub use decode::{DecodeError, DecodedValue, FieldType, decode_field, validate_field_reader};
 pub use ftext::{
     FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree, FTextTreeError,
     decode_ftext_tree,

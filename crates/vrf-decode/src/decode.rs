@@ -148,9 +148,16 @@ pub fn decode_field(
     )
 }
 
-#[cfg(feature = "overlay")]
-pub(crate) fn check_field(ft: FieldType, reader: BitReader<'_>) -> Result<(), DecodeError> {
-    decode_exact(ft, reader)
+/// Check the entire unread window with the same rules as [`decode_field`].
+/// Error positions are relative to the supplied cursor. Limit the reader to
+/// the field's declared width so the window excludes any following padding.
+/// The decoder checks strings and geometry without formatting the result.
+#[inline]
+pub fn validate_field_reader(
+    field_type: FieldType,
+    mut reader: BitReader<'_>,
+) -> Result<(), DecodeError> {
+    decode_exact(field_type, reader.sub_reader(reader.bits_remaining())?)
 }
 
 // The same reader and exact-consumption check serve both modes. A stats-only

@@ -332,7 +332,7 @@ fn decode_nested<'a>(
             return None;
         };
         // A failed decode is already counted.
-        let value = decode_leaf_with_stats(field_type, leaf, failures);
+        let value = decode_leaf_with_stats(field_type, leaf, failures, true);
         if value.is_none() {
             return None;
         }
@@ -425,7 +425,7 @@ fn decode_effect_locations<'a>(
             return None;
         }
         *word |= bit;
-        let value = decode_leaf_with_stats(FieldType::VectorDouble, member, failures);
+        let value = decode_leaf_with_stats(FieldType::VectorDouble, member, failures, true);
         value.as_str()?;
         members.push((member, path, value));
     }
@@ -562,10 +562,10 @@ fn decode_leaf(leaf: Leaf, field: &FlattenedField, failures: &mut u64, retain: b
     let bit_count = field.bit_count;
     let text = match leaf {
         Leaf::Field(field_type) => {
-            return decode_leaf_with_stats(field_type, field, failures);
+            return decode_leaf_with_stats(field_type, field, failures, retain);
         }
         Leaf::Nested => return FieldValue::None,
-        Leaf::WeaponTheme => kill_weapon_theme(raw, bit_count),
+        Leaf::WeaponTheme => kill_weapon_theme(raw, bit_count, retain),
         Leaf::Effect(kind) if !retain => {
             let valid = BitReader::with_bit_len(raw, u64::from(bit_count))
                 .is_ok_and(|reader| vrf_decode::validate_effect_blob_reader(kind, reader).is_ok());
@@ -585,7 +585,7 @@ fn decode_leaf(leaf: Leaf, field: &FlattenedField, failures: &mut u64, retain: b
 /// A set bit, then an FString whose null terminator is required for every
 /// nonzero length (the generic reader tolerates its absence) and checked, a
 /// valid character in its slot included, before decoding; nothing may follow.
-fn kill_weapon_theme(raw: &[u8], bit_count: u32) -> Option<String> {
+fn kill_weapon_theme(raw: &[u8], bit_count: u32, retain: bool) -> Option<String> {
     let mut reader = BitReader::with_bit_len(raw, u64::from(bit_count)).ok()?;
     if !reader.read_bit().ok()? {
         return None;
@@ -606,7 +606,12 @@ fn kill_weapon_theme(raw: &[u8], bit_count: u32) -> Option<String> {
     if framing.bits_remaining() != 0 {
         return None;
     }
-    let value = reader.read_fstring(64 * 1024).ok()?;
+    let value = if retain {
+        reader.read_fstring(64 * 1024).ok()?
+    } else {
+        reader.validate_fstring(64 * 1024).ok()?;
+        String::new()
+    };
     (reader.bits_remaining() == 0).then_some(value)
 }
 
@@ -982,7 +987,9 @@ impl ExportSink<'_> {
                     Some(leaf) => decode_leaf(leaf, f, errors, self.retain_rows),
                     // CombatReport-only: handle 3 is Int32 there and an FString in
                     // AbilityCastsThisRound.
-                    None if kind == ArrayKind::Rounds => decode_array_leaf(f, errors),
+                    None if kind == ArrayKind::Rounds => {
+                        decode_array_leaf(f, errors, self.retain_rows)
+                    }
                     None => FieldValue::None,
                 }
             };
@@ -1079,6 +1086,7 @@ impl ExportSink<'_> {
                 FieldType::ObjectNetGuid,
                 field,
                 &mut self.stats.array_leaf_decode_errors,
+                true,
             ) else {
                 return;
             };
@@ -1400,19 +1408,26 @@ pub(super) fn decode_leaf_with_stats(
     field_type: FieldType,
     field: &FlattenedField,
     failures: &mut u64,
+    retain: bool,
 ) -> FieldValue {
-    match vrf_decode::decode_field(field_type, &field.raw_bits, field.bit_count) {
-        Ok(value) => FieldValue::from_columns(value.into_columns()),
-        Err(_) => {
-            *failures = failures.saturating_add(1);
-            FieldValue::None
-        }
-    }
+    let value = if retain {
+        vrf_decode::decode_field(field_type, &field.raw_bits, field.bit_count)
+            .map(|value| FieldValue::from_columns(value.into_columns()))
+    } else {
+        BitReader::with_bit_len(&field.raw_bits, u64::from(field.bit_count))
+            .map_err(vrf_decode::DecodeError::from)
+            .and_then(|reader| vrf_decode::validate_field_reader(field_type, reader))
+            .map(|()| FieldValue::None)
+    };
+    value.unwrap_or_else(|_| {
+        *failures = failures.saturating_add(1);
+        FieldValue::None
+    })
 }
 
 /// The CombatRoundReports descriptor is the fallback for leaves whose
 /// names the overlay could not resolve.
-fn decode_array_leaf(field: &FlattenedField, failures: &mut u64) -> FieldValue {
+fn decode_array_leaf(field: &FlattenedField, failures: &mut u64, retain: bool) -> FieldValue {
     let field_type = match field.handle {
         3 | 5 | 19 | 21 | 46 | 81 | 96 => FieldType::Int32,
         18 | 20 | 47 | 82 => FieldType::Float,
@@ -1424,7 +1439,7 @@ fn decode_array_leaf(field: &FlattenedField, failures: &mut u64) -> FieldValue {
         _ => return FieldValue::None,
     };
 
-    decode_leaf_with_stats(field_type, field, failures)
+    decode_leaf_with_stats(field_type, field, failures, retain)
 }
 
 #[cfg(test)]
@@ -2402,6 +2417,54 @@ mod tests {
         assert_eq!(stats.records.fields.capacity(), 0);
         assert_eq!(stats.state.names.len(), 1, "only the declared parent");
         assert_eq!(rows.state.names.len(), 3);
+    }
+
+    #[test]
+    fn stats_only_preserves_typed_string_and_vector_leaf_failures() {
+        let valid_theme = kill_weapon_theme_payload("theme", false);
+        let valid_vector = vector_bits([1.25, -0.0, -2.5]);
+        let kill = (KILL_GROUP, KILL_PARENT, KILL_CHECKSUM);
+        let effects = (EFFECTS_GROUP, "ServerActiveEffects", 3_301_618_856);
+        for (identity, leaf, payload, errors) in [
+            (
+                kill,
+                (5, "WeaponTheme", 1_839_952_321),
+                valid_theme.as_slice(),
+                0,
+            ),
+            (
+                kill,
+                (5, "WeaponTheme", 1_839_952_321),
+                &valid_theme[..valid_theme.len() - 1],
+                1,
+            ),
+            (effects, (30, "Translation", 0), valid_vector.as_slice(), 0),
+            (effects, (30, "Translation", 0), &valid_vector[..8], 1),
+        ] {
+            let bits = one_leaf(leaf.0, payload);
+            let run = |retain| {
+                let mut rig = array_rig(0, identity, &[leaf]);
+                let mut sink = rig.sink();
+                sink.retain_rows = retain;
+                sink.set_current_group_path(Arc::from(identity.0));
+                sink.enable_measured_array_routes(MEASURED_BUILD);
+                let raw = pack(&bits);
+                let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
+                sink.on_field(0, bits.len() as u32, reader);
+                rig
+            };
+            let (rows, stats) = (run(true), run(false));
+            assert_eq!(rows.stats.counters(), stats.stats.counters());
+            assert_eq!(
+                (rows.stats.fields_emitted, rows.stats.array.fields_emitted),
+                (2, 1)
+            );
+            assert_eq!(rows.stats.array_leaf_decode_errors, errors);
+            for (row, raw) in rows.records.fields.iter().zip([payload, &bits]) {
+                assert_eq!(row.raw_bits.as_deref(), Some(pack(raw).as_slice()));
+            }
+            assert_eq!(stats.records.fields.len(), 0);
+        }
     }
 
     #[test]

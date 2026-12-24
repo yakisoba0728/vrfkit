@@ -9,7 +9,7 @@ mod stats;
 
 use std::sync::OnceLock;
 
-use crate::decode::{DecodeError, DecodedValue, FieldType, check_field, decode_field};
+use crate::decode::{DecodeError, DecodedValue, FieldType, decode_field, validate_field_reader};
 use index::{OverlayIndex, handle_hash, handle_hash_from_group, name_hash, name_hash_from_group};
 use vrf_bitio::BitReader;
 
@@ -690,7 +690,7 @@ pub fn validate_overlay_resolved(
         data,
         bit_count,
         stats,
-        check_field,
+        validate_field_reader,
     );
 }
 

@@ -618,6 +618,7 @@ impl ExportSink<'_> {
                         ft,
                         field,
                         &mut sink.stats.array_leaf_decode_errors,
+                        sink.retain_rows,
                     ),
                     None => FieldValue::None,
                 };
@@ -683,6 +684,7 @@ impl ExportSink<'_> {
                         kind,
                         field,
                         &mut sink.stats.array_leaf_decode_errors,
+                        true,
                     );
                     let typed = match kind {
                         FieldType::Float => value.as_f64().is_some_and(f64::is_finite),
