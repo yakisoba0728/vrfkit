@@ -15,11 +15,12 @@ from pathlib import Path
 import sys
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from check_rep_movement_levels import FIELD, LEVELS, MIN_SPAWN, SPAWN_SLACK
 from export_scan import discover_exports
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import read_parquet
+from wire_bits import iter_selected, text_mask
 
 NET_TOSS = "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C"
 KEY = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -77,19 +78,29 @@ def _score(row, anchor, counts, compare):
         counts["rejected"] += 1
 
 
+def _matching(path, columns, selectors, values):
+    """Probe just the two labels before decoding sparse movement columns."""
+    first, second = selectors
+    group, name = values
+
+    def selected(batch):
+        return pc.and_(text_mask(batch, first, lambda col: pc.equal(col, group)),
+                       text_mask(batch, second, lambda col: pc.equal(col, name)))
+
+    return iter_selected(path, [*columns, *selectors], selected,
+                         probe_columns=selectors, require_columns=True)
+
+
 def inspect(export, group, counts, compare):
-    columns = [*KEY, *POINT, *VELOCITY, *ROTATION]
-    actors = read_parquet(export / "actors.parquet", columns=columns,
-                          filters=[("class_path", "==", group), ("event", "==", "open")])
     opens = defaultdict(list)
-    for actor in actors.to_pylist():
+    for _, actor in _matching(export / "actors.parquet", [*KEY, *POINT, *VELOCITY, *ROTATION],
+                              ["class_path", "event"], (group, "open")):
         key = tuple(actor[k] for k in KEY)
         vectors = tuple(tuple(actor[k] for k in names) for names in (POINT, VELOCITY, ROTATION))
         valid = all(x is not None and math.isfinite(x) for v in vectors for x in v)
         opens[key[:2]].append((key, vectors if valid and math.hypot(*vectors[0]) >= MIN_SPAWN else None))
-    fields = read_parquet(export / "fields.parquet", columns=[*KEY, *WIRE],
-                          filters=[("group_path", "==", group), ("field_name", "==", FIELD)])
-    for row in fields.to_pylist():
+    for _, row in _matching(export / "fields.parquet", [*KEY, *WIRE],
+                            ["group_path", "field_name"], (group, FIELD)):
         counts["rows"] += 1
         key = tuple(row[k] for k in KEY)
         candidates = opens.pop(key[:2], [])
@@ -123,7 +134,7 @@ def main(argv=None):
         exports = discover_exports(args.roots)
         for export in exports:
             inspect(export, args.group, counts, args.compare_typed)
-    except (OSError, ValueError, pa.ArrowException) as error:
+    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
         print(f"spawn-rotations: {error}", file=sys.stderr)
         return 2
     choices = supported(counts)

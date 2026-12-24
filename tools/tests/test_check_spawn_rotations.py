@@ -1,5 +1,6 @@
 """A single complete movement window can encode two different rotators."""
 import json
+import math
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -49,14 +50,44 @@ def sample(face=BYTE, *, axes=True, scale=1):
 
 
 class RotationTests(TempDirTestCase):
-    def check(self, actors, fields, *args):
+    def check(self, actors, fields, *args, dictionary=False, row_group_size=None):
         root = self.tmp()
         (root / "manifest.json").write_text("{}", encoding="utf-8")
-        pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
-        pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), root / "fields.parquet")
+        tables = ((pa.Table.from_pylist(actors), ("class_path", "event")),
+                  (pa.Table.from_pylist(fields, schema=FIELD_SCHEMA),
+                   ("group_path", "field_name", "value_str")))
+        for name, (table, columns) in zip(("actors.parquet", "fields.parquet"), tables):
+            if dictionary:
+                for column in columns:
+                    table = table.set_column(table.schema.get_field_index(column), column,
+                                             table[column].dictionary_encode())
+            pq.write_table(table, root / name, row_group_size=row_group_size)
         code, out, err = run_cli(check.main, root, *args)
         self.assertTrue(out, err)
         return code, json.loads(out)
+
+    def test_dictionary_encoded_columns_and_row_groups_match_plain(self):
+        actor, field = sample()
+        other_actor, other_field = sample()
+        other_actor["actor_net_guid"] = other_field["actor_net_guid"] = 42
+        actors, fields = [actor, other_actor], [field, other_field, dict(field, time_ms=12)]
+        plain = self.check(actors, fields, "--compare-typed")
+        self.assertEqual(self.check(actors, fields, "--compare-typed", dictionary=True,
+                                    row_group_size=1), plain)
+
+    def test_partial_or_nonfinite_spawn_anchors_are_skipped(self):
+        actor, field = sample()
+        actors, fields = [actor], [field]
+        for i, change in enumerate((dict(spawn_x=None), dict(spawn_vy=math.inf),
+                                    dict(spawn_pitch=math.nan), dict(spawn_vz=-math.inf)), 1):
+            bad_actor, bad_field = sample()
+            bad_actor.update(change, actor_net_guid=40 + i)
+            bad_field["actor_net_guid"] = 40 + i
+            actors.append(bad_actor)
+            fields.append(bad_field)
+        code, doc = self.check(actors, fields)
+        self.assertEqual((code, doc["rows"], doc["joins"], doc["rejected"]), (0, 5, 1, 0))
+        self.assertEqual(doc["supported"], [["byte", 1]])
 
     def test_either_width_can_fit_the_same_bits_but_only_one_matches_the_spawn(self):
         for angle, expected, scale in ((BYTE, "byte", 1), (SHORT, "short", 100)):
