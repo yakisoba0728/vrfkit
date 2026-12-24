@@ -663,3 +663,6 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(ending["parameters"][4]["raw_bits_hex"], "02")
         self.assertEqual(load(out, "links")[0]["status"], "unmatched_play")
         self.assertFalse(any(root.glob(".continuous-*")))
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), rows() + stop()))

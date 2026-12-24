@@ -383,6 +383,9 @@ class Reports(TempDirTestCase):
         self.assertNotEqual(run_cli(tool.main, "--export-dir", source, "--out-dir", dest)[0], 0)
         self.assertEqual((dest / "receipt.json").read_bytes(), before)
 
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, emit(self.tmp(), []))
+
 
 class InteractionEffectTests(TempDirTestCase):
     def source(self, *, actor=200, first=100, name="Default__Buff_InteractionFreeze_C", duplicate=False,

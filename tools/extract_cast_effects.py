@@ -18,7 +18,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
 from effect_links import actor_ref, witness
 import extract_ability_stats as stats
@@ -206,7 +206,7 @@ def word_summary(groups):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in BUILDS:
         raise WireError("unvalidated_build")

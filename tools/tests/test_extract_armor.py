@@ -202,6 +202,9 @@ class IntegrationTests(TempDirTestCase):
         with self.assertRaises(ValueError):
             self.report(corrupt=duplicate)
 
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp()))
+
 
 class MaskTests(unittest.TestCase):
     def test_dictionary_and_plain_masks_select_the_same_rows(self):

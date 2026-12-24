@@ -273,3 +273,6 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(receipt["state_rejections"], {"item_owner_class": 2})
         self.assertEqual(receipt["counts"]["linked_contexts"], 0)
         self.assertEqual(receipt["counts"]["linked_map_points"], 0)
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, synthetic(self.tmp()))

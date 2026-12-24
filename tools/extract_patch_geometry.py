@@ -16,7 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from effect_links import witness
 import extract_ground_volumes as ground
 from extract_patch_effects import volumes
@@ -132,7 +132,7 @@ def _component(build, patch, start, windows, guids, bad, counts, reasons, output
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     source = ground.extract(export, stage / "ground")
     conflict = source["declarations"]["schema_error"] == "declaration_conflict"

@@ -14,7 +14,7 @@ import sys
 
 import pyarrow as pa
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from cellular_activity import Activity
 import cellular_footsteps as steps
 import cellular_grid as grid
@@ -112,7 +112,7 @@ def _count(kind, r, counts, states, errors):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in BUILDS:
         raise WireError("unvalidated_build")

@@ -55,6 +55,9 @@ def export(tmp, writes, *, owner=DEADEYE, cp=(), extra=(), decl=MEMBERS):
 
 
 class ReportTests(TempDirTestCase):
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(report.extract, export(self.tmp(), []))
+
     def run_report(self, writes, **kw):
         tmp = self.tmp()
         source = export(tmp, writes, **kw)

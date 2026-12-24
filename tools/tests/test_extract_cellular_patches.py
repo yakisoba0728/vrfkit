@@ -243,3 +243,6 @@ class ReportTests(TempDirTestCase):
             self.assertEqual(rc, expected)
             self.assertTrue((root / "out" / "receipt.json").is_file())
             self.assertEqual(run_cli(app.main, *args)[0], 1)
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(app.extract, export(self.tmp(), []))

@@ -17,7 +17,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
@@ -150,7 +150,7 @@ def observations(export, stream, build, declarations):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared = read_declarations(export, manifest, {INVENTORY, MODIFIER})
     totals = {}

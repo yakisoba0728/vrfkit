@@ -510,3 +510,6 @@ class ReaderTests(TempDirTestCase):
             self.assertEqual(code, 1)
             self.assertIsNone(result["zones"][0]["cast"])
             self.assertGreater(rec["counts"]["rejected"], 0)
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, export(self.tmp(), *source()))

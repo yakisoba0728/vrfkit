@@ -380,6 +380,9 @@ def calls(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(extractor.extract, fixture(self.tmp(), []))
+
     def test_dictionary_routes_keep_physical_ordinals_and_state_joins(self):
         root = self.tmp()
         rows = [unresolved("UnsupportedGroup", command(0, 1)),

@@ -98,6 +98,9 @@ def result(directory):
 
 
 class SlotTests(TempDirTestCase):
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, source(self.tmp(), NEW))
+
     def test_component_and_item_declarations_reproduce(self):
         self.assertEqual(layout(OLD)[1][26], ("SlotModifiers", 92768346))
         self.assertEqual(tuple(layout(NEW)[1][i + 2][1] for i in range(17)), slots.SLOT_CHECKSUMS)

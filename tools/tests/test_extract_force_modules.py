@@ -298,3 +298,6 @@ class IntegrationTests(TempDirTestCase):
         self.assertIsNone(raw["event"])
         self.assertEqual(raw["parameters"][0]["raw_bits_hex"], "01")
         self.assertFalse(any(root.glob(".force-*")))
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), rope()))

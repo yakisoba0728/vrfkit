@@ -419,3 +419,6 @@ class ExtractionTests(TempDirTestCase):
             tool.extract(src, out)
         with self.assertRaises(ValueError):
             tool.extract(src, src / "new")
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), []))

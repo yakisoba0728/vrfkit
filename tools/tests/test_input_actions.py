@@ -386,6 +386,9 @@ class ExtractionTests(TempDirTestCase):
         self.assertEqual(sum(r["player_parameter"] is not None for r in records), 5)
         self.assertEqual(sum(r["data_parameter"] is not None for r in records), 5)
 
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, generate(self.tmp(), []))
+
 
 def release_list(extended, shifted, *, jump=True, code255=True):
     # Only the repeated core is required in the timed portion.

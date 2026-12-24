@@ -18,7 +18,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
@@ -231,7 +231,7 @@ def observations(export, manifest, counts, reasons):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build, declared = manifest["replay_build"], _declared(manifest)
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     tags = Counter(dict.fromkeys(("0", "1", "3", "4", "8", "10"), 0))

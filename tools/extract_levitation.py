@@ -18,7 +18,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from effect_links import witness
 import extract_gameplay_effects as gas
 import levitation as wire
@@ -171,7 +171,7 @@ def add_effects(zones, directory):
 
 
 def write(export, stage, with_effects):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared = read_declarations(export, manifest, set(wire.MEMBERS) | {wire.SIGNATURE} | levitation_force.PATHS)
     counts = Counter(dict.fromkeys(COUNTS, 0))

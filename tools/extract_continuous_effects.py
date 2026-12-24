@@ -16,7 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
@@ -88,7 +88,7 @@ def _commands(source, decoder, commands, counts, reasons):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     decoder = wire.Decoder(manifest["replay_build"], main_declarations(manifest),
                            load_net_guids(export, "path", "outer_net_guid"),
                            wire.Actors.read(export, include_static=True))

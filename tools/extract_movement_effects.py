@@ -16,7 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 import extract_input_actions as actions
 from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
@@ -159,7 +159,7 @@ def _reports(export, decoder, declared, motion, presses, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     declared = main_declarations(manifest)
     registry = load_net_guids(export, "path", "outer_net_guid")
     decoder = wire.Decoder(manifest["replay_build"], declared, registry, Actors.read(export))

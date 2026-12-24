@@ -403,3 +403,6 @@ class ExportTests(TempDirTestCase):
             extract.extract(src, root / "out")
         with self.assertRaisesRegex(ValueError, "outside"):
             extract.extract(src, src / "inside")
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(extract.extract, generate(self.tmp(), []))

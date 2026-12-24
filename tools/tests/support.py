@@ -29,6 +29,21 @@ class TempDirTestCase(unittest.TestCase):
         """A fresh directory removed when the test ends."""
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def assert_rejects_bad_manifest(self, extract, export):
+        """Each malformed manifest must fail before publishing the report."""
+        path = export / "manifest.json"
+        original = path.read_bytes()
+        outputs = self.tmp()
+        try:
+            for label, text in malformed_manifests(json.loads(original)):
+                with self.subTest(label=label):
+                    path.write_text(text, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        extract(export, outputs / label)
+                    self.assertFalse((outputs / label).exists())
+        finally:
+            path.write_bytes(original)
+
     @contextlib.contextmanager
     def assert_parquet_error(self, expected, pattern=None):
         """Check reader closure before assertRaises clears the error traceback."""

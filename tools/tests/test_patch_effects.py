@@ -230,6 +230,9 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
 
 
 class ReportTests(TempDirTestCase):
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(report.extract, synthetic_export(self.tmp()))
+
     def test_observed_references_survive_missing_geometry_and_do_not_use_later_owner(self):
         root = self.tmp()
         src = synthetic_export(root)

@@ -18,7 +18,7 @@ import pyarrow.compute as pc
 from armor_history import History
 import armor_sections as sections
 import armor_wire as wire
-from atomic_io import ndjson_files, report_hashes, staged_output, write_line
+from atomic_io import load_manifest, ndjson_files, report_hashes, staged_output, write_line
 from effect_links import witness
 from extract_gameplay_effects import INPUTS
 from extract_section_observations import CP_FIELDS, FIELDS
@@ -198,7 +198,7 @@ def _report(history, files, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     history = History()
     snapshots = list(_source(export, True))

@@ -16,7 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from continuous_effects import Decoder
 from effect_links import witness
 from extract_continuous_effects import COLUMNS
@@ -112,7 +112,7 @@ def _handles(export, history, matches, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     history, evidence = History(), Evidence()

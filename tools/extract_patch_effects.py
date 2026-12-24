@@ -20,7 +20,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
@@ -174,7 +174,7 @@ def summarize(record, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     if manifest["replay_build"] not in BUILDS:
         raise WireError("unvalidated_build")
     a = gas.extract(export, stage / "effects")

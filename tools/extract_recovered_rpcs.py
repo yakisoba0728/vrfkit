@@ -17,7 +17,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
@@ -57,7 +57,7 @@ ACTOR_CLASSES = {
 
 
 def schema_for(export):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     groups = read_parquet(export / "checkpoint_export_groups.parquet",
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
