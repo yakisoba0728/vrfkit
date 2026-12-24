@@ -75,10 +75,14 @@ def _read_columns(path, names):
         if size <= _BATCH_ROWS:
             return _arrays(source.read(columns=list(names), use_threads=False), names)
         out = {}
+        # Mirror Arrow's read-only views and its writable copies for nullable columns.
+        writable = set()
         start = 0
         for batch in source.iter_batches(batch_size=_BATCH_ROWS, columns=list(names), use_threads=False):
             end = start + batch.num_rows
             for key, values in _arrays(batch, names).items():
+                if values.flags.writeable:
+                    writable.add(key)
                 if not start:
                     out[key] = np.empty(size, dtype=values.dtype)
                 elif out[key].dtype != values.dtype:
@@ -92,6 +96,8 @@ def _read_columns(path, names):
             start = end
         if start != size:
             raise WireError("movement_timeline_length")
+        for key in out.keys() - writable:
+            out[key].flags.writeable = False
         return out
 
 

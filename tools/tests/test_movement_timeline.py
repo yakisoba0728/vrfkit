@@ -171,8 +171,11 @@ class MovementTimelineTests(unittest.TestCase):
             path = Path(tmp)
             pq.write_table(companion, path / "extra", row_group_size=3)
             pipe.table(path, moves=[pipe.MOVE] * len(x), swap={"pos_x": x}, group_size=2)
+            small = mt.Timeline.read(path / "extra", path)
             with mock.patch.object(mt, "_BATCH_ROWS", 2):
                 track = mt.Timeline.read(path / "extra", path)
+            for key, values in small.data.items():
+                self.assertEqual(track.data[key].flags.writeable, values.flags.writeable, key)
             for key in mt.TRACK[:6]:
                 expected = companion[key].to_numpy()
                 self.assertEqual(track.data[key].dtype, expected.dtype, key)
