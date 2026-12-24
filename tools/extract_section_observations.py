@@ -47,8 +47,13 @@ SHIFTED_DAMAGE_BUILDS = (
 )
 COORDINATE_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle")
 _coordinate = itemgetter(*COORDINATE_COLUMNS)
-FIELDS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle", "field_name", "compatible_checksum", "bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
+_VALUES = ("bit_count", "raw_bits", "value_i64", "value_f64", "value_bool", "value_str")
+FIELDS = [*COORDINATE_COLUMNS, "field_name", "compatible_checksum", *_VALUES]
 CP_FIELDS = ["checkpoint_index", "checkpoint_id", *FIELDS]
+# Tuple projections keep coordinates together and the typed window at the end.
+_NAME = FIELDS.index("field_name")
+_CHECKSUM = FIELDS.index("compatible_checksum")
+_PACKET = FIELDS.index("packet_id")
 HEALTH_SECTION_PATH = "HealthDamageSection"
 INPUT_NAMES = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet", "net_guids.parquet")
 SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in ("wire_bits.py", "atomic_io.py"))]
@@ -59,39 +64,58 @@ class IntegrityError(InputError):
 
 
 def raw(r, ordinal, population):
-    return {"population": population, "physical_row_ordinal": ordinal,
-            **{k: r.get(k) for k in FIELDS if k != "raw_bits"},
-            "raw_bits_hex": r["raw_bits"].hex() if r.get("raw_bits") is not None else None,
-            **{k: r[k] for k in ("checkpoint_index", "checkpoint_id") if k in r}}
+    record = {"population": population, "physical_row_ordinal": ordinal}
+    if isinstance(r, tuple):
+        record.update(zip(FIELDS, r, strict=True))
+    else:
+        record.update((k, r.get(k)) for k in FIELDS)
+    payload = record.pop("raw_bits")
+    record["raw_bits_hex"] = payload.hex() if payload is not None else None
+    if not isinstance(r, tuple):
+        for name in ("checkpoint_index", "checkpoint_id"):
+            if name in r:
+                record[name] = r[name]
+    return record
+
+
+def _values(r):
+    """Read the same window from a projected tuple or a mapping supplied by a caller."""
+    if isinstance(r, tuple):
+        return r[-len(_VALUES):]
+    return (r.get("bit_count"), r.get("raw_bits"), r.get("value_i64"),
+            r.get("value_f64"), r.get("value_bool"), r.get("value_str"))
 
 
 def f32(r):
-    if r.get("bit_count") != 32 or r.get("raw_bits") is None or len(r["raw_bits"]) != 4 or not isinstance(r.get("value_f64"), float) or not math.isfinite(r["value_f64"]):
+    bits, payload, integer, typed, flag, text = _values(r)
+    if (bits != 32 or payload is None or len(payload) != 4
+            or not isinstance(typed, float) or not math.isfinite(typed)):
         raise InputError("invalid f32 row")
-    wire = struct.unpack("<f", r["raw_bits"])[0]
-    if struct.pack("<d", wire) != struct.pack("<d", r["value_f64"]):
+    wire = struct.unpack("<f", payload)[0]
+    if struct.pack("<d", wire) != struct.pack("<d", typed):
         raise IntegrityError("f32 typed/raw mismatch")
-    if any(r.get(k) is not None for k in ("value_i64", "value_bool", "value_str")):
+    if integer is not None or flag is not None or text is not None:
         raise InputError("f32 conflicting typed columns")
     return wire
 
 
 def boolean(r):
-    if r.get("bit_count") != 1 or r.get("raw_bits") not in (b"\0", b"\1") or type(r.get("value_bool")) is not bool or r["value_bool"] != (r["raw_bits"] == b"\1"):
+    bits, payload, integer, number, value, text = _values(r)
+    if bits != 1 or payload not in (b"\0", b"\1") or type(value) is not bool or value != (payload == b"\1"):
         raise InputError("bool typed/raw mismatch")
-    if any(r.get(k) is not None for k in ("value_i64", "value_f64", "value_str")):
+    if integer is not None or number is not None or text is not None:
         raise InputError("bool conflicting typed columns")
-    return r["value_bool"]
+    return value
 
 
 def reference(r):
-    bits, payload = r.get("bit_count"), r.get("raw_bits")
+    bits, payload, typed, number, flag, text = _values(r)
     if type(bits) is not int or payload is None or len(payload) != (bits + 7) // 8:
         raise InputError("invalid packed reference window")
     value = exact_ref(payload, bits)
-    if type(r.get("value_i64")) is not int or r["value_i64"] != value:
+    if type(typed) is not int or typed != value:
         raise IntegrityError("packed reference typed/raw mismatch")
-    if any(r.get(k) is not None for k in ("value_f64", "value_bool", "value_str")):
+    if number is not None or flag is not None or text is not None:
         raise InputError("packed reference conflicting typed columns")
     return value
 
@@ -100,7 +124,7 @@ def route_name(field):
     return (field or "").split(".", 1)[0]
 
 
-def selected_rows(path, columns):
+def selected_rows(path, columns, *, as_tuple=False):
     """Rows whose field name is `<route>.` for any route."""
     pattern = "^(?:" + "|".join(ROUTES) + r")\."
 
@@ -109,7 +133,17 @@ def selected_rows(path, columns):
 
     # These are wide projections. Checkpoint groups rarely contain a match.
     probe = ["field_name"] if "checkpoint_index" in columns else None
-    return iter_selected(path, columns, wanted, probe_columns=probe, batch_size=16384)
+    return iter_selected(path, columns, wanted, probe_columns=probe,
+                         batch_size=16384, as_tuple=as_tuple)
+
+
+def _strictly_increasing_ordinals(rows):
+    previous = -1
+    for ordinal, _ in rows:
+        if type(ordinal) is not int or ordinal <= previous:
+            return False
+        previous = ordinal
+    return True
 
 
 def array_layout(route, replay_build):
@@ -178,16 +212,21 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
     children = {}
     errors = []
     for ordinal, r in rows:
-        name = r.get("field_name") or ""
-        try:
-            coordinate = _coordinate(r)
-        except KeyError:
-            # Direct callers may omit a nullable column. Missing still
-            # compares as None, and a disagreement still rejects the row.
-            coordinate = tuple(r.get(k) for k in COORDINATE_COLUMNS)
+        if isinstance(r, tuple):
+            name = r[_NAME] or ""
+            checksum = r[_CHECKSUM]
+            coordinate = r[:_NAME]
+        else:
+            name = r.get("field_name") or ""
+            checksum = r.get("compatible_checksum")
+            try:
+                coordinate = _coordinate(r)
+            except KeyError:
+                coordinate = tuple(r.get(k) for k in COORDINATE_COLUMNS)
         if coordinate != key:
             errors.append({"source_row": ordinal, "error": "row coordinate differs from group"})
-        if r.get("group_path") != OUTER_GROUP or r.get("handle") != handle: errors.append({"source_row": ordinal, "error": "foreign route scope"})
+        if coordinate[-2] != OUTER_GROUP or coordinate[-1] != handle:
+            errors.append({"source_row": ordinal, "error": "foreign route scope"})
         if not exact_outer:
             errors.append({"source_row": ordinal, "error": "observed route has no exact outer declaration"})
         child = child_rx.match(name)
@@ -210,20 +249,20 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
                 if (relation == "damage" and top_name == parent_name
                         and fields.get(parent_handle) != expected and expected in fields.values()):
                     errors.append({"source_row": ordinal, "error": "unsupported damage array layout for replay build"})
-                elif fields.get(expected_handle) != expected or r.get("compatible_checksum") != expected[1]:
+                elif fields.get(expected_handle) != expected or checksum != expected[1]:
                     errors.append({"source_row": ordinal, "error": "interpreted parameter declaration differs"})
-            elif top_name is None or (top_name, r.get("compatible_checksum")) not in fields.values():
+            elif top_name is None or (top_name, checksum) not in fields.values():
                 errors.append({"source_row": ordinal, "error": "top-level declaration/checksum differs"})
         if name == expected_parent or name == expected_scalar:
-            if r.get("compatible_checksum") is None: errors.append({"source_row": ordinal, "error": "top-level checksum absent"})
+            if checksum is None: errors.append({"source_row": ordinal, "error": "top-level checksum absent"})
         elif child:
-            if r.get("compatible_checksum") is not None: errors.append({"source_row": ordinal, "error": "flattened child has checksum"})
+            if checksum is not None: errors.append({"source_row": ordinal, "error": "flattened child has checksum"})
         # Other declared parameters and nested arrays are kept raw, not errors.
         by[name].append((ordinal, r))
     reasons = []
     if segments > 1: reasons.append("disjoint_physical_segments")
-    ordinals = [o for o, _ in rows]
-    if any(type(o) is not int or o < 0 for o in ordinals) or ordinals != sorted(set(ordinals)):
+    ordered_ordinals = _strictly_increasing_ordinals(rows)
+    if not ordered_ordinals:
         reasons.append("invalid_physical_row_order")
     if any(len(v) > 1 for v in by.values()): reasons.append("duplicate_same_coordinate_member")
     if errors: reasons.append("foreign_or_invalid_schema")
@@ -244,8 +283,10 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
                 report.update(status="parentless_rpc", relation="no array parent; state uninterpreted")
             return _result(route, key, rows, by, errors, reasons, report, timeline_only)
         if len(parent) != 1: raise InputError("missing or duplicate array parent")
-        if any(parent[0][1].get(x) is not None for x in ("value_i64", "value_f64", "value_bool", "value_str")): raise IntegrityError("array parent has typed value")
-        capacity, elements, leaves = parse_array(parent[0][1]["raw_bits"], parent[0][1]["bit_count"], set(members))
+        bits, payload, *typed = _values(parent[0][1])
+        if any(value is not None for value in typed):
+            raise IntegrityError("array parent has typed value")
+        capacity, elements, leaves = parse_array(payload, bits, set(members))
         emitted = {}
         for name, (index, member) in children.items():
             if len(by[name]) != 1:
@@ -258,8 +299,8 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
         child_ordinals = sorted(x[0] for x in emitted.values())
         if child_ordinals and (child_ordinals != list(range(child_ordinals[0], child_ordinals[0]+len(child_ordinals))) or parent[0][0] != child_ordinals[-1]+1): raise InputError("children are not contiguous immediately before parent")
         order = []
-        for _, r in sorted(rows):
-            identity = children.get(r.get("field_name"))
+        for _, r in (rows if ordered_ordinals else sorted(rows)):
+            identity = children.get(r[_NAME] if isinstance(r, tuple) else r.get("field_name"))
             if identity:
                 index, member = identity
                 order.append((int(index), name_to_handle[member]))
@@ -267,7 +308,9 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
         grouped = collections.defaultdict(dict)
         for (index, h), (width, payload) in parsed.items():
             ordinal, child = emitted[(index,h)]
-            if child.get("bit_count") != width or child.get("raw_bits") != payload: raise InputError("parent/child raw mismatch")
+            child_width, child_payload = _values(child)[:2]
+            if child_width != width or child_payload != payload:
+                raise InputError("parent/child raw mismatch")
             value = reference(child) if members[h] == "ChangedComponent" else f32(child) if members[h] in ("LifeResult", "DeltaLife") else boolean(child)
             grouped[index][members[h]] = value
         if elements != len(grouped) or capacity < elements or any(set(v) != set(members.values()) for v in grouped.values()): raise InputError("section cardinality differs")
@@ -280,7 +323,7 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
         if scalar_name is not None:
             q = by.get(route + "." + scalar_name, [])
             if len(q) != 1: raise InputError("missing or duplicate scalar")
-            scalar = f32(q[0][1])
+            scalar = report["scalar"]
             # Both methods reported: f64 accumulated then rounded once, and
             # iterative f32, never silently chosen as the wire rule.
             values = [s["delta_life"] for s in sections]
@@ -293,7 +336,6 @@ def parse_group(route, key, rows, paths, segments, declared, *, timeline_only=Fa
             except OverflowError:
                 raise InputError("delta sum overflows f32")
             expected = -rounded_once if relation == "damage" else rounded_once
-            report["scalar"] = scalar
             report["relation"] = {"kind": "damage scalar equals negative rounded-once f64 delta sum" if relation == "damage" else "scalar equals rounded-once f64 delta sum", "f64_delta_sum": f64_sum, "f32_rounded_once_delta_sum": rounded_once, "iterative_f32_delta_sum": iterative, "expected_scalar": expected, "matches": struct.pack("<f", scalar) == struct.pack("<f", expected)}
             iterative_expected = -iterative if relation == "damage" else iterative
             report["relation"]["matches_iterative_f32"] = (
@@ -350,19 +392,20 @@ def _packets_in_order(path):
 def _grouped_rows(rows, ordered):
     """Group even physically disjoint rows of a coordinate, in first-seen order."""
     if ordered:
-        windows = (items for _, items in itertools.groupby(rows, lambda item: item[1]["packet_id"]))
+        windows = (items for _, items in itertools.groupby(rows, lambda item: item[1][_PACKET]))
     else:
         windows = [rows]
     for window in windows:
         groups = {}
         segments = collections.Counter()
-        for ordinal, row in window:
-            route = route_name(row.get("field_name"))
-            key = _coordinate(row)
+        for item in window:
+            ordinal, row = item
+            route = route_name(row[_NAME])
+            key = row[:_NAME]
             group = groups.setdefault((route, key), [])
             if not group or group[-1][0] + 1 != ordinal:
                 segments[(route, key)] += 1
-            group.append((ordinal, row))
+            group.append(item)
         for route, key in list(groups):
             yield route, key, groups.pop((route, key)), segments[(route, key)]
 
@@ -405,8 +448,13 @@ def extract(export, *, hash_inputs=True, timeline_only=False, array=list):
     observations = array()
     main = export / "fields.parquet"
     ordered = _packets_in_order(main)
-    with closing(selected_rows(main, FIELDS)) as selected_rows_iter:
-        for route, key, rows, segments in _grouped_rows(selected_rows_iter, ordered):
+    with pq.ParquetFile(main, pre_buffer=False) as source:
+        tuple_rows = set(FIELDS).issubset(source.schema_arrow.names)
+    with closing(selected_rows(main, FIELDS, as_tuple=tuple_rows)) as main_rows:
+        # A reduced export may omit nullable typed columns.
+        rows_iter = main_rows if tuple_rows else (
+            (i, tuple(row.get(k) for k in FIELDS)) for i, row in main_rows)
+        for route, key, rows, segments in _grouped_rows(rows_iter, ordered):
             obs = parse_group(route, key, rows, paths, segments, decl, timeline_only=timeline_only)
             local = by_route[route]
             local["coordinate_groups"] += 1

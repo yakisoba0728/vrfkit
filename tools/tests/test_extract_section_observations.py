@@ -78,6 +78,10 @@ def parse_fixture(data, paths=None, segments=1):
                             segments, tool.declarations(manifest))
 
 
+def as_tuples(rows):
+    return [(ordinal, tuple(row[name] for name in tool.FIELDS)) for ordinal, row in rows]
+
+
 class SectionObservationTests(support.TempDirTestCase):
     def export(self, rows, manifest, checkpoint=()):
         export = self.tmp()
@@ -381,3 +385,55 @@ class SectionObservationTests(support.TempDirTestCase):
         payload = packed(60)
         with self.assertRaises(tool.IntegrityError):
             tool.reference(row("x", payload, 8, value_i64=61))
+
+    def test_tuple_rows_match_dict_parse_for_all_routes_and_errors(self):
+        for route in RULES:
+            with self.subTest(route=route):
+                route, rows, manifest = fixture(route)
+                declared = tool.declarations(manifest)
+                key = tuple(rows[0][1][name] for name in tool.COORDINATE_COLUMNS)
+                paths = {1: tool.HEALTH_SECTION_PATH}
+                self.assertEqual(
+                    tool.parse_group(route, key, rows, paths, 1, declared),
+                    tool.parse_group(route, key, as_tuples(rows), paths, 1, declared))
+        route, rows, manifest = fixture()
+        declared = tool.declarations(manifest)
+        key = tuple(rows[0][1][name] for name in tool.COORDINATE_COLUMNS)
+        paths = {1: tool.HEALTH_SECTION_PATH}
+        def outcome(group_rows):
+            try:
+                return ("ok", tool.parse_group(route, key, group_rows, paths, 1, declared))
+            except tool.InputError as error:
+                return ("error", type(error), str(error))
+        for name, change in (
+            ("bool", lambda rs: rs[4][1].update(value_bool=1)),
+            ("f32", lambda rs: rs[0][1].update(value_f64=-1.0)),
+            ("reference", lambda rs: rs[1][1].update(value_i64=61)),
+            ("null", lambda rs: rs[2][1].update(value_f64=None)),
+        ):
+            with self.subTest(error=name):
+                changed = copy.deepcopy(rows)
+                change(changed)
+                self.assertEqual(outcome(changed),
+                                 outcome(as_tuples(changed)))
+
+    def test_tuple_extraction_matches_dictionary_encoding_and_nulls(self):
+        route, items, manifest = fixture()
+        rows = [(o, {**item, "packet_id": 1}) for o, item in items]
+        rows.append((len(rows), {**rows[0][1], "object_net_guid": None,
+                                 "value_f64": None, "value_str": None, "packet_id": 2}))
+        export = self.export(rows, manifest)
+        plain = tool.extract(export, hash_inputs=False)
+        table = support.dictionary_columns(support.read_parquet(export / "fields.parquet"),
+                                           "field_name", "group_path")
+        pq.write_table(table, export / "fields.parquet")
+        self.assertEqual(plain, tool.extract(export, hash_inputs=False))
+
+    def test_missing_optional_column_falls_back_to_dict_rows(self):
+        route, items, manifest = fixture()
+        export = self.export([(o, r) for o, r in items], manifest)
+        table = support.read_parquet(export / "fields.parquet").drop(["value_str"])
+        pq.write_table(table, export / "fields.parquet")
+        result = tool.extract(export, hash_inputs=False)
+        self.assertEqual(result["counts"]["main_coordinate_groups"], 1)
+        self.assertIsNone(result["observations"][0]["source_rows"][0]["value_str"])
