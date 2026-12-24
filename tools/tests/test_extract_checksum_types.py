@@ -348,6 +348,23 @@ class MalformedEvidenceTests(TempDirTestCase):
                 with self.assertRaises(ValueError):
                     gen.learn([path], {})
 
+    def test_ambiguous_or_nonfinite_json_is_rejected(self):
+        path = self.tmp() / "manifest.json"
+        base = '{"net_field_export_groups": []'
+        cases = (
+            ("duplicate", base + ', "extra": 1, "extra": 2}', "duplicate JSON key"),
+            ("NaN", base + ', "extra": NaN}', "nonfinite JSON value"),
+            ("overflow", base + ', "extra": 1e309}', "nonfinite JSON value"),
+            ("deep nesting", base + ', "extra": ' + "[" * 100_000 + "]" * 100_000 + "}",
+             "JSON nesting is too deep"),
+        )
+        for name, text, message in cases:
+            with self.subTest(name):
+                path.write_text(text, encoding="utf-8", newline="\n")
+                with self.assertRaises(ValueError) as caught:
+                    gen.learn([path], {})
+                self.assertIn(f"{path}: {message}", str(caught.exception))
+
     def test_malformed_manifest_cli_is_a_failure_not_a_traceback(self):
         temp = self.tmp()
         export = temp / "export"

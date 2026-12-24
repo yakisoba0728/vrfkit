@@ -24,13 +24,12 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
-import json
 import re
 import sys
 from pathlib import Path
 
 import overlay_mirror
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, strict_json_loads
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -93,8 +92,8 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
     names: dict[int, set[str]] = collections.defaultdict(set)
     for path in manifests:
         try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError) as exc:
+            manifest = strict_json_loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         if not isinstance(manifest, dict):
             raise ValueError(f"{path}: manifest must be an object")
