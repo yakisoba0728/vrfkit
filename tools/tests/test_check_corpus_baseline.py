@@ -116,6 +116,7 @@ ORACLE PASS RATE: 100.000000%
             "from pathlib import Path\nimport sys\n"
             f"summary = {self.SUMMARY!r}\n"
             "if 'bad' in Path(sys.argv[1]).parts:\n"
+            "    print('Branch: broken')\n"
             "    print('deliberate failure', file=sys.stderr)\n"
             "    raise SystemExit(7)\n"
             "print(summary)\n"
@@ -126,7 +127,9 @@ ORACLE PASS RATE: 100.000000%
             set(result["per_file"]), {"good/same.vrf", "bad/same.vrf"}
         )
         self.assertNotIn("error", result["per_file"]["good/same.vrf"])
-        self.assertIn("error", result["per_file"]["bad/same.vrf"])
+        error = result["per_file"]["bad/same.vrf"]["error"]
+        self.assertIn("exit 7", error)
+        self.assertIn("deliberate failure", error)
         self.assertTrue(any("bad/same.vrf" in r for r in guard.unpinnable(result)))
 
     def test_jobs_do_not_change_the_measurement_or_its_order(self):

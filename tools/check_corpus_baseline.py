@@ -19,21 +19,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from validate_corpus import _run_one, parse_oracle_output  # noqa: E402
+from validate_corpus import COUNTERS, oracle_entry  # noqa: E402
 from corpus_scan import find_replays  # noqa: E402
 import summary_counters as sc  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = sc.DEFAULT_EXE
-
-
-def _oracle(exe: Path, replay: Path):
-    """One replay's (error, parsed counters); the part that runs in a thread."""
-    error, out = _run_one(exe, replay)
-    if error is not None:
-        return error, None
-    got, error = parse_oracle_output(out)
-    return error, got
 
 
 def measure(exe: Path, root: Path, jobs: int = 1) -> dict:
@@ -44,29 +35,20 @@ def measure(exe: Path, root: Path, jobs: int = 1) -> dict:
     if jobs < 1:
         raise ValueError("jobs must be at least 1")
     files = find_replays(root, recursive=True)
-    per_file = {}
-    totals = {"blocks": 0, "fields": 0, "rpcs": 0, "malformed": 0, "skipped": 0}
+    totals = dict.fromkeys(COUNTERS, 0)
     branches = {}
-
+    per_file = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(lambda f: _oracle(exe, f), files))
-    for f, (error, got) in zip(files, results):
-        name = f.relative_to(root).as_posix()
-        if error is not None:
-            per_file[name] = {"error": error}
-            continue
-        branch = got["branch"].group(1)
-        branches[branch] = branches.get(branch, 0) + 1
-        entry = {"branch": branch, "rate": got["rate"].group(1)}
-        for key in totals:
-            match = got.get(key)
-            if match is None:
-                entry[key] = None  # never 0: a total would hide it
+        results = pool.map(lambda f: oracle_entry(exe, f), files)
+        for replay, entry in zip(files, results, strict=True):
+            per_file[replay.relative_to(root).as_posix()] = entry
+            if "error" in entry:
                 continue
-            value = int(match.group(1))
-            entry[key] = value
-            totals[key] += value
-        per_file[name] = entry
+            branch = entry["branch"]
+            branches[branch] = branches.get(branch, 0) + 1
+            for key in totals:
+                if entry[key] is not None:  # A missing counter still prevents pinning.
+                    totals[key] += entry[key]
 
     return {"branches": branches, "totals": totals, "per_file": per_file}
 

@@ -37,6 +37,7 @@ def _line(label, value=r"([0-9]{1,20})"):
 LABELS = {"branch": "Branch", "blocks": "Total content blocks", "malformed": "Malformed framing",
           "skipped": "Skipped bits", "rate": "ORACLE PASS RATE", "fields": "Fields emitted",
           "rpcs": "RPCs emitted"}
+COUNTERS = ("blocks", "fields", "rpcs", "malformed", "skipped")
 PATTERNS = {key: _line(label) for key, label in LABELS.items()}
 PATTERNS["branch"] = _line(LABELS["branch"], r"(\S+)")
 PATTERNS["rate"] = _line(LABELS["rate"], r"([0-9]+(?:\.[0-9]+)?)%"
@@ -86,6 +87,20 @@ def _run_one(exe: Path, path: Path) -> tuple[str | None, str]:
     if code != 0:
         return f"exit {code}: {sc.tail(out, 3, 160)}", out
     return None, out
+
+
+def oracle_entry(exe: Path, replay: Path, *, include_tail=False) -> dict:
+    """Finish parsing in the worker. Regex matches retain the entire child output."""
+    error, out = _run_one(exe, replay)
+    if error is not None:
+        return {"error": error}
+    matches, error = parse_oracle_output(out)
+    if error is not None:
+        return {"error": f"{error}: {sc.tail(out, 3, 160)}" if include_tail else error}
+    entry = {"branch": matches["branch"][1], "rate": matches["rate"][1]}
+    for key in COUNTERS:
+        entry[key] = int(matches[key][1]) if matches[key] else None
+    return entry
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -140,33 +155,25 @@ def main(argv: list[str]) -> int:
     started = time.time()
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = pool.map(lambda f: (f, _run_one(exe, f)), files)
-
-        for i, (f, outcome) in enumerate(results, 1):
+        results = pool.map(lambda f: oracle_entry(exe, f, include_tail=True), files)
+        for i, (f, entry) in enumerate(zip(files, results, strict=True), 1):
             label = corpus_scan.replay_label(f, i, args.redact_identifiers)
-            err, out = outcome
-            if err is not None:
+            if "error" in entry:
                 failures.append((label, corpus_scan.diagnostic(
-                    err, args.redact_identifiers)))
-                continue
-            got, parse_error = parse_oracle_output(out)
-            if parse_error is not None:
-                failures.append((label, corpus_scan.diagnostic(
-                    f"{parse_error}: {sc.tail(out, 3, 160)}", args.redact_identifiers)))
+                    entry["error"], args.redact_identifiers)))
                 continue
             ok += 1
-            branches[got["branch"].group(1)] += 1
-            rate = float(got["rate"].group(1))
+            branches[entry["branch"]] += 1
+            rate = float(entry["rate"])
             rates.append((rate, label))
-            values = {}
             for key in ("blocks", "malformed", "skipped", "fields", "rpcs"):
-                if got[key]:
-                    values[key] = int(got[key].group(1))
-                    totals[key] += values[key]
+                if entry[key] is not None:
+                    totals[key] += entry[key]
                 else:
-                    missing[key] += 1  # never 0: `problems` fails the run on it
-            if values.get("skipped"):
-                skipping.append((values["skipped"], values.get("malformed", "?"), rate, label))
+                    missing[key] += 1  # Fail the run instead of silently summing zero.
+            if entry["skipped"]:
+                malformed = entry["malformed"]
+                skipping.append((entry["skipped"], "?" if malformed is None else malformed, rate, label))
             if i % 25 == 0 or i == len(files):
                 print(f"  [{i}/{len(files)}] ok={ok} failed={len(failures)}")
 
@@ -198,7 +205,7 @@ def main(argv: list[str]) -> int:
             print(f"    {r:.6f}%  {n}")
 
     print("\ncorpus totals:")
-    for key in ("blocks", "fields", "rpcs", "malformed", "skipped"):
+    for key in COUNTERS:
         print(f"  {key:<10} {totals[key]:>14,}")
     print(f"\nreplays that skip bits: {len(skipping)}")
     for skipped, malformed, rate, label in sorted(skipping, key=lambda item: -item[0]):
