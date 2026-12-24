@@ -1,10 +1,15 @@
 """Run the resource command on synthetic main and checkpoint populations."""
 from __future__ import annotations
 
+import io
 import json
 import struct
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from support import TempDirTestCase, run_cli
+from form_fixtures import Scene
 import test_ability_resources as fields
 import test_combat_actors as people
 import test_extract_ability_outcomes as views
@@ -12,7 +17,8 @@ from test_extract_aim_targets import load, write
 import test_health_sources as actors
 import test_phase_samples as clocks
 from test_resource_links import death
-from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, field_row
+from test_resource_respawns import ultimate
+from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_ability_resources as tool
 
 SLOTS = {fields.EQUIP: (402, "EquipmentCharge"), fields.COOL: (404, "Comp_Ability_CooldownComponent"),
@@ -103,12 +109,13 @@ class Extract(TempDirTestCase):
         self.assertEqual(set(doc["source_sha256"]), set(tool.SOURCES))
         self.assertTrue({"extract_ability_resources.py", "resource_history.py", "resource_intervals.py",
                          "resource_timing.py", "resource_links.py", "resource_stream.py", "ability_resources.py",
+                         "resource_forms.py", "resource_boundaries.py", "resource_respawns.py",
                          "ability_views.py", "ability_updates.py", "ability_stream.py", "charge_fields.py",
                          "combat_scores.py", "phase_samples.py", "reload_evidence.py"} <= set(tool.SOURCES))
         self.assertEqual(set(doc["output_sha256"]), {n + ".ndjson" for n in
                          ("resources", "snapshots", "missing", "owners", "scores", "deaths", "rounds",
                           "references", "inventory", "phases", "clocks", "updates", "casts", "placements",
-                          "comparisons", "spending", "cooldowns")})
+                          "comparisons", "spending", "cooldowns", "respawns", "ultimates", "smoke_limits", "post_death")})
         for path in out.iterdir():
             b = path.read_bytes()
             for account in (people.ONE, people.TWO):
@@ -277,6 +284,25 @@ class Extract(TempDirTestCase):
             self.assertEqual(doc["counts"]["deaths"], 1)
             self.assertEqual(doc["counts"]["signature_with_death"], 0)
             self.assertEqual(doc["counts"]["rejected"], 1)
+
+    def test_limit_report_counts_observations_separately(self):
+        s = Scene()
+        s.run()
+        files = {name: io.StringIO() for name in tool.OUTPUTS}
+        report = tool.Report(files)
+        src = self.tmp()
+        fields = pa.Table.from_pylist([r for _, r in s.lives], schema=FIELD_SCHEMA)
+        pq.write_table(fields, src / "fields.parquet")
+        limits = report._forms(s.context, s.history, src, [ultimate(712)])
+        self.assertEqual(len(limits.forms), 1)
+        expected = dict(respawns=2, ultimates=1, post_death=1, smoke_limits=2, forms_with_limit=1,
+                        forms_with_death=1, restorations=1, restorations_with_life=1, restorations_with_ultimate=1,
+                        matching_snapshots=0, boundary_snapshots=0, rejected=0)
+        self.assertEqual({k: report.counts[k] for k in expected}, expected)
+        row = json.loads(files["post_death"].getvalue())
+        self.assertEqual(row["restore_signals"]["ultimate_rows"], [0])
+        self.assertEqual(row["restore_signals"]["respawn_rows"], [1])
+        self.assertEqual([json.loads(r)["value"] for r in files["smoke_limits"].getvalue().splitlines()], [1, 2])
 
     def test_population_mismatch_and_input_failures_do_not_publish(self):
         for key in ("actors", "fields", "net_guids", "export_groups", "export_fields"):

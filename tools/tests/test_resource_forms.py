@@ -5,7 +5,7 @@ import unittest
 
 import support
 from form_fixtures import Scene, actor, owner, write
-from test_resource_respawns import FORM, respawn, ultimate
+from test_resource_respawns import FORM, ultimate
 
 
 class FormTests(unittest.TestCase):

@@ -1,7 +1,8 @@
 """Compare observed ability counters to slot histories, casts, clocks and snapshots.
 
 Write one report for a single export. Shifted and unmatched observations remain
-in the report. A malformed input or failed snapshot comparison exits nonzero.
+in the report. Malformed inputs and unexplained snapshot differences exit
+nonzero. The measured mixed round boundary retains both comparison results.
 """
 from __future__ import annotations
 
@@ -26,9 +27,12 @@ from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
 from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from phase_samples import ELAPSED, WORLD
+from resource_boundaries import annotate
+from resource_forms import Limits
 from resource_history import History, ORDER
 from resource_intervals import Amounts, cooldowns
 from resource_links import Context
+from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
 from wire_bits import WireError, read_parquet
@@ -37,15 +41,18 @@ INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
 SOURCES = (*outcomes.SOURCES, "charge_fields.py", "combat_scores.py", "ability_resources.py",
            "resource_history.py", "resource_intervals.py", "resource_links.py", "resource_stream.py",
-           "resource_timing.py", "extract_ability_resources.py")
+           "resource_timing.py", "resource_forms.py", "resource_respawns.py", "resource_boundaries.py",
+           "extract_ability_resources.py")
 OUTPUTS = ("resources", "snapshots", "missing", "owners", "scores", "deaths", "rounds", "references",
-           "inventory", "phases", "clocks", "updates", "casts", "placements", "comparisons", "spending", "cooldowns")
+           "inventory", "phases", "clocks", "updates", "casts", "placements", "comparisons", "spending", "cooldowns",
+           "respawns", "ultimates", "smoke_limits", "post_death")
 COUNTS = (*OUTPUTS, "rejected", "cast_rows", "matching_snapshots", "prior_matching_snapshots",
           "amounts", "differences", "bound_decreases", "observed_cast", "phase_cast", "buy_end_cast",
           "shifted_observed_cast", "shifted_phase_cast", "shifted_buy_end_cast",
           "signature_rows", "signature_with_score", "signature_with_death", "shifted_signature_with_score",
           "shifted_signature_with_death", "cooldown_gains", "shifted_cooldown_gains", "rewrites",
-          "world_samples", "matching_world_samples")
+          "world_samples", "matching_world_samples", "boundary_snapshots", "forms_with_limit",
+          "forms_with_death", "restorations", "restorations_with_life", "restorations_with_ultimate")
 
 
 def _gain(rows):
@@ -135,6 +142,23 @@ class Report:
                     self.counts[p+"phase_cast"] += bool(item[p+"reported_phase"])
                     self.counts[p+"buy_end_cast"] += bool(item[p+"buy_end"])
 
+    def _forms(self, context, history, export, events):
+        signals = Signals(context.stream.roster)
+        for key, record in signals.records(export, events):
+            self.emit(key, record)
+        limits = Limits(context, history, signals)
+        for change in limits.changes:
+            self.emit("smoke_limits", change)
+        for form in limits.forms:
+            self.emit("post_death", form)
+            self.counts["forms_with_limit"] += form["limit_row"] is not None
+            self.counts["forms_with_death"] += len(form["death_events"]) == 1
+            if data := form["restore_signals"]:
+                self.counts["restorations"] += 1
+                self.counts["restorations_with_life"] += data["advanced"] is True
+                self.counts["restorations_with_ultimate"] += bool(data["ultimate_rows"])
+        return limits
+
     def run(self, export, saved):
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
@@ -153,6 +177,7 @@ class Report:
         history = History(resource_stream.main(export, roster, context, self.emit), roster.actors)
         for row in history.rows:
             self.emit("resources", row)
+        limits = self._forms(context, history, export, events)
         samples = stream.samples.by_field
         amounts = Amounts(history)
         self._links(context, history, amounts, Spending(casts, samples.get((game, ELAPSED), ())))
@@ -166,7 +191,8 @@ class Report:
         if saved:
             manifest = strict_json_loads((export / "manifest.json").read_bytes())
             for snapshots, missing in resource_stream.snapshots(export, manifest, history):
-                for row in snapshots:
+                for row in annotate(snapshots, context, history, limits):
+                    self.counts["boundary_snapshots"] += "boundary" in row
                     if main := row["main"]:
                         self.counts["matching_snapshots"] += main["through_equal"] is True
                         self.counts["prior_matching_snapshots"] += main["prior_equal"] is True

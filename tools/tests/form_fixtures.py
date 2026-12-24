@@ -8,7 +8,7 @@ from resource_history import History
 from resource_respawns import Signals
 from test_ability_resources import opening, reader
 from test_resource_history import sample, saved
-from test_resource_respawns import BODY, FORM, ITEM, actor, respawn, setup, ultimate
+from test_resource_respawns import FORM, ITEM, actor, respawn, setup
 
 
 def owner(i, t, p, value):
@@ -41,7 +41,7 @@ class Scene:
         self.events = []
 
     def find(self, who, item, row, i):
-        if self.slots and who == 100 and item == 20 and i == 19 and row["time_ms"] == 180:
+        if self.slots and who == 100 and item == 20 and (i, row["time_ms"]) in ((19, 180), (57, 712)):
             return dict(slot=5, item_net_guid=20)
 
     def run(self):
@@ -59,6 +59,7 @@ class Scene:
         for i, event in self.events:
             signals.event(i, event)
         self.history = history
+        self.context = context
         self.limits = Limits(context, history, signals)
         return self.limits
 
