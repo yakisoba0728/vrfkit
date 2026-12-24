@@ -15,12 +15,11 @@ from pathlib import Path
 import sys
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from check_rep_movement_levels import FIELD, LEVELS, MIN_SPAWN, SPAWN_SLACK
 from export_scan import discover_exports
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import iter_selected, text_mask
+from wire_bits import iter_text_matches
 
 NET_TOSS = "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C"
 KEY = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -78,29 +77,17 @@ def _score(row, anchor, counts, compare):
         counts["rejected"] += 1
 
 
-def _matching(path, columns, selectors, values):
-    """Probe just the two labels before decoding sparse movement columns."""
-    first, second = selectors
-    group, name = values
-
-    def selected(batch):
-        return pc.and_(text_mask(batch, first, lambda col: pc.equal(col, group)),
-                       text_mask(batch, second, lambda col: pc.equal(col, name)))
-
-    return iter_selected(path, [*columns, *selectors], selected,
-                         probe_columns=selectors, require_columns=True)
-
-
 def inspect(export, group, counts, compare):
     opens = defaultdict(list)
-    for _, actor in _matching(export / "actors.parquet", [*KEY, *POINT, *VELOCITY, *ROTATION],
-                              ["class_path", "event"], (group, "open")):
+    actors = iter_text_matches(export / "actors.parquet", [*KEY, *POINT, *VELOCITY, *ROTATION],
+                               class_path=group, event="open")
+    for _, actor in actors:
         key = tuple(actor[k] for k in KEY)
         vectors = tuple(tuple(actor[k] for k in names) for names in (POINT, VELOCITY, ROTATION))
         valid = all(x is not None and math.isfinite(x) for v in vectors for x in v)
         opens[key[:2]].append((key, vectors if valid and math.hypot(*vectors[0]) >= MIN_SPAWN else None))
-    for _, row in _matching(export / "fields.parquet", [*KEY, *WIRE],
-                            ["group_path", "field_name"], (group, FIELD)):
+    fields = iter_text_matches(export / "fields.parquet", [*KEY, *WIRE], group_path=group, field_name=FIELD)
+    for _, row in fields:
         counts["rows"] += 1
         key = tuple(row[k] for k in KEY)
         candidates = opens.pop(key[:2], [])

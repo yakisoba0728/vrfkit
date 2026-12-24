@@ -5,7 +5,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 import check_paprika_movement as check
 
@@ -62,21 +62,43 @@ def pickup(**kw):
             field(PICK, "AttachParent", 4, 3846863854, 80, 500, packed(40), **kw)]
 
 
-def export(root, rows, *, spawn_time=500, spawn=(-200.5, 900.2, 149.9), parent=100):
+def _write(path, table, columns=(), *, dictionary=False, row_group_size=None):
+    if dictionary:
+        for name in columns:
+            index = table.schema.get_field_index(name)
+            table = table.set_column(index, name, table[name].dictionary_encode())
+    pq.write_table(table, path, row_group_size=row_group_size)
+
+
+def export(root, rows, *, spawn_time=500, spawn=(-200.5, 900.2, 149.9), parent=100,
+           dictionary=False, row_group_size=None):
     (root / "manifest.json").write_text("{}", encoding="utf-8")
-    pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root / "fields.parquet")
+    _write(root / "fields.parquet", pa.Table.from_pylist(rows, schema=FIELD_SCHEMA),
+           ("group_path", "field_name", "value_str"), dictionary=dictionary, row_group_size=row_group_size)
     actors = [dict(actor_net_guid=a, event="open", class_path=g, channel_index=a + 2,
                    time_ms=spawn_time if g == PICK else 0,
                    **dict(zip(("spawn_x", "spawn_y", "spawn_z"), spawn if g == PICK else (0., 0., 0.))))
               for a, g in ((100, E), (102, Q), (40, PROXY), (80, PICK))]
-    pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
-    pq.write_table(pa.table({"net_guid": [800, 802], "path": ["GrenadeExplodeIndicator"] * 2,
-                             "outer_net_guid": [parent, 102]}), root / "net_guids.parquet")
+    _write(root / "actors.parquet", pa.Table.from_pylist(actors), ("class_path", "event"),
+           dictionary=dictionary, row_group_size=row_group_size)
+    _write(root / "net_guids.parquet",
+           pa.table({"net_guid": [800, 802], "path": ["GrenadeExplodeIndicator"] * 2,
+                     "outer_net_guid": [parent, 102]}), ("path",),
+           dictionary=dictionary, row_group_size=row_group_size)
     return root
 
 
-def snapshot(root, *, change=None, actor_change=None, duplicate=False):
-    export(root, pickup() + launch() + launch(Q, 102))
+def noise():
+    return [field(E, "OtherField", 4, 3846863854, 90, 90, packed(0)),
+            field("Other", MOVEMENT, 10, 2749104612, 91, 91, packed(0)),
+            field(None, MOVEMENT, 10, 2749104612, 92, 92, packed(0)),
+            field(E, None, 10, 2749104612, 93, 93, packed(0))]
+
+
+def snapshot(root, *, change=None, actor_change=None, duplicate=False, noise_rows=False,
+             dictionary=False, row_group_size=None):
+    export(root, pickup() + launch() + launch(Q, 102), dictionary=dictionary,
+           row_group_size=row_group_size)
     actors = [dict(checkpoint_index=i, checkpoint_id="same", actor_net_guid=40, channel_index=42,
                    class_path=PROXY, event="open", time_ms=100, spawn_x=x, spawn_y=0., spawn_z=0.)
               for i, x in enumerate((0., 601.5))]
@@ -87,8 +109,21 @@ def snapshot(root, *, change=None, actor_change=None, duplicate=False):
     rows[1].update(change or {})
     if duplicate:
         actors.append(actors[1].copy())
-    pq.write_table(pa.Table.from_pylist(actors), root / "checkpoint_actors.parquet")
-    pq.write_table(pa.Table.from_pylist(rows, schema=CHECKPOINT_FIELD_SCHEMA), root / "checkpoint_fields.parquet")
+    if noise_rows:
+        actors += [dict(actors[0], actor_net_guid=90, class_path="Other"),
+                   dict(actors[0], actor_net_guid=91, class_path=None)]
+        rows += [dict(movement(PROXY, 40, 100, (0, 0, 0), (0, 0, 0)),
+                      checkpoint_index=1, checkpoint_id="same", field_name="Other"),
+                 dict(movement(PROXY, 40, 100, (0, 0, 0), (0, 0, 0)),
+                      checkpoint_index=1, checkpoint_id="same", group_path="Other"),
+                 dict(movement(PROXY, 40, 100, (0, 0, 0), (0, 0, 0)),
+                      checkpoint_index=1, checkpoint_id="same", group_path=None),
+                 dict(movement(PROXY, 40, 100, (0, 0, 0), (0, 0, 0)),
+                      checkpoint_index=1, checkpoint_id="same", field_name=None)]
+    _write(root / "checkpoint_actors.parquet", pa.Table.from_pylist(actors), ("class_path", "event"),
+           dictionary=dictionary, row_group_size=row_group_size)
+    _write(root / "checkpoint_fields.parquet", pa.Table.from_pylist(rows, schema=CHECKPOINT_FIELD_SCHEMA),
+           ("group_path", "field_name", "value_str"), dictionary=dictionary, row_group_size=row_group_size)
     return root
 
 
@@ -108,6 +143,38 @@ class AnchorTests(TempDirTestCase):
             self.assertEqual(summary["one_width"], summary["rows"])
             self.assertEqual(summary["anchors"], 1)
         self.assertEqual(doc["classes"][E]["aim_1"], 1)
+
+    def test_dictionary_and_sparse_row_groups_match_plain(self):
+        rows = launch() + launch(Q, 102) + pickup() + noise()
+        expected = self.run_check(rows, "--require-all", "--compare-typed")
+        for dictionary, row_group_size in ((True, None), (False, 1), (True, 1)):
+            with self.subTest(dictionary=dictionary, row_group_size=row_group_size):
+                got = self.run_check(rows, "--require-all", "--compare-typed",
+                                     dictionary=dictionary, row_group_size=row_group_size)
+                self.assertEqual(got, expected)
+        args = ("--checkpoints", "--compare-typed", "--require-all")
+        expected = run_cli(check.main, snapshot(self.tmp(), noise_rows=True), *args)
+        self.assertEqual(expected[0], 0, expected[2])
+        for dictionary, row_group_size in ((True, None), (False, 1), (True, 1)):
+            with self.subTest(checkpoint=True, dictionary=dictionary, row_group_size=row_group_size):
+                got = run_cli(check.main, snapshot(self.tmp(), noise_rows=True,
+                                                   dictionary=dictionary,
+                                                   row_group_size=row_group_size), *args)
+                self.assertEqual(got, expected)
+
+    def test_missing_field_columns_are_input_errors(self):
+        root = export(self.tmp(), launch())
+        path = root / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["group_path"]), path)
+        status, _, err = run_cli(check.main, root)
+        self.assertEqual(status, 2)
+        self.assertIn("missing Parquet columns", err)
+        root = snapshot(self.tmp())
+        path = root / "checkpoint_fields.parquet"
+        pq.write_table(read_parquet(path).drop(["field_name"]), path)
+        status, _, err = run_cli(check.main, root, "--checkpoints")
+        self.assertEqual(status, 2)
+        self.assertIn("missing Parquet columns", err)
 
     def test_checkpoint_proxy_uses_the_open_in_that_snapshot_and_excludes_the_origin(self):
         status, out, err = run_cli(check.main, snapshot(self.tmp()), "--checkpoints", "--compare-typed",

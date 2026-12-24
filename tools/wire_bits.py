@@ -503,6 +503,29 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
         yield ordinal + at, row
 
 
+def iter_text_matches(path, columns, **labels):
+    """Probe sparse row groups by label before reading the payload columns.
+
+    Each label is one string or an iterable of accepted strings. Yield the
+    physical ordinal and a row containing both payload and label columns.
+    Require the complete projection even when the file has no matching rows.
+    """
+    if not labels:
+        raise ValueError("expected at least one text filter")
+    predicates = [(name, pc.equal, value) if isinstance(value, str)
+                  else (name, pc.is_in, pa.array(list(value), type=pa.string()))
+                  for name, value in labels.items()]
+
+    def selected(batch):
+        matches = text_mask(batch, *predicates[0])
+        for predicate in predicates[1:]:
+            matches = pc.and_(matches, text_mask(batch, *predicate))
+        return matches
+
+    projection = list(dict.fromkeys([*columns, *labels]))
+    return iter_selected(path, projection, selected, probe_columns=list(labels), require_columns=True)
+
+
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
                   as_tuple=False, require_columns=False):
     """(physical row ordinal, row) for each row of a Parquet file where

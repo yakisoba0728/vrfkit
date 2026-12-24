@@ -403,6 +403,22 @@ class LeafDecoderTests(unittest.TestCase):
 
 
 class ParquetHelperTests(TempDirTestCase):
+    def test_sparse_labels_probe_without_renumbering_or_losing_projection(self):
+        path = self.tmp() / "rows.parquet"
+        table = pa.table({"label": pa.array(["skip", "skip", "x", None, "y", "x"]).dictionary_encode(),
+                          "event": ["open", "open", "open", "open", "open", "close"],
+                          "value": [0, 1, 2, 3, 4, 5], "other": [True] * 6})
+        pq.write_table(table, path, row_group_size=2)
+        matches = wire.iter_text_matches(path, ["value", "label"], event="open", label=("x", "y"))
+        self.assertEqual(list(matches), [
+            (2, {"value": 2, "label": "x", "event": "open"}),
+            (4, {"value": 4, "label": "y", "event": "open"})])
+        self.assertEqual(list(wire.iter_text_matches(path, [], label=[])), [])
+        with self.assertRaisesRegex(KeyError, "missing"):
+            list(wire.iter_text_matches(path, ["missing"], event="never"))
+        with self.assertRaisesRegex(ValueError, "text filter"):
+            list(wire.iter_text_matches(path, ["value"]))
+
     def export(self):
         root = self.tmp()
         pq.write_table(pa.table({"net_guid": pa.array([1, 2, 3], pa.uint32()),
