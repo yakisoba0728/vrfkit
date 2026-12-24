@@ -92,6 +92,11 @@ def write_actors(export):
 
 
 class SectionObservationTests(support.TempDirTestCase):
+    def respawn_fixture(self):
+        route, rows, manifest = fixture()
+        manifest["net_field_export_groups"][1]["fields"].append({"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
+        return route, rows, manifest, row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+
     def export(self, rows, manifest, checkpoint=()):
         export = self.tmp()
         (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -350,10 +355,7 @@ class SectionObservationTests(support.TempDirTestCase):
         self.assertEqual(result["section_state"]["error"], "children are not contiguous immediately before parent")
 
     def test_duplicate_ordinals_order_by_ordinal_not_payload(self):
-        route, rows, manifest = fixture()
-        manifest["net_field_export_groups"][1]["fields"].append(
-            {"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
-        token = row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+        route, rows, manifest, token = self.respawn_fixture()
         for label, extra in (
             ("child", [(1, token)]),
             ("payload", [(20, token), (20, {**token, "value_i64": 0})]),
@@ -384,10 +386,7 @@ class SectionObservationTests(support.TempDirTestCase):
                     self.assertIn("invalid_physical_row_order", result["ambiguity_reasons"])
 
     def test_extract_rejects_unsortable_ordinals_without_type_errors(self):
-        route, rows, manifest = fixture()
-        manifest["net_field_export_groups"][1]["fields"].append(
-            {"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
-        token = row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+        _, rows, manifest, token = self.respawn_fixture()
         export = self.export(rows, manifest)
         for label, changed in (
             ("duplicate", [*rows, (20, token), (20, {**token, "value_i64": 0})]),

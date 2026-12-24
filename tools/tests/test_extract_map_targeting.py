@@ -65,6 +65,15 @@ def flat(*parts):
     return out
 
 
+def write_recovery_tables(export, groups=(), slots=()):
+    pq.write_table(pa.table({"actor_net_guid": [ABILITY], "event": ["open"],
+                             "class_path": [SMOKE]}), export / "actors.parquet")
+    pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
+                             "outer_net_guid": [ABILITY]}), export / "net_guids.parquet")
+    pq.write_table(pa.table({"group_path": pa.array(groups, pa.string()),
+                             "declared_slots": pa.array(slots, pa.uint32())}), export / "checkpoint_export_groups.parquet")
+
+
 class TargetingFixture(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
@@ -217,12 +226,7 @@ class RecoveredClickTests(TargetingFixture):
             dict(path=p, fields=[dict(handle=h, name=n, compatible_checksum=c) for h, n, c in entries])
             for p, entries in declarations.items()]
         path.write_text(json.dumps(doc), encoding="utf-8")
-        pq.write_table(pa.table({"actor_net_guid": [ABILITY], "event": ["open"], "class_path": [SMOKE]}),
-                       self.export / "actors.parquet")
-        pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
-                                 "outer_net_guid": [ABILITY]}), self.export / "net_guids.parquet")
-        pq.write_table(pa.table({"group_path": [cache], "declared_slots": [12]}),
-                       self.export / "checkpoint_export_groups.parquet")
+        write_recovery_tables(self.export, [cache], [12])
         return click["raw_bits"]
 
     def test_opt_in_merges_confirmed_clicks_and_keeps_rejected_envelopes(self):
@@ -415,13 +419,7 @@ class CasterTests(TargetingFixture):
                 rows.insert(len(rows) if late else 0, owner(3000, 15, B["pawn"]))
                 export = self.write([*self.base_rows(), *rows])
                 # Recovery consults additional registries even without unresolved calls.
-                pq.write_table(pa.table({"actor_net_guid": [ABILITY], "class_path": [SMOKE],
-                                         "event": ["open"]}), export / "actors.parquet")
-                pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
-                                         "outer_net_guid": [ABILITY]}), export / "net_guids.parquet")
-                pq.write_table(pa.table({"group_path": pa.array([], pa.string()),
-                                         "declared_slots": pa.array([], pa.uint32())}),
-                               export / "checkpoint_export_groups.parquet")
+                write_recovery_tables(export)
                 plain = targeting.build(export)
                 recovered = targeting.build(export, recover_unresolved=True)
                 for key in ("clicks", "cursor_samples"):

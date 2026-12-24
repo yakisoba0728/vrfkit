@@ -179,6 +179,12 @@ def run(fields=MINIMAL_FIELD_ROWS, *, verbose=False, **tables) -> Converted:
     return Converted(summary, files, printed.getvalue())
 
 
+def drop_empty_column(export, table, column):
+    """Keep the table schema except for one required column, with no rows."""
+    path = export / f"{table}.parquet"
+    pq.write_table(read_parquet(path).slice(0, 0).drop([column]), path)
+
+
 class RequiredInputTests(unittest.TestCase):
     """`vrfkit export` writes every table and the manifest in one transaction;
     an export missing one is refused, naming it, before anything is written."""
@@ -199,15 +205,11 @@ class RequiredInputTests(unittest.TestCase):
                 with self.subTest(table=table, column=column), \
                         tempfile.TemporaryDirectory() as temp:
                     root = Path(temp)
-                    export = write_export(
-                        root / "export",
-                        fields=[] if table == "fields" else MINIMAL_FIELD_ROWS,
-                    )
-                    path = export / f"{table}.parquet"
-                    pq.write_table(read_parquet(path).drop([column]), path)
+                    export = write_export(root / "export")
+                    drop_empty_column(export, table, column)
                     with self.assertRaisesRegex((ValueError, KeyError), column):
                         bundle.convert(export, root / "bundle")
-                    self.assertFalse((root / "bundle").exists())
+                    self.assertEqual(list(root.iterdir()), [export])
 
 
 class MovementCollapseTests(unittest.TestCase):
@@ -572,20 +574,19 @@ class TransactionalConversionTests(TempDirTestCase):
 
     def test_empty_table_missing_a_required_column_preserves_existing_bundle(self):
         for table, column in (("fields", "value_str"), ("movement", "pos_x")):
-            with self.subTest(table=table), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
+            with self.subTest(table=table):
+                root = self.tmp()
                 export = write_export(root / "export", movement=[
                     {"time_ms": 1, "packet_id": 1, "char": 5, "pos_x": 1.0}])
                 output = root / "bundle"
                 bundle.convert(export, output)
                 before = self.snapshot(output)
                 self.assertTrue(before["events.ndjson"] and before["movement.ndjson"])
-                path = export / f"{table}.parquet"
-                pq.write_table(read_parquet(path).slice(0, 0).drop([column]), path)
+                drop_empty_column(export, table, column)
                 with self.assertRaisesRegex((ValueError, KeyError), column):
                     bundle.convert(export, output)
                 self.assertEqual(self.snapshot(output), before)
-                self.assertFalse(list(root.glob(".bundle.*")))
+                self.assertEqual(set(root.iterdir()), {export, output})
 
     def test_long_destination_can_be_staged_and_replaced(self):
         # Leave room for only one of the old staging / backup suffixes,
@@ -1798,22 +1799,20 @@ class MultiRowRpcGroupTests(unittest.TestCase):
         bracket = {"time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
                    "group_path": RPC_GROUP, "handle": 8}
         shot = {**bracket, "group_path": SHOT_RPC, "handle": 9, "channel_index": 1}
+
+        def shot_row(name, **values):
+            return {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation." + name, **values}
+
         rows = [
             {**bracket, "field_name": "Notify.Items[0].Id",
              "bit_count": 16, "value_i64": 700},
             {**bracket, "field_name": "Notify.Items",
              "bit_count": 16, "raw_bits": b"\x02\xbc"},
-            {**shot,
-             "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues",
-             "bit_count": 8, "raw_bits": b"\x00"},
-            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.EffectID",
-             "bit_count": 8, "value_i64": 0},
-            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.bLocalEffect",
-             "bit_count": 1, "value_bool": False},
-            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.248",
-             "bit_count": 0, "value_str": "(1,2,3)"},
-            {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation.249",
-             "bit_count": 0, "value_str": "rot(0,0,0)"},
+            shot_row("FloatValues", bit_count=8, raw_bits=b"\x00"),
+            shot_row("EffectID", bit_count=8, value_i64=0),
+            shot_row("bLocalEffect", bit_count=1, value_bool=False),
+            shot_row("248", bit_count=0, value_str="(1,2,3)"),
+            shot_row("249", bit_count=0, value_str="rot(0,0,0)"),
         ]
         manifest = {"net_field_export_groups": [{
             "path": "NetworkGameplayTagNodeIndex",

@@ -63,6 +63,12 @@ def manifest():
     return {"quality": quality}
 
 
+def assert_no_private_root(case, text, root):
+    rendered = text if isinstance(text, str) else json.dumps(text)
+    for form in {str(root), json.dumps(str(root))[1:-1]}:
+        case.assertNotIn(form, rendered)
+
+
 class ManifestTests(unittest.TestCase):
     def test_obsolete_movement_contract_is_refused_in_each_pass(self):
         for scope in ("main", "checkpoint"):
@@ -391,7 +397,7 @@ class AuditExecutionTests(TempDirTestCase):
                 result, _ = self.run_audit()
                 self.assertTrue(result["failures"])
                 self.assertIn(message, (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
-                self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
+                assert_no_private_root(self, result, self.root)
 
     def test_array_errors_survive_successful_processes(self):
         self.data["quality"]["sink"]["array_errors"] = 2
@@ -432,7 +438,7 @@ class AuditExecutionTests(TempDirTestCase):
         error = subprocess.TimeoutExpired([str(self.replay)], 1)
         result, _ = self.run_audit(error=error)
         self.assertTrue(result["failures"])
-        self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
+        assert_no_private_root(self, result, self.root)
         self.assertIn(repr(str(self.replay)), (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
     def test_an_unexpected_exception_is_this_replays_failure_not_the_audits(self):
@@ -441,7 +447,7 @@ class AuditExecutionTests(TempDirTestCase):
         before --output is written."""
         result, _ = self.run_audit(error=RuntimeError("secret " + str(self.replay)))
         self.assertEqual(result["failures"], ["RuntimeError: see private error.txt"])
-        self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
+        assert_no_private_root(self, result, self.root)
         self.assertIn(str(self.replay),
                       (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
@@ -451,7 +457,7 @@ class AuditExecutionTests(TempDirTestCase):
         result = audit.audit_one((digest, missing), Path("vrfkit.exe"), self.work, [])
         self.assertEqual(result["failures"], ["FileNotFoundError: see private error.txt"])
         self.assertIsNone(result["bytes"])
-        self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
+        assert_no_private_root(self, result, self.root)
         self.assertIn(str(missing),
                       (self.work / digest / "error.txt").read_text(encoding="utf-8"))
         self.assertEqual(result, json.loads(
@@ -463,7 +469,7 @@ class AuditExecutionTests(TempDirTestCase):
         digest = "cd" * 32
         result = audit.audit_one((digest, self.replay), Path("vrfkit.exe"), work, [])
         self.assertTrue(result["failures"])
-        self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
+        assert_no_private_root(self, result, self.root)
 
     def test_preexisting_digest_directory_is_never_written(self):
         directory = self.work / self.digest
@@ -481,7 +487,7 @@ class AuditExecutionTests(TempDirTestCase):
               patch.object(audit, "atomic_write_text", side_effect=error)):
             result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [])
         self.assertIn("OSError: see private error.txt", result["failures"])
-        self.assertNotIn(json.dumps(str(self.root))[1:-1], json.dumps(result))
+        assert_no_private_root(self, result, self.root)
         self.assertIn(str(error), (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
     def test_an_interrupt_still_stops_the_audit(self):
@@ -627,7 +633,7 @@ class AuditCommandTests(TempDirTestCase):
               redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as raised):
             audit.main(self.args)
         self.assertEqual(raised.exception.code, 2)
-        self.assertNotIn(str(self.root), errors.getvalue())
+        assert_no_private_root(self, errors.getvalue(), self.root)
         self.assertFalse(self.output.exists())
 
     def test_failure_order_is_independent_of_worker_completion(self):
@@ -659,7 +665,7 @@ class AuditCommandTests(TempDirTestCase):
             self.run_command(remove_exe=True)
         self.assertEqual(raised.exception.code, 2)
         self.assertFalse(self.exe.exists())
-        self.assertNotIn(str(self.root), errors.getvalue())
+        assert_no_private_root(self, errors.getvalue(), self.root)
         self.assertFalse(self.output.exists())
 
     def test_existing_output_is_never_overwritten(self):
@@ -797,7 +803,7 @@ class AuditCommandTests(TempDirTestCase):
             audit.main(self.args)
         self.assertEqual(raised.exception.code, 2)
         self.assertNotIn("Traceback", errors.getvalue())
-        self.assertNotIn(str(self.root), errors.getvalue())
+        assert_no_private_root(self, errors.getvalue(), self.root)
         self.assertFalse((self.root / "work").exists())
         self.assertFalse(self.output.exists())
 
@@ -829,4 +835,4 @@ class AuditCommandTests(TempDirTestCase):
                 self.assertFalse(work.exists())
                 self.assertFalse(output.exists())
                 self.assertNotIn("Traceback", errors.getvalue())
-                self.assertNotIn(str(self.root), errors.getvalue())
+                assert_no_private_root(self, errors.getvalue(), self.root)

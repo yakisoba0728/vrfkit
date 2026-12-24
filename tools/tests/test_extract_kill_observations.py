@@ -123,93 +123,87 @@ class BuildScopeTests(unittest.TestCase):
                     self.assertIn(f"  {table}.{key}: ", printed)
 
 
-class HashingAndDeclarationTests(unittest.TestCase):
+class HashingAndDeclarationTests(TempDirTestCase):
     BUILD = "++Ares-Core+release-13.11"
+    GROUP = {"checkpoint_index": 0, "ordinal": 3, "path_name_index": 7, "group_path": tool.GROUP}
+    FIELD = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
+             "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
 
     def test_supplied_hashes_replace_the_internal_bracket(self):
-        with tempfile.TemporaryDirectory() as t:
-            export = build_export(Path(t) / "export", self.BUILD)
-            alone = tool.extract(export)
-            names = alone["provenance"]["input_sha256"]
-            manifest = alone["provenance"]["manifest_sha256"]
-            with mock.patch.object(tool, "sha", wraps=tool.sha) as sha:
-                given = tool.extract(export, hashes=(dict(names), manifest))
-            hashed = {c.args[0].name for c in sha.call_args_list}
-            self.assertEqual(given, alone)
-            # Only the two source files recorded as provenance are hashed.
-            self.assertEqual(hashed, {Path(tool.__file__).name, "wire_bits.py"})
-            self.assertEqual(len(sha.call_args_list), 2)
+        export = build_export(self.tmp() / "export", self.BUILD)
+        alone = tool.extract(export)
+        names = alone["provenance"]["input_sha256"]
+        manifest = alone["provenance"]["manifest_sha256"]
+        with mock.patch.object(tool, "sha", wraps=tool.sha) as sha:
+            given = tool.extract(export, hashes=(dict(names), manifest))
+        hashed = {c.args[0].name for c in sha.call_args_list}
+        self.assertEqual(given, alone)
+        # Only the two source files recorded as provenance are hashed.
+        self.assertEqual(hashed, {Path(tool.__file__).name, "wire_bits.py"})
+        self.assertEqual(len(sha.call_args_list), 2)
 
     def test_declaration_prefilter_matches_the_unfiltered_scan(self):
-        with tempfile.TemporaryDirectory() as t:
-            export = build_export(Path(t) / "export", self.BUILD)
-            groups = [{"checkpoint_index": 0, "ordinal": 3, "group_path": tool.GROUP},
-                      {"checkpoint_index": 0, "ordinal": 4, "group_path": "Other"},
-                      {"checkpoint_index": 1, "ordinal": 3, "group_path": "Other"}]
-            pq.write_table(pa.Table.from_pylist(groups, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"]),
-                           export / "checkpoint_export_groups.parquet")
+        export = build_export(self.tmp() / "export", self.BUILD)
+        groups = [{"checkpoint_index": 0, "ordinal": 3, "group_path": tool.GROUP},
+                  {"checkpoint_index": 0, "ordinal": 4, "group_path": "Other"},
+                  {"checkpoint_index": 1, "ordinal": 3, "group_path": "Other"}]
+        pq.write_table(pa.Table.from_pylist(groups, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"]),
+                       export / "checkpoint_export_groups.parquet")
 
-            def field(checkpoint, ordinal, handle, name):
-                return {"checkpoint_index": checkpoint, "group_ordinal": ordinal, "handle": handle,
-                        "rendered_name": name, "compatible_checksum": 7}
+        def field(checkpoint, ordinal, handle, name):
+            return {"checkpoint_index": checkpoint, "group_ordinal": ordinal, "handle": handle,
+                    "rendered_name": name, "compatible_checksum": 7}
 
-            fields = [field(0, 3, 1, "a"),
-                      field(0, 4, 1, "foreign group, same handle"),
-                      field(1, 3, 1, "other checkpoint, same ordinal"),
-                      field(0, 3, 2, "b")]
-            pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
-                           export / "checkpoint_export_fields.parquet")
-            _, declared = tool.declarations(export)
-            self.assertEqual(declared[0], {1: ("a", 7), 2: ("b", 7)})
-            self.assertEqual(set(declared), {0, None})
-            # A duplicate handle inside the declaration group is still refused.
-            fields.append(field(0, 3, 1, "again"))
-            pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
-                           export / "checkpoint_export_fields.parquet")
-            with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
-                tool.declarations(export)
+        fields = [field(0, 3, 1, "a"),
+                  field(0, 4, 1, "foreign group, same handle"),
+                  field(1, 3, 1, "other checkpoint, same ordinal"),
+                  field(0, 3, 2, "b")]
+        pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
+                       export / "checkpoint_export_fields.parquet")
+        _, declared = tool.declarations(export)
+        self.assertEqual(declared[0], {1: ("a", 7), 2: ("b", 7)})
+        self.assertEqual(set(declared), {0, None})
+        # A duplicate handle inside the declaration group is still refused.
+        fields.append(field(0, 3, 1, "again"))
+        pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
+                       export / "checkpoint_export_fields.parquet")
+        with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
+            tool.declarations(export)
 
     def test_checkpoint_declaration_defects_are_refused(self):
-        group = {"checkpoint_index": 0, "ordinal": 3, "path_name_index": 7, "group_path": tool.GROUP}
-        field = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
-                 "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
         cases = [
-            ("duplicate key under another path", [group, dict(group, group_path="Other")], [],
+            ("duplicate key under another path", [self.GROUP, dict(self.GROUP, group_path="Other")], [],
              "conflicting checkpoint declaration groups"),
-            ("mismatched path_name_index", [group], [dict(field, path_name_index=8)],
+            ("mismatched path_name_index", [self.GROUP], [dict(self.FIELD, path_name_index=8)],
              "conflicting checkpoint declaration groups"),
-            ("null group_path", [dict(group, group_path=None)], [], "null group_path"),
-            ("null handle", [group], [dict(field, handle=None)], "null handle"),
-            ("null checksum", [group], [dict(field, compatible_checksum=None)], "null compatible_checksum"),
+            ("null group_path", [dict(self.GROUP, group_path=None)], [], "null group_path"),
+            ("null handle", [self.GROUP], [dict(self.FIELD, handle=None)], "null handle"),
+            ("null checksum", [self.GROUP], [dict(self.FIELD, compatible_checksum=None)], "null compatible_checksum"),
         ]
         for label, groups, fields, reason in cases:
-            with self.subTest(label), tempfile.TemporaryDirectory() as t:
-                export = build_export(Path(t) / "export", self.BUILD)
+            with self.subTest(label):
+                export = build_export(self.tmp() / "export", self.BUILD)
                 write_checkpoint_declarations(export, groups, fields)
                 with self.assertRaisesRegex(tool.InputError, reason):
                     tool.declarations(export)
-        with self.subTest("empty fields missing a required column"), tempfile.TemporaryDirectory() as t:
-            export = build_export(Path(t) / "export", self.BUILD)
-            write_checkpoint_declarations(export, [group], [])
+        with self.subTest("empty fields missing a required column"):
+            export = build_export(self.tmp() / "export", self.BUILD)
+            write_checkpoint_declarations(export, [self.GROUP], [])
             path = export / "checkpoint_export_fields.parquet"
             pq.write_table(read_parquet(path).drop(["handle"]), path)
             with self.assertRaisesRegex(tool.InputError, r"missing checkpoint declaration columns: \['handle'\]"):
                 tool.declarations(export)
 
     def test_checkpoint_declaration_positive_control(self):
-        group = {"checkpoint_index": 0, "ordinal": 3, "path_name_index": 7, "group_path": tool.GROUP}
-        field = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
-                 "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
-        with tempfile.TemporaryDirectory() as t:
-            export = build_export(Path(t) / "export", self.BUILD)
-            write_checkpoint_declarations(
-                export,
-                [group, dict(group, ordinal=4, path_name_index=8, group_path="Other")],
-                [field, dict(field, group_ordinal=4, path_name_index=8, handle=1)],
-            )
-            _, declared = tool.declarations(export)
-            self.assertEqual(declared[0], {15: ("bDidKillTriggerFinisher", tool.DECL[15][1])})
-            self.assertEqual(set(declared), {0, None})
+        export = build_export(self.tmp() / "export", self.BUILD)
+        write_checkpoint_declarations(
+            export,
+            [self.GROUP, dict(self.GROUP, ordinal=4, path_name_index=8, group_path="Other")],
+            [self.FIELD, dict(self.FIELD, group_ordinal=4, path_name_index=8, handle=1)],
+        )
+        _, declared = tool.declarations(export)
+        self.assertEqual(declared[0], {15: ("bDidKillTriggerFinisher", tool.DECL[15][1])})
+        self.assertEqual(set(declared), {0, None})
 
 
 class ExtractionTests(TempDirTestCase):
