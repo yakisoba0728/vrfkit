@@ -392,7 +392,7 @@ impl ExportSink<'_> {
             // No child rows need these bits. A typed overlay takes priority
             // over the effect pass, so keep that case on the full path.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
-            if !self.retain_fields_and_movement
+            if !self.retain_rows
                 && !route.has_children()
                 && (route.effect.is_none() || !resolution.is_typed())
             {
@@ -1064,7 +1064,7 @@ mod tests {
         let (raw, width) = payload.finish();
         let stats = {
             let mut sink = rig.sink();
-            sink.retain_fields_and_movement = retain;
+            sink.retain_rows = retain;
             sink.enable_measured_array_routes(branch);
             sink.set_current_group_path(Arc::from(
                 "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache",

@@ -685,7 +685,7 @@ pub struct ExportSink<'a> {
     records: &'a mut RecordBuffers,
     /// Only the validation and diagnostic main passes turn this off.
     /// Both still run every decoder, including overlay error reporting.
-    pub(crate) retain_fields_and_movement: bool,
+    pub(crate) retain_rows: bool,
     /// The pass's running totals, lent for the sink's lifetime: counted in
     /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
     pub stats: &'a mut ExportStats,
@@ -743,7 +743,7 @@ impl<'a> ExportSink<'a> {
             packet_id: 0,
             records,
             stats,
-            retain_fields_and_movement: true,
+            retain_rows: true,
             measured_array_routes: MeasuredArrayRoutes::NONE,
             nested_array_layout: NestedArrayLayout::Legacy,
             checkpoint_block_scope: None,
@@ -815,7 +815,7 @@ impl<'a> ExportSink<'a> {
     /// counts plain fields directly in [`ExportStats::check_plain_field`].
     fn push_field(&mut self, row: FieldValues) {
         self.stats.fields_emitted += 1;
-        if !self.retain_fields_and_movement {
+        if !self.retain_rows {
             return;
         }
         self.records.fields.push(FieldRecord {

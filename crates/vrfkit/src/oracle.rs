@@ -129,7 +129,7 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
         Ok(())
     })?;
 
-    pass.finish();
+    pass.reader.finish();
     let stats = pass.reader.stats();
     let elapsed = start.elapsed();
 

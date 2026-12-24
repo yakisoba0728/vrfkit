@@ -201,7 +201,7 @@ impl<'a> Pass<'a> {
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-        retain_fields_and_movement: bool,
+        retain_rows: bool,
         mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let array_routes = self.array_routes;
@@ -234,7 +234,7 @@ impl<'a> Pass<'a> {
             // Lent, not folded: the totals are counted in place.
             let mut packet = ExportSink::new(cache, channels, buffers, stats);
             packet.set_array_routes(array_routes);
-            packet.retain_fields_and_movement = retain_fields_and_movement;
+            packet.retain_rows = retain_rows;
             if let Some((checkpoint, fields, blocks)) = block_scope {
                 packet.enable_checkpoint_block_context(checkpoint.clone(), *fields, *blocks);
             }

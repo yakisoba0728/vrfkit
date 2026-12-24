@@ -92,8 +92,8 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         Ok(())
     })?;
 
-    main.finish();
-    let net_main = main.reader.stats().clone();
+    main.reader.finish();
+    let net_main = main.reader.into_stats();
     let main_failures = main.channels.take_failure_aggregate();
     let mut json = String::with_capacity(1 << 16);
     json.push_str("{\n  \"schema_version\": 4,\n  \"tool\": \"vrfkit diag\",\n  \"file\": ");

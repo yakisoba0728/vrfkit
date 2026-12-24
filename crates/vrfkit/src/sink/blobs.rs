@@ -1018,13 +1018,9 @@ impl ExportSink<'_> {
             let columns = {
                 let errors = &mut self.stats.array_leaf_decode_errors;
                 match leaf {
-                    Some(leaf) => decode_leaf(
-                        leaf,
-                        &f.raw_bits,
-                        f.bit_count,
-                        errors,
-                        self.retain_fields_and_movement,
-                    ),
+                    Some(leaf) => {
+                        decode_leaf(leaf, &f.raw_bits, f.bit_count, errors, self.retain_rows)
+                    }
                     // CombatReport-only: handle 3 is Int32 there and an FString in
                     // AbilityCastsThisRound.
                     None if kind == ArrayKind::Rounds => {

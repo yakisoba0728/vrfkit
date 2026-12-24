@@ -146,7 +146,7 @@ impl FieldSink for ExportSink<'_> {
             overlay,
         } = self.resolve_field_info(handle);
         // A plain property has no other consumer, including player tracking.
-        if !self.retain_fields_and_movement && route == FieldRoute::PLAIN {
+        if !self.retain_rows && route == FieldRoute::PLAIN {
             self.stats.check_plain_field(
                 overlay,
                 &self.current_group_path,
@@ -223,7 +223,7 @@ impl FieldSink for ExportSink<'_> {
                     field_name,
                     bit_count,
                     raw_bits: self
-                        .retain_fields_and_movement
+                        .retain_rows
                         .then(|| copy_raw_bits(reader, bit_count))
                         .flatten(),
                     ..FieldValues::default()
@@ -279,7 +279,7 @@ impl ExportSink<'_> {
         let time_ms = self.time_ms;
         let packet_id = self.packet_id;
         let movement = &mut self.records.movement;
-        let result = if !self.retain_fields_and_movement {
+        let result = if !self.retain_rows {
             vrf_movement::decode_movement_rpc(&mut rpc_reader, |_| {})
         } else if self.records.movement_capture != MovementCapture::Rows {
             // A negative wire packet ID has no u32 identity: the source is
@@ -454,6 +454,10 @@ fn cnc_body<'p>(payload: &'p [u8], bit_count: u32, rpc: &CncRpc) -> Option<BitRe
 
 impl ReplicationSink for ExportSink<'_> {
     fn on_rejected_partial(&mut self, p: RejectedPartialFragment<'_>) {
+        // The replication reader has already counted this rejection.
+        if !self.retain_rows {
+            return;
+        }
         let reason = match p.reason {
             PartialPayloadReason::MissingInitial => "missing_initial",
             PartialPayloadReason::OverlappingInitial => "overlapping_initial",
@@ -512,6 +516,9 @@ impl ReplicationSink for ExportSink<'_> {
                 state.archetype_net_guid,
             );
         }
+        if !self.retain_rows {
+            return;
+        }
 
         // A static actor has no archetype, so its class and archetype paths
         // stay null: its GUID path is the level's instance name
@@ -547,26 +554,22 @@ impl ReplicationSink for ExportSink<'_> {
     fn on_actor_close(&mut self, channel_index: u32, actor_net_guid: NetworkGuid, dormant: bool) {
         self.stats.actor_closes += 1;
 
-        // As in `on_actor_open`, a static actor gets no class_path, so its open
-        // and close rows agree.
-        let archetype = channel_archetype(self.channel_state, channel_index, actor_net_guid);
-        let (class_path, archetype_path) = self.actor_paths(archetype);
-
-        // `ChannelCloseReason::Dormancy` (vrf-net's `b_dormant`) stops
-        // replication of a live actor; every other reason is the actor going
-        // away. Both emit a row; only the label differs.
-        let event = if dormant { "dormant" } else { "close" };
-
-        self.records.actors.push(ActorRecord {
-            time_ms: self.time_ms,
-            packet_id: self.packet_id,
-            channel_index,
-            actor_net_guid: actor_net_guid.0,
-            event,
-            class_path,
-            archetype_path,
-            ..ActorRecord::default()
-        });
+        if self.retain_rows {
+            // As on open, a static actor gets no class path.
+            let archetype = channel_archetype(self.channel_state, channel_index, actor_net_guid);
+            let (class_path, archetype_path) = self.actor_paths(archetype);
+            self.records.actors.push(ActorRecord {
+                time_ms: self.time_ms,
+                packet_id: self.packet_id,
+                channel_index,
+                actor_net_guid: actor_net_guid.0,
+                event: if dormant { "dormant" } else { "close" },
+                class_path,
+                archetype_path,
+                ..ActorRecord::default()
+            });
+        }
+        // A dormant actor can resume replication with the same archetype.
         if !dormant {
             retire_channel_archetype(self.channel_state, channel_index);
         }
@@ -787,8 +790,9 @@ mod tests {
         payload: &[u8],
     ) -> PartialRecord {
         let mut rig = Rig::default();
-        {
+        for retain in [false, true] {
             let mut sink = rig.sink();
+            sink.retain_rows = retain;
             let header = vrf_net::bunch::RawBunchHeader {
                 packet_id: 41,
                 ch_index: 7,
@@ -808,8 +812,8 @@ mod tests {
                 payload,
                 rejection_packet_id: Some(44),
             });
+            assert_eq!(sink.records.partials.len(), usize::from(retain));
         }
-        assert_eq!(rig.records.partials.len(), 1);
         rig.records.partials.remove(0)
     }
 
@@ -1415,7 +1419,7 @@ mod tests {
             ));
         }
         let mut sink = rig.sink();
-        sink.retain_fields_and_movement = false;
+        sink.retain_rows = false;
         sink.current_actor_guid = 50;
         sink.set_current_group_path(Arc::from(BOMB_PLAYER_STATE));
         sink.on_field(0, 8, BitReader::new(&[84]));
@@ -1583,7 +1587,7 @@ mod tests {
         for retain in [true, false] {
             let mut rig = movement_test_rig();
             let mut sink = rig.sink();
-            sink.retain_fields_and_movement = retain;
+            sink.retain_rows = retain;
             sink.set_current_group_path(Arc::from("/Script/Test.Movement_ClassNetCache"));
             for (count, fail) in [(2, false), (3, true)] {
                 let bits = movement_rpc_fixture(count, fail);
@@ -2489,23 +2493,25 @@ mod tests {
 
     #[test]
     fn destroyed_channel_archetypes_are_retired_but_dormant_ones_survive() {
-        let mut rig = Rig::default();
-        let mut sink = rig.sink();
-
-        sink.on_actor_open(&channel_open(3, 42, 8));
-        sink.on_actor_open(&channel_open(4, 43, 9));
-        sink.on_actor_close(3, NetworkGuid(42), false);
-        sink.on_actor_close(4, NetworkGuid(43), true);
-
-        assert!(
-            channel_archetype(sink.channel_state, 3, NetworkGuid(42)).is_none(),
-            "destroyed channels must not accumulate sink-side archetypes"
-        );
-        assert_eq!(
-            channel_archetype(sink.channel_state, 4, NetworkGuid(43)),
-            Some(NetworkGuid(9)),
-            "dormancy preserves the class needed when the same actor wakes"
-        );
+        for retain in [true, false] {
+            let mut rig = Rig::default();
+            let mut sink = rig.sink();
+            sink.retain_rows = retain;
+            sink.on_actor_open(&channel_open(3, 42, 8));
+            sink.on_actor_open(&channel_open(4, 43, 9));
+            sink.on_actor_close(3, NetworkGuid(42), false);
+            sink.on_actor_close(4, NetworkGuid(43), true);
+            assert_eq!((sink.stats.actor_opens, sink.stats.actor_closes), (2, 2));
+            assert_eq!(sink.records.actors.len(), if retain { 4 } else { 0 });
+            assert_eq!(
+                channel_archetype(sink.channel_state, 3, NetworkGuid(42)),
+                None
+            );
+            assert_eq!(
+                channel_archetype(sink.channel_state, 4, NetworkGuid(43)),
+                Some(NetworkGuid(9))
+            );
+        }
     }
 
     /// `Subject` and `SpawnedCharacter` are captured on the bomb PlayerState and
