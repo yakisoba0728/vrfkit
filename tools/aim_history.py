@@ -6,6 +6,7 @@ target and its actor. The one-byte registration can be used again later.
 from __future__ import annotations
 
 from collections import Counter
+from itertools import groupby
 
 from aim_targets import COORDS, TARGET_NAMES
 from effect_links import witness
@@ -86,6 +87,62 @@ def allocations(main, actors):
                "arrival_mod_256": arrival % 256}
         last = code
         occupied[code] = row
+
+
+def _free_ids(start, rows, used, actors):
+    # A close inside this group cannot justify freeing a slot for the group.
+    first = min(rows, key=lambda row: row["packet_id"])
+    free, skipped = [], []
+    for offset in range(255):
+        code = (start + offset) % 255
+        prior = (_retirement(row, first, actors) for row in used.get(code, ()))
+        live = [r for r in prior if not r["closed_before"]]
+        if live:
+            skipped.extend(live)
+        else:
+            free.append(code)
+            if len(free) == len(rows):
+                break
+    return free, skipped
+
+
+def allocation_ticks(main, actors):
+    """Compare all registrations at one millisecond without assuming their order.
+
+    Predict the entire batch before using any of its transmitted IDs. A
+    matching permutation fixes the next start, but it cannot establish the
+    order of individual actors. After a conflicting batch only a singleton
+    supplies an unambiguous new anchor.
+    """
+    if any(x["status"] != "decoded" for x in main):
+        return
+    used, start = {}, 0
+    ordered = sorted(main, key=lambda row: (row["time_ms"], row["actor_net_guid"]))
+    for time_ms, group in groupby(ordered, key=lambda row: row["time_ms"]):
+        rows = list(group)
+        ids = [r["registration"]["target_id"] for r in rows]
+        predicted = skipped = agrees = order = simple = missing = unexpected = None
+        if start is not None:
+            predicted, skipped = _free_ids(start, rows, used, actors)
+            actual, expected = Counter(ids), Counter(predicted)
+            agrees = actual == expected
+            order = ids == predicted
+            simple = actual == Counter((start + i) % 255 for i in range(min(255, len(rows))))
+            missing = sorted((expected - actual).elements())
+            unexpected = sorted((actual - expected).elements())
+        yield {"time_ms": time_ms, "first_packet_id": min(r["packet_id"] for r in rows),
+               "first_row_ordinals": [r["first_row_ordinal"] for r in rows], "target_ids": ids,
+               "start": start, "predicted": predicted, "skipped": skipped, "agrees": agrees,
+               "order_agrees": order, "without_skips_agrees": simple,
+               "missing": missing, "unexpected": unexpected}
+        for code, row in zip(ids, rows, strict=True):
+            used.setdefault(code, []).append(row)
+        if len(ids) == 1:
+            start = (ids[0] + 1) % 255
+        elif agrees:
+            start = (predicted[-1] + 1) % 255
+        else:
+            start = None
 
 
 class Snapshots:

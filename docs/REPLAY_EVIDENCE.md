@@ -150,13 +150,33 @@ point attachments. The expanded attachment child, when present, must
 repeat the original array member exactly. All 188,386 checkpoint records
 agreed with the main actor, component, attachment, target ID and lifetime.
 
-Order registrations by open time and actor NetGUID. After the previous
-transmitted ID, try the next byte in 0 through 254, skipping values whose
-prior actor has no strictly earlier close packet. This predicted 147,720
-registrations. Without skips it predicted 147,655. Arrival order modulo
-256 predicted 145,488. All 1,782 observed reuses followed a close. The
-35 prediction disagreements remain visible in `allocations.ndjson`.
-Always use the transmitted byte.
+The ID is a byte from 0 through 254. Compare two ways to predict it.
+
+* `allocations.ndjson` orders registrations by open time and actor NetGUID.
+  Starting after the previous transmitted ID, skip any value whose prior
+  actor has no strictly earlier close packet. This predicted 147,720
+  registrations. Without skips it predicted 147,655. Arrival order modulo
+  256 predicted 145,488. All 1,782 observed reuses followed a close.
+* `ticks.ndjson` groups by open millisecond. Predict all available IDs
+  before examining this group's transmitted values. Only closes before
+  the first packet of the group can free a value. Compare the two lists
+  with multiplicity, ignoring order. If a group matches, advance from
+  the end of the predicted list. A singleton always supplies an observed
+  starting point for the next group. After an unmatched multi-actor group,
+  leave predictions null until another singleton.
+
+The second comparison matched **128,473 of 128,474 groups**, covering
+147,754 registrations. Omitting the occupancy check matched 128,416
+groups. All 10,658 multi-actor groups matched, including 14 with a
+different ordering. These permutations account for 28 misses in actor
+order and six more at the next registration. They cannot establish which
+actor was first within the millisecond. Use the transmitted assignment
+for each actor.
+
+The remaining group was a single new character body on 13.11. The same
+player state had an earlier body that had closed. The observed byte was
+one above the prediction. There was no registration for the missing ID.
+The report retains both values and creates no extra actor.
 
 The same caution applies to effect handles. `extract_effect_states.py`
 observed 32,096,588 commands including 6,151,214 repeated stops. In

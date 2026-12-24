@@ -35,8 +35,9 @@ and observer identities and reports counts only.
   references distinct. An effect can stay open after the last observation.
 - Find independent evidence for the `StopEffectType` labels. All 4,509,232
   transmitted values are the two-bit value 1. Keep omitted arguments
-  separate. Investigate the 35 [target registrations](REPLAY_EVIDENCE.md)
-  that disagree with circular allocation.
+  separate. Investigate the one [target registration group](REPLAY_EVIDENCE.md#follow-a-reusable-id)
+  that disagrees with circular allocation on 13.11. Reordering equal-time
+  registrations accounts for the other 34 individual misses.
 - Check each new build against the [preserved window inventory](RECOVERED_RPCS.md).
   The measured routes account for the 5,872,420 main markers and 1,682
   checkpoint tails. Verify the declaration, component and body in each

@@ -139,6 +139,18 @@ class ToolTests(TempDirTestCase):
         allocation = load(out, "allocations")
         self.assertEqual([r["target_id"] for r in allocation], [0, 1])
 
+    def test_same_time_permutation_and_missing_id_are_separate(self):
+        pairs = fields(BODY, 1) + fields(code=0)
+        out, c = self.run_tool(fixture(self.tmp(), [r for _, r in pairs]))
+        self.assertEqual((c["ticks"], c["multi_ticks"], c["matching_ticks"], c["permuted_ticks"]), (1, 1, 1, 1))
+        self.assertEqual((c["matching_tick_registrations"], c["unresolved_ticks"], c["different_ticks"]), (2, 0, 0))
+        tick, = load(out, "ticks")
+        self.assertEqual((tick["first_row_ordinals"], tick["target_ids"], tick["predicted"]),
+                         ([2, 5], [1, 0], [0, 1]))
+        out, c = self.run_tool(fixture(self.tmp(), [r for _, r in fields(BODY, 3) + fields(code=0)]))
+        self.assertEqual((c["matching_ticks"], c["different_ticks"], c["permuted_ticks"]), (0, 1, 0))
+        self.assertEqual(load(out, "ticks")[0]["missing"], [1])
+
     def test_unexpected_order_or_values_do_not_change_the_wire(self):
         v = rows()
         v[-1]["raw_bits"] = b"\6"

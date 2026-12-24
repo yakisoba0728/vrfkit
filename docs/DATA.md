@@ -350,10 +350,11 @@ a measured wire shape.
   the attacking and defending roles change.
 * `AimTooling*.TargetID` (checksum 2097128563) is a registration byte.
   `extract_aim_targets.py` preserves it and tests reuse in a circular
-  range from 0 through 254. Compare registrations in opening time and
-  actor NetGUID order. Skip an occupied value until its prior actor has
-  a strictly earlier close packet. Keep the transmitted ID even when the
-  prediction differs. Checkpoints have their own attachment records.
+  range from 0 through 254. [Compare a whole millisecond](REPLAY_EVIDENCE.md#follow-a-reusable-id)
+  before inferring an allocation order from actor NetGUIDs. Skip an
+  occupied value until its prior actor has a strictly earlier close
+  packet. Keep the transmitted ID even when the prediction differs.
+  Checkpoints have their own attachment records.
 * `AresInventory.SlotModifiers` has [three layouts](INPUT_EVENTS.md#slot-modifiers-across-three-layouts).
   The early form points to components. The two inline forms carry
   `TargetSlot` and `AddedCompatibility` bytes at different handles.

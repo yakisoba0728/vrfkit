@@ -16,7 +16,7 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from aim_history import Snapshots, allocations, records
+from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
 from atomic_io import sha256_file as sha, staged_output, strict_json_loads
 from effect_links import write_line
@@ -29,13 +29,15 @@ from wire_bits import iter_selected, load_net_guids, read_parquet, text
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
                "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
-OUTPUTS = ("registrations", "snapshots", "allocations")
+OUTPUTS = ("registrations", "snapshots", "allocations", "ticks")
 SOURCES = ("extract_aim_targets.py", "aim_history.py", "aim_targets.py", "atomic_io.py", "effect_links.py",
            "extract_section_observations.py", "inventory_slots.py", "movement_evidence.py",
            "replication_schema.py", "wire_bits.py")
 COUNTS = (*OUTPUTS, "main_rows", "checkpoint_rows", "rejected", "missing", "skeletal", "points",
           "matches", "reordered", "reuses", "closed_before_reuse", "skipped", "without_skips_match",
-          "arrival_mod_256_match", "linked_snapshots", "matching_snapshots")
+          "arrival_mod_256_match", "linked_snapshots", "matching_snapshots", "multi_ticks",
+          "matching_ticks", "permuted_ticks", "matching_tick_registrations", "different_ticks",
+          "unresolved_ticks", "without_skips_ticks")
 PROBE = ("group_path", "field_name", "compatible_checksum")
 
 
@@ -117,6 +119,17 @@ def write(export, stage, with_checkpoints):
                 counts["reuses"] += 1
                 counts["closed_before_reuse"] += prior["closed_before"]
             emit("allocations", row)
+        for tick in allocation_ticks(main, actors):
+            size = len(tick["target_ids"])
+            counts["multi_ticks"] += size > 1
+            counts["without_skips_ticks"] += tick["without_skips_agrees"] is True
+            if tick["agrees"]:
+                counts["matching_ticks"] += 1
+                counts["matching_tick_registrations"] += size
+                counts["permuted_ticks"] += not tick["order_agrees"]
+            else:
+                counts["unresolved_ticks" if tick["agrees"] is None else "different_ticks"] += 1
+            emit("ticks", tick)
         if with_checkpoints:
             join = Snapshots(main, actors)
             for row in _saved(export, manifest):

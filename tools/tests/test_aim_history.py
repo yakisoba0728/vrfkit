@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 
 import support
+import aim_history
 from aim_history import Snapshots, allocations, records
 from aim_targets import Decoder, grouped
 from movement_evidence import Actors
@@ -31,6 +32,57 @@ def close(i, tm, pk, ch=None):
 
 
 class TargetHistoryTests(unittest.TestCase):
+    def test_simultaneous_ids_are_a_set_even_when_actor_order_differs(self):
+        a, b, c = sample(0, 1), sample(1, 0), sample(2)
+        b.update(time_ms=0)
+        ticks = list(aim_history.allocation_ticks([b, c, a], Actors([])))
+        first, second = ticks
+        self.assertEqual((first["time_ms"], first["first_packet_id"], first["start"]), (0, 0, 0))
+        self.assertEqual(first["first_row_ordinals"], [11, 14])
+        self.assertEqual(first["target_ids"], [1, 0])
+        self.assertEqual(first["predicted"], [0, 1])
+        self.assertTrue(first["agrees"])
+        self.assertFalse(first["order_agrees"])
+        self.assertTrue(first["without_skips_agrees"])
+        self.assertEqual((second["start"], second["predicted"], second["agrees"]), (2, [2], True))
+        self.assertEqual(second["first_row_ordinals"], [17])
+
+    def test_unresolved_batch_needs_an_observed_singleton_to_resume(self):
+        rows = [sample(0, 2), dict(sample(1, 2), time_ms=0), sample(2, 4), sample(3, 5), sample(4, 9),
+                sample(5, 10)]
+        a, b, c, d, e = aim_history.allocation_ticks(rows, Actors([]))
+        self.assertEqual((a["target_ids"], a["predicted"], a["agrees"]), ([2, 2], [0, 1], False))
+        self.assertEqual((a["missing"], a["unexpected"]), ([0, 1], [2, 2]))
+        for name in ("agrees", "predicted", "start", "without_skips_agrees", "order_agrees",
+                     "skipped", "missing", "unexpected"):
+            self.assertIsNone(b[name], name)
+        self.assertEqual((c["start"], c["agrees"]), (5, True))
+        self.assertEqual((d["missing"], d["unexpected"], d["agrees"]), ([6], [9], False))
+        self.assertEqual((e["start"], e["agrees"]), (10, True))
+        self.assertEqual(list(aim_history.allocation_ticks([*rows, {"status": "aim_missing"}], Actors([]))), [])
+
+    def test_reuse_needs_a_close_before_the_first_packet_of_the_batch(self):
+        rows = [sample(i) for i in range(255)]
+        rows += [dict(sample(255, 3), packet_id=1300), dict(sample(256, 1), packet_id=1280, time_ms=2550)]
+        actors = Actors([close(0, 2550, 1280), close(1, 2550, 1279), close(2, 2550, 1281),
+                         close(3, 2549, 1270)])
+        last = list(aim_history.allocation_ticks(rows, actors))[-1]
+        self.assertEqual((last["first_packet_id"], last["start"], last["predicted"]), (1280, 0, [1, 3]))
+        self.assertEqual([r["target_id"] for r in last["skipped"]], [0, 2])
+        self.assertEqual([r["close_packet_id"] for r in last["skipped"]], [1280, 1281])
+        self.assertEqual((last["agrees"], last["order_agrees"], last["without_skips_agrees"]),
+                         (True, False, False))
+
+    def test_tick_never_allocates_twice_or_releases_a_live_duplicate(self):
+        full = [sample(i) for i in range(255)] + [sample(255, 1)]
+        last = list(aim_history.allocation_ticks(full, Actors([])))[-1]
+        self.assertEqual((last["agrees"], last["predicted"], last["unexpected"]), (False, [], [1]))
+        self.assertEqual(len(last["skipped"]), 255)
+        rows = [sample(0), dict(sample(1, 0), time_ms=0), sample(2, 254), sample(3, 1)]
+        last = list(aim_history.allocation_ticks(rows, Actors([close(1, 13, 7)])))[-1]
+        self.assertEqual(last["predicted"], [1])
+        self.assertEqual([r["actor_net_guid"] for r in last["skipped"]], [20])
+
     def test_missing_seeker_window_also_interrupts_the_sequence(self):
         data = {**GUIDS, 402: ("AimToolingSkeletalTarget", 400)}
         rows = list(records(reader(data=data), grouped(fields(BODY) + fields(first=23))))

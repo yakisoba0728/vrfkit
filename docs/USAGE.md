@@ -1040,7 +1040,7 @@ report under `resources/`, so it needs just one invocation.
 | `extract_movement_effects.py` | `effects.ndjson` for footsteps and jumps, with emitting actors, nearby movement and input observations. Hearing range is unknown |
 | `extract_continuous_effects.py` | `commands.ndjson` and `links.ndjson` for component play and stop calls, `reloads.ndjson` for ammunition transfers and `beam.ndjson` for changes around kills |
 | `extract_effect_states.py` | `commands.ndjson`, `snapshots.ndjson` and `links.ndjson` for manager and controller effects and updates. `custody.ndjson` follows items. `charges.ndjson`, `plants.ndjson`, `attempts.ndjson`, `signals.ndjson` and `pings.ndjson` contain comparisons with other streams |
-| `extract_aim_targets.py` | `registrations.ndjson` for attachments and transmitted target IDs, `allocations.ndjson` for ID reuse and `snapshots.ndjson` for independent checkpoint comparisons |
+| [`extract_aim_targets.py`](REPLAY_EVIDENCE.md#follow-a-reusable-id) | `registrations.ndjson` for attachments and transmitted target IDs, `allocations.ndjson` for ID reuse, `ticks.ndjson` for ID sets at the same millisecond and `snapshots.ndjson` for independent checkpoint comparisons |
 
 The libraries behind these commands can help when investigating a rejected
 record. Start with the module that reads the window, then check which
