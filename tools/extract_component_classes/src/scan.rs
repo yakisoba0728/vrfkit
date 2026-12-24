@@ -13,6 +13,7 @@ use std::io::{Read, Seek};
 
 use crate::cityhash::{INDEX_MASK, hash_package_name};
 use crate::container::Container;
+use crate::names::with_number;
 use crate::reader::{Result, fail};
 use crate::script::{
     KIND_EXPORT, KIND_NULL, KIND_PACKAGE_IMPORT, KIND_SCRIPT_IMPORT, ScriptObjects, index_kind,
@@ -126,11 +127,9 @@ fn is_class_object(script: &ScriptObjects, export: &ExportEntry) -> bool {
     if index_kind(export.class_index) != KIND_SCRIPT_IMPORT || is_null(export.super_index) {
         return false;
     }
-    script.path_of(export.class_index).is_some_and(|p| {
-        p.rsplit(['.', ':'])
-            .next()
-            .is_some_and(|leaf| leaf.ends_with("Class"))
-    })
+    script
+        .path_of(export.class_index)
+        .is_some_and(|path| path.ends_with("Class"))
 }
 
 pub fn scan_header(
@@ -141,15 +140,6 @@ pub fn scan_header(
     let mut candidates = Vec::new();
     let mut classes = Vec::new();
     for (index, export) in pkg.exports.iter().enumerate() {
-        let base = export
-            .object_name
-            .base(&pkg.names)
-            .unwrap_or("?")
-            .to_owned();
-        let rendered = pkg.export_name(export);
-        let outer = local_export(pkg, export.outer_index);
-        let outer_name = outer.map_or_else(String::new, |o| pkg.export_name(o));
-
         if export.public_export_hash != 0 && is_class_object(script, export) {
             // A broken outer chain cannot define a locally resolvable class.
             let path = object_path(Some(&pkg.name), index as u64, |at| {
@@ -167,39 +157,34 @@ pub fn scan_header(
             }
         }
 
-        if let Some(stem) = base.strip_suffix(GEN_VARIABLE_SUFFIX) {
-            let numbered = export.object_name.number != 0;
-            let instance = if numbered {
-                format!("{stem}_{}", export.object_name.number - 1)
-            } else {
-                stem.to_owned()
-            };
-            candidates.push(Candidate {
-                kind: "gen_variable",
-                instance,
-                export: rendered,
-                outer: outer_name,
-                class: class_ref(pkg, package_id, export.class_index),
-                numbered,
-            });
+        // Most exports contribute neither a class nor a component. Borrow
+        // their base names and render only the rows that leave this scan.
+        let base = export.object_name.base(&pkg.names).unwrap_or("?");
+        let stem = base.strip_suffix(GEN_VARIABLE_SUFFIX);
+        let outer = local_export(pkg, export.outer_index);
+        if stem.is_none()
+            && !outer.is_some_and(|o| {
+                o.object_name
+                    .base(&pkg.names)
+                    .is_ok_and(|name| name.starts_with(CDO_PREFIX))
+            })
+        {
             continue;
         }
-        let is_cdo_child = outer.is_some_and(|o| {
-            o.object_name
-                .base(&pkg.names)
-                .unwrap_or("")
-                .starts_with(CDO_PREFIX)
+        let rendered = pkg.export_name(export);
+        let number = export.object_name.number;
+        let (kind, instance, numbered) = match stem {
+            Some(stem) => ("gen_variable", with_number(stem, number), number != 0),
+            None => ("cdo_subobject", rendered.clone(), false),
+        };
+        candidates.push(Candidate {
+            kind,
+            instance,
+            export: rendered,
+            outer: outer.map_or_else(String::new, |o| pkg.export_name(o)),
+            class: class_ref(pkg, package_id, export.class_index),
+            numbered,
         });
-        if is_cdo_child {
-            candidates.push(Candidate {
-                kind: "cdo_subobject",
-                instance: rendered.clone(),
-                export: rendered,
-                outer: outer_name,
-                class: class_ref(pkg, package_id, export.class_index),
-                numbered: false,
-            });
-        }
     }
     (candidates, classes)
 }
@@ -322,15 +307,15 @@ pub fn resolve(class: &ClassRef, script: &ScriptObjects, classes: &ClassTable) -
 /// Walk a Blueprint class's super chain to the first native class. `?` when a
 /// link cannot be followed; the walk is bounded so a cycle ends as `?` too.
 fn native_ancestor(start: &ClassRef, script: &ScriptObjects, classes: &ClassTable) -> String {
-    let mut at = start.clone();
+    let mut at = start;
     for _ in 0..64 {
         match at {
             ClassRef::Script(index) => {
-                return script.path_of(index).unwrap_or_else(|| "?".to_owned());
+                return script.path_of(*index).unwrap_or_else(|| "?".to_owned());
             }
             ClassRef::Package(id, _, hash) | ClassRef::Local(id, hash, _) => {
-                match classes.get(&(id, hash)) {
-                    Some(found) => at = found.super_ref.clone(),
+                match classes.get(&(*id, *hash)) {
+                    Some(found) => at = &found.super_ref,
                     None => return "?".to_owned(),
                 }
             }
