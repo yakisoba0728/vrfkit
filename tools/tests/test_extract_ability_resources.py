@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import io
 import json
 import struct
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -332,6 +333,58 @@ class Extract(TempDirTestCase):
         self.assertEqual(row["restore_signals"]["ultimate_rows"], [0])
         self.assertEqual(row["restore_signals"]["respawn_rows"], [1])
         self.assertEqual([json.loads(r)["value"] for r in files["smoke_limits"].getvalue().splitlines()], [1, 2])
+
+    def test_dictionary_masks_preserve_kleene_nulls_for_plain_and_dictionary_columns(self):
+        stream = tool.resource_stream
+        group = sorted(stream.COMPONENTS)[0]
+        rows = [
+            (group, None, None, None, None),
+            (None, None, 22, None, None),
+            (None, None, 99, 210, None),
+            (stream.SCORES, "other", 99, None, stream.COUNTERS[stream.KILLS][0]),
+            ("other", stream.KILLS, 99, None, None),
+            ("other", "Owner", 99, 210, None),
+            ("other", "Owner", 99, None, None),
+            ("other", None, 99, None, stream.REFERENCES["Owner"][0]),
+        ]
+        paths = [group, stream.SCORES, "other", None]
+        names = ["Owner", stream.KILLS, "other", None]
+
+        def encoded(values, dictionary):
+            indices = [None if value is None and i % 2 == 0 else dictionary.index(value)
+                       for i, value in enumerate(values)]
+            return pa.DictionaryArray.from_arrays(pa.array(indices, type=pa.int32()),
+                                                  pa.array(dictionary, type=pa.string()))
+
+        for dictionary in (False, True):
+            batch = pa.record_batch([
+                encoded([r[0] for r in rows], paths) if dictionary else pa.array([r[0] for r in rows], type=pa.string()),
+                encoded([r[1] for r in rows], names) if dictionary else pa.array([r[1] for r in rows], type=pa.string()),
+                pa.array([r[2] for r in rows], type=pa.uint32()),
+                pa.array([r[3] for r in rows], type=pa.uint32()),
+                pa.array([r[4] for r in rows], type=pa.uint32()),
+            ], names=["group_path", "field_name", "object_net_guid", "actor_net_guid", "handle"])
+            self.assertEqual(stream._mask({22}, {210})(batch).to_pylist(),
+                             [True, True, None, True, True, True, False, None])
+            self.assertEqual(stream._mask({22})(batch).to_pylist(),
+                             [True, True, False, False, False, False, False, False])
+
+    def test_dictionary_checkpoint_ids_compare_values_per_chunk_and_reject_null_values(self):
+        stream = tool.resource_stream
+
+        def scope(*chunks):
+            table = pa.table({"checkpoint_index": [0] * len(chunks),
+                              "checkpoint_id": pa.chunked_array(chunks)})
+            with mock.patch.object(stream, "read_parquet", return_value=table):
+                return stream._scopes(self.tmp())
+
+        first, other, missing, null_word = (
+            pa.DictionaryArray.from_arrays(pa.array([i], pa.int32()), pa.array(words, pa.string()))
+            for i, words in ((0, ["a"]), (0, ["b"]), (None, ["a"]), (0, [None])))
+        self.assertEqual(scope(first, first), {0})
+        for chunk in (other, missing, null_word):
+            with self.subTest(chunk=chunk), self.assertRaises(stream.WireError):
+                scope(first, chunk)
 
     def test_population_mismatch_and_input_failures_do_not_publish(self):
         rows = sequence()

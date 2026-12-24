@@ -13,7 +13,7 @@ from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import WireError, iter_selected, read_parquet, text_mask
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -31,15 +31,21 @@ def _mask(objects, items=None):
     groups = pa.array(sorted(COMPONENTS))
 
     def select(batch):
-        path, obj = text(batch, "group_path"), batch.column("object_net_guid")
-        route = pc.or_kleene(pc.is_in(path, groups), pc.is_in(obj, guids))
+        route = pc.or_kleene(
+            text_mask(batch, "group_path", lambda path: pc.is_in(path, groups)),
+            pc.is_in(batch.column("object_net_guid"), guids))
         if items is None:
             return route
-        name, handle = text(batch, "field_name"), batch.column("handle")
+        handle = batch.column("handle")
         actor = pc.is_in(batch.column("actor_net_guid"), actors)
-        owner = pc.or_kleene(pc.equal(name, "Owner"), pc.equal(handle, REFERENCES["Owner"][0]))
-        score = pc.and_kleene(pc.equal(path, SCORES), pc.equal(handle, COUNTERS[KILLS][0]))
-        counters = pc.or_kleene(pc.equal(name, KILLS), score)
+        owner = pc.or_kleene(
+            text_mask(batch, "field_name", lambda name: pc.equal(name, "Owner")),
+            pc.equal(handle, REFERENCES["Owner"][0]))
+        score = pc.and_kleene(
+            text_mask(batch, "group_path", lambda path: pc.equal(path, SCORES)),
+            pc.equal(handle, COUNTERS[KILLS][0]))
+        counters = pc.or_kleene(
+            text_mask(batch, "field_name", lambda name: pc.equal(name, KILLS)), score)
         return pc.or_kleene(route, pc.or_kleene(counters, pc.and_kleene(actor, owner)))
 
     return select
@@ -66,11 +72,14 @@ def _scopes(export):
     keys = ["checkpoint_index", "checkpoint_id"]
     for table in CHECKPOINTS:
         source = read_parquet(export / table, columns=keys)
-        source = source.set_column(1, keys[1], pc.cast(source[keys[1]], pa.string()))
-        for row in source.group_by(keys, use_threads=False).aggregate([]).to_pylist():
-            i, identity = row["checkpoint_index"], row["checkpoint_id"]
-            if i is None or identity is None or names.setdefault(i, identity) != identity:
-                raise WireError("resource_checkpoint_identity")
+        # Dictionaries differ between row groups, and Arrow refuses to group a
+        # chunked dictionary across them; group each chunk on its own values.
+        for batch in source.to_batches():
+            groups = pa.Table.from_batches([batch]).group_by(keys, use_threads=False)
+            for row in groups.aggregate([]).to_pylist():
+                i, identity = row["checkpoint_index"], row["checkpoint_id"]
+                if i is None or identity is None or names.setdefault(i, identity) != identity:
+                    raise WireError("resource_checkpoint_identity")
     return set(names)
 
 
