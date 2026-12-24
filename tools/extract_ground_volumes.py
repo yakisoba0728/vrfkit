@@ -272,6 +272,8 @@ def decode_window(raw: bytes, bit_count: int, schema: ReplaySchema) -> tuple[lis
     entry offsets relative to the window."""
     if schema.error:
         raise WireError(schema.error)
+    if schema.cnc_slots is None:
+        raise WireError("cnc_slots_undeclared")
     bits = Bits(raw, bit_count)
     if bits.remaining() == 0:
         raise WireError("empty_window")
@@ -348,7 +350,7 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
         error = "declaration_conflict"
     elif len(slots) > 1:
         error = "cnc_slots_conflict"
-    elif not slots:
+    elif None in slots or not slots:
         error = "cnc_slots_undeclared"
     return ReplaySchema(declared[CLASS_GROUP], declared[CNC_GROUP],
                         next(iter(slots)) if len(slots) == 1 else None, error)

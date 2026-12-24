@@ -486,6 +486,21 @@ class SchemaTests(TempDirTestCase):
                 manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(gv.load_schema(source, manifest).error, error)
 
+    def test_null_declared_slots_rejects_through_the_schema_error_path(self):
+        for slots, error in (((None,), "cnc_slots_undeclared"), ((None, 2), "cnc_slots_conflict")):
+            with self.subTest(slots=slots), tempfile.TemporaryDirectory() as tmp:
+                source = make_export(Path(tmp), [], slots=slots)
+                manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+                loaded = gv.load_schema(source, manifest)
+                with self.assertRaises(gv.WireError) as caught:
+                    decode(window([(1, item_bits())]), loaded)
+                self.assertEqual(str(caught.exception), error)
+                self.assertIsNone(loaded.cnc_slots)
+                self.assertEqual(loaded.error, error)
+        with self.assertRaises(gv.WireError) as caught:
+            decode(window([(1, item_bits())]), schema(slots=None))
+        self.assertEqual(str(caught.exception), "cnc_slots_undeclared")
+
 
 class RouteTests(unittest.TestCase):
     def record(self, **changes):
