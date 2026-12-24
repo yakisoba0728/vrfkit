@@ -955,7 +955,7 @@ EXPECTED_KEYS = {"entry", "build", "finding", "reason", "evidence"}
 def load_expected(path: Path) -> list[dict]:
     """The reasoned exceptions. Malformed items are a failure, not a skip."""
     data = json.loads(path.read_text(encoding="utf-8"))
-    items = data.get("expected")
+    items = data.get("expected") if isinstance(data, dict) else None
     if not isinstance(items, list):
         raise ValueError(f"{path}: no `expected` list")
     seen = set()
@@ -964,7 +964,7 @@ def load_expected(path: Path) -> list[dict]:
             raise ValueError(f"{path}: item {i} must have exactly {sorted(EXPECTED_KEYS)}")
         if item["finding"] not in ("field-missing", "moved"):
             raise ValueError(f"{path}: item {i}: finding must be field-missing or moved")
-        for k in ("reason", "evidence"):
+        for k in ("entry", "build", "reason", "evidence"):
             if not isinstance(item[k], str) or not item[k].strip():
                 raise ValueError(f"{path}: item {i} has no {k}")
         key = (item["entry"], item["build"], item["finding"])

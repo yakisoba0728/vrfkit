@@ -259,6 +259,21 @@ class ExpectedListTests(TempDirTestCase):
         with self.assertRaises(ValueError):
             guard.load_expected(path)
 
+    def test_wrong_types_in_the_expected_list_are_refused(self):
+        path = self.tmp() / "expected.json"
+        cases = [([], "no `expected` list"), (None, "no `expected` list")]
+        for key in ("entry", "build"):
+            for value in (None, True, 7, ["x"]):
+                cases.append(({"expected": [{**self.ITEM, key: value}]}, f"has no {key}"))
+        for payload, message in cases:
+            with self.subTest(payload=payload):
+                path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+                with self.assertRaisesRegex(ValueError, message):
+                    guard.load_expected(path)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(guard.main(["--expected", str(path)]), 1)
+        self.assertIn("FAILED: expected list:", err.getvalue())
+
     def test_every_committed_item_names_a_real_entry(self):
         """An item whose entry the tables no longer hold can never match, so
         it would read STALE on every corpus rather than say why."""
