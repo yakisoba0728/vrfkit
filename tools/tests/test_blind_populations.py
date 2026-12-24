@@ -89,6 +89,24 @@ class PopulationTests(unittest.TestCase):
         self.assertIsNone(pop.writes[-1]["duration"]["value"])
         self.assertNotEqual(pop.writes[-2]["status"], "decoded")
 
+    def test_checkpoint_boundary_does_not_merge_adjacent_physical_rows(self):
+        first = f.delta(index=70)[0][1] | {"checkpoint_index": 0, "checkpoint_id": "same"}
+        rows = [(60, first)]
+        rows += [(i, row | {"checkpoint_index": 1, "checkpoint_id": "same"})
+                 for i, row in f.delta(index=70)]
+        both = {k: Declarations(f.declarations(), {f.GROUP: 15}) for k in (0, 1)}
+        reg = {k: {208: ("BlindManagerComponent", 200)} for k in both}
+        actors = {k: Actors([f.actor()]) for k in both}
+        result = stream.read(rows, f.MODERN, both, reg, actors)
+        self.assertEqual([(w["checkpoint_index"], w["status"]) for w in result.writes],
+                         [(0, "blind_declaration"), (1, "decoded")])
+        self.assertEqual([(w["first_row_ordinal"], w["last_row_ordinal"]) for w in result.writes],
+                         [(60, 60), (61, 70)])
+        self.assertEqual([len(w["windows"]) for w in result.writes], [1, 10])
+        self.assertEqual([(e["checkpoint_index"], e["first_parent_ordinal"]) for e in result.entries],
+                         [(1, 70)])
+        self.assertEqual(sum(len(w["windows"]) for w in result.writes), len(rows))
+
     def test_same_blind_in_independent_snapshots(self):
         rows = [(i, row | {"checkpoint_index": j, "checkpoint_id": "same"})
                 for j in range(2) for i, row in f.delta(index=60 + 10 * j)]

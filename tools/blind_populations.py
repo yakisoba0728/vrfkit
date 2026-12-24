@@ -33,7 +33,8 @@ def _groups(rows):
     group = []
     for i, row in rows:
         longest = row["field_name"] == LONGEST or row["handle"] == 13
-        if group and (longest or i != group[-1][0] + 1):
+        if group and (longest or i != group[-1][0] + 1
+                      or row.get("checkpoint_index") != group[-1][1].get("checkpoint_index")):
             yield "array", group
             group = []
         if longest:
