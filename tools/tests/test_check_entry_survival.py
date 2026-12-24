@@ -736,6 +736,55 @@ class LoadTests(TempDirTestCase):
         self.assertIn("with 6 field(s) (4 without a name or checksum)", out.getvalue())
         self.assertIn("without a name or checksum -- the input is inconsistent", err.getvalue())
 
+    def test_malformed_manifest_does_not_replace_a_survival_report(self):
+        root = self.tmp()
+        for build in ("13.01", "13.02"):
+            write_export(root / build, build, {STATE: [("bArmed", 11, 3)]})
+        path = root / "13.02" / "manifest.json"
+        expected, report = root / "empty.json", root / "report.json"
+        expected.write_text('{"expected": []}', encoding="utf-8")
+        report.write_bytes(b"keep")
+        manifest = json.loads(path.read_bytes())
+
+        def groups(value):
+            return json.dumps(dict(manifest, net_field_export_groups=value))
+
+        cases = ["[]", "null", groups(0), groups({}), groups([None]),
+                 groups([{"fields": []}]), groups([{"path": 123, "fields": []}])]
+        cases.extend(groups([{"path": STATE, "fields": value}]) for value in (None, {}, "x", [0]))
+        field = manifest["net_field_export_groups"][0]["fields"][0]
+        for change in ({"handle": []}, {"handle": True}, {"handle": -1},
+                       {"handle": 1 << 32}, {"compatible_checksum": 1 << 32}):
+            cases.append(groups([{"path": STATE, "fields": [dict(field, **change)]}]))
+        cases.extend(groups([])[:-1] + ', "x": ' + value + "}" for value in ('1, "x": 2', "NaN", "1e309"))
+        for raw in cases:
+            path.write_text(raw, encoding="utf-8")
+            for options in ((), ("--compare", "13.01", "13.02")):
+                with self.subTest(raw=raw, options=options):
+                    code, out, err = run_cli(guard.main, "--root", root, "--expected", expected,
+                                             "--json", report, *options)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("FAILED:", err)
+                    self.assertEqual(report.read_bytes(), b"keep")
+
+    def test_compare_checks_group_shapes_only_in_selected_releases(self):
+        root = self.tmp()
+        for build in ("13.00", "13.01", "13.02"):
+            write_export(root / build, build, {STATE: []})
+            path = root / build / "manifest.json"
+            data = json.loads(path.read_bytes())
+            group, = data["net_field_export_groups"]
+            del group["fields"]
+            if build == "13.00":
+                group["path"] = 123
+            path.write_text(json.dumps(data), encoding="utf-8")
+        expected = root / "empty.json"
+        expected.write_text('{"expected": []}', encoding="utf-8")
+        code, out, err = run_cli(guard.main, "--root", root, "--compare", "13.01", "13.02",
+                                 "--expected", expected)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("1 other exports excluded", out)
+
     def test_a_checkpoint_field_joining_no_or_no_one_group_fails_the_run(self):
         cat = catalog(table(STATE, "bArmed"))
         reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})

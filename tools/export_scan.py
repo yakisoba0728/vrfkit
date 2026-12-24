@@ -145,3 +145,18 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
 def manifest_groups(manifest: dict) -> list:
     """The `net_field_export_groups` a manifest declares, `[]` when it has none."""
     return manifest.get("net_field_export_groups") or []
+
+
+def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
+    """Yield group paths and field objects. Each checker judges identities itself."""
+    groups = manifest.get("net_field_export_groups")
+    if not isinstance(groups, list):
+        raise ValueError("manifest has no net_field_export_groups list")
+    for group in groups:
+        path = group.get("path") if isinstance(group, dict) else None
+        if not isinstance(path, str) or not path:
+            raise ValueError("a declared group has no path")
+        fields = group.get("fields", [] if allow_missing_fields else None)
+        if not isinstance(fields, list) or any(not isinstance(f, dict) for f in fields):
+            raise ValueError(f"{path}: expected a list of field declarations")
+        yield path, fields

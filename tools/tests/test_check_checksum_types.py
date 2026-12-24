@@ -720,10 +720,12 @@ class MainTests(TempDirTestCase):
     def test_a_malformed_manifest_exits_2(self):
         good = {"handle": 30, "name": "CorrectionIndex", "compatible_checksum": CORRECTION_INDEX}
 
-        def manifest(*fields):
+        def groups(value):
             return json.dumps({"replay_build": "++Ares-Core+release-13.06",
-                               "net_field_export_groups": [
-                                   {"path": INVENTORY, "fields": list(fields)}]})
+                               "net_field_export_groups": value})
+
+        def manifest(*fields):
+            return groups([{"path": INVENTORY, "fields": list(fields)}])
 
         cases = {
             "not json": "{not json",
@@ -734,6 +736,25 @@ class MainTests(TempDirTestCase):
             "a checksum as text": manifest(dict(good, compatible_checksum=str(CORRECTION_INDEX))),
             "a handle past u32": manifest(dict(good, handle=1 << 32)),
         }
+
+        good_group = {"path": INVENTORY, "fields": [good]}
+        for label, token in (("duplicate", '1, "x": 2'), ("nonfinite", "NaN"), ("overflow", "1e309")):
+            cases[label] = manifest(good)[:-1] + ', "x": ' + token + "}"
+        cases["groups as an empty object"] = groups({})
+        cases["groups as zero"] = groups(0)
+        cases["groups as null"] = groups(None)
+        cases["groups missing"] = "{}"
+        cases["non-string build"] = json.dumps({"replay_build": [13],
+                                                "net_field_export_groups": [good_group]})
+        for label, bad in {
+            "a group with no path": {"fields": []},
+            "a group with a null path": {"path": None, "fields": []},
+            "a group with a numeric path": {"path": 123, "fields": []},
+            "a group with missing fields": {"path": INVENTORY},
+            "a group with null fields": {"path": INVENTORY, "fields": None},
+            "a group with empty-object fields": {"path": INVENTORY, "fields": {}},
+        }.items():
+            cases[label] = groups([bad, good_group])
         for label, text in cases.items():
             with self.subTest(label):
                 d = self.root / label.replace(" ", "_")

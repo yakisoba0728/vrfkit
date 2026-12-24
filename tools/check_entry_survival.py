@@ -86,9 +86,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import overlay_mirror as mirror
-from atomic_io import atomic_write_text, export_inputs, refuse_input_path
+from atomic_io import atomic_write_text, export_inputs, load_manifest, refuse_input_path
 from check_component_remaps import remap_entries, table_source, unparsed_entries
-from export_scan import CHECKPOINT_KEYS, child_exports, read_checkpoint_declarations
+from export_scan import CHECKPOINT_KEYS, child_exports, declaration_groups, read_checkpoint_declarations
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -453,25 +453,22 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
     """One export, or None (counted in `stats.other_region`) when `region` is
     given and the export's build belongs to another one."""
     if manifest is None:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        manifest = load_manifest(directory)
+    elif not isinstance(manifest, dict):
+        raise InputError(f"{directory}: manifest must contain a JSON object")
     build = manifest.get("replay_build")
     if not isinstance(build, str) or not build:
         raise InputError(f"{directory}: manifest has no replay_build")
     if region is not None and build_region(build) != region:
         stats.other_region[build] += 1
         return None
-    declared = manifest.get("net_field_export_groups")
-    if not isinstance(declared, list):
-        raise InputError(f"{directory}: manifest has no net_field_export_groups")
     groups: set = set()
     fields: set = set()
-    for group in declared:
-        path = _intern(group.get("path"))
-        if not path:
-            raise InputError(f"{directory}: a declared group has no path")
+    for path, members in declaration_groups(manifest, allow_missing_fields=True):
+        path = sys.intern(path)
         groups.add(path)
         stats.main_groups += 1
-        for f in group.get("fields") or []:
+        for f in members:
             stats.main_fields += 1
             name, checksum = f.get("name"), f.get("compatible_checksum")
             if not isinstance(name, str) or type(checksum) is not int:
@@ -480,7 +477,11 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
                 # through the handle alone.
                 stats.fields_without_identity += 1
                 continue
-            fields.add((path, _intern(name), checksum, f.get("handle")))
+            handle = f.get("handle")
+            if not 0 <= checksum < 1 << 32 or (
+                    handle is not None and not (type(handle) is int and 0 <= handle < 1 << 32)):
+                raise InputError(f"{directory}: invalid checksum or handle for {path}.{name}")
+            fields.add((path, sys.intern(name), checksum, handle))
 
     group_file = directory / "checkpoint_export_groups.parquet"
     field_file = directory / "checkpoint_export_fields.parquet"
@@ -1275,16 +1276,20 @@ def _replays(dirs, stats, compare):
     wanted = parse_compare(compare, stats.region)[1] if compare else None
     builds = set()
     for directory in dirs:
-        manifest = None
-        if wanted:
-            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-            build = manifest.get("replay_build")
-            if not isinstance(build, str):
-                raise InputError(f"{directory}: manifest has no replay_build")
-            # Keep other regions in the same release for load_export to count.
-            if release(build) not in wanted:
-                continue
-        replay = load_export(directory, stats, manifest, region=stats.region)
+        try:
+            manifest = load_manifest(directory)
+            if wanted:
+                build = manifest.get("replay_build")
+                if not isinstance(build, str):
+                    raise InputError(f"{directory}: manifest has no replay_build")
+                # Keep other regions in the same release for load_export to count.
+                if release(build) not in wanted:
+                    continue
+            replay = load_export(directory, stats, manifest, region=stats.region)
+        except InputError:
+            raise
+        except ValueError as exc:
+            raise InputError(f"{directory}: {exc}") from exc
         if replay is not None:
             builds.add(replay.build)
             yield replay

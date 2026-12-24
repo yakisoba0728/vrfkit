@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import overlay_mirror
-from atomic_io import atomic_write_text, export_inputs, refuse_input_path
+from atomic_io import atomic_write_text, export_inputs, refuse_input_path, strict_json_loads
 import export_scan
 from export_scan import is_generated_sibling
 
@@ -438,12 +438,17 @@ def manifest_declarations(path: Path) -> tuple[str, list]:
     A manifest not shaped as manifest.rs writes it raises TableError (exit 2),
     not a traceback with a mismatch's exit code."""
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        build = str(manifest.get("replay_build") or "?").removeprefix("++Ares-Core+release-")
-        declared = [(group["path"], f["name"], f["handle"], f["compatible_checksum"])
-                    for group in export_scan.manifest_groups(manifest)
-                    for f in group.get("fields") or []]
-    except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+        manifest = strict_json_loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must contain a JSON object")
+        build = manifest.get("replay_build", "?")  # Absent in the checksum fixture.
+        if not isinstance(build, str) or not build:
+            raise ValueError("invalid replay_build")
+        build = build.removeprefix("++Ares-Core+release-")
+        declared = [(group, f["name"], f["handle"], f["compatible_checksum"])
+                    for group, fields in export_scan.declaration_groups(manifest)
+                    for f in fields]
+    except (OSError, ValueError, KeyError) as exc:
         raise TableError(f"{path}: {type(exc).__name__}: {exc}") from exc
     _require_identities(path, declared)
     return build, declared
