@@ -106,7 +106,7 @@ class BodySignals:
 
     def life_mask(self):
         if not self.bodies:
-            return lambda batch: pa.repeat(False, batch.num_rows)
+            return None
         actors = pa.array(sorted(self.bodies), pa.uint32())
 
         def select(batch):

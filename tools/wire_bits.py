@@ -709,9 +709,9 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
 class PendingRows:
     """A sparse filter to collect during a wider scan, then drain once.
 
-    Rows matching multiple filters share a dict and must be treated as
-    read-only. A malformed column used only by a later filter must not
-    preempt errors in the primary stream.
+    A missing mask selects no rows. Rows matching multiple filters share
+    a dict and must be treated as read-only. A malformed column used only
+    by a later filter must not preempt errors in the primary stream.
     """
     def __init__(self, mask):
         self._mask = mask
@@ -808,6 +808,8 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     For a full scan, pass PendingRows filters in collect to gather sparse
     independent populations. Drain them after consuming this iterator.
     """
+    if collect:
+        collect = tuple(pending for pending in collect if pending._mask is not None)
     if collect and (window is not None or probe_columns is not None or as_tuple):
         raise ValueError("collect requires a full scan yielding dicts")
     ordinal = 0

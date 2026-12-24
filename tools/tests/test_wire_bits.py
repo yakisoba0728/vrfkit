@@ -411,10 +411,11 @@ class ParquetHelperTests(TempDirTestCase):
                           "name": pa.array(["z", "a", None, "b", "c", "c"]).dictionary_encode()})
         pq.write_table(table, path, row_group_size=3)
         second = wire.PendingRows(lambda batch: batch.column("b"))
+        disabled = wire.PendingRows(None)
         named = wire.PendingRows(lambda batch: wire.text_mask(batch, "name", pa.compute.equal, "c"))
         with retained_parquet_readers() as readers:
             rows = list(wire.iter_selected(path, table.column_names, lambda batch: batch.column("a"),
-                                           batch_size=2, collect=(second, named)))
+                                           batch_size=2, collect=(second, disabled, named)))
             self.assertEqual(len(readers), 1)
             self.assertTrue(readers[0].closed)
         other, labels = list(second), list(named)
@@ -422,6 +423,7 @@ class ParquetHelperTests(TempDirTestCase):
                          [[(2, None), (4, "c")], [(3, "b"), (4, "c")], [(4, "c"), (5, "c")]])
         self.assertIs(rows[-1][1], other[-1][1])
         self.assertIs(rows[-1][1], labels[0][1])
+        self.assertEqual(list(disabled), [])
         self.assertEqual(list(second), [])
 
     def test_secondary_filter_errors_are_raised_when_drained(self):

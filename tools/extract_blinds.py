@@ -31,7 +31,7 @@ from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from resource_respawns import BodySignals
 import team_state
-from wire_bits import WireError, read_parquet
+from wire_bits import PendingRows, WireError, read_parquet
 
 INPUTS = (*outcomes.INPUTS, "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -69,12 +69,14 @@ class Report:
         self.counts[name] += 1
         write_line(self.files[name], row)
 
-    def _context(self, export, stream):
+    def _context(self, export, stream, *collect):
         events = read_parquet(export / "events.parquet", columns=outcomes.EVENTS).to_pylist()
         starts = Rounds(events).starts
         for start in starts:
             self.emit("rounds", start)
-        for name, row in stream.records(export):
+        signals = BodySignals(stream.roster)
+        respawns = PendingRows(signals.life_mask())
+        for name, row in stream.records(export, respawns, *collect):
             self.emit(name, row)
         timeline = None
         if all(r["status"] == "decoded" for r in stream.phase_rows):
@@ -82,8 +84,7 @@ class Report:
                 timeline = Timeline(stream.phase_rows, starts)
             except WireError as exc:
                 self.reject(str(exc))
-        signals = BodySignals(stream.roster)
-        for name, row in signals.records(export, events):
+        for name, row in signals.records(export, events, rows=respawns):
             self.emit(name, row)
         casts = Casts(stream)
         for rows in stream.updates():
@@ -96,9 +97,9 @@ class Report:
             self.emit("amounts", row)
         return timeline, signals, stats
 
-    def _sources(self, export, stream, entries):
+    def _sources(self, export, stream, entries, rows):
         roster = stream.roster
-        sources = Sources.read(export, roster, stream.slots)
+        sources = Sources(roster, stream.slots, rows)
         for row in sources.references:
             self.emit("source_references", row)
         for row in sources.tracks.values():
@@ -131,12 +132,14 @@ class Report:
         self.emit("entries", entry)
 
     def _main(self, export, stream):
-        timeline, signals, stats = self._context(export, stream)
-        main = blind_populations.main_stream(export, stream.roster)
+        managers = PendingRows(blind_populations.manager_mask)
+        tracks = PendingRows(Sources.mask(stream.roster))
+        timeline, signals, stats = self._context(export, stream, managers, tracks)
+        main = blind_populations.main_stream(export, stream.roster, rows=managers)
         for write in main.writes:
             self.counts["manager_rows"] += len(write["windows"])
             self.emit("writes", write)
-        sources, effects, cues = self._sources(export, stream, main.entries)
+        sources, effects, cues = self._sources(export, stream, main.entries, tracks)
         for entry in main.entries:
             rule = CONFIGS.get(entry["config_path"])
             i = entry["first_parent_ordinal"]

@@ -4,8 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 
-from support import TempDirTestCase, run_cli
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from support import TempDirTestCase, read_parquet, run_cli
 from blind_report_fixtures import actors, checkpoint, fixture
+import test_phase_samples as clocks
+from test_resource_respawns import respawn
 import extract_blinds as tool
 
 
@@ -113,6 +118,59 @@ class BlindReport(TempDirTestCase):
             self.assertEqual(counts["matching_snapshots"], 0)
             self.assertEqual(len(files["snapshot_writes"]), 1)
             self.assertEqual(counts["compared_views"], 1)
+
+    def test_late_malformed_rows_keep_physical_ordinals_and_reasons(self):
+        root = self.tmp()
+        src = fixture(root)
+        path = src / "fields.parquet"
+        table = read_parquet(path)
+        rows = table.to_pylist()
+        late = [
+            dict(rows[53], time_ms=2000, packet_id=160, raw_bits=b"\0", bit_count=1),
+            dict(rows[22], time_ms=2000, packet_id=161, object_net_guid=28),
+            dict(rows[4], time_ms=2000, packet_id=162, raw_bits=b"\0", bit_count=8),
+            respawn(2000, 1, 163, actor_net_guid=160, object_net_guid=None, channel_index=9, handle=24),
+        ]
+        pq.write_table(pa.Table.from_pylist([*rows, *late], schema=table.schema), path, row_group_size=3)
+        files, counts = self.run_report(src, root / "report", saved=False, code=1)
+        receipt = json.loads((root / "report" / "receipt.json").read_bytes())
+        self.assertEqual(receipt["rejection_reasons"],
+                         {"actor_reference_identity": 1, "blind_opening": 1, "framing": 1,
+                          "resource_life_actor": 1, "truncated": 1})
+        self.assertEqual([counts[k] for k in ("writes", "source_references", "references", "respawns", "rejected")],
+                         [5, 7, 7, 1, 5])
+        self.assertEqual([r["physical_row_ordinal"] for r in files["source_references"]],
+                         [10, 11, 17, 18, 22, 23, 79])
+        self.assertEqual([r["first_row_ordinal"] for r in files["writes"]], [44, 54, 60, 61, 78])
+        entry, = files["entries"]
+        self.assertEqual((entry["first_parent_ordinal"], files["tracks"][0]["owner_row_ordinal"]), (53, 17))
+        self.assertEqual([files["writes"][-1]["status"], files["source_references"][-1]["status"],
+                          files["tracks"][-1]["status"], files["references"][-1]["status"],
+                          files["respawns"][0]["status"]],
+                         ["truncated", "actor_reference_identity", "blind_opening", "framing",
+                          "resource_life_actor"])
+        self.assertEqual([files["source_references"][-1]["physical_row_ordinal"],
+                          files["references"][-1]["physical_row_ordinal"],
+                          files["respawns"][0]["physical_row_ordinal"]], [79, 80, 81])
+
+    def test_stream_clock_error_precedes_earlier_signals_clock_error(self):
+        root = self.tmp()
+        src = fixture(root)
+        path = src / "fields.parquet"
+        table = read_parquet(path)
+        rows = table.to_pylist()
+        signals = respawn(None, 1, 160, actor_net_guid=160, object_net_guid=None, channel_index=9, handle=24)
+        for name, extra, error in (
+            ("signals", [], "InputError"),
+            ("stream", [clocks.row(ms=2100, seconds=2.0, packet_id=161),
+                        clocks.row(ms=2000, seconds=2.0, packet_id=162)], "WireError"),
+        ):
+            pq.write_table(pa.Table.from_pylist([*rows, signals, *extra], schema=table.schema),
+                           path, row_group_size=3)
+            out = root / name
+            status, stdout, stderr = run_cli(tool.main, "--export-dir", src, "--out-dir", out)
+            self.assertEqual((status, stdout, stderr), (1, "", f"blind input or output failed ({error})\n"))
+            self.assertFalse(out.exists())
 
     def test_missing_inputs_and_existing_results(self):
         root = self.tmp()

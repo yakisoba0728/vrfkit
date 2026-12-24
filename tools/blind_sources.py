@@ -111,11 +111,11 @@ class Sources:
                 self.items[path].append(a)
         _pair(self.tracks)
 
-    @classmethod
-    def read(cls, export, roster, slots):
+    @staticmethod
+    def mask(roster):
         ids = [a for a, r in roster.actors.opens.items() if r["class_path"] in CLASSES]
         if not ids:
-            return cls(roster, slots, ())
+            return None
         actors = pa.array(ids, pa.uint32())
         paths = pa.array(list(CLASSES))
         names = pa.array(list(REFERENCES))
@@ -128,6 +128,13 @@ class Sources:
             slot = pc.is_in(batch.column("handle"), handles)
             return pc.and_kleene(actor, pc.or_kleene(name, pc.and_kleene(path, slot)))
 
+        return mask
+
+    @classmethod
+    def read(cls, export, roster, slots):
+        mask = cls.mask(roster)
+        if mask is None:
+            return cls(roster, slots, ())
         probe = ["actor_net_guid", "group_path", "field_name", "handle"]
         return cls(roster, slots, iter_selected(export / "fields.parquet", FIELDS, mask, probe_columns=probe))
 

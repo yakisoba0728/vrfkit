@@ -11,7 +11,7 @@ from blind_manager import ARRAY, GROUP, LONGEST, Decoder
 from combat_reports import COORDS
 from movement_evidence import checkpoint_registries
 from replication_schema import Declarations, read_declarations
-from wire_bits import WireError, iter_selected, text, text_mask
+from wire_bits import WireError, iter_selected, text_mask
 
 COLUMNS = [*COORDS, "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits",
            "value_i64", "value_bool", "value_f64", "value_str"]
@@ -23,10 +23,13 @@ class Population:
     entries: list
 
 
-def _mask(batch):
-    name = text(batch, "field_name")
+def _by_name(name):
+    return pc.or_kleene(pc.starts_with(name, ARRAY), pc.equal(name, LONGEST))
+
+
+def manager_mask(batch):
     return pc.or_kleene(text_mask(batch, "group_path", pc.equal, GROUP),
-                        pc.or_kleene(pc.starts_with(name, ARRAY), pc.equal(name, LONGEST)))
+                        text_mask(batch, "field_name", _by_name))
 
 
 def _groups(rows):
@@ -129,8 +132,10 @@ def _configured(population, registries):
     return population
 
 
-def main_stream(export, roster):
-    rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, probe_columns=["group_path", "field_name"])
+def main_stream(export, roster, *, rows=None):
+    if rows is None:
+        rows = iter_selected(export / "fields.parquet", COLUMNS, manager_mask,
+                             probe_columns=["group_path", "field_name"])
     registries = {None: roster.registry}
     population = read(rows, roster.build, {None: Declarations(roster.declared)}, registries, {None: roster.actors})
     return _configured(population, registries)
@@ -138,7 +143,7 @@ def main_stream(export, roster):
 
 def checkpoints(export, manifest):
     rows = list(iter_selected(export / "checkpoint_fields.parquet", [*COLUMNS, "checkpoint_index", "checkpoint_id"],
-                              _mask, probe_columns=["group_path", "field_name"]))
+                              manager_mask, probe_columns=["group_path", "field_name"]))
     if not rows:
         return Population([], [])
     indices = {row["checkpoint_index"] for _, row in rows}
