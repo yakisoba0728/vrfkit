@@ -131,6 +131,18 @@ class ControlTests(unittest.TestCase):
         _, _, errors = self.project(f.rows(3, character_net_guid=[0, 9, 0xFFFFFFFE]))
         self.assertEqual(errors, {"movement_actor": 3})
 
+    def test_openings_boundary_at_uint32_extremes(self):
+        high = 0xFFFFFFFF
+        rows = f.rows(2, character_net_guid=[200, 200], initial_packet_id=high,
+                      packet_id=high, time_ms=high)
+        data, _, errors = self.project(rows, f.roster(player=f.actor(p=high, t=high)))
+        self.assertFalse(errors)
+        self.assertEqual([r["status"] for r in data], ["decoded"] * 2)
+        self.assertEqual([r["character_open_ordinal"] for r in data], [1, 1])
+        _, _, errors = self.project(f.rows(1, character_net_guid=0, initial_packet_id=high,
+                                           packet_id=high, time_ms=high))
+        self.assertEqual(errors, {"movement_actor": 1})
+
     def test_alternate_pawn_keeps_vector_without_body_flags(self):
         self.assertEqual(self.project(f.rows(0))[0], [])
         data, counts, errors = self.project(f.rows(), f.roster(player=f.actor(path=f.PAWN)))
