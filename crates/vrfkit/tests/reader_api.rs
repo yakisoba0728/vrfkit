@@ -144,6 +144,43 @@ fn records_and_native_events_preserve_raw_data_and_file_order() {
 }
 
 #[test]
+fn rejected_partials_retain_the_wire_close_reason_and_unaligned_payload() {
+    for reason in 0..15 {
+        let mut bits = BitWriter::new();
+        bits.extend_bits(&[true, false, true]) // control, no open, close
+            .serialized_int(reason, 15)
+            .bit(false)
+            .bit(true) // reliable
+            .int_packed(2)
+            .extend_bits(&[false, false, true, false])
+            .extend_bits(&[false, true]) // final partial without an initial
+            .bit(true)
+            .int_packed(1)
+            .serialized_int(13, 2 * 1024 * 8)
+            .bits(0x15a6, 13)
+            .bit(true);
+        let data = replay(&frame(1.0, &[], 0, &[&pack(&bits)]));
+        let mut partials = Vec::new();
+        ReplayReader
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    partials.extend_from_slice(batch.partials);
+                }
+                Ok::<(), Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(partials.len(), 1);
+        let row = &partials[0];
+        assert_eq!(row.reason, "missing_initial");
+        assert!(row.close);
+        assert_eq!(row.dormant, reason == 1);
+        assert_eq!(row.close_reason, reason as u8);
+        assert_eq!(row.bit_count, 13);
+        assert_eq!(row.raw_bits, [0xa6, 0x15]);
+    }
+}
+
+#[test]
 fn end_of_stream_partials_are_delivered_once_with_original_identity() {
     let packet = unfinished_partial_packet();
     let data = replay(&frame(1.0, &[], 0, &[&packet]));

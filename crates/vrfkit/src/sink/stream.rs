@@ -494,7 +494,7 @@ impl ReplicationSink for ExportSink<'_> {
             partial_final: h.b_partial_final,
             has_package_map_exports: h.b_has_package_map_exports,
             has_must_be_mapped_guids: h.b_has_must_be_mapped_guids,
-            close_reason: h.close_reason as u8,
+            close_reason: h.raw_close_reason,
             source_payload_bit_count: h.payload_bit_count,
             bit_count: p.bit_count as u64,
             raw_bits,
