@@ -623,6 +623,22 @@ class ParquetHelperTests(TempDirTestCase):
                        root / "w.parquet", row_group_size=10, write_statistics=statistics)
         return root / "w.parquet"
 
+    def test_probe_columns_are_required_even_when_no_row_group_is_read(self):
+        root = self.tmp()
+        empty = root / "empty.parquet"
+        pq.write_table(pa.table({"t": pa.array([], pa.int64())}), empty)
+        path = self.window_file(root)
+        mask = lambda b: wire.pc.equal(b["t"], 0)
+        cases = ((empty, ["t"], {}), (empty, None, {"require_columns": True}),
+                 (path, ["t"], {"window": ("t", 100, 200)}))
+        for source, columns, options in cases:
+            with self.subTest(source=source.name, options=options), \
+                    self.assertRaisesRegex(KeyError, "absent"):
+                list(wire.iter_selected(source, columns, mask,
+                                        probe_columns=["t", "absent"], **options))
+        self.assertEqual(list(wire.iter_selected(path, ["t", "absent"], mask)),
+                         [(0, {"t": 0})])
+
     def test_iter_selected_window_skips_row_groups_but_keeps_ordinals(self):
         path = self.window_file(self.tmp())
         mask = lambda b: wire.pc.and_(wire.pc.greater_equal(b["t"], 22), wire.pc.less(b["t"], 31))

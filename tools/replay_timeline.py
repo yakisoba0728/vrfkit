@@ -20,7 +20,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import JsonRows, atomic_write_json, console, export_inputs, refuse_input_path
-from wire_bits import column_records, read_parquet, rows_at, selected_batches, text_mask
+from wire_bits import column_records, read_parquet, require_projection, rows_at, selected_batches, text_mask
 
 #: Event groups the export emits (crates/vrf-container/src/event.rs); a name
 #: not in that list would silently match no row, so none is listed unmeasured.
@@ -49,6 +49,7 @@ def _samples(export, start, end, pawn):
         return keep if end is None else pc.and_(keep, pc.less(times, end))
 
     with pq.ParquetFile(export / "movement.parquet", pre_buffer=False) as reader:
+        require_projection(reader, ("character_net_guid",))
         for base, batch, mask in selected_batches(reader, MOVEMENT, selected, window=("time_ms", start, end)):
             positions = pc.indices_nonzero(mask)
             if not len(positions):

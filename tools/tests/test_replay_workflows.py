@@ -535,6 +535,24 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         self.assertEqual(len(doc["movement"]), 1)
         self.assertNotIn("pos_x", doc["movement"][0])
 
+    def test_movement_requires_mask_column_and_keeps_packet_id_late(self):
+        root = self.export(["roundStarted"])
+        out = root / "report"
+        out.write_bytes(b"previous")
+        i64 = pa.array([], pa.int64())
+        for table in (pa.table({"time_ms": i64, "packet_id": i64}),
+                      pa.table({"time_ms": [100], "packet_id": [1]})):
+            with self.subTest(table=table.num_rows):
+                pq.write_table(table, root / "movement.parquet")
+                with self.assertRaisesRegex(KeyError, "character_net_guid"):
+                    timeline.build(root, 20, 21, pawn=1)
+                code, _, err = run_cli(timeline.main, "--export", root, "--out", out,
+                                       "--from-ms", "20", "--to-ms", "21", "--pawn", "1")
+                self.assertEqual((code, out.read_bytes()), (1, b"previous"))
+                self.assertIn("character_net_guid", err)
+        pq.write_table(pa.table({"time_ms": i64, "character_net_guid": i64}), root / "movement.parquet")
+        self.assertEqual(timeline.build(root, 20, 21, pawn=1)["movement"], [])
+
     def cli_json(self, root, start, end, pawn):
         doc = timeline.build(root, start, end, pawn=pawn)
         self.assertEqual((type(doc["timeline"]), type(doc["movement"])), (list, list))

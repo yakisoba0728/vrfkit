@@ -872,7 +872,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     caller's `mask` must already reject rows outside the window: the skip only
     saves reading them, and ordinals still count the skipped rows.
 
-    `probe_columns` first reads only those columns per row group and skips a
+    `probe_columns` first reads only those required columns per row group and skips a
     group whose `mask` matches no row there; `mask` must only read those
     columns in that pass. It halves work for a selective predicate on a large
     table with one column dictionary. Smaller `batch_size` limits the live
@@ -917,6 +917,8 @@ def selected_batches(source, columns, mask, window=None, probe_columns=None, *, 
     else:
         index = (source.schema_arrow.names.index(window[0])
                  if window is not None else None)
+        if probe_columns is not None:
+            require_projection(source, probe_columns)
         plan = range(source.num_row_groups)
     for group in plan:
         options = {}
