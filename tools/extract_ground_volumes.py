@@ -35,8 +35,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import sha256_file as sha, staged_output, write_line
-from replication_schema import checkpoint_groups
-from wire_bits import Bits, InputError, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text_mask
+from wire_bits import (Bits, InputError, WireError, checkpoint_groups, fastarray_header,
+                       iter_selected, load_net_guids, read_parquet, text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"

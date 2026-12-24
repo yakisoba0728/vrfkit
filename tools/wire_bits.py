@@ -1,6 +1,7 @@
 """Bit and Parquet row readers shared by the research extractors."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from io import BytesIO
 
 import numpy as np
@@ -476,6 +477,110 @@ def column_records(table, names=None):
         names = table.column_names
     for row in column_rows(table):
         yield dict(zip(names, row, strict=True))
+
+
+def require_checkpoint_keys(table, *columns):
+    for column in columns:
+        if table[column].null_count:
+            raise InputError(f"null {column} in a checkpoint table")
+
+
+def _checkpoint_coordinate(table, name):
+    """A checkpoint join coordinate is a u32 even in a wider Parquet column."""
+    values = table[name]
+    if values.type == pa.uint32():
+        return values
+    if len(values) and not pa.types.is_integer(values.type):
+        raise InputError(f"expected integer {name} in a checkpoint table")
+    try:
+        return pc.cast(values, pa.uint32())
+    except pa.ArrowInvalid as exc:
+        raise InputError(f"out of range {name} in a checkpoint table") from exc
+
+
+@dataclass
+class CheckpointGroup:
+    scope: int
+    path: str
+    path_index: int | None
+    slots: int | None
+    fields: list = field(default_factory=list)
+
+
+def _checkpoint_join_keys(table, keys):
+    """Pack the two checked u32s, keeping the path index as an independent witness."""
+    scope = _checkpoint_coordinate(table, keys[0])
+    ordinal = _checkpoint_coordinate(table, keys[1])
+    if len(keys) == 3:
+        _checkpoint_coordinate(table, keys[2])
+    return pc.add(pc.multiply(scope, pa.scalar(1 << 32, pa.uint64())), ordinal)
+
+
+def _selected_checkpoint_groups(groups, keys, select, slots):
+    require_checkpoint_keys(groups, *keys, "group_path")
+    packed = _checkpoint_join_keys(groups, keys)
+    # A duplicate in another path can still invalidate a selected group.
+    counts = pc.value_counts(packed)
+    repeated = counts.field("values").filter(pc.greater(counts.field("counts"), 1))
+    conflicts = {value >> 32 for value in repeated.to_pylist()}
+    mask = string_codes(groups["group_path"], select, pa.bool_())
+    selected = {}
+    for key, row in zip(column_values(packed.filter(mask)), column_rows(groups.filter(mask)), strict=True):
+        selected[key] = CheckpointGroup(row[0], row[len(keys)], row[2] if len(keys) == 3 else None,
+                                        row[-1] if slots else None)
+    return selected, conflicts
+
+
+def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None):
+    """Return selected groups and the checkpoint indices with conflicting joins.
+
+    Match by ordinal, cross-checking the path index. Some readers accept a
+    reduced pair of tables with one coordinate omitted on *both* sides. A
+    one-sided omission or a null key can never establish a declaration.
+    Each reader decides how to handle conflicting scopes and repeated handles.
+    """
+    with (pq.ParquetFile(export / "checkpoint_export_groups.parquet", pre_buffer=False) as g,
+          pq.ParquetFile(export / "checkpoint_export_fields.parquet", pre_buffer=False) as f):
+        group_keys, field_keys = ["checkpoint_index"], ["checkpoint_index"]
+        for left, right in (("ordinal", "group_ordinal"), ("path_name_index", "path_name_index")):
+            if left in g.schema_arrow.names and right in f.schema_arrow.names:
+                group_keys.append(left)
+                field_keys.append(right)
+            elif left != optional_key or left in g.schema_arrow.names or right in f.schema_arrow.names:
+                raise InputError(f"missing checkpoint declaration key {left} or {right}")
+        group_columns = [*group_keys, "group_path"]
+        field_columns = [*field_keys, "handle", "rendered_name"]
+        if checksum:
+            field_columns.append("compatible_checksum")
+        if slots:
+            group_columns.append("declared_slots")
+        for source, names in ((g, group_columns), (f, field_columns)):
+            if missing := set(names).difference(source.schema_arrow.names):
+                raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
+        selected, conflicts = _selected_checkpoint_groups(
+            g.read(columns=group_columns, use_threads=False), group_keys, select, slots
+        )
+        wanted = pa.array(list(selected), pa.uint64())
+        by_index = list(selected.values())
+        for batch in f.iter_batches(columns=field_columns, use_threads=False):
+            require_checkpoint_keys(batch, *field_columns)
+            keys = _checkpoint_join_keys(batch, field_keys)
+            if not selected:
+                continue
+            indices = pc.index_in(keys, value_set=wanted)
+            if indices.null_count == len(indices):
+                continue
+            mask = indices.is_valid()
+            members = batch.select(field_columns[2:]).filter(mask)
+            for index, row in zip(column_values(indices.filter(mask)), column_rows(members), strict=True):
+                group = by_index[index]
+                if len(field_keys) == 3:
+                    if group.path_index != row[0]:
+                        conflicts.add(group.scope)
+                        continue
+                    row = row[1:]
+                group.fields.append(row)
+    return selected.values(), conflicts
 
 
 def read_selected(path, columns, mask):

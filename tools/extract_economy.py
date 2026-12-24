@@ -51,8 +51,8 @@ import pyarrow.compute as pc
 from atomic_io import run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
-from replication_schema import checkpoint_groups
-from wire_bits import InputError, iter_selected, read_parquet, read_selected, text, parse_array
+from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_parquet,
+                       read_selected, text)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"

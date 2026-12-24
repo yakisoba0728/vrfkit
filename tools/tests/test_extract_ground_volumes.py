@@ -4,6 +4,7 @@ Every fixture is built bit by bit from the grammar in the tool's docstring, so
 a test names the wire property it pins and fails when the decoder stops
 enforcing it. No replay bytes or player data are used.
 """
+import inspect
 import json
 from pathlib import Path
 import struct
@@ -659,6 +660,7 @@ class CliTests(TempDirTestCase):
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         self.assertEqual(receipt["items_sha256"], gv.sha(out / "items.ndjson"))
         self.assertEqual(receipt["wire_bits_sha256"], gv.sha(Path(gv.__file__).with_name("wire_bits.py")))
+        self.assertEqual(receipt["wire_bits_sha256"], gv.sha(Path(inspect.getsourcefile(gv.checkpoint_groups))))
         self.assertEqual(receipt["declarations"]["cnc_declared_slots"], 2)
         item = json.loads((out / "items.ndjson").read_text(encoding="utf-8"))
         self.assertEqual(item["physical_row_ordinal"], 1)

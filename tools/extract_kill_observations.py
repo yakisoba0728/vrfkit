@@ -10,9 +10,8 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli, sha256_file as sha
-from replication_schema import checkpoint_groups
-from wire_bits import (InputError, column_values, exact_ref, iter_selected, parse_array,
-                       read_parquet, text_mask, weapon_theme)
+from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, iter_selected,
+                       parse_array, read_parquet, text_mask, weapon_theme)
 
 SCHEMA_VERSION = 1
 GROUP = "/Script/ShooterGame.PlayerMatchStatsComponent"

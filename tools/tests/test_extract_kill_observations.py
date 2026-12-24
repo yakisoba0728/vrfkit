@@ -1,4 +1,4 @@
-import copy, json, tempfile, unittest
+import copy, inspect, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 import pyarrow as pa, pyarrow.parquet as pq
@@ -94,6 +94,8 @@ class BuildScopeTests(unittest.TestCase):
                 self.assertEqual(result["provenance"]["replay_build"], branch)
                 self.assertEqual(result["provenance"]["wire_bits_sha256"],
                                  tool.sha(Path(tool.__file__).with_name("wire_bits.py")))
+                self.assertEqual(result["provenance"]["wire_bits_sha256"],
+                                 tool.sha(Path(inspect.getsourcefile(tool.checkpoint_groups))))
                 self.assertEqual(result["counts"]["fields"]["parent_rows"], 1)
                 [record] = result["observations"]
                 self.assertTrue(record["members"]["did_kill_trigger_finisher"])
