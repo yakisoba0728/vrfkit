@@ -1,4 +1,5 @@
 """Independent synthetic two-sided holds with timed state and controller inputs."""
+import hashlib
 import json
 import struct
 import unittest
@@ -411,7 +412,9 @@ class InteractionEffectTests(TempDirTestCase):
     def test_effect_history_stays_distinct_from_the_hold(self):
         source, out = self.source()
         result = tool.extract(source, out, with_effects=True)
-        self.assertIn("effects/receipt.json", result["artifacts_sha256"])
+        child = (out / "effects" / "receipt.json").read_bytes()
+        self.assertEqual(result["artifacts_sha256"]["effects/receipt.json"],
+                         hashlib.sha256(child).hexdigest())
         self.assertIn("checkpoint_fields.parquet", result["input_sha256_before"])
         self.assertEqual(result["effect_counts"]["holds_with_observations"], 1)
         hold, = read(out, "holds")
@@ -421,7 +424,9 @@ class InteractionEffectTests(TempDirTestCase):
                           entry["delete_minus_end_ms"]), (2100, 2084, -16))
         self.assertEqual(read(out / "effects", "histories"), [entry["history"]])
         plain = out.parent / "plain"
-        tool.extract(source, plain)
+        plain_result = tool.extract(source, plain)
+        self.assertNotIn("effects/receipt.json", plain_result["artifacts_sha256"])
+        self.assertFalse((plain / "effects").exists())
         self.assertNotIn("interaction_effects", read(plain, "holds")[0])
 
     def test_no_cross_actor_nearest_time_or_similarly_named_effect(self):

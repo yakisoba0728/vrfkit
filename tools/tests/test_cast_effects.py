@@ -1,4 +1,5 @@
 """Synthetic casts, map click RPCs and gameplay effects, no replay fixtures."""
+import hashlib
 import json
 import math
 import struct
@@ -202,6 +203,9 @@ class IntegrationTests(TempDirTestCase):
         src = synthetic(root)
         out = root / "report"
         receipt = tool.extract(src, out)
+        child = (out / "effects" / "receipt.json").read_bytes()
+        self.assertEqual(receipt["artifacts_sha256"]["effects/receipt.json"],
+                         hashlib.sha256(child).hexdigest())
         counts = receipt["counts"]
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         self.assertEqual((counts["rejected"], counts["contexts"], counts["linked_updates"]), (0, 1, 2))

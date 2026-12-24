@@ -1,4 +1,5 @@
 """Independent polygons, movement rows and source windows for patch joins."""
+import hashlib
 import json
 import math
 import unittest
@@ -234,6 +235,10 @@ class ReportTests(TempDirTestCase):
         src = synthetic_export(root)
         out = root / "report"
         receipt = report.extract(src, out)
+        for child in ("effects", "ground"):
+            raw = (out / child / "receipt.json").read_bytes()
+            self.assertEqual(receipt["artifacts_sha256"][f"{child}/receipt.json"],
+                             hashlib.sha256(raw).hexdigest())
         self.assertEqual(receipt["counts"]["rejected"], 0)
         self.assertEqual(receipt["counts"]["inside_xy"], 2)
         self.assertEqual(receipt["counts"]["source_equals_instigator"], 1)
