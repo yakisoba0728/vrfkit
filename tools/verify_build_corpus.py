@@ -21,7 +21,6 @@ import re
 import subprocess
 import time
 
-
 from atomic_io import atomic_write_text, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
@@ -175,17 +174,33 @@ def checkout_commit():
         return subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=REPO, text=True, encoding="utf-8",
             errors="strict", stderr=subprocess.DEVNULL, timeout=60).strip()
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
 
 
 def audit_one(entry, exe, work, specifications, strict_guid_case=False):
     digest, replay = entry
     directory = work / digest
-    directory.mkdir()
-    result = {"sha256": digest, "bytes": replay.stat().st_size,
+    result = {"sha256": digest, "bytes": None,
               "branch": None, "failures": [], "counts": {}}
+
     try:
+        directory.mkdir()
+    except OSError as exc:
+        result["failures"].append(f"{type(exc).__name__}: cannot create private directory")
+        return result
+
+    def fail(exc):
+        try:
+            with (directory / "error.txt").open("a", encoding="utf-8") as stream:
+                stream.write(str(exc) + "\n")
+            detail = "see private error.txt"
+        except (OSError, UnicodeError):
+            detail = "private error.txt unavailable"
+        result["failures"].append(f"{type(exc).__name__}: {detail}")
+
+    try:
+        result["bytes"] = replay.stat().st_size
         code, text = summary_counters.vrfkit(exe, "validate", replay, timeout=1800)
         (directory / "validate.log").write_text(text, encoding="utf-8")
         branch, counts = validation_counts(text, code)
@@ -232,9 +247,11 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         # error (a malformed manifest shape, an unforeseen decode error) must not
         # abort a multi-hour audit before --output is written. Details and paths
         # remain private. Public reports identify this input by digest.
-        (directory / "error.txt").write_text(str(exc), encoding="utf-8")
-        result["failures"].append(f"{type(exc).__name__}: see private error.txt")
-    atomic_write_text(directory / "result.json", json.dumps(result, indent=2) + "\n")
+        fail(exc)
+    try:
+        atomic_write_text(directory / "result.json", json.dumps(result, indent=2) + "\n")
+    except (OSError, ValueError) as exc:
+        fail(exc)
     return result
 
 
@@ -328,6 +345,13 @@ def main(argv=None):
         parser.error("positive jobs, an executable and existing corpus directories are required")
     if not args.evidence.is_file():
         parser.error("an existing evidence file is required")
+    try:
+        return _verify(args, parser)
+    except OSError:
+        parser.error("cannot read verification inputs or write audit files")
+
+
+def _verify(args, parser):
     args.work_dir = _new_path(parser, args.work_dir)
     args.output = _new_path(parser, args.output)
     _check_report_location(parser, args.work_dir, args.output)
@@ -335,18 +359,22 @@ def main(argv=None):
     if not files:
         parser.error("no replay files found")
     try:
-        specifications = strict_json_loads(args.evidence.read_text(encoding="utf-8"))
+        evidence_bytes = args.evidence.read_bytes()
+        specifications = strict_json_loads(evidence_bytes.decode("utf-8"))
         evidence.check_specifications(specifications)
     except OSError:
         parser.error("cannot read evidence file")
     except ValueError:
         parser.error("invalid evidence file")
-    args.work_dir.mkdir(parents=True)
     unique = {}
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for path, digest in zip(files, pool.map(sha256_file, files)):
-            unique.setdefault(digest, path)
+    try:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for path, digest in zip(files, pool.map(sha256_file, files)):
+                unique.setdefault(digest, path)
+    except OSError:
+        parser.error("cannot read replay file")
     print(f"{len(files)} paths; {len(unique)} unique replays; {len(files)-len(unique)} duplicates", flush=True)
+    args.work_dir.mkdir(parents=True, mode=0o700)
     atomic_write_text(args.work_dir / "inputs.json", json.dumps(
         {digest: str(path) for digest, path in unique.items()}, indent=2) + "\n")
     tracked_sources = sorted((REPO / "crates").rglob("*.rs")) + sorted((REPO / "crates").rglob("Cargo.toml")) + [REPO / "Cargo.lock", REPO / "Cargo.toml"]
@@ -358,7 +386,7 @@ def main(argv=None):
                   "checkout_commit": checkout_commit(),
                   "checkout_sources_sha256": source_digest, "exe_sha256": exe_hash,
                   "runner_sha256": sha256_file(Path(__file__)),
-                  "evidence_sha256": sha256_file(args.evidence),
+                  "evidence_sha256": hashlib.sha256(evidence_bytes).hexdigest(),
                   "discovered_paths": len(files), "unique_replays": len(unique),
                   "duplicates": len(files)-len(unique),
                   "corpus_sha256": hashlib.sha256("\n".join(sorted(unique)).encode()).hexdigest()}
@@ -384,6 +412,7 @@ def main(argv=None):
         if rows and progress.written != len(rows):
             atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
     changed = sha256_file(args.exe) != exe_hash
+    rows.sort(key=lambda row: row["sha256"])
     builds = summarize(rows)
     build_errors = [f"{branch}: no observed checkpoint decoding"
                     for branch, build in builds.items()
