@@ -6,13 +6,14 @@ Disagreements are measurements, never an invitation to change a reported life.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from damage_arrays import LIFE
 from health_calls import BY_SECTION, CHANGE, DECAY
 
 AT = ("first_row_ordinal", "last_row_ordinal", "time_ms", "packet_id", "channel_index",
       "actor_net_guid", "object_net_guid", "function")
+POINT = (*AT, "element_index", "life_result", "event_index", "respawn_number")
 
 
 def _before(previous, item):
@@ -22,7 +23,7 @@ def _before(previous, item):
 
 
 def _point(row):
-    return {k: row[k] for k in (*AT, "element_index", "life_result", "event_index", "respawn_number")}
+    return {k: row[k] for k in POINT}
 
 
 def _compare(record, prior, element):
@@ -41,7 +42,12 @@ def _compare(record, prior, element):
         prior_to_previous=older,
         prior_to_previous_residual=older["life_result"] + change - life if older else None,
     )
-    prior[:] = [*prior[-1:], _point(record)]
+    point = _point(record)
+    if len(prior) > 1:
+        prior[0] = prior[1]
+        prior[1] = point
+    else:
+        prior.append(point)
 
 
 class _Sweep:
@@ -106,7 +112,10 @@ class Sections:
             return []
         params = call["parameters"]
         elements = params.get(LIFE, params.get(BY_SECTION, ()))
-        counts = Counter(item["ChangedComponent"] for item in elements)
+        counts = {}
+        for item in elements:
+            ref = item["ChangedComponent"]
+            counts[ref] = counts.get(ref, 0) + 1
         self._track(call, elements, counts)
         by_section = self.previous[actor]
         life = params.get("RespawnNumber" if call["function"] == CHANGE else "VictimRespawnNumber")
@@ -118,10 +127,16 @@ class Sections:
             repeated = counts[ref] > 1
             if repeated:
                 by_section.pop(key, None)
-            prior = by_section.setdefault(key, []) if ref and not repeated else []
-            record = {**{k: call[k] for k in AT}, "element_index": index, "section_net_guid": ref,
-                      "section_path": path, "section_outer_net_guid": outer, "repeated_reference": repeated,
-                      "event_index": params.get("LifeChangeEventIndex"), "respawn_number": life}
+            if ref and not repeated:
+                prior = by_section.get(key)
+                if prior is None:
+                    prior = by_section[key] = []
+            else:
+                prior = []
+            record = {k: call[k] for k in AT}
+            record.update(element_index=index, section_net_guid=ref, section_path=path,
+                          section_outer_net_guid=outer, repeated_reference=repeated,
+                          event_index=params.get("LifeChangeEventIndex"), respawn_number=life)
             _compare(record, prior, element)
             observations.append(record)
         return observations

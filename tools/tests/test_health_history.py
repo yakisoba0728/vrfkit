@@ -98,6 +98,25 @@ class TestBalances(unittest.TestCase):
         item, = read.observe(call(3, DAMAGE, [(84, 10., -5.)]))
         self.assertIsNone(item["previous"])
 
+    def test_record_order_and_previous_snapshots(self):
+        reader = history.Sections(REG)
+        first, = reader.observe(call(1, HEAL, [(84, 7., 2.)]))
+        second, = reader.observe(call(2, HEAL, [(84, 11., 4.)]))
+        third, = reader.observe(call(3, HEAL, [(84, 18., 7.)]))
+        self.assertEqual(list(first), [
+            "first_row_ordinal", "last_row_ordinal", "time_ms", "packet_id", "channel_index",
+            "actor_net_guid", "object_net_guid", "function", "element_index", "section_net_guid",
+            "section_path", "section_outer_net_guid", "repeated_reference", "event_index",
+            "respawn_number", "life_result", "delta_life", "alive_after_change",
+            "change_for_comparison", "previous", "residual", "opposite_residual",
+            "prior_to_previous", "prior_to_previous_residual"])
+        self.assertEqual(list(second["previous"]), [
+            "first_row_ordinal", "last_row_ordinal", "time_ms", "packet_id", "channel_index",
+            "actor_net_guid", "object_net_guid", "function", "element_index", "life_result",
+            "event_index", "respawn_number"])
+        self.assertEqual((second["previous"]["life_result"], third["previous"]["life_result"],
+                          third["prior_to_previous"]["life_result"]), (7., 11., 7.))
+
 
 class TestSweeps(unittest.TestCase):
     first = [(84, 100., -13.), (86, 0., 0.), (96, 18., 0.)]

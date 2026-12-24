@@ -198,6 +198,22 @@ class TestHealthCalls(unittest.TestCase):
         self.assertEqual(result["parameters"]["HealTaken"], 3.)
         self.assertEqual(result["parameters"]["LifeChangeBySection"][0]["DeltaLife"], 0.5)
 
+    def test_result_and_parameter_key_order(self):
+        result = decoder().decode(call())
+        self.assertEqual(list(result), ["function", "parameters"])
+        self.assertEqual(list(result["parameters"]), ["HealTaken", "LifeChangeBySection",
+                                                      "EventInstigator", "EventInstigatorPawn", "HealCauser"])
+        result = decoder().decode(call(RESET))
+        self.assertEqual(list(result["parameters"]), ["LifeChangeEvents", "bAliveOnServer", "Character",
+                                                      "NetTimestamp", "RespawnNumber", "LifeChangeEventIndex"])
+
+    def test_coordinates_are_checked_on_every_row(self):
+        rows = call()
+        for field, value in (("time_ms", 200), ("packet_id", 16), ("channel_index", 13),
+                             ("actor_net_guid", 81), ("object_net_guid", 83),
+                             ("group_path", ROOT), ("handle", 999)):
+            self.rejected(decoder(), edit(rows, 2, **{field: value}))
+
     def test_placed_heal_ends_at_parent_and_checks_the_entire_static_chain(self):
         level = "Ascent_Gameplay_Dynamic"
         reg = {81: ("WindowShieldA1", 91), 83: ("DamageHandlerComponent", 81),
