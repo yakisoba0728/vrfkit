@@ -651,6 +651,9 @@ class ParquetHelperTests(TempDirTestCase):
         for part in (column, column.slice(1, 4), pa.chunked_array([], type=column.type)):
             with self.subTest(values=part.to_pylist()):
                 expected = [v is None for v in part.to_pylist()]
+                self.assertEqual(wire.present(part).to_pylist(), [not v for v in expected])
+                mask = wire.text_mask(pa.table({"n": part}), "n", lambda s: wire.pc.starts_with(s, "x"))
+                self.assertEqual(mask.to_pylist(), [None if v else True for v in expected])
                 self.assertEqual(wire.dictionary_column_to_pylist(part), part.to_pylist())
                 self.assertEqual(wire.string_flags(part, lambda v: v is None).to_pylist(), expected)
                 self.assertEqual(wire.string_codes(part, lambda v: int(v is None)).to_pylist(),

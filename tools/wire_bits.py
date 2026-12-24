@@ -336,8 +336,11 @@ def load_net_guids(export, *columns):
 
 def present(column):
     """Validity of a batch column, including nulls in dictionary values."""
-    if pa.types.is_dictionary(column.type) and column.dictionary.null_count:
-        return pc.fill_null(pc.is_valid(column.dictionary).take(column.indices), False)
+    if pa.types.is_dictionary(column.type):
+        if isinstance(column, pa.ChunkedArray):
+            return pa.chunked_array([present(c) for c in column.chunks], type=pa.bool_())
+        if column.dictionary.null_count:
+            return pc.fill_null(pc.is_valid(column.dictionary).take(column.indices), False)
     return pc.is_valid(column)
 
 
