@@ -1,0 +1,119 @@
+"""End-to-end replay evidence, snapshot isolation and redaction."""
+from __future__ import annotations
+
+import hashlib
+import json
+
+from support import TempDirTestCase, run_cli
+from blind_report_fixtures import actors, checkpoint, fixture
+import extract_blinds as tool
+
+
+class BlindReport(TempDirTestCase):
+    def report(self, *, bad=None, saved=False, broken=None, code=0):
+        root = self.tmp()
+        src, out = fixture(root, bad=bad), root / "report"
+        args = ["--export-dir", src, "--out-dir", out]
+        if saved:
+            checkpoint(src, bad=broken)
+            args.append("--with-checkpoints")
+        status, stdout, stderr = run_cli(tool.main, *args)
+        self.assertEqual((status, stderr), (code, ""))
+        receipt = json.loads((out / "receipt.json").read_bytes())
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertEqual(receipt["replay_build"], actors.BUILD)
+        self.assertIs(receipt["with_checkpoints"], saved)
+        self.assertEqual(receipt["movement_shift_ticks"], 16)
+        counts, reasons = receipt["counts"], receipt["rejection_reasons"]
+        self.assertEqual([counts, reasons], list(map(json.loads, stdout.splitlines())))
+        self.assertEqual(counts["rejected"], sum(reasons.values()))
+        self.assertEqual(bool(reasons), bool(code))
+        self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
+        inputs = {"manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet",
+                  "movement.parquet"}
+        if saved:
+            inputs.update("checkpoint_"+x+".parquet" for x in ("actors", "net_guids", "fields",
+                                                                "export_groups", "export_fields"))
+        self.assertEqual(set(receipt["input_sha256_before"]), inputs)
+        self.assertEqual(set(receipt["source_sha256"]), set(tool.SOURCES))
+        self.assertTrue({"blind_assets.py", "blind_bursts.py", "blind_history.py", "blind_manager.py",
+                         "blind_cues.py", "blind_motion.py", "blind_geometry.py", "blind_casts.py",
+                         "ability_views.py", "ability_stream.py", "blind_targets.py", "blind_effects.py",
+                         "blind_sources.py", "blind_populations.py", "movement_timeline.py", "movement_wire.py", "team_history.py",
+                         "resource_respawns.py", "extract_blinds.py"} <= set(tool.SOURCES))
+        hashes = receipt["output_sha256"]
+        files = {}
+        for path in out.glob("*.ndjson"):
+            data = path.read_bytes()
+            self.assertNotIn(actors.ONE.encode(), data)
+            self.assertNotIn(actors.ONE.encode().hex().encode(), data)
+            self.assertNotIn(b"private".hex().encode(), data)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), hashes[path.name])
+            rows = list(map(json.loads, data.splitlines()))
+            self.assertEqual(len(rows), counts[path.stem])
+            files[path.stem] = rows
+        self.assertEqual(set(files), set(tool.OUTPUTS))
+        self.assertEqual(len(files), len(hashes))
+        return files, counts
+
+    def test_sources_snapshots_clocks_and_controls(self):
+        files, counts = self.report(saved=True)
+        self.assertEqual([r["status"] for r in files["writes"]], ["decoded"] * 4)
+        self.assertEqual(len(files["snapshot_writes"]), 1)
+        self.assertEqual(len(files["tracks"]), 2)
+        self.assertEqual(counts["entries"], 1)
+        self.assertEqual(counts["played"], 1)
+        self.assertEqual(counts["stopped"], 1)
+        self.assertEqual(counts["compared_views"], 1)
+        self.assertEqual(counts["matching_snapshots"], 1)
+        self.assertEqual(counts["cleared_causers"], 1)
+        entry, = files["entries"]
+        self.assertEqual(entry["phase"]["phase"], 4)
+        self.assertEqual(entry["config_path"], "BlindConfig_Guide_E_Flash_C")
+        self.assertEqual(entry["source"]["inventory"]["item_net_guid"], 104)
+        self.assertEqual(entry["participants"]["target"]["body"]["player_state_net_guid"], 30)
+        self.assertEqual(entry["participants"]["caster"]["body"]["player_state_net_guid"], 90)
+        self.assertEqual(entry["effects"]["start_difference"], 0)
+        self.assertEqual(entry["effects"]["stop_difference"], 0)
+        self.assertEqual(entry["motion"]["aligned"]["view"]["flight_ms"], 485)
+        self.assertIsNotNone(entry["motion"]["shifted"]["view"])
+        self.assertIsNone(entry["statistic"]["write_index"])
+        snapshot, = files["snapshots"]
+        self.assertEqual(snapshot["values"]["CausingActor"], 0)
+        self.assertEqual(snapshot["main"], dict(entry_index=0, causer_cleared=True))
+        self.assertEqual(snapshot["config_path"], entry["config_path"])
+        burst, = files["bursts"]
+        self.assertTrue(burst["hit_confirm"])
+        self.assertFalse(burst["enemy_agrees"])
+        self.assertEqual(burst["cue_row"], files["cues"][0]["first_row_ordinal"])
+        self.assertEqual(burst["entries"][0]["entry_index"], 0)
+        self.assertTrue(files["updates"][0]["redacted"])
+
+    def test_corruption_keeps_rows_and_disables_comparisons(self):
+        for bad, population in (("manager", "writes"), ("source", "source_references"), ("identity", "references"),
+                                ("asset", "entries"), ("play", "effects"), ("cue", "cues"), ("cast", "updates")):
+            with self.subTest(bad=bad):
+                files, counts = self.report(bad=bad, code=1)
+                self.assertTrue(any(r["status"] != "decoded" for r in files[population]))
+                self.assertEqual(len(files["writes"]), 4)
+                self.assertEqual(counts["compared_views"], 0)
+                for entry in files["entries"]:
+                    self.assertIsNone(entry["motion"])
+                    self.assertEqual(entry["statistic"]["basis"], "rejected_input")
+                self.assertIsNone(files["bursts"][0]["enemy_agrees"])
+        for bad in ("bits", "asset"):
+            files, counts = self.report(saved=True, broken=bad, code=1)
+            self.assertEqual(counts["matching_snapshots"], 0)
+            self.assertEqual(len(files["snapshot_writes"]), 1)
+            self.assertEqual(counts["compared_views"], 1)
+
+    def test_missing_inputs_and_existing_results(self):
+        root = self.tmp()
+        src, out = fixture(root), root / "report"
+        args = ("--export-dir", src, "--out-dir", out)
+        self.assertEqual(run_cli(tool.main, *args, "--with-checkpoints")[0], 1)
+        self.assertFalse(out.exists())
+        self.assertEqual(run_cli(tool.main, *args)[0], 0)
+        saved = (out / "receipt.json").read_bytes()
+        self.assertEqual(run_cli(tool.main, *args)[0], 1)
+        self.assertEqual((out / "receipt.json").read_bytes(), saved)

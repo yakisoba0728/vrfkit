@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import pyarrow.compute as pc
 
+from blind_assets import resolve
 from blind_history import History
 from blind_manager import ARRAY, GROUP, LONGEST, Decoder
 from combat_reports import COORDS
@@ -116,10 +117,22 @@ def read(rows, build, scopes, registries, actors):
     return Population(writes, [entry for history in histories.values() for entry in history.entries])
 
 
+def _configured(population, registries):
+    for entry in population.entries:
+        scope = entry["checkpoint_index"]
+        try:
+            rule = resolve(registries[scope], entry["values"]["BlindConfig"])
+            entry.update(status="decoded", config_path=rule.config[0], config_package=rule.config[1])
+        except WireError as exc:
+            entry.update(status=str(exc), config_path=None, config_package=None)
+    return population
+
+
 def main_stream(export, roster):
     rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, probe_columns=["group_path", "field_name"])
-    return read(rows, roster.build, {None: Declarations(roster.declared)},
-                {None: roster.registry}, {None: roster.actors})
+    registries = {None: roster.registry}
+    population = read(rows, roster.build, {None: Declarations(roster.declared)}, registries, {None: roster.actors})
+    return _configured(population, registries)
 
 
 def checkpoints(export, manifest):
@@ -132,4 +145,4 @@ def checkpoints(export, manifest):
         raise WireError("blind_missing_index")
     declared = read_declarations(export, manifest, {GROUP})
     registries, actors = checkpoint_registries(export, indices)
-    return read(rows, manifest["replay_build"], declared, registries, actors)
+    return _configured(read(rows, manifest["replay_build"], declared, registries, actors), registries)
