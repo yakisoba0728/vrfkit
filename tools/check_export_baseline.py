@@ -37,7 +37,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file, strict_json_loads
+from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, sha256_file, strict_json_loads
 from wire_bits import column_rows, read_parquet, require_projection
 
 REPO = Path(__file__).resolve().parent.parent
@@ -542,7 +542,7 @@ def main() -> int:
         stored = sc.load_baseline(args.baseline, label="replay",
                                   sections=BASELINE_SECTIONS, records="parquet")
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     obsolete = sc.obsolete_baseline(stored.get("counters", {}))
     if not args.update and obsolete:
@@ -551,7 +551,7 @@ def main() -> int:
     refusal = args.update and sc.machine_path(args.replay, stored.get("replay"), "replay",
                                               args.baseline)
     if refusal:
-        print(refusal, file=sys.stderr)
+        console(refusal, file=sys.stderr)
         return 2
     replay = sc.baseline_input(args.replay, stored.get("replay", ""))
     if replay is None or not replay.exists():
@@ -580,13 +580,13 @@ def main() -> int:
         return verdict
     c = current["counters"]
     n_identities = len(cross_check_identities(c, current["parquet"]))
-    print(f"OK: {replay.name} matches the baseline "
-          f"(NetGUID rows {c['net_guid_rows']}, "
-          f"blocks {c['content_blocks']}, fields {c['fields']}, "
-          f"rpcs {c['rpcs']}, movement {c['movement_rows']}, "
-          f"events {c['event_rows']}, "
-          f"decode errors {c['overlay_decode_errors']}); "
-          f"{n_identities} printed counters cross-check against their Parquet files")
+    console(f"OK: {replay.name} matches the baseline "
+            f"(NetGUID rows {c['net_guid_rows']}, "
+            f"blocks {c['content_blocks']}, fields {c['fields']}, "
+            f"rpcs {c['rpcs']}, movement {c['movement_rows']}, "
+            f"events {c['event_rows']}, "
+            f"decode errors {c['overlay_decode_errors']}); "
+            f"{n_identities} printed counters cross-check against their Parquet files")
     return 0
 
 

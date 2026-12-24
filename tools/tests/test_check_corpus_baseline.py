@@ -280,12 +280,32 @@ class NoCorpusNamedTests(unittest.TestCase):
 
 
 class MalformedBaselineTests(TempDirTestCase):
-    def run_main(self, baseline: Path, *extra: str):
+    def run_main(self, baseline: Path, *extra: str, encoding=None):
         with mock.patch.object(guard, "measure", return_value=measurement({"a.vrf": CLEAN_ENTRY})) as measured:
             code, output, _ = run_cli(
                 guard.main, "--baseline", baseline, "--exe", sys.executable,
-                *extra, prog="check_corpus_baseline.py", merged=True)
+                *extra, prog="check_corpus_baseline.py", merged=True, encoding=encoding)
         return code, output, measured
+
+    def test_malformed_baseline_path_on_a_restricted_console(self):
+        baseline = self.tmp() / "baseline-결과.json"
+        baseline.write_bytes(b"null")
+        code, output, measured = self.run_main(baseline, encoding="cp1252")
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertIn("\\uacb0\\uacfc", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), b"null")
+
+    def test_absolute_corpus_path_is_refused_on_a_restricted_console(self):
+        baseline = self.tmp() / "baseline.json"
+        code, output, measured = self.run_main(
+            baseline, "--update", "--corpus", baseline.parent / "결과", encoding="cp1252")
+        self.assertEqual(code, 2, output)
+        self.assertIn("--corpus \\uacb0\\uacfc", output)
+        measured.assert_not_called()
+        self.assertFalse(baseline.exists())
 
     def test_unreadable_or_non_object_baseline_fails_before_measuring(self):
         root = self.tmp()

@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 import overlay_mirror
-from atomic_io import atomic_write_text, strict_json_loads
+from atomic_io import atomic_write_text, console, strict_json_loads
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -268,7 +268,7 @@ def main() -> int:
     manifests = [d / "manifest.json" for d in args.export]
     missing = [m for m in manifests if not m.is_file()]
     if missing:
-        print(f"FAILED: no manifest at {missing[0]}", file=sys.stderr)
+        console(f"FAILED: no manifest at {missing[0]}", file=sys.stderr)
         return 2
 
     table = load_overlay_table()
@@ -276,11 +276,11 @@ def main() -> int:
     try:
         resolved, conflicts = learn(manifests, table, scoped_checksums)
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
 
     for checksum, (types, names) in sorted(conflicts.items()):
-        print(f"  dropped {checksum}: {names} declared as {types}")
+        console(f"  dropped {checksum}: {names} declared as {types}")
     print(f"{len(table)} table entries, {len(manifests)} manifest(s) -> "
           f"{len(resolved)} checksums, {len(conflicts)} dropped, "
           f"{len(scoped_checksums)} scoped checksums excluded")
@@ -302,15 +302,15 @@ def main() -> int:
     for checksum, (was, now) in sorted(verdict.disagreed.items())[:10]:
         print(f"  DISAGREE {checksum}: committed {was}, learned {now}")
     for checksum, (was, types, names) in sorted(verdict.ambiguous.items())[:10]:
-        print(f"  AMBIGUOUS {checksum} ({names}): committed {was}, donors now "
-              f"disagree over {types} -- no candidate is safe")
+        console(f"  AMBIGUOUS {checksum} ({names}): committed {was}, donors now "
+                f"disagree over {types} -- no candidate is safe")
 
     if args.check:
         if not verdict.ok:
             for checksum, (was, types, names) in sorted(
                     verdict.contradicted.items())[:10]:
-                print(f"  RULED OUT {checksum} ({names}): committed {was}, "
-                      f"donors declare {types}", file=sys.stderr)
+                console(f"  RULED OUT {checksum} ({names}): committed {was}, "
+                        f"donors declare {types}", file=sys.stderr)
             print(f"FAILED: {len(verdict.disagreed)} checksum(s) map two ways, "
                   f"{len(verdict.contradicted)} committed checksum(s) are ruled "
                   f"out, and {len(verdict.ambiguous)} are ambiguous under these "
@@ -324,20 +324,20 @@ def main() -> int:
     problems = retype_problems(verdict, set(args.retype))
     if problems:
         for line in problems:
-            print(f"  REFUSED --retype {line}", file=sys.stderr)
+            console(f"  REFUSED --retype {line}", file=sys.stderr)
         print(f"FAILED: {len(problems)} --retype request(s) refused; nothing written",
               file=sys.stderr)
         return 1
     try:
         widened = merge(committed, resolved, conflicts, retype=args.retype)
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for checksum in sorted(set(args.retype)):
         print(f"  RETYPED {checksum}: {committed[checksum]} -> {widened[checksum]}")
     atomic_write_text(OUT_RS, render(widened))
-    print(f"wrote {OUT_RS} ({len(widened)} checksums, +{len(verdict.new)}, "
-          f"{len(set(args.retype))} retyped)")
+    console(f"wrote {OUT_RS} ({len(widened)} checksums, +{len(verdict.new)}, "
+            f"{len(set(args.retype))} retyped)")
     return 0
 
 

@@ -872,7 +872,7 @@ class MainTests(TempDirTestCase):
     when required."""
 
     def run_main(self, root: Path, *extra: str, corpus_dir: str | None = None,
-                 require: str | None = None):
+                 require: str | None = None, encoding=None):
         current = measurement(actor_closes=0)
         self.assertEqual(guard.cross_checks(current["counters"], current["parquet"]), [],
                          "the stand-in measurement must reach the update")
@@ -885,7 +885,7 @@ class MainTests(TempDirTestCase):
                 os.environ["VRFKIT_REQUIRE_CORPUS"] = require
             code, output, _ = run_cli(guard.main, "--baseline", root / "baseline.json", "--exe",
                                       sys.executable, *extra, prog="check_export_baseline.py",
-                                      merged=True)
+                                      merged=True, encoding=encoding)
         return code, output, measured
 
     def test_bool_or_float_pinned_counters_are_drift_through_the_cli(self):
@@ -925,6 +925,19 @@ class MainTests(TempDirTestCase):
         stored = json.loads((root / "baseline.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["replay"], "match.vrf")
 
+    def test_replay_name_survives_pinning_and_comparison_on_a_restricted_console(self):
+        root = self.tmp()
+        replay = root / "결과.vrf"
+        replay.touch()
+        for args, expected in ((("--replay", replay, "--update"), 2),
+                               (("--replay", replay.name, "--update"), 0), ((), 0)):
+            with self.subTest(args=args):
+                code, output, _ = self.run_main(root, *args, corpus_dir=str(root), encoding="cp1252")
+                self.assertEqual(code, expected, output)
+                if "--update" not in args or expected:
+                    self.assertIn("\\uacb0\\uacfc.vrf", output)
+        self.assertEqual(json.loads((root / "baseline.json").read_bytes())["replay"], replay.name)
+
     def test_an_empty_replay_is_refused_before_measure_or_update(self):
         baseline = self.tmp() / "baseline.json"
         original = b'{"replay": "match.vrf"}'
@@ -958,6 +971,19 @@ class MainTests(TempDirTestCase):
         self.assertIn("FAILED:", output)
         self.assertNotIn("Traceback", output)
         measured.assert_not_called()
+
+    def test_malformed_baseline_path_on_a_restricted_console(self):
+        root = self.tmp() / "결과"
+        root.mkdir()
+        baseline = root / "baseline.json"
+        baseline.write_bytes(b"null")
+        code, output, measured = self.run_main(root, encoding="cp1252")
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertIn("\\uacb0\\uacfc", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), b"null")
 
     def test_unreadable_or_non_object_baseline_fails_before_the_export_runs(self):
         root = self.tmp()

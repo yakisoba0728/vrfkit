@@ -374,6 +374,22 @@ class MalformedEvidenceTests(TempDirTestCase):
         self.assertEqual(code, 2, stderr)
         self.assertIn("FAILED:", stderr)
 
+    def test_malformed_manifest_with_unencodable_path_fails_cleanly_on_cp1252(self):
+        export = self.tmp() / "결과"
+        export.mkdir()
+        manifest = export / "manifest.json"
+        manifest.write_text("[]", encoding="utf-8", newline="\n")
+        with mock.patch.object(gen, "atomic_write_text") as write:
+            code, _, stderr = run_cli(
+                gen.main, "--export", str(export), "--check",
+                prog="extract_checksum_types", encoding="cp1252")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("FAILED:", stderr)
+        self.assertIn("\\uacb0\\uacfc", stderr)
+        self.assertNotIn("Traceback", stderr)
+        write.assert_not_called()
+        self.assertEqual(manifest.read_text(encoding="utf-8"), "[]")
+
     def test_write_mode_merge_conflict_without_retype_is_refused(self):
         temp = self.tmp()
         export = temp / "export"

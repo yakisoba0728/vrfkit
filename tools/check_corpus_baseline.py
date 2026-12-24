@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from atomic_io import console  # noqa: E402
 from validate_corpus import COUNTERS, oracle_entry  # noqa: E402
 from corpus_scan import find_replays  # noqa: E402
 import summary_counters as sc  # noqa: E402
@@ -118,12 +119,12 @@ def main() -> int:
         stored = sc.load_baseline(args.baseline, label="corpus",
                                   sections=BASELINE_SECTIONS, records="per_file")
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     refusal = args.update and sc.machine_path(args.corpus, stored.get("corpus"), "corpus",
                                               args.baseline)
     if refusal:
-        print(refusal, file=sys.stderr)
+        console(refusal, file=sys.stderr)
         return 2
     corpus = sc.baseline_input(args.corpus, stored.get("corpus", ""))
     if corpus is None or not corpus.exists():
