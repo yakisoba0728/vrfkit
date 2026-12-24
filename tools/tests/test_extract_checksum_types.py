@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import TOOLS, TempDirTestCase
+from support import TOOLS, TempDirTestCase, run_cli
 import extract_checksum_types as gen
 
 #: The one multi-field braced type, in the one-line spelling `render` writes.
@@ -323,3 +323,57 @@ class CliGuardTests(TempDirTestCase):
             len(overlap), 0,
             "fixture and committed table share no checksums -- the CI gate "
             "is comparing nothing")
+
+
+class MalformedEvidenceTests(TempDirTestCase):
+    def test_non_object_manifests_groups_and_fields_are_rejected(self):
+        temp = self.tmp()
+        path = temp / "manifest.json"
+        cases = [
+            [],
+            {"net_field_export_groups": {}},
+            {"net_field_export_groups": [None]},
+            {"net_field_export_groups": [{"path": "/g", "fields": {}}]},
+            {"net_field_export_groups": [{"path": "/g", "fields": [None]}]},
+            {"net_field_export_groups": [{"path": [], "fields": []}]},
+            {"net_field_export_groups": [{"path": "/g", "fields": [
+                {"name": [], "compatible_checksum": 1}]}]},
+        ]
+        for value in (True, 1.0, -1, 2 ** 32):
+            field = {"name": "f", "compatible_checksum": value}
+            cases.append({"net_field_export_groups": [{"path": "/g", "fields": [field]}]})
+        for document in cases:
+            with self.subTest(document=document):
+                path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+                with self.assertRaises(ValueError):
+                    gen.learn([path], {})
+
+    def test_malformed_manifest_cli_is_a_failure_not_a_traceback(self):
+        temp = self.tmp()
+        export = temp / "export"
+        export.mkdir()
+        (export / "manifest.json").write_text("[]", encoding="utf-8", newline="\n")
+        code, _, stderr = run_cli(gen.main, "--export", str(export), "--check", prog="extract_checksum_types")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("FAILED:", stderr)
+
+    def test_write_mode_merge_conflict_without_retype_is_refused(self):
+        temp = self.tmp()
+        export = temp / "export"
+        export.mkdir()
+        manifest = {"net_field_export_groups": [{"path": "/g", "fields": [
+            {"name": "f", "compatible_checksum": 1}]}]}
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+        out = temp / "checksum_table.rs"
+        out.write_text(gen.render({1: "FieldType::Float"}), encoding="utf-8", newline="\n")
+        before = out.read_text(encoding="utf-8")
+        with mock.patch.object(gen, "OUT_RS", out), \
+             mock.patch.object(gen, "load_overlay_table",
+                               return_value={("/g", "f"): "FieldType::Int32"}), \
+             mock.patch.object(gen, "load_scoped_checksums", return_value=set()):
+            code, stdout, stderr = run_cli(
+                gen.main, "--export", str(export), prog=str(Path(gen.__file__)))
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("disagree", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(out.read_text(encoding="utf-8"), before)

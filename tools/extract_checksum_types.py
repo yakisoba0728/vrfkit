@@ -92,11 +92,39 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
     seen: dict[int, set[str]] = collections.defaultdict(set)
     names: dict[int, set[str]] = collections.defaultdict(set)
     for path in manifests:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        for group in manifest.get("net_field_export_groups") or []:
-            group_path = group.get("path") or ""
-            for field in group.get("fields") or []:
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError(f"{path}: manifest must be an object")
+        groups = manifest.get("net_field_export_groups")
+        if groups is None:
+            groups = []
+        if not isinstance(groups, list):
+            raise ValueError(f"{path}: net_field_export_groups must be a list")
+        for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError(f"{path}: export group must be an object")
+            group_path = group.get("path")
+            if group_path is None:
+                group_path = ""
+            if not isinstance(group_path, str):
+                raise ValueError(f"{path}: group path must be a string")
+            fields = group.get("fields")
+            if fields is None:
+                fields = []
+            if not isinstance(fields, list):
+                raise ValueError(f"{path}: fields must be a list")
+            for field in fields:
+                if not isinstance(field, dict):
+                    raise ValueError(f"{path}: field must be an object")
                 checksum, name = field.get("compatible_checksum"), field.get("name")
+                if checksum is not None and (
+                        type(checksum) is not int or not 0 <= checksum <= 0xFFFFFFFF):
+                    raise ValueError(f"{path}: compatible_checksum must be a u32")
+                if name is not None and not isinstance(name, str):
+                    raise ValueError(f"{path}: field name must be a string")
                 if checksum is None or not name or checksum in excluded:
                     continue
                 names[checksum].add(name)
@@ -246,7 +274,11 @@ def main() -> int:
 
     table = load_overlay_table()
     scoped_checksums = load_scoped_checksums()
-    resolved, conflicts = learn(manifests, table, scoped_checksums)
+    try:
+        resolved, conflicts = learn(manifests, table, scoped_checksums)
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 2
 
     for checksum, (types, names) in sorted(conflicts.items()):
         print(f"  dropped {checksum}: {names} declared as {types}")
@@ -297,7 +329,11 @@ def main() -> int:
         print(f"FAILED: {len(problems)} --retype request(s) refused; nothing written",
               file=sys.stderr)
         return 1
-    widened = merge(committed, resolved, conflicts, retype=args.retype)
+    try:
+        widened = merge(committed, resolved, conflicts, retype=args.retype)
+    except ValueError as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
     for checksum in sorted(set(args.retype)):
         print(f"  RETYPED {checksum}: {committed[checksum]} -> {widened[checksum]}")
     atomic_write_text(OUT_RS, render(widened))
