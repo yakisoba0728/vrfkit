@@ -46,7 +46,8 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 import arrow_json  # noqa: E402
 from equippable_table import EQUIPPABLE_BY_PATH  # noqa: E402
-from atomic_io import console, display_text, load_manifest, remove_tree, require_descendant  # noqa: E402
+from atomic_io import (best_effort_stderr, console, display_text, load_manifest,  # noqa: E402
+                       remove_tree, require_descendant)
 from export_scan import declaration_groups  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
                        read_parquet, require_projection)
@@ -2625,7 +2626,7 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
         # The two paths reveal which move took effect.
         if replacing and os.path.lexists(backup):
             if os.path.lexists(output_dir):
-                console(f"warning: previous bundle remains at {backup}", file=sys.stderr)
+                best_effort_stderr(f"warning: previous bundle remains at {backup}")
             else:
                 try:
                     os.replace(backup, output_dir)
@@ -2638,10 +2639,9 @@ def _publish_bundle(transaction: Path, output_dir: Path, source_key: str) -> Non
         except OSError as exc:
             # Past the commit point, failure would be false and invite a retry
             # over the new bundle; the old one is left recoverable.
-            console(
+            best_effort_stderr(
                 f"warning: published {output_dir}, but could not remove old "
-                f"backup {backup}: {exc}",
-                file=sys.stderr,
+                f"backup {backup}: {exc}"
             )
 
 
@@ -2680,7 +2680,7 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
             if not os.path.lexists(transaction / "old"):
                 transaction.rmdir()
         except (OSError, ValueError) as exc:
-            console(f"warning: could not clean up {transaction}: {exc}", file=sys.stderr)
+            best_effort_stderr(f"warning: could not clean up {transaction}: {exc}")
     _print_summary(output_dir, result)
     return result
 

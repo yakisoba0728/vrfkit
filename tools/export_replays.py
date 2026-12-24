@@ -3,23 +3,16 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
-from atomic_io import atomic_write_json, console, export_inputs, sha256_file
+from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs,
+                       sha256_file, staging_directory)
 from corpus_scan import find_replays
-
-
-def _cancel_message(message):
-    # Even a closed stderr must not turn Ctrl+C into a retry in watch mode.
-    with suppress(OSError, ValueError):
-        console(message, file=sys.stderr)
 
 
 def run_child(command, cancel):
@@ -34,17 +27,17 @@ def run_child(command, cancel):
             try:
                 cancel.touch()
             except OSError as exc:
-                _cancel_message(f"Cannot signal cancellation: {exc}")
+                best_effort_stderr(f"Cannot signal cancellation: {exc}")
                 try:
                     child.terminate()
                 except OSError as error:
-                    _cancel_message(f"Cannot terminate export: {error}")
+                    best_effort_stderr(f"Cannot terminate export: {error}")
             else:
-                _cancel_message("Cancelling after the current chunk...")
+                best_effort_stderr("Cancelling after the current chunk...")
             try:
                 child.wait()
             except OSError as exc:
-                _cancel_message(f"Cannot wait for export: {exc}")
+                best_effort_stderr(f"Cannot wait for export: {exc}")
             raise
 
 
@@ -62,10 +55,10 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
                 or record.get("tables") != table_hashes(target / "export", checkpoints)):
             raise ValueError(f"output changed, use a fresh directory: {target}")
         return "unchanged"
-    with tempfile.TemporaryDirectory(dir=root, prefix=".working-") as tmp:
-        stage = Path(tmp) / "result"
+    with staging_directory(root, prefix=".working-") as tmp:
+        stage = tmp / "result"
         stage.mkdir()
-        cancel = Path(tmp) / "cancel"
+        cancel = tmp / "cancel"
         directory = stage / "export"
         command = [str(exe), "export", str(source), "--out", str(directory),
                    "--progress", "--cancel-file", str(cancel)]

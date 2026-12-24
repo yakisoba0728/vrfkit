@@ -744,6 +744,49 @@ class TransactionalConversionTests(TempDirTestCase):
         self.assertIn(str(transaction / "old"), stderr.getvalue())
         self.assertIn("backup", stderr.getvalue().lower())
 
+    @staticmethod
+    def broken_stderr(kind):
+        if kind == "closed":
+            stream = io.StringIO()
+            stream.close()
+            return stream
+        stream = mock.Mock(encoding="utf-8")
+        stream.write.side_effect = OSError("stderr closed")
+        return stream
+
+    def test_stage_cleanup_and_stderr_failures_keep_the_original_error(self):
+        for kind in ("closed", "broken"):
+            with self.subTest(kind=kind):
+                root = self.tmp()
+                export = write_export(root / "export")
+                output = root / "bundle"
+                with (mock.patch.object(bundle, "_convert_into",
+                                        side_effect=ValueError("convert failed")),
+                      mock.patch.object(bundle, "remove_tree",
+                                        side_effect=OSError("rmtree denied")),
+                      contextlib.redirect_stderr(self.broken_stderr(kind)),
+                      self.assertRaisesRegex(ValueError, "^convert failed$")):
+                    bundle.convert(export, output)
+                self.assertFalse(output.exists())
+                leftover, = root.glob(".bundle.*")
+                self.assertTrue(leftover.is_dir())
+
+    def test_backup_cleanup_failure_with_broken_stderr_still_publishes(self):
+        for kind in ("closed", "broken"):
+            with self.subTest(kind=kind):
+                root, export, output, before = self.existing_bundle()
+                with (mock.patch.object(bundle, "_remove_old_bundle",
+                                        side_effect=OSError("busy")),
+                      contextlib.redirect_stderr(self.broken_stderr(kind)),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    result = bundle.convert(export, output)
+                self.assertIn("tally", result)
+                self.assertNotEqual(self.snapshot(output)["manifest.json"],
+                                    before["manifest.json"])
+                transaction, = root.glob(".bundle.*")
+                self.assertEqual(self.snapshot(transaction / "old"), before)
+                self.assertFalse((transaction / "new").exists())
+
     def existing_bundle(self):
         root = self.tmp().resolve()
         export, output = write_export(root / "export"), root / "bundle"

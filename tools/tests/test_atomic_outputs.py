@@ -56,9 +56,12 @@ class AtomicOutputTests(TempDirTestCase):
     def test_rollback_cleanup_cannot_hide_the_publication_error(self):
         for existing in (False, True):
             with self.subTest(existing=existing):
-                self.refuse_pair_cleanup(existing)
+                self.refuse_pair_cleanup(existing, io.StringIO())
+                closed = io.StringIO()
+                closed.close()
+                self.refuse_pair_cleanup(existing, closed)
 
-    def refuse_pair_cleanup(self, existing):
+    def refuse_pair_cleanup(self, existing, errors):
         root = self.tmp()
         first, second = root / "one", root / "two"
         if existing:
@@ -72,13 +75,14 @@ class AtomicOutputTests(TempDirTestCase):
 
         with (mock.patch.object(os, "replace", side_effect=refuse),
               mock.patch.object(Path, "unlink", side_effect=OSError("cleanup failed")),
-              mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
+              mock.patch("sys.stderr", errors),
               self.assertRaisesRegex(OSError, "publication failed")):
             with atomic_io.staged_pair(first, second) as (left, right):
                 left.write_bytes(b"new")
                 right.write_bytes(b"changed")
-        self.assertIn("cleanup failed", errors.getvalue())
-        self.assertIn(str(first if not existing else next(root.glob("*.previous"))), errors.getvalue())
+        if not errors.closed:
+            self.assertIn("cleanup failed", errors.getvalue())
+            self.assertIn(str(first if not existing else next(root.glob("*.previous"))), errors.getvalue())
 
     def test_pair_does_not_reuse_a_previous_recovery_file(self):
         root = self.tmp()
@@ -159,6 +163,34 @@ class AtomicOutputTests(TempDirTestCase):
         atomic_io.atomic_write_text(output, "new")
         self.assertEqual(output.read_bytes(), b"new")
         self.assertEqual(list(root.iterdir()), [output])
+
+    def test_a_failed_unlink_does_not_hide_a_write_or_replace_error(self):
+        for step in ("write", "replace"):
+            root = self.tmp()
+            output = root / "output"
+            output.write_bytes(b"previous")
+            write = mock.Mock(side_effect=OSError("write failed") if step == "write" else None)
+            with (self.subTest(step=step),
+                  mock.patch.object(os, "replace", side_effect=OSError("replace failed")),
+                  mock.patch.object(Path, "unlink", side_effect=OSError("unlink denied")),
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
+                  self.assertRaisesRegex(OSError, f"{step} failed")):
+                atomic_io.atomic_write_file(output, write)
+            leftover, = root.glob(".vrfkit-*.tmp")
+            self.assertIn(leftover.name, errors.getvalue())
+            self.assertNotIn(str(root), errors.getvalue())
+            self.assertEqual(output.read_bytes(), b"previous")
+
+    def test_busy_pair_staging_does_not_hide_a_writer_failure(self):
+        root = self.tmp()
+        with (mock.patch.object(atomic_io.shutil, "rmtree", side_effect=OSError("busy")),
+              mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
+              self.assertRaisesRegex(ValueError, "writer failed")):
+            with atomic_io.staged_pair(root / "one", root / "two"):
+                raise ValueError("writer failed")
+        self.assertEqual(len(list(root.iterdir())), 2)
+        for stage in root.iterdir():
+            self.assertIn(stage.name, errors.getvalue())
 
     def assert_preserved_when_replace_fails(
         self, output: Path, operation, *, previous: str | None = None
@@ -430,6 +462,23 @@ class ReportTests(TempDirTestCase):
             atomic_io.staged_output(source, out, (), lambda _: {}, prefix=".test-")
         self.assertTrue(out.is_symlink())
         self.assertFalse((root / "absent").exists())
+
+    def test_stage_cleanup_failure_preserves_the_writer_error_and_hides_the_stage_path(self):
+        root = self.tmp()
+        source = root / "source"
+        source.mkdir()
+
+        def fail(_):
+            raise ValueError("write failed")
+
+        with mock.patch.object(atomic_io.shutil, "rmtree", side_effect=OSError("rmtree denied")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as errors, \
+                self.assertRaisesRegex(ValueError, "write failed"):
+            atomic_io.staged_output(source, root / "out", (), fail, prefix=".test-")
+        leftover, = root.glob(".test-*")
+        self.assertIn(leftover.name, errors.getvalue())
+        self.assertNotIn(str(root), errors.getvalue())
+        self.assertFalse((root / "out").exists())
 
     def test_input_iterator_is_checked_again_after_writing(self):
         root = self.tmp()

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import shutil
 from pathlib import Path
 from unittest import mock
 
@@ -286,6 +287,24 @@ class ExportOneTests(TempDirTestCase):
         self.assertTrue(target.is_dir())
         self.assertEqual(list(target.iterdir()), [])
         self.assertTrue(all(not p.name.startswith(".working-") for p in self.out.iterdir()))
+
+    def test_working_directory_cleanup_failure_preserves_the_export_outcome(self):
+        for failed in (True, False):
+            child = (lambda *args: 1) if failed else self.child
+            with (self.subTest(failed=failed),
+                  mock.patch.object(shutil, "rmtree", side_effect=OSError("denied")) as remove,
+                  mock.patch.object(batch, "run_child", side_effect=child),
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                if failed:
+                    with self.assertRaisesRegex(ValueError, "^export failed$"):
+                        self.export()
+                else:
+                    self.assertEqual(self.export(), "exported")
+                leftover = Path(remove.call_args.args[0])
+                self.assertTrue(leftover.is_dir() and leftover.name.startswith(".working-"))
+                self.assertIn(leftover.name, errors.getvalue())
+                self.assertNotIn(str(self.root), errors.getvalue())
+                self.assertEqual(len(list(self.out.glob("*/receipt.json"))), int(not failed))
 
     def test_an_existing_directory_without_a_receipt_or_a_symlink_is_not_trusted(self):
         digest = sha256_file(self.source)

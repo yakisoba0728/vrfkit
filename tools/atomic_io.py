@@ -10,7 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 
@@ -75,6 +75,12 @@ def display_text(value, stream=None) -> str:
 def console(message, *, file=None, flush=False):
     """Print a human-readable summary or diagnostic on the chosen stream."""
     print(display_text(message, file), file=file, flush=flush)
+
+
+def best_effort_stderr(message):
+    """A broken diagnostic stream must not change a commit or mask an error."""
+    with suppress(OSError, ValueError):
+        console(message, file=sys.stderr)
 
 
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
@@ -418,6 +424,20 @@ def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
     return int(bool(receipt["rejection_reasons"]))
 
 
+@contextmanager
+def staging_directory(parent: Path, *, prefix=".vrfkit-"):
+    """Keep the publication outcome even when a staging file remains busy."""
+    tmp = tempfile.TemporaryDirectory(dir=parent, prefix=prefix)
+    stage = Path(tmp.name)
+    try:
+        yield stage
+    finally:
+        try:
+            tmp.cleanup()
+        except OSError:
+            best_effort_stderr(f"warning: could not remove staging directory {stage.name}")
+
+
 def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str) -> dict:
     """Create `out_dir`, outside the export, from a staging directory that
     `write(stage)` fills and whose receipt it returns. The receipt gains the
@@ -430,8 +450,7 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
         raise ValueError("output directory already exists")
     before = {name: sha256_file(export_dir / name) for name in inputs}
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=prefix, dir=out_dir.parent))
-    try:
+    with staging_directory(out_dir.parent, prefix=prefix) as stage:
         receipt = write(stage)
         after = {name: sha256_file(export_dir / name) for name in before}
         if before != after:
@@ -445,9 +464,6 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
             raise ValueError("output directory already exists")
         os.rename(stage, out_dir)
         return receipt
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
 
 
 def atomic_write_file(path: Path, write) -> None:
@@ -470,7 +486,10 @@ def atomic_write_file(path: Path, write) -> None:
             os.fsync(handle.fileno())
         os.replace(temporary, target)
     except BaseException:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            best_effort_stderr(f"warning: could not remove temporary file {temporary.name}")
         raise
 
 
@@ -504,15 +523,14 @@ def staged_pair(out: Path, other: Path, *, label="output"):
             raise ValueError(f"output must be a regular file: {path}")
     out.parent.mkdir(parents=True, exist_ok=True)
     other.parent.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=out.parent) as first,
-          tempfile.TemporaryDirectory(dir=other.parent) as second):
-        staged, other_stage = Path(first) / "first", Path(second) / "second"
+    with staging_directory(out.parent) as first, staging_directory(other.parent) as second:
+        staged, other_stage = first / "first", second / "second"
         yield staged, other_stage
         # The stage names record whether each rename took effect, even if a
         # signal arrives between the system call and its return to Python.
         staged.stat()
         other_stage.stat()
-        backup = Path(first).with_suffix(".previous")
+        backup = first.with_suffix(".previous")
         had_output = out.exists()
         discard = had_output
         try:
@@ -537,14 +555,14 @@ def staged_pair(out: Path, other: Path, *, label="output"):
                 except OSError as exc:
                     action = (f"restore the previous {label} file from {backup}"
                               if had_output else f"remove the new {label} file at {out}")
-                    console(f"FAILED: {action}: {exc}", file=sys.stderr)
+                    best_effort_stderr(f"FAILED: {action}: {exc}")
             raise
         finally:
             if discard:
                 try:
                     backup.unlink(missing_ok=True)
                 except OSError as exc:
-                    console(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
+                    best_effort_stderr(f"WARNING: previous output remains at {backup}: {exc}")
 
 
 def _signed_integer(token):
