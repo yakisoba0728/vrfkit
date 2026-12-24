@@ -40,6 +40,13 @@ class TimelineTests(TempDirTestCase):
         self.assertEqual(source.read_bytes(), b"unchanged")
 
 
+def child_process(waits):
+    child = mock.MagicMock()
+    child.__enter__.return_value = child
+    child.wait.side_effect = waits
+    return child
+
+
 class BatchTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
@@ -170,6 +177,20 @@ class BatchTests(TempDirTestCase):
         self.assertEqual(out.splitlines(), ["exported match.vrf"])
         self.assertEqual(len(calls), 2)
 
+    def test_watch_cancellation_with_a_failed_marker_stops_instead_of_polling(self):
+        child = child_process([KeyboardInterrupt, 0])
+        with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                mock.patch.object(batch.Path, "touch", side_effect=OSError("disk full")), \
+                mock.patch.object(batch.time, "sleep", side_effect=[None, AssertionError("still polling")]) as sleep:
+            code, out, err = run_cli(batch.main, *self.args, "--watch", "5")
+        self.assertEqual((code, out), (130, ""))
+        sleep.assert_called_once_with(5)
+        self.assertIn("disk full", err)
+        child.terminate.assert_called_once_with()
+        self.assertEqual(child.wait.call_count, 2)
+        child.__exit__.assert_called_once()
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_a_replaced_executable_restarts_the_two_poll_wait(self):
         def on_sleep(n):
             if n == 2:
@@ -281,14 +302,8 @@ class ExportOneTests(TempDirTestCase):
 
 
 class RunChildTests(TempDirTestCase):
-    def popen(self, wait):
-        child = mock.MagicMock()
-        child.__enter__.return_value = child
-        child.wait.side_effect = wait
-        return child
-
     def test_the_child_gets_its_own_process_group_so_ctrl_c_reaches_only_the_parent(self):
-        child = self.popen([7])
+        child = child_process([7])
         with mock.patch.object(batch.subprocess, "Popen", return_value=child) as popen:
             self.assertEqual(batch.run_child(["vrfkit", "export"], self.tmp() / "cancel"), 7)
         options = popen.call_args.kwargs
@@ -300,7 +315,7 @@ class RunChildTests(TempDirTestCase):
 
     def test_an_interrupt_touches_the_cancel_marker_waits_and_reraises(self):
         cancel = self.tmp() / "cancel"
-        child = self.popen([KeyboardInterrupt, 0])
+        child = child_process([KeyboardInterrupt, 0])
         stderr = io.StringIO()
         with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
                 contextlib.redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
@@ -309,6 +324,35 @@ class RunChildTests(TempDirTestCase):
         self.assertEqual(child.wait.call_count, 2)
         self.assertIn("Cancelling after the current chunk", stderr.getvalue())
 
+    def test_wait_and_termination_errors_preserve_the_interrupt(self):
+        for failure in (None, OSError("disk full")):
+            cancel = self.tmp() / "cancel"
+            child = child_process([KeyboardInterrupt, OSError("wait failed")])
+            child.terminate.side_effect = OSError("terminate failed")
+            stderr = io.StringIO()
+            with self.subTest(failure=failure):
+                with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                        mock.patch.object(batch.Path, "touch", side_effect=failure or cancel.touch), \
+                        contextlib.redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
+                    batch.run_child(["vrfkit"], cancel)
+                self.assertEqual(child.wait.call_count, 2)
+                child.__exit__.assert_called_once()
+                self.assertEqual(cancel.exists(), failure is None)
+                self.assertIn("wait failed", stderr.getvalue())
+                if failure:
+                    self.assertIn("terminate failed", stderr.getvalue())
+
+    def test_a_broken_diagnostic_still_waits_and_reraises(self):
+        cancel = self.tmp() / "cancel"
+        child = child_process([KeyboardInterrupt, 0])
+        broken = mock.Mock(encoding="utf-8")
+        broken.write.side_effect = OSError("stderr closed")
+        with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                contextlib.redirect_stderr(broken), self.assertRaises(KeyboardInterrupt):
+            batch.run_child(["vrfkit"], cancel)
+        self.assertEqual(child.wait.call_count, 2)
+        child.__exit__.assert_called_once()
+        self.assertTrue(cancel.exists())
 
 
 class TimelineBookmarkAndWindowTests(TempDirTestCase):

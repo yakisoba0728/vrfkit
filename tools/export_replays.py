@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,12 @@ from atomic_io import atomic_write_json, console, export_inputs, sha256_file
 from corpus_scan import find_replays
 
 
+def _cancel_message(message):
+    # Even a closed stderr must not turn Ctrl+C into a retry in watch mode.
+    with suppress(OSError, ValueError):
+        console(message, file=sys.stderr)
+
+
 def run_child(command, cancel):
     # The parent receives Ctrl+C. The export checks a private marker and
     # unwinds its own writers before the staging directory is removed.
@@ -24,9 +31,20 @@ def run_child(command, cancel):
         try:
             return child.wait()
         except KeyboardInterrupt:
-            cancel.touch()
-            print("Cancelling after the current chunk...", file=sys.stderr)
-            child.wait()
+            try:
+                cancel.touch()
+            except OSError as exc:
+                _cancel_message(f"Cannot signal cancellation: {exc}")
+                try:
+                    child.terminate()
+                except OSError as error:
+                    _cancel_message(f"Cannot terminate export: {error}")
+            else:
+                _cancel_message("Cancelling after the current chunk...")
+            try:
+                child.wait()
+            except OSError as exc:
+                _cancel_message(f"Cannot wait for export: {exc}")
             raise
 
 
