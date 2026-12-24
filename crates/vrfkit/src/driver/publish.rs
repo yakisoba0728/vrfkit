@@ -577,33 +577,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "vrfkit-publish-test-{}-{}",
-                std::process::id(),
-                NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).expect("create isolated test directory");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use vrf_testkit::TestDir;
 
     fn staging_entries(parent: &Path) -> Vec<PathBuf> {
         fs::read_dir(parent)
@@ -640,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_destination_spelled_with_a_trailing_dot_publishes_to_the_directory_it_names() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let spelled = root.path().join("export").join(".");
         assert!(spelled.as_os_str().to_string_lossy().ends_with('.'));
 
@@ -674,7 +648,7 @@ mod tests {
 
     #[test]
     fn an_aborted_export_preserves_the_prior_output_and_cleans_staging() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = prior_output(&root, "export");
 
         {
@@ -693,7 +667,7 @@ mod tests {
 
     #[test]
     fn a_publication_failure_restores_the_prior_complete_directory() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = prior_output(&root, "export");
 
         let transaction =
@@ -723,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_failed_publication_names_the_step_the_paths_and_the_outcome() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
 
         let (transaction, _) = begin_capturing(&destination);
@@ -765,7 +739,7 @@ mod tests {
         // winbase.h; required for CreateFileW to open a directory at all.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = prior_output(&root, "export");
 
         let (transaction, _) = begin_capturing(&destination);
@@ -805,7 +779,7 @@ mod tests {
     /// A killed export's leftover: a footerless table and no manifest.
     #[test]
     fn a_staging_directory_left_by_a_killed_export_is_reported_and_kept() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = prior_output(&root, "pub2");
         let leftover = root.path().join(".pub2.vrfkit-staging-55396-0");
         fs::create_dir(&leftover).unwrap();
@@ -838,7 +812,7 @@ mod tests {
 
     #[test]
     fn a_prior_output_stranded_between_the_renames_is_reported_not_restored() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
         let stranded = root.path().join(".export.vrfkit-previous-4242-7");
         fs::create_dir(&stranded).unwrap();
@@ -872,7 +846,7 @@ mod tests {
     /// and the last writer wins.
     #[test]
     fn a_concurrent_exports_staging_is_reported_and_left_to_publish() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
 
         let (first, quiet) = begin_capturing(&destination);
@@ -896,7 +870,7 @@ mod tests {
 
     #[test]
     fn only_this_destinations_generated_shapes_are_reported() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
         for near_miss in [
             ".exports.vrfkit-staging-1-0",    // a destination this name prefixes
@@ -935,7 +909,7 @@ mod tests {
     /// rewrite is gone afterwards, not mixed into the new set.
     #[test]
     fn a_successful_publication_replaces_the_directory_as_one_complete_set() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
         fs::create_dir(&destination).unwrap();
         for name in output_names() {
@@ -967,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_directory_named_like_a_table_is_a_foreign_entry() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
         let impostor = destination.join(CHECKPOINT_TABLES[0]);
         fs::create_dir_all(&impostor).unwrap();
@@ -1000,7 +974,7 @@ mod tests {
 
     #[test]
     fn an_entry_that_appears_during_the_run_keeps_the_prior_output() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = prior_output(&root, "export");
 
         let (transaction, _) = begin_capturing(&destination);
@@ -1044,7 +1018,7 @@ mod tests {
     /// advised for deletion like one holding export output only.
     #[test]
     fn a_kept_prior_output_is_reported_with_what_it_holds_besides_export_output() {
-        let root = TestDir::new();
+        let root = TestDir::temp();
         let destination = root.path().join("export");
         fs::create_dir(&destination).unwrap();
         fs::write(destination.join(MANIFEST), b"current").unwrap();

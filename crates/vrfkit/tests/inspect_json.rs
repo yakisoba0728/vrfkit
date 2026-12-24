@@ -26,7 +26,6 @@ fn inspect_json(name: &str, bytes: &[u8], extra: &[&str]) -> String {
     let run = vrfkit(&args);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(run.stderr.is_empty(), "{}", run.stderr);
-    fs::remove_dir_all(dir).unwrap();
     run.stdout
 }
 
@@ -135,7 +134,6 @@ fn the_default_output_is_still_the_text_report() {
         text.stdout
     );
     assert!(!text.stdout.contains("valorant_header_extension"));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// `--json` is a flag of `inspect`, so a help or version request after it is
@@ -165,9 +163,7 @@ fn the_manifest_carries_the_header_versions_and_extension_text() {
         let out = dir.join("out");
         let run = vrfkit(&["export", path_arg(&path), "--out", path_arg(&out)]);
         assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-        let text = fs::read_to_string(out.join("manifest.json")).expect("a manifest");
-        fs::remove_dir_all(dir).unwrap();
-        text
+        fs::read_to_string(out.join("manifest.json")).expect("a manifest")
     };
     // Three info entries against the header's two, so a swapped source shows.
     let info = Info {

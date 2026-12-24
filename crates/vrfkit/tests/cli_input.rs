@@ -33,7 +33,6 @@ fn validate_seeks_over_sparse_checkpoints_and_unknown_payloads() {
     assert_eq!(line_value(&run.stdout, "ReplayData frames:"), "2");
     assert_eq!(line_value(&run.stdout, "Unknown chunks:"), "1");
     assert!(run.stdout.contains("1 Checkpoint"), "{}", run.stdout);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -57,7 +56,6 @@ fn validate_rejects_a_late_invalid_skipped_payload() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -114,7 +112,6 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
         outputs[0], outputs[1],
         "input padding cannot change any table"
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -164,7 +161,6 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
         );
         assert_eq!(fs::read(&path).unwrap(), data);
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -209,7 +205,6 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
         fs::remove_file(output_alias).unwrap();
     }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "export")]
@@ -234,7 +229,6 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     );
     assert_eq!(fs::read_dir(&out).unwrap().count(), 7);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A replay with one ReplayData chunk and one snapshot, and nothing a streaming
@@ -331,7 +325,6 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
         without_lines(&reports[1], &described),
         "padding changes only the fields that describe it"
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A malformed chunk header after the preamble ends `inspect` and `diag` with
@@ -386,7 +379,6 @@ fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
         );
         assert!(vrfkit(&["diag", path_arg(&path)]).stdout.is_empty());
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A snapshot failure in `diag` carries the snapshot's zero-based position
@@ -478,7 +470,6 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
             );
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The same command line spelled with the file first, last, behind `--`, and
@@ -597,5 +588,4 @@ fn export_accepts_the_file_and_options_in_any_order() {
     );
     let run = vrfkit(&["export", "--out", path_arg(&out_e), "--", &dashed]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-    fs::remove_dir_all(dir).unwrap();
 }

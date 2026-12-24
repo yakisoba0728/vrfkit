@@ -97,7 +97,6 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
     );
     assert_eq!(entries(&out), ["match.vrf", "precious.txt", "sub"]);
     assert_eq!(entries(&dir), ["userdir"], "no staging directory is left");
-    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -131,7 +130,6 @@ fn export_names_the_first_eight_foreign_entries_and_counts_the_rest() {
         b"prior output"
     );
     assert_eq!(entries(&dir), ["match.vrf", "userdir"]);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// A destination that does not exist yet, or exists and is empty, is
@@ -150,7 +148,6 @@ fn export_publishes_into_a_missing_or_an_empty_destination() {
         assert_eq!(entries(&out), MAIN_OUTPUTS);
     }
     assert_eq!(entries(&dir), ["empty", "match.vrf", "missing"]);
-    fs::remove_dir_all(dir).ok();
 }
 
 /// A `--checkpoints` export and then a plain one into the same directory:
@@ -197,5 +194,4 @@ fn a_re_export_replaces_a_prior_export_and_names_the_tables_it_drops() {
         ["match.vrf", "out"],
         "no staging or prior-output directory is left"
     );
-    fs::remove_dir_all(dir).ok();
 }

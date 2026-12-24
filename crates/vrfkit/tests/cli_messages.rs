@@ -102,7 +102,6 @@ fn input_errors_name_the_path() {
         let expected = format!("error: I/O error: {}: ", missing.display());
         assert!(run.stderr.contains(&expected), "{args:?}: {}", run.stderr);
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// An output under an existing file cannot be created; the message says where.
@@ -142,7 +141,6 @@ fn output_errors_name_the_path() {
             run.stderr
         );
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// `.` and `..` are refused with the rule, not as a "filesystem root".
@@ -167,7 +165,6 @@ fn an_export_destination_without_a_name_states_the_rule() {
         );
         assert!(!stderr.contains("not a filesystem root"), "{out}: {stderr}");
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Both report sections print their header at zero, with and without the flag.
@@ -189,5 +186,4 @@ fn validate_prints_empty_sections_with_a_zero_count() {
         }
         assert!(!run.stdout.contains("use --diagnostics"), "{}", run.stdout);
     }
-    fs::remove_dir_all(dir).unwrap();
 }

@@ -490,15 +490,7 @@ mod tests {
 
     #[test]
     fn json_output_replaces_a_hardlink_without_truncating_its_source() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "vrfkit-diag-hardlink-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = vrf_testkit::TestDir::temp();
         let source = dir.join("source.vrf");
         let output = dir.join("report.json");
         std::fs::write(&source, b"original replay bytes").unwrap();
@@ -508,20 +500,11 @@ mod tests {
 
         assert_eq!(std::fs::read(&source).unwrap(), b"original replay bytes");
         assert_eq!(std::fs::read(&output).unwrap(), b"{\"ok\":true}\n");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn failed_json_publication_preserves_the_prior_report() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "vrfkit-diag-failed-publication-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = vrf_testkit::TestDir::temp();
         let output = dir.join("report.json");
         let staged = dir.join("staged.tmp");
         std::fs::write(&output, b"previous complete report").unwrap();
@@ -537,6 +520,5 @@ mod tests {
             Some(b"previous complete report".as_slice())
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

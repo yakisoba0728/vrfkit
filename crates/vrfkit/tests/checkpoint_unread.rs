@@ -62,7 +62,6 @@ fn diag_counts_checkpoint_bytes_the_codec_never_read() {
         json_u64(&json, "replay_data_trailing_bytes"),
         REPLAY_DATA_UNREAD
     );
-    std::fs::remove_dir_all(dir).ok();
 }
 
 #[cfg(feature = "export")]
@@ -98,5 +97,4 @@ fn export_counts_checkpoint_bytes_the_codec_never_read() {
         json_u64(&manifest, "replay_data_trailing_bytes"),
         REPLAY_DATA_UNREAD
     );
-    std::fs::remove_dir_all(dir).ok();
 }

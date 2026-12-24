@@ -6,7 +6,7 @@
 
 mod replay;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 pub use replay::*;
@@ -35,14 +35,11 @@ pub fn path_arg(path: &Path) -> &str {
 }
 
 /// A fresh directory under Cargo's per-target scratch area.
-pub fn scratch(test: &str, name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("{test}-{name}-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clear a stale scratch directory");
-    }
-    std::fs::create_dir_all(&dir).expect("create the scratch directory");
-    dir
+pub fn scratch(test: &str, name: &str) -> TestDir {
+    TestDir::under(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &format!("{test}-{name}"),
+    )
 }
 
 /// The text after `label` on the one line that starts with it (after its
@@ -79,7 +76,6 @@ pub fn check_diagnostic_counts(data: &[u8], counts: vrfkit::CheckpointTotals) ->
     std::fs::write(&path, data).unwrap();
     let run = vrfkit(&["diag", path_arg(&path), "--include-payloads"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    std::fs::remove_dir_all(dir).unwrap();
     for (key, expected) in [
         ("field_rows_dropped", counts.field_rows),
         ("actor_rows_dropped", counts.actor_rows),

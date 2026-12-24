@@ -48,5 +48,4 @@ fn checkpoint_partial_rows_reach_the_partials_table() {
         with, without,
         "the checkpoint row never reached partials.parquet"
     );
-    std::fs::remove_dir_all(dir).ok();
 }

@@ -95,7 +95,6 @@ fn validate_reports_the_replay_data_frame_skips() {
         format!("{MAIN_NON_FINITE} non-finite")
     );
     assert_eq!(line_value(&run.stdout, "Unknown chunks:"), "1");
-    std::fs::remove_dir_all(dir).ok();
 }
 
 /// `diag` reports the main pass under `chunks` with a `replay_data_` prefix,
@@ -126,7 +125,6 @@ fn diag_reports_each_pass_frame_skips() {
         CHECKPOINT_NON_FINITE
     );
     assert_eq!(json_u64(&json, "unknown"), 1);
-    std::fs::remove_dir_all(dir).ok();
 }
 
 /// `export --checkpoints` reports each pass twice: a summary line on stderr
@@ -211,5 +209,4 @@ fn export_reports_each_pass_frame_skips_in_summary_and_manifest() {
         published,
         std::fs::read(serial.join("manifest.json")).unwrap()
     );
-    std::fs::remove_dir_all(dir).ok();
 }

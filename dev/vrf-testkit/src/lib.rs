@@ -1,10 +1,14 @@
-//! Test-only encoders for the formats vrfkit's crates read: an LSB-first bit
-//! writer, little-endian byte appenders and a minimal uncompressed replay.
+//! Test directories and encoders for the formats vrfkit's crates read.
+//! These include an LSB-first bit writer, little-endian byte appenders
+//! and a minimal uncompressed replay.
 //! Kept out of `vrf-bitio` so a bug mirrored in writer and reader cannot
 //! cancel out; the tests below pin the writer to the bytes `vrf-bitio`'s
 //! reader tests are built from.
 
 #![forbid(unsafe_code)]
+
+mod test_dir;
+pub use test_dir::TestDir;
 
 /// A bit string under construction, least significant bit first: the order
 /// `BitReader` reads. The encoders are [`BitWrite`] methods.

@@ -9,6 +9,23 @@ use std::io::{Seek, SeekFrom, Write};
 use common::*;
 use vrfkit::{ReadError, ReadOptions, ReplayEvent, ReplayReader};
 
+#[test]
+fn repeated_scratch_labels_are_isolated_and_cleaned_up() {
+    let first = scratch("reader-input", "isolation");
+    let marker = first.join("marker");
+    fs::write(&marker, b"first").unwrap();
+    let second_path = {
+        let second = scratch("reader-input", "isolation");
+        assert_ne!(first.as_os_str(), second.as_os_str());
+        assert_eq!(fs::read(&marker).unwrap(), b"first");
+        second.to_path_buf()
+    };
+    assert!(!second_path.exists());
+    assert!(marker.exists());
+    drop(first);
+    assert!(!marker.parent().unwrap().exists());
+}
+
 fn event() -> Vec<u8> {
     let mut bytes = Vec::new();
     add_fstring(&mut bytes, "synthetic");

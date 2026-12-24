@@ -809,16 +809,9 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("vrfkit_{tag}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
     #[test]
     fn a_leftover_checkpoint_table_is_named_when_this_run_did_not_write_one() {
-        let dir = temp_dir("stale_cp");
+        let dir = vrf_testkit::TestDir::temp();
         assert_eq!(
             stale_checkpoint_note(&dir, false),
             None,
@@ -834,18 +827,16 @@ mod tests {
 
         // With the flag, the file is this run's own output and says nothing.
         assert_eq!(stale_checkpoint_note(&dir, true), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Two exports to one destination are supported, and the other's
     /// publication can swap the directory before this run's summary.
     #[test]
     fn an_unreadable_file_size_is_a_visible_absence() {
-        let dir = temp_dir("sizes");
+        let dir = vrf_testkit::TestDir::temp();
         fs::write(dir.join("five.parquet"), b"12345").expect("write");
         assert_eq!(file_size(&dir.join("five.parquet")), "5");
         assert_eq!(file_size(&dir.join("missing.parquet")), "?");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
