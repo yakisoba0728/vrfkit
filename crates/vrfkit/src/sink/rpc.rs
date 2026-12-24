@@ -690,6 +690,7 @@ impl ExportSink<'_> {
                 current_group_path,
                 function_name,
                 &mut channel_state.path_scratch,
+                &mut channel_state.names,
             )
         })
     }
@@ -707,11 +708,12 @@ impl ExportSink<'_> {
         current_group_path: &str,
         function_name: &str,
         scratch: &mut String,
+        names: &mut super::intern::NameInterner,
     ) -> Option<Arc<str>> {
         if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
             let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
             if cache.get_group_by_path(&candidate).is_some() {
-                return Some(Arc::from(candidate.as_ref()));
+                return Some(names.intern(&candidate));
             }
         }
 
@@ -722,10 +724,7 @@ impl ExportSink<'_> {
                 .is_some_and(|prefix| prefix.ends_with(':'))
         });
         let only = matches.next()?;
-        matches
-            .next()
-            .is_none()
-            .then(|| Arc::from(only.path.as_str()))
+        matches.next().is_none().then(|| names.intern(&only.path))
     }
 }
 
@@ -912,14 +911,9 @@ mod tests {
         use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
         let mut cache = NetGuidCache::new();
-        let find = |cache: &NetGuidCache, function: &str| {
-            super::ExportSink::compute_rpc_param_group_path(
-                cache,
-                "PC_ClassNetCache",
-                function,
-                &mut String::new(),
-            )
-        };
+        let block: Arc<str> = Arc::from("PC_ClassNetCache");
+        let mut memo = crate::sink::FieldNameMemo::default();
+        let mut names = Default::default();
         for (index, (path, expected)) in [
             ("Fire", None),
             ("Other:MyFire", None),
@@ -933,7 +927,19 @@ mod tests {
             cache
                 .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
                 .unwrap();
-            assert_eq!(find(&cache, "Fire").as_deref(), expected);
+            let entry = memo.group(&cache, &block);
+            let found = entry.param_group(1, "Fire", || {
+                super::ExportSink::compute_rpc_param_group_path(
+                    &cache,
+                    &block,
+                    "Fire",
+                    &mut String::new(),
+                    &mut names,
+                )
+            });
+            assert_eq!(found.as_deref(), expected);
+            let hit = entry.param_group(1, "Fire", || panic!("expected a memo hit"));
+            assert_eq!(hit, found);
         }
     }
 
@@ -960,6 +966,7 @@ mod tests {
                 &class,
                 &function,
                 &mut String::new(),
+                &mut Default::default(),
             );
             assert_eq!(hit.as_deref(), Some(direct.as_str()));
         }

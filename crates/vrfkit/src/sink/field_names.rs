@@ -6,15 +6,12 @@
 //! also formatted and hashed `"Function.Param"` and hashed its parameter
 //! group's long path again.
 //!
-//! Nothing here can serve a stale answer. The group position and the path's
-//! hash state are stamped with `NetGuidCache::schema_generation`, which every
-//! path-to-position change bumps; the whole memo starts over when it moves. The
-//! field itself is read live from the cache, so a field set after the memo was
-//! filled is seen: a [`FieldPlan`] is reused only after the live name text and
-//! checksum equal the ones it was built from, and a [`ParamPlan`] only after its
-//! function, parameter text and checksum do. A renamed field re-plans instead of
-//! shipping the old spelling or the old route. What the memo saves is the
-//! hashing and the string matching, not the lookup of the current value.
+//! Only the group position and RPC parameter group lookup depend on the set
+//! of paths. Refresh them on first use after a schema change. The path text
+//! and hash stay fixed for the lifetime of the entry. Read the field live
+//! from the cache even on a hit. A [`FieldPlan`] needs the same declaration
+//! status, name and checksum. A [`ParamPlan`] also needs the same function
+//! and group status. A live rename therefore updates both spelling and route.
 //!
 //! The overlay's resolution lives inside the plan: it is a pure function of the
 //! group path (the entry), the handle (the slot), the field name and the
@@ -47,7 +44,6 @@ const MAX_HANDLES: usize = 1_024;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct FieldNameMemo {
-    schema_generation: u64,
     /// Keyed by the address of the interned path's text. The entry holds the
     /// `Arc` itself, so the address cannot be freed and reused by other text
     /// while its entry exists.
@@ -63,14 +59,13 @@ pub(super) struct FieldNameMemo {
 #[derive(Debug, Clone)]
 pub(super) struct GroupNames {
     path: Arc<str>,
-    /// Position of the group `path` names in `NetGuidCache::groups`.
-    group: Option<usize>,
+    /// The lookup and the RPC parameter groups are valid for this generation.
+    lookup: GroupLookup,
     /// The overlay key's hash state for `path`, computed once.
     hash: GroupHashState,
-    /// Capacity hint shared by the vectors. Allocate each only on first use.
-    slots: usize,
-    /// What the hot loop derives from each field's declaration, by handle.
-    plans: Vec<Option<FieldPlan>>,
+    /// Slots are sparse. Keep one pointer per hole and allocate the full
+    /// plan only for handles that actually occur.
+    plans: Vec<Option<Box<FieldPlan>>>,
     /// The `"Function.Param"` pooled name and route of each RPC parameter.
     params: Vec<Option<ParamPlan>>,
     /// The parameter group each RPC handle's function names, for a block of
@@ -131,17 +126,31 @@ struct ParamGroupSlot {
     group: Option<Arc<str>>,
 }
 
-impl FieldNameMemo {
-    /// The entry for `path`, created (and the group looked up by text) on first
-    /// use and whenever the cache's schema generation has moved.
-    pub(super) fn group(&mut self, cache: &NetGuidCache, path: &Arc<str>) -> &mut GroupNames {
-        let generation = cache.schema_generation();
-        if self.schema_generation != generation {
-            self.index.clear();
-            self.groups.clear();
-            self.last = None;
-            self.schema_generation = generation;
+#[derive(Debug, Clone, Copy)]
+struct GroupLookup {
+    generation: u64,
+    group: Option<usize>,
+    slots: usize,
+}
+
+impl GroupLookup {
+    fn new(cache: &NetGuidCache, path: &str) -> Self {
+        let group = cache.group_index_by_path(path);
+        let slots = group
+            .and_then(|i| cache.groups().get(i))
+            .map_or(0, |g| g.fields.len().min(MAX_HANDLES));
+        Self {
+            generation: cache.schema_generation(),
+            group,
+            slots,
         }
+    }
+}
+
+impl FieldNameMemo {
+    /// Find or create the entry for `path`. Look up the live group by text
+    /// once per generation, including on a hit for the last path.
+    pub(super) fn group(&mut self, cache: &NetGuidCache, path: &Arc<str>) -> &mut GroupNames {
         let key = Arc::as_ptr(path).cast::<u8>() as usize;
         let position = match self.last {
             Some((last_key, position)) if last_key == key => position,
@@ -152,14 +161,9 @@ impl FieldNameMemo {
                 }
                 let groups = &mut self.groups;
                 let position = *self.index.entry(key).or_insert_with(|| {
-                    let group = cache.group_index_by_path(path);
-                    let slots = group
-                        .and_then(|i| cache.groups().get(i))
-                        .map_or(0, |g| g.fields.len().min(MAX_HANDLES));
                     groups.push(GroupNames {
                         path: Arc::clone(path),
-                        group,
-                        slots,
+                        lookup: GroupLookup::new(cache, path),
                         hash: group_hash_state(path),
                         plans: Vec::new(),
                         params: Vec::new(),
@@ -171,7 +175,14 @@ impl FieldNameMemo {
                 position
             }
         };
-        &mut self.groups[position]
+        let entry = &mut self.groups[position];
+        if entry.lookup.generation != cache.schema_generation() {
+            entry.lookup = GroupLookup::new(cache, path);
+            // Even an unrelated new group can make a suffix ambiguous.
+            // Field and parameter plans validate their complete inputs live.
+            entry.param_groups.clear();
+        }
+        entry
     }
 }
 
@@ -232,7 +243,7 @@ impl GroupNames {
     /// Position of this path's group in `NetGuidCache::groups`, as
     /// `NetGuidCache::group_index_by_path` returned it under this generation.
     pub(super) fn group_index(&self) -> Option<usize> {
-        self.group
+        self.lookup.group
     }
 
     /// The overlay key's hash state for this entry's path.
@@ -250,7 +261,7 @@ impl GroupNames {
         handle: u32,
         declared: Option<(&str, u32)>,
     ) -> FieldInfo {
-        let Some(slot) = slot(&mut self.plans, handle, self.slots) else {
+        let Some(slot) = slot(&mut self.plans, handle, self.lookup.slots) else {
             return FieldPlan::build(&self.path, self.hash, names, handle, declared).info();
         };
         if let Some(hit) = slot.as_ref().filter(|plan| plan.built_from(declared)) {
@@ -258,7 +269,7 @@ impl GroupNames {
         }
         let plan = FieldPlan::build(&self.path, self.hash, names, handle, declared);
         let info = plan.info();
-        *slot = Some(plan);
+        *slot = Some(Box::new(plan));
         info
     }
 
@@ -274,7 +285,7 @@ impl GroupNames {
         checksum: Option<u32>,
         grouped: bool,
     ) -> ParamInfo {
-        let slot = slot(&mut self.params, handle, self.slots);
+        let slot = slot(&mut self.params, handle, self.lookup.slots);
         if let Some(hit) = slot.as_deref().and_then(Option::as_ref) {
             let text = &hit.info.qualified;
             // The slot fixes the handle, including the generated digits for
@@ -329,7 +340,7 @@ impl GroupNames {
         function: &str,
         compute: impl FnOnce() -> Option<Arc<str>>,
     ) -> Option<Arc<str>> {
-        let Some(slot) = slot(&mut self.param_groups, handle, self.slots) else {
+        let Some(slot) = slot(&mut self.param_groups, handle, self.lookup.slots) else {
             return compute();
         };
         if let Some(hit) = slot.as_ref().filter(|hit| *hit.function == *function) {
@@ -694,7 +705,7 @@ mod tests {
             .field(&mut interner, 10, Some(("TrackedRewards", 5)));
         assert_eq!(moved.route.expansion, None);
 
-        // A schema change starts the memo over, and the answers still match.
+        // An unrelated registration refreshes group positions on next use.
         cache
             .add_export_group(NetFieldExportGroup::new(
                 "/Script/Late.Group".to_owned(),
@@ -900,17 +911,25 @@ mod tests {
         }
     }
 
-    /// A schema change discards the remembered position, so a path the cache
-    /// moved is looked up again.
     #[test]
-    fn a_schema_change_drops_the_remembered_group() {
+    fn a_schema_change_refreshes_the_live_position_and_slot_hint() {
         let path: Arc<str> = Arc::from("/Script/Game.Thing");
         let mut memo = FieldNameMemo::default();
         let mut cache = NetGuidCache::new();
         assert_eq!(memo.group(&cache, &path).group_index(), None);
-        let group = NetFieldExportGroup::new(path.to_string(), 1, 4);
-        cache.add_export_group(group).unwrap();
-        assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
+        for count in [4, 12] {
+            cache
+                .declare_export_group(path.to_string(), 1, count)
+                .unwrap();
+            let entry = memo.group(&cache, &path);
+            assert_eq!(entry.group_index(), Some(0));
+            assert_eq!(entry.lookup.slots, count as usize);
+
+            cache.release_group_lookup_tables();
+            let entry = memo.group(&cache, &path);
+            assert_eq!(entry.group_index(), None);
+            assert_eq!(entry.lookup.slots, 0);
+        }
     }
 
     #[test]
