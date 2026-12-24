@@ -148,7 +148,7 @@ class CheckTests(TempDirTestCase):
             checker.check(self.fixture(invalid_decl=True))
         root = self.fixture()
         write_table(root, "checkpoint_actors", [dict(r, checkpoint_index=1) for r in actors()])
-        with self.assertRaises(WireError):
+        with self.assert_parquet_error(WireError, "connection_checkpoint"):
             checker.check(root)
         root = self.fixture()
         partial = [dict(r, checkpoint_index=1, checkpoint_id="shared") for r in identities() + arrays()]

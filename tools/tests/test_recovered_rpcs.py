@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from check_checksum_types import chain_checksum, compatible_checksum, implied_parent
+import check_rpc_frames
 import extract_recovered_rpcs as extractor
 import recovered_rpcs as rpc
 import rpc_signatures as sig
@@ -469,6 +470,22 @@ class ExtractionTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "repeated member"):
             extractor.extract(src, root / "conflict")
         self.assertFalse((root / "conflict").exists())
+
+    def test_rejected_call_closes_export_reader(self):
+        root = self.tmp()
+        rows = [unresolved("AttachedDamageSection", command(0, 2), 42, actor_net_guid=24, time_ms=t)
+                for t in (940, 941)]
+        export = fixture(root, rows)
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"] = []
+        manifest["quality"] = {"export_groups": 0, "net": {"packets": 0}, "unknown_chunks": 0,
+                               "replay_data_trailing_bytes": 0, "frame_non_finite_times": 0}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        trace = root / "trace.tsv"
+        trace.write_text("vrfkit-field-exports\t1\nS\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n", encoding="ascii")
+        with self.assert_parquet_error(ValueError, "rejected call"):
+            check_rpc_frames.check(export, trace)
 
     def test_unknown_health_owner_cannot_borrow_the_armor_life_layout(self):
         leaf = "HealthDamageSection"

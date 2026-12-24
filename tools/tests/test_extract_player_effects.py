@@ -173,7 +173,7 @@ class PlayerEffectTests(TempDirTestCase):
         self.assertEqual(doc["totals"]["other_effect_rows"], 1)
         self.assertEqual(doc["totals"]["blind_coverage_counts"]["verified"], 1)
         self.assertEqual(doc["totals"]["untyped_members"], 0)
-        with self.assertRaisesRegex(ValueError, "multiple typed values"):
+        with self.assert_parquet_error(ValueError, "multiple typed values"):
             self.export([dict(first, value_bool=False)])
 
     def test_missing_and_conflicting_identities_are_not_players(self):

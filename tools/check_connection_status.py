@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import closing
 from itertools import groupby
 import json
 from pathlib import Path
@@ -114,13 +115,14 @@ def check(export):
     saved = counters(True)
     seen = set()
     actors = _actors(export, True)
-    for index, records in groupby(_rows(export, build, True), key=lambda pair: pair[1]["checkpoint_index"]):
-        if index is None or index in seen or index not in actors:
-            raise WireError("connection_checkpoint")
-        seen.add(index)
-        rows = list(records)
-        snapshot = Scope(build, index, declared, actors[index], players, (r for _, r in rows))
-        saved.update(history.read(snapshot, rows))
+    with closing(_rows(export, build, True)) as source:
+        for index, records in groupby(source, key=lambda pair: pair[1]["checkpoint_index"]):
+            if index is None or index in seen or index not in actors:
+                raise WireError("connection_checkpoint")
+            seen.add(index)
+            rows = list(records)
+            snapshot = Scope(build, index, declared, actors[index], players, (r for _, r in rows))
+            saved.update(history.read(snapshot, rows))
     if seen != actors.keys() or seen != declared.keys() - {None}:
         raise WireError("connection_missing_checkpoint")
     return {"fields": counts, "checkpoint_fields": saved, "events": evidence}

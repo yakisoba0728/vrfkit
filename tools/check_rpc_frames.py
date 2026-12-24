@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -188,7 +189,8 @@ def check(export, path):
     schema = rpc.schema_for(export)
     registry, actors = registries(export, False)
     calls = rpc.observations(export, schema, registry[None], actors[None])
-    counts = check_calls(trace, calls)
+    with closing(calls):
+        counts = check_calls(trace, calls)
     return {"frames": trace.frames, "packets": trace.packets, "commands": trace.commands,
             "fields": len(trace.fields), **counts}
 

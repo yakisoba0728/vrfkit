@@ -19,9 +19,10 @@ class TempDirTestCase(unittest.TestCase):
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     @contextlib.contextmanager
-    def assert_parquet_error(self, expected):
+    def assert_parquet_error(self, expected, pattern=None):
         """Check reader closure before assertRaises clears the error traceback."""
-        with self.assertRaises(expected), retained_parquet_readers() as readers:
+        check = self.assertRaises(expected) if pattern is None else self.assertRaisesRegex(expected, pattern)
+        with check, retained_parquet_readers() as readers:
             try:
                 yield
             finally:

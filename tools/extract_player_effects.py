@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from contextlib import closing
 from functools import lru_cache
 from operator import itemgetter
 from pathlib import Path
@@ -123,50 +124,51 @@ def build(export_dir: Path, *, array=list) -> dict:
 
     # Keep wire order. Repeated parameter names delimit consecutive invocations
     # in one packet; a parent ActiveBlinds row ends its already-emitted leaves.
-    for _, values in fields:
-        context = values[:len(CONTEXT)]
-        group, name = context[-1], values[len(CONTEXT)] or ""
-        blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[") and "]." in name
-        # Orphan rows remain observations for their original target. Never
-        # borrow them to satisfy a parent in another packet or on another actor.
-        if children and (context_of(children[0]) != context
-                         or (name != BLIND_PARENT and not blind_child)):
-            tally["blind_orphan_child_rows"] += len(children)
-            children.clear()
-        if group == BLIND_GROUP:
-            row = dict(zip(columns, values, strict=True))
-            if not blind_child:
+    with closing(fields):
+        for _, values in fields:
+            context = values[:len(CONTEXT)]
+            group, name = context[-1], values[len(CONTEXT)] or ""
+            blind_child = group == BLIND_GROUP and name.startswith("ActiveBlinds[") and "]." in name
+            # Orphan rows remain observations for their original target. Never
+            # borrow them to satisfy a parent in another packet or on another actor.
+            if children and (context_of(children[0]) != context
+                             or (name != BLIND_PARENT and not blind_child)):
+                tally["blind_orphan_child_rows"] += len(children)
+                children.clear()
+            if group == BLIND_GROUP:
+                row = dict(zip(columns, values, strict=True))
+                if not blind_child:
+                    finish()
+                    if name == BLIND_PARENT:
+                        tally["blind_parent_rows"] += 1
+                        coverage[blind_coverage(row, children)] += 1
+                        children.clear()
+                    continue
+                children.append(row)
+                prefix, member = name.split("].", 1)
+                kind, source = "blind_update", prefix + "]"
+            else:
+                kind, source, member = effect(name)
+                if kind is None:
+                    finish()
+                    tally["other_effect_rows"] += 1
+                    continue
+            key = (context, kind, source)
+            if pending is not None and (pending_key != key or member in pending["values"]):
+                if pending_key == key:
+                    tally["same_packet_parameter_restarts"] += 1
                 finish()
-                if name == BLIND_PARENT:
-                    tally["blind_parent_rows"] += 1
-                    coverage[blind_coverage(row, children)] += 1
-                    children.clear()
-                continue
-            children.append(row)
-            prefix, member = name.split("].", 1)
-            kind, source = "blind_update", prefix + "]"
-        else:
-            kind, source, member = effect(name)
-            if kind is None:
-                finish()
-                tally["other_effect_rows"] += 1
-                continue
-        key = (context, kind, source)
-        if pending is not None and (pending_key != key or member in pending["values"]):
-            if pending_key == key:
-                tally["same_packet_parameter_restarts"] += 1
-            finish()
-        if pending is None:
-            pending_key = key
-            pending = dict(zip(CONTEXT, context, strict=True))
-            pending.update(kind=kind, source=source, values={}, untyped_members=[])
-        typed = [v for v in values[len(CONTEXT) + 1:len(COLUMNS)] if v is not None]
-        if len(typed) > 1:
-            raise ValueError(f"multiple typed values for {name}")
-        pending["values"][member] = typed[0] if typed else None
-        if not typed:
-            pending["untyped_members"].append(member)
-            tally["untyped_members"] += 1
+            if pending is None:
+                pending_key = key
+                pending = dict(zip(CONTEXT, context, strict=True))
+                pending.update(kind=kind, source=source, values={}, untyped_members=[])
+            typed = [v for v in values[len(CONTEXT) + 1:len(COLUMNS)] if v is not None]
+            if len(typed) > 1:
+                raise ValueError(f"multiple typed values for {name}")
+            pending["values"][member] = typed[0] if typed else None
+            if not typed:
+                pending["untyped_members"].append(member)
+                tally["untyped_members"] += 1
     finish()
     tally["blind_orphan_child_rows"] += len(children)
     counters = ["blind_update", "continuous_start", "continuous_stop",
