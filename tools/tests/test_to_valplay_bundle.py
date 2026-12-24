@@ -2826,7 +2826,7 @@ class EventOrderingContractTests(unittest.TestCase):
         expected = "".join(json.dumps({
             "type": "rpc_received", "time_ms": row["time_ms"], "function_name": name,
             "actor_net_guid": 12, "object_net_guid": row.get("object"), "payload": payload,
-        }, separators=(",", ":")) + os.linesep for row, payload in zip(rows, payloads, strict=True))
+        }, separators=(",", ":")) + "\n" for row, payload in zip(rows, payloads, strict=True))
         self.assertEqual(run(rows).files["events.ndjson"], expected.encode())
 
     def test_flat_numbers_preserve_key_order_collision_count_and_group_fallback(self):
@@ -2878,7 +2878,7 @@ class EventOrderingContractTests(unittest.TestCase):
         expected = "".join(json.dumps({
             "type": "export_group_received", "time_ms": 12, "export_group_path": group,
             "actor_net_guid": actor, "object_net_guid": obj, "payload": values,
-        }, separators=(",", ":")) + os.linesep for obj, values in [(0, payload), (actor, {})])
+        }, separators=(",", ":")) + "\n" for obj, values in [(0, payload), (actor, {})])
         result = run(fields)
         self.assertEqual(result.files["events.ndjson"], expected.encode())
         self.assertEqual(result.tally["unparsable_path_segments"], 1)
