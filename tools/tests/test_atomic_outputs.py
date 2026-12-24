@@ -9,6 +9,7 @@ import os
 import runpy
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -353,10 +354,23 @@ class AtomicOutputTests(TempDirTestCase):
                 Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(RAW_METRICS), encoding="utf-8")
             return 0, export_summary if cmd[1] == "export" else ""
 
+        real_replace = os.replace
+        replaced = []
+        old_doc = json.loads(previous)
+
         def refuse(src, dst):
-            self.assertEqual(Path(dst), baseline)
+            if Path(dst) != baseline:
+                return real_replace(src, dst)
+            self.assertEqual(Path(dst).read_bytes(), previous)
+            self.assertRegex(Path(src).name, r"^\.vrfkit-.*\.tmp$")
+            fresh = json.loads(Path(src).read_bytes())
+            self.assertIsInstance(fresh, dict)
+            self.assertNotEqual(fresh, old_doc)
+            replaced.append(Path(src))
             raise OSError("simulated replace failure")
 
+        env = {k: v for k, v in os.environ.items() if not k.startswith("VRFKIT_")}
+        env["VRFKIT_VALPLAY_DIR"] = "."
         for script, extra in (
                 ("bench_export.py", ["--replay", "match.vrf", "--repeats", "1"]),
                 ("check_metrics_baseline.py", ["--jobs", "1"]),
@@ -364,10 +378,12 @@ class AtomicOutputTests(TempDirTestCase):
                 ("check_corpus_baseline.py", ["--corpus", "."])):
             with self.subTest(script=script):
                 baseline.write_bytes(previous)
+                replaced.clear()
                 stdout, stderr = io.StringIO(), io.StringIO()
                 args = [str(TOOLS / script), "--exe", "match.vrf", "--baseline", "baseline.json", "--update", *extra]
                 with (contextlib.chdir(root), mock.patch.object(sys, "argv", args),
-                      mock.patch.dict(os.environ, {"VRFKIT_VALPLAY_DIR": ".", "VRFKIT_CORPUS_DIR": ""}),
+                      mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(tempfile, "tempdir", str(root)),
                       mock.patch.object(os, "replace", refuse), mock.patch.object(sc, "run", fake_run),
                       mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr),
                       self.assertRaises(SystemExit) as raised):
@@ -376,7 +392,10 @@ class AtomicOutputTests(TempDirTestCase):
                 self.assertEqual(stderr.getvalue(), "FAILED: simulated replace failure\n")
                 self.assertNotIn("wrote", stdout.getvalue())
                 self.assertEqual(baseline.read_bytes(), previous)
+                self.assertEqual(len(replaced), 1)
+                self.assertFalse(replaced[0].exists())
                 self.assertEqual(list(root.glob(".vrfkit-*.tmp")), [])
+                self.assertEqual(list(root.glob("vrfkit-*")), [])
 
 
 class SharedCliGuardTests(TempDirTestCase):
