@@ -4,12 +4,13 @@ import ast
 import inspect
 import json
 import re
+import sys
 import textwrap
 import unittest
 from unittest.mock import patch
 from subprocess import CompletedProcess, TimeoutExpired
 
-from support import run_cli
+from support import TempDirTestCase, run_cli
 import check_docs as guard
 
 
@@ -324,6 +325,17 @@ class AnchorProblemTests(unittest.TestCase):
         self.assertTrue(any("went unchecked" in p for p in problems), problems)
 
 
+class Utf8BomTests(TempDirTestCase):
+    def test_a_utf8_bom_is_stripped_when_reading_docs_and_json(self):
+        root = self.tmp()
+        doc = root / "doc.md"
+        doc.write_bytes(b"\xef\xbb\xbf## Title\n")
+        self.assertEqual(guard.heading_anchors(guard.read(doc)), {"title"})
+        data = root / "data.json"
+        data.write_bytes(b"\xef\xbb\xbf{}")
+        self.assertEqual(json.loads(guard.read(data)), {})
+
+
 class TableSizeTests(unittest.TestCase):
     def test_a_stale_table_size_is_reported(self):
         docs = {"README.md": "the table has 999 entries",
@@ -453,6 +465,20 @@ class SuiteMeasurementTests(unittest.TestCase):
                     patch.object(guard, "ThreadPoolExecutor", wraps=pool) as executor:
                 self.assertEqual(self.measure()[0], (3, 8, []))
                 executor.assert_called_once_with(max_workers=expected)
+
+
+class SubprocessDecodingTests(unittest.TestCase):
+    def test_python_child_output_is_utf8_even_under_cp1252(self):
+        with patch.dict("os.environ", {"PYTHONIOENCODING": "cp1252"}):
+            code, output = guard._run(
+                [sys.executable, "-c", "import sys; print('\\u2014', file=sys.stderr)"], 60)
+        self.assertEqual((code, output), (0, "\u2014\n"))
+
+    def test_invalid_utf8_child_output_is_reported_not_replaced(self):
+        code, output = guard._run(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff')"], 60)
+        self.assertNotEqual(code, 0)
+        self.assertIn("UTF-8", output)
 
 
 class TestCountTests(unittest.TestCase):

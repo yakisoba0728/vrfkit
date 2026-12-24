@@ -90,7 +90,7 @@ SCRIPT_RE = re.compile(r"`?([a-z_][a-z0-9_]*\.py)`?")
 
 
 def read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+    return path.read_text(encoding="utf-8-sig")
 
 
 def registry_versions(registry: str) -> list[str]:
@@ -708,7 +708,7 @@ def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
         if not name:
             continue
         try:
-            text = (REPO / name).read_text(encoding="utf-8")
+            text = read(REPO / name)
         except (OSError, UnicodeDecodeError) as exc:
             problems.append(f"{name}: could not read tracked source ({exc}); "
                             f"its references to docs went unchecked")
@@ -939,9 +939,13 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
 
 
 def _run(cmd: list[str], timeout: int, *, stdout_only=False) -> tuple[int, str]:
+    env = None
+    if cmd[0] == sys.executable:
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     try:
         r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="strict", timeout=timeout,
+                           env=env)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout or ""
         err = exc.stderr or ""
@@ -950,6 +954,8 @@ def _run(cmd: list[str], timeout: int, *, stdout_only=False) -> tuple[int, str]:
         if isinstance(err, bytes):
             err = err.decode("utf-8", errors="replace")
         return 124, f"{cmd[0]} timed out after {timeout}s\n{out}{err}"
+    except UnicodeDecodeError as exc:
+        return 126, f"could not decode {cmd[0]} output as UTF-8: {exc}"
     except OSError as exc:
         return 127, f"could not run {cmd[0]}: {exc}"
     if stdout_only and r.returncode == 0:
