@@ -1054,3 +1054,41 @@ fn decoded_move_prefixes_and_counters_agree_at_every_bit_cut() {
         }
     }
 }
+
+#[test]
+fn only_a_complete_sentinel_releases_the_move_before_a_missing_terminator() {
+    use crate::MovementError;
+    use crate::moves::parse_movement_section;
+    use vrf_bitio::BitError;
+
+    let (bytes, bits) = section(&[build_move(true, 7, 1.0, 2.0, 3.0)], &[]).finish();
+    let end = u64::from(bits) - 3; // After the sentinel, before the zero marker.
+    for (length, position, requested) in [
+        (end - 1, end - 1, 1),
+        (end, end, 3),
+        (end + 1, end, 3),
+        (end + 2, end, 3),
+    ] {
+        let mut reader = BitReader::with_bit_len(&bytes, length).unwrap();
+        let mut result = RpcDecodeResult::default();
+        let mut emitted = Vec::new();
+        let error = parse_movement_section::<false>(&mut reader, 11, &mut result, &mut |mv, _| {
+            emitted.push(mv.timestamp);
+        })
+        .unwrap_err();
+        let MovementError::Bit(error) = error else {
+            panic!("expected EOF at {length} bits, got {error:?}");
+        };
+        assert_eq!(
+            error,
+            BitError::Eof {
+                position,
+                length,
+                requested
+            }
+        );
+        assert_eq!(reader.position(), position);
+        assert_eq!(emitted, &[7][..usize::from(length >= end)]);
+        assert_eq!(result.total_moves, u32::from(length >= end));
+    }
+}
