@@ -221,6 +221,23 @@ class SequenceTests(TempDirTestCase):
         with self.assert_parquet_error(WireError, "input_equipment_component"):
             self.extract(rows)
 
+    def test_equipment_error_precedes_input_drain(self):
+        for edits, expected in (
+            ([(3, "value_i64", 257)], "status"),
+            ([(7, "packet_id", 9)], "input_equipment_monotonic"),
+            ([(3, "value_i64", 257), (7, "packet_id", 9)], "input_equipment_monotonic"),
+        ):
+            rows = stream()
+            for index, key, value in edits:
+                rows[index][key] = value
+            root = self.tmp()
+            export, out = fixture(root, rows), root / "report"
+            with self.subTest(edits=edits):
+                with self.assert_parquet_error(WireError, f"^{expected}$"):
+                    app.extract(export, out)
+                self.assertFalse(out.exists())
+                self.assertEqual(list(root.iterdir()), [export])
+
     def test_inventory_order_is_checked_against_calls_in_both_directions(self):
         for before, after in (([write(ITEM, time=101)], []), ([write(ITEM, packet=11)], []),
                               ([], [write(ITEM, time=99)]), ([], [write(ITEM, packet=9)])):

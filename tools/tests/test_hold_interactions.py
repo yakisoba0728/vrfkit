@@ -358,6 +358,31 @@ class Reports(TempDirTestCase):
         self.assertFalse(doc["counts"]["reciprocal_starts"])
         self.assertIsNone(read(dest, "holds")[0]["target_confirmation"])
 
+    def test_local_and_clock_rejections_precede_input_rejections(self):
+        local = [(15, "raw_bits", b"\x01"), (15, "bit_count", 8)]
+        clock = [(12, "raw_bits", f32(float("nan")))]
+        input_row = [(5, "raw_bits", b"\x00"), (5, "bit_count", 8)]
+        cases = (
+            (local, ["scalar_width"]),
+            (clock, ["nonfinite_clock"]),
+            (input_row, ["input_input_width"]),
+            (local + clock + input_row, ["scalar_width", "nonfinite_clock", "input_input_width"]),
+        )
+        for edits, expected in cases:
+            rows = scenario()
+            for index, key, value in edits:
+                rows[index][key] = value
+            root = self.tmp()
+            export, dest = emit(root, rows), root / "out"
+            with self.subTest(expected=expected):
+                doc = tool.extract(export, dest)
+                self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
+                self.assertEqual((doc["counts"]["rejected"],
+                                  [record["reason"] for record in read(dest, "rejections")]),
+                                 (len(expected), expected))
+                self.assertTrue((dest / "receipt.json").is_file())
+                self.assertEqual(sorted(path.name for path in root.iterdir()), ["export", "out"])
+
     def test_malformed_target_and_unvalidated_build_stay_raw(self):
         rows = scenario()
         rows[13]["value_i64"] = 204
