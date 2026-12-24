@@ -32,6 +32,7 @@ and `DATA.md`) is newer than the README's summary.
 | [`CLI_INPUT_STREAMING.md`](CLI_INPUT_STREAMING.md) | How `inspect`, `validate`, `export` and `diag` read a replay file |
 | [`SCHEMA_LIMITS.md`](SCHEMA_LIMITS.md) | Group and field-slot budgets that reject excess schema declarations |
 | [`MOVEMENT_PROVENANCE.md`](MOVEMENT_PROVENANCE.md) | Per-sample wire and transport context returned with decoded movement |
+| [`MOVEMENT_INPUTS.md`](MOVEMENT_INPUTS.md) | Wire movement controls, mode and posture evidence per sample |
 | [`KILL_OBSERVATIONS.md`](KILL_OBSERVATIONS.md) | `KillData` array rows and the kill ledger |
 | [`SECTION_OBSERVATIONS.md`](SECTION_OBSERVATIONS.md) | Section, healing and timeline views of the `DamageableComponent` routes |
 

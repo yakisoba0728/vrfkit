@@ -27,13 +27,13 @@ pub struct MovementMove {
 }
 
 /// The wire fields of one move that [`MovementMove`] does not carry, read
-/// only by [`decode_movement_rpc_raw`](crate::decode_movement_rpc_raw). Their
-/// meaning is not established (they vary on real data); they are exposed so a
-/// consumer can look, not so anything can be inferred from them here.
+/// only by [`decode_movement_rpc_raw`](crate::decode_movement_rpc_raw).
+/// The field names are historical. Keep the bytes independent of any
+/// build-specific interpretation. See `docs/MOVEMENT_INPUTS.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MovementWire {
-    /// `rotationInput`: three little-endian `u16` words (a FixedVector) read
-    /// as one 48-bit value, word 0 in the low 16 bits. The high 16 bits are 0.
+    /// Three little-endian `u16` words in bits 0..48, word 0 first. Only
+    /// bits 48..64 of the `u64` are padding. The third word varies.
     pub rotation_input: u64,
     /// Header bits [1..9].
     pub rotation_yaw_multiplier: u8,

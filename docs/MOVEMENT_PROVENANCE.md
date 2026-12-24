@@ -72,7 +72,8 @@ assert!(optional_bytes <= summary.movement_rows);
 The names follow the low-level parser. `rotation_input_bytes()` returns
 the six bytes of the 48-bit field in stream order. Distinguish an absent
 optional byte from a transmitted zero and an absent variant-1 flag from
-a transmitted false.
+a transmitted false. The [movement input report](MOVEMENT_INPUTS.md)
+checks each main sample against the export before interpreting any bytes.
 
 A later error in a component preserves both its decoded prefix and the
 whole original RPC. Each prefix move also gets a wire entry. The six values
