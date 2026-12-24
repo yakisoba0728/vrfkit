@@ -31,6 +31,21 @@ pub(super) fn decode_u64(r: &mut BitReader<'_>) -> Result<DecodedValue, DecodeEr
     Ok(DecodedValue::I64(value as i64))
 }
 
+/// Stats-only callers discard these strings. Keep the same wire and error
+/// checks and use an empty string, which has no heap storage, for their result.
+pub(super) fn read_string(
+    r: &mut BitReader<'_>,
+    max_bytes: i64,
+    retain: bool,
+) -> Result<String, BitError> {
+    if retain {
+        r.read_fstring(max_bytes)
+    } else {
+        r.validate_fstring(max_bytes)?;
+        Ok(String::new())
+    }
+}
+
 /// An FName: an `isHardcoded` bit, then either an IntPacked index into the
 /// engine's name table, rendered as its decimal, or an inline FString and an i32
 /// instance number (0 is the bare name, `N` is `Name_{N-1}`; docs/DATA.md
@@ -40,28 +55,35 @@ pub(super) fn decode_u64(r: &mut BitReader<'_>) -> Result<DecodedValue, DecodeEr
 pub(crate) fn read_fname<E: From<BitError> + From<DecodeError>>(
     r: &mut BitReader<'_>,
     max_bytes: i64,
+    retain: bool,
 ) -> Result<String, E> {
     if r.read_bit()? {
+        let index = r.read_int_packed()?;
         let mut name = String::new();
-        crate::format::push_u32(&mut name, r.read_int_packed()?);
+        if retain {
+            crate::format::push_u32(&mut name, index);
+        }
         return Ok(name);
     }
-    let mut name = r.read_fstring(max_bytes)?;
+    let mut name = read_string(r, max_bytes, retain)?;
     // Negative has no display form; `i32::MIN - 1` must not wrap into a name.
-    match r.read_i32()? {
-        0 => Ok(name),
-        number if number < 0 => Err(DecodeError::InvalidFNameNumber { number }.into()),
-        number => {
-            name.push('_');
-            crate::format::push_u32(&mut name, (number - 1) as u32);
-            Ok(name)
-        }
+    let number = r.read_i32()?;
+    if number < 0 {
+        return Err(DecodeError::InvalidFNameNumber { number }.into());
     }
+    if retain && number > 0 {
+        name.push('_');
+        crate::format::push_u32(&mut name, (number - 1) as u32);
+    }
+    Ok(name)
 }
 
 /// 128-bit GUID: 4 x u32 LE, formatted as a standard 36-byte hex GUID.
-pub(super) fn read_guid(r: &mut BitReader<'_>) -> Result<String, BitError> {
+pub(super) fn read_guid(r: &mut BitReader<'_>, retain: bool) -> Result<String, BitError> {
     let [a, b, c, d] = [r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?];
+    if !retain {
+        return Ok(String::new());
+    }
     let mut s = String::with_capacity(36);
     let _ = write!(
         s,
@@ -96,6 +118,7 @@ const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 pub(super) fn read_byte_array_hex(
     r: &mut BitReader<'_>,
     max_bytes: u32,
+    retain: bool,
 ) -> Result<String, DecodeError> {
     let start = r.position();
     let count = r.read_int_packed()?;
@@ -112,6 +135,10 @@ pub(super) fn read_byte_array_hex(
         }
         .into());
     }
+    if !retain {
+        r.skip_bits(u64::from(count) * 8)?;
+        return Ok(String::new());
+    }
     let mut hex = String::with_capacity(count as usize * 2);
     for _ in 0..count {
         let byte = r.read_u8()?;
@@ -125,12 +152,16 @@ pub(super) fn read_byte_array_hex(
 /// strings must carry their NUL terminator (unlike `read_fstring`, which
 /// tolerates a missing one); the compact JSON keeps the prefix byte as a
 /// number, so a wrong prefix is preserved rather than refused.
-pub(super) fn decode_unique_net_id_repl(
+pub(super) fn read_unique_net_id_repl(
     r: &mut BitReader<'_>,
-) -> Result<DecodedValue, DecodeError> {
+    retain: bool,
+) -> Result<String, DecodeError> {
     let prefix = r.read_u8()?;
-    let kind = read_terminated_fstring(r, 64 * 1024)?;
-    let id = read_terminated_fstring(r, 64 * 1024)?;
+    let kind = read_terminated_fstring(r, 64 * 1024, retain)?;
+    let id = read_terminated_fstring(r, 64 * 1024, retain)?;
+    if !retain {
+        return Ok(String::new());
+    }
     let mut json = String::new();
     json.push_str("{\"prefix\":");
     let _ = write!(&mut json, "{prefix}");
@@ -139,12 +170,16 @@ pub(super) fn decode_unique_net_id_repl(
     json.push_str(",\"id\":");
     let _ = json_string(&mut json, &id);
     json.push('}');
-    Ok(DecodedValue::Str(json))
+    Ok(json)
 }
 
 /// An FString whose final unit must be NUL. `read_fstring` strips a terminator
 /// when present but accepts its absence, which would hide a truncated field.
-fn read_terminated_fstring(r: &mut BitReader<'_>, max_bytes: i64) -> Result<String, DecodeError> {
+fn read_terminated_fstring(
+    r: &mut BitReader<'_>,
+    max_bytes: i64,
+    retain: bool,
+) -> Result<String, DecodeError> {
     let start = r.position();
     let mut probe = r.clone();
     let length = probe.read_i32()?;
@@ -167,5 +202,5 @@ fn read_terminated_fstring(r: &mut BitReader<'_>, max_bytes: i64) -> Result<Stri
             return Err(BitError::InvalidString { position: start }.into());
         }
     }
-    Ok(r.read_fstring(max_bytes)?)
+    Ok(read_string(r, max_bytes, retain)?)
 }

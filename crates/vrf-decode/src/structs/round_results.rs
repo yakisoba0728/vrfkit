@@ -116,7 +116,9 @@ pub fn decode_round_results(
         },
         |row, name, sub| {
             match name {
-                "WinningTeam" => row.winning_team = Some(read_fname::<StructBlobError>(sub, 1024)?),
+                "WinningTeam" => {
+                    row.winning_team = Some(read_fname::<StructBlobError>(sub, 1024, true)?)
+                }
                 "WinningTeamRole" => row.winning_team_role = Some(AresTeamRole::read(sub, name)?),
                 "RoundResult" => row.round_result = Some(AresRoundOutcome::read(sub, name)?),
                 "WinningTeamMode" => {
@@ -155,7 +157,9 @@ fn decode_team_results(
         },
         |team, name, sub| {
             match name {
-                "TeamName" => team.team_name = Some(read_fname::<StructBlobError>(sub, 1024)?),
+                "TeamName" => {
+                    team.team_name = Some(read_fname::<StructBlobError>(sub, 1024, true)?)
+                }
                 "TeamNumber" => team.team_number = Some(sub.read_i32()?),
                 "TeamRole" => team.team_role = Some(AresTeamRole::read(sub, name)?),
                 "TeamOutcome" => {

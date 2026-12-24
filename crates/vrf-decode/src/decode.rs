@@ -154,25 +154,28 @@ pub(crate) fn check_field(ft: FieldType, reader: BitReader<'_>) -> Result<(), De
 }
 
 // The same reader and exact-consumption check serve both modes. A stats-only
-// walk still validates geometry, including every component and scale, but
-// never formats a discarded vector, rotator, transform or movement string.
+// walk still checks the encoding of every string and the full geometry or
+// text structure. It can omit formatting and storage for discarded values.
 trait FieldOutput {
+    const RETAIN: bool;
     fn scalar(value: DecodedValue) -> Self;
-    fn geometry(value: impl RenderValue) -> Self;
+    fn formatted(value: impl RenderValue) -> Self;
 }
 
 impl FieldOutput for DecodedValue {
+    const RETAIN: bool = true;
     fn scalar(value: DecodedValue) -> Self {
         value
     }
-    fn geometry(value: impl RenderValue) -> Self {
+    fn formatted(value: impl RenderValue) -> Self {
         Self::Str(value.render_string())
     }
 }
 
 impl FieldOutput for () {
+    const RETAIN: bool = false;
     fn scalar(_: DecodedValue) {}
-    fn geometry(_: impl RenderValue) {}
+    fn formatted(_: impl RenderValue) {}
 }
 
 fn decode_exact<T: FieldOutput>(
@@ -199,7 +202,7 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
         FieldType::UInt64 => scalar::decode_u64(r)?,
         FieldType::Float => F64(f64::from(r.read_f32()?)),
         FieldType::Double => F64(r.read_f64()?),
-        FieldType::FString => Str(r.read_fstring(64 * 1024)?),
+        FieldType::FString => Str(scalar::read_string(r, 64 * 1024, T::RETAIN)?),
         FieldType::FText => match decode_ftext_tree_from(r).map_err(DecodeError::FTextTree)? {
             FTextTree::StringTable { key, .. } => Str(key),
             tree => {
@@ -208,35 +211,39 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
                 });
             }
         },
-        FieldType::FTextTree => Str(decode_ftext_tree_from(r)
-            .map_err(DecodeError::FTextTree)?
-            .to_json()),
-        FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024)?),
-        FieldType::UniqueNetIdRepl => scalar::decode_unique_net_id_repl(r)?,
+        FieldType::FTextTree => {
+            return Ok(T::formatted(
+                decode_ftext_tree_from(r).map_err(DecodeError::FTextTree)?,
+            ));
+        }
+        FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024, T::RETAIN)?),
+        FieldType::UniqueNetIdRepl => Str(scalar::read_unique_net_id_repl(r, T::RETAIN)?),
         // Both are wire IntPacked values; only the declared type tells them apart.
         FieldType::ObjectNetGuid | FieldType::GameplayTag => I64(i64::from(r.read_int_packed()?)),
-        FieldType::Guid => Str(scalar::read_guid(r)?),
+        FieldType::Guid => Str(scalar::read_guid(r, T::RETAIN)?),
         FieldType::SerializedInt { max } => I64(i64::from(r.read_serialized_int(max)?)),
         FieldType::EnumRemainingBits => scalar::decode_enum_remaining_bits(r)?,
-        FieldType::ByteArray { max_bytes } => Str(scalar::read_byte_array_hex(r, max_bytes)?),
-        FieldType::VectorFloat => return Ok(T::geometry(geometry::read_float_vector(r)?)),
-        FieldType::VectorDouble => return Ok(T::geometry(geometry::read_double_vector(r)?)),
+        FieldType::ByteArray { max_bytes } => {
+            Str(scalar::read_byte_array_hex(r, max_bytes, T::RETAIN)?)
+        }
+        FieldType::VectorFloat => return Ok(T::formatted(geometry::read_float_vector(r)?)),
+        FieldType::VectorDouble => return Ok(T::formatted(geometry::read_double_vector(r)?)),
         FieldType::VectorNetQuantize { scale } => {
-            return Ok(T::geometry(geometry::read_vector_net_quantize(r, scale)?));
+            return Ok(T::formatted(geometry::read_vector_net_quantize(r, scale)?));
         }
         FieldType::VectorNetQuantizeNormal => {
-            return Ok(T::geometry(geometry::read_fixed_vector_normal(r)?));
+            return Ok(T::formatted(geometry::read_fixed_vector_normal(r)?));
         }
-        FieldType::RotationShort => return Ok(T::geometry(geometry::read_rotation(r, 16)?)),
-        FieldType::RotationByte => return Ok(T::geometry(geometry::read_rotation(r, 8)?)),
-        FieldType::Transform => return Ok(T::geometry(geometry::read_transform(r)?)),
+        FieldType::RotationShort => return Ok(T::formatted(geometry::read_rotation(r, 16)?)),
+        FieldType::RotationByte => return Ok(T::formatted(geometry::read_rotation(r, 8)?)),
+        FieldType::Transform => return Ok(T::formatted(geometry::read_transform(r)?)),
         FieldType::RepMovement { rotation, location } => {
-            return Ok(T::geometry(geometry::read_rep_movement(
+            return Ok(T::formatted(geometry::read_rep_movement(
                 r, rotation, location,
             )?));
         }
         FieldType::StationaryRepMovement { location } => {
-            return Ok(T::geometry(geometry::read_stationary_rep_movement(
+            return Ok(T::formatted(geometry::read_stationary_rep_movement(
                 r, location,
             )?));
         }
@@ -251,6 +258,12 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
 /// row-buffer space.
 trait RenderValue {
     fn render_string(self) -> String;
+}
+
+impl RenderValue for FTextTree {
+    fn render_string(self) -> String {
+        self.to_json()
+    }
 }
 
 macro_rules! render_via_write_to {
