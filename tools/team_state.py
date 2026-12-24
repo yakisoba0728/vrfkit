@@ -51,6 +51,29 @@ def relevant(row):
             or (group in PLAYER_STATE_GROUPS and name == "AssignedTeamState"))
 
 
+def _extended_roster(capacity, fields):
+    """The extra TeamPlayerStates writes seen on 13.02.
+
+    Two replays initialize both teams at length eleven, then repeat
+    each null suffix. The five or six distinct PlayerState references
+    agree with AssignedTeamState. One state has no observed body.
+    """
+    if 11 <= capacity <= 13 and fields == [(capacity - 1, 15, 8, b"\0")]:
+        return True
+    if capacity != 11:
+        return False
+    for n in (5, 6):
+        suffix = [(i, 15, 8, b"\0") for i in range(n, 11)]
+        if fields == suffix:
+            return True
+        if fields[n:] == suffix:
+            # parse_array already checked index bounds, handles, and
+            # uniqueness. _scalar verifies each reference below.
+            return (all(width == 16 for _, _, width, _ in fields[:n])
+                    and len({raw for _, _, _, raw in fields[:n]}) == n)
+    return False
+
+
 def _slots(build):
     game = {50: ("WinningTeam", 2491438094)}
     slots = {g: game for g in GAME}
@@ -111,10 +134,8 @@ class Decoder:
         except InputError as exc:
             raise WireError("team_array") from exc
         if name == "TeamPlayerStates":
-            # In 13.02 the roster can grow past ten slots. Only the
-            # last slot was written in these updates, always a null GUID.
             valid_size = 1 <= capacity <= 10 or (
-                self.build == TRANSITION and 11 <= capacity <= 13 and fields == [(capacity - 1, 15, 8, b"\0")])
+                self.build == TRANSITION and _extended_roster(capacity, fields))
         else:
             valid_size = capacity == 2
         if row["value_i64"] is not None or not valid_size or not count:

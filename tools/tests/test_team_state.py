@@ -183,6 +183,38 @@ class TeamTests(unittest.TestCase):
             team((width, packed(13) + raw[1:]))
         self.assertEqual(team(refs(15, [20], start=9))["length"], 10)
 
+    def test_eleven_slot_team_roster_and_repeated_null_suffix(self):
+        def team(ids, start=0, build=TRANSITION):
+            return reader(build).decode(cell(BASE, 14, 120, refs(15, ids, start=start), build=build))
+
+        for n in (5, 6):
+            group = list(range(200, 200 + n * 2, 2))
+            zeros = [0] * (11 - n)
+            full = group + zeros
+            items = [{"index": i, "PlayerState": v} for i, v in enumerate(full)]
+            self.assertEqual(team(full), {"length": 11, "items": items})
+            self.assertEqual(team(zeros, n), {"length": 11, "items": items[n:]})
+            for ids, start in ((full, 0), (zeros, n)):
+                with self.assertRaises(WireError):
+                    team(ids, start, NEW)
+                with self.assertRaises(WireError):
+                    team(ids + [0], start)
+                width, raw = refs(15, ids, start=start)
+                longer = (width, packed(12) + raw[1:])
+                with self.assertRaises(WireError):
+                    reader(TRANSITION).decode(cell(BASE, 14, 120, longer, build=TRANSITION))
+            for bad in ([group[0]] + full[:-1], [0] + full[1:], [21] + full[1:], [20] + full[1:],
+                        full[:-1] + [220], full[:-1] + [20], full[:2] + [0] + full[3:]):
+                with self.assertRaises(WireError):
+                    team(bad)
+            with self.assertRaises(WireError):
+                team(zeros[:-1] + [220], n)
+        for n in (4, 7):
+            with self.assertRaises(WireError):
+                team([0] * (11 - n), n)
+            with self.assertRaises(WireError):
+                team(list(range(200, 200 + n * 2, 2)) + [0] * (11 - n))
+
     def test_only_declared_canonical_windows(self):
         item = blob(60, [(1, [(1, guid(302)), (3, role(2))])])
         old = reader(OLD)
