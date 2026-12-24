@@ -40,7 +40,9 @@ on 11.09 and 12.00 send neither of these component routes.
 
 There are 37 Deadeye actors with zero scale, a final count of zero and no
 cells. All 3,650 Thorne slow fields send attachment information without
-`FragmentInfo`. The three builds without either prefix or cells are 12.10,
+`FragmentInfo`. They and six early Pandemic actors instead carry a
+[separate cellular grid](CELLULAR_PATCHES.md) in an actor RPC.
+The three builds without either prefix or cells are 12.10,
 12.11 and 13.00. On 13.09 only the attachment case occurs.
 
 ## Reading the component

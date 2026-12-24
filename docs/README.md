@@ -49,7 +49,7 @@ A runnable Python read of an export is in
 | [`GAS_AND_PATCHVOLUME_INVESTIGATION.md`](GAS_AND_PATCHVOLUME_INVESTIGATION.md) | `AbilitiesAndBuffs` FastArray windows and what remains unverified |
 | [`GROUND_VOLUMES.md`](GROUND_VOLUMES.md) | `GroundVolumeComponent` cells and the tool that decodes them |
 | [`PATCH_GEOMETRY.md`](PATCH_GEOMETRY.md) | Component prefixes, fragment replacement, travel, direct causers and movement controls |
-| [`CELLULAR_PATCHES.md`](CELLULAR_PATCHES.md) | Thorne and early Pandemic grid bounds, node arrays and checksums |
+| [`CELLULAR_PATCHES.md`](CELLULAR_PATCHES.md) | Thorne and early Pandemic grids, slow-field pulses, footstep recipients and movement evidence |
 | [`LEGACY_BUILD_SUPPORT.md`](LEGACY_BUILD_SUPPORT.md) | Builds 11.06 through 13.00: transforms, vectors and measured array routes (incl. the 0.9.0 property-array routes) |
 
 ### Verification, benchmarks and open work
