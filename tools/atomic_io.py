@@ -95,6 +95,8 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
     spilling to a temporary file. Extraction, input checks and publication
     share one scope so a failure at any point closes every spool.
     """
+    import pyarrow as pa
+
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--export", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
@@ -110,7 +112,7 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
 
             document = extract(args.export, array=array) if spool_arrays else extract(args.export)
             atomic_write_json(args.out, document, **options)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):
@@ -133,7 +135,7 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     try:
         refuse_input_path(args.out, [source, Path(__file__), *protected_tables(args.export)])
         rows, counts, problems = build(args.export)
-    except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     console(f"{len(rows)} {noun}")
@@ -148,7 +150,7 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     try:
         table = pa.Table.from_pylist(rows, schema=schema)
         atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-    except (OSError, ValueError, pa.ArrowException) as exc:
+    except (OSError, ValueError, OverflowError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     console(f"wrote {args.out}")

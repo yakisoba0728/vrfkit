@@ -309,6 +309,16 @@ class DecodeTests(UniqueIdFixture):
 
 
 class CliTests(UniqueIdFixture):
+    def test_an_unsupported_arrow_cast_is_a_clean_input_failure(self):
+        self.write([])
+        pq.write_table(pa.table({"field_name": [[1]]}), self.export / "fields.parquet")
+        out = self.root / "report.json"
+        out.write_bytes(b"previous")
+        code, _, err = run_cli(unique_ids.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED:", err)
+        self.assertEqual(out.read_bytes(), b"previous")
+
     def test_cli_writes_json_prints_every_counter_including_zeros_and_is_deterministic(self):
         raw, count = unique_window()
         self.write([row(100, 1, 10, "UniqueId", raw, count, typed_json())])

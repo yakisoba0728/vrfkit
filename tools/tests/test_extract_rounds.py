@@ -118,6 +118,26 @@ class ExtractRoundsTests(TempDirTestCase):
     def run_main(self, out):
         return run_cli(rounds.main, "--export", self.export, "--out", out)
 
+    def test_bad_input_columns_never_replace_the_previous_table(self):
+        fields = [*phase_rows(1000), (1200, rounds.PLANTED_AT_SITE, 0, None)]
+        invalid = {
+            "field_name": pa.array([[1]] * len(fields)),
+            "time_ms": pa.array([str(row[0]) for row in fields]),
+            "value_i64": pa.array([r[2] for r in fields[:-1]] + [2**63], pa.uint64()),
+        }
+        path = self.write(fields, [("roundStarted", 1010, 0)]) / "fields.parquet"
+        table = read_parquet(path)
+        out = self.root / "rounds.parquet"
+        out.write_bytes(b"previous")
+        for key, values in invalid.items():
+            with self.subTest(column=key):
+                pq.write_table(table.set_column(table.schema.get_field_index(key), key, values), path)
+                code, _, err = self.run_main(out)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED:", err)
+                self.assertEqual(out.read_bytes(), b"previous")
+                self.assertFalse(list(self.root.glob(".vrfkit-*")))
+
     def test_a_round_is_its_phases_joined_to_its_events_and_result(self):
         rows, counts, problems = rounds.build(self.two_rounds())
         self.assertEqual(problems, [])
