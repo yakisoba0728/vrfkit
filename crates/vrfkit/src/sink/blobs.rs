@@ -842,6 +842,7 @@ impl ExportSink<'_> {
             ArrayKind::Rounds | ArrayKind::AbilityCasts => None,
         };
         let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
+        let mut walk = ArrayDecodeStats::default();
         let flattened = match route {
             None => {
                 let schema = match kind {
@@ -850,7 +851,7 @@ impl ExportSink<'_> {
                     ArrayKind::AbilityCasts => &ABILITY_CASTS_SCHEMA,
                     ArrayKind::Measured(_) => unreachable!("measured route handled separately"),
                 };
-                decoder.decode(raw, bit_count, Some(schema), &names, &mut self.stats.array)
+                decoder.decode(raw, bit_count, Some(schema), &names, &mut walk)
             }
             Some(route) => {
                 let blinds = route == MeasuredArrayRoute::ActiveBlinds;
@@ -894,15 +895,16 @@ impl ExportSink<'_> {
                     self.stats.tracked_rewards_opaque_empty_variants += 1;
                     return;
                 }
-                let mut walk = ArrayDecodeStats::default();
-                let flattened = decoder.decode_exact(raw, array_bits, &names, &mut walk);
-                self.stats.array.merge_from(&walk);
-                if !walk.is_clean() {
-                    return;
-                }
-                flattened
+                decoder.decode_exact(raw, array_bits, &names, &mut walk)
             }
         };
+        // A nested walk can yield complete leaves before a later framing
+        // error. Count the work, but publish children only for a clean array.
+        self.stats.array.merge_from(&walk);
+        if !walk.is_clean() {
+            self.channel_state.recycle_fields(decoder);
+            return;
+        }
 
         // Every leaf is typed before any row is pushed, by the overlay keyed on
         // the declared name: an ordinary field's resolution order minus the
@@ -3850,6 +3852,32 @@ mod tests {
             .find(|row| row.field_name.as_deref() == Some("Rounds[0].Reports[0].HUDConfig"))
             .expect("the HUDConfig child");
         assert_eq!(hud_row.value_i64(), None);
+    }
+
+    /// The nested array has a complete leaf followed by a second handle
+    /// whose payload width is cut off at the nested window boundary.
+    #[test]
+    fn malformed_nested_arrays_keep_only_the_raw_parent() {
+        let combat = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
+        for (group, name, nested, leaf) in [
+            (combat, "Rounds", 4, 5),
+            (ABILITY_GROUP, "AbilityCastsThisRound", 13, 14),
+        ] {
+            let mut inner = one_leaf(leaf, &unpack(&7u32.to_le_bytes()));
+            inner.truncate(inner.len() - 16); // Remove both terminators.
+            inner.int_packed(leaf + 2);
+            let outer = one_leaf(nested, &inner);
+            let (rows, stats) = export_array((group, name, 0), &[], &outer, None);
+            assert_eq!(stats.array.errors, 1, "{name}");
+            assert_eq!(stats.array.fields_emitted, 1, "attempted leaf");
+            assert_eq!(stats.fields_emitted, 1, "only the parent of {name}");
+            assert_eq!(rows.fields.len(), 1);
+            assert_eq!(rows.fields[0].field_name.as_deref(), Some(name));
+            assert_eq!(
+                rows.fields[0].raw_bits.as_deref(),
+                Some(pack(&outer).as_slice())
+            );
+        }
     }
 
     #[test]
