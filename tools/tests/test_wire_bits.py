@@ -434,8 +434,10 @@ class ParquetHelperTests(TempDirTestCase):
 
     def test_read_parquet_closes_its_input_before_returning(self):
         root = self.export()
-        with retained_parquet_readers():
+        with retained_parquet_readers() as readers:
             table = wire.read_parquet(root / "net_guids.parquet", columns=["net_guid"])
+            self.assertTrue(readers)
+            self.assertTrue(all(reader.closed for reader in readers))
         self.assertEqual(table.column("net_guid").to_pylist(), [1, 2, 3])
         # The file is free to be replaced at once (the Windows failure this prevents).
         (root / "net_guids.parquet").unlink()
@@ -539,16 +541,36 @@ class ParquetHelperTests(TempDirTestCase):
     def test_read_parquet_does_not_use_threads_unless_asked(self):
         path = self.window_file(self.tmp())
         seen = []
-        original = pq.read_table
 
-        def spy(*args, **kwargs):
-            seen.append(kwargs.get("use_threads"))
-            return original(*args, **kwargs)
+        def spy(original):
+            def tracked(*args, **kwargs):
+                seen.append(kwargs.get("use_threads"))
+                return original(*args, **kwargs)
+            return tracked
 
-        with unittest.mock.patch.object(pq, "read_table", spy):
-            wire.read_parquet(path)
-            wire.read_parquet(path, use_threads=True)
-        self.assertEqual(seen, [False, True])
+        with unittest.mock.patch.object(pq, "read_table", spy(pq.read_table)), \
+                unittest.mock.patch.object(pq.ParquetFile, "read", spy(pq.ParquetFile.read)):
+            for options in ({}, {"filters": [("t", ">=", 4)]}):
+                wire.read_parquet(path, **options)
+                wire.read_parquet(path, use_threads=True, **options)
+        self.assertEqual(seen, [False, True, False, True])
+
+    def test_single_file_projection_preserves_order_missing_names_and_filter_semantics(self):
+        path = self.window_file(self.tmp())
+        self.assertEqual(wire.read_parquet(path, columns=["v", "t"]).column_names, ["v", "t"])
+        with self.assertRaises(pa.ArrowInvalid):
+            wire.read_parquet(path, columns=["t", "missing"])
+        rows = wire.read_parquet(path, columns=["v"], filters=[("t", "<", 3)])
+        self.assertEqual(len(rows), 3)
+
+    def test_null_predicate_rows_drop_from_probes_and_selected_batches(self):
+        path = self.tmp() / "nulls.parquet"
+        pq.write_table(pa.table({"flag": [None, None, True, None, False, True]}), path,
+                       row_group_size=2)
+        mask = lambda b: b.column("flag")
+        self.assertEqual(wire.read_selected(path, ["flag"], mask), {"flag": [True, True]})
+        self.assertEqual(list(wire.iter_selected(path, ["flag"], mask, probe_columns=["flag"])),
+                         [(2, {"flag": True}), (5, {"flag": True})])
 
     def test_value_masks_handle_both_kinds_of_dictionary_null(self):
         strings = pa.DictionaryArray.from_arrays(

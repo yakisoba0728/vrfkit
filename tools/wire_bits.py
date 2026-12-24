@@ -20,6 +20,15 @@ def read_parquet(path, **options):
     default pool decodes row groups in parallel, and holding several at once
     was 255-635 MB over a serial read on a 61 MB replay's export."""
     options.setdefault("use_threads", False)
+    # A single flat projection needs neither dataset discovery nor the
+    # dataset scanner's read-ahead. Unlike read_table, ParquetFile silently
+    # drops unknown names, so defer nontrivial projections to read_table.
+    columns = options.get("columns")
+    if options.keys() <= {"columns", "use_threads"} and (
+            columns is None or isinstance(columns, list) and len(set(columns)) == len(columns)):
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            if columns is None or set(columns).issubset(source.schema_arrow.names):
+                return source.read(**options)
     with pa.OSFile(str(path), "rb") as source:
         return pq.read_table(source, pre_buffer=False, **options)
 
@@ -426,8 +435,9 @@ def column_values(column, intern=None):
             words = [intern.setdefault(word, word) for word in words]
         # The signed index leaves -1 free even for a full int8 dictionary.
         lookup = np.asarray(words + [None], dtype=object)
-        ids = pc.fill_null(pc.cast(indices, pa.int64()), -1).to_numpy()
-        return lookup[ids].tolist()
+        if indices.null_count:
+            indices = pc.fill_null(pc.cast(indices, pa.int64()), -1)
+        return lookup[indices.to_numpy()].tolist()
     if (pa.types.is_integer(column.type) or pa.types.is_boolean(column.type)
             or column.type in (pa.float32(), pa.float64())):
         if not column.null_count:
@@ -454,7 +464,7 @@ def read_selected(path, columns, mask):
     out = {name: [] for name in columns}
     with pq.ParquetFile(path, pre_buffer=False) as source:
         for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
-            hits = batch.filter(pc.fill_null(mask(batch), False))
+            hits = batch.filter(mask(batch))
             for name in columns:
                 out[name] += column_values(hits.column(name))
     return out
@@ -529,7 +539,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
                     for probe in source.iter_batches(
                             batch_size=65536, columns=probe_columns, use_threads=False,
                             row_groups=[group]):
-                        if pc.any(pc.fill_null(mask(probe), False)).as_py():
+                        if pc.any(mask(probe)).as_py():
                             hit = True
                             break
                     if not hit:
@@ -538,6 +548,7 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
                 options["row_groups"] = [group]
             for batch in source.iter_batches(batch_size=batch_size, columns=columns,
                                              use_threads=False, **options):
-                positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
+                # indices_nonzero ignores nulls, like filter's default drop.
+                positions = pc.indices_nonzero(mask(batch))
                 yield from rows_at(batch, positions, ordinal, tuple_columns=order)
                 ordinal += batch.num_rows
