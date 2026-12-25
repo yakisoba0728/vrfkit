@@ -284,6 +284,20 @@ class MatchObservationTests(TempDirTestCase):
         rows = observations.build(root)["reload_intervals"]
         self.assertTrue(rows[-1]["left_censored"])
 
+    def test_empty_fields_still_requires_the_observation_columns(self):
+        root = self.tmp()
+        write_export(root)
+        fields, out = root / "fields.parquet", root / "report.json"
+        empty = read_parquet(fields).slice(0, 0)
+        pq.write_table(empty, fields)
+        self.assertEqual(run_cli(observations.main, "--export", root, "--out", out)[0], 0)
+        out.write_bytes(b"previous")
+        pq.write_table(empty.drop(["packet_id"]), fields)
+        code, text, error = run_cli(observations.main, "--export", root, "--out", out)
+        self.assertEqual((code, text), (1, ""))
+        self.assertIn("packet_id", error)
+        self.assertEqual(out.read_bytes(), b"previous")
+
     def test_a_repeated_net_guid_fails_loudly(self):
         root = self.tmp(); write_export(root)
         net = read_parquet(root / "net_guids.parquet")

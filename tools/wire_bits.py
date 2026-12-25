@@ -767,10 +767,13 @@ def read_selected(path, columns, mask):
     selected rows are ever Python objects."""
     out = {name: [] for name in columns}
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_projection(source, columns)
         for _, batch, selected in selected_batches(source, columns, mask):
             hits = batch.filter(selected)
+            if not hits.num_rows:
+                continue
             for name in columns:
-                out[name] += column_values(hits.column(name))
+                out[name].extend(column_values(hits.column(name)))
     return out
 
 
@@ -991,9 +994,14 @@ def iter_text_matches(path, columns, **labels):
 
 def require_projection(source, columns):
     """Check required columns even if a Parquet reader yields no batches."""
-    missing = set(columns).difference(source.schema_arrow.names)
+    schema = source.schema_arrow
+    required = set(columns)
+    missing = required.difference(schema.names)
     if missing:
         raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
+    ambiguous = [name for name in required if schema.get_field_index(name) < 0]
+    if ambiguous:
+        raise KeyError(f"ambiguous Parquet columns: {', '.join(sorted(ambiguous))}")
 
 
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,

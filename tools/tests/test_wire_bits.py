@@ -764,6 +764,17 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaisesRegex(KeyError, "missing"):
             wire.read_selected(path, ["t", "missing"], mask)
 
+    def test_required_columns_must_be_unambiguous_even_without_rows(self):
+        path = self.tmp() / "empty.parquet"
+        empty = pa.array([], pa.int32())
+        pq.write_table(pa.Table.from_arrays([empty] * 3, names=["t", "v", "v"]), path)
+        mask = lambda batch: wire.pc.less(batch["t"], 0)
+        self.assertEqual(wire.read_selected(path, ["t"], mask), {"t": []})
+        with self.subTest("column lists"), self.assertRaisesRegex(KeyError, "v"):
+            wire.read_selected(path, ["t", "v"], mask)
+        with self.subTest("row iterator"), self.assertRaisesRegex(KeyError, "v"):
+            list(wire.iter_selected(path, ["t", "v"], mask, require_columns=True))
+
     def test_read_parquet_does_not_use_threads_unless_asked(self):
         path = self.window_file(self.tmp())
         seen = []
