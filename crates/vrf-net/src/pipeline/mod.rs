@@ -321,6 +321,8 @@ pub trait ReplicationSink: GuidPathSink + FieldSink {
     /// Preserve one whole decoded ClassNetCache payload whose function table
     /// could not be resolved, after its [`Self::on_stream_failure`]: exactly
     /// `ceil(failure.bit_count / 8)` bytes, unused high bits cleared.
+    /// [`NetStats::unresolved_rpc_payloads_preserved`] counts the hand-over:
+    /// under this no-op default those bytes are lost with no loss counted.
     fn on_unresolved_class_net_cache_payload(&mut self, _failure: StreamFailure, _payload: &[u8]) {}
 }
 
