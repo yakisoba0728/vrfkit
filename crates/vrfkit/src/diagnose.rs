@@ -14,7 +14,7 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use vrf_frame::FrameSkips;
@@ -55,9 +55,13 @@ struct DiagCheckpointStats {
 /// Run the diag pass over one replay, writing the aggregate JSON to
 /// `json_path` when given, to stdout otherwise.
 pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Result<(), CliError> {
-    if let Some(output) = json_path {
-        reject_input_output_alias(path, output)?;
-    }
+    // Settled before anything is decoded.
+    let destination = json_path
+        .map(|output| {
+            reject_input_output_alias(path, output)?;
+            resolve_json_destination(Path::new(output))
+        })
+        .transpose()?;
     eprintln!("reading {path}...");
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let file_size = input.len();
@@ -176,7 +180,7 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
     doc.finish();
     json.push('\n');
 
-    match json_path {
+    match destination {
         Some(out) => write_json_file(out, &json)?,
         None => println!("{json}"),
     }
@@ -214,12 +218,37 @@ fn reject_input_output_alias(input: &str, output: &str) -> Result<(), CliError> 
 fn canonicalize_destination(path: &str) -> Result<PathBuf, CliError> {
     match fs::canonicalize(path) {
         Ok(path) => Ok(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
             let (parent, name) = json_parent_and_name(Path::new(path))?;
             let parent = fs::canonicalize(parent).map_err(|error| io_at(parent, error))?;
             Ok(parent.join(name))
         }
         Err(error) => Err(io_at(Path::new(path), error).into()),
+    }
+}
+
+/// The path `--json` publishes to. Publishing renames over it, which would swap
+/// a symbolic link for a file (its target keeping the old JSON) and, for a
+/// privileged user, a device node for a regular file. So a link is resolved and
+/// written through; a link to nothing, and anything that exists but is not a
+/// regular file, is refused.
+fn resolve_json_destination(path: &Path) -> Result<PathBuf, CliError> {
+    let is_link = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.is_symlink(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(error) => return Err(io_at(path, error).into()),
+    };
+    let refuse = |why| {
+        let message = format!("--json {}: {why}", path.display());
+        Err(CliError::Usage(message))
+    };
+    // This follows a link, so it describes what the link points at.
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => refuse("not a regular file"),
+        Ok(_) if is_link => Ok(fs::canonicalize(path).map_err(|error| io_at(path, error))?),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == ErrorKind::NotFound => refuse("a symbolic link to nothing"),
+        Err(error) => Err(io_at(path, error).into()),
     }
 }
 
@@ -241,8 +270,8 @@ pub(crate) fn usable_parent(path: &Path) -> &Path {
 /// Publish JSON through a new sibling file rather than opening the destination
 /// for truncation, so a `--json` that is a hard link to the replay replaces the
 /// directory entry instead of writing through it.
-fn write_json_file(path: &str, json: &str) -> Result<(), CliError> {
-    let path = Path::new(path);
+fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
+    let path = path.as_ref();
     let (parent, name) = json_parent_and_name(path)?;
 
     let mut created = None;
@@ -257,13 +286,13 @@ fn write_json_file(path: &str, json: &str) -> Result<(), CliError> {
                 created = Some((file, temp));
                 break;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_at(path, error).into()),
         }
     }
     let Some((mut file, temp)) = created else {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
+            ErrorKind::AlreadyExists,
             "could not reserve a temporary diagnostic output file",
         )
         .into());
@@ -520,5 +549,84 @@ mod tests {
             Some(b"previous complete report".as_slice())
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// A replay with a preamble and no chunk: `run` reaches publication.
+    #[cfg(unix)]
+    fn chunkless_replay(dir: &vrf_testkit::TestDir) -> std::path::PathBuf {
+        let source = dir.join("source.vrf");
+        std::fs::write(&source, vrf_testkit::replay_preamble()).unwrap();
+        source
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_output_publishes_through_a_symlink() {
+        let dir = vrf_testkit::TestDir::temp();
+        let source = chunkless_replay(&dir);
+        let target = dir.join("target.json");
+        let link = dir.join("link.json");
+        std::fs::write(&target, b"previous report").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        super::run(source.to_str().unwrap(), link.to_str(), false).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        let published = std::fs::read(&target).unwrap();
+        assert!(
+            published.starts_with(b"{"),
+            "the target kept the old report"
+        );
+    }
+
+    /// The input is no replay, so any decode attempt would report that instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_regular_json_destination_is_refused_before_decoding() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("source.vrf");
+        std::fs::write(&source, b"not a replay").unwrap();
+        let directory = dir.join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let to_directory = dir.join("to-directory");
+        symlink(&directory, &to_directory).unwrap();
+        let to_fifo = dir.join("to-fifo");
+        symlink(&fifo, &to_fifo).unwrap();
+
+        for destination in [&directory, &fifo, &to_directory, &to_fifo] {
+            let error = super::run(source.to_str().unwrap(), destination.to_str(), false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("not a regular file"),
+                "{destination:?}: {error}"
+            );
+        }
+        assert!(std::fs::metadata(&fifo).unwrap().file_type().is_fifo());
+        assert!(std::fs::symlink_metadata(&to_fifo).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_json_link_is_refused_before_decoding() {
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("source.vrf");
+        std::fs::write(&source, b"not a replay").unwrap();
+        let missing = dir.join("missing.json");
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+        let error = super::run(source.to_str().unwrap(), link.to_str(), false)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("link to nothing"), "{error}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(!missing.exists());
     }
 }
