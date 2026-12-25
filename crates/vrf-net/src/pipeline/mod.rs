@@ -2119,8 +2119,8 @@ mod tests {
     /// assembly pending across one must be refused, not stitched together.
     #[test]
     fn an_assembly_is_not_stitched_across_a_malformed_packet() {
-        let fragment = |reliable: bool, initial: bool| BunchSpec {
-            ch_index: 2,
+        let fragment = |ch_index, reliable: bool, initial: bool| BunchSpec {
+            ch_index,
             b_open: initial,
             unreliable: !reliable,
             b_partial: true,
@@ -2128,19 +2128,27 @@ mod tests {
             b_partial_final: !initial,
             ..Default::default()
         };
-        let opening = build_bunch_packet(&fragment(true, true), &guid(3));
-        // The initial's own packet breaks off after it: 40 set bits are no
+        // Two channels, so interrupting only one of them shows.
+        let opening = |reliable| {
+            let mut bits = Vec::new();
+            for ch_index in [2, 4] {
+                write_bunch(&mut bits, &fragment(ch_index, reliable, true), &guid(3));
+            }
+            bits
+        };
+        // The initials' own packet breaks off after them: 40 set bits are no
         // readable bunch header.
-        let mut cut = Vec::new();
-        write_bunch(&mut cut, &fragment(false, true), &guid(3));
+        let mut cut = opening(false);
         cut.extend([true; 40]);
 
         for (reliable, mut packets) in [
-            (true, vec![opening, vec![0x00]]),
+            (true, vec![build_packet(&opening(true)), vec![0x00]]),
             (false, vec![build_packet(&cut)]),
         ] {
-            let last = fragment(reliable, false);
-            packets.push(build_bunch_packet(&last, &empty_actor_block()));
+            for ch_index in [2, 4] {
+                let last = fragment(ch_index, reliable, false);
+                packets.push(build_bunch_packet(&last, &empty_actor_block()));
+            }
             let (reader, sink) = run_packets(&packets);
 
             let stats = reader.stats();
@@ -2149,12 +2157,12 @@ mod tests {
             assert_eq!(stats.content_blocks, 0);
             assert_eq!(
                 (stats.partial_errors, stats.partial_mismatched_continuation),
-                (1, 1)
+                (2, 2)
             );
             assert_eq!(stats.partial_unclassified_errors(), 0);
-            assert_eq!(stats.skipped_bits, 8 + 10, "both fragments' payloads");
+            assert_eq!(stats.skipped_bits, 2 * (8 + 10), "every fragment's payload");
             let rows: Vec<_> = sink.rejected_partials.iter().map(|r| r.kind).collect();
-            assert_eq!(rows, ["accumulated_payload", "current_fragment"]);
+            assert_eq!(rows, ["accumulated_payload", "current_fragment"].repeat(2));
         }
     }
 
