@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 import math
 from pathlib import Path
@@ -26,7 +27,8 @@ import levitation_force
 import levitation_items
 from levitation_tracks import Scene, attach_motion
 from replication_schema import read_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text_mask
+from wire_bits import (WireError, iter_selected, load_net_guids, movement_key, read_parquet,
+                       require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           "actors.parquet", "checkpoint_actors.parquet", "fields.parquet", "checkpoint_fields.parquet",
@@ -93,9 +95,14 @@ def add_movement(export, zones, scene, counts):
     times = pa.array(sorted(queries), pa.uint32())
     columns = ["character_net_guid", "time_ms", "packet_id", "pos_x", "pos_y", "pos_z"]
     samples = defaultdict(list)
-    for ordinal, row in iter_selected(export / "movement.parquet", columns,
-                                      lambda b: pc.is_in(b.column("time_ms"), times)):
-        samples[row["character_net_guid"], row["time_ms"]].append((ordinal, row))
+
+    def mask(batch):
+        return pc.is_in(movement_key(batch, "time_ms"), times)
+
+    with closing(iter_selected(export / "movement.parquet", columns, mask)) as rows:
+        for ordinal, row in rows:
+            require_u32_keys(ordinal, row, "movement", "character_net_guid")
+            samples[row["character_net_guid"], row["time_ms"]].append((ordinal, row))
     for zone in zones:
         if not zone["players"]:
             continue
@@ -106,8 +113,11 @@ def add_movement(export, zones, scene, counts):
             if len(rows) != 1:
                 continue
             ordinal, row = rows[0]
+            if row["packet_id"] is None:
+                continue
+            require_u32_keys(ordinal, row, "movement", "packet_id")
             point = [row["pos_" + axis] for axis in "xyz"]
-            if (row["packet_id"] is None or row["packet_id"] >= array["packet_id"]
+            if (row["packet_id"] >= array["packet_id"]
                     or any(x is None or not math.isfinite(x) for x in point)):
                 continue
             distance = math.dist(point, player["player_start"])

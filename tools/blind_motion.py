@@ -17,7 +17,7 @@ from effect_links import witness
 from movement_evidence import Movement
 import movement_timeline as controls
 from smoke_geometry import height
-from wire_bits import WireError, iter_selected, text_mask
+from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, text_mask
 
 POSE = ("pos_x", "pos_y", "pos_z", "yaw", "pitch")
 SHIFT = 16
@@ -56,9 +56,7 @@ def _selected(export, entries):
         return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), pc.or_kleene(name, crc))
 
     def requested(batch):
-        actor = pc.cast(batch.column("character_net_guid"), pa.uint64())
-        tick = pc.cast(batch.column("timestamp"), pa.uint64())
-        key = pc.bit_wise_or(pc.shift_left(actor, pa.scalar(32, pa.uint64())), tick)
+        key = pack_u32_keys(movement_key(batch, "character_net_guid"), movement_key(batch, "timestamp"))
         return pc.is_in(key, requests)
 
     probe = ["actor_net_guid", "field_name", "compatible_checksum"]
@@ -102,6 +100,7 @@ class Motion:
         for row in self.holds:
             self.by_body[row["actor_net_guid"]].append(row)
         for i, row in samples:
+            require_u32_keys(i, row, "movement", "time_ms", "packet_id")
             self.samples[row["character_net_guid"], row["timestamp"]].append(dict(row, movement_row_ordinal=i))
 
     @classmethod

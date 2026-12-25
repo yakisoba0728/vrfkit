@@ -9,7 +9,7 @@ import math
 import numpy as np
 import pyarrow as pa
 
-from wire_bits import WireError, iter_selected
+from wire_bits import WireError, iter_selected, movement_key, require_u32_keys
 
 BEFORE, AFTER = 110, 480
 POINT = ("pos_x", "pos_y", "pos_z")
@@ -40,6 +40,7 @@ class Motion:
     def __init__(self, rows):
         self.by_actor = defaultdict(list)
         for i, row in rows:
+            require_u32_keys(i, row, "movement", "packet_id", "timestamp")
             seq = self.by_actor[row["character_net_guid"]]
             t, p = row["time_ms"], row["packet_id"]
             if seq and (seq[-1][0] > t or seq[-1][1] > p or seq[-1][2] >= i):
@@ -56,8 +57,8 @@ class Motion:
             return cls([])
 
         def mask(batch):
-            who = batch.column("character_net_guid").to_numpy().astype(np.uint64)
-            time = batch.column("time_ms").to_numpy().astype(np.uint64)
+            who = movement_key(batch, "character_net_guid").to_numpy().astype(np.uint64)
+            time = movement_key(batch, "time_ms").to_numpy().astype(np.uint64)
             j = np.searchsorted(keys, (who << 32) | time)
             left = keys[np.maximum(j-1, 0)]
             right = keys[np.minimum(j, len(keys)-1)]

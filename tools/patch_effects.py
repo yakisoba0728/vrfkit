@@ -7,6 +7,7 @@ observed causer. All coordinates are the raw export's world coordinates.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 import math
 
 import pyarrow as pa
@@ -14,7 +15,7 @@ import pyarrow.compute as pc
 
 from effect_links import witness
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, valid_window
+from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, valid_window
 
 # The measured owners, including those that only send the component prefix.
 CLASSES = {
@@ -84,15 +85,16 @@ def positions(export, queries):
     wanted = pa.array(sorted(bins), type=pa.uint64())
 
     def mask(batch):
-        actor = pc.cast(batch.column("character_net_guid"), pa.uint64())
-        age = pc.divide(pc.cast(batch.column("time_ms"), pa.uint64()), pa.scalar(AGE_MS, pa.uint64()))
-        key = pc.add(pc.shift_left(actor, pa.scalar(32, pa.uint64())), age)
-        return pc.is_in(key, value_set=wanted)
+        actor = movement_key(batch, "character_net_guid")
+        age = pc.divide(movement_key(batch, "time_ms"), pa.scalar(AGE_MS, pa.uint32()))
+        return pc.is_in(pack_u32_keys(actor, age), value_set=wanted)
 
     rows = defaultdict(list)
     columns = ["time_ms", "packet_id", "character_net_guid", "pos_x", "pos_y", "pos_z"]
-    for i, row in iter_selected(export / "movement.parquet", columns, mask):
-        rows[row["character_net_guid"], row["time_ms"] // AGE_MS].append((row["packet_id"], i, row))
+    with closing(iter_selected(export / "movement.parquet", columns, mask)) as samples:
+        for i, row in samples:
+            require_u32_keys(i, row, "movement", "packet_id")
+            rows[row["character_net_guid"], row["time_ms"] // AGE_MS].append((row["packet_id"], i, row))
 
     def preceding(target, packet, time_ms):
         index = time_ms // AGE_MS

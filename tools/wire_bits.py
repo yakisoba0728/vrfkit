@@ -59,12 +59,17 @@ def check_typed_column(row, column, reason, *, expected=None):
             raise WireError(reason)
 
 
-def require_field_clock(ordinal, row):
-    """A selected field must have both clocks before entering a history."""
-    for key in ("time_ms", "packet_id"):
+def require_u32_keys(ordinal, row, source, *keys):
+    """Validate join keys on a selected row, after any sparse probe."""
+    for key in keys:
         value = row[key]
         if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
-            raise InputError(f"fields row {ordinal} has invalid {key}")
+            raise InputError(f"{source} row {ordinal} has invalid {key}")
+
+
+def require_field_clock(ordinal, row):
+    """A selected field must have both clocks before entering a history."""
+    require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id")
 
 
 def packed_guid(value: int) -> bytes:
@@ -602,6 +607,14 @@ def uint32_column(column, name, source):
         except pa.ArrowInvalid:
             pass
     raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
+
+
+def movement_key(batch, name):
+    """Check a movement coordinate before arithmetic or key comparisons."""
+    column = uint32_column(batch[name], name, "movement")
+    if column.null_count:
+        raise InputError(f"missing movement coordinates in {name!r}")
+    return column
 
 
 def require_checkpoint_keys(table, *columns):

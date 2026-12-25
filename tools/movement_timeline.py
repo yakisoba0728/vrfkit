@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
-from wire_bits import WireError, check_typed_column, read_parquet, valid_window
+from wire_bits import WireError, check_typed_column, read_parquet, uint32_column, valid_window
 
 MODE = "ReplicatedMovementMode"
 HELD = "bCrouchHeld"
@@ -47,8 +47,8 @@ def field(row, build, declared, actors):
     return bool(raw[0]) if key == HELD else raw[0]
 
 
-TRACK = ("character_net_guid", "time_ms", "packet_id", "timestamp", "rotation_yaw_multiplier",
-         "unused_byte", "optional_byte", "variant1_flag", "movement_mode")
+COORDINATES = ("character_net_guid", "time_ms", "packet_id", "timestamp")
+TRACK = (*COORDINATES, "rotation_yaw_multiplier", "unused_byte", "optional_byte", "variant1_flag", "movement_mode")
 XYZ = ("pos_x", "pos_y", "pos_z")
 VELOCITY = ("vel_x", "vel_y", "vel_z")
 _BATCH_ROWS = 65536
@@ -57,6 +57,9 @@ _BATCH_ROWS = 65536
 def _arrays(batch, names):
     columns = {k: batch.column(k) for k in names}
     if names == TRACK:
+        # Check the range without changing the original dtype or nullable promotion.
+        for k in COORDINATES:
+            uint32_column(columns[k], k, "movement_inputs")
         columns["valid"] = pc.is_valid(columns.pop("movement_mode"))
         columns["posture"] = pc.fill_null(pc.cast(columns.pop("optional_byte"), "int16"), -1)
         columns["marker"] = pc.fill_null(pc.cast(columns.pop("variant1_flag"), "int8"), -1)

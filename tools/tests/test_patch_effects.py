@@ -236,6 +236,17 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
 
 
 class ReportTests(TempDirTestCase):
+    def test_movement_integers_require_exact_uint32(self):
+        for change in ({"packet_id": 9.5}, {"packet_id": -1},
+                       {"time_ms": 99.0}, {"character_net_guid": 20.0}):
+            root = self.tmp()
+            src = synthetic_export(root)
+            rows = read_parquet(src / "movement.parquet").to_pylist()
+            pq.write_table(pa.Table.from_pylist([{**row, **change} for row in rows]),
+                           src / "movement.parquet")
+            with self.subTest(change=change), self.assert_parquet_error(ValueError):
+                report.extract(src, root / "report")
+
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(report.extract, synthetic_export(self.tmp()))
 

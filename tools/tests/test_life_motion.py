@@ -68,6 +68,13 @@ class ResetMotion(support.TempDirTestCase):
             with self.assert_parquet_error(WireError, reason):
                 self.read([reset()], rows).compare(reset())
 
+    def test_malformed_movement_integers_are_rejected(self):
+        cases = [("time_ms", 500.5), ("packet_id", -1), ("character_net_guid", 80.0),
+                 ("timestamp", -1), ("timestamp", 2**32)]
+        for column, value in cases:
+            with self.subTest(column=column, value=value), self.assert_parquet_error(ValueError):
+                self.read([reset()], [sample(500, 30) | {column: value}]).compare(reset())
+
     def test_previous_actor_does_not_hide_the_first_sample_for_the_next_one(self):
         calls = [reset(guid=78), reset(), reset(ms=2000)]
         motion = self.read(calls, [sample(400, 16), sample(510, 40), sample(1400, 100)])

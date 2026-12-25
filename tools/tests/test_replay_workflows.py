@@ -585,6 +585,18 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         pq.write_table(pa.table({"time_ms": i64, "character_net_guid": i64}), root / "movement.parquet")
         self.assertEqual(timeline.build(root, 20, 21, pawn=1)["movement"], [])
 
+    def test_movement_joins_reject_malformed_integer_columns(self):
+        cases = [("time_ms", 20.5, 20, 21), ("time_ms", 20.0, 20, 21),
+                 ("time_ms", 2**32 + 20, 20, None), ("character_net_guid", 1.0, 20, 21),
+                 ("packet_id", 1.5, 20, 21), ("packet_id", -1, 20, 21)]
+        for column, value, start, end in cases:
+            root = self.export(["roundStarted"])
+            row = dict.fromkeys(timeline.MOVEMENT, 0) | {"time_ms": 20, "character_net_guid": 1}
+            row[column] = value
+            pq.write_table(pa.Table.from_pylist([row]), root / "movement.parquet")
+            with self.subTest(column=column, value=value), self.assertRaises(ValueError):
+                timeline.build(root, start, end, pawn=1)
+
     def cli_json(self, root, start, end, pawn):
         doc = timeline.build(root, start, end, pawn=pawn)
         self.assertEqual((type(doc["timeline"]), type(doc["movement"])), (list, list))

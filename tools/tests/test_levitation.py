@@ -285,7 +285,8 @@ class ReaderTests(TempDirTestCase):
         self.assertIsNone(out["pickups"][0]["closed_after_zone_ms"])
 
     def test_movement_cannot_come_from_another_character_time_or_a_later_packet(self):
-        for candidates in ([sample(guid=80), sample(time=251), sample(packet=64)], [sample(), sample()]):
+        for candidates in ([sample(guid=80), sample(time=251), sample(packet=64)],
+                           [sample(), sample()], [sample(packet=None)]):
             code, _, out = self.read(*source(), movement=candidates)
             self.assertEqual(code, 0)
             player, = out["zones"][0]["players"]
@@ -510,6 +511,17 @@ class ReaderTests(TempDirTestCase):
             self.assertEqual(code, 1)
             self.assertIsNone(result["zones"][0]["cast"])
             self.assertGreater(rec["counts"]["rejected"], 0)
+
+    def test_movement_integers_require_exact_uint32(self):
+        for change in ({"packet_id": 58.5}, {"packet_id": -1},
+                       {"time_ms": 250.0}, {"character_net_guid": 20.0}):
+            root = self.tmp()
+            src = export(root, *source(), movement=[{**sample(), **change}])
+            out = root / "out"
+            with self.subTest(change=change):
+                code, _, err = run_cli(tool.main, "--export-dir", src, "--out-dir", out)
+                self.assertEqual(code, 1, (change, err))
+                self.assertFalse(out.exists())
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, export(self.tmp(), *source()))

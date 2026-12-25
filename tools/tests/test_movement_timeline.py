@@ -207,6 +207,23 @@ class MovementTimelineTests(unittest.TestCase):
             self.assertEqual(track.data["marker"].tolist(), [0, 0, 1, 1, -1])
             self.assertEqual([actor for actor, _ in track.markers()], [200, 202])
 
+    def test_arrow_companion_integers_are_uint32_but_keep_dtypes(self):
+        fields = dict(zip(pipe.NAMES, pipe.MOVE))
+        fields.update(rotation_yaw_multiplier=16, unused_byte=1, optional_byte=0, variant1_flag=None, movement_mode=None)
+        base = {k: [fields[k]] for k in mt.TRACK}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            pipe.table(path)
+            for column, value in (("character_net_guid", 200.0), ("time_ms", 80.5), ("packet_id", 10.5),
+                                  ("timestamp", 40.0), ("character_net_guid", -1), ("time_ms", 2**32),
+                                  ("packet_id", -1), ("timestamp", 2**32)):
+                with self.subTest(column=column, value=value):
+                    pq.write_table(pa.table(base | {column: [value]}), path / "extra")
+                    with self.assertRaises(ValueError):
+                        mt.Timeline.read(path / "extra", path)
+            pq.write_table(pa.table(base | {"time_ms": pa.array([None], pa.int64())}), path / "extra")
+            self.assertEqual(mt.Timeline.read(path / "extra", path).data["time_ms"].dtype, np.float64)
+
     def test_missing_fields_are_rejected_before_length_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

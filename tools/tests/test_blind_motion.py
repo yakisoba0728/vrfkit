@@ -128,6 +128,17 @@ class PoseTests(TempDirTestCase):
         with self.assert_parquet_error(KeyError, "group_path"):
             Motion.read(out, roster(), [entry()])
 
+    def test_malformed_movement_integers_are_rejected(self):
+        cases = [("time_ms", 1000.5), ("packet_id", -1), ("character_net_guid", 200.0),
+                 ("timestamp", 127.0), ("timestamp", 2**32 + 127)]
+        for column, value in cases:
+            with self.subTest(column=column, value=value):
+                out = self.tmp()
+                write_rows(out / "fields.parquet", [hold()], FIELD_SCHEMA)
+                write_rows(out / "movement.parquet", [sample(127) | {column: value}, sample(128)])
+                with self.assert_parquet_error(ValueError):
+                    Motion.read(out, roster(), [entry()])
+
     def test_age_and_heading_require_the_same_source(self):
         motion = observations([sample(127), sample(128)])
         guide = entry(config_path=GUIDE.config[0])

@@ -20,7 +20,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import JsonRows, atomic_write_json, console, export_inputs, refuse_input_path
-from wire_bits import column_records, read_parquet, require_projection, rows_at, selected_batches, text_mask
+from wire_bits import (column_records, movement_key, read_parquet, require_projection, rows_at,
+                       selected_batches, text_mask)
 
 #: Event groups the export emits (crates/vrf-container/src/event.rs); a name
 #: not in that list would silently match no row, so none is listed unmeasured.
@@ -44,8 +45,10 @@ def _bookmarks(export):
 
 def _samples(export, start, end, pawn):
     def selected(batch):
-        times = batch["time_ms"]
-        keep = pc.and_(pc.equal(batch["character_net_guid"], pawn), pc.greater_equal(times, start))
+        same = pc.equal(batch["character_net_guid"], pawn)
+        movement_key(batch, "character_net_guid")
+        times = movement_key(batch, "time_ms")
+        keep = pc.and_(same, pc.greater_equal(times, start))
         return keep if end is None else pc.and_(keep, pc.less(times, end))
 
     with pq.ParquetFile(export / "movement.parquet", pre_buffer=False) as reader:
@@ -55,6 +58,8 @@ def _samples(export, start, end, pawn):
             if not len(positions):
                 continue
             hits = batch if len(positions) == batch.num_rows else batch.take(positions)
+            if "packet_id" in hits.column_names:
+                movement_key(hits, "packet_id")
             indices = pc.add(positions, pa.scalar(base, type=positions.type))
             # Check selected values before sorting. Fall back to row order to
             # identify the first bad physical row and its first bad column.
