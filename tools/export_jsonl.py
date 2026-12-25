@@ -70,7 +70,7 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
     manifest = export / "manifest.json"
     protected = [source, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
                  *atomic_io.protected_tables(export)]
-    if manifest.exists():
+    if atomic_io.path_exists(manifest):
         replay = atomic_io.load_manifest(export).get("source_file")
         if replay is not None:
             if not isinstance(replay, str) or not replay:
@@ -85,7 +85,7 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
         atomic_io.refuse_input_path(output, protected)
     except ValueError as exc:
         raise ValueError("output aliases a protected input or implementation file") from exc
-    if resolved.is_file():
+    if atomic_io.is_file(resolved):
         with resolved.open("rb") as existing:
             if existing.read(4) == REPLAY_MAGIC:
                 raise ValueError("output contains a replay header")

@@ -59,7 +59,10 @@ def export_inputs(export: Path) -> list[Path]:
 def protected_tables(export: Path):
     """Reserve the manifest and every existing table, including derived tables."""
     yield export / "manifest.json"
-    for path in export.glob("*"):
+    # glob() silently omits tables on listing errors, disabling alias checks.
+    if not is_dir(export):
+        return
+    for path in export.iterdir():
         name = path.name.lower()
         if name.endswith(".parquet") or (name == "manifest.json" and name != path.name):
             yield path

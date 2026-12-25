@@ -11,7 +11,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, linked_output, malformed_manifests, refused_symlink, run_cli
+from support import (TempDirTestCase, denied_listing, denied_stat, linked_output,
+                     malformed_manifests, refused_symlink, run_cli)
 import atomic_io
 import export_jsonl
 
@@ -293,6 +294,40 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual(target.read_bytes() if target.exists() else None, before)
         export_jsonl.export_jsonl(export, output)
         self.assertTrue(output.exists())
+
+    def test_denied_manifest_still_protects_its_replay_path(self):
+        root, export, output = self.fixture()
+        replay = root / "replay.bin"
+        original = b"original-replay"
+        replay.write_bytes(original)
+        manifest = export / "manifest.json"
+        manifest.write_text(json.dumps({"source_file": str(replay)}), encoding="utf-8")
+        with denied_stat(manifest):
+            code, stdout, stderr = run_cli(export_jsonl.main, "--export", export,
+                                           "--out", replay)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("FAILED:", stderr)
+        self.assertEqual(replay.read_bytes(), original)
+        manifest.unlink()
+        code, stdout, stderr = run_cli(export_jsonl.main, "--export", export, "--out", output)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertTrue(output.is_file())
+
+    def test_unreadable_directory_or_output_cannot_disable_input_protection(self):
+        root, export, _ = self.fixture()
+        header = root / "unregistered.data"
+        table = export / "derived.parquet"
+        for target, refusal in ((header, denied_stat(header.resolve())),
+                                (table, denied_listing(export))):
+            with self.subTest(target=target.name):
+                original = export_jsonl.REPLAY_MAGIC if target == header else b"derived"
+                target.write_bytes(original)
+                with refusal:
+                    code, stdout, stderr = run_cli(export_jsonl.main, "--export", export,
+                                                   "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("FAILED:", stderr)
+                self.assertEqual(target.read_bytes(), original)
 
     def test_replay_header_is_protected_even_with_an_unrelated_file_extension(self):
         root, export, _ = self.fixture()

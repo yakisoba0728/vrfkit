@@ -58,6 +58,21 @@ def denied_stat(target):
         yield
 
 
+@contextlib.contextmanager
+def denied_listing(target):
+    """Allow direct access to known children but refuse to list this directory."""
+    def deny(listing):
+        def check(path="."):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == target:
+                raise PermissionError(errno.EACCES, "Permission denied", str(target))
+            return listing(path)
+        return check
+
+    with (mock.patch.object(os, "scandir", deny(os.scandir)),
+          mock.patch.object(os, "listdir", deny(os.listdir))):
+        yield
+
+
 def link_denied(exc):
     """Only permissions and filesystems without link support warrant a fallback."""
     return (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (1, 50, 1314)
@@ -135,13 +150,16 @@ class TempDirTestCase(unittest.TestCase):
         """A fresh directory removed when the test ends."""
         return Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
-    def assert_export_refused(self, main, export, out):
+    def assert_export_refused(self, main, export, out, *, prior=None, prog=None):
         """An invalid export fails cleanly without publishing a report."""
-        code, stdout, stderr = run_cli(main, "--export", export, "--out", out)
+        if prior is not None:
+            out.write_bytes(prior)
+        code, stdout, stderr = run_cli(main, "--export", export, "--out", out, prog=prog)
         self.assertEqual((code, stdout), (1, ""), stderr)
         self.assertIn("FAILED:", stderr)
         self.assertNotIn("Traceback", stderr)
-        self.assertFalse(out.exists())
+        self.assertEqual(out.read_bytes() if out.exists() else None, prior)
+        self.assertFalse(list(out.parent.glob(".vrfkit-*")))
 
     def assert_rejects_nonbinary_window(self, extract, export):
         """A selected text value cannot supply the bytes of a window."""
