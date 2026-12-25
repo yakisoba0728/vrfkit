@@ -280,8 +280,12 @@ impl ExportSink<'_> {
         reader: BitReader<'_>,
         function_name: Option<&str>,
     ) -> bool {
-        self.try_parse_rpc_params_retaining(rpc_handle, reader, function_name)
-            .is_ok()
+        self.try_parse_rpc_params_retaining(
+            rpc_handle,
+            reader,
+            function_name.map(Arc::from).as_ref(),
+        )
+        .is_ok()
     }
 
     /// [`Self::try_parse_rpc_params`], handing the untouched reader back when
@@ -291,7 +295,7 @@ impl ExportSink<'_> {
         &mut self,
         rpc_handle: u32,
         reader: BitReader<'r>,
-        function_name: Option<&str>,
+        function_name: Option<&Arc<str>>,
     ) -> Result<(), BitReader<'r>> {
         let Some(func_name) = function_name else {
             return Err(reader);
@@ -583,9 +587,9 @@ impl ExportSink<'_> {
         // explain, and they suppress the caller's raw fallback, so add the
         // whole payload as one more row; the typed rows stay.
         if truncated || unexplained_suffix {
-            self.push_field(|names| FieldValues {
+            self.push_field(|_| FieldValues {
                 handle: rpc_handle,
-                field_name: Some(names.intern(func_name)),
+                field_name: Some(Arc::clone(func_name)),
                 bit_count: whole_bit_count,
                 raw_bits: copy_raw_bits(whole_reader, whole_bit_count),
                 ..FieldValues::default()
@@ -678,7 +682,7 @@ impl ExportSink<'_> {
     fn find_rpc_param_group_path(
         &mut self,
         rpc_handle: u32,
-        function_name: &str,
+        function_name: &Arc<str>,
     ) -> Option<Arc<str>> {
         let Self {
             cache,
@@ -923,7 +927,7 @@ mod tests {
                 .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
                 .unwrap();
             let entry = memo.group(&cache, &block);
-            let found = entry.param_group(1, "Fire", || {
+            let found = entry.param_group(1, &Arc::from("Fire"), || {
                 super::ExportSink::compute_rpc_param_group_path(
                     &cache,
                     &block,
@@ -933,7 +937,7 @@ mod tests {
                 )
             });
             assert_eq!(found.as_deref(), expected);
-            let hit = entry.param_group(1, "Fire", || panic!("expected a memo hit"));
+            let hit = entry.param_group(1, &Arc::from("Fire"), || panic!("expected a memo hit"));
             assert_eq!(hit, found);
         }
     }

@@ -210,7 +210,7 @@ impl FieldSink for ExportSink<'_> {
             });
         } else if bit_count > 0 {
             if let Err(reader) =
-                self.try_parse_rpc_params_retaining(handle, reader, field_name.as_deref())
+                self.try_parse_rpc_params_retaining(handle, reader, field_name.as_ref())
             {
                 // Nothing walked (no function name, or no parameter before the
                 // stream ended): one raw row for the whole payload.

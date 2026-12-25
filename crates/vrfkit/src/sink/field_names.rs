@@ -122,7 +122,7 @@ pub(super) struct ParamInfo {
 
 #[derive(Debug, Clone)]
 struct ParamGroupSlot {
-    function: Box<str>,
+    function: Arc<str>,
     group: Option<Arc<str>>,
 }
 
@@ -338,18 +338,18 @@ impl GroupNames {
     pub(super) fn param_group(
         &mut self,
         handle: u32,
-        function: &str,
+        function: &Arc<str>,
         compute: impl FnOnce() -> Option<Arc<str>>,
     ) -> Option<Arc<str>> {
         let Some(slot) = slot(&mut self.param_groups, handle, self.lookup.slots) else {
             return compute();
         };
-        if let Some(hit) = slot.as_ref().filter(|hit| *hit.function == *function) {
+        if let Some(hit) = slot.as_ref().filter(|hit| hit.function == *function) {
             return hit.group.clone();
         }
         let group = compute();
         *slot = Some(ParamGroupSlot {
-            function: function.into(),
+            function: Arc::clone(function),
             group: group.clone(),
         });
         group
@@ -807,14 +807,17 @@ mod tests {
         let param_path = "/Script/Game.Thing:Fire";
         let mut memo = FieldNameMemo::default();
         let mut cache = NetGuidCache::new();
+        let function: Arc<str> = Arc::from("Fire");
         let find = |memo: &mut FieldNameMemo, cache: &NetGuidCache| {
-            memo.group(cache, &block).param_group(3, "Fire", || {
+            memo.group(cache, &block).param_group(3, &function, || {
                 cache
                     .get_group_by_path(param_path)
                     .map(|g| Arc::from(g.path.as_str()))
             })
         };
         assert_eq!(find(&mut memo, &cache), None);
+        let cached = memo.group(&cache, &block).param_groups[3].as_ref().unwrap();
+        assert!(Arc::ptr_eq(&function, &cached.function));
         assert_eq!(find(&mut memo, &cache), None);
         cache
             .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
@@ -830,7 +833,9 @@ mod tests {
             .unwrap();
         assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
         // Another function at the same handle is not served the first's group.
-        let other = memo.group(&cache, &block).param_group(3, "Reload", || None);
+        let other = memo
+            .group(&cache, &block)
+            .param_group(3, &Arc::from("Reload"), || None);
         assert_eq!(other, None);
     }
 
