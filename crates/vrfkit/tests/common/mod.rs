@@ -7,6 +7,10 @@
 use std::path::Path;
 use std::process::Command;
 
+use vrf_transform::helpers::{advance_state, initial_prng_b, swap_adjacent_bits_u64};
+use vrf_transform::versions::V12_10;
+use vrf_transform::{SeededTransform, TransformVersion, seed_for};
+
 pub use vrf_testkit::replay::*;
 pub use vrf_testkit::*;
 
@@ -82,4 +86,42 @@ pub fn check_diagnostic_counts(data: &[u8], counts: vrfkit::CheckpointTotals) ->
         assert_eq!(json_u64(&run.stdout, key), expected, "{key}");
     }
     run.stdout
+}
+
+/// `actor`'s own ClassNetCache content block around `plain`, a whole number of
+/// 64-bit words, encoded with the 12.10 transform `replay_preamble` declares.
+/// Only aligned words are encoded, and the block is round-tripped before
+/// framing, isolating Reader failures from a malformed test encoder. Transform
+/// correctness has separate golden tests.
+pub fn actor_block(plain: &[bool], actor: u32) -> BitWriter {
+    assert_eq!(plain.len() % 64, 0);
+    let bit_count = plain.len();
+    let mut encoded = pack(plain);
+    let seed = seed_for(bit_count, actor);
+    let mut state = seed;
+    let mut prng_a = V12_10::initial_prng_a(seed);
+    let mut prng_b = initial_prng_b(seed);
+    for bytes in encoded.chunks_exact_mut(8) {
+        let wanted = u64::from_le_bytes(bytes.try_into().unwrap());
+        let mut value = swap_adjacent_bits_u64(wanted);
+        value ^= !u64::from(state.rotate_right(4));
+        value = value.rotate_left(state.rotate_right(5) % 63 + 1);
+        value = value.wrapping_add(u64::from(state.rotate_right(6)));
+        value = swap_adjacent_bits_u64(value);
+        value = value.rotate_left(state.rotate_right(8) % 63 + 1);
+        assert_eq!(V12_10::word64(value, state), wanted);
+        bytes.copy_from_slice(&value.to_le_bytes());
+        advance_state(&mut state, &mut prng_a, &mut prng_b);
+    }
+    let mut decoded = encoded.clone();
+    TransformVersion::V1210
+        .apply(&mut decoded, bit_count, seed)
+        .unwrap();
+    assert_eq!(decoded, pack(plain));
+    let mut block = BitWriter::new();
+    block
+        .extend_bits(&[false, true]) // ClassNetCache, actor block
+        .int_packed(bit_count as u32)
+        .bytes(&encoded);
+    block
 }

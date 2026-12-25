@@ -1143,3 +1143,107 @@ fn sparse_life_change_indices_sort_and_skip_future_only_members() {
         assert_eq!(change.alive_after_change, Some(true));
     }
 }
+
+/// A replay whose one actor receives `MulticastNotifyDamage_Point` with the
+/// parameter walk `rpc`, typed by the declarations the sink reads them with.
+fn damage_replay(rpc: &[bool]) -> Vec<u8> {
+    const ACTOR: u32 = 3;
+    const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
+    const FUNCTION: &str = "MulticastNotifyDamage_Point";
+    let mut plain = BitWriter::new();
+    plain
+        .serialized_int(0, 2)
+        .int_packed(rpc.len() as u32)
+        .extend_bits(rpc);
+    let mut opened = BitWriter::new();
+    opened
+        .int_packed(ACTOR)
+        .extend_bits(&actor_block(&plain, ACTOR));
+    let packet = reliable_packet(2, &opened, true, None);
+    let mut frames = frame(1.25, &[], 0, &[&packet]);
+    let mut exports = BitWriter::new();
+    exports.int_packed(5).bytes(
+        &[
+            declare_export_group(7, &format!("{CLASS}_ClassNetCache"), 1),
+            declare_export_group(8, &format!("{CLASS}:{FUNCTION}"), 3),
+            export_field(7, 0, FUNCTION),
+            export_field(8, 0, "DamageTaken"),
+            export_field(8, 1, "DamageDealt"),
+        ]
+        .concat(),
+    );
+    let mut guid = BitWriter::new();
+    guid.int_packed(ACTOR).u8(1).int_packed(0).fstring(CLASS);
+    exports
+        .int_packed(1)
+        .i32((guid.len() / 8) as i32)
+        .extend_bits(&guid);
+    // Over `frame`'s two empty export counts.
+    frames.splice(8..10, pack(&exports));
+    let mut data = replay_preamble();
+    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    data
+}
+
+/// The two named parameters of the call above, declared in the frame that
+/// carries it. `rpc` is padded to the 119 bits that make its block two words.
+fn damage_rpc(tail: impl FnOnce(&mut BitWriter)) -> BitWriter {
+    let mut rpc = BitWriter::new();
+    rpc.bit(false) // property checksum
+        .int_packed(1) // handle 0: DamageTaken
+        .int_packed(32)
+        .f32(30.0);
+    tail(&mut rpc);
+    rpc.repeat(false, 119 - rpc.len());
+    rpc
+}
+
+#[test]
+fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
+    // A parameter longer than what is left, and bits after the terminator:
+    // the sink keeps the parameters it read and adds the whole call as a raw
+    // row. Without it, `DamageDealt` would read as not sent.
+    let truncated = damage_rpc(|rpc| {
+        rpc.int_packed(2).int_packed(10_000);
+    });
+    let suffixed = damage_rpc(|rpc| {
+        rpc.int_packed(0);
+    });
+    // The complete walk of the same call, for contrast.
+    let whole = damage_rpc(|rpc| {
+        rpc.int_packed(2)
+            .int_packed(32)
+            .f32(25.0)
+            .int_packed(3)
+            .int_packed(6);
+    });
+    for (rpc, refused) in [(truncated, 1), (suffixed, 1), (whole, 0)] {
+        let data = damage_replay(&rpc);
+        let (mut items, mut counted, mut raw_rows) = (Vec::new(), 0, 0);
+        let summary = ReplayReader::new()
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    let found = damage_events(batch.fields);
+                    items.extend(found.items);
+                    counted += found.refused;
+                    raw_rows += batch
+                        .fields
+                        .iter()
+                        .filter(|field| {
+                            field.field_name.as_deref() == Some("MulticastNotifyDamage_Point")
+                        })
+                        .count();
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+        let unexplained = summary.decode_counters["truncated_rpcs"] > 0
+            || summary.decode_counters["rpc_suffix_bits_dropped"] > 0;
+        assert_eq!((raw_rows, unexplained), (refused as usize, refused == 1));
+        assert_eq!((items.len(), counted), (1 - refused as usize, refused));
+        if let Some(event) = items.first() {
+            assert_eq!(event.damage_taken, Some(30.0));
+            assert_eq!(event.damage_dealt, Some(25.0));
+        }
+    }
+}

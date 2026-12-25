@@ -7,9 +7,6 @@ mod common;
 use std::convert::Infallible;
 
 use common::*;
-use vrf_transform::helpers::{advance_state, initial_prng_b, swap_adjacent_bits_u64};
-use vrf_transform::versions::V12_10;
-use vrf_transform::{SeededTransform, TransformVersion, seed_for};
 use vrfkit::{
     CheckpointEvent, MovementWire, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords,
     ValidationVerdict,
@@ -91,9 +88,6 @@ fn movement_rpc(input_body: &[bool]) -> BitWriter {
     rpc
 }
 
-/// Encode only aligned words of the declared 12.10 transform. The generated
-/// block is round-tripped before framing, isolating Reader failures from a
-/// malformed test encoder. Transform correctness has separate golden tests.
 fn content_block(input_body: &[bool]) -> BitWriter {
     let rpc = movement_rpc(input_body);
     let mut plain = BitWriter::new();
@@ -106,35 +100,7 @@ fn content_block(input_body: &[bool]) -> BitWriter {
     while plain.len() % 64 != 0 {
         plain.serialized_int(0, 2).int_packed(0);
     }
-    let bit_count = plain.len();
-    let mut encoded = pack(&plain);
-    let seed = seed_for(bit_count, ACTOR);
-    let mut state = seed;
-    let mut prng_a = V12_10::initial_prng_a(seed);
-    let mut prng_b = initial_prng_b(seed);
-    for bytes in encoded.chunks_exact_mut(8) {
-        let wanted = u64::from_le_bytes(bytes.try_into().unwrap());
-        let mut value = swap_adjacent_bits_u64(wanted);
-        value ^= !u64::from(state.rotate_right(4));
-        value = value.rotate_left(state.rotate_right(5) % 63 + 1);
-        value = value.wrapping_add(u64::from(state.rotate_right(6)));
-        value = swap_adjacent_bits_u64(value);
-        value = value.rotate_left(state.rotate_right(8) % 63 + 1);
-        assert_eq!(V12_10::word64(value, state), wanted);
-        bytes.copy_from_slice(&value.to_le_bytes());
-        advance_state(&mut state, &mut prng_a, &mut prng_b);
-    }
-    let mut decoded = encoded.clone();
-    TransformVersion::V1210
-        .apply(&mut decoded, bit_count, seed)
-        .unwrap();
-    assert_eq!(decoded, pack(&plain));
-    let mut block = BitWriter::new();
-    block
-        .extend_bits(&[false, true]) // ClassNetCache, actor block
-        .int_packed(bit_count as u32)
-        .bytes(&encoded);
-    block
+    actor_block(&plain, ACTOR)
 }
 
 fn replay(input_body: &[bool]) -> Vec<u8> {

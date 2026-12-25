@@ -22,6 +22,9 @@
 //! A frame or element that names a member this module reads but carries it
 //! with another value type is refused whole and counted in
 //! [`Projection::refused`]: a partly read record would pass as a complete one.
+//! An RPC invocation the reader could not walk whole, which it follows with a
+//! raw row named after the function alone (same packet, channel, actor,
+//! subobject and handle), is refused too.
 //! A member the wire did not send is `None`, never zero, and a member this
 //! module does not read is ignored. Nothing here resolves a reference to a
 //! player, awards credit or joins an event to another: [`ActorReference`] stays
@@ -46,7 +49,8 @@ const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
 pub struct Projection<T> {
     pub items: Vec<T>,
     /// Frames or elements that named a member this module reads with another
-    /// value type, or repeated an array element, and were dropped whole.
+    /// value type, repeated an array element, or belonged to an RPC invocation
+    /// the reader could not walk whole, and were dropped whole.
     pub refused: u64,
 }
 
@@ -101,9 +105,30 @@ struct Frame<'a> {
     prefix: usize,
     rows: Vec<Row<'a>>,
     seen: Option<HashSet<&'a str>>,
+    /// The sink could not walk the whole invocation, so members are missing.
+    incomplete: bool,
+}
+
+/// Whether two rows came from one packet, channel, actor and subobject.
+fn same_source(a: &FieldRecord, b: &FieldRecord) -> bool {
+    a.packet_id == b.packet_id
+        && a.channel_index == b.channel_index
+        && a.actor_net_guid == b.actor_net_guid
+        && a.object_net_guid == b.object_net_guid
 }
 
 impl<'a> Frame<'a> {
+    /// Whether `field` is the raw row the sink adds after a call it could not
+    /// walk whole: this frame's RPC named alone, with no member, from the same
+    /// source and handle. Array frames' prefixes do not end in `.`.
+    fn followed_by_raw_call(&self, prefix: &str, field: &FieldRecord) -> bool {
+        self.rows.first().is_some_and(|&(_, first)| {
+            same_source(first, field)
+                && first.handle == field.handle
+                && prefix.strip_suffix('.') == field.field_name.as_deref()
+        })
+    }
+
     /// Most invocations need only a short scan of the rows we already hold.
     /// Larger frames get an index to avoid a quadratic scan of sparse updates.
     fn new_member(&mut self, name: &'a str) -> bool {
@@ -140,23 +165,26 @@ fn for_each_frame<'a>(
             (prefix.ends_with('.') || rest.is_empty() || rest.starts_with('['))
                 .then_some((index, rest))
         }) else {
+            frame.incomplete |= !closed
+                && prefixes
+                    .get(frame.prefix)
+                    .is_some_and(|prefix| frame.followed_by_raw_call(prefix, field));
             closed = true;
             continue;
         };
         let continues = !closed
             && frame.prefix == prefix
-            && frame.rows.first().is_some_and(|&(_, first)| {
-                first.packet_id == field.packet_id
-                    && first.channel_index == field.channel_index
-                    && first.actor_net_guid == field.actor_net_guid
-                    && first.object_net_guid == field.object_net_guid
-            })
+            && frame
+                .rows
+                .first()
+                .is_some_and(|&(_, first)| same_source(first, field))
             && frame.new_member(rest);
         if !continues {
             if !frame.rows.is_empty() {
                 visit(&frame);
                 frame.rows.clear();
                 frame.seen = None;
+                frame.incomplete = false;
             }
             frame.prefix = prefix;
         }
@@ -307,6 +335,9 @@ pub fn damage_events(fields: &[FieldRecord]) -> Projection<DamageEvent> {
 }
 
 fn damage_event(frame: &Frame<'_>, kind: DamageKind) -> Result<DamageEvent, ()> {
+    if frame.incomplete {
+        return Err(());
+    }
     let mut event = DamageEvent {
         source: RecordProvenance::of(frame.rows.first().ok_or(())?.1),
         kind,
