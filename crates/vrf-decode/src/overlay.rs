@@ -2,7 +2,7 @@
 //! The entries live in `table.rs` as a sorted slice (`table_is_sorted` keeps
 //! the reference binary search valid); this module adds the hash index
 //! ([`index`], for the ~2M probes a replay makes) and the resolution order
-//! ([`apply_overlay_with_handle`]).
+//! ([`resolve_overlay`], applied by [`apply_overlay_resolved`]).
 
 mod index;
 mod stats;
@@ -234,107 +234,9 @@ impl OverlayResult {
     }
 }
 
-/// Apply the type overlay to a single field.
-///
-/// `group_state` is the cacheable half of the key hash -- see [`group_hash_state`].
-/// A caller probing many fields against the same group path computes it once and
-/// reuses it; a one-off caller passes [`group_hash_state`]`(group_path)`.
-///
-/// Returns `None` if the field has no type mapping or is Raw/Skip.
-/// Returns `Some(OverlayResult)` on success (values filled) or on decode
-/// failure (all None -- the raw_bits remain).
-pub fn apply_overlay(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    raw_bits: Option<&[u8]>,
-    bit_count: u32,
-    stats: &mut OverlayStats,
-) -> Option<OverlayResult> {
-    apply_overlay_inner(
-        table,
-        group_path,
-        group_state,
-        field_name,
-        None,
-        None,
-        raw_bits,
-        bit_count,
-        stats,
-    )
-}
-
-/// Apply the overlay with the replay field's handle available as a fallback.
-///
-/// `group_state` is the cacheable half of the key hash -- see [`group_hash_state`].
-/// Direct name lookup, including the narrow Unreal `b`-prefix fallback, stays
-/// authoritative. The explicit handle is consulted only when both miss.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_overlay_with_handle(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: u32,
-    raw_bits: Option<&[u8]>,
-    bit_count: u32,
-    stats: &mut OverlayStats,
-) -> Option<OverlayResult> {
-    apply_overlay_inner(
-        table,
-        group_path,
-        group_state,
-        field_name,
-        Some(handle),
-        None,
-        raw_bits,
-        bit_count,
-        stats,
-    )
-}
-
-/// [`apply_overlay_with_handle`] with the field's `compatible_checksum`, which
-/// the schema walk that finds the name finds on the same `NetFieldExport`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_overlay_with_checksum(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: u32,
-    checksum: Option<u32>,
-    raw_bits: Option<&[u8]>,
-    bit_count: u32,
-    stats: &mut OverlayStats,
-) -> Option<OverlayResult> {
-    apply_overlay_inner(
-        table,
-        group_path,
-        group_state,
-        field_name,
-        Some(handle),
-        checksum,
-        raw_bits,
-        bit_count,
-        stats,
-    )
-}
-
 /// The full resolution order a replicated field gets, for callers that hold a
 /// name and a handle but not a whole row -- published once so an array leaf is
 /// typed exactly as the same field outside an array.
-#[must_use]
-pub fn resolve_field_type(
-    table: &OverlayTable,
-    group_path: &str,
-    field_name: Option<&str>,
-    handle: Option<u32>,
-) -> Option<FieldType> {
-    resolve_field_type_with_checksum(table, group_path, field_name, handle, None)
-}
-
-/// [`resolve_field_type`] with the field's `compatible_checksum` in hand.
 ///
 /// The checksum is the last resort in the order, so passing it can only resolve
 /// fields that would otherwise have stayed raw.
@@ -569,8 +471,13 @@ impl OverlayResolution {
     }
 }
 
-/// [`apply_overlay_with_checksum`]'s resolution step alone; see
-/// [`OverlayResolution`].
+/// Resolve one field to an [`OverlayResolution`]: direct name lookup,
+/// including the narrow Unreal `b`-prefix fallback, stays authoritative, and
+/// the explicit handle is consulted only when both miss.
+///
+/// `group_state` is the cacheable half of the key hash -- see
+/// [`group_hash_state`]. A caller probing many fields against the same group
+/// path computes it once and reuses it.
 #[must_use]
 pub fn resolve_overlay(
     table: &OverlayTable,
@@ -600,41 +507,12 @@ fn is_unresolved_fname_index(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_overlay_inner(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: Option<u32>,
-    checksum: Option<u32>,
-    raw_bits: Option<&[u8]>,
-    bit_count: u32,
-    stats: &mut OverlayStats,
-) -> Option<OverlayResult> {
-    let mut refused = false;
-    let entry = resolve_entry(
-        table,
-        group_path,
-        group_state,
-        field_name,
-        handle,
-        checksum,
-        &mut refused,
-    );
-    apply_overlay_resolved(
-        OverlayResolution { entry, refused },
-        group_path,
-        field_name,
-        raw_bits,
-        bit_count,
-        stats,
-    )
-}
-
-/// [`apply_overlay_with_checksum`] from a resolution [`resolve_overlay`] made
-/// for this same group path and field name: the tallies, the decode and the
-/// error rows, exactly as the one-step call.
+/// Apply a resolution [`resolve_overlay`] made for this same group path and
+/// field name: record the tallies and error rows and decode the bits.
+///
+/// Returns `None` if the field has no type mapping or is Raw/Skip.
+/// Returns `Some(OverlayResult)` on success (values filled) or on decode
+/// failure (all None -- the raw_bits remain).
 pub fn apply_overlay_resolved(
     resolution: OverlayResolution,
     group_path: &str,
