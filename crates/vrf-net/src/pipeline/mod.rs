@@ -388,6 +388,7 @@ const SCRATCH_INITIAL_BYTES: usize = 4096;
 /// the pipeline inline.
 struct Stage<'a> {
     stats: &'a mut NetStats,
+    accumulator: &'a mut PartialBunchAccumulator,
     channels: &'a mut ChannelTable,
     transform: TransformVersion,
     scratch: &'a mut Vec<u8>,
@@ -503,6 +504,7 @@ impl ReplicationReader {
 
         let mut stage = Stage {
             stats,
+            accumulator,
             channels,
             transform: *transform,
             scratch,
@@ -526,7 +528,6 @@ impl ReplicationReader {
                         header,
                         payload,
                         &mut stage,
-                        accumulator,
                         fragment_stage,
                         sink,
                     );
@@ -541,20 +542,12 @@ impl ReplicationReader {
                     channel_bunch_index: slot.bunch_count,
                 };
 
-                Self::process_bunch(
-                    header,
-                    payload,
-                    &mut stage,
-                    accumulator,
-                    fragment_stage,
-                    sink,
-                    ids,
-                );
+                Self::process_bunch(header, payload, &mut stage, fragment_stage, sink, ids);
             });
 
         if result.is_malformed {
             stage.stats.malformed_packets += 1;
-            accumulator.interrupt_pending();
+            stage.accumulator.interrupt_pending();
         }
         // `result.partial_error_count` is advisory; see `RawPacketReader`.
     }
@@ -567,7 +560,6 @@ impl ReplicationReader {
         header: &RawBunchHeader,
         mut payload: BitReader<'_>,
         stage: &mut Stage<'_>,
-        accumulator: &mut PartialBunchAccumulator,
         fragment_stage: &mut Vec<u8>,
         sink: &mut S,
     ) {
@@ -584,7 +576,7 @@ impl ReplicationReader {
         }
         Self::abandon_bunch(header, &mut payload, stage);
         if header.b_close {
-            Self::close_channel(header, stage, accumulator, sink);
+            Self::close_channel(header, stage, sink);
         }
     }
 
@@ -593,7 +585,6 @@ impl ReplicationReader {
         header: &mut RawBunchHeader,
         payload: BitReader<'_>,
         stage: &mut Stage<'_>,
-        accumulator: &mut PartialBunchAccumulator,
         fragment_stage: &mut Vec<u8>,
         sink: &mut S,
         ids: BunchIds,
@@ -605,7 +596,7 @@ impl ReplicationReader {
             // The accumulator's PayloadOverrun refusal needs a slice shorter
             // than the declared bits; staging never produces one.
             debug_assert_eq!(staged.len(), (bit_count as usize).div_ceil(8));
-            let completed = Self::reassemble(header, staged, bit_count, stage, accumulator, sink);
+            let completed = Self::reassemble(header, staged, bit_count, stage, sink);
             if let Some((buf, total_bits, initial)) = completed {
                 let Ok(mut payload_reader) = BitReader::with_bit_len(&buf, total_bits as u64)
                 else {
@@ -626,7 +617,7 @@ impl ReplicationReader {
 
         // Even a refused fragment can carry a close.
         if header.b_close {
-            Self::close_channel(header, stage, accumulator, sink);
+            Self::close_channel(header, stage, sink);
         }
     }
 
@@ -638,7 +629,6 @@ impl ReplicationReader {
         staged: &[u8],
         bit_count: u64,
         stage: &mut Stage<'_>,
-        accumulator: &mut PartialBunchAccumulator,
         sink: &mut S,
     ) -> Option<(Vec<u8>, usize, RawBunchHeader)> {
         let ch_index = header.ch_index;
@@ -652,7 +642,7 @@ impl ReplicationReader {
                 && header.partial_error_kind.is_none()
                 && !header.is_partial_completed
         );
-        let result = accumulator.add_fragment(
+        let result = stage.accumulator.add_fragment(
             ch_index,
             header.clone(),
             staged,
@@ -674,7 +664,7 @@ impl ReplicationReader {
         if result.header.b_partial_initial && result.header.b_open {
             // An initial can also be final. Even then the assembled payload
             // can fail before it opens its actor.
-            let accepted = result.should_process || accumulator.is_pending(ch_index);
+            let accepted = result.should_process || stage.accumulator.is_pending(ch_index);
             stage
                 .channels
                 .get_or_insert_default(ch_index)
@@ -685,7 +675,7 @@ impl ReplicationReader {
 
         *header = result.header;
         if result.should_process {
-            accumulator.take_completed(ch_index)
+            stage.accumulator.take_completed(ch_index)
         } else {
             None
         }
@@ -698,24 +688,22 @@ impl ReplicationReader {
     fn close_channel<S: ReplicationSink + ?Sized>(
         header: &RawBunchHeader,
         stage: &mut Stage<'_>,
-        accumulator: &mut PartialBunchAccumulator,
         sink: &mut S,
     ) {
         channel::handle_channel_close(header, stage.channels, stage.stats, sink);
-        Self::retire_destroyed_channel(header, stage, accumulator, sink);
+        Self::retire_destroyed_channel(header, stage, sink);
     }
 
     fn retire_destroyed_channel<S: ReplicationSink + ?Sized>(
         header: &RawBunchHeader,
         stage: &mut Stage<'_>,
-        accumulator: &mut PartialBunchAccumulator,
         sink: &mut S,
     ) {
         if header.b_dormant {
             return;
         }
         stage.channels.remove(header.ch_index);
-        if let Some(discarded) = accumulator.retire_channel(header.ch_index) {
+        if let Some(discarded) = stage.accumulator.retire_channel(header.ch_index) {
             stage.stats.partial_errors += 1;
             stage.stats.partial_channel_close += 1;
             stage.stats.skipped_bits += discarded.bit_count as u64;
@@ -2196,6 +2184,7 @@ mod tests {
         let mut channels = ChannelTable::default();
         let mut stage = Stage {
             stats: &mut stats,
+            accumulator: &mut PartialBunchAccumulator::new(),
             channels: &mut channels,
             transform: TransformVersion::V1301,
             scratch: &mut scratch,
@@ -2640,6 +2629,7 @@ mod tests {
         };
         let mut stage = Stage {
             stats: &mut stats,
+            accumulator: &mut PartialBunchAccumulator::new(),
             channels: &mut ChannelTable::default(),
             transform: TransformVersion::V1301,
             scratch: &mut scratch,
