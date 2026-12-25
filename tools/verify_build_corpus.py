@@ -21,7 +21,7 @@ import re
 import subprocess
 import time
 
-from atomic_io import atomic_write_text, is_dir, path_exists, sha256_file, strict_json_loads
+from atomic_io import atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
@@ -298,7 +298,7 @@ def _new_path(parser, path):
     # Check the canonical name too: missing/../existing can fail exists()
     # until the parent is created, then alias a replay or the executable.
     resolved = path.resolve()
-    if (path.is_symlink() or path_exists(resolved) or resolved.is_symlink()
+    if (is_link(path) or path_exists(resolved) or is_link(resolved)
             or any(path_exists(parent) and not is_dir(parent) for parent in resolved.parents)):
         parser.error("work directory and report must be new paths")
     return resolved

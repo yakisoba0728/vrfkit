@@ -48,7 +48,7 @@ import pyarrow.parquet as pq
 
 import wire_bits
 from atomic_io import (atomic_write_text, console, display_text, is_file, output_entry, path_exists,
-                       refuse_input_path, strict_json_loads, walk_directories)
+                       path_lexists, refuse_input_path, strict_json_loads, walk_directories)
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
 
@@ -741,15 +741,23 @@ def main(argv=None):
                         help="list specified identities with no row under `missing` without failing; "
                              "observing none still fails")
     args = parser.parse_args(argv)
+    try:
+        return _run(args, parser)
+    except OSError as exc:
+        console(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(args, parser):
     if args.output:
         args.output = output_entry(args.output)
-        if args.output.suffix.lower() == ".parquet" or args.output.name == "manifest.json":
+        if args.output.suffix.lower() == ".parquet" or args.output.match("manifest.json"):
             parser.error("--output must not name an export table or manifest")
         try:
             refuse_input_path(args.output, (args.evidence, Path(__file__)))
         except ValueError as exc:
             parser.error(display_text(exc, sys.stderr))
-        if args.output.exists() and not is_own_report(args.output):
+        if path_lexists(args.output) and not is_own_report(args.output):
             shown = display_text(args.output, sys.stderr)
             parser.error(f"--output {shown} exists and is not a {REPORT_NAME} report; "
                          "refusing to replace it")

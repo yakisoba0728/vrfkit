@@ -9,7 +9,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied, run_cli
+from support import (TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied,
+                     refused_symlink, run_cli)
 from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
@@ -437,6 +438,20 @@ class FieldTableInputTests(TempDirTestCase):
 
 
 class SpecificationFileTests(TempDirTestCase):
+    def fixture(self, *, manifest=True):
+        root = self.tmp()
+        write_int_export(root / "a", manifest=manifest)
+        spec = root / "spec.json"
+        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        return root, spec
+
+    @staticmethod
+    def main_code(argv):
+        try:
+            return main(argv)
+        except SystemExit as exc:
+            return exc.code
+
     def test_every_committed_specification_is_well_formed(self):
         for name in ("type_evidence.json", "type_evidence_aliases.json", "type_evidence_rejected.json",
                      "public_fixture_type_evidence.json", "scoped_type_evidence.json"):
@@ -466,10 +481,8 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual(errors.getvalue(), "no specified identity was observed\n")
 
     def test_a_failed_run_never_leaves_an_earlier_report_at_output(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec, report = root / "spec.json", root / "report.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
+        report = root / "report.json"
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(report)]), 0)
         passed = json.loads(report.read_text(encoding="utf-8"))
@@ -484,10 +497,8 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertNotIn("fields", failed)
 
     def test_an_unforeseen_exception_still_leaves_a_non_pass_report(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec, report = root / "spec.json", root / "report.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
+        report = root / "report.json"
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(report)]), 0)
         seen = []
@@ -505,10 +516,7 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "incomplete")
 
     def test_output_never_replaces_a_file_that_is_not_its_own_report(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec = root / "spec.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
         legacy = root / "legacy.json"
         legacy.write_text(json.dumps({"fields": {}, "missing": [], "failure_count": 0,
                                       "provenance": {}}), encoding="utf-8")
@@ -532,10 +540,7 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual(json.loads(legacy.read_text(encoding="utf-8"))["status"], "pass")
 
     def test_output_cannot_replace_the_specification_or_an_export_file(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec = root / "spec.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
         before = {path: path.read_bytes() for path in (spec, root / "a" / "fields.parquet")}
         for output in before:
             with self.subTest(output=output.name), contextlib.redirect_stderr(io.StringIO()):
@@ -548,10 +553,7 @@ class SpecificationFileTests(TempDirTestCase):
         """A missing export root, an unreadable or malformed specification:
         one `error:` line, exit 2, nothing on stdout, and `--output` left at
         `error`, never a traceback."""
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec = root / "spec.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
         malformed, no_entries, wrong_shape = root / "malformed.json", root / "object.json", root / "shape.json"
         malformed.write_text("{not json", encoding="utf-8")
         no_entries.write_text('{"version": 1}', encoding="utf-8")
@@ -582,19 +584,13 @@ class SpecificationFileTests(TempDirTestCase):
         cafe = root / "caf\u00e9-spec.json"
         cafe.write_text("[]", encoding="utf-8")
 
-        def code(argv):
-            try:
-                return main(argv)
-            except SystemExit as exc:
-                return exc.code
-
         for argv, encoding, token in (
                 ([str(root / "\uacb0\uacfc"), str(spec)], "cp1252", r"\uacb0\uacfc"),
                 ([str(root / "caf\u00e9"), str(spec)], "cp949", r"caf\xe9"),
                 ([str(root / "a"), str(spec), "--output", str(cafe)], "cp949", r"caf\xe9"),
                 ([str(root / "a"), str(cafe), "--output", str(cafe)], "cp949", r"caf\xe9")):
             with self.subTest(encoding=encoding, token=token):
-                got, out, err = run_cli(code, *argv, encoding=encoding)
+                got, out, err = run_cli(self.main_code, *argv, encoding=encoding)
                 self.assertEqual((got, out, err.count("error:"), "Traceback" in err), (2, "", 1, False))
                 self.assertIn(token, err)
 
@@ -660,6 +656,52 @@ class SpecificationFileTests(TempDirTestCase):
             validate(Path("definitely-not-a-real-evidence-root"), [
                 {"group": "g", "field": "f", "type": "Bool"}
             ])
+
+    def assert_output_error(self, root, spec, output):
+        code, out, err = run_cli(self.main_code, root, spec, "--output", output)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_output_refuses_non_report_paths_when_stat_is_denied(self):
+        root, spec = self.fixture()
+        notes, directory = root / "notes.json", root / "taken"
+        notes.write_bytes(b'{"keep": "this user data"}\n')
+        directory.mkdir()
+        kept = directory / "keep.txt"
+        kept.write_bytes(b"keep")
+        for path in (notes, directory):
+            with self.subTest(path.name), denied_stat(path):
+                self.assert_output_error(root, spec, path)
+        self.assertEqual(notes.read_bytes(), b'{"keep": "this user data"}\n')
+        self.assertEqual(kept.read_bytes(), b"keep")
+
+    def test_output_refuses_a_dangling_link_to_an_unfinished_exports_manifest(self):
+        root, spec = self.fixture(manifest=False)
+        output, manifest = root / "report.json", root / "a" / "manifest.json"
+        with refused_symlink(output, manifest, "lstat"):
+            self.assert_output_error(root / "a", spec, output)
+            self.assertFalse(manifest.exists())
+
+    def test_output_io_errors_exit_2_without_a_traceback(self):
+        root, spec = self.fixture()
+        blocker, report = root / "blocker", root / "report.json"
+        blocker.write_bytes(b"keep")
+        real_write = validate_type_evidence.atomic_write_text
+
+        def fail_final(path, text):
+            if json.loads(text).get("status") != "incomplete":
+                raise OSError("disk full")
+            real_write(path, text)
+
+        with self.subTest("parent is a file"):
+            self.assert_output_error(root, spec, blocker / "report.json")
+            self.assertEqual(blocker.read_bytes(), b"keep")
+        with self.subTest("final publication fails"), mock.patch.object(
+                validate_type_evidence, "atomic_write_text", fail_final):
+            self.assert_output_error(root, spec, report)
+            self.assertIn(json.loads(report.read_text(encoding="utf-8"))["status"],
+                          ("incomplete", "error"))
 
 
 class DecodeExactTests(TempDirTestCase):
