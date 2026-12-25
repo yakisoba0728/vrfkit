@@ -37,7 +37,10 @@ SIGNATURES = {APPLY: (1, 2950689375, PARAMS), REMOVE: (3, 482270440, PARAMS[:2])
 def _parameter(row, name):
     raw, width = row["raw_bits"], row["bit_count"]
     if name in ("Character", "Source", "Module"):
-        guid = reference(raw, width, row["value_i64"])
+        guid = reference(raw, width)
+        # Distinguish a different GUID from an equal value of the wrong type.
+        if row["value_i64"] is not None and row["value_i64"] != guid:
+            raise WireError("reference_disagreement")
         check_typed_column(row, "value_i64", "force_overlay")
         return guid
     if name == "SourceLocation":

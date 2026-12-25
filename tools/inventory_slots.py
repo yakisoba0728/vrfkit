@@ -39,7 +39,7 @@ def reference(raw, width, typed=None):
     guid = bits.packed()
     if bits.remaining() or width != 8 * max(1, (guid.bit_length() + 6) // 7):
         raise WireError("reference_width")
-    if typed is not None and typed != guid:
+    if typed is not None and (type(typed) is not int or typed != guid):
         raise WireError("reference_disagreement")
     return guid
 
@@ -105,12 +105,18 @@ def slot_modifiers(row, build):
 
 
 def slot_value(row, build, previous_count=0):
-    """Return (index, slot object) or (array length, indexed item writes)."""
+    """Return (index, slot object) or (array length, indexed item writes).
+
+    Callers checking optional typed columns can pass their combined presence
+    as other_typed. The integer projection is checked against the wire here.
+    """
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     h, checksum = row["handle"], row["compatible_checksum"]
     group, name = row["group_path"], row["field_name"]
     raw, width = row["raw_bits"], row["bit_count"]
+    if row.get("other_typed") or (group == MULTI and row.get("value_i64") is not None):
+        raise WireError("slot_overlay")
     if (group, name) == (INVENTORY, "ItemSlots"):
         index = h - 2
         if not 0 <= index < (17 if build in SHIFTED else 16) or checksum != SLOT_CHECKSUMS[index]:

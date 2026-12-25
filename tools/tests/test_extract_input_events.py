@@ -7,8 +7,8 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, run_cli
-from wire_fixtures import FIELD_SCHEMA, BitWriter, field_row
+from support import ExportTestCase, read_parquet, replace_column_value, run_cli
+from wire_fixtures import FIELD_SCHEMA, BitWriter, conflicting_integer_overlays, field_row
 import extract_input_events as events
 
 CONTROLLER = 7
@@ -322,6 +322,34 @@ class PairingTests(EventsFixture):
                 self.assertEqual((c["PlayerID rows without a usable value"],
                                   c["PlayerID rows read from raw bits"],
                                   c["input events without a PlayerID"]), (1, 0, 0))
+
+    def test_typed_only_player_id_requires_an_integer_bit_count(self):
+        player, data = call(1000, 1, 256, window(41, 1, 0, 1))
+        export = self.write([player, data])
+        replace_column_value(export / "fields.parquet", "bit_count", 32.)
+        self.assertIsNone(events.build(export)["players"][0]["player_id"])
+
+    def test_overlapping_typed_columns_make_player_id_unusable(self):
+        player, data = call(1000, 1, 256, window(41, 1, 0, 1))
+        player["raw_bits"] = struct.pack("<i", 256)
+        pairs = [[row, data] for row in conflicting_integer_overlays(player)]
+        document = self.build(*pairs, include_events=True)
+        self.assertEqual([e["player_id"] for e in document["events"]], [None] * len(pairs))
+        c = document["counts"]
+        self.assertEqual((c["PlayerID rows without a usable value"],
+                          c["PlayerID rows read from raw bits"]), (len(pairs), 0))
+
+    def test_legacy_exports_still_check_each_present_value_column(self):
+        player, data = call(1000, 1, 256, window(41, 1, 0, 1))
+        player.update(raw_bits=struct.pack("<i", 256), value_str="256")
+        path = self.write([player, data]) / "fields.parquet"
+        partial = read_parquet(path).drop(["value_bool", "value_f64"])
+        for table, expected in ((partial, None), (partial.drop(["value_str"]), 256)):
+            with self.subTest(expected=expected):
+                pq.write_table(table, path)
+                result = events.build(self.export)
+                self.assertEqual(result["players"][0]["player_id"], expected)
+                self.assertEqual(result["counts"]["PlayerID rows without a usable value"], int(expected is None))
 
     def test_an_unusable_player_id_is_null_and_counted_not_zero(self):
         broken = pid_row(1000, 1, 0)

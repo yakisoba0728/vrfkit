@@ -2,18 +2,19 @@
 import json
 import struct
 import unittest
+from collections import Counter
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_input_actions as tool
 import extract_input_events as legacy
 from input_event import decode
 import inventory_slots as slots
 from wire_bits import WireError
-from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row, packed
+from wire_fixtures import BitWriter, FIELD_SCHEMA, conflicting_integer_overlays, field_row, packed
 
 BUILD = "++Ares-Core+release-13.11"
 EARLY = "++Ares-Core+release-13.05"
@@ -45,6 +46,14 @@ def read(raw):
 
 
 class PayloadTests(unittest.TestCase):
+    def test_reference_overlays_must_be_integers_even_when_numerically_equal(self):
+        for guid, alias in ((0, False), (1, True), (256, 256.0)):
+            raw = packed(guid)
+            with self.subTest(alias=alias):
+                self.assertEqual(slots.reference(raw, len(raw) * 8, guid), guid)
+                with self.assertRaisesRegex(WireError, "reference_disagreement"):
+                    slots.reference(raw, len(raw) * 8, alias)
+
     def test_sequence_steps_are_button_changes_at_the_same_time(self):
         words = []
         for code in range(15):
@@ -236,11 +245,14 @@ class ExtractionTests(TempDirTestCase):
         binding = row(slots.INVENTORY, "ItemSlots", 15, 1245407178, packed(900), 802, 810)
         raw = packed(2, 1, 3, 16, 660, 0, 2, 3, 16, 666, 0, 0)
         value = row(slots.MULTI, "MultiContents", 1, 3216223256, raw, 802, 900)
-        rows = [*state(), binding, value, *call(select(13, 1)), *call(select(13, 2))]
-        tool.extract(generate(root, rows), root / "result")
-        first, second = actions(root / "result")
+        rows = [*state(), binding, value, *call(select(13, 1)), *call(select(13, 2)),
+                dict(value, value_i64=666), *call(select(13, 1))]
+        doc = tool.extract(generate(root, rows), root / "result")
+        first, second, conflicting = actions(root / "result")
         self.assertEqual(first["slot_observation"]["item_net_guid"], 666)
         self.assertEqual(second["slot_observation"]["status"], "index_unavailable")
+        self.assertEqual(conflicting["slot_observation"]["status"], "unknown_contents")
+        self.assertEqual(doc["counts"]["invalid_inventory_rows"], 1)
 
     def test_identical_selection_bits_choose_different_items_after_the_slot_shift(self):
         binding = row(slots.INVENTORY, "ItemSlots", 15, 1245407178, packed(900), 802, 810)
@@ -395,6 +407,87 @@ class ExtractionTests(TempDirTestCase):
         records = actions(root / "result")
         self.assertEqual(sum(r["player_parameter"] is not None for r in records), 5)
         self.assertEqual(sum(r["data_parameter"] is not None for r in records), 5)
+
+    def assert_rejected_parameters(self, export, out, count):
+        doc = tool.extract(export, out)
+        records = actions(out)
+        self.assertEqual((doc["counts"]["decoded"], doc["counts"]["rejected"]), (0, count))
+        self.assertEqual(len(records), count)
+        for record in records:
+            self.assertIn(record["status"], doc["rejection_reasons"])
+            self.assertIsNone(record["player_id"])
+            self.assertIsNone(record["input"])
+            self.assertTrue(record["player_parameter"]["raw_bits_hex"])
+            self.assertTrue(record["data_parameter"]["raw_bits_hex"])
+
+    def test_only_player_id_can_have_a_typed_integer(self):
+        root = self.tmp()
+        p, d = call(select(0))
+        pairs = [(row, d) for row in conflicting_integer_overlays(p)]
+        pairs.extend([(p, dict(d, value_i64=0)), (p, dict(d, value_bool=False))])
+        rows = [r for pair in pairs for r in pair]
+        self.assert_rejected_parameters(generate(root, rows), root / "result", len(pairs))
+
+    def test_wrong_value_i64_types_make_player_id_unusable(self):
+        for pid, kind in ((256, pa.float64()), (1, pa.bool_()), (0, pa.bool_())):
+            with self.subTest(pid=pid, kind=kind):
+                root = self.tmp()
+                export = generate(root, call(select(0), pid=pid))
+                path = export / "fields.parquet"
+                table = read_parquet(path)
+                index = table.schema.get_field_index("value_i64")
+                pq.write_table(table.set_column(index, "value_i64", table["value_i64"].cast(kind)), path)
+                self.assert_rejected_parameters(export, root / "result", 1)
+
+    def test_conflicts_invalidate_preceding_state_and_inventory(self):
+        root = self.tmp()
+        binding = row(slots.INVENTORY, "ItemSlots", 2, 3092365079, packed(900), 802, 810)
+        value = row(slots.SINGLE, "Contents", 0, 914122246, packed(666), 802, 900)
+        pair = call(select(0))
+        pid, spawn = state()
+        rows = [pid, spawn, binding, value, *pair, dict(value, value_f64=0.), *pair,
+                value, dict(binding, value_str=""), *pair, dict(spawn, value_bool=False), *pair,
+                dict(pid, value_bool=True), *pair]
+        doc = tool.extract(generate(root, rows), root / "result")
+        a, b, c, d, e = actions(root / "result")
+        self.assertEqual(a["slot_observation"]["item_class"], "ExampleItem")
+        self.assertEqual(b["slot_observation"]["status"], "unknown_contents")
+        self.assertEqual(c["slot_observation"]["status"], "unknown_slot")
+        self.assertEqual(d["association"]["status"], "no_character_observed")
+        self.assertEqual(e["association"]["status"], "unknown_player_id")
+        self.assertEqual((doc["counts"]["invalid_inventory_rows"], doc["counts"]["invalid_state_rows"]), (2, 2))
+        self.assertEqual(sum(doc["association_errors"].values()), 4)
+
+    def test_legacy_exports_still_check_each_present_value_column(self):
+        root = self.tmp()
+        player, data = call(select(0))
+        player["value_str"] = "256"
+        export = generate(root, [*state(), player, data])
+        path = export / "fields.parquet"
+        partial = read_parquet(path).drop(["value_bool", "value_f64"])
+        pq.write_table(partial.drop(["value_str"]), path)
+        doc = tool.extract(export, root / "result")
+        record, = actions(root / "result")
+        self.assertEqual((record["status"], record["player_id"]), ("decoded", 256))
+        self.assertEqual(record["association"]["status"], "mapped")
+        self.assertEqual((doc["rejection_reasons"], doc["association_errors"]), ({}, {}))
+        pq.write_table(partial, path)
+        self.assert_rejected_parameters(export, root / "partial", 1)
+
+    def test_shared_and_overflow_scans_keep_a_partial_legacy_conflict(self):
+        player, data = call(select(0))
+        rows = [player, data, dict(player, value_str=""), data]
+        export = generate(self.tmp(), rows)
+        path = export / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["value_bool", "value_f64"]), path)
+        manifest = json.loads((export / "manifest.json").read_bytes())
+        for budget in (4096, 0):
+            with self.subTest(budget=budget), mock.patch.object(tool, "PENDING_LIMIT", budget):
+                pending = tool.pending_rows()
+                list(tool.iter_selected(path, ["field_name"], tool._mask, collect=[pending]))
+                self.assertEqual(pending.overflow, budget == 0)
+                records = tool.observations(export, manifest, Counter(), Counter(), collected=pending)
+                self.assertEqual([r["status"] for r in records], ["decoded", "player_id_disagreement"])
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, generate(self.tmp(), []))

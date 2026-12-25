@@ -127,6 +127,16 @@ def field_row(defaults=(), **kw) -> dict:
     return {**dict.fromkeys(FIELD_SCHEMA.names), **dict(defaults), **kw}
 
 
+def conflicting_integer_overlays(row):
+    """Other typed columns invalidate either an integer or a raw-only fallback."""
+    n = row["value_i64"]
+    for value in (n, None):
+        for column, other in (("value_bool", True), ("value_bool", False),
+                              ("value_f64", 0.), ("value_f64", float(n)),
+                              ("value_str", ""), ("value_str", str(n))):
+            yield dict(row, value_i64=value, **{column: other})
+
+
 def malformed_windows(row):
     """Keep the encoded size or value while changing one Parquet column's type."""
     raw = row["raw_bits"]

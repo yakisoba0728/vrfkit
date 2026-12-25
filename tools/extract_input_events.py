@@ -44,7 +44,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
-from wire_bits import Bits, WireError, iter_selected, text_mask, valid_window
+from wire_bits import VALUE_COLUMNS, Bits, WireError, iter_selected, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -57,6 +57,7 @@ PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
 _COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
             "field_name", "bit_count", "raw_bits", "value_i64"]
+OTHER_TYPED = ("other_typed", VALUE_COLUMNS[1:])
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
@@ -102,8 +103,8 @@ def decode_window(raw, bit_count):
     return n, tag, flag, remaining - shift, body >> shift
 
 
-def _player_id(typed, width, raw, counts):
-    if width == 32:
+def _player_id(typed, width, raw, counts, other_typed):
+    if not other_typed and type(width) is int and width == 32:
         if raw is None and type(typed) is int and -(2**31) <= typed < 2**31:
             return typed
         if valid_window(raw, width):
@@ -149,8 +150,8 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
         _event(call, data, pid, counts, subtypes, players, events)
 
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
-                                batch_size=16384, as_tuple=True):
-        time_ms, packet, channel, actor, obj, name, width, raw, typed = row
+                                batch_size=16384, as_tuple=True, presence=OTHER_TYPED):
+        time_ms, packet, channel, actor, obj, name, width, raw, typed, other_typed = row
         if packet < last_packet:
             counts["rows out of packet order"] += 1
         last_packet = max(last_packet, packet)
@@ -170,7 +171,7 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
                          "channel_index": channel,
                          "player_id": None, "has_player_id": False, "data": None}
         if slot == "player_id":
-            open_call["player_id"] = _player_id(typed, width, raw, counts)
+            open_call["player_id"] = _player_id(typed, width, raw, counts, other_typed)
             open_call["has_player_id"] = True
         else:
             open_call["data"] = (raw, width)

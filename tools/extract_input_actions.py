@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
-from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
+from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
@@ -40,7 +40,7 @@ COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "objec
 COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
 PENDING_LIMIT = 64 << 20  # Retained Arrow buffers when sharing another reader's scan.
 COORDINATE_COUNT = len(COORDINATES)
-_ActionRow = namedtuple("_ActionRow", COLUMNS)
+_ActionRow = namedtuple("_ActionRow", [*COLUMNS, "other_typed"])
 PARAMETER_FIELDS = frozenset((PLAYER_ID, EVENT_DATA))
 STATE_FIELDS = frozenset(("PlayerId", "SpawnedCharacter"))
 MASK_NAMES = pa.array([PLAYER_ID, EVENT_DATA, *sorted(STATE_FIELDS),
@@ -80,7 +80,8 @@ def _id(row):
     if bits.remaining() != 32 or row.compatible_checksum != ID_CHECKSUM:
         raise WireError("player_id_identity")
     value = bits.i32()
-    if row.value_i64 is not None and value != row.value_i64:
+    typed = row.value_i64
+    if row.other_typed or (typed is not None and (type(typed) is not int or value != typed)):
         raise WireError("player_id_disagreement")
     return value
 
@@ -108,6 +109,8 @@ class Characters:
             self.characters.pop(actor, None)
             if row.handle != 198 or row.compatible_checksum != 1413303948:
                 raise WireError("spawn_identity")
+            if row.other_typed:
+                raise WireError("reference_disagreement")
             pawn = reference(row.raw_bits, row.bit_count, row.value_i64)
             self.characters[actor] = (ordinal, pawn)
 
@@ -153,6 +156,8 @@ def _record(player, data, build, declared, characters, inventory, classes):
                 or d.compatible_checksum != DATA_CHECKSUM):
             raise WireError("route_identity")
         pid = _id(p)
+        if d.value_i64 is not None or d.other_typed:
+            raise WireError("input_data_overlay")
         value = decode(d.raw_bits, d.bit_count, build)
         association = characters.lookup(pid)
         if value["tag"] in (4, 8):
@@ -175,12 +180,13 @@ def _mask(batch):
 
 def pending_rows():
     """Collect input rows during a wider fields scan without decoding them yet."""
-    return PendingTuples(_mask, COLUMNS, limit_bytes=PENDING_LIMIT)
+    return PendingTuples(_mask, COLUMNS, limit_bytes=PENDING_LIMIT, presence=OTHER_TYPED)
 
 
 def _observations(export, build, declared, counts, reasons, collected):
     if collected is None or collected.overflow:
-        rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True)
+        rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True,
+                             presence=OTHER_TYPED)
     else:
         rows = iter(collected)
     with closing(rows):
