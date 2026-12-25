@@ -22,9 +22,19 @@ Content blocks:   608080
 RPCs:             342990
 Actor opens:      2028
 Bunches:          530401
+Malformed pkts:   0
+Partial bunches:  131 attempted / 0 errors / 131 accepted fragments / 56 completed
+Bunch header fails: 0
 Content failures: 0 malformed / 0 transform / 0 field / 0 RPC loss / 6490 unresolved RPC raw
+Content framing fails: 0
+Unfinished partials: 0 (0 bits)
+Channel reopens:  0
+Opens w/o spawn:  0
 Failed reopens:   0
 Unopened channel: 0 bunches / 0 bits
+Resource limits:  0 channel / 0 partial reassembly
+RepLayout exports: 0
+GUID mapping:     0 package maps / 0 exported / 0 required
 RPC suffix bits:  23581
 Movement rows:     2407298
 Movement errors:   0
@@ -70,6 +80,14 @@ Reward opaque:     4470 empty variants
 CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
 === Checkpoints ===
   Checkpoints:      12
+  Checkpoint net:   3691 bunches / 22247 blocks / 101007 fields / 170 RPCs
+  Checkpoint partial:970 attempted / 0 errors / 970 accepted fragments / 293 completed
+  Checkpoint loss:  0 malformed packets / 0 bunch headers / 0 malformed blocks / 0 transform / 0 field / 0 RPC / 0 unfinished partials (0 bits) / 2416 skipped bits
+  Checkpoint framing fails: 0
+  Checkpoint life:  0 deleted / 3014 opens / 0 closes / 0 live reopens / 0 opens without spawn
+  Checkpoint unopened: 0 bunches / 0 bits / 0 failed reopens
+  Checkpoint limits: 0 channel / 0 partial reassembly
+  Checkpoint GUIDs: 0 package maps / 0 RepLayout exports / 0 exported / 0 required
   Overlay:          500 decoded / 0 errors / 20 raw-skip / 5 not-in-table / 2 unnamed / 4 conflicts / 1 effect blobs
   Checkpoint blobs: 8 decoded / 0 failed
   Checkpoint fails: 0 array / 0 truncated RPC / 0 movement
@@ -157,7 +175,7 @@ class ReadCountersTests(unittest.TestCase):
         self.assertTrue(err.startswith("no 'No field name: {}' line"), err)
         counters, err = guard.read_counters(LIVE_EXPORT, 0, require_checkpoints=True)
         self.assertIsNone(counters)
-        self.assertTrue(err.startswith("no 'Overlay: "), err)
+        self.assertTrue(err.startswith("no 'Checkpoint net: "), err)
 
 
 #: Corpus totals from a working run: every work counter moved.
@@ -165,10 +183,12 @@ WORKING_TOTALS = {"overlay_decoded_ok": 129000, "struct_blobs_decoded": 63,
                   "array_elements_decoded": 25052, "array_fields_emitted": 96076,
                   "movement_rows": 2407298, "rpc_param_walks": 338107,
                   "content_blocks": 608080, "rpcs": 342990, "actor_opens": 2028,
-                  "bunches": 530401,
+                  "bunches": 530401, "partial_fragments": 131,
                   "cp_overlay_decoded_ok": 500,
                   "cp_struct_blobs_decoded": 8, "cp_array_elements_decoded": 44652,
-                  "cp_array_fields_emitted": 364594}
+                  "cp_array_fields_emitted": 364594,
+                  "cp_content_blocks": 22247, "cp_rpcs": 170, "cp_actor_opens": 3014,
+                  "cp_bunches": 3691, "cp_partial_fragments": 970}
 
 #: `(work counter, the label its failure must start with, a gate it must name)`.
 WORK_CASES = (
@@ -182,11 +202,18 @@ WORK_CASES = (
     (False, "rpcs", "RPCs", "Content failures RPC loss"),
     (False, "actor_opens", "Actor opens", "Failed reopens"),
     (False, "bunches", "Bunches", "Unopened channel bits"),
+    (False, "partial_fragments", "Partial bunches accepted fragments", "Partial bunches errors"),
     (True, "cp_overlay_decoded_ok", "Checkpoint Overlay decoded", "Checkpoint Overlay errors"),
     (True, "cp_struct_blobs_decoded", "Checkpoint blobs decoded", "Checkpoint blobs failed"),
     (True, "cp_array_elements_decoded", "Checkpoint array elements", "Checkpoint fails array"),
     (True, "cp_array_fields_emitted", "Checkpoint array fields",
      "Checkpoint leaf typed decode errors"),
+    (True, "cp_content_blocks", "Checkpoint net blocks", "Checkpoint loss transform"),
+    (True, "cp_rpcs", "Checkpoint net RPCs", "Checkpoint loss RPC"),
+    (True, "cp_actor_opens", "Checkpoint life opens", "Checkpoint life opens without spawn"),
+    (True, "cp_bunches", "Checkpoint net bunches", "Checkpoint loss bunch headers"),
+    (True, "cp_partial_fragments", "Checkpoint partial accepted fragments",
+     "Checkpoint loss unfinished partials"),
 )
 
 
@@ -259,7 +286,7 @@ class FailureTests(unittest.TestCase):
         clean, err = guard.read_counters(CLEAN_WITH_CHECKPOINTS, 0, require_checkpoints=True)
         self.assertEqual(err, "")
         self.assertEqual(guard.replay_failures(clean, checkpoints=True), [])
-        for key in guard.FAILURES + guard.NET_FAILURES + guard.CHECKPOINT_FAILURES:
+        for key in guard.PASSES[False][0] + guard.PASSES[True][0]:
             with self.subTest(counter=key):
                 self.assertEqual(guard.replay_failures(dict(clean, **{key: 7}), checkpoints=True),
                                  [(key, 7)])
@@ -283,16 +310,17 @@ class FailureTests(unittest.TestCase):
         sink_zero = guard.sc.SINK_ZERO
         self.assertEqual({"overlay_decoded_err" if k == "overlay_decode_errors" else k
                           for k in guard.FAILURES}, set(sink_zero))
-        self.assertEqual(guard.CHECKPOINT_FAILURES, tuple("cp_" + k for k in guard.FAILURES))
+        self.assertEqual(set(guard.CHECKPOINT_FAILURES), {"cp_" + k for k in guard.FAILURES}
+                         | {"cp_" + k for k in guard.sc.CHECKPOINT_SINK_ZERO})
 
-    def test_the_network_gates_are_verify_build_corpus_net_zero_and_rpc_loss(self):
-        """Every NET_ZERO counter the summary prints is gated here, and RPC
-        loss stands for the `rpc_loss` verify_build_corpus.py nets itself."""
-        net_zero = guard.sc.NET_ZERO
-        printed = set(guard.sc.keys("G", False))
-        self.assertEqual(set(guard.NET_FAILURES) - {"rpc_payloads_lost"},
-                         set(net_zero) & printed)
-        self.assertIn("rpc_payloads_lost", guard.NET_FAILURES)
+    def test_both_passes_gate_every_network_loss_the_other_audits_gate(self):
+        """All of NET_ZERO, not the part of it that happens to be read, and the
+        `rpc_loss` verify_build_corpus.py nets itself."""
+        for prefix, checkpoint in (("", False), ("cp_", True)):
+            with self.subTest(checkpoint=checkpoint):
+                wanted = {prefix + key for key in (*guard.sc.NET_ZERO, "rpc_payloads_lost")}
+                self.assertEqual(wanted - set(guard.PASSES[checkpoint][0]), set())
+                self.assertEqual(wanted - set(guard.sc.keys("G", checkpoint)), set())
 
     def test_legitimately_nonzero_network_counters_are_read_but_never_gated(self):
         """Preserved RPC payloads and suffix bits are measured shapes: pinned
@@ -301,11 +329,12 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual((clean["unresolved_rpc_payloads_preserved"],
                           clean["rpc_suffix_bits_dropped"]), (6490, 23581))
-        for key in ("unresolved_rpc_payloads_preserved", "rpc_suffix_bits_dropped",
-                    "cp_rpc_suffix_bits_dropped"):
+        for key in ("unresolved_rpc_payloads_preserved", "rpc_suffix_bits_dropped"):
             with self.subTest(key=key):
                 self.assertEqual(guard.replay_failures(dict(clean, **{key: 9}), True), [])
-                self.assertIn(key, guard.sc.keys("P", key.startswith("cp_")))
+                self.assertIn(key, guard.sc.keys("P", False))
+        self.assertEqual(clean["cp_skipped_bits"], 2416)  # preserved unresolved RPCs
+        self.assertEqual(guard.replay_failures(clean, True), [])
 
     def test_each_network_line_is_required(self):
         for label in ("Content failures:", "Failed reopens:", "Unopened channel:",
@@ -354,9 +383,19 @@ Content blocks:    50
 RPCs:              30
 Actor opens:       6
 Bunches:           70
+Malformed pkts:    0
+Partial bunches:   8 attempted / 0 errors / 8 accepted fragments / 3 completed
+Bunch header fails: 0
 Content failures:  0 malformed / 0 transform / 0 field / 0 RPC loss / 3 unresolved RPC raw
+Content framing fails: 0
+Unfinished partials: 0 (0 bits)
+Channel reopens:   0
+Opens w/o spawn:   0
 Failed reopens:    0
 Unopened channel:  0 bunches / 0 bits
+Resource limits:   0 channel / 0 partial reassembly
+RepLayout exports: 0
+GUID mapping:      0 package maps / 0 exported / 0 required
 RPC suffix bits:   9
 Movement rows:     100
 Movement errors:   0
@@ -388,6 +427,14 @@ AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
 # Printed only when the gate passed --checkpoints on, as vrfkit does.
 CHECKPOINTS = """
 === Checkpoints ===
+  Checkpoint net:   3691 bunches / 22247 blocks / 101007 fields / 170 RPCs
+  Checkpoint partial:970 attempted / 0 errors / 970 accepted fragments / 293 completed
+  Checkpoint loss:  0 malformed packets / 0 bunch headers / 0 malformed blocks / 0 transform / 0 field / 0 RPC / 0 unfinished partials (0 bits) / 2416 skipped bits
+  Checkpoint framing fails: 0
+  Checkpoint life:  0 deleted / 3014 opens / 0 closes / 0 live reopens / 0 opens without spawn
+  Checkpoint unopened: 0 bunches / 0 bits / 0 failed reopens
+  Checkpoint limits: 0 channel / 0 partial reassembly
+  Checkpoint GUIDs: 0 package maps / 0 RepLayout exports / 0 exported / 0 required
   Overlay:          500 decoded / 0 errors / 20 raw-skip / 5 not-in-table / 2 unnamed / 4 conflicts / 1 effect blobs
   Checkpoint blobs: 8 decoded / 0 failed
   Checkpoint fails: 0 array / 0 truncated RPC / 0 movement
@@ -447,6 +494,10 @@ if "missingcounter" in name:
 if "mismatch" in name:
     # Every line present, but the five buckets undercount Rows offered by one.
     emit(CLEAN.replace("No field name:     2", "No field name:     1"))
+if "cploss" in name:
+    emit(checkpoints=CHECKPOINTS.replace("0 malformed blocks / 0 transform", "0 malformed blocks / 5 transform"))
+if "cpsuffix" in name:
+    emit(checkpoints=CHECKPOINTS.replace("Checkpoint suffix:0", "Checkpoint suffix:6"))
 if "cpleaf" in name:
     emit(checkpoints=CHECKPOINTS.replace("Checkpoint leaf:  0", "Checkpoint leaf:  4"))
 # The array walker never reached; every other counter is what a good run
@@ -521,21 +572,25 @@ class MainWiringTests(TempDirTestCase):
                     r"\(.+\); Checkpoint CNC brute force unwalked \(.+\)$")
         ok = [line for line in output.splitlines() if line.startswith("OK:")]
         self.assertEqual(len(ok), 1, output)
-        self.assertIn("0 on all 19 failure counters: 18 backed by work that moved (Decoded OK "
+        self.assertIn("0 on all 31 failure counters: 30 backed by work that moved (Decoded OK "
                       "90, Struct blobs decoded 5, Array decode elements 10, Array decode fields "
                       "40, Movement rows 100, RPC param walks 20, Content blocks 50, RPCs 30, "
-                      "Actor opens 6, Bunches 70), 1 with no work counter (CNC brute force "
-                      "unwalked)", ok[0])
+                      "Actor opens 6, Bunches 70, Partial bunches accepted fragments 8), 1 with "
+                      "no work counter (CNC brute force unwalked)", ok[0])
         for line in ("Content failures: 0 malformed / 0 transform / 0 field / 0 RPC loss / "
                      "3 unresolved RPC raw", "Failed reopens: 0",
-                     "Unopened channel: 0 bunches / 0 bits", "RPC suffix bits: 9",
+                     "Unopened channel: 0 bunches / 0 bits", "Malformed pkts: 0",
+                     "Resource limits: 0 channel / 0 partial reassembly", "RPC suffix bits: 9",
+                     "Checkpoint framing fails: 0",
                      "Checkpoint suffix:0 RPC bits"):
             with self.subTest(line=line):
                 self.assertRegex(output, rf"(?m)^  {re.escape(line)}$")
-        self.assertIn("8 backed by work that moved (Checkpoint Overlay decoded 500, "
+        self.assertIn("27 backed by work that moved (Checkpoint Overlay decoded 500, "
                       "Checkpoint blobs decoded 8, Checkpoint array elements 30, Checkpoint "
-                      "array fields 90), 4 with no work counter (Checkpoint fails movement, "
-                      "Checkpoint fails truncated RPC, Checkpoint movement components errors, "
+                      "array fields 90, Checkpoint net blocks 22,247, Checkpoint net RPCs 170, "
+                      "Checkpoint life opens 3,014, Checkpoint net bunches 3,691, Checkpoint partial "
+                      "accepted fragments 970), 5 with no work counter (Checkpoint fails movement, "
+                      "Checkpoint fails truncated RPC, Checkpoint suffix RPC bits, Checkpoint movement components errors, "
                       "Checkpoint CNC brute force unwalked)",
                       ok[0])
 
@@ -546,6 +601,8 @@ class MainWiringTests(TempDirTestCase):
                 ("decodeerr.vrf", (), "decodeerr.vrf: Decode errors=10"),
                 ("cpleaf.vrf", ("--checkpoints",),
                  "cpleaf.vrf: Checkpoint leaf typed decode errors=4"),
+                ("cploss.vrf", ("--checkpoints",), "cploss.vrf: Checkpoint loss transform=5"),
+                ("cpsuffix.vrf", ("--checkpoints",), "cpsuffix.vrf: Checkpoint suffix RPC bits=6"),
                 ("unopened.vrf", (),
                  "unopened.vrf: Unopened channel bunches=2, Unopened channel bits=96")):
             with self.subTest(name):

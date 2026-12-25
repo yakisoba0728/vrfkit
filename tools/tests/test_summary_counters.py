@@ -72,7 +72,8 @@ def printed_lines() -> list[tuple[str, list[str], bool]]:
 
 
 def rust_name(expr: str) -> str:
-    expr = re.sub(r"^&?(totals|net_stats|cp)\.", "", expr)
+    expr = re.sub(r"^report::count_or_unknown\((.*)\(\)\)$", r"\1", expr)
+    expr = re.sub(r"^&?(totals|net_stats|stats|cp)\.", "", expr)
     expr = re.sub(r"^(sink|net)\.", "", expr).replace("skips.", "frame_")
     return expr.replace(".", "_")
 

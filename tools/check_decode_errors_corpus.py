@@ -54,15 +54,11 @@ FAILURES = (
     "array_implicit_terminations", "array_leaf_decode_errors", "truncated_rpcs",
     "cnc_bruteforce_payloads_unwalked", "movement_component_errors",
 )
-CHECKPOINT_FAILURES = tuple("cp_" + key for key in FAILURES)
-#: Main-pass network loss, zero on every replay: verify_build_corpus.py's
-#: NET_ZERO terms the summary prints, and its `rpc_loss` (the test pins both).
-#: The checkpoint pass prints these on its own `Checkpoint loss:` line.
-NET_FAILURES = (
-    "malformed_content_blocks", "transform_failures", "field_stream_failures",
-    "rpc_payloads_lost", "failed_reopens_while_open", "bunches_on_unopened_channel",
-    "unopened_channel_bits",
-)
+#: Network loss, zero on every replay: verify_build_corpus.py's NET_ZERO and
+#: its `rpc_loss`. Both passes gate on all of it.
+NET_FAILURES = (*sc.NET_ZERO, "rpc_payloads_lost")
+CHECKPOINT_FAILURES = tuple("cp_" + key for key in FAILURES + sc.CHECKPOINT_SINK_ZERO)
+CHECKPOINT_NET_FAILURES = tuple("cp_" + key for key in NET_FAILURES)
 
 #: `(work counter, the FAILURES it backs)`: corpus totals that cannot stay at
 #: zero, or every gate they back reads 0 vacuously. The array walker, leaf
@@ -88,15 +84,20 @@ MUST_MOVE = (
 #: loss counter beside it reads 0.
 NET_MUST_MOVE = (
     ("content_blocks", ("malformed_content_blocks", "transform_failures",
-                        "field_stream_failures")),
+                        "field_stream_failures", "content_block_framing_failures")),
     ("rpcs", ("rpc_payloads_lost",)),
-    ("actor_opens", ("failed_reopens_while_open",)),
-    ("bunches", ("bunches_on_unopened_channel", "unopened_channel_bits")),
+    ("actor_opens", ("failed_reopens_while_open", "channel_reopens_while_open",
+                     "actor_opens_missing_spawn")),
+    ("bunches", ("bunches_on_unopened_channel", "unopened_channel_bits", "malformed_packets",
+                 "bunch_header_failures", "channel_state_limit_failures", "package_map_exports",
+                 "rep_layout_export_bunches")),
+    ("partial_fragments", ("partial_errors", "unfinished_partials", "unfinished_partial_bits",
+                           "partial_resource_limit_failures")),
 )
-#: The checkpoint pass: the same minus movement (at least 2,054 decoded
-#: fields, 16 blobs, 30 array elements and 255 array fields per replay).
+#: The checkpoint pass: the same minus movement and parameter walks (at least
+#: 2,054 decoded fields, 16 blobs, 30 array elements and 255 array fields per replay).
 CHECKPOINT_MUST_MOVE = tuple(("cp_" + work, tuple("cp_" + g for g in gates))
-                             for work, gates in MUST_MOVE[:4])
+                             for work, gates in MUST_MOVE[:4] + NET_MUST_MOVE)
 
 #: `(failure counter, why no work counter backs it)`.
 UNBACKED = (
@@ -109,12 +110,14 @@ UNBACKED = (
 CHECKPOINT_UNBACKED = (
     ("cp_movement_rpc_errors", "no checkpoint RPC reaches the movement decoder"),
     ("cp_truncated_rpcs", "no checkpoint RPC reaches the parameter walk"),
+    ("cp_rpc_suffix_bits_dropped", "no checkpoint RPC reaches the parameter walk"),
     ("cp_movement_component_errors", "no checkpoint RPC reaches the movement decoder"),
     ("cp_cnc_bruteforce_payloads_unwalked",
      "no checkpoint RPC reaches the fc=34 brute-force walk (attempted is 0)"),
 )
 PASSES = {False: (FAILURES + NET_FAILURES, MUST_MOVE + NET_MUST_MOVE, UNBACKED),
-          True: (CHECKPOINT_FAILURES, CHECKPOINT_MUST_MOVE, CHECKPOINT_UNBACKED)}
+          True: (CHECKPOINT_FAILURES + CHECKPOINT_NET_FAILURES, CHECKPOINT_MUST_MOVE,
+                 CHECKPOINT_UNBACKED)}
 
 
 def read_counters(
@@ -297,7 +300,7 @@ def _report(unreadable: list, failing: list, totals: dict, count: int, passes: t
     ok_msg = (f"\nOK: {count} replays reported 0 on all {len(PASSES[False][0])} "
               f"failure counters: {backing_summary(*PASSES[False][1:], totals)}")
     if checkpoints:
-        ok_msg += (f"; checkpoints 0 on all {len(CHECKPOINT_FAILURES)} failure "
+        ok_msg += (f"; checkpoints 0 on all {len(PASSES[True][0])} failure "
                    f"counters: "
                    f"{backing_summary(CHECKPOINT_MUST_MOVE, CHECKPOINT_UNBACKED, totals)}")
     print(ok_msg)
