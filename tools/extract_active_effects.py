@@ -30,7 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, output_entry, path_exists, refuse_input_path,
-                       require_regular_output, staged_pair)
+                       require_regular_output, run_file_cli, staged_pair)
 from wire_bits import iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
@@ -380,4 +380,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_file_cli(main))

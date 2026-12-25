@@ -39,7 +39,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
-                       refuse_input_path)
+                       refuse_input_path, run_file_cli)
 from player_identity import EARLIER_PROVENANCE, player_bodies
 from wire_bits import column_values, iter_selected, text_mask
 
@@ -406,4 +406,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_file_cli(main))

@@ -442,6 +442,33 @@ class AtomicOutputTests(TempDirTestCase):
             ),
         )
 
+    def test_parquet_scripts_report_write_failures_without_a_traceback(self):
+        root = self.tmp()
+        (root / "manifest.json").write_bytes(b"{}")
+        actors = (*extract_spike_carrier.ACTOR_COLUMNS, "spawn_x", "spawn_y", "spawn_z")
+        fields = (*extract_spike_carrier.FIELD_COLUMNS, "value_str")
+        for name, columns in (("fields", fields), ("actors", actors)):
+            pq.write_table(pa.table({k: [] for k in columns}), root / f"{name}.parquet")
+
+        def script():
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            return exit_status.exception.code
+
+        out, tracks = root / "out.parquet", root / "tracks.parquet"
+        for module, extra in ((extract_spike_carrier, ()), (extract_active_effects, ()),
+                              (extract_active_effects, ("--tracks", tracks))):
+            with self.subTest(script=module.__name__, extra=extra):
+                out.write_bytes(b"previous")
+                with mock.patch.object(pq, "write_table", side_effect=OSError("disk full")) as write:
+                    code, stdout, stderr = run_cli(script, "--export", root, "--out", out,
+                                                   *extra, prog=module.__file__)
+                write.assert_called_once()
+                self.assertEqual((code, stdout, stderr), (1, "", "FAILED: disk full\n"))
+                self.assertEqual(out.read_bytes(), b"previous")
+                self.assertFalse(tracks.exists())
+                self.assertFalse(list(root.glob(".vrfkit-*")))
+
     def test_script_entrypoints_report_replacement_failure(self):
         root = self.tmp()
         baseline = root / "baseline.json"

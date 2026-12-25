@@ -190,6 +190,15 @@ def best_effort_stderr(message):
         console(message, file=sys.stderr)
 
 
+def run_file_cli(main, *, error_code=1) -> int:
+    """Report filesystem errors at the script boundary. Library calls still raise."""
+    try:
+        return main()
+    except OSError as exc:
+        best_effort_stderr(f"FAILED: {exc}")
+        return error_code
+
+
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
                  spool_arrays=False, **dumps) -> int:
     """The --export/--out command of a JSON extractor: write `extract(export)`

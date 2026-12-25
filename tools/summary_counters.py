@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
-from atomic_io import atomic_write_text, console, strict_json_loads
+from atomic_io import atomic_write_text, console, run_file_cli, strict_json_loads
 
 DEFAULT_EXE = (Path(__file__).resolve().parents[1] / "target" / "release"
                / ("vrfkit.exe" if os.name == "nt" else "vrfkit"))
@@ -578,12 +578,7 @@ def no_exe(exe: Path) -> bool:
 
 
 def run_baseline_cli(main) -> int:
-    """Handle filesystem failures at the script boundary. Library calls still raise."""
-    try:
-        return main()
-    except OSError as exc:
-        console(f"FAILED: {exc}", file=sys.stderr)
-        return 2
+    return run_file_cli(main, error_code=2)
 
 
 def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
