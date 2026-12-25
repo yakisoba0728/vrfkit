@@ -27,7 +27,8 @@ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import check_metrics_baseline as cmb
-from atomic_io import atomic_write_text, console, remove_tree, require_descendant, strict_json_loads
+from atomic_io import (atomic_write_text, console, is_dir, path_exists, remove_tree,
+                       require_descendant, strict_json_loads)
 
 REPO = Path(__file__).resolve().parent.parent
 EXPORTS = cmb.valplay_path("pipeline", "exports")
@@ -45,16 +46,16 @@ def discover():
     if EXPORTS is None or VRF_DIR is None:
         console(cmb.VALPLAY_HINT, file=sys.stderr)
         return []
-    if not EXPORTS.is_dir():
+    if not is_dir(EXPORTS):
         console(f"{cmb.VALPLAY_HINT}; exports dir not found at {EXPORTS}", file=sys.stderr)
         return []
-    if not VRF_DIR.is_dir():
+    if not is_dir(VRF_DIR):
         console(f"{cmb.VALPLAY_HINT}; corpus dir not found at {VRF_DIR}", file=sys.stderr)
         return []
-    have_vrf = {p.stem for p in VRF_DIR.glob("*.vrf")}
+    have_vrf = {p.stem for p in VRF_DIR.iterdir() if p.match("*.vrf")}
     out = []
     for d in sorted(EXPORTS.iterdir()):
-        if d.is_dir() and (d / "metrics.json").exists() and d.name in have_vrf:
+        if is_dir(d) and path_exists(d / "metrics.json") and d.name in have_vrf:
             out.append(d.name)
     return out
 
@@ -154,7 +155,12 @@ def main() -> int:
 
     # Resolve duplicate selections before --limit and before any workers start.
     unique = {}
-    for replay_id in args.only or discover():
+    try:
+        selected = args.only or discover()
+    except OSError as exc:
+        console(f"FAILED: cannot discover replay inputs: {exc}", file=sys.stderr)
+        return 2
+    for replay_id in selected:
         unique.setdefault(os.path.normcase(replay_id), replay_id)
     ids = list(unique.values())
     if args.limit is not None:

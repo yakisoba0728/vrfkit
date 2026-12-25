@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import DEEP_JSON, TempDirTestCase, run_cli
+from support import DEEP_JSON, TempDirTestCase, denied_listing, denied_stat, link_denied, run_cli
 import validate_metrics_corpus as guard
 
 OK = {"id": "a", "stage": "ok", "elapsed_s": 1.0, "sections": {"combat": "EXACT"}}
@@ -252,6 +252,40 @@ class MainWiringTests(TempDirTestCase):
         with mock.patch.object(guard, "process", side_effect=RuntimeError("unexpected")), \
                 self.assertRaisesRegex(RuntimeError, "unexpected"):
             self.run_main(only=("a",))
+
+    def test_missing_and_dangling_metrics_references_are_still_skipped(self):
+        for name in ("missing", "dangling"):
+            export = guard.EXPORTS / name
+            export.mkdir()
+            (guard.VRF_DIR / f"{name}.vrf").write_bytes(b"replay")
+        try:
+            (guard.EXPORTS / "dangling" / "metrics.json").symlink_to(self.root / "absent")
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        self.assertEqual(guard.discover(), ["a"])
+
+    def test_discovery_denial_fails_cleanly_before_workers_or_summary(self):
+        (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
+        blocked = guard.EXPORTS / "b"
+        blocked.mkdir()
+        (blocked / "metrics.json").write_text("{}", encoding="utf-8")
+        summary = self.root / "out" / "xval_summary.json"
+        summary.parent.mkdir()
+        original = b'{"previous": true}'
+        for target in (blocked, blocked / "metrics.json", guard.EXPORTS, guard.VRF_DIR):
+            deny = denied_listing if target in (guard.EXPORTS, guard.VRF_DIR) else denied_stat
+            with self.subTest(target=target.name), deny(target):
+                summary.write_bytes(original)
+                self.run_calls.clear()
+                code, output, _ = run_cli(guard.main, "--jobs", "1",
+                                          prog="validate_metrics_corpus.py", merged=True)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED", output)
+                self.assertNotIn("Traceback", output)
+                self.assertNotIn("replays compared", output)
+                self.assertEqual(summary.read_bytes(), original)
+                self.assertEqual(self.run_calls, [])
 
     def test_overflowing_reference_does_not_abort_other_replays(self):
         (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
