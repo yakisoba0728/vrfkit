@@ -49,9 +49,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 import overlay_mirror
-from atomic_io import atomic_write_text, console, export_inputs, refuse_input_path, strict_json_loads
+from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, refuse_input_path,
+                       strict_json_loads)
 import export_scan
-from export_scan import is_generated_sibling
 
 REPO = Path(__file__).resolve().parents[1]
 DECODE_SRC = REPO / "crates" / "vrf-decode" / "src"
@@ -374,16 +374,10 @@ def export_dirs(corpus: Path | None, exports) -> tuple[list[Path], list[Path]]:
     backup siblings an interrupted export leaves are skipped and listed.
     """
     found = [Path(e) for e in exports or []]
-    skipped = []
-    if corpus is not None:
-        for child in sorted(corpus.iterdir()):
-            if not child.is_dir():
-                continue
-            if is_generated_sibling(child.name):
-                skipped.append(child)
-            elif (child / "manifest.json").is_file():
-                found.append(child)
-    return found, skipped
+    if corpus is None:
+        return found, []
+    children, skipped = export_scan.child_exports(corpus, "manifest.json")
+    return found + children, skipped
 
 
 def load_declarations(dirs) -> tuple[dict, collections.Counter]:
@@ -405,9 +399,10 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
         for group, name, handle, checksum in main_declared:
             add(build, group, name, handle, checksum)
         groups_pq, fields_pq = d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet"
-        if groups_pq.is_file() != fields_pq.is_file():
+        has_groups = is_file(groups_pq)
+        if has_groups != is_file(fields_pq):
             raise TableError(f"{d}: incomplete checkpoint declaration table pair")
-        if groups_pq.is_file() and fields_pq.is_file():
+        if has_groups:
             counts["exports with checkpoint declarations"] += 1
             declared, orphans, unique = checkpoint_declarations(groups_pq, fields_pq)
             counts["checkpoint declarations"] += declared
@@ -1341,29 +1336,21 @@ def main(argv=None) -> int:
                     help="fail for orphan checkpoint fields or no testable identities")
     args = ap.parse_args(argv)
 
-    if args.corpus is not None and not args.corpus.is_dir():
-        console(f"FAILED: --corpus {args.corpus} is not a directory", file=sys.stderr)
-        return 2
-    dirs, skipped = export_dirs(args.corpus, args.export)
-    if args.json:
-        try:
+    try:
+        if args.corpus is not None and not is_dir(args.corpus):
+            raise ValueError(f"--corpus {args.corpus} is not a directory")
+        dirs, skipped = export_dirs(args.corpus, args.export)
+        if args.json:
             refuse_input_path(args.json, [args.expected, Path(__file__), *(
                 p for d in dirs for p in export_inputs(d))])
-        except (ValueError, OSError) as exc:
-            console(f"FAILED: {exc}", file=sys.stderr)
-            return 2
-    if not dirs:
-        print("FAILED: no export to read (give --export or --corpus)", file=sys.stderr)
-        return 2
-    missing = [d for d in dirs if not (d / "manifest.json").is_file()]
-    if missing:
-        console(f"FAILED: no manifest.json in {missing[0]}", file=sys.stderr)
-        return 2
-
-    try:
+        if not dirs:
+            raise ValueError("no export to read (give --export or --corpus)")
+        for directory in dirs:
+            if not is_file(directory / "manifest.json"):
+                raise ValueError(f"no manifest.json in {directory}")
         resolver = Resolver.from_repo()
         variants = parse_field_type_variants(DECODE_RS.read_text(encoding="utf-8"))
-    except TableError as exc:
+    except (OSError, ValueError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     unknown = sorted(set(variants) - set(CPP_TYPES) - set(UNTYPED_VARIANTS))
@@ -1388,7 +1375,7 @@ def main(argv=None) -> int:
 
     try:
         ids, declared_counts = load_declarations(dirs)
-    except TableError as exc:
+    except (OSError, TableError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     checker = Checker(seeds, object_spellings(class_candidates({i.group for i in ids.values()})))

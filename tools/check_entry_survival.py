@@ -86,7 +86,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import overlay_mirror as mirror
-from atomic_io import atomic_write_text, export_inputs, load_manifest, refuse_input_path
+from atomic_io import atomic_write_text, export_inputs, is_dir, is_file, load_manifest, refuse_input_path
 from check_component_remaps import remap_entries, table_source, unparsed_entries
 from export_scan import (child_exports, declaration_groups, join_checkpoint_declarations,
                          read_checkpoint_declarations)
@@ -432,13 +432,13 @@ def discover(roots: list[Path], exports: list[Path], stats: LoadStats) -> list[P
     directory named explicitly is always read."""
     found: list[Path] = []
     for root in roots:
-        if not root.is_dir():
+        if not is_dir(root):
             raise InputError(f"--root {root} is not a directory")
         children, skipped = child_exports(root, "manifest.json")
         found += children
         stats.skipped += skipped
     for export in exports:
-        if not (export / "manifest.json").is_file():
+        if not is_file(export / "manifest.json"):
             raise InputError(f"--export {export} holds no manifest.json")
         found.append(export)
     # Repeating --root or naming an export twice must not inflate the sample.
@@ -486,9 +486,10 @@ def load_export(directory: Path, stats: LoadStats, manifest=None,
 
     group_file = directory / "checkpoint_export_groups.parquet"
     field_file = directory / "checkpoint_export_fields.parquet"
-    if group_file.is_file() != field_file.is_file():
+    has_groups = is_file(group_file)
+    if has_groups != is_file(field_file):
         raise InputError(f"{directory}: only one of the two checkpoint declaration tables")
-    if group_file.is_file():
+    if has_groups:
         import pyarrow as pa
         import pyarrow.compute as pc
 

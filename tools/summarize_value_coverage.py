@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import console, load_manifest
+from atomic_io import console, is_file, load_manifest, path_exists
 from export_scan import discover_exports, skipped_report
 from wire_bits import VALUE_COLUMNS, value_masks
 
@@ -47,12 +47,12 @@ def count_table(path: Path) -> dict[str, int]:
 
 
 def count_export(directory: Path) -> dict[str, dict[str, int]]:
-    if not (directory / "manifest.json").is_file():
+    if not is_file(directory / "manifest.json"):
         raise ValueError(f"{directory}: no manifest.json -- not a finished export")
     load_manifest(directory)
     result = {"fields": count_table(directory / "fields.parquet")}
     checkpoint = directory / "checkpoint_fields.parquet"
-    if checkpoint.exists():
+    if path_exists(checkpoint):
         result["checkpoint_fields"] = count_table(checkpoint)
     return result
 

@@ -8,7 +8,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_stat, run_cli
 import summarize_value_coverage as coverage
 
 
@@ -42,6 +42,15 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.assertEqual((main["rows"], main["typed_rows"], main["multi_value_rows"]), (10, 8, 2))
         self.assertEqual(main["typed_fraction"], 0.8)
         self.assertEqual((cp["exports_with_table"], cp["rows"], cp["typed_rows"]), (1, 5, 4))
+
+    def test_inaccessible_checkpoint_excludes_the_whole_export(self):
+        self.write(self.root)
+        self.write(self.root, "checkpoint_fields.parquet")
+        with denied_stat(self.root / "checkpoint_fields.parquet"):
+            report = coverage.summarize([self.root], 1)
+        self.assertFalse(report["complete"])
+        self.assertIn("Permission denied", report["errors"][0]["error"])
+        self.assertEqual(report["tables"]["fields"]["rows"], 0)
 
     def test_export_leftovers_beside_an_export_are_not_counted(self):
         """`vrfkit export` siblings are not exports, and the report says so."""

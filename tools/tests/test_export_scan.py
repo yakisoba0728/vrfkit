@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from support import REPO, TempDirTestCase
+from support import REPO, TempDirTestCase, denied_stat, run_cli
 import check_checksum_types as cct
 import check_entry_survival as guard
 import export_scan
@@ -42,6 +42,21 @@ class RustContractTests(unittest.TestCase):
 
 
 class GeneratedSiblingTests(TempDirTestCase):
+    def test_denied_child_or_marker_never_reduces_the_scan_to_its_readable_peer(self):
+        root = self.tmp()
+        for name in ("good", "blocked"):
+            write_export(root / name, "13.01", {})
+        blocked = root / "blocked"
+        for path in (blocked, blocked / "manifest.json"):
+            with self.subTest(path=path), denied_stat(path):
+                with self.subTest("discovery"), self.assertRaises(PermissionError):
+                    export_scan.discover_exports([root], include_manifest=True)
+                with self.subTest("survival"), self.assertRaises(PermissionError):
+                    guard.discover([root], [], guard.LoadStats())
+                code, _, error = run_cli(cct.main, "--corpus", root)
+                self.assertEqual(code, 2)
+                self.assertIn("Permission denied", error)
+
     def test_every_name_rust_can_write_is_recognised(self):
         for name in (
             ".pub2.vrfkit-staging-55396-0",                     # the measured leftover
@@ -135,6 +150,18 @@ class CheckpointCallerJoinTests(TempDirTestCase):
         d = self.tmp() / "e"
         write_export(d, "13.01", {}, checkpoint=(groups, fields))
         return d
+
+    def test_two_denied_checkpoint_tables_are_not_an_absent_pair(self):
+        d = self.checkpoint_export([], [])
+        with denied_stat(d / "checkpoint_export_groups.parquet"), denied_stat(
+                d / "checkpoint_export_fields.parquet"):
+            with self.subTest("survival"), self.assertRaises(PermissionError):
+                guard.load_export(d, guard.LoadStats())
+            with self.subTest("declarations"), self.assertRaises(PermissionError):
+                cct.load_declarations([d])
+            code, _, error = run_cli(cct.main, "--export", d)
+            self.assertEqual(code, 2)
+            self.assertIn("Permission denied", error)
 
     def test_path_index_is_a_survival_witness_but_not_a_checksum_join_key(self):
         high = (1 << 32) - 1

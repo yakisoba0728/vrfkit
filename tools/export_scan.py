@@ -22,6 +22,8 @@ from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
+from atomic_io import is_dir, is_file
+
 #: `publish.rs`'s infix, and its kinds in the order of STAGING and PREVIOUS.
 GENERATED_INFIX = ".vrfkit-"
 GENERATED_KINDS = ("staging", "previous")
@@ -43,7 +45,7 @@ def is_generated_sibling(name: str) -> bool:
 
 
 def _candidate(path: Path, marker: str, include_manifest: bool) -> bool:
-    return (path / marker).is_file() or (include_manifest and (path / "manifest.json").is_file())
+    return is_file(path / marker) or (include_manifest and is_file(path / "manifest.json"))
 
 
 def child_exports(parent: Path, marker: str = "fields.parquet", *,
@@ -55,7 +57,7 @@ def child_exports(parent: Path, marker: str = "fields.parquet", *,
     candidates: list[Path] = []
     skipped: list[Path] = []
     for child in sorted(parent.iterdir()):
-        if not child.is_dir():
+        if not is_dir(child):
             continue
         if is_generated_sibling(child.name):
             skipped.append(child)
@@ -78,7 +80,7 @@ def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, 
     """
     exports: set[Path] = set()
     for root in inputs:
-        if not root.is_dir():
+        if not is_dir(root):
             raise error(f"not an export directory or parent: {root}")
         if _candidate(root, "fields.parquet", include_manifest):
             exports.add(root.resolve())
