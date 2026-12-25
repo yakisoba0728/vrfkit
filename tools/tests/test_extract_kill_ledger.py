@@ -166,6 +166,16 @@ class PayloadTests(unittest.TestCase):
         self.assertIsNone(validate_death_payload(self.event()))
         self.assertIsNone(validate_death_payload(self.event(True)))
 
+    def test_size_and_time_are_exact_export_integers(self):
+        row = self.event()
+        # A matching float clock can still fall outside the event's u32 range.
+        seconds = float(1 << 23)
+        raw = row['raw_payload'][:-4] + struct.pack('<f', seconds)
+        for change, issue in [({'payload_size': float(row['payload_size'])}, 'payload_size'),
+                              (dict(raw_payload=raw, payload_seconds=seconds, time1=int(seconds * 1000)), 'payload_time')]:
+            with self.subTest(issue=issue):
+                self.assertEqual(validate_death_payload(row | change), issue)
+
     def test_malformed_or_inconsistent_payload_is_visible(self):
         for key,value in [('word0',101),('word1',None),('payload_tag',9),('payload_seconds',0.6),
                           ('payload_seconds',0.5+1e-10),('payload_seconds',True),

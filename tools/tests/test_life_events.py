@@ -68,6 +68,7 @@ class RecordTests(unittest.TestCase):
     def test_malformed_and_contradictory_candidates_are_rejected(self):
         good = round_start(1000, 0)
         cases = [
+            (dict(death(1200, 80, 300), time1=10**400), "payload_time"),
             (dict(death(1200, 80, 300), payload_tag=9), "payload_tag"),
             (dict(switch(1100), payload_name="Other"), "payload_name"),
             (dict(death(1200, 80, 300), group="other"), "event_group"),
@@ -81,6 +82,7 @@ class RecordTests(unittest.TestCase):
                 self.assertEqual(len(events.records), 2)
                 self.assertEqual(events.records[1]["status"], status)
         for bad in (dict(good, payload_tag=3), dict(good, word0=1), dict(good, time1=1100),
+                    dict(good, time1=10**400),
                     dict(switch(1000), payload_name=ROUND), dict(switch(2000), payload_name=ROUND)):
             with self.subTest(bad=bad.get("group")):
                 with self.assertRaises(WireError):

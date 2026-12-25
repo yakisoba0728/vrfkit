@@ -129,7 +129,8 @@ def validate_event_payload(row, word_count, expected_tag, expected_name):
     if raw is not None and not isinstance(raw, (bytes, bytearray)):
         raise InputError('expected a binary event payload')
     string_offset = 8 + 4*word_count
-    if raw is None or len(raw) != row['payload_size'] or len(raw) < string_offset+4:
+    if (raw is None or type(row['payload_size']) is not int
+            or len(raw) != row['payload_size'] or len(raw) < string_offset+4):
         return 'payload_size'
     tag = struct.unpack_from('<I', raw)[0]
     length = struct.unpack_from('<i', raw, string_offset-4)[0]
@@ -161,7 +162,8 @@ def validate_event_payload(row, word_count, expected_tag, expected_name):
     if (type(row['payload_seconds']) is not float
         or struct.pack('<d', row['payload_seconds']) != struct.pack('<d', float(seconds))):
         return 'payload_seconds_column'
-    if type(row['time1']) is not int or row['time1'] < 0 or abs(seconds*1000-row['time1']) > 1.001:
+    time_ms = row['time1']
+    if type(time_ms) is not int or not 0 <= time_ms <= 0xFFFFFFFF or abs(seconds*1000-time_ms) > 1.001:
         return 'payload_time'
     return None
 
