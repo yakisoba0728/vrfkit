@@ -203,8 +203,7 @@ impl TransformVersion {
             &mut out[..Self::output_byte_count(bit_count)],
             bit_count,
             seed,
-        )?;
-        Ok(())
+        )
     }
 }
 
