@@ -380,7 +380,12 @@ mod tests {
             });
             let exact = vec![vec![1; 5], Vec::new(), Vec::new(), Vec::new()];
             let small = vec![vec![1], vec![2], vec![3], vec![4]];
-            for mut rows in [small.clone(), small, exact].into_iter().chain(packets) {
+            // A second aligned batch fits even with four bytes pending.
+            let empty = vec![Vec::new(); 4];
+            for mut rows in [small.clone(), empty, small, exact]
+                .into_iter()
+                .chain(packets)
+            {
                 if buffers {
                     writer.push_buffer(&mut rows).unwrap();
                     assert!(rows.is_empty());
