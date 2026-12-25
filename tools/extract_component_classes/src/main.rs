@@ -443,7 +443,9 @@ fn write_output(out: Option<&Path>, text: &str) -> Result<(), String> {
 fn run_failed(counts: &Counts) -> bool {
     counts.containers_failed > 0
         || counts.packages_failed > 0
+        || counts.package_files_not_package_chunks > 0
         || counts.package_id_mismatches > 0
+        || counts.file_stem_mismatches > 0
         || counts.script_hash_mismatches > 0
         || counts.script_paths_resolved != counts.script_objects
         || counts.script_objects == 0
@@ -826,8 +828,35 @@ mod tests {
         ]
     }
 
+    /// A directory index with one root file per name, for TOC entries 0, 1, ...
+    fn listing(files: &[&str]) -> Vec<u8> {
+        const NONE: u32 = u32::MAX;
+        let entries: Vec<_> = (0..files.len() as u32)
+            .map(|i| {
+                (
+                    i,
+                    if i + 1 == files.len() as u32 {
+                        NONE
+                    } else {
+                        i + 1
+                    },
+                    i,
+                )
+            })
+            .collect();
+        crate::dirindex::tests::build_index("../", &[(NONE, NONE, NONE, 0)], &entries, files)
+    }
+
     /// A container holding the one package `/Game/P`, with one component.
     fn package(utoc: &'static str, ucas: &'static str) -> [(&'static str, Vec<u8>); 2] {
+        package_listed(utoc, ucas, Vec::new())
+    }
+
+    fn package_listed(
+        utoc: &'static str,
+        ucas: &'static str,
+        directory_index: Vec<u8>,
+    ) -> [(&'static str, Vec<u8>); 2] {
         use crate::toc::tests::{build_toc, one_chunk_toc};
         use crate::zen::tests::{PackageSpec, build_package};
         let pkg = build_package(&PackageSpec {
@@ -837,6 +866,7 @@ mod tests {
         });
         let (l, n) = (pkg.len() as u64, pkg.len() as u32);
         let mut spec = one_chunk_toc(1, (0, l), 0x10000, vec![], &[(0, n, n, 0)]);
+        spec.directory_index = directory_index;
         spec.chunks[0].0.id = crate::cityhash::hash_package_name("/Game/P");
         [(utoc, build_toc(&spec)), (ucas, pkg)]
     }
@@ -935,6 +965,26 @@ mod tests {
         let json = json.unwrap();
         assert!(json.contains("\"script_objects\": 0,"), "{json}");
         assert!(json.contains("\"packages_read\": 1,"), "{json}");
+    }
+
+    /// A package file whose chunk is no package was not read, and a package
+    /// under another file's name fails the name self-check: neither is an OK.
+    #[test]
+    fn a_misnamed_or_missing_package_is_not_a_pass() {
+        let run = |test: &str, name: &str, stray: &str| {
+            let mut files = package_listed("a.utoc", "a.ucas", listing(&[name])).to_vec();
+            files.extend(other(listing(&[stray])));
+            let (code, json) = run_synthetic(test, &script_a(), &files);
+            (code, json.unwrap())
+        };
+        assert_eq!(run("listed", "P.uasset", "x.ubulk").0, Ok(0));
+        let (code, json) = run("misnamed", "Q.uasset", "x.ubulk");
+        assert!(json.contains("\"file_stem_mismatches\": 1,"), "{json}");
+        assert_eq!(code, Ok(1));
+        let (code, json) = run("missing", "P.uasset", "B.uasset");
+        let missing = "\"package_files_not_package_chunks\": 1,";
+        assert!(json.contains(missing), "{json}");
+        assert_eq!(code, Ok(1));
     }
 
     #[test]
