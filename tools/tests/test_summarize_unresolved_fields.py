@@ -175,6 +175,35 @@ class RawPriorityTests(TempDirTestCase):
         self.assertEqual((unnamed["compatible_checksum"], unnamed["physical_untyped_rows"], unnamed["declared_bit_sum"]), (None, 2, 6))
         self.assertEqual(report["tables"]["checkpoint_fields"]["untyped_rows"], 1)
 
+    def test_transient_checkpoint_exists_false_still_scans_the_snapshot(self):
+        root = self.tmp() / "one"
+        self.write_export(root, [field("/A", "typed", 7, 8, b"\x01", value_i64=0)],
+                          checkpoint=[field("/A", "raw", 7, 4, b"\x03")])
+        checkpoint = root / "checkpoint_fields.parquet"
+        exists = Path.exists
+
+        def transient(path):
+            return False if path == checkpoint else exists(path)
+
+        with mock.patch.object(Path, "exists", transient):
+            report, catalog = priority.summarize([root])
+
+        self.assertTrue(report["complete"], report["errors"])
+        self.assertEqual(report["tables"]["checkpoint_fields"]["untyped_rows"], 1)
+        detail = report["provenance"][0]["tables"]["checkpoint_fields"]
+        self.assertTrue(detail["present"])
+        self.assertEqual(detail["parquet_size_bytes"], checkpoint.stat().st_size)
+        self.assertEqual([entry["table"] for entry in catalog], ["checkpoint_fields"])
+
+    def test_missing_checkpoint_remains_optional(self):
+        root = self.tmp() / "one"
+        self.write_export(root, [field("/A", "raw", 9, 8, b"\x01")])
+        report, catalog = priority.summarize([root])
+        self.assertTrue(report["complete"], report["errors"])
+        self.assertEqual(report["provenance"][0]["tables"]["checkpoint_fields"], {"present": False})
+        self.assertEqual(report["tables"]["checkpoint_fields"]["physical_rows"], 0)
+        self.assertEqual([entry["table"] for entry in catalog], ["fields"])
+
     def test_repeated_physical_rows_and_impacted_files_are_separate(self):
         rows = [field("/A", "raw", 9, 8, b"\x01"), field("/A", "raw", 9, 8, b"\x02")]
         parent = self.tmp()

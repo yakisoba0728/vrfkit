@@ -228,14 +228,15 @@ def _catalog(connection: sqlite3.Connection) -> list[dict]:
 
 def _source_state(directory: Path):
     """Detect replacements, additions and ordinary edits during a shard scan."""
-    state = []
+    state = {}
     for name in ("manifest.json", *(f"{table}.parquet" for table in TABLES)):
         try:
             info = (directory / name).stat()
         except FileNotFoundError:
-            state.append(None)
+            state[name] = None
         else:
-            state.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            state[name] = {"size": info.st_size, "device": info.st_dev, "inode": info.st_ino,
+                           "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
     return state
 
 
@@ -250,14 +251,14 @@ def _scan_export(directory: Path, shard: Path) -> tuple[dict | None, dict | None
         record = {"export_id": export_id, "path": export_id, "replay_build": build,
                   "manifest_sha256": manifest_sha, "tables": {}}
         for table in TABLES:
-            path = directory / f"{table}.parquet"
-            if not path.exists():
+            info = before[f"{table}.parquet"]
+            if info is None:
                 if table == "fields":
                     raise InputError(f"{directory}: required fields.parquet is missing")
                 record["tables"][table] = {"present": False}
                 continue
             counts = _scan_table(connection, directory, export_id, build, table)
-            record["tables"][table] = {"present": True, "parquet_size_bytes": path.stat().st_size,
+            record["tables"][table] = {"present": True, "parquet_size_bytes": info["size"],
                                        "physical_rows": counts["physical_rows"], "counts": counts}
         if before != _source_state(directory):
             raise InputError(f"{directory}: export changed during scan")
