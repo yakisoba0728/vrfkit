@@ -145,7 +145,7 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   consoles (#109).
 
 - Checks no longer pass without evidence. `check_decode_errors_corpus.py` gates
-  every network loss counter in the main and checkpoint passes (it read 7 of 18,
+  every network loss counter in the main and checkpoint passes (it read 7 of 19,
   and none with `--checkpoints`), and `benchmark_resources.py` gates the same
   lines. `check_unique_ids.py` fails on a listed player without a verified id,
   `check_paprika_movement.py` on an unexplained anchor and `validate_corpus.py`
@@ -160,9 +160,9 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
   its declared bits and for a missing spawn axis, passes an undecoded shot flag
   through, and counts non-finite event values, repeated effect tags and
   unpublished attack vectors. Events are unchanged on five exports.
-- `export_replays.py` cancels its running export on SIGTERM and SIGHUP, prints the
-  corpus scope and result counts each pass, exits 1 when it finds no replay and
-  survives a passing read error under `--watch`.
+- `export_replays.py` cancels its running export on SIGTERM and SIGHUP and kills it
+  on a second signal, prints the corpus scope and result counts each pass, exits 1
+  when it finds no replay and survives a passing read error under `--watch`.
 - Published files and report directories get ordinary (umask) permissions, not
   0600 and 0700, and a rewrite keeps the target's mode. An output that names an
   input in another letter case is refused.

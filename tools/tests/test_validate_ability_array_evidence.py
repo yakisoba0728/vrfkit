@@ -304,6 +304,17 @@ class MainTests(TempDirTestCase):
                 self.assertEqual(code, 0, out + err)
                 self.assertIn("'ActiveBlinds': 1", out)
 
+    def test_a_blind_member_declared_at_two_handles_is_refused(self):
+        export = blind_export(self.tmp(), 4, 5)
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        fields = manifest["net_field_export_groups"][0]["fields"]
+        source = next(f for f in fields if f["name"] == "SourceID")
+        fields.append({**source, "handle": 12})
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, out, err = run_cli(evidence.main, export)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("declared 2 times", out + err)
+
     def test_no_route_row_in_any_export_is_not_a_pass(self):
         root = self.tmp()
         write_export(root, [], manifest_text())

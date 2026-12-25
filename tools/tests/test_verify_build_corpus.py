@@ -779,7 +779,7 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(list(work.iterdir()), [keep])
         self.assertFalse(self.output.exists())
 
-    def progress_run(self, count, *, fail_at=None, jobs=1):
+    def progress_run(self, count, *, fail_at=None, fail_write=None, jobs=1):
         for number in range(count - 1):  # setUp already wrote a.vrf
             (self.corpus / f"r{number:03d}.vrf").write_bytes(f"sample-{number}".encode())
         calls = []
@@ -788,6 +788,8 @@ class AuditCommandTests(TempDirTestCase):
         def write(path, text):
             if path.name == "progress.json":
                 calls.append(sum(b["replays"] for b in json.loads(text).values()))
+                if len(calls) == fail_write:
+                    raise OSError("disk full")
             real_write(path, text)
 
         def inspect(entry, *args):
@@ -822,6 +824,13 @@ class AuditCommandTests(TempDirTestCase):
         code, writes, final = self.progress_run(6, fail_at=3)
         self.assertIsNone(code)
         self.assertEqual((writes, final), ([1, 3], 3))
+
+    def test_a_failed_last_progress_write_is_retried(self):
+        # The 26th replay is both the last one and a throttled rewrite.
+        with redirect_stderr(StringIO()) as errors:
+            code, writes, final = self.progress_run(26, fail_write=2)
+        self.assertEqual((code, writes, final), (0, [1, 26, 26], 26))
+        self.assertEqual(errors.getvalue().count("cannot write progress.json"), 1)
 
     def test_a_progress_write_failure_is_a_warning_and_the_report_is_written(self):
         real_write = audit.atomic_write_text

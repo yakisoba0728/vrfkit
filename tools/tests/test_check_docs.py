@@ -1290,6 +1290,12 @@ class CliInputTests(TempDirTestCase):
         self.assertIn(substring, err)
         self.assertNotIn("Traceback", err)
 
+    def test_a_doc_without_the_route_count_fails_the_run(self):
+        never = guard.re.compile("a^")
+        code, out, err = self.run_fast(ROUTE_COUNT_RE=never)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("DATA.md: states no measured route count", out + err)
+
     def test_missing_or_malformed_required_inputs_exit_2(self):
         root = self.tmp()
 
