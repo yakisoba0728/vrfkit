@@ -9,6 +9,9 @@
 //! tables; a kill between `publish`'s two renames strands the prior output, a
 //! complete export, in its `previous` sibling.
 //!
+//! A `--out` that is a symbolic link is resolved first and published at its
+//! target, so the link survives and both siblings sit on the target's volume.
+//!
 //! The next export to the same destination names each such sibling and
 //! deletes nothing ([`report_leftovers`]). `tools/export_scan.py` recognises
 //! the same names, and `tools/tests/test_export_scan.py` reads
@@ -41,6 +44,8 @@ const PREVIOUS: &str = "previous";
 /// removes only staging; same-parent renames never cross volumes.
 pub(super) struct OutputTransaction {
     destination: PathBuf,
+    /// `--out` was a link, so `destination` is what it resolved to.
+    through_link: bool,
     staging: PathBuf,
     published: bool,
 }
@@ -64,8 +69,9 @@ impl OutputTransaction {
         // `out/.` names `out`, but a rename to the literal spelling fails with
         // the whole export already decoded: rebuild the path from its
         // components, which drops every `.` and any trailing separator.
-        let destination = destination.components().collect::<PathBuf>();
-        let destination = destination.as_path();
+        let spelled = destination.components().collect::<PathBuf>();
+        let resolved = resolve_link(&spelled)?;
+        let destination = resolved.as_deref().unwrap_or(&spelled);
         // Staging and the prior-output backup are siblings named after the
         // last component, so `.`, `..` and a root (no such component) are refused.
         let file_name = destination.file_name().ok_or_else(|| {
@@ -153,9 +159,16 @@ impl OutputTransaction {
         })?;
         Ok(Self {
             destination: destination.to_path_buf(),
+            through_link: resolved.is_some(),
             staging,
             published: false,
         })
+    }
+
+    /// Where publication goes when `--out` was a link: its resolved target,
+    /// which is what an operator-facing path then has to name.
+    pub(super) fn link_target(&self) -> Option<&Path> {
+        self.through_link.then_some(&self.destination)
     }
 
     /// Directory into which every output file must be written and finalised.
@@ -231,6 +244,34 @@ impl OutputTransaction {
         }
         Ok(())
     }
+}
+
+/// The directory a linked `destination` names, or `None` when it is not a
+/// link (or cannot be examined: the checks that follow report that). Renaming
+/// onto the link itself would replace it with a real directory and leave its
+/// target holding the previous export. A link to nothing is refused here,
+/// before anything is decoded.
+fn resolve_link(destination: &Path) -> io::Result<Option<PathBuf>> {
+    if !fs::symlink_metadata(destination).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Ok(None);
+    }
+    fs::canonicalize(destination).map(Some).map_err(|error| {
+        let message = if error.kind() == io::ErrorKind::NotFound {
+            let target = fs::read_link(destination).unwrap_or_default();
+            format!(
+                "export destination {} is a symbolic link to {}, which does not exist; create \
+                 that directory or choose another --out",
+                destination.display(),
+                target.display()
+            )
+        } else {
+            format!(
+                "export destination {} is a symbolic link that could not be resolved: {error}",
+                destination.display()
+            )
+        };
+        io::Error::new(error.kind(), message)
+    })
 }
 
 /// Delete the prior output `publish` moved aside, or say why it was kept.
@@ -636,6 +677,28 @@ mod tests {
             b"complete"
         );
         assert!(staging_entries(root.path()).is_empty());
+    }
+
+    /// Staging beside the link would cross volumes at the final rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_destination_stages_and_publishes_beside_its_target() {
+        let root = TestDir::temp();
+        let disk = root.path().join("disk");
+        fs::create_dir_all(disk.join("target")).unwrap();
+        let link = root.path().join("out");
+        std::os::unix::fs::symlink(disk.join("target"), &link).unwrap();
+
+        let (transaction, _) = begin_capturing(&link);
+        let target = fs::canonicalize(disk.join("target")).unwrap();
+        assert_eq!(transaction.link_target(), Some(target.as_path()));
+        assert_eq!(transaction.path().parent(), target.parent());
+        fs::write(transaction.path().join(MANIFEST), b"new complete").unwrap();
+        transaction.publish().unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(target.join(MANIFEST)).unwrap(), b"new complete");
+        assert!(staging_entries(&disk).is_empty());
     }
 
     #[test]

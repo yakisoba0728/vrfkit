@@ -156,6 +156,8 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
 
     let destination = PathBuf::from(out_dir);
     let output = OutputTransaction::begin(&destination, Path::new(vrf_path))?;
+    // A linked --out is published at its target; name that directory from here on.
+    let destination = output.link_target().map_or(destination, Path::to_path_buf);
     let out_path = output.path();
 
     let create = |name: &str| -> Result<BufWriter<fs::File>, CliError> {
