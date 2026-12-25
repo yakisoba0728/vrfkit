@@ -1109,8 +1109,10 @@ actor identities, related commands and panel state.
 
 The bundle forwards the export's `quality` object and
 `net_field_export_groups` list as JSON values. An absent list or unavailable
-quality is `null`. Malformed declaration groups, duplicate JSON keys and
-non-finite JSON numbers fail conversion. The `adapter` object records
+quality is `null`. A `ReplicatedMovement` string must decode to a JSON
+object. Malformed declaration groups, invalid JSON, duplicate keys and
+non-finite JSON numbers stop conversion before publication.
+The `adapter` object records
 `events_written`, `events_time_ms_regressions`, `field_rows_read`, movement,
 NetGUID and Event row counts checked against the export, and every `losses`
 counter including zeros. A change in `bundle_schema_version` makes valplay
@@ -1136,8 +1138,10 @@ The `losses` counters distinguish several kinds of information loss.
   `fabricated_shot_rotations`. An untyped blob stays in the RPC payload.
 
 Field clocks, channel indices, handles and GUIDs must be unsigned 32-bit
-integers, as must movement clocks and character GUIDs. An object GUID may
-be null. A raw blob requires a bit count and binary data.
+integers, as must movement clocks and character GUIDs. Each NetGUID
+registry row needs an unsigned 32-bit `net_guid`. Its `outer_net_guid`
+and a field's `object_net_guid` may be null. A raw blob requires a bit
+count and binary data.
 `events.parquet` contributes `server_timeline_event` rows with a string
 group, unsigned 32-bit times and only the unsigned 32-bit words defined
 for that group.
@@ -1204,7 +1208,7 @@ python tools/minimap.py --export <export-directory> --maps maps.json
 | Script | Output |
 |---|---|
 | `extract_rounds.py` | `rounds.parquet`, one row per played round: reset, round start, buy phase end (`buy_end_ms`, the `CastTime` epoch), the unnamed post-round phase and side switch from `MulticastSetPhase`, each checked against the named RPC of its frame (a difference exits 1 and writes nothing); `round_number` from `roundStarted`; winner, role, result and attacker team from `RoundResults`; plant/defuse/explode times. **The plant site** is the replicated `TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` value, with the omitted enum defaulting to site A; a `BombDestination` actor name is not a site source (a differing name is counted, never used to name the site or fail the run), and two replicated sources that disagree fail the run. Also `plant_x/y/z`, `planter_guid`, `defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps` (null, not 0, when the replay never replicates the field), `ceremony` (the class `ChosenCeremonyForRound` names) and `ultimates_used`. A surrender pads `RoundResults` with awarded rounds: counted, never rows |
-| `extract_damage_events.py` | `damage_events.parquet` has one row per `MulticastNotifyDamage_{Point,Base}` invocation. It records time, victim actor, class and player subject when known, damager subject from `DamagerPlayerState`, weapon, origin/impact/direction/normal, dealt/taken/falloff, bone, regional damage, killed, wallbang, `kill_credit_player_state`, `damage_type` / `damage_type_name`, `is_zoomed` and `is_focus_mode`. The victim is the row's actor (`Character` can be zero on a utility kill). `weapon_source` identifies the route through `EquippableUsed`'s class, its optional NetGUID path or the ability object named by `DamageCauser`. The `NetTimestamp` and `RespawnNumber` sentinels and GUID 0 become null. A repeated parameter splits an invocation in the same bunch and increments a counter. Invalid field clocks or identifiers, incompatible typed parameters, repeated NetGUIDs in `net_guids.parquet` and failures to pair player killing blows one to one with `characterDeath` all exit 1 without publishing. The NetGUID table may be absent. |
+| `extract_damage_events.py` | `damage_events.parquet` has one row per `MulticastNotifyDamage_{Point,Base}` invocation. It records time, victim actor, class and player subject when known, damager subject from `DamagerPlayerState`, weapon, origin/impact/direction/normal, dealt/taken/falloff, bone, regional damage, killed, wallbang, `kill_credit_player_state`, `damage_type` / `damage_type_name`, `is_zoomed` and `is_focus_mode`. The victim is the row's actor (`Character` can be zero on a utility kill). `weapon_source` identifies the route through `EquippableUsed`'s class, its optional NetGUID path or the ability object named by `DamageCauser`. The `NetTimestamp` and `RespawnNumber` sentinels and GUID 0 become null. A repeated parameter splits an invocation in the same bunch and increments a counter. Invalid field clocks or identifiers, incompatible typed parameters, conflicting PlayerState subjects and malformed `characterDeath` keys cause exit 1 without publication. The same applies if player killing blows cannot be paired one to one with `characterDeath`. The NetGUID table may be absent. If present, it must have valid, unique `net_guid` keys and text or null paths. |
 | `extract_active_effects.py` | `active_effects.parquet`, one row per persistent ability instance (smoke/wall/molly/slow/trap/recon/orb) with class, spawn position, `actor_kind` (`projectile`/`game_object`/`zone`/`patch`/`pawn`/`other`) and open/close lifetime; `actor_net_guid` is `int64`. A `dormant` event does NOT end an instance (a settled smoke that stops replicating has not despawned); an instance that never closes stays open-ended and is counted, while a later wake and close keep its original open time. Weapons (`Gun_`) and Breach's through-wall flash are not effects. `--tracks <path>` also writes `actor_tracks.parquet`: one row per `ReplicatedMovement` update or `MulticastAddSmokeScreenPoint.Translation` wall point with its class and `source` (an untyped row is kept with null coordinates and counted) |
 | `extract_spike_carrier.py` | `spike_carrier.parquet`, one row per spike custody interval resolved to the manifest `subject`. Reads `BombEquippable_C.Owner` on the spike's own channel (so backpack carrying counts, not just in-hand) and follows proxy carriers (Gekko's Wingman) back through `Instigator`; any `SpawnedCharacter` pawn of a player counts, `carrier_identity_provenance` says which |
 | `extract_round_rewards.py` | `round_rewards.parquet`, one row per `TrackedRewards` element life per player: reward name, grant strategy, source, instances and the nine `Rewards` windows read as little-endian int32 from the parent array window (index 1 is `credits`). Each `EndOfRoundBeforeRewardsMoney` write is checked against the player's next `Money`; every round end lands in one printed category. More than 1% unexplained, or a child `Rewards` row that differs from its parent leaf, exits 1 and writes nothing |
@@ -1257,8 +1261,10 @@ untyped and other-group writes are counted separately. Only pawns with
 a known manifest subject and no competing PlayerState or subject are
 assigned. A missing `players` list means an empty roster. Player GUIDs,
 entries in `character_net_guids` and accepted write clocks must be unsigned
-32-bit integers when present. A subject must be a string or null. Callers
-report identity counts including zeros.
+32-bit integers when present. A subject must be a string or null. Direct
+PlayerState lookups through `manifest_subjects` skip missing, null and zero
+actor GUIDs and reject conflicting subjects for the same nonzero GUID.
+Callers report identity counts including zeros.
 
 **Reload observations** recognize `ReloadState` and `ReloadStateEmpty` with
 packet endpoints, boundary labels and censor flags; `duration_ms` is null when

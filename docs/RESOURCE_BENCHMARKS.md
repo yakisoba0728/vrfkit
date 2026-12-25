@@ -194,10 +194,10 @@ metrics, or a zero denominator caused by CPU timer resolution, produce a
 
 Any failed export, missing/invalid counter, output mismatch or changed input
 invalidates equivalence and suppresses all comparison ratios. The exit status
-is 0 for completed equivalent work, 1 for a failed comparison, and 2 for
-invalid arguments. A failure stops the run instead of repeatedly timing a
-known-broken export. Valid samples preceding the failure remain in the report
-for diagnosis; they are not an accepted comparison.
+is 0 for completed equivalent work and 2 for invalid arguments. A failed
+comparison or an I/O error, including a permission error while checking
+the output paths, exits 1. The first failure stops the run. A comparison
+report retains earlier valid samples for diagnosis.
 
 ## Measurement references
 
