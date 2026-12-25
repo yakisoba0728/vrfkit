@@ -215,8 +215,9 @@ pub(crate) fn parse_class_net_cache_content_block<S: FieldSink + ?Sized>(
             }
 
             // Too few bits for a payload length is a malformed tail, charged
-            // together with its handle, as is a payload that overruns.
-            if reader.bits_remaining() < 8 {
+            // together with its handle, as is a payload that overruns, and as
+            // is the handle past a capacity-1 table that the clamp lets in.
+            if reader.bits_remaining() < 8 || handle >= function_count {
                 abandoned_bits = abandon(reader, record_start);
                 break;
             }
@@ -356,6 +357,19 @@ mod tests {
 
         let (result, sink) = walk_bits(&bits, Some(1));
         assert_eq!(result.unwrap(), (1, 0), "one RPC, nothing abandoned");
+        assert_eq!(sink.rpcs, vec![(0, 0)]);
+    }
+
+    /// The clamp widens the read, not the table: handle 1 of a capacity-1 group
+    /// names no function, and the bits after it cannot be framed.
+    #[test]
+    fn class_net_cache_capacity_one_refuses_handle_one() {
+        let mut bits = Vec::new();
+        bits.serialized_int(0, 2).int_packed(0);
+        bits.serialized_int(1, 2).int_packed(8).repeat(true, 8);
+
+        let (result, sink) = walk_bits(&bits, Some(1));
+        assert_eq!(result.unwrap(), (1, 1 + 8 + 8));
         assert_eq!(sink.rpcs, vec![(0, 0)]);
     }
 
