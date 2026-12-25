@@ -325,7 +325,9 @@ fn diagnostic_total(shown: usize, dropped: u64) -> u128 {
 }
 
 /// Print a breakdown of where skipped bits come from, zeros included, so a
-/// category that stops being recorded stays visible. `SkipReason` is
+/// category that stops being recorded stays visible. It tallies the retained
+/// events only: those dropped at the log's cap, counted in the header above,
+/// are in no row. `SkipReason` is
 /// `#[non_exhaustive]`: a reason this match has no case for is tallied as
 /// `Unclassified`, never dropped from the breakdown.
 fn print_skip_breakdown(events: &[DiagnosticEvent]) {

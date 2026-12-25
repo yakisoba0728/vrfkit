@@ -130,12 +130,12 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("AresAttributeSet_2", "/Script/ShooterGame.AresAttributeSet", GroupKind::RepLayout),
 ];
 
-/// Everything a block's resolution reads that is not cache state. All six
-/// header fields stay in the key though each branch ignores some, and the
-/// channel's archetype joins them: it is the one thing the resolution reads from
-/// `ChannelState`, so keying on it is what lets an actor open or close leave the
-/// memo standing. Dropping a field the resolution does read is silent byte
-/// movement, while an over-precise key costs entries.
+/// Everything a block's resolution reads that is not cache state. The channel,
+/// the actor and four header fields stay in the key though each branch ignores
+/// some, and the channel's archetype joins them: it is the one thing the
+/// resolution reads from `ChannelState`, so keying on it is what lets an actor
+/// open or close leave the memo standing. Dropping a field the resolution does
+/// read is silent byte movement, while an over-precise key costs entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BlockKey {
     channel_index: u32,

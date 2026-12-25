@@ -2,11 +2,16 @@
 //!
 //! # Design: no skipping
 //!
-//! Every field and RPC is emitted, even when its group path or field name does
-//! not resolve: then `group_path = "<unknown:{guid}>"` and `field_name = None`.
-//! A block an unresolved ClassNetCache function table leaves unsplittable is
-//! emitted whole as one marked preservation row, never as fabricated fields, so
-//! the Parquet output stays a **lossless** representation of the stream.
+//! Every walked field and RPC is emitted, even when its group path or field name
+//! does not resolve: then `group_path = "<unknown:{guid}>"` and
+//! `field_name = None`. A block an unresolved ClassNetCache function table leaves
+//! unsplittable is emitted whole as one marked preservation row, never as
+//! fabricated fields.
+//!
+//! The output is not unconditionally lossless. A block whose walk fails part way
+//! (`ReadError`, `AbandonedTail`) keeps the rows emitted before the failure and
+//! gets no raw row for the rest, and framing failures drop bits too. Read the
+//! stream-failure and framing counters.
 //!
 //! Validation performs the same walks and counts the same rows. Where no
 //! other pass consumes a field, it checks the original bits in place and
@@ -117,8 +122,10 @@ impl ChannelState {
         self.failures = Some(FailureAggregate::new(retain_payloads));
     }
 
-    /// Take the failure aggregate out, leaving it empty: the checkpoint pass
-    /// drains each chunk's channel state into the caller's totals.
+    /// Take the failure aggregate out, which turns aggregation off: later
+    /// failures are not recorded and `wants_stream_failure_details` reads false.
+    /// The checkpoint pass drains each chunk's channel state into the caller's
+    /// totals, and both callers are finished with the state by then.
     #[must_use]
     pub fn take_failure_aggregate(&mut self) -> FailureAggregate {
         self.failures.take().unwrap_or_default()
