@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import math
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -93,7 +94,7 @@ def compare_totals(cs_manifest: dict, vk_manifest: dict) -> str:
             raise ValueError(f"invalid manifest count for {label}")
         cs_disp, vk_disp = (f"{'?':>12}" if v is None else f"{v:>12,}"
                             for v in (cs_val, vk_val))
-        match = "?" if None in (cs_val, vk_val) else "✓" if cs_val == vk_val else "✗"
+        match = "?" if None in (cs_val, vk_val) else "\u2713" if cs_val == vk_val else "\u2717"
         lines.append(f"{label:<20} {cs_disp} {vk_disp} {match:>6}")
 
     row("Packets",       cs_stats.get("packet_count"),        vk_stats.get("packet_count"))
@@ -132,7 +133,7 @@ def compare_group_paths(cs_manifest: dict, vk_manifest: dict,
         distinct = len(groups)
         lines.append(f"vrfkit parquet distinct group_path: {distinct}")
     else:
-        lines.append("(fields.parquet not found — using manifest only)")
+        lines.append("(fields.parquet not found \u2014 using manifest only)")
 
     key = "net_field_export_groups"
     lines += [f"\nC# manifest groups: {len(cs_paths) if key in cs_manifest else '?'}",
@@ -228,7 +229,7 @@ def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
     lines.append(f"  C# payload fields without a group/name: {cs_unnamed:,} (excluded)")
 
     if not path_exists(vk_parquet_path):
-        lines.append("  fields.parquet not found — cannot compare.")
+        lines.append("  fields.parquet not found \u2014 cannot compare.")
         return "\n".join(lines), [f"fields.parquet not found at {vk_parquet_path}"]
 
     vk_pairs: set[tuple[str, str]] = set()
@@ -311,8 +312,136 @@ def compare_rpc_names(cs_events_path: Path, vk_parquet_path: Path) -> str:
     return "\n".join(lines)
 
 
-def _xyz(value) -> list:
-    return [value.get(axis) for axis in "xyz"] if isinstance(value, dict) else [None]
+#: One statistic per label: the C# member, its axes and the vrfkit columns.
+MOVEMENT_STATISTICS = (
+    ("Position (max axis)", "position", ("x", "y", "z"), ("pos_x", "pos_y", "pos_z")),
+    ("Yaw", "yaw", None, ("yaw",)),
+    ("Pitch", "pitch", None, ("pitch",)),
+    ("Velocity (max axis)", "velocity", ("x", "y", "z"), ("vel_x", "vel_y", "vel_z")),
+)
+
+
+def _has_identity(row: dict, identity_columns: bool) -> bool:
+    return (identity_columns and row.get("packet_id") is not None
+            and row.get("timestamp") is not None)
+
+
+def _movement_sample(cs_movement_path: Path, identity_columns: bool) -> list:
+    """(time_ms, character, row) for the sampled C# rows that can be joined."""
+    sample = []
+    for obj in itertools.islice(iter_ndjson(cs_movement_path), MOVEMENT_SAMPLE):
+        time_ms, char_guid = obj.get("time_ms"), obj.get("shooter_character_net_guid")
+        if char_guid is not None and (time_ms is not None or _has_identity(obj, identity_columns)):
+            sample.append((time_ms, char_guid, obj))
+    return sample
+
+
+def _movement_candidates(vk_movement_path: Path, sample: list, identity_columns: bool) -> tuple:
+    """(columns, rows by (time_ms, character), rows by exact identity) for the
+    vrfkit rows the sample can reach."""
+    times = [t for t, _, row in sample if not _has_identity(row, identity_columns)]
+    # movement.parquet's schema is fixed and non-nullable (vrf-export's movement_schema).
+    columns = ["time_ms", "character_net_guid", "pos_x", "pos_y", "pos_z", "yaw", "pitch",
+               "vel_x", "vel_y", "vel_z"]
+    candidate_filter = (((ds.field("time_ms") >= max(0, min(times) - 1))
+                         & (ds.field("time_ms") <= max(times) + 1)) if times else ds.scalar(False))
+    if identity_columns:
+        columns += ["packet_id", "timestamp"]
+        strong_packet_ids = {row["packet_id"] for _t, _g, row in sample
+                             if _has_identity(row, identity_columns)}
+        if strong_packet_ids:
+            # Display time is not part of the strong identity. Retain every
+            # candidate packet even when its display timestamp disagrees.
+            candidate_filter |= ds.field("packet_id").isin(
+                pa.array(sorted(strong_packet_ids), type=pa.uint64()))
+    table = read_parquet(vk_movement_path, columns=columns, filters=candidate_filter)
+    vk = {name: column_values(table.column(name)) for name in columns}
+    by_time: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
+    by_identity: defaultdict[tuple, list[int]] = defaultdict(list)
+    for i, key in enumerate(zip(vk["time_ms"], vk["character_net_guid"])):
+        by_time[key].append(i)
+        if identity_columns:
+            by_identity[(vk["packet_id"][i], vk["character_net_guid"][i], vk["timestamp"][i])].append(i)
+    return vk, by_time, by_identity
+
+
+def _compare_row(cs_row: dict, vk: dict, index: int, errors: dict) -> bool:
+    """Add one joined pair's differences; True when a non-finite value broke one
+    (`max` keeps its first value when a later one is NaN, hiding the error)."""
+    non_finite = False
+    for label, member, axes, columns in MOVEMENT_STATISTICS:
+        value = cs_row.get(member)
+        if axes is None:
+            cs_vals = [value]
+        else:
+            cs_vals = [value.get(axis) for axis in axes] if isinstance(value, dict) else [None]
+        # A value the C# row lacks is not compared, never read as 0.
+        if None in cs_vals:
+            continue
+        diffs = [abs(c - vk[column][index]) for c, column in zip(cs_vals, columns)]
+        if all(map(math.isfinite, diffs)):
+            errors[label].append(max(diffs))
+        else:
+            non_finite = True
+    return non_finite
+
+
+def _join_movement(sample: list, vk: dict, by_time: dict, by_identity: dict,
+                   identity_columns: bool) -> tuple:
+    """Match each sampled C# row to at most one vrfkit row; (errors, counts)."""
+    errors: dict[str, list[float]] = {label: [] for label, *_ in MOVEMENT_STATISTICS}
+    counts: Counter = Counter()
+    used: set[int] = set()
+    reserved: set[int] = set()
+
+    def available(indices, *, legacy=False):
+        return [index for index in indices if index not in used
+                and (not legacy or index not in reserved)]
+
+    # Reserve strong identities before any legacy row can consume a candidate.
+    def priority(entry):
+        t, guid, row = entry
+        if _has_identity(row, identity_columns):
+            return 0
+        return 1 if (t, guid) in by_time else 2
+
+    for t, g, cs_row in sorted(sample, key=priority):
+        strong = _has_identity(cs_row, identity_columns)
+        if strong:
+            candidates = available(by_identity.get((cs_row["packet_id"], g, cs_row["timestamp"]), ()))
+        else:
+            candidates = available(by_time.get((t, g), ()), legacy=True)
+            if not candidates:
+                candidates = available([*by_time.get((t - 1, g), ()), *by_time.get((t + 1, g), ())],
+                                       legacy=True)
+        if not candidates:
+            counts["missed"] += 1
+            counts["unmatched_identity"] += strong
+            continue
+        if len(candidates) != 1:
+            if strong:
+                # Duplicated identities remain ambiguous to other strong rows,
+                # but cannot be repurposed as a weaker display-time match.
+                reserved.update(candidates)
+            counts["ambiguous"] += 1
+            continue
+        used.add(candidates[0])
+        counts["joined"] += 1
+        counts["non_finite"] += _compare_row(cs_row, vk, candidates[0], errors)
+    return errors, counts
+
+
+def _statistics_lines(errors: dict, joined: int) -> list[str]:
+    lines = [f"\n  Error statistics (over {joined:,} joined rows):"]
+    for label, vals in errors.items():
+        if not vals:
+            lines.append(f"  {label}: no data")
+            continue
+        vals.sort()
+        lines.append(f"  {label} ({len(vals):,} rows): max={vals[-1]:.4f}, "
+                     f"mean={statistics.mean(vals):.4f}, p99={vals[int(len(vals) * 0.99)]:.4f}, "
+                     f"median={statistics.median(vals):.4f}")
+    return lines
 
 
 def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
@@ -342,114 +471,27 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
               f"\nSampling first {MOVEMENT_SAMPLE:,} C# rows for value comparison..."]
 
     identity_columns = {"packet_id", "timestamp"}.issubset(vk_columns)
-
-    def has_identity(row):
-        return (identity_columns and row.get("packet_id") is not None
-                and row.get("timestamp") is not None)
-
-    cs_sample: list[tuple[int | None, int, dict]] = []
-    for obj in itertools.islice(iter_ndjson(cs_movement_path), MOVEMENT_SAMPLE):
-        time_ms, char_guid = obj.get("time_ms"), obj.get("shooter_character_net_guid")
-        if char_guid is not None and (time_ms is not None or has_identity(obj)):
-            cs_sample.append((time_ms, char_guid, obj))
-    if not cs_sample:
+    sample = _movement_sample(cs_movement_path, identity_columns)
+    if not sample:
         lines.append("No C# samples found.")
         return "\n".join(lines)
 
-    times = [t for t, _, row in cs_sample if not has_identity(row)]
-    # movement.parquet's schema is fixed and non-nullable (vrf-export's movement_schema).
-    columns = ["time_ms", "character_net_guid", "pos_x", "pos_y", "pos_z", "yaw", "pitch",
-               "vel_x", "vel_y", "vel_z"]
-    candidate_filter = (((ds.field("time_ms") >= max(0, min(times) - 1))
-                         & (ds.field("time_ms") <= max(times) + 1)) if times else ds.scalar(False))
-    if identity_columns:
-        columns += ["packet_id", "timestamp"]
-        strong_packet_ids = {row["packet_id"] for _t, _g, row in cs_sample if has_identity(row)}
-        if strong_packet_ids:
-            # Display time is not part of the strong identity. Retain every
-            # candidate packet even when its display timestamp disagrees.
-            candidate_filter |= ds.field("packet_id").isin(
-                pa.array(sorted(strong_packet_ids), type=pa.uint64()))
-    vk_tbl = read_parquet(
-        vk_movement_path, columns=columns, filters=candidate_filter)
-    vk = {name: column_values(vk_tbl.column(name)) for name in columns}
-    vk_rows: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
-    vk_identity: defaultdict[tuple, list[int]] = defaultdict(list)
-    for i, key in enumerate(zip(vk["time_ms"], vk["character_net_guid"])):
-        vk_rows[key].append(i)
-        if identity_columns:
-            vk_identity[(vk["packet_id"][i], vk["character_net_guid"][i], vk["timestamp"][i])].append(i)
-
-    def available(indices, *, legacy=False):
-        return [index for index in indices if index not in used
-                and (not legacy or index not in reserved)]
-
-    # A value the C# row lacks is not compared, never read as 0.
-    errors: dict[str, list[float]] = {"Position (max axis)": [], "Yaw": [], "Pitch": [],
-                                      "Velocity (max axis)": []}
-    joined = missed = ambiguous = unmatched_identity = 0
-    identity_rows = sum(has_identity(row) for _t, _g, row in cs_sample)
-    used: set[int] = set()
-    reserved: set[int] = set()
-    # Reserve strong identities before any legacy row can consume a candidate.
-    def priority(sample):
-        t, guid, row = sample
-        if has_identity(row):
-            return 0
-        return 1 if (t, guid) in vk_rows else 2
-
-    for t, g, cs_row in sorted(cs_sample, key=priority):
-        strong = has_identity(cs_row)
-        if strong:
-            candidates = available(vk_identity.get((cs_row["packet_id"], g, cs_row["timestamp"]), ()))
-        else:
-            candidates = available(vk_rows.get((t, g), ()), legacy=True)
-            if not candidates:
-                candidates = available([*vk_rows.get((t - 1, g), ()), *vk_rows.get((t + 1, g), ())],
-                                       legacy=True)
-        if not candidates:
-            missed += 1
-            unmatched_identity += strong
-            continue
-        if len(candidates) != 1:
-            if strong:
-                # Duplicated identities remain ambiguous to other strong rows,
-                # but cannot be repurposed as a weaker display-time match.
-                reserved.update(candidates)
-            ambiguous += 1
-            continue
-        vk_idx = candidates[0]
-        used.add(vk_idx)
-        joined += 1
-        for label, cs_vals, columns in (
-            ("Position (max axis)", _xyz(cs_row.get("position")), ("pos_x", "pos_y", "pos_z")),
-            ("Yaw", [cs_row.get("yaw")], ("yaw",)),
-            ("Pitch", [cs_row.get("pitch")], ("pitch",)),
-            ("Velocity (max axis)", _xyz(cs_row.get("velocity")), ("vel_x", "vel_y", "vel_z")),
-        ):
-            if None not in cs_vals:
-                errors[label].append(max(abs(c - vk[col][vk_idx])
-                                         for c, col in zip(cs_vals, columns)))
-
-    lines.append(f"  Joined: {joined:,} / {len(cs_sample):,} ({100*joined/len(cs_sample):.1f}%)")
-    lines.append(f"  Missed (no match under selected join): {missed:,}")
-    lines.append(f"  Ambiguous (multiple candidate rows): {ambiguous:,}")
-    lines.append(f"  Exact identity rows: {identity_rows:,}")
-    lines.append(f"  Unmatched exact identities: {unmatched_identity:,}")
-    lines.append(f"  Legacy rows (identity metadata absent): {len(cs_sample) - identity_rows:,}")
-    lines.append("  Join method: exact (packet_id, character_net_guid, movement timestamp)")
-    lines.append("  Legacy only: exact (time_ms, character_net_guid), then ±1ms; ambiguous candidates are not compared")
-
-    lines.append(f"\n  Error statistics (over {joined:,} joined rows):")
-    for label, vals in errors.items():
-        if not vals:
-            lines.append(f"  {label}: no data")
-            continue
-        vals.sort()
-        lines.append(f"  {label} ({len(vals):,} rows): max={vals[-1]:.4f}, "
-                     f"mean={statistics.mean(vals):.4f}, p99={vals[int(len(vals) * 0.99)]:.4f}, "
-                     f"median={statistics.median(vals):.4f}")
-
+    candidates = _movement_candidates(vk_movement_path, sample, identity_columns)
+    errors, counts = _join_movement(sample, *candidates, identity_columns)
+    identity_rows = sum(_has_identity(row, identity_columns) for _t, _g, row in sample)
+    joined = counts["joined"]
+    lines += [
+        f"  Joined: {joined:,} / {len(sample):,} ({100*joined/len(sample):.1f}%)",
+        f"  Missed (no match under selected join): {counts['missed']:,}",
+        f"  Ambiguous (multiple candidate rows): {counts['ambiguous']:,}",
+        f"  Exact identity rows: {identity_rows:,}",
+        f"  Unmatched exact identities: {counts['unmatched_identity']:,}",
+        f"  Legacy rows (identity metadata absent): {len(sample) - identity_rows:,}",
+        "  Join method: exact (packet_id, character_net_guid, movement timestamp)",
+        "  Legacy only: exact (time_ms, character_net_guid), then \u00b11ms; ambiguous candidates are not compared",
+        f"  Non-finite rows: {counts['non_finite']:,} (left out of the statistic they broke)",
+    ]
+    lines += _statistics_lines(errors, joined)
     lines.append("")
     lines.append("  Comparison only: numeric tolerances are not applied; nonzero differences require interpretation.")
     return "\n".join(lines)
@@ -555,4 +597,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except OSError as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
-        raise SystemExit(1) from None
+        raise SystemExit(2) from None
