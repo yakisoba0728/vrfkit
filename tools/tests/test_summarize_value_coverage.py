@@ -161,6 +161,18 @@ class PhysicalCoverageTests(TempDirTestCase):
         counts = coverage.count_table(path)
         self.assertEqual((counts["rows"], counts["typed_rows"], counts["multi_value_rows"]), (16, 15, 11))
 
+    def test_dictionary_null_word_is_neither_a_value_nor_an_overlap(self):
+        self.write(self.root)
+        path = self.root / "fields.parquet"
+        with pq.ParquetFile(path) as reader:
+            table = reader.read(columns=list(coverage.VALUE_COLUMNS))
+        # Parquet cannot write a null dictionary word. Supply it at the batch boundary.
+        words = pa.DictionaryArray.from_arrays([1, None, 0, 1, 0], ["", None])
+        table = table.set_column(table.schema.get_field_index("value_str"), "value_str", words)
+        with mock.patch.object(pq.ParquetFile, "iter_batches", return_value=table.to_batches()):
+            self.assertEqual(coverage.count_table(path),
+                             dict(rows=5, typed_rows=4, untyped_rows=1, multi_value_rows=1))
+
     def test_discovery_permission_error_is_an_input_failure(self):
         with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
             code, output, error = run_cli(coverage.main, str(self.root))
