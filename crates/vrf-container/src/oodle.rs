@@ -133,7 +133,6 @@ pub fn decompress_replay_data_into(
     encrypted: bool,
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerError> {
-    // Keep initialized bytes for the codec to overwrite on reuse.
     decompress_payload(payload, compressed, encrypted, out).inspect_err(|_| out.clear())
 }
 
@@ -282,6 +281,8 @@ fn archive_sizes(
 
 /// Run the Oodle codec over `input`, filling `out` with exactly
 /// `decompressed_size` bytes and advancing `input` by the bytes consumed.
+/// `out` is zeroed first because the codec can read output it has not written
+/// ([`zero_into`]).
 ///
 /// The framing is checked before `out` is sized: every 256 KiB of output
 /// starts with a 2-byte block header the codec must read, so an input shorter
@@ -318,13 +319,13 @@ fn inflate_into(
     .inspect_err(|_| out.clear())
 }
 
-/// Make `out` exactly `size` bytes, or fail if the allocator cannot provide
-/// them. The codec overwrites every byte on success, and [`inflate_into`]
-/// clears `out` on codec errors. When reusing the allocation, we therefore
-/// only need to zero newly grown bytes.
+/// Make `out` exactly `size` zero bytes, or fail if the allocator cannot
+/// provide them. Zeros, because an overlapping whole match (LZNA, Bitknit)
+/// copies output not yet written and still returns `Ok`: kept bytes would put
+/// an earlier chunk into the plaintext.
 ///
-/// Otherwise a fresh zeroed allocation replaces it, which the OS serves as
-/// untouched pages that become resident only as the codec fills them;
+/// A buffer too small is replaced by a fresh zeroed allocation, which the OS
+/// serves as untouched pages that become resident only as the codec fills them;
 /// `resize` would instead touch all of them up front, and with a
 /// decompression thread running one chunk ahead that raised the peak resident
 /// size of `validate` on a 48 MB replay from 31 to 39 MiB. The reservation is
@@ -332,11 +333,8 @@ fn inflate_into(
 #[cfg(feature = "oodle")]
 fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
     if out.capacity() >= size {
-        if out.len() >= size {
-            out.truncate(size);
-        } else {
-            out.resize(size, 0);
-        }
+        out.clear();
+        out.resize(size, 0);
         return Ok(());
     }
     // The old buffer goes first: holding both would put two chunks resident.

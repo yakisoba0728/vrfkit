@@ -878,6 +878,51 @@ fn decompress_checkpoint_into_replaces_a_nonempty_buffer_when_uncompressed() {
     assert!(stale.is_empty(), "an error leaves nothing behind");
 }
 
+/// LZNA: a memset quantum (0x4000 x 0x11), then a whole match of distance 1
+/// over the last 16 bytes. The codec returns `Ok` after reading output it never
+/// wrote, which must not come from what a reused buffer held.
+#[cfg(feature = "oodle")]
+#[test]
+fn a_reused_buffer_decodes_an_overlapping_whole_match_like_a_fresh_one() {
+    let stream = [0x0C, 0x05, 0x7F, 0xFF, 0x11, 0x3F, 0xFF, 0x80, 0x00];
+    let archive = archive_claiming(0x4010, &stream);
+    let payload = replay_data(archive.len() as i32, 0x4010, &archive);
+    // The codec repeats the one byte it wrote, then copies zeros.
+    let mut expected = vec![0x11; 0x4001];
+    expected.resize(0x4010, 0);
+
+    type Decode = fn(&[u8], &mut Vec<u8>);
+    let entry_points: &[(&str, &[u8], Decode)] = &[
+        ("slice", &payload, |input, out| {
+            decompress_replay_data_into(input, true, false, out).unwrap();
+        }),
+        ("streaming", &payload, |input, out| {
+            read_replay_data_into(input, input.len(), true, false, out).unwrap();
+        }),
+        #[cfg(feature = "checkpoint")]
+        ("checkpoint", &archive, |input, out| {
+            decompress_checkpoint_into(input, true, false, out).unwrap();
+        }),
+    ];
+    // Collected, so one failing entry point does not hide the others.
+    let mut wrong = Vec::new();
+    for &(name, input, decode) in entry_points {
+        for mut out in [Vec::new(), vec![0xEE; 0x4010]] {
+            let held = out.len();
+            decode(input, &mut out);
+            if out != expected {
+                let first = out.iter().zip(&expected).position(|(a, b)| a != b);
+                wrong.push(format!(
+                    "{name}, buffer holding {held} bytes: length {}, first difference {:?}",
+                    out.len(),
+                    first.map(|at| (at, out[at], expected[at])),
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The boundary `inflate` runs the codec behind, driven by closures that are
 /// known to panic, so it stays tested whatever the codec does with a given
 /// stream: a `&str` or `String` panic becomes `OodleDecompression` carrying its
