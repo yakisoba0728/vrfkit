@@ -433,7 +433,8 @@ def label(key: str) -> str:
 
 
 def render(line: Line, values: dict[str, int]) -> str:
-    """`line` as summary.rs prints it, with `values` and thousands separators."""
+    """`line` with `values`, thousands separated for people: summary.rs prints
+    no separators, and `read` does not accept them."""
     parts = PLACEHOLDER.split(line.fmt)
     return parts[0] + "".join(f"{values[key]:,}{part}" for key, part in zip(line.keys, parts[1:]))
 

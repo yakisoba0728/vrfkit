@@ -57,6 +57,24 @@ class DiscoverTests(TempDirTestCase):
         self.assertCountEqual((p.name for p in scan.files), expected)
         self.assertEqual(scan.files, sorted(scan.files))
 
+    def test_a_linked_directory_is_counted_rather_than_silently_skipped(self):
+        elsewhere = self.tmp()
+        (elsewhere / "f.vrf").touch()
+        linked = 0
+        try:
+            for link in (self.root / "link", self.root / "old" / "link"):
+                link.symlink_to(elsewhere, target_is_directory=True)
+                linked += 1
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        for recursive in (False, True):
+            with self.subTest(recursive=recursive):
+                scan = corpus_scan.discover(self.root, recursive)
+                self.assertTrue(corpus_scan.scope_line(scan).endswith(
+                    f"; {linked} linked directories not followed"), corpus_scan.scope_line(scan))
+                self.assertNotIn("f.vrf", [p.name for p in scan.files])
+
     def test_non_recursive_discovery_checks_top_level_files_once(self):
         with (mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as checked,
               mock.patch.object(os, "scandir", wraps=os.scandir) as walk):
@@ -129,11 +147,12 @@ class ScopeLineTests(unittest.TestCase):
                                      scanned_root=root, recursive=False, excluded=27)
         self.assertEqual(corpus_scan.scope_line(top),
                          f"corpus scope: 2 .vrf file(s) under {root} (top-level only); "
-                         f"27 more in subdirectories excluded (pass --recursive to include)")
+                         f"27 more in subdirectories excluded (pass --recursive to include); "
+                         f"0 linked directories not followed")
         deep = corpus_scan.CorpusScan(files=[], scanned_root=root, recursive=True, excluded=0)
         self.assertEqual(corpus_scan.scope_line(deep, redact_identifiers=True),
                          "corpus scope: 0 .vrf file(s) under <private corpus> (recursive); "
-                         "0 more in subdirectories excluded")
+                         "0 more in subdirectories excluded; 0 linked directories not followed")
 
 
 class ReplayLabelTests(unittest.TestCase):
