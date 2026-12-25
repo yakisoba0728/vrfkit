@@ -92,23 +92,22 @@ pub trait Table {
 /// # Usage
 ///
 /// ```no_run
-/// # use vrf_export::{FieldWriter, FieldRecord, ExportError};
-/// # fn example() -> Result<(), ExportError> {
-/// let file = std::fs::File::create("fields.parquet")?;
-/// let mut writer = FieldWriter::new(file)?;
-/// writer.push(FieldRecord {
-///     time_ms: 1000, packet_id: 42, channel_index: 3,
-///     actor_net_guid: 100, object_net_guid: None,
-///     group_path: "PlayerState".into(),
-///     handle: 7, field_name: Some("Health".into()),
-///     compatible_checksum: Some(2_983_776_962),
-///     bit_count: 32, raw_bits: Some(vec![0x64, 0, 0, 0].into()),
-///     value: vrf_export::record::FieldValue::I64(100),
-/// })?;
-/// writer.finish()?;
-/// # Ok(())
-/// # }
+/// use vrf_export::{ExportError, Table, TableWriter};
+///
+/// fn write_table<T: Table>(
+///     file: std::fs::File,
+///     rows: impl IntoIterator<Item = T::Row>,
+/// ) -> Result<(), ExportError> {
+///     let mut writer = TableWriter::<T, _>::new(file)?;
+///     writer.push_batch(rows)?;
+///     writer.finish()
+/// }
 /// ```
+///
+/// The table type selects the row type and the default writer settings.
+/// For one record at a time, call [`Self::push`] for each row. Check the
+/// result of [`Self::finish`] so a failure writing the footer reaches the
+/// caller.
 pub struct TableWriter<T: Table, W: Write + Send> {
     writer: ArrowWriter<W>,
     buffer: Vec<T::Row>,
