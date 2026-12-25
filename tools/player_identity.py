@@ -132,12 +132,11 @@ def _player_identity(player):
     bodies = player.get("character_net_guids")
     if "character_net_guids" in player and (not isinstance(bodies, list) or not all(map(is_u32, bodies))):
         raise ValueError("manifest player character_net_guids must be a list of u32 values")
-    return state, character or None, subject, bodies
+    return state or None, character or None, subject, bodies
 
 
-def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
-    """Join `SpawnedCharacter` rows and manifest players into bodies."""
-    counts = dict.fromkeys(COUNT_KEYS, 0)
+def _spawn_history(rows, counts):
+    """Each PlayerState's `(time_ms, packet_id, pawn)` writes."""
     history = defaultdict(list)
     for ordinal, row in enumerate(rows):
         counts["spawned_character_rows"] += 1
@@ -158,50 +157,54 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
                 raise ValueError(f"SpawnedCharacter {key} must be a u32")
         history[row["actor_net_guid"]].append((row["packet_id"], ordinal, row["time_ms"], value))
     # Packet order, not time: a non-finite frame exports time_ms 0.
-    history = {state: tuple((t, p, v) for p, _, t, v in sorted(writes))
-               for state, writes in history.items()}
+    return {state: tuple((t, p, v) for p, _, t, v in sorted(writes))
+            for state, writes in history.items()}
 
-    subject_of = {}
-    final_of = {}
-    bodies_of = {}
-    states = defaultdict(set)
-    subjects = defaultdict(set)
-    finals = set()
+
+def _roster(manifest):
+    """The manifest's own claims: `{state: (subject, pawn, pawn list)}`, the
+    final pawns, and the states and subjects that name each of them."""
+    entries, finals = {}, set()
+    states, subjects = defaultdict(set), defaultdict(set)
     for player in manifest_players(manifest):
         state, character, subject, listed = _player_identity(player)
         if state is not None:
-            subject_of[state] = subject
-            final_of[state] = character
-            bodies_of[state] = listed
+            entries[state] = (subject, character, listed)
         if character:
             finals.add(character)
             if subject is not None:
                 subjects[character].add(subject)
             if state is not None:
                 states[character].add(state)
+    return entries, finals, states, subjects
 
+
+def _claim_history(history, entries, states, subjects, counts):
+    """Add every history pawn to the claims and count where the manifest differs."""
     for state, writes in history.items():
         named = [value for _, _, value in writes if value]
         if not named:
             continue
-        if state not in subject_of:
+        subject, final, listed = entries.get(state, (None, None, None))
+        if state not in entries:
             # The manifest lists only PlayerStates whose Subject arrived; a
             # pawn of any other has no subject to join, so it stays unlabelled.
             counts["spawned_character_player_states_not_in_manifest"] += 1
-        elif final_of[state] != named[-1] or bodies_of[state] not in (
-                None, list(dict.fromkeys(reversed(named)))[::-1]):
+        elif final != named[-1] or listed not in (None, list(dict.fromkeys(reversed(named)))[::-1]):
             # The manifest's list is ordered by each pawn's last write.
             counts["manifest_history_disagreements"] += 1
         for pawn in set(named):
             states[pawn].add(state)
-            if state in subject_of and subject_of[state] is not None:
-                subjects[pawn].add(subject_of[state])
-    for state, character in final_of.items():
+            if subject is not None:
+                subjects[pawn].add(subject)
+    for state, (_, character, _) in entries.items():
         if character and not any(value for _, _, value in history.get(state, ())):
             counts["manifest_characters_without_history"] += 1
 
-    bodies = {}
-    conflicts = set()
+
+def _resolve_claims(states, subjects, counts):
+    """`({pawn: its one subject}, pawns claimed twice)`."""
+    bodies, conflicts = {}, set()
     for pawn in states.keys() | subjects.keys():
         if len(states[pawn]) > 1:
             counts["pawns_claimed_by_multiple_player_states"] += 1
@@ -211,12 +214,27 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
             conflicts.add(pawn)
         elif subjects[pawn]:
             bodies[pawn] = next(iter(subjects[pawn]))
+    return bodies, frozenset(conflicts)
+
+
+def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
+    """Join `SpawnedCharacter` rows and manifest players into bodies.
+
+    A roster giving one PlayerState two subjects is a ValueError, as in
+    `manifest_subjects`.
+    """
+    manifest_subjects(manifest)
+    counts = dict.fromkeys(COUNT_KEYS, 0)
+    history = _spawn_history(rows, counts)
+    entries, finals, states, subjects = _roster(manifest)
+    _claim_history(history, entries, states, subjects, counts)
+    bodies, conflicts = _resolve_claims(states, subjects, counts)
     provenance = {pawn: FINAL_PROVENANCE if pawn in finals else EARLIER_PROVENANCE
                   for pawn in bodies}
     counts["player_body_pawns"] = len(bodies)
     counts["non_final_spawned_character_pawns"] = sum(
         value == EARLIER_PROVENANCE for value in provenance.values())
-    return PlayerBodies(bodies, provenance, frozenset(conflicts), history, counts)
+    return PlayerBodies(bodies, provenance, conflicts, history, counts)
 
 
 def load_player_bodies(export_dir: Path, manifest: dict | None = None) -> PlayerBodies:
