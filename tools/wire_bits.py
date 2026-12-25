@@ -772,6 +772,7 @@ def read_selected(path, columns, mask):
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
     selected rows are ever Python objects."""
     out = {name: [] for name in columns}
+    columns = list(out)  # A repeated projection still has one list per name.
     with pq.ParquetFile(path, pre_buffer=False) as source:
         require_projection(source, columns)
         for _, batch, selected in selected_batches(source, columns, mask):

@@ -754,8 +754,11 @@ class ParquetHelperTests(TempDirTestCase):
 
     def test_read_selected_returns_columns_of_selected_rows_in_order(self):
         path = self.window_file(self.tmp())
-        got = wire.read_selected(path, ["t", "v"], lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3))
-        self.assertEqual(got, {"t": [3, 19, 35], "v": [3, 19, 35]})
+        mask = lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3)
+        for columns in (["t", "v"], ["t", "v", "t"]):
+            with self.subTest(columns=columns):
+                self.assertEqual(wire.read_selected(path, columns, mask),
+                                 {"t": [3, 19, 35], "v": [3, 19, 35]})
 
     def test_empty_selection_still_requires_projected_columns(self):
         path = self.window_file(self.tmp())
