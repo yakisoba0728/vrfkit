@@ -377,13 +377,8 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         out = self.tmp() / "round_rewards.parquet"
         for label, text in cases:
             with self.subTest(label=label):
-                out.write_bytes(b"old")
                 manifest.write_text(text, encoding="utf-8", newline="\n")
-                code, _, stderr = run_cli(rr.main, "--export", self.export, "--out", out)
-                self.assertEqual(code, 1)
-                self.assertIn("FAILED:", stderr)
-                self.assertNotIn("Traceback", stderr)
-                self.assertEqual(out.read_bytes(), b"old")
+                self.assert_export_refused(rr.main, self.export, out, prior=b"old")
 
     def test_the_cli_prints_every_count_and_writes_the_view(self):
         out = self.tmp() / "round_rewards.parquet"

@@ -307,11 +307,7 @@ class CliTests(UniqueIdFixture):
         self.write([])
         pq.write_table(pa.table({"field_name": [[1]]}), self.export / "fields.parquet")
         out = self.root / "report.json"
-        out.write_bytes(b"previous")
-        code, _, err = run_cli(unique_ids.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 1)
-        self.assertIn("FAILED:", err)
-        self.assertEqual(out.read_bytes(), b"previous")
+        self.assert_export_refused(unique_ids.main, self.export, out, prior=b"previous")
 
     def test_cli_writes_json_prints_every_counter_including_zeros_and_is_deterministic(self):
         raw, count = unique_window()
@@ -347,7 +343,6 @@ class CliTests(UniqueIdFixture):
 
     def test_invalid_manifest_text_does_not_replace_an_identity_report(self):
         out = self.root / "unique_ids.json"
-        out.write_bytes(b"previous")
         result = self.build([], build=None, players=[{}, {"subject": ""}, {"subject": None}])
         self.assertIsNone(result["build"])
         self.assertEqual(result["counts"]["manifest players without a subject"], 3)
@@ -356,8 +351,7 @@ class CliTests(UniqueIdFixture):
                 with self.subTest(key=key, value=value):
                     options = {"players": [{"subject": value}]} if key == "subject" else {"build": value}
                     self.write([], **options)
-                    code, stdout, stderr = run_cli(unique_ids.main, "--export", self.export, "--out", out)
-                    self.assertEqual((code, stdout, out.read_bytes()), (1, "", b"previous"))
+                    stderr = self.assert_export_refused(unique_ids.main, self.export, out, prior=b"previous")
                     self.assertIn(key, stderr)
 
     def test_duplicate_manifest_keys_are_rejected_as_unusable_input(self):

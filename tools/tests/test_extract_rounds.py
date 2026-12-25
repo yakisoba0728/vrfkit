@@ -123,15 +123,10 @@ class ExtractRoundsTests(ExportTestCase):
         path = self.write(fields, [("roundStarted", 1010, 0)]) / "fields.parquet"
         table = read_parquet(path)
         out = self.root / "rounds.parquet"
-        out.write_bytes(b"previous")
         for key, values in invalid.items():
             with self.subTest(column=key):
                 pq.write_table(table.set_column(table.schema.get_field_index(key), key, values), path)
-                code, _, err = self.run_main(out)
-                self.assertEqual(code, 1)
-                self.assertIn("FAILED:", err)
-                self.assertEqual(out.read_bytes(), b"previous")
-                self.assertFalse(list(self.root.glob(".vrfkit-*")))
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
 
     def test_non_integer_numeric_keys_fail_cleanly_without_publication(self):
         fields = [*phase_rows(1000, post=False), (1300, rounds.PLANTED_AT_SITE, 1, None),

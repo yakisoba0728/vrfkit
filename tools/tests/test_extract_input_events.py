@@ -533,11 +533,7 @@ class CliTests(EventsFixture):
                 ("invalid UTF-8", b'{"replay_build": "\xff"}')):
             with self.subTest(name):
                 (self.export / "manifest.json").write_bytes(raw)
-                out.write_bytes(b"existing\n")
-                code, stdout, stderr = run_cli(events.main, "--export", self.export, "--out", out)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertEqual(out.read_bytes(), b"existing\n")
-                self.assertNotIn("Traceback", stderr)
+                self.assert_export_refused(events.main, self.export, out, prior=b"existing\n")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.rows())

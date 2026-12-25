@@ -5,8 +5,6 @@ not observed, moved -- and asserts the category as well as the exit code: a
 vanished group exits 0 too, so an exit code alone would pass with the move
 detection deleted.
 """
-import contextlib
-import io
 import json
 import re
 import unittest
@@ -288,9 +286,9 @@ class ExpectedListTests(TempDirTestCase):
                 path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
                 with self.assertRaisesRegex(ValueError, message):
                     guard.load_expected(path)
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(guard.main(["--expected", str(path)]), 1)
-        self.assertIn("FAILED: expected list:", err.getvalue())
+        code, _, err = run_cli(guard.main, "--expected", path)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED: expected list:", err)
 
     def test_every_committed_item_names_a_real_entry(self):
         """An item whose entry the tables no longer hold can never match, so
@@ -564,16 +562,13 @@ class RegionTests(TempDirTestCase):
         report = root.parent / "report.json"
         for argv in (["--json", str(report)], ["--compare", "13.01", "13.02"]):
             with self.subTest(argv=argv):
-                with contextlib.redirect_stdout(io.StringIO()) as out, \
-                        contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = guard.main(["--root", str(root), *argv])
-                self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-                self.assertIn("region: global; exports skipped as another region: 3", out.getvalue())
+                code, out, err = run_cli(guard.main, "--root", root, *argv)
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("region: global; exports skipped as another region: 3", out)
         # The skipped exports are listed per build.
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            guard.main(["--root", str(root), "--json", str(report)])
-        self.assertIn("exports skipped as another region: 3", out.getvalue())
-        self.assertIn("  ++Ares-Core+release-china-13.02: 2", out.getvalue())
+        _, out, _ = run_cli(guard.main, "--root", root, "--json", report)
+        self.assertIn("exports skipped as another region: 3", out)
+        self.assertIn("  ++Ares-Core+release-china-13.02: 2", out)
         self.assertEqual([b["build"] for b in json.loads(report.read_text(encoding="utf-8"))["builds"]],
                          ["12.08", "13.01", "13.02"])
 
@@ -599,47 +594,41 @@ class RegionTests(TempDirTestCase):
     def test_a_china_compare_selects_the_china_exports_not_the_global_ones(self):
         self.enterContext(repo_catalog())
         root = self.write_mixed_root()
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
-                               "china-13.02", "--expected", str(root.parent / "none.json")])
-        text = out.getvalue()
-        self.assertEqual(code, 1, text + err.getvalue())  # the missing expected list is its own failure
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            empty = root.parent / "empty-expected.json"
-            empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-            code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
-                               "china-13.02", "--expected", str(empty)])
-        text = out.getvalue()
-        self.assertEqual(code, 0, text + err.getvalue())
-        self.assertIn("focused comparison china-13.01 -> china-13.02", text)
-        self.assertIn("entry survival: 3 export(s), 2 builds", text)
-        self.assertIn("china-13.02   china-13.01 (1)", text)  # the window names the lineage too
+        code, out, err = run_cli(
+            guard.main, "--root", root, "--region", "china", "--compare", "china-13.01",
+            "china-13.02", "--expected", root.parent / "none.json")
+        self.assertEqual(code, 1, out + err)  # the missing expected list is its own failure
+        empty = root.parent / "empty-expected.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        code, out, err = run_cli(
+            guard.main, "--root", root, "--region", "china", "--compare", "china-13.01",
+            "china-13.02", "--expected", empty)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("focused comparison china-13.01 -> china-13.02", out)
+        self.assertIn("entry survival: 3 export(s), 2 builds", out)
+        self.assertIn("china-13.02   china-13.01 (1)", out)  # the window names the lineage too
         # An unprefixed compare under --region china is a usage error, not a silent empty run.
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china", "--compare", "13.01", "13.02",
-                               "--expected", str(empty)])
+        code, _, err = run_cli(
+            guard.main, "--root", root, "--region", "china", "--compare", "13.01", "13.02",
+            "--expected", empty)
         self.assertEqual(code, 2)
-        self.assertIn("names global releases but --region is china", err.getvalue())
+        self.assertIn("names global releases but --region is china", err)
 
     def test_the_china_region_judges_only_china_and_reports_the_rest(self):
         root = self.write_mixed_root()
         empty = root.parent / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china", "--expected", str(empty)])
-        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-        text = out.getvalue()
-        self.assertIn("region: china; exports skipped as another region: 36", text)
-        self.assertIn("entry survival: 3 export(s), 2 builds", text)
+        code, out, err = run_cli(guard.main, "--root", root, "--region", "china", "--expected", empty)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("region: china; exports skipped as another region: 36", out)
+        self.assertIn("entry survival: 3 export(s), 2 builds", out)
 
     def test_a_region_with_no_export_fails_loudly(self):
         root = self.tmp() / "exports"
         write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china"])
+        code, _, err = run_cli(guard.main, "--root", root, "--region", "china")
         self.assertEqual(code, 2)
-        self.assertIn("FAILED", err.getvalue())
+        self.assertIn("FAILED", err)
 
     def test_reference_windows_stay_inside_one_region(self):
         """The china window is filled from china replays only, repeated roots
@@ -738,12 +727,10 @@ class LoadTests(TempDirTestCase):
         self.write_incomplete(root / "b", "13.02")
         empty = tmp / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--expected", str(empty)])
-        self.assertEqual(code, 1, out.getvalue() + err.getvalue())
-        self.assertIn("with 6 field(s) (4 without a name or checksum)", out.getvalue())
-        self.assertIn("without a name or checksum -- the input is inconsistent", err.getvalue())
+        code, out, err = run_cli(guard.main, "--root", root, "--expected", empty)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("with 6 field(s) (4 without a name or checksum)", out)
+        self.assertIn("without a name or checksum -- the input is inconsistent", err)
 
     def test_malformed_manifest_does_not_replace_a_survival_report(self):
         self.enterContext(repo_catalog())
@@ -802,11 +789,10 @@ class LoadTests(TempDirTestCase):
         for counter in ("orphan_checkpoint_fields", "path_index_mismatches",
                         "repeated_checkpoint_groups"):
             with self.subTest(counter=counter):
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err):
-                    code = guard.run(reps, cat, [], guard.LoadStats(**{counter: 1}))
+                code, _, err = run_cli(
+                    lambda _: guard.run(reps, cat, [], guard.LoadStats(**{counter: 1})))
                 self.assertEqual(code, 1)
-                self.assertIn("join no group", err.getvalue())
+                self.assertIn("join no group", err)
 
     def test_discovery_skips_and_lists_interrupted_exports(self):
         root = self.tmp()
@@ -854,21 +840,22 @@ class LoadTests(TempDirTestCase):
         empty = tmp / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
         report = tmp / "report.json"
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            focused = ["--root", str(root), "--compare", "13.01", "13.02"]
-            self.assertEqual(guard.main(focused + ["--root", str(root), "--json", str(report)]), 0)
-            self.assertEqual(guard.main(focused + ["--expected", str(empty)]), 1)
-            self.assertEqual(guard.main(focused + ["--json", str(empty), "--expected", str(empty)]), 2)
-            self.assertEqual(guard.main(["--root", str(root), "--compare", "13.01", "13.11"]), 2)
+        focused = ["--root", str(root), "--compare", "13.01", "13.02"]
+        self.assertEqual(run_cli(
+            guard.main, *focused, "--root", root, "--json", report)[0], 0)
+        self.assertEqual(run_cli(
+            guard.main, *focused, "--expected", empty)[0], 1)
+        self.assertEqual(run_cli(
+            guard.main, *focused, "--json", empty, "--expected", empty)[0], 2)
+        self.assertEqual(run_cli(
+            guard.main, "--root", root, "--compare", "13.01", "13.11")[0], 2)
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["stale_expected"], [])
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            listed = guard.main(["--root", str(root), "--json", str(report)])
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            unlisted = guard.main(["--root", str(root), "--expected", str(empty)])
+        listed, out, _ = run_cli(guard.main, "--root", root, "--json", report)
+        unlisted, _, err = run_cli(guard.main, "--root", root, "--expected", empty)
         data = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual(listed, 0, out.getvalue())
+        self.assertEqual(listed, 0, out)
         self.assertEqual(unlisted, 1)
-        self.assertIn("FAILED: 2 entr(y/ies)", err.getvalue())
+        self.assertIn("FAILED: 2 entr(y/ies)", err)
         self.assertEqual(data["stale_expected"], [])
         economy = [f for f in data["findings"] if f["entry"].endswith("|TeamEconomy")]
         self.assertEqual([(f["category"], f["evidenced"], f["expected"]) for f in economy],
@@ -881,8 +868,8 @@ class LoadTests(TempDirTestCase):
                           for f in stopped], [("moved", "lost", True, True)])
         self.assertEqual(stopped[0]["successors"][0]["group"], CAGE_NEW)
         self.assertEqual(stopped[0]["coverage_detail"], "the successor does not declare HasStopped")
-        self.assertRegex(out.getvalue(), r"expected\s+lost\s+table\s+HasStopped: the successor "
-                                         r"does not declare HasStopped")
+        self.assertRegex(out, r"expected\s+lost\s+table\s+HasStopped: the successor "
+                              r"does not declare HasStopped")
         self.assertEqual(sum(f["fails"] for f in data["findings"]), 0)
 
     def test_failures_name_the_expected_list_that_was_read(self):
@@ -895,14 +882,13 @@ class LoadTests(TempDirTestCase):
         write_committed_findings(root)
         path = tmp / "other_expected.json"
         path.write_text(json.dumps({"expected": [stale]}), encoding="utf-8")
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--expected", str(path)])
+        code, _, err = run_cli(guard.main, "--root", root, "--expected", path)
         self.assertEqual(code, 1)
-        failed = [line for line in err.getvalue().splitlines() if line.startswith("FAILED:")]
-        self.assertEqual(len(failed), 2, err.getvalue())
+        failed = [line for line in err.splitlines() if line.startswith("FAILED:")]
+        self.assertEqual(len(failed), 2, err)
         self.assertIn("are not in other_expected.json", failed[0])
         self.assertIn("item(s) of other_expected.json match no failing finding", failed[1])
-        self.assertNotIn(guard.EXPECTED_JSON.name, err.getvalue())
+        self.assertNotIn(guard.EXPECTED_JSON.name, err)
 
     def test_each_committed_item_is_needed(self):
         """Drop either committed item and its finding fails the run by name --
@@ -923,13 +909,11 @@ class LoadTests(TempDirTestCase):
                 path = tmp / "partial.json"
                 path.write_text(json.dumps({"expected": [i for i in items if i is not dropped]}),
                                 encoding="utf-8")
-                with contextlib.redirect_stdout(io.StringIO()) as out, \
-                        contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = guard.main(["--root", str(root), "--expected", str(path)])
+                code, out, err = run_cli(guard.main, "--root", root, "--expected", path)
                 self.assertEqual(code, 1)
-                self.assertIn("FAILED: 1 entr(y/ies)", err.getvalue())
-                self.assertNotIn("STALE", err.getvalue())
-                self.assertRegex(out.getvalue(), rf"FAIL\s.*\b{name}\b")
+                self.assertIn("FAILED: 1 entr(y/ies)", err)
+                self.assertNotIn("STALE", err)
+                self.assertRegex(out, rf"FAIL\s.*\b{name}\b")
 
 
 #: Cypher's cage-trap projectile before and after the 13.01 move, with the
