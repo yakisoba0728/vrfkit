@@ -194,6 +194,30 @@ class HolderTests(GunfightFixture):
         self.assertEqual([r["round_number"] for r in document["ammo"]], [None, 2])
         self.assertEqual(document["counts"]["records before the first round"], 1)
 
+    def test_a_null_word0_round_boundary_ends_the_previous_round(self):
+        self.write([*self.base_rows(), ammo(1500, 5, MAG, 25), ammo(2500, 6, MAG, 24),
+                    ammo(3500, 7, MAG, 23)],
+                   rounds=[(3000, 2), (3000, None), (1000, 1), (2000, None), (3000, 1)])
+        document = gunfight.build(self.export)
+        self.assertEqual([r["round_number"] for r in document["ammo"]], [1, None, 2])
+
+    def test_malformed_round_events_are_rejected_and_other_groups_stay_ignored(self):
+        self.write(self.base_rows())
+
+        def events(group, time, number):
+            pq.write_table(pa.table({"group": [group], "time1": [time], "word0": [number]}),
+                           self.export / "events.parquet")
+
+        cases = [(1.0, 1), (True, 1), (-1, 1), (2**32, 1), (None, 1),
+                 (1000, 1.0), (1000, True), (1000, -1), (1000, 2**32)]
+        for t, n in cases:
+            with self.subTest(time1=t, word0=n):
+                events("roundStarted", t, n)
+                with self.assertRaises(ValueError):
+                    gunfight.build(self.export)
+        events("switchTeams", None, None)
+        self.assertEqual(gunfight.build(self.export)["ammo"], [])
+
     def test_a_packet_that_goes_backwards_is_counted(self):
         rows = [ammo(1100, 9, MAG, 25), ammo(1200, 5, MAG, 24)]
         self.write(self.base_rows())

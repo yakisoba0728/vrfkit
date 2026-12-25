@@ -637,6 +637,12 @@ class SummaryTests(SpikeFixture):
         self.assertIsNone(document["plant_attempts"][0]["round_number"])
         self.assertEqual(document["counts"]["attempts before the first round"], 1)
 
+    def test_a_null_word0_round_boundary_ends_the_previous_round(self):
+        self.write([*self.base_rows(), *flat(start(1500, 10, A["pawn"]), start(2500, 11, A["pawn"]),
+                                            start(3500, 12, A["pawn"]))], rounds=[(1000, 1), (2000, None), (3000, 2)])
+        document = spike.build(self.export)
+        self.assertEqual([r["round_number"] for r in document["plant_attempts"]], [1, None, 2])
+
     def test_an_export_with_no_bomb_rows_reports_zeros_not_an_absence(self):
         document = self.build()
         self.assertEqual((document["plant_attempts"], document["defuse_attempts"]), ([], []))

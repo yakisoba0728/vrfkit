@@ -44,12 +44,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
+from export_scan import read_round_starts
 from extract_recovered_rpcs import observation, schema_for
 from player_identity import _spawned_pending, load_player_bodies, player_bodies
 from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
 from wire_bits import (InputError, PendingTuples, iter_selected, parse_array,
-                       read_parquet, read_selected, string_flags, vector_double)
+                       read_selected, string_flags, vector_double)
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -84,17 +85,6 @@ COUNT_KEYS = (
     "records whose owner is not a player body", "records before the first round",
     "actors without an actors row", "actors with more than one class path", "rows out of packet order",
 )
-
-
-def _round_starts(export: Path):
-    """([start times], [round numbers]) from the roundStarted events, by time."""
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    selected = table.filter(pc.and_(
-        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
-        pc.is_valid(table.column("word0"))))
-    rows = sorted(zip(selected.column("time1").to_pylist(),
-                      selected.column("word0").to_pylist()))
-    return [t for t, _ in rows], [n for _, n in rows]
 
 
 _GROUPS = frozenset((COMPONENT_GROUP, RPC_GROUP, UNNAMED_GROUP))
@@ -174,7 +164,7 @@ def _build(export: Path, *, recover_unresolved=False, include_ordinals=False,
     else:
         bodies = load_player_bodies(export, manifest).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
-    starts, round_numbers = _round_starts(export)
+    starts, round_numbers = read_round_starts(export)
 
     owner_writes = defaultdict(list)
     cursor, singles, rpcs, calls = [], [], [], []

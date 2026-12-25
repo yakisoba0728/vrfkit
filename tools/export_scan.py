@@ -206,8 +206,29 @@ def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
 
 
 def is_u32(value) -> bool:
-    """An unsigned 32-bit JSON integer. Booleans and floats can compare equal."""
+    """An unsigned 32-bit integer. Booleans and floats can compare equal."""
     return type(value) is int and 0 <= value < 1 << 32
+
+
+def read_round_starts(export: Path):
+    """Return parallel start times and round numbers for time-based joins.
+
+    An undecoded number ends the previous round. At a tied time the greatest
+    decoded number still wins for callers looking up the last start.
+    """
+    import pyarrow.compute as pc
+    from wire_bits import read_parquet, text_mask
+
+    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
+    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
+    rows = list(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
+    for time, number in rows:
+        if not is_u32(time):
+            raise ValueError(f"roundStarted event has no usable time: {time!r}")
+        if number is not None and not is_u32(number):
+            raise ValueError(f"roundStarted event has no usable round number: {number!r}")
+    rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1]))
+    return [t for t, _ in rows], [n for _, n in rows]
 
 
 def grouped_declarations(manifest):

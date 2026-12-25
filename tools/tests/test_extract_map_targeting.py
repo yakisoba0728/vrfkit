@@ -452,6 +452,12 @@ class CasterTests(TargetingFixture):
         c = document["counts"]
         self.assertEqual((c["records before the first round"], c["actors without an actors row"]), (1, 1))
 
+    def test_a_null_word0_round_boundary_ends_the_previous_round(self):
+        self.write([*self.base_rows(), cursor(1500, 5, P1), cursor(2500, 6, P2),
+                    cursor(3500, 7, P3)], rounds=[(1000, 1), (2000, None), (3000, 2)])
+        document = targeting.build(self.export)
+        self.assertEqual([r["round_number"] for r in document["cursor_samples"]], [1, None, 2])
+
     def test_conflicting_class_paths_are_counted_and_never_guessed_in_either_order(self):
         for paths in ([SMOKE, SMOKE + "2"], [SMOKE + "2", SMOKE]):
             with self.subTest(paths=paths):

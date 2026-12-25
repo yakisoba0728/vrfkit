@@ -44,8 +44,9 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
+from export_scan import read_round_starts
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, text_mask
+from wire_bits import Bits, InputError, iter_selected, read_selected, text_mask
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -84,17 +85,6 @@ COUNT_KEYS = (
     "equippable actors without an actors row", "equippable actors with more than one class path",
     "rows out of packet order",
 )
-
-
-def _round_starts(export: Path):
-    """([start times], [round numbers]) from the roundStarted events, by time."""
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    selected = table.filter(pc.and_(
-        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
-        pc.is_valid(table.column("word0"))))
-    rows = sorted(zip(selected.column("time1").to_pylist(),
-                      selected.column("word0").to_pylist()))
-    return [t for t, _ in rows], [n for _, n in rows]
 
 
 def _finite_float(value):
@@ -165,7 +155,7 @@ def build(export: Path) -> dict:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
-    starts, round_numbers = _round_starts(export)
+    starts, round_numbers = read_round_starts(export)
 
     owner_writes = defaultdict(list)  # equippable -> [(packet_id, owner)]
     last_amount = {}                  # (actor, component) -> last amount
