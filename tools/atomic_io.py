@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, suppress
@@ -19,6 +21,33 @@ CHECKPOINT_PARQUET_FILES = (
     "checkpoint_fields", "checkpoint_actors", "checkpoint_net_guids", "checkpoint_blocks",
     "checkpoint_guid_entries", "checkpoint_export_groups", "checkpoint_export_fields",
 )
+
+
+def _path_mode(path: Path) -> int:
+    """Distinguish missing paths and broken links from access or I/O failures.
+
+    Path predicates suppress all OSError instances on Python 3.14. Treating
+    an inaccessible input as absent can turn a partial scan into a pass.
+    """
+    try:
+        return path.stat().st_mode
+    except OSError as exc:
+        if (exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+                or getattr(exc, "winerror", None) == 1921):
+            return 0
+        raise
+
+
+def path_exists(path: Path) -> bool:
+    return bool(_path_mode(path))
+
+
+def is_file(path: Path) -> bool:
+    return stat.S_ISREG(_path_mode(path))
+
+
+def is_dir(path: Path) -> bool:
+    return stat.S_ISDIR(_path_mode(path))
 
 
 def export_inputs(export: Path) -> list[Path]:

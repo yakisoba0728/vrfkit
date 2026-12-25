@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_stat, run_cli
+import summary_counters as sc
 import bench_export as bench
 import check_baseline_schemas as schemas
 
@@ -78,7 +79,8 @@ class MainTests(TempDirTestCase):
         return path
 
     def cli(self, replay: Path, extra, encoding=None):
-        return run_cli(bench.main, "--exe", self.exe, "--replay", replay, "--baseline", self.baseline,
+        return run_cli(lambda: sc.run_baseline_cli(bench.main),
+                       "--exe", self.exe, "--replay", replay, "--baseline", self.baseline,
                        "--repeats", "1", *extra, prog="bench_export.py", merged=True,
                        encoding=encoding)[:2]
 
@@ -183,6 +185,17 @@ class MainTests(TempDirTestCase):
                     self.assertIn(text, output)
                     self.assertIn(reason, output)
                     timed.assert_not_called()
+
+    def test_inaccessible_replay_fails_before_timing(self):
+        replay = self.replay("m.vrf")
+        with (denied_stat(replay), mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}),
+              mock.patch.object(bench, "time_export") as timed):
+            code, output = self.cli(replay, [])
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("SKIP:", output)
+        self.assertNotIn("Traceback", output)
+        timed.assert_not_called()
 
     def test_a_missing_binary_or_no_samples_is_a_usage_error_not_a_skip(self):
         """A typo'd --exe must not read as a benchmark that passed, nor zero

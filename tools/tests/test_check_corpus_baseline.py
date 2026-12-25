@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_stat, run_cli
+import summary_counters as sc
 import check_corpus_baseline as guard
 
 
@@ -279,13 +280,27 @@ class NoCorpusNamedTests(unittest.TestCase):
                                      before, "the baseline must not be written")
 
 
-class MalformedBaselineTests(TempDirTestCase):
+class BaselineInputTests(TempDirTestCase):
     def run_main(self, baseline: Path, *extra: str, encoding=None):
         with mock.patch.object(guard, "measure", return_value=measurement({"a.vrf": CLEAN_ENTRY})) as measured:
             code, output, _ = run_cli(
-                guard.main, "--baseline", baseline, "--exe", sys.executable,
+                lambda: sc.run_baseline_cli(guard.main), "--baseline", baseline, "--exe", sys.executable,
                 *extra, prog="check_corpus_baseline.py", merged=True, encoding=encoding)
         return code, output, measured
+
+    def test_inaccessible_corpus_fails_before_measurement(self):
+        root = self.tmp()
+        corpus = root / "corpus"
+        corpus.mkdir()
+        baseline = root / "baseline.json"
+        with denied_stat(corpus), mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):
+            code, output, measured = self.run_main(baseline, "--corpus", corpus)
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("SKIP:", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+        self.assertFalse(baseline.exists())
 
     def test_malformed_baseline_path_on_a_restricted_console(self):
         baseline = self.tmp() / "baseline-결과.json"

@@ -17,7 +17,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
+from support import TempDirTestCase, denied_stat, malformed_manifests, read_parquet, run_cli
+import summary_counters as sc
 import check_export_baseline as guard
 
 
@@ -859,7 +860,8 @@ class MainTests(TempDirTestCase):
                 os.environ["VRFKIT_CORPUS_DIR"] = corpus_dir
             if require is not None:
                 os.environ["VRFKIT_REQUIRE_CORPUS"] = require
-            code, output, _ = run_cli(guard.main, "--baseline", root / "baseline.json", "--exe",
+            code, output, _ = run_cli(lambda: sc.run_baseline_cli(guard.main),
+                                      "--baseline", root / "baseline.json", "--exe",
                                       sys.executable, *extra, prog="check_export_baseline.py",
                                       merged=True, encoding=encoding)
         return code, output, measured
@@ -927,6 +929,18 @@ class MainTests(TempDirTestCase):
         measured.assert_not_called()
         self.assertEqual(baseline.read_bytes(), original)
         self.assertIn("--replay", err.getvalue())
+
+    def test_inaccessible_replay_fails_before_measurement(self):
+        root = self.tmp()
+        replay = root / "match.vrf"
+        replay.write_bytes(b"replay")
+        with denied_stat(replay):
+            code, output, measured = self.run_main(root, "--replay", "match.vrf", corpus_dir=str(root))
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("SKIP:", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
 
     def test_a_missing_replay_skips_unless_required(self):
         root = self.tmp()

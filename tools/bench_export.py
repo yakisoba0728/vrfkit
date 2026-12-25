@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_json, console
+from atomic_io import atomic_write_json, console, path_exists
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "bench.json"
@@ -102,7 +102,7 @@ def main() -> int:
 
     if sc.no_exe(args.exe):
         return 2
-    if not args.replay.exists():
+    if not path_exists(args.replay):
         return sc.missing_input(f"no replay at {args.replay}", False)
     key = TIMINGS[args.checkpoints]
     try:

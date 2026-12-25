@@ -37,7 +37,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, sha256_file, strict_json_loads
+from atomic_io import (CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, path_exists, sha256_file,
+                       strict_json_loads)
 from wire_bits import column_rows, read_parquet, require_projection
 
 REPO = Path(__file__).resolve().parent.parent
@@ -554,7 +555,7 @@ def main() -> int:
         console(refusal, file=sys.stderr)
         return 2
     replay = sc.baseline_input(args.replay, stored.get("replay", ""))
-    if replay is None or not replay.exists():
+    if replay is None or not path_exists(replay):
         return sc.missing_input("no replay named (pass --replay or store one in the baseline)"
                                 if replay is None else f"replay not present ({replay})",
                                 args.require_input or obsolete)

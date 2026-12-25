@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from atomic_io import console  # noqa: E402
+from atomic_io import console, is_file, path_exists  # noqa: E402
 from validate_corpus import COUNTERS, oracle_entry  # noqa: E402
 from corpus_scan import find_replays  # noqa: E402
 import summary_counters as sc  # noqa: E402
@@ -127,13 +127,13 @@ def main() -> int:
         console(refusal, file=sys.stderr)
         return 2
     corpus = sc.baseline_input(args.corpus, stored.get("corpus", ""))
-    if corpus is None or not corpus.exists():
+    if corpus is None or not path_exists(corpus):
         return sc.missing_input("no corpus named (pass --corpus or store one in the baseline)"
                                 if corpus is None else f"corpus not present ({corpus})",
                                 args.require_input)
     if not args.update:
         # With no reference, preserve the empty-corpus skip without running any oracles.
-        if not stored and not args.baseline.is_file() and not find_replays(corpus, recursive=True):
+        if not stored and not is_file(args.baseline) and not find_replays(corpus, recursive=True):
             return sc.missing_input(f"no .vrf under {corpus}", args.require_input)
         if sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
             return 2

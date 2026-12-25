@@ -37,6 +37,27 @@ def malformed_manifests(valid):
         yield key, '{"extra": ' + value + (", " if valid else "") + suffix
 
 
+@contextlib.contextmanager
+def denied_stat(target):
+    """Simulate Python 3.14 Path predicates on an inaccessible file or directory."""
+    def denied(method):
+        original = getattr(Path, method)
+
+        def check(path, *args, **kwargs):
+            if path != target:
+                return original(path, *args, **kwargs)
+            if method == "stat":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return False
+
+        return check
+
+    with contextlib.ExitStack() as stack:
+        for name in ("stat", "exists", "is_file", "is_dir", "is_symlink"):
+            stack.enter_context(mock.patch.object(Path, name, denied(name)))
+        yield
+
+
 def link_denied(exc):
     """Only permissions and filesystems without link support warrant a fallback."""
     return (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (1, 50, 1314)
