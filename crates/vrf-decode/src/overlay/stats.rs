@@ -27,7 +27,8 @@ pub enum DecodeErrorKind {
     /// Decoder finished but bits remained unconsumed: the type is narrower
     /// than the field, or not its layout.
     Residual,
-    /// Zero-bit payload with a non-zero-expecting type.
+    /// Zero-bit payload with a non-zero-expecting type, or no payload bytes
+    /// for a non-zero `bit_count`.
     ZeroBits,
     /// The bits are not a valid encoding of the type: an IntPacked that never
     /// terminates or overflows, a length prefix longer than the payload or its

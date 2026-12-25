@@ -358,6 +358,9 @@ pub fn resolve_field_type_with_checksum(
 
 /// [`resolve_field_type_with_checksum`] with the group's cacheable hash state
 /// in hand: the same resolution, without re-hashing the path per leaf.
+///
+/// A refused handle conflict is not tallied here; a caller that counts
+/// `handle_conflicts_refused` goes through [`resolve_overlay`].
 #[must_use]
 pub fn resolve_field_type_with_checksum_hashed(
     table: &OverlayTable,

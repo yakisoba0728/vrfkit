@@ -4,7 +4,7 @@
 
 use vrf_bitio::{BitError, BitReader};
 
-/// Maximum fields per element; the elements read here carry at most five.
+/// Maximum fields per element; the most seen is six (13.09 `RoundResults`).
 pub(crate) const MAX_FIELDS_PER_ELEMENT: u32 = 8;
 
 /// Maximum bits in one field payload, against runaway on corrupt data.
