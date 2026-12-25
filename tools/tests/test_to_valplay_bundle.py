@@ -175,6 +175,12 @@ class Converted(NamedTuple):
         return self.files["movement.ndjson"].decode("utf-8").splitlines()
 
 
+def normalize_rpc_param(rpc_name, param, value, is_raw, tally=None) -> dict | None:
+    """`_rpc_param_pair` as the one-member dict it describes."""
+    pair = bundle._rpc_param_pair(rpc_name, param, value, is_raw, tally)
+    return None if pair is None else {pair[0]: pair[1]}
+
+
 def run(fields=MINIMAL_FIELD_ROWS, *, verbose=False, **tables) -> Converted:
     """Convert a fresh `write_export` of `fields` and `tables`."""
     printed = io.StringIO()
@@ -754,9 +760,13 @@ class TransactionalConversionTests(TempDirTestCase):
             stream = io.StringIO()
             stream.close()
             return stream
-        stream = mock.Mock(encoding="utf-8")
-        stream.write.side_effect = OSError("stderr closed")
-        return stream
+        class Broken(io.StringIO):
+            encoding = "utf-8"
+
+            def write(self, text):
+                raise OSError("stderr closed")
+
+        return Broken()
 
     def test_stage_cleanup_and_stderr_failures_keep_the_original_error(self):
         for kind in ("closed", "broken"):
@@ -1129,6 +1139,34 @@ class ShotEventTests(unittest.TestCase):
         self.assertEqual((shot["is_transient"], shot["is_local_effect"]), (False, True))
         self.assertIs(self.build_shot({})["is_transient"], True)
 
+    def test_an_undecoded_wire_boolean_passes_through_unchanged(self):
+        """An untyped blob is not truth: bool({...}) would publish a zero bit as true."""
+        blob = {"BitCount": 1, "Data": "AA=="}
+        shot = self.build_shot({"bTransient": blob, "bLocalEffect": blob})
+        self.assertEqual((shot["is_transient"], shot["is_local_effect"]), (blob, blob))
+
+    def test_attack_vectors_numbered_past_15_are_counted(self):
+        vectors = {f"FiringState.AttackVector.{i}": (i, 0.0, 0.0) for i in (1, 16, 17)}
+
+        def decoded(blob, spec, tag_table, tally=None):
+            return vectors if spec is bundle._EFFECT_VECTORS else {}
+
+        tally = bundle._Tally()
+        with mock.patch.object(bundle, "_decode_effect_blob", decoded):
+            shot = bundle._build_shot_event(bundle._ShotContext({}), 1, 2, 3, 4, 5, {},
+                                            bundle._EffectBlobs(), tally)["shot"]
+        self.assertEqual(shot["attack_vectors"], [{"x": 1, "y": 0.0, "z": 0.0}])
+        self.assertEqual(tally["shot_attack_vectors_unpublished"], 2)
+
+    def test_a_repeated_effect_tag_keeps_the_last_value_and_is_counted(self):
+        tally = bundle._Tally()
+        with mock.patch.object(bundle, "_decode_effect_elements",
+                               return_value=[(7, 1.0), (8, 5.0), (7, 2.0)]):
+            decoded = bundle._decode_effect_blob(
+                bundle._EffectBlob(b"", 0), bundle._EFFECT_FLOATS, {7: "A"}, tally)
+        self.assertEqual(decoded, {"A": 2.0, "8": 5.0})
+        self.assertEqual(tally["effect_duplicate_tags"], 1)
+
     def test_an_undecoded_alliance_filter_passes_through_unchanged(self):
         """An untyped AllianceFilter's raw blob passes through, never a repr."""
         blob = {"BitCount": 3, "Data": "Aw=="}
@@ -1310,6 +1348,23 @@ class EffectPayloadWindowTests(unittest.TestCase):
                 self.assertEqual(elements, expected)
                 self.assertEqual(tally["effect_half_read_pairs"], half_read)
                 self.assertEqual(tally["effect_array_residual_bits"], half_read)
+
+    def test_a_leaf_with_unread_declared_bits_is_not_trusted(self):
+        """A widened member reads short of its window (an f64 30.0 read as an
+        f32 is 0.0); Rust rejects the underread, so the half is unreadable."""
+        head, end = "020210", "0000"
+        wide = struct.pack("<d", 30.0).hex()
+        for spec, raw, expected in (
+            (bundle._EFFECT_FLOATS, head + "100212" "80" + wide + end, [(1, None)]),
+            (bundle._EFFECT_FLOATS, head + "20020012" "40" "0000803f" + end, [(None, 1.0)]),
+            (bundle._EFFECT_OBJECTS, "020220100222" "20" "0400" + end, [(1, None)]),
+        ):
+            with self.subTest(raw=raw):
+                data, tally = bytes.fromhex(raw), bundle._Tally()
+                elements = bundle._decode_effect_elements(data, len(data) * 8, spec, tally)
+                self.assertEqual(elements, expected)
+                self.assertEqual(tally["effect_half_read_pairs"], 1)
+                self.assertEqual(tally["effect_array_residual_bits"], 0)
 
     def test_short_tag_preserves_its_value_and_the_next_element(self):
         # Given: a one-bit tag, a full float 1.0, then tag 2 / float 2.0.
@@ -2089,38 +2144,34 @@ class FlatPathTallyTests(unittest.TestCase):
         self.assertEqual(parts, [("Rounds[0][1]", None), ("Damage", None)])
         self.assertEqual(tally["unparsable_path_segments"], 1)
 
+    @staticmethod
+    def nest(*steps):
+        """(payload, tally) after `_set_nested` of each (path, value) in order."""
+        payload, tally = {}, bundle._Tally()
+        for path, value in steps:
+            bundle._set_nested(payload, bundle._parse_field_path(path), value, tally)
+        return payload, tally
+
     def test_a_scalar_overwritten_by_a_nested_value_is_counted(self):
-        tally = bundle._Tally()
-        payload = {}
-        bundle._set_nested(payload, bundle._parse_field_path("Foo"), 1, tally)
-        bundle._set_nested(payload, bundle._parse_field_path("Foo.Bar"), 2, tally)
+        payload, tally = self.nest(("Foo", 1), ("Foo.Bar", 2))
         self.assertEqual(payload, {"Foo": {"Bar": 2}})
         self.assertEqual(tally["payload_shape_conflicts"], 1)
 
     def test_a_nested_value_overwritten_by_a_scalar_is_counted(self):
-        tally = bundle._Tally()
-        payload = {}
-        bundle._set_nested(payload, bundle._parse_field_path("Foo.Bar"), 2, tally)
-        bundle._set_nested(payload, bundle._parse_field_path("Foo"), 1, tally)
+        payload, tally = self.nest(("Foo.Bar", 2), ("Foo", 1))
         self.assertEqual(payload, {"Foo": 1})
         self.assertEqual(tally["payload_shape_conflicts"], 1)
 
     def test_members_rebuilt_after_a_conflict_are_still_members(self):
         """'Foo', 'Foo.Bar', 'Foo': both replacements restructure the key."""
-        tally = bundle._Tally()
-        payload = {}
-        for path, value in (("Foo", 1), ("Foo.Bar", 2), ("Foo", 3)):
-            bundle._set_nested(payload, bundle._parse_field_path(path), value, tally)
+        payload, tally = self.nest(("Foo", 1), ("Foo.Bar", 2), ("Foo", 3))
         self.assertEqual(payload, {"Foo": 3})
         self.assertEqual(tally["payload_shape_conflicts"], 2)
         self.assertEqual(tally["property_key_collisions"], 0)
 
     def test_ordinary_nesting_is_not_counted(self):
-        tally = bundle._Tally()
-        payload = {}
-        for path, value in (("Rounds[0].Damage", 5), ("Rounds[1].Damage", 7),
-                            ("Rounds[0].Kills", 2), ("Plain", 1)):
-            bundle._set_nested(payload, bundle._parse_field_path(path), value, tally)
+        _, tally = self.nest(("Rounds[0].Damage", 5), ("Rounds[1].Damage", 7),
+                             ("Rounds[0].Kills", 2), ("Plain", 1))
         self.assertEqual(tally["payload_shape_conflicts"], 0)
         self.assertEqual(tally["unparsable_path_segments"], 0)
         self.assertEqual(tally["property_key_collisions"], 0)
@@ -2130,7 +2181,7 @@ class FlatPathTallyTests(unittest.TestCase):
         for param in ("LifeChangeEvents[0].LifeResult",
                       "LifeChangeBySection[1].Amount"):
             self.assertIsNone(
-                bundle._normalize_rpc_param(
+                normalize_rpc_param(
                     "MulticastNotifyDamage_Point", param, 3, False
                 )
             )
@@ -2539,7 +2590,7 @@ class RpcArrayChildTests(unittest.TestCase):
             ("MulticastSetPath", "NetworkedProjectilePath[0].Location"),
         ):
             with self.subTest(rpc=rpc, param=param):
-                self.assertIsNone(bundle._normalize_rpc_param(rpc, param, 7, False))
+                self.assertIsNone(normalize_rpc_param(rpc, param, 7, False))
 
     def test_sound_the_alarm_children_keep_only_the_parent_blob(self):
         common = {"time_ms": 20, "packet_id": 2, "actor": 7,
@@ -2647,7 +2698,7 @@ class AdapterMappingTests(unittest.TestCase):
                               (9, "regional_damage__unknown_9")):
             with self.subTest(ordinal=ordinal):
                 self.assertEqual(
-                    bundle._normalize_rpc_param(self.DAMAGE, "RegionalDamage", ordinal, False),
+                    normalize_rpc_param(self.DAMAGE, "RegionalDamage", ordinal, False),
                     {"RegionalDamage": name})
 
     def test_alliance_ordinals_follow_the_enum(self):
@@ -2663,17 +2714,17 @@ class AdapterMappingTests(unittest.TestCase):
         for wire in ("bDamageKilledTarget", "bAliveAfterDamage", "bIsWallPenetration",
                      "bEquippableUsedZoomed", "bEquippableUsedInFocusMode"):
             with self.subTest(param=wire):
-                self.assertEqual(bundle._normalize_rpc_param(self.DAMAGE, wire, True, False),
+                self.assertEqual(normalize_rpc_param(self.DAMAGE, wire, True, False),
                                  {wire[1:]: True})
 
     def test_equippable_used_takes_the_reference_shape(self):
         self.assertEqual(
-            bundle._normalize_rpc_param(self.DAMAGE, "EquippableUsed", 1234, False),
+            normalize_rpc_param(self.DAMAGE, "EquippableUsed", 1234, False),
             {"EquippableUsed": {"NetGuid": 1234, "Name": None, "ClassPath": None,
                                 "Category": "unknown"}})
         blob = {"BitCount": 16, "Data": "fwE="}
         self.assertEqual(
-            bundle._normalize_rpc_param(self.DAMAGE, "EquippableUsed", blob, True),
+            normalize_rpc_param(self.DAMAGE, "EquippableUsed", blob, True),
             {"EquippableUsed": blob})
 
     def test_fire_mode_comes_from_the_firing_state_name(self):
@@ -2885,6 +2936,12 @@ class ActorLifecycleEventTests(unittest.TestCase):
         for line in ("actor_closed: 0", "actor_dormant: 0", "actor_lifecycle_unknown: 1"):
             self.assertIn(f"    {line}\n", result.printed)
 
+    def test_a_missing_spawn_axis_stays_null_instead_of_becoming_zero(self):
+        event, = run(actors=[{"event": "open", "actor": 5, "spawn_x": 5.0,
+                              "spawn_pitch": 1.5}]).events("actor_spawned")
+        self.assertEqual(event["location"], {"x": 5, "y": None, "z": None})
+        self.assertEqual(event["rotation"], {"pitch": 1.5, "yaw": None, "roll": None})
+
     def test_spawn_channel_and_rotation_cross_without_fabrication(self):
         rows = [
             {
@@ -2967,6 +3024,11 @@ class UpstreamAccountingForwardingTests(unittest.TestCase):
         self.assertNotIn(b"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", raw)
         self.assertNotIn(b"99999999-8888-7777-6666-555555555555", raw)
 
+    def test_a_null_group_list_reads_as_no_declarations(self):
+        """`null` is the manifest's own "not declared", as `_write_manifest` reads it."""
+        result = run(manifest={"replay_version": "5.3.2", "net_field_export_groups": None})
+        self.assertIsNone(result.manifest["net_field_export_groups"])
+
     def test_an_export_without_quality_publishes_null_not_zeroes(self):
         """A visible absence, never zeroes that claim nothing was lost."""
         result = run(manifest={"replay_version": "5.3.2"})
@@ -3017,6 +3079,24 @@ class AdapterAccountingTests(unittest.TestCase):
             adapter["upstream_row_counts"]["event_rows"],
             {"declared": 2, "observed": 2, "agrees": True},
         )
+
+    def test_timeline_events_written_is_measured_from_the_writes(self):
+        """A lost entry must show as fewer lines written than rows read."""
+        real = bundle._EventPlan.add_encoded
+
+        def lose_one(plan, entries, through, *extra):
+            if entries and '"server_timeline_event"' in entries[0][2]:
+                entries.popleft()
+            real(plan, entries, through, *extra)
+
+        with mock.patch.object(bundle._EventPlan, "add_encoded", lose_one):
+            result = run(timeline=[{"group": "roundStarted", "time1": 5},
+                                   {"group": "spikePlanted", "time1": 9}])
+        adapter = result.manifest["adapter"]
+        self.assertEqual(adapter["server_timeline_rows_read"], 2)
+        self.assertEqual(adapter["server_timeline_events_written"],
+                         len(result.events("server_timeline_event")))
+        self.assertEqual(adapter["server_timeline_events_written"], 1)
 
     def test_a_declared_count_its_own_table_contradicts_is_reported(self):
         """Counted with both numbers published; never repaired or refused."""
@@ -3095,6 +3175,9 @@ class AdapterAccountingTests(unittest.TestCase):
                 "non_finite_movement_rows",
                 "raw_blobs_unavailable",
                 "damaged_bone_undecoded",
+                "non_finite_event_values",
+                "effect_duplicate_tags",
+                "shot_attack_vectors_unpublished",
             ]),
         )
 
@@ -3150,6 +3233,41 @@ class NonFiniteMovementTests(unittest.TestCase):
         result = run(movement=movement)
         self.assertEqual(result.tally["non_finite_movement_rows"], 0)
         self.assertIn("non_finite_movement_rows", result.manifest["adapter"]["losses"])
+
+
+class NonFiniteEventValueTests(unittest.TestCase):
+    """A non-finite number is written as the encoder spells it (a strict parser
+    rejects the line) and counted, per number."""
+
+    BASE = {"time_ms": 10, "packet_id": 1, "actor": 101, "group_path": "PlayerState",
+            "bit_count": 64}
+
+    def test_property_and_spawn_values_are_counted_and_published_unchanged(self):
+        nan, inf = float("nan"), float("inf")
+        result = run(
+            [{**self.BASE, "field_name": "Health", "value_f64": nan},
+             {**self.BASE, "field_name": "Armor", "value_f64": inf}],
+            actors=[{"event": "open", "actor": 5, "spawn_x": nan, "spawn_y": 1.0,
+                     "spawn_z": 1.0}])
+        lines = result.files["events.ndjson"]
+        self.assertIn(b'"payload":{"Health":NaN,"Armor":Infinity}', lines)
+        self.assertIn(b'"location":{"x":NaN,"y":1,"z":1}', lines)
+        self.assertEqual(result.tally["non_finite_event_values"], 3)
+        self.assertEqual(
+            result.manifest["adapter"]["losses"]["non_finite_event_values"], 3)
+
+    def test_an_rpc_value_republished_by_its_shot_event_counts_once_per_line(self):
+        prefix = "ReplayPlayContinuousEffectAtLocation."
+        result = run([{**self.BASE, "group_path": SHOT_RPC, "handle": 3,
+                       "field_name": prefix + "StartMovementTime",
+                       "value_f64": float("-inf")}])
+        self.assertEqual(len(result.events("valorant_shot_received")), 1)
+        self.assertEqual(result.tally["non_finite_event_values"], 2)
+
+    def test_strings_that_merely_spell_a_non_finite_number_are_not_counted(self):
+        result = run([{**self.BASE, "field_name": "Name", "value_str": "NaN -Infinity"},
+                      {**self.BASE, "field_name": "Health", "value_f64": 1.5}])
+        self.assertEqual(result.tally["non_finite_event_values"], 0)
 
 
 class ServerTimelineEventTests(unittest.TestCase):
