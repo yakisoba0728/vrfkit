@@ -766,7 +766,8 @@ pub(super) fn classify_field_route(
 /// A flattened array this module expands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArrayKind {
-    /// `CombatReportComponent.Rounds`: the overlay, then [`decode_array_leaf`].
+    /// `CombatReportComponent.Rounds`: the overlay, then
+    /// [`combat_report_fallback`] where it has no entry.
     Rounds,
     /// `AbilityCastsThisRound`, whose `Effects` array the walker sees only
     /// through [`ABILITY_CASTS_SCHEMA`].
@@ -906,6 +907,7 @@ impl ExportSink<'_> {
         let group_path = &*self.current_group_path;
         let group_hash = self.current_group_hash;
         let mut leaves: SmallVec<[Option<Leaf>; 16]> = SmallVec::new();
+        let legacy = !self.release_1310_layouts();
         let mut resolved_cache: SmallVec<[(u32, Option<FieldType>); 16]> = SmallVec::new();
         for f in flattened {
             let name = declared_at(&names, f.handle);
@@ -936,9 +938,16 @@ impl ExportSink<'_> {
                 _ => resolved,
             };
             let leaf = match route {
-                None => resolved
-                    .filter(|t| !matches!(t, FieldType::Raw | FieldType::Skip))
-                    .map(Leaf::Field),
+                // An entry that says Raw or Skip is a decision, not a gap:
+                // only no entry at all falls through to the CombatReport names.
+                None => match resolved {
+                    None if kind == ArrayKind::Rounds => {
+                        combat_report_fallback(f.handle, name, legacy)
+                    }
+                    Some(FieldType::Raw | FieldType::Skip) => None,
+                    typed => typed,
+                }
+                .map(Leaf::Field),
                 Some(route) => {
                     let checksum = group
                         .and_then(|group| group.get_field(f.handle))
@@ -968,15 +977,9 @@ impl ExportSink<'_> {
         for (f, leaf) in flattened.iter().zip(leaves) {
             let value = {
                 let errors = &mut self.stats.array_leaf_decode_errors;
-                match leaf {
-                    Some(leaf) => decode_leaf(leaf, f, errors, self.retain_rows),
-                    // CombatReport-only: handle 3 is Int32 there and an FString in
-                    // AbilityCastsThisRound.
-                    None if kind == ArrayKind::Rounds => {
-                        decode_array_leaf(f, errors, self.retain_rows)
-                    }
-                    None => FieldValue::None,
-                }
+                leaf.map_or(FieldValue::None, |leaf| {
+                    decode_leaf(leaf, f, errors, self.retain_rows)
+                })
             };
             // `f.path` carries its own leading separator: "Rounds[0].RoundNumber".
             self.push_child(f.handle, &[parent, &f.path], f, value);
@@ -1406,21 +1409,41 @@ pub(super) fn decode_leaf_with_stats(
     })
 }
 
-/// The CombatRoundReports descriptor is the fallback for leaves whose
-/// names the overlay could not resolve.
-fn decode_array_leaf(field: &FlattenedField, failures: &mut u64, retain: bool) -> FieldValue {
-    let field_type = match field.handle {
-        3 | 5 | 19 | 21 | 46 | 81 | 96 => FieldType::Int32,
-        18 | 20 | 47 | 82 => FieldType::Float,
-        22 | 25 | 48 | 49 | 83 | 84 | 103 => FieldType::Bool,
-        23 | 45 | 80 => FieldType::EnumByte,
-        13 | 24 | 50 | 85 | 98 => FieldType::ObjectNetGuid,
-        11 => FieldType::FString,
-        12 => FieldType::FName,
-        _ => return FieldValue::None,
+/// The CombatRoundReports members, by their pre-13.10 handle and name
+/// (`tools/combat_reports.py` `NAMES`): the fallback for leaves the overlay has
+/// no entry for. A handle alone does not identify a member, because 13.10
+/// inserts members and moves the later ones (`Hits` sits where `Damage` did),
+/// so a row applies only to its own name, or to an undeclared handle on the
+/// legacy layout.
+fn combat_report_fallback(handle: u32, declared: Option<&str>, legacy: bool) -> Option<FieldType> {
+    let (name, field_type) = match handle {
+        3 => ("RoundNum", FieldType::Int32),
+        5 => ("RoundNumber", FieldType::Int32),
+        11 => ("ParticipantSubject", FieldType::FString),
+        12 => ("ParticipantTeamName", FieldType::FName),
+        13 => ("ParticipantCharacterIcon", FieldType::ObjectNetGuid),
+        18 => ("DamageDealt", FieldType::Float),
+        19 => ("HitsDealt", FieldType::Int32),
+        20 => ("DamageRecieved", FieldType::Float),
+        21 => ("HitsRecieved", FieldType::Int32),
+        22 => ("bDidKill", FieldType::Bool),
+        23 => ("AssistType", FieldType::EnumByte),
+        24 => ("ParticipantsKillerState", FieldType::ObjectNetGuid),
+        25 => ("bWasKiller", FieldType::Bool),
+        45 | 80 => ("Region", FieldType::EnumByte),
+        46 | 81 => ("Hits", FieldType::Int32),
+        47 | 82 => ("Damage", FieldType::Float),
+        48 | 83 => ("bIsWallPen", FieldType::Bool),
+        49 | 84 => ("bIsKill", FieldType::Bool),
+        50 | 85 => ("DestroyedArmor", FieldType::ObjectNetGuid),
+        96 => ("CombatReportIndex", FieldType::Int32),
+        98 => ("ResurrectorPlayerState", FieldType::ObjectNetGuid),
+        103 => ("bDied", FieldType::Bool),
+        _ => return None,
     };
-
-    decode_leaf_with_stats(field_type, field, failures, retain)
+    declared
+        .map_or(legacy, |declared| declared == name)
+        .then_some(field_type)
 }
 
 #[cfg(test)]
@@ -4088,6 +4111,112 @@ mod tests {
             .find(|row| row.field_name.as_deref() == Some("Rounds[0].Reports[0].HUDConfig"))
             .expect("the HUDConfig child");
         assert_eq!(hud_row.value_i64(), None);
+    }
+
+    /// A CombatReport class with no overlay entries: every leaf is typed by
+    /// the fallback or not at all.
+    const OTHER_COMBAT: &str =
+        "/Game/GameModes/Bomb/Other_CombatReportComponent.Other_CombatReportComponent_C";
+
+    /// The value of the row named `name`, after checking it was emitted.
+    fn child<'a>(records: &'a RecordBuffers, name: &str) -> &'a FieldRecord {
+        records
+            .fields
+            .iter()
+            .find(|row| row.field_name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no row {name}"))
+    }
+
+    #[test]
+    fn combat_report_13_10_hits_at_a_legacy_damage_handle_is_not_a_float() {
+        // 13.10 moved Hits to 47, the legacy handle of the float Damage.
+        let regions = one_leaf(47, &unpack(&3i32.to_le_bytes()));
+        let dealt = one_leaf(45, &regions);
+        let interactions = one_leaf(26, &dealt);
+        let reports = one_leaf(10, &interactions);
+        let bits = one_leaf(4, &reports);
+        let (records, stats) = export_array(
+            (OTHER_COMBAT, "Rounds", 0),
+            &[
+                (4, "Reports", 0),
+                (10, "Interactions", 0),
+                (26, "DealtInteractions", 0),
+                (45, "RegionalDamageInteractions", 0),
+                (47, "Hits", 0),
+            ],
+            &bits,
+            Some("++Ares-Core+release-13.10"),
+        );
+        let hits = child(
+            &records,
+            "Rounds[0].Reports[0].Interactions[0].DealtInteractions[0]\
+             .RegionalDamageInteractions[0].Hits",
+        );
+        assert_eq!(values(hits), (None, None, None, None));
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+    }
+
+    #[test]
+    fn combat_report_fallback_needs_the_declared_legacy_name() {
+        let word = unpack(&7i32.to_le_bytes());
+        // Legacy handle 3 is RoundNum; another name there is another member.
+        let (records, stats) = export_array(
+            (OTHER_COMBAT, "Rounds", 0),
+            &[(3, "SomethingElse", 0)],
+            &one_leaf(3, &word),
+            Some(MEASURED_BUILD),
+        );
+        let row = child(&records, "Rounds[0].SomethingElse");
+        assert_eq!(values(row), (None, None, None, None));
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+
+        // The legacy name types on either layout.
+        for branch in [MEASURED_BUILD, "++Ares-Core+release-13.10"] {
+            let (records, _) = export_array(
+                (OTHER_COMBAT, "Rounds", 0),
+                &[(3, "RoundNum", 0)],
+                &one_leaf(3, &word),
+                Some(branch),
+            );
+            assert_eq!(child(&records, "Rounds[0].RoundNum").value_i64(), Some(7));
+        }
+
+        // With no declared name, only the legacy layout vouches for the handle.
+        for (branch, expected) in [
+            (MEASURED_BUILD, Some(7)),
+            ("++Ares-Core+release-13.10", None),
+        ] {
+            let (records, _) = export_array(
+                (OTHER_COMBAT, "Rounds", 0),
+                &[],
+                &one_leaf(3, &word),
+                Some(branch),
+            );
+            assert_eq!(
+                child(&records, "Rounds[0]._h3").value_i64(),
+                expected,
+                "{branch}"
+            );
+        }
+    }
+
+    #[test]
+    fn combat_report_fallback_leaves_a_raw_overlay_entry_alone() {
+        // The Bomb class keeps this container name Raw in the overlay; legacy
+        // handle 45 is the Region byte.
+        let (records, stats) = export_array(
+            (
+                "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
+                "Rounds",
+                0,
+            ),
+            &[(45, "RegionalDamageInteractions", 0)],
+            &one_leaf(45, &unpack(&[2u8])),
+            Some(MEASURED_BUILD),
+        );
+        let row = child(&records, "Rounds[0].RegionalDamageInteractions");
+        assert_eq!(values(row), (None, None, None, None));
+        assert_eq!(stats.array_leaf_decode_errors, 0);
     }
 
     /// The nested array has a complete leaf followed by a second handle
