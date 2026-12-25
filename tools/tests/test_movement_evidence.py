@@ -1,11 +1,46 @@
-"""Physical row provenance in filtered main and checkpoint actor tables."""
+"""Physical row provenance and exact coordinate types for movement tables."""
 from __future__ import annotations
+
+import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
-from movement_evidence import checkpoint_registries
+from support import TempDirTestCase, dictionary_columns
+from movement_evidence import Movement, checkpoint_registries
+
+
+class MovementCoordinateTypes(unittest.TestCase):
+    def test_rejects_coercions_and_dictionary_nulls(self):
+        columns = {name: [8, 12] for name in Movement.INTS}
+        columns.update({name: [1.5, 0.] for name in Movement.FLOATS})
+        nullable = pa.array([8, None])
+        cases = [
+            pa.array([8.5, 12.5], type=pa.float32()), pa.array([8., 12.]),
+            pa.array([True, False]), pa.array(["8", "12"]), pa.array([-1, 8]),
+            pa.array([1 << 32, 8]), pa.array([1 << 32, 8], type=pa.uint64()),
+        ]
+        encoded = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), nullable)
+        for name in Movement.INTS:
+            for values in (*cases, nullable, encoded):
+                with self.subTest(column=name, dtype=values.type, values=values.to_pylist()):
+                    message = "missing movement coordinates" if None in values.to_pylist() else name
+                    with self.assertRaisesRegex(ValueError, message):
+                        Movement(pa.table(columns | {name: values}))
+
+    def test_alternate_integer_widths_preserve_clocks_and_float_samples(self):
+        columns = {"character_net_guid": [20, 20], "packet_id": [8, 12],
+                   "time_ms": [98, 106], "timestamp": [98, 99]}
+        floats = {name: [1.5, 0.] for name in Movement.FLOATS}
+        for kind in (pa.int8(), pa.int16(), pa.int32(), pa.int64(),
+                     pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
+            with self.subTest(kind=kind):
+                ints = {k: pa.array(v, type=kind) for k, v in columns.items()}
+                table = pa.table(ints | floats)
+                for data in (table, dictionary_columns(table, *Movement.INTS)):
+                    before, after = Movement(data).bracket(20, {"packet_id": 10, "time_ms": 100})
+                    self.assertEqual((before["packet_id"], after["packet_id"]), (8, 12))
+                    self.assertEqual((before["pos_x"], after["yaw"]), (1.5, 0.))
 
 
 class CheckpointActors(TempDirTestCase):

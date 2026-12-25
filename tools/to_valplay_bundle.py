@@ -49,7 +49,7 @@ from atomic_io import (best_effort_stderr, console, display_text, is_dir, is_fil
                        load_manifest, path_exists, path_lexists, remove_tree, require_descendant)
 from export_scan import declaration_groups  # noqa: E402
 from wire_bits import (Bits, WireError, column_rows, column_values, read_net_guids,  # noqa: E402
-                       read_parquet, require_projection, valid_window)
+                       read_parquet, require_projection, uint32_column, valid_window)
 
 
 # ---------------------------------------------------------------------------
@@ -1435,20 +1435,6 @@ def _typed_values(batch, intern):
     return _TypedValues(values.tolist(), count > 1, masks["value_bool"], numeric, missing)
 
 
-def _uint32(column, name, source="fields"):
-    """Accept alternate integer widths only when every value fits the export type."""
-    if column.type == pa.uint32():
-        return column
-    if pa.types.is_dictionary(column.type):
-        column = pc.dictionary_decode(column)
-    if pa.types.is_integer(column.type) or pa.types.is_null(column.type):
-        try:
-            return pc.cast(column, pa.uint32())
-        except pa.ArrowInvalid:
-            pass
-    raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
-
-
 def _column_bytes(column) -> memoryview:
     """Expose contiguous integers to array.frombytes without an intermediate copy."""
     return memoryview(column.to_numpy()).cast("B")
@@ -1475,7 +1461,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         n_rows += batch.num_rows
         for name, values in ints.items():
             values.frombytes(_column_bytes(_required_column(batch, name, "fields")))
-        bits = _uint32(batch.column("bit_count"), "bit_count")
+        bits = uint32_column(batch.column("bit_count"), "bit_count", "fields")
         if bits.null_count == 0 and bit_count_nulls is None:
             bit_count.frombytes(_column_bytes(bits))
         else:
@@ -1494,7 +1480,7 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         unresolved_flags += unresolved.tobytes()
         named_flags += named.tobytes()
         flat_numbers += (bare & typed.numeric).tobytes()
-        guids = pc.cast(_uint32(batch.column("object_net_guid"), "object_net_guid"), pa.int64())
+        guids = pc.cast(uint32_column(batch.column("object_net_guid"), "object_net_guid", "fields"), pa.int64())
         if guids.null_count:
             guids = pc.fill_null(guids, -1)
         obj.frombytes(_column_bytes(guids))
@@ -1728,7 +1714,7 @@ def _required_column(table, name, source):
     # A null would widen integers to float64 or drop a whole joined line.
     column = table.column(name)
     if source == "fields" or name in ("time_ms", "packet_id", "character_net_guid"):
-        column = _uint32(column, name, source)
+        column = uint32_column(column, name, source)
     if column.null_count:
         raise ValueError(f"{source}.parquet column {name!r} carries "
                          f"{column.null_count:,} nulls; the export declares it non-null")

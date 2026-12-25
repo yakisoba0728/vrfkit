@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import InputError, column_records, iter_selected, read_parquet
+from wire_bits import InputError, column_records, iter_selected, read_parquet, uint32_column
 
 
 class Actors:
@@ -93,9 +93,11 @@ class Movement:
     FLOATS = ("pos_x", "pos_y", "pos_z", "vel_x", "vel_y", "vel_z", "yaw")
 
     def __init__(self, table):
-        if any(table[k].null_count for k in self.INTS):
+        coordinates = {k: uint32_column(table[k], k, "movement") for k in self.INTS}
+        if any(column.null_count for column in coordinates.values()):
             raise ValueError("missing movement coordinates")
-        self.data = {k: table[k].to_numpy() for k in self.INTS + self.FLOATS}
+        self.data = {k: column.to_numpy() for k, column in coordinates.items()}
+        self.data.update((k, table[k].to_numpy()) for k in self.FLOATS)
         actor = self.data["character_net_guid"].astype(np.uint64)
         keys = (actor << 32) | self.data["packet_id"].astype(np.uint64)
         self.order = np.argsort(keys, kind="stable")

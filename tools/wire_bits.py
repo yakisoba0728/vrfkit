@@ -590,6 +590,20 @@ def column_records(table, names=None):
         yield dict(zip(names, row, strict=True))
 
 
+def uint32_column(column, name, source):
+    """Accept alternate integer widths only when every value fits the export type."""
+    if column.type == pa.uint32():
+        return column
+    if pa.types.is_dictionary(column.type):
+        column = pc.dictionary_decode(column)
+    if pa.types.is_integer(column.type) or pa.types.is_null(column.type):
+        try:
+            return pc.cast(column, pa.uint32())
+        except pa.ArrowInvalid:
+            pass
+    raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
+
+
 def require_checkpoint_keys(table, *columns):
     for column in columns:
         if table[column].null_count:
