@@ -25,17 +25,28 @@ pub(crate) fn parse_movement_section<const RAW: bool>(
     result: &mut RpcDecodeResult,
     emit: &mut impl FnMut(MovementMove, MovementWire),
 ) -> Result<(), MovementError> {
-    let magic = reader.read_u8()?;
-    if magic != MOVEMENT_MAGIC {
-        return Err(MovementError::InvalidMagic(magic));
-    }
-
-    let mut expected_marker: u8 = 1;
-    while let Some(header) = move_header(reader, expected_marker)? {
+    let mut expected_marker = 1;
+    let mut current = first_move_header(reader)?;
+    while let Some(header) = current {
         let (mv, wire) = parse_single_move::<RAW>(reader, shooter_guid, header)?;
+
+        // A clear sentinel and a zero marker finish the section. Otherwise
+        // check only the sentinel here. A missing or mismatched next marker
+        // must still leave this complete move in the emitted prefix.
+        let mut probe = reader.clone();
+        let last = matches!(probe.read_bits(4), Ok(0));
+        if last {
+            *reader = probe;
+        } else if reader.read_bit()? {
+            return Err(MovementError::ErrorSentinel);
+        }
         emit(mv, wire);
         result.total_moves += 1;
+        if last {
+            break;
+        }
         expected_marker = next_marker(expected_marker);
+        current = move_header(reader, expected_marker)?;
     }
 
     Ok(())
@@ -46,6 +57,25 @@ pub(crate) fn parse_movement_section<const RAW: bool>(
 pub(crate) fn next_marker(marker: u8) -> u8 {
     let next = (marker + 1) & 7;
     if next < 2 { 1 } else { next }
+}
+
+/// A nonempty section starts with magic, marker 1 and the 25-bit header.
+/// Commit the combined read only on that exact prefix. Otherwise the
+/// individual reads preserve the first failure and the empty section case.
+#[inline(always)]
+fn first_move_header(reader: &mut BitReader<'_>) -> Result<Option<u64>, MovementError> {
+    let mut probe = reader.clone();
+    if let Ok(word) = probe.read_bits(36) {
+        if word as u8 == MOVEMENT_MAGIC && (word >> 8) & 7 == 1 {
+            *reader = probe;
+            return Ok(Some(word >> 11));
+        }
+    }
+    let magic = reader.read_u8()?;
+    if magic != MOVEMENT_MAGIC {
+        return Err(MovementError::InvalidMagic(magic));
+    }
+    move_header(reader, 1)
 }
 
 /// Probe the 3-bit marker and 25-bit header in one read. Only the expected
@@ -110,10 +140,9 @@ fn angle_word<const RAW: bool>(
     Ok(word)
 }
 
-/// Parse one MovementMove. The fields it drops all vary on real data; their
-/// meaning is unknown, and with `RAW` they are returned beside it. Always inlined into its one loop: out of line, the
-/// `Result<MovementMove>` was returned through memory and copied again into
-/// `emit` (`validate` -1.4% with it inlined).
+/// Parse the move body up to its error sentinel. With `RAW` the extra
+/// wire fields travel beside the move. Inlining avoids a separate copy
+/// of the result into `emit` (measured -1.4% on `validate`).
 #[inline(always)]
 fn parse_single_move<const RAW: bool>(
     reader: &mut BitReader<'_>,
@@ -163,11 +192,6 @@ fn parse_single_move<const RAW: bool>(
         }
         [0.0; 3]
     };
-
-    let error_sentinel = reader.read_bit()?;
-    if error_sentinel {
-        return Err(MovementError::ErrorSentinel);
-    }
 
     Ok((
         MovementMove {
