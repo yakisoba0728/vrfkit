@@ -165,6 +165,37 @@ class LinkTests(TempDirTestCase):
         self.assertTrue(guard.broken_markdown_anchors(doc, link))
 
 
+class WrappedLinkTests(unittest.TestCase):
+    def test_a_link_whose_text_wraps_over_a_line_end_is_checked(self):
+        text = "see [the movement\nevidence](no_such_file.md) and [ok](USAGE.md)\n\nand [x\ny\nz](gone.md)"
+        self.assertEqual([(n, target) for n, target in guard.local_links(text)],
+                         [(1, "no_such_file.md"), (2, "USAGE.md"), (4, "gone.md")])
+        self.assertEqual(len(guard.check_links(guard.USAGE, text)), 2)
+
+    def test_an_unclosed_bracket_hides_no_later_link(self):
+        text = "range [0,1) here\n| [a](a.md) |\n\n```\n[s](sample.md)\n```\n[b](b.md)"
+        self.assertEqual([target for _, target in guard.local_links(text)], ["a.md", "b.md"])
+
+
+class CrateRowTests(unittest.TestCase):
+    def test_a_mention_outside_a_table_row_is_not_a_row(self):
+        usage = "`vrf-bitio` is used by `vrfkit`.\n\n| Layer | Crate |\n|---|---|\n| CLI | `vrfkit` |"
+        self.assertEqual(guard.check_crates(usage, {"vrf-bitio", "vrfkit"}),
+                         ["crate vrf-bitio has no row in the docs/USAGE.md layer table"])
+
+
+class RouteCountTests(unittest.TestCase):
+    def test_each_doc_states_the_live_route_count(self):
+        live = len(guard.summary_counters.ROUTES)
+        good = {name: f"There are {live} measured\nroutes." for name in ("README.md", "USAGE.md", "DATA.md")}
+        self.assertEqual(guard.check_route_count(good), [])
+        for bad in (f"{live - 2} measured routes", "no figure", f"{live} measured routes, or 16 measured routes"):
+            with self.subTest(bad=bad):
+                problems = guard.check_route_count({**good, "DATA.md": bad})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith("DATA.md:"), problems)
+
+
 class AnchorTests(TempDirTestCase):
     """`check_links` checks only that a linked file exists; these check that a
     linked or cited heading exists by GitHub's slug rules."""

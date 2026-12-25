@@ -63,6 +63,7 @@ from urllib.parse import unquote
 
 from atomic_io import console, path_exists, strict_json_loads, walk_directories
 from package_release import crate_sources, workspace_version
+import summary_counters
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
 
 REPO = Path(__file__).resolve().parent.parent
@@ -143,7 +144,7 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     if report.get("executable_changed") is not False:
         problems.append("build audit executable changed or its integrity result is absent")
     for key, reason in (("build_errors", "build-level errors"), ("failures", "replay failures")):
-        failures = report.get(key, [])
+        failures = report.get(key)
         if not isinstance(failures, list):
             problems.append(f"build audit {key} must be a list")
         elif failures:
@@ -321,8 +322,25 @@ def check_tools(usage: str, shipped=None) -> list[str]:
 def check_crates(usage: str, crates=None) -> list[str]:
     if crates is None:
         crates = _crates()
+    rows = "\n".join(line for line in usage.splitlines() if line.lstrip().startswith("|"))
     return [f"crate {c} has no row in the docs/USAGE.md layer table"
-            for c in sorted(crates) if f"`{c}`" not in usage]
+            for c in sorted(crates) if f"`{c}`" not in rows]
+
+
+ROUTE_COUNT_RE = re.compile(r"\b(\d+)\s+measured\s+routes\b")
+
+
+def check_route_count(docs: dict[str, str]) -> list[str]:
+    """Each doc states the measured array route count summary_counters prints."""
+    live = len(summary_counters.ROUTES)
+    problems = []
+    for name, text in docs.items():
+        quoted = ROUTE_COUNT_RE.findall(text)
+        if not quoted:
+            problems.append(f"{name}: states no measured route count (\"{live} measured routes\")")
+        problems += [f"{name}: says {n} measured routes; there are {live}"
+                     for n in quoted if int(n) != live]
+    return problems
 
 
 def local_links(text: str) -> list[tuple[int, str]]:
@@ -330,12 +348,30 @@ def local_links(text: str) -> list[tuple[int, str]]:
     if "](" not in text:
         return []
     links = []
+
+    def scan(first: int, block: list[str]) -> None:
+        joined = "\n".join(block)
+        for match in LINK_RE.finditer(joined):
+            target = match[2] or match[3]
+            if not target.startswith(("http://", "https://", "mailto:")):
+                links.append((first + joined.count("\n", 0, match.start()), target))
+
+    block: list[str] = []
+    start = 0
     for number, line in unfenced_lines(text):
-        if "](" in line:
-            for _, angle, bare in LINK_RE.findall(CODE_SPAN_RE.sub(" ", line)):
-                target = angle or bare
-                if not target.startswith(("http://", "https://", "mailto:")):
-                    links.append((number, target))
+        line = CODE_SPAN_RE.sub(" ", line)
+        if block and (not line.strip() or number != start + len(block)):
+            scan(start, block)
+            block = []
+        if not block:
+            start = number
+        block.append(line)
+        # Link text may wrap: keep collecting while a "[" is still open.
+        if sum(part.count("[") - part.count("]") for part in block) <= 0:
+            scan(start, block)
+            block = []
+    if block:
+        scan(start, block)
     return links
 
 
@@ -1234,6 +1270,7 @@ def check_docs(fast: bool) -> int:
     checks = [
         check_tools(usage, tools),
         check_crates(usage, crates),
+        check_route_count({**docs, "DATA.md": doc(REPO / "docs/DATA.md")}),
         check_table_sizes(docs),
         stale_table_size_claims(every, table_lengths()),
         check_source_table_size(),
