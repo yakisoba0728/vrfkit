@@ -1300,10 +1300,9 @@ def _write_manifest(manifest: dict, output_dir: Path, adapter: dict):
 class _FieldColumns(NamedTuple):
     """fields.parquet as one sequence per column (row iteration is slow).
 
-    The non-null integer columns are `array.array('q')`: indexing yields a
-    Python int like a list does, at 8 bytes a row instead of ~36; `obj` is
-    that with -1 for a null object_net_guid, and `group_path` is `group_id`
-    (an index into `group_names`).
+    Keep unsigned export columns at four bytes per row. Indexing the arrays
+    returns Python ints. Object IDs use signed 64-bit storage for the null
+    sentinel -1. Group IDs index the shared group_names list.
     `raw_bits` holds bytes only on the rows whose blob a consumer can build
     and None elsewhere. `typed` holds the first populated value. `multiple`
     and `has_bool` preserve the original diagnostics and boolean name rule.
@@ -1449,18 +1448,18 @@ def _uint32(column, name, source="fields"):
     raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
 
 
-def _int64_chunk(column) -> memoryview:
-    """Expose contiguous int64 bytes to array.frombytes without an intermediate copy."""
-    return memoryview(pc.cast(column, pa.int64()).to_numpy()).cast("B")
+def _column_bytes(column) -> memoryview:
+    """Expose contiguous integers to array.frombytes without an intermediate copy."""
+    return memoryview(column.to_numpy()).cast("B")
 
 
 def _load_field_columns(batches, group_index) -> _FieldColumns:
     """Materialize only the current complete packets, sharing path ids across windows."""
-    ints = {name: array.array("q") for name in
+    ints = {name: array.array("I") for name in
             ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle")}
     obj = array.array("q")
     group_ids = array.array("q")
-    bit_count = array.array("q")
+    bit_count = array.array("I")
     bit_count_nulls = None
     lists = {name: [] for name in ("field_name", "raw_bits", "typed")}
     bool_flags, multiple = bytearray(), bytearray()
@@ -1474,10 +1473,10 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
     for batch in batches:
         n_rows += batch.num_rows
         for name, values in ints.items():
-            values.frombytes(_int64_chunk(_required_column(batch, name, "fields")))
+            values.frombytes(_column_bytes(_required_column(batch, name, "fields")))
         bits = _uint32(batch.column("bit_count"), "bit_count")
         if bits.null_count == 0 and bit_count_nulls is None:
-            bit_count.frombytes(_int64_chunk(bits))
+            bit_count.frombytes(_column_bytes(bits))
         else:
             if bit_count_nulls is None:
                 bit_count_nulls = list(bit_count)
@@ -1494,10 +1493,10 @@ def _load_field_columns(batches, group_index) -> _FieldColumns:
         unresolved_flags += unresolved.tobytes()
         named_flags += named.tobytes()
         flat_numbers += (bare & typed.numeric).tobytes()
-        guids = _uint32(batch.column("object_net_guid"), "object_net_guid")
+        guids = pc.cast(_uint32(batch.column("object_net_guid"), "object_net_guid"), pa.int64())
         if guids.null_count:
-            guids = pc.fill_null(pc.cast(guids, pa.int64()), -1)
-        obj.frombytes(_int64_chunk(guids))
+            guids = pc.fill_null(guids, -1)
+        obj.frombytes(_column_bytes(guids))
         group_ids.frombytes(_group_path_ids(batch.column("group_path"), group_index, flags))
         raw = batch.column("raw_bits")
         # A fallback blob for an untyped field, or a name that requests
@@ -1578,15 +1577,8 @@ class _RowGroups:
         return numpy.logical_or.reduceat(mask[self.rows], self.starts)[self.order]
 
 
-_PACK_LIMIT = 1 << 32
-
-
 def _packed_key(high, low) -> numpy.ndarray:
-    """`high << 32 | low` over two non-negative arrays below 2**32: one sortable
-    key for two columns. An out-of-range value would collide, so it raises."""
-    for name, values in (("packet_id", high), ("actor_net_guid", low)):
-        if len(values) and (values.min() < 0 or values.max() >= _PACK_LIMIT):
-            raise ValueError(f"fields.parquet column {name!r} leaves 0..2**32-1")
+    """Pack two validated uint32 columns into a single sortable key."""
     return (high.astype(numpy.uint64) << numpy.uint64(32)) | low.astype(numpy.uint64)
 
 
@@ -1597,11 +1589,11 @@ def _group_rows(cols: _FieldColumns):
     # Counted, to compare with quality.net.unresolved_rpc_payloads_preserved.
     unresolved = numpy.frombuffer(cols.unresolved, dtype=bool)
     rpc = numpy.frombuffer(cols.class_net_cache, dtype=bool)
-    packet = numpy.frombuffer(cols.packet_id, dtype=numpy.int64)
-    actor = numpy.frombuffer(cols.actor, dtype=numpy.int64)
-    obj = numpy.frombuffer(cols.obj, dtype=numpy.int64)
-    group = numpy.frombuffer(cols.group_id, dtype=numpy.int64)
-    handle = numpy.frombuffer(cols.handle, dtype=numpy.int64)
+    packet = numpy.asarray(cols.packet_id)
+    actor = numpy.asarray(cols.actor)
+    obj = numpy.asarray(cols.obj)
+    group = numpy.asarray(cols.group_id)
+    handle = numpy.asarray(cols.handle)
     if len(group) and group.max() >= 1 << 24:
         raise ValueError("fields.parquet holds 2**24 distinct group paths")
     # Keyed by subobject too: a character's ItemSlot subobjects would
@@ -2167,8 +2159,8 @@ def _plan_property_events(cols: _FieldColumns, prop_groups: "_RowGroups",
     plan.add_source(
         lambda slot: [_property_event(
             cols, prop_groups.rows_of(slot), tally, quote, flat[slot], combat_report_names)],
-        numpy.frombuffer(cols.packet_id, dtype=numpy.int64)[first],
-        numpy.frombuffer(cols.time_ms, dtype=numpy.int64)[first])
+        numpy.asarray(cols.packet_id)[first],
+        numpy.asarray(cols.time_ms)[first])
 
 
 def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
@@ -2247,8 +2239,8 @@ def _plan_rpc_events(cols: _FieldColumns, rpc_groups: "_RowGroups",
 
     plan.add_source(
         build,
-        numpy.frombuffer(cols.packet_id, dtype=numpy.int64)[first[keep]],
-        numpy.frombuffer(cols.time_ms, dtype=numpy.int64)[first[keep]])
+        numpy.asarray(cols.packet_id)[first[keep]],
+        numpy.asarray(cols.time_ms)[first[keep]])
 
 
 #: Events built and written per block of events.ndjson.
@@ -2310,8 +2302,7 @@ def _write_movement_window(handle, table, template):
     # first index of each (packet << 32 | char) key in the reversed array is
     # its last in the original; both are uint32, so the pack cannot collide.
     character = load("character_net_guid")
-    key64 = ((load("packet_id").astype(numpy.uint64) << numpy.uint64(32))
-             | character.astype(numpy.uint64))
+    key64 = _packed_key(load("packet_id"), character)
     first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]
     keep = numpy.sort((n_mv - 1) - first_in_rev)
     del key64, first_in_rev
