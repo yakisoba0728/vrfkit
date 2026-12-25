@@ -38,6 +38,6 @@ impl Table for MovementTable {
         movement_schema_ref()
     }
     fn build_batch(rows: &[MovementRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), MovementRecord::columns(rows.iter()))
+        batch(Self::schema(), MovementRecord::columns(rows.iter())?)
     }
 }

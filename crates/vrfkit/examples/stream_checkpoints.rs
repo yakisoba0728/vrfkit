@@ -1,5 +1,7 @@
 //! Count independent checkpoint callbacks without writing identifiers or rows.
 
+#![forbid(unsafe_code)]
+
 use std::convert::Infallible;
 
 use vrfkit::{CheckpointEvent, ReadOptions, ReplayEvent, ReplayReader};

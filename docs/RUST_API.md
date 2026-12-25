@@ -35,8 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for field in batch.fields {
                 if matches!(field.value, FieldValue::None) {
                     unknown += 1;
-                    // field.raw_bits and field.bit_count still describe the
-                    // preserved window. Clone a row only if you need to keep it.
+                    // Inspect field.raw_bits for a retained payload.
+                    // Clone a row only if you need to keep it.
                 }
                 // field.value_i64() / value_f64() / value_bool() / value_str()
                 // read the typed slot as Option<_> (see "Typed values").
@@ -57,8 +57,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `vrfkit`): `None | I64(i64) | F64(f64) | Bool(bool) | Str(String)`. At most one
 `value_*` column is filled per row, so one tagged slot replaces four
 `Option`s and keeps the record at 128 bytes or less. `value_i64()`,
-`value_f64()`, `value_bool()` and `value_str()` return `Option<_>`; `None` means
-the field has no overlay type or its decode failed and `raw_bits` stands alone.
+`value_f64()`, `value_bool()` and `value_str()` each return `Some` only for the
+matching type. All four return `None` for `FieldValue::None`.
+
+Check `bit_count` for the width of the field. A zero-bit marker usually has
+`raw_bits: None`, while an empty array leaf or a zero-bit RPC from a
+brute-force ClassNetCache walk can carry an empty buffer. A successfully
+decoded movement RPC retains its bit count and omits the raw payload.
+A failed or partial movement decode preserves the full payload alongside
+any moves already emitted. An overlay failure preserves the field's raw bits.
+See [raw payload storage](PERFORMANCE_NOTES.md#raw_bits-smallvec-and-the-rejected-arena)
+for the inline buffer and its allocation trade-offs.
 
 The complete runnable example prints aggregate counts without printing
 player identifiers or payload contents:
@@ -232,6 +241,19 @@ Inspect the separate evidence:
 
 - `network` contains complete replication counters, preserved unresolved RPC
   counts, lost-block counts, partial rejections and capped diagnostic events.
+  The log keeps the earliest 16,384 events or stops before their combined
+  actor and archetype path text would exceed 8 MiB, whichever comes first.
+  The first omitted event closes the log, even for later events without
+  paths. `NetStats::absorb` preserves this prefix across passes, and
+  `diagnostics_dropped` counts every omitted event. Packet and bunch
+  indices remain local to each pass, so keep each checkpoint's summary
+  for identity.
+  A failed or unfinished partial open retires only the actor that was live
+  when its initial fragment arrived. If that actor is still live, the reader
+  increments `failed_reopens_while_open` without emitting a synthetic close.
+  A failure decoding the assembled open cannot retire a newer actor on the
+  channel. An explicit close on the final fragment still closes the channel.
+  Rejected fragments retain their raw payloads.
 - `decode_counters` contains every existing sink counter, including zeroes.
   Missing names are not zero; new counters may be added in later revisions.
 - `decode_error_count` counts all overlay failures. `decode_errors` retains up
@@ -346,6 +368,9 @@ carry their own tables.
 
 See [field_exports.rs](../crates/vrfkit/examples/field_exports.rs) for a
 complete walk with exclusive packet ends and a final accounting check.
+The example reads one ReplayData chunk at a time from a stable, seekable
+file. The file reader limits the Header payload to 16 MiB and each
+ReplayData payload to 256 MiB, with a separate 256 MiB plaintext limit.
 The [RPC audit](RECOVERED_RPCS.md) joins these commands to the final
 manifest. The frame containing a declaration can hold many unrelated
 calls.
@@ -453,6 +478,11 @@ of `SchemaLimits`; see [checkpoint path expansion](SCHEMA_LIMITS.md#checkpoint-g
 
 ### Failure ordering and migration
 
+Packet IDs start at zero and must fit the signed 32-bit network reader
+interface. The reader reports `FrameError::CountOverflow` before delivering
+a packet whose ID would exceed `i32::MAX`. It also reports this error if
+the frame total would exceed `u32::MAX` across chunks.
+
 Reader traversal stops at the first structural failure in file order. An
 earlier invalid checkpoint wins over a later main chunk, even if the main
 prefetch worker already found its error; an earlier main failure wins over a
@@ -474,7 +504,10 @@ Its displayed text is unchanged, and its source retains the typed
 `SchemaError`, including resource refusals. `ReplayError` is
 `#[non_exhaustive]`, so matches need a wildcard; it also has
 `UnsupportedBranch` and a `Checkpoint` wrapper for container and frame
-failures inside a snapshot. See the
+failures inside a snapshot. The wrapper retains the zero-based chunk index
+and any wire ID read before the failure, including failures in the rest of
+the header. At the container layer, `parse_checkpoint_chunk_with_id` returns
+that optional ID alongside the original `ContainerError`. See the
 [final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
 Parquet columns and existing main counters are unchanged.
 
@@ -497,6 +530,32 @@ manifest keys listed in [DATA.md](DATA.md#manifest-keys-added-in-090); `FieldVal
 is re-exported from the crate root. The 0.6.0 notes above still apply to older
 consumers. For output differences, read the [changelog](../CHANGELOG.md).
 
+## Parquet writer limits
+
+`TableWriter` converts up to 8,192 rows at a time. A smaller row-group size
+also reduces that batch size. The writer tracks variable-width payload bytes
+across batches in the open row group. Events, partials and checkpoint tables
+use an 8 MiB budget, except for `checkpoint_fields` and
+`checkpoint_net_guids`, which use 32 MiB. Each checkpoint ID counts once per
+row, even when shared in memory. A row that would exceed the budget starts
+a new group. A single oversized row occupies its own group and retains all
+its bytes. This can change row-group boundaries for unusually large values.
+These budgets exclude producer queues, encoder state and caller-owned data.
+
+Callers of `Table::build_batch` choose their own batch size. Arrow's `Utf8`
+and `Binary` columns use signed 32-bit offsets. The built-in tables return
+`ExportError::Usage` when the data in one column exceeds this range. For a
+dictionary column the limit applies to its distinct values.
+
+The built-in field and actor tables, including their checkpoint versions,
+use multiple Arrow dictionary columns. On Linux i686 the default encoder
+can misalign 64-bit dictionary IDs in the embedded Arrow schema. PyArrow
+then rejects the file on open. The writer uses the same schema messages
+as x86_64 for those four schemas on targets with less than eight-byte
+`i64` alignment. Other custom `Table` schemas still use the encoder in
+`parquet`. PyArrow may reject their files on affected targets if the
+custom schemas use multiple Arrow dictionaries.
+
 ## Additions after 0.9.0
 
 Existing `ReplayReader` calls still compile. Consumers matching every
@@ -506,6 +565,39 @@ flags, absent rotation axes and zero velocity. Handle the new
 `vrf_decode::DecodeError::UnsupportedStationaryMovement` variant and
 keep the raw window on rejection.
 
+When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
+existing buckets. If the 4,096-bucket cap leaves room for only some new
+buckets, it admits them in the incoming report's `top_n` order. Other
+failures still count toward `overflow_errors()` and `total_errors()`.
+For reproducible attribution, merge reports in the same order.
+
+One struct-array walk emits at most 65,536 leaves and 16 MiB of combined
+UTF-8 paths (`MAX_TOTAL_LEAVES` and `MAX_TOTAL_PATH_BYTES`). The first
+excess stops emission and adds one to `ArrayDecodeStats::truncations`.
+The walker continues checking framing and counts any further element,
+field or depth limit violations separately. A new walk starts with both
+budgets restored, including when reusing a `StructArrayDecoder`. Keep the
+raw parent and check `is_clean()` before treating the leaves as complete.
+The exporter publishes children of `MultiContents`, `LifeChangeEvents`
+and `LifeChangeBySection` only after a clean walk. A framing error
+leaves the raw parent intact. `fields_emitted` counts leaves produced by
+the walker, including those the exporter later withholds. Leaves beyond
+the output limits do not count. Sparse updates keep their wire indices.
+
+For unique array keys, use `StructArrayDecoder::decode_unique` or
+`decode_unique_object_ref_array` with the `array` feature. Both return
+`None` when they encounter a repeated index within one array or a repeated
+handle within one element. Check `is_clean()` even for `Some`. Framing
+errors and per-level count or depth limits can hide duplicates. The
+two output limits leave the remaining key checks in place.
+The struct method uses exact framing with `None` for the schema and
+accepts the optional zero trailer with a schema. Out-of-order updates
+with distinct indices are valid. The exporter withholds ambiguous
+children and counts one `array_leaf_decode_errors` refusal for a duplicate
+in an otherwise clean walk. The single-object routes count repeated
+indices with other preflight failures in `array.errors`. The existing
+low-level walks continue to return repeated entries.
+
 Existing callers can keep using the owning decoders and the row-at-a-time
 writer. The lower-level alternatives below allow a caller to lend storage
 or check values it has no reason to retain.
@@ -513,8 +605,13 @@ or check values it has no reason to retain.
 | Crate | Addition |
 |---|---|
 | `vrf-bitio` | `BitReader::read_packed_field_header` returns a zero-based handle and payload width, or `None` at the terminator. The caller still checks the payload bounds. |
-| `vrf-container` | `read_replay_data` reads a size-checked chunk from a reader and returns plaintext and the unused byte count. The caller checks the file extent first. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
-| `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
+| `vrf-bitio` | `MAX_ARCHIVE_FSTRING_BYTES` bounds an archive string body at 1 MiB including any terminator. Container metadata, schema paths, streaming levels and channel names share this bound. Field-specific limits still apply. |
+| `vrf-bitio` | `BitReader::validate_fstring(max_bytes)` checks and consumes the same UTF-8 or UTF-16 window as `read_fstring` without allocating. It is available with default features disabled. A trailing null is optional. `read_terminated_fstring` and `validate_terminated_fstring` require a null for every nonzero length. A missing null consumes the declared body and reports `InvalidString` at the length prefix. Both validators work without `alloc`. |
+| `vrf-container` | `read_chunk_header(&mut reader, remaining)` checks the header and declared body against the remaining file extent, including the eight header bytes. It returns `None` at the end or the kind and size with the cursor at the payload. For ReplayData, pass that size to `read_replay_data` to get plaintext and the unused byte count. To reuse a buffer, call `read_replay_data_into(reader, size, compressed, encrypted, &mut out)`. It returns the same unused count and clears `out` on error. The existing `PreambleReadError` name still refers to the shared `ContainerReadError` type. |
+| `vrf-decode` | `validate_field_reader(field_type, reader)` checks all remaining bits under the same rules as `decode_field` without returning a value. Pass a window limited to the declared field width. Error positions start at the supplied cursor. This function is available with default features disabled. |
+| `vrf-decode` | The `array` feature exposes `StructArrayDecoder`. Consume the borrowed slice, check the walk counters, then call `trim` to bound retained storage. With `overlay`, `OverlayResolution::is_typed` reports whether a typed decode will be attempted. `validate_overlay_resolved` checks the next field from a copy of the bit reader and updates overlay statistics without returning the value. |
+| `vrf-decode` | `cnc::decode_cnc_reader(reader, function_count)` walks the remaining ClassNetCache bits, including unaligned windows. Payload offsets start at the supplied cursor. A malformed or empty stream yields `None`. The slice API `decode_cnc_payload` still returns a `Vec` on success. |
+| `vrf-decode` | With `effect`, `validate_effect_blob_reader(kind, reader)` checks every remaining bit in a borrowed window with the same error ordering as `decode_effect_blob_json`. Pass a sub-reader limited to the payload so byte padding stays outside the window. |
 | `vrf-export` | `TableWriter::push_buffer` consumes the rows of a mutable vector in order, leaving its allocation available to the caller on success. It preserves the batch and byte limits of `push_batch`. |
 | `vrf-schema`, `vrf-frame` | [Field declaration observers](#field-declaration-chronology). Existing walks can continue without callbacks for field declarations. |
 | `vrf-decode` | `gameplay_effects::decode(raw, bit_count, Window::Body)` takes one complete handle-1 delta. Use `Window::ClassNetCache` for a window that includes the CNC handle and length. Select by [source route](GAS_AND_PATCHVOLUME_INVESTIGATION.md) before reading. |

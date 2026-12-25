@@ -27,16 +27,15 @@
 //! player, awards credit or joins an event to another: [`ActorReference`] stays
 //! a bare wire value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use vrf_export::FieldRecord;
 
 use super::ActorReference;
+use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO};
 
 const DAMAGE_GROUP: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
-const BOMB_GAME_STATE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
 const KILL_DATA_GROUP: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
-const ROUND_INFO_GROUP: &str = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
 
 /// What a projection found: the records read and the frames or elements it
 /// refused. `refused` is printed even when zero by every consumer in this
@@ -56,6 +55,15 @@ impl<T> Default for Projection<T> {
         Self {
             items: Vec::new(),
             refused: 0,
+        }
+    }
+}
+
+impl<T> Projection<T> {
+    fn record(&mut self, value: Result<T, ()>) {
+        match value {
+            Ok(record) => self.items.push(record),
+            Err(()) => self.refused += 1,
         }
     }
 }
@@ -87,18 +95,37 @@ impl RecordProvenance {
 /// One `FieldRecord` of a frame, by the member name after the matched prefix.
 type Row<'a> = (&'a str, &'a FieldRecord);
 
+#[derive(Default)]
 struct Frame<'a> {
     /// Index into the prefixes the caller passed.
     prefix: usize,
-    first: &'a FieldRecord,
     rows: Vec<Row<'a>>,
+    seen: Option<HashSet<&'a str>>,
 }
 
-fn frames<'a>(fields: &'a [FieldRecord], group: &str, prefixes: &[&str]) -> Vec<Frame<'a>> {
-    let mut out: Vec<Frame<'a>> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
+impl<'a> Frame<'a> {
+    /// Most invocations need only a short scan of the rows we already hold.
+    /// Larger frames get an index to avoid a quadratic scan of sparse updates.
+    fn new_member(&mut self, name: &'a str) -> bool {
+        const LINEAR: usize = 32;
+        if self.rows.len() < LINEAR {
+            return !self.rows.iter().any(|&(member, _)| member == name);
+        }
+        self.seen
+            .get_or_insert_with(|| self.rows.iter().map(|&(member, _)| member).collect())
+            .insert(name)
+    }
+}
+
+/// Group consecutive observations, recycling one frame across the whole slice.
+fn for_each_frame<'a>(
+    fields: &'a [FieldRecord],
+    group: &str,
+    prefixes: &[&str],
+    mut visit: impl FnMut(&Frame<'a>),
+) {
+    let mut frame = Frame::default();
     let mut closed = false;
-    let mut has_children = false;
     for field in fields {
         if vrf_decode::canonical_group(&field.group_path) != group {
             continue;
@@ -117,58 +144,68 @@ fn frames<'a>(fields: &'a [FieldRecord], group: &str, prefixes: &[&str]) -> Vec<
             continue;
         };
         let continues = !closed
-            && out.last().is_some_and(|frame| {
-                let first = frame.first;
-                frame.prefix == prefix
-                    && first.packet_id == field.packet_id
+            && frame.prefix == prefix
+            && frame.rows.first().is_some_and(|&(_, first)| {
+                first.packet_id == field.packet_id
                     && first.channel_index == field.channel_index
                     && first.actor_net_guid == field.actor_net_guid
                     && first.object_net_guid == field.object_net_guid
-                    && !seen.contains(&rest)
-            });
+            })
+            && frame.new_member(rest);
         if !continues {
-            seen.clear();
-            has_children = false;
-            closed = false;
-            out.push(Frame {
-                prefix,
-                first: field,
-                rows: Vec::new(),
-            });
-        }
-        seen.push(rest);
-        if rest.is_empty() {
-            if has_children {
-                closed = true;
+            if !frame.rows.is_empty() {
+                visit(&frame);
+                frame.rows.clear();
+                frame.seen = None;
             }
-        } else {
-            has_children = true;
+            frame.prefix = prefix;
         }
-        out.last_mut()
-            .expect("a frame was just pushed or continued")
-            .rows
-            .push((rest, field));
+        // A parent after children ends the invocation. A leading parent
+        // leaves its frame open for children.
+        closed = rest.is_empty() && !frame.rows.is_empty();
+        frame.rows.push((rest, field));
     }
-    out
+    if !frame.rows.is_empty() {
+        visit(&frame);
+    }
 }
 
-/// A frame's rows grouped by `[index]`, container rows (no index) dropped. A
-/// member cannot repeat inside one element: a repeat starts a new frame.
-fn elements<'a>(frame: &Frame<'a>) -> BTreeMap<usize, Vec<Row<'a>>> {
-    let mut grouped: BTreeMap<usize, Vec<Row<'a>>> = BTreeMap::new();
-    for &(rest, field) in &frame.rows {
-        let Some((index, member)) = split_index(rest) else {
-            continue;
-        };
-        grouped.entry(index).or_default().push((member, field));
-    }
-    grouped
+type Member<'a> = (usize, &'a str, &'a FieldRecord);
+
+/// Project the elements of each frame in index order. A stable sort preserves
+/// wire order within an element, including its first row for provenance.
+fn array_events<T>(
+    fields: &[FieldRecord],
+    group: &str,
+    name: &str,
+    read: impl Fn(RecordProvenance, usize, &[Member<'_>]) -> Result<T, ()>,
+) -> Projection<T> {
+    let mut out = Projection::default();
+    let mut members = Vec::new();
+    for_each_frame(fields, group, &[name], |frame| {
+        members.clear();
+        members.extend(frame.rows.iter().filter_map(|&(rest, field)| {
+            let (index, member) = split_index(rest)?;
+            Some((index, member, field))
+        }));
+        members.sort_by_key(|row| row.0);
+        for rows in members.chunk_by(|a, b| a.0 == b.0) {
+            let (index, _, first) = rows[0];
+            out.record(read(RecordProvenance::of(first), index, rows));
+        }
+    });
+    out
 }
 
 /// `"[3].Member"` into `(3, "Member")`.
 fn split_index(rest: &str) -> Option<(usize, &str)> {
     let inner = rest.strip_prefix('[')?;
     let (index, member) = inner.split_once("].")?;
+    // Members are compared by spelling before grouping by index. Accept
+    // only the emitted spelling so [00] or [+0] cannot overwrite [0].
+    if index.starts_with('+') || (index.starts_with('0') && index.len() > 1) {
+        return None;
+    }
     Some((index.parse().ok()?, member))
 }
 
@@ -244,6 +281,9 @@ pub struct DamageEvent {
     pub wall_penetration: Option<bool>,
     /// `Point` only.
     pub damaged_bone: Option<String>,
+    /// Changes projected from the supplied child rows. An empty list can
+    /// also mean the reader kept only a malformed array's raw parent.
+    /// Consult the array walk counters before assuming completeness.
     pub life_changes: Vec<LifeChange>,
 }
 
@@ -255,23 +295,20 @@ pub fn damage_events(fields: &[FieldRecord]) -> Projection<DamageEvent> {
         "MulticastNotifyDamage_Point.",
         "MulticastNotifyDamage_Base.",
     ];
-    for frame in frames(fields, DAMAGE_GROUP, &prefixes) {
+    for_each_frame(fields, DAMAGE_GROUP, &prefixes, |frame| {
         let kind = if frame.prefix == 0 {
             DamageKind::Point
         } else {
             DamageKind::Base
         };
-        match damage_event(&frame, kind) {
-            Ok(event) => out.items.push(event),
-            Err(()) => out.refused += 1,
-        }
-    }
+        out.record(damage_event(frame, kind));
+    });
     out
 }
 
 fn damage_event(frame: &Frame<'_>, kind: DamageKind) -> Result<DamageEvent, ()> {
     let mut event = DamageEvent {
-        source: RecordProvenance::of(frame.first),
+        source: RecordProvenance::of(frame.rows.first().ok_or(())?.1),
         kind,
         damage_taken: None,
         damage_dealt: None,
@@ -311,54 +348,27 @@ fn damage_event(frame: &Frame<'_>, kind: DamageKind) -> Result<DamageEvent, ()> 
                 let Some((index, member)) = split_index(rest) else {
                     continue;
                 };
+                let make = || LifeChange {
+                    index,
+                    changed_component: None,
+                    life_result: None,
+                    delta_life: None,
+                    alive_after_change: None,
+                };
                 match member {
                     "ChangedComponent" => {
-                        changes
-                            .entry(index)
-                            .or_insert_with(|| LifeChange {
-                                index,
-                                changed_component: None,
-                                life_result: None,
-                                delta_life: None,
-                                alive_after_change: None,
-                            })
-                            .changed_component = Some(reference(field)?);
+                        changes.entry(index).or_insert_with(make).changed_component =
+                            Some(reference(field)?);
                     }
                     "LifeResult" => {
-                        changes
-                            .entry(index)
-                            .or_insert_with(|| LifeChange {
-                                index,
-                                changed_component: None,
-                                life_result: None,
-                                delta_life: None,
-                                alive_after_change: None,
-                            })
-                            .life_result = Some(float(field)?);
+                        changes.entry(index).or_insert_with(make).life_result = Some(float(field)?);
                     }
                     "DeltaLife" => {
-                        changes
-                            .entry(index)
-                            .or_insert_with(|| LifeChange {
-                                index,
-                                changed_component: None,
-                                life_result: None,
-                                delta_life: None,
-                                alive_after_change: None,
-                            })
-                            .delta_life = Some(float(field)?);
+                        changes.entry(index).or_insert_with(make).delta_life = Some(float(field)?);
                     }
                     "bAliveAfterChange" => {
-                        changes
-                            .entry(index)
-                            .or_insert_with(|| LifeChange {
-                                index,
-                                changed_component: None,
-                                life_result: None,
-                                delta_life: None,
-                                alive_after_change: None,
-                            })
-                            .alive_after_change = Some(boolean(field)?);
+                        changes.entry(index).or_insert_with(make).alive_after_change =
+                            Some(boolean(field)?);
                     }
                     _ => {}
                 }
@@ -403,21 +413,16 @@ pub struct RoundResultEvent {
 /// The `RoundResults` elements in `fields`.
 #[must_use]
 pub fn round_result_events(fields: &[FieldRecord]) -> Projection<RoundResultEvent> {
-    let mut out = Projection::default();
-    for frame in frames(fields, BOMB_GAME_STATE_GROUP, &["RoundResults"]) {
-        for (index, rows) in elements(&frame) {
-            match round_result(&frame, index, &rows) {
-                Ok(event) => out.items.push(event),
-                Err(()) => out.refused += 1,
-            }
-        }
-    }
-    out
+    array_events(fields, BOMB_GAME_STATE, "RoundResults", round_result)
 }
 
-fn round_result(frame: &Frame<'_>, index: usize, rows: &[Row<'_>]) -> Result<RoundResultEvent, ()> {
+fn round_result(
+    source: RecordProvenance,
+    index: usize,
+    rows: &[Member<'_>],
+) -> Result<RoundResultEvent, ()> {
     let mut event = RoundResultEvent {
-        source: RecordProvenance::of(first_of(rows, frame)),
+        source,
         index,
         round_number: None,
         result: None,
@@ -427,7 +432,7 @@ fn round_result(frame: &Frame<'_>, index: usize, rows: &[Row<'_>]) -> Result<Rou
         teams: Vec::new(),
     };
     let mut teams: BTreeMap<usize, TeamResult> = BTreeMap::new();
-    for &(member, field) in rows {
+    for &(_, member, field) in rows {
         match member {
             "RoundNumber" => event.round_number = Some(int(field)?),
             "RoundResult" => event.result = Some(text(field)?),
@@ -471,11 +476,6 @@ fn round_result(frame: &Frame<'_>, index: usize, rows: &[Row<'_>]) -> Result<Rou
     Ok(event)
 }
 
-/// The first row of an element, falling back to the frame's.
-fn first_of<'a>(rows: &[Row<'a>], frame: &Frame<'a>) -> &'a FieldRecord {
-    rows.first().map_or(frame.first, |&(_, field)| field)
-}
-
 /// One legacy `BombGameState.TeamEconomy[i]` element (builds before 13.02; later
 /// builds replicate the loadout values on `BaseTeamState` without an array).
 #[derive(Debug, Clone, PartialEq)]
@@ -493,18 +493,21 @@ pub struct TeamEconomyEvent {
 /// The `TeamEconomy` elements in `fields`.
 #[must_use]
 pub fn team_economy_events(fields: &[FieldRecord]) -> Projection<TeamEconomyEvent> {
-    let mut out = Projection::default();
-    for frame in frames(fields, BOMB_GAME_STATE_GROUP, &["TeamEconomy"]) {
-        for (element, rows) in elements(&frame) {
+    array_events(
+        fields,
+        BOMB_GAME_STATE,
+        "TeamEconomy",
+        |source, element, rows| {
             let mut event = TeamEconomyEvent {
-                source: RecordProvenance::of(first_of(&rows, &frame)),
+                source,
                 element,
                 index: None,
                 replication_id: None,
                 loadout_value: None,
                 average_loadout_value: None,
             };
-            let read = rows.iter().try_for_each(|&(member, field)| {
+
+            for &(_, member, field) in rows {
                 match member {
                     "Index" => event.index = Some(int(field)?),
                     "ReplicationId" => event.replication_id = Some(int(field)?),
@@ -512,15 +515,10 @@ pub fn team_economy_events(fields: &[FieldRecord]) -> Projection<TeamEconomyEven
                     "AverageLoadoutValue" => event.average_loadout_value = Some(int(field)?),
                     _ => {}
                 }
-                Ok::<(), ()>(())
-            });
-            match read {
-                Ok(()) => out.items.push(event),
-                Err(()) => out.refused += 1,
             }
-        }
-    }
-    out
+            Ok(event)
+        },
+    )
 }
 
 /// One `PlayerMatchStatsComponent.KillData[i]` element: a kill as its victim's
@@ -546,21 +544,16 @@ pub struct KillEvent {
 /// The `KillData` elements in `fields`.
 #[must_use]
 pub fn kill_events(fields: &[FieldRecord]) -> Projection<KillEvent> {
-    let mut out = Projection::default();
-    for frame in frames(fields, KILL_DATA_GROUP, &["KillData"]) {
-        for (index, rows) in elements(&frame) {
-            match kill_event(&frame, index, &rows) {
-                Ok(event) => out.items.push(event),
-                Err(()) => out.refused += 1,
-            }
-        }
-    }
-    out
+    array_events(fields, KILL_DATA_GROUP, "KillData", kill_event)
 }
 
-fn kill_event(frame: &Frame<'_>, index: usize, rows: &[Row<'_>]) -> Result<KillEvent, ()> {
+fn kill_event(
+    source: RecordProvenance,
+    index: usize,
+    rows: &[Member<'_>],
+) -> Result<KillEvent, ()> {
     let mut event = KillEvent {
-        source: RecordProvenance::of(first_of(rows, frame)),
+        source,
         index,
         victim: None,
         damage_region: None,
@@ -575,7 +568,7 @@ fn kill_event(frame: &Frame<'_>, index: usize, rows: &[Row<'_>]) -> Result<KillE
         assisting_players: Vec::new(),
     };
     let mut assists: BTreeMap<usize, ActorReference> = BTreeMap::new();
-    for &(member, field) in rows {
+    for &(_, member, field) in rows {
         match member {
             "Victim" => event.victim = Some(reference(field)?),
             "DamageRegion" => event.damage_region = Some(int(field)?),
@@ -618,11 +611,13 @@ pub struct RoundInfoEvent {
 /// The `RoundInfos` elements in `fields`.
 #[must_use]
 pub fn round_info_events(fields: &[FieldRecord]) -> Projection<RoundInfoEvent> {
-    let mut out = Projection::default();
-    for frame in frames(fields, ROUND_INFO_GROUP, &["RoundInfos"]) {
-        for (element, rows) in elements(&frame) {
+    array_events(
+        fields,
+        OWNER_EXCLUSIVE_PLAYER_INFO,
+        "RoundInfos",
+        |source, element, rows| {
             let mut event = RoundInfoEvent {
-                source: RecordProvenance::of(first_of(&rows, &frame)),
+                source,
                 element,
                 round_number: None,
                 start_of_round_money: None,
@@ -630,7 +625,8 @@ pub fn round_info_events(fields: &[FieldRecord]) -> Projection<RoundInfoEvent> {
                 end_of_round_money: None,
                 end_of_round_loadout_value: None,
             };
-            let read = rows.iter().try_for_each(|&(member, field)| {
+
+            for &(_, member, field) in rows {
                 match member {
                     "RoundNumber" => event.round_number = Some(int(field)?),
                     "StartOfRoundMoney" => event.start_of_round_money = Some(int(field)?),
@@ -643,13 +639,8 @@ pub fn round_info_events(fields: &[FieldRecord]) -> Projection<RoundInfoEvent> {
                     }
                     _ => {}
                 }
-                Ok::<(), ()>(())
-            });
-            match read {
-                Ok(()) => out.items.push(event),
-                Err(()) => out.refused += 1,
             }
-        }
-    }
-    out
+            Ok(event)
+        },
+    )
 }

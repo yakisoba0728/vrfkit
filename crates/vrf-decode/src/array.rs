@@ -8,11 +8,13 @@
 //!         the schema says so)
 //! ```
 //!
-//! Limits: [`MAX_ELEMENTS`] 4096 (real data peaks ~50), [`MAX_FIELDS_PER_ELEMENT`]
-//! 128 and [`MAX_RECURSION_DEPTH`] 12 (real data is 4-5 deep). A limit hit keeps
-//! the remaining bits and counts a truncation; nothing panics. The leaves of
-//! one decode are capped too ([`MAX_TOTAL_LEAVES`]): the per-level limits
-//! multiply across nesting, so they alone bound nothing.
+//! Each level allows [`MAX_ELEMENTS`] (4096) elements and up to
+//! [`MAX_FIELDS_PER_ELEMENT`] (128) fields per element. At a count limit,
+//! the struct walker emits any excess as a `._raw` tail. At
+//! [`MAX_RECURSION_DEPTH`] (12), a nested container becomes a single leaf.
+//! These leaves also count toward [`MAX_TOTAL_LEAVES`] and
+//! [`MAX_TOTAL_PATH_BYTES`]. Exceeding either output limit stops emission
+//! for the whole walk. Keep the original bits whenever a walk is incomplete.
 //!
 //! One [`FlattenedField`] per leaf, with a path such as
 //! `Rounds[3].Reports[1].DamageDealt`, or `Rounds[0]._h18` where no name is known.
@@ -40,6 +42,11 @@ pub const MAX_RECURSION_DEPTH: u32 = 12;
 /// truncation, bounding the output of a payload that nests many full levels.
 pub const MAX_TOTAL_LEAVES: usize = 65_536;
 
+/// Combined UTF-8 bytes of all emitted paths, including indices and separators.
+/// The first leaf that would exceed either output limit ends emission for
+/// this walk and counts one truncation. Framing and error counting continue.
+pub const MAX_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
+
 /// A single flattened field emitted from array decoding.
 #[derive(Debug, Clone, Default)]
 pub struct FlattenedField {
@@ -61,18 +68,16 @@ pub struct ArrayDecodeStats {
     pub elements_decoded: u64,
     /// Total leaf fields emitted.
     pub fields_emitted: u64,
-    /// Number of times a limit was hit (element count, field count, or depth).
+    /// Number of times a count, depth or output limit was hit.
     pub truncations: u64,
-    /// Read failures or declared-vs-available overruns; the walk abandons the
-    /// rest of the stream, so this is the only sign leaves were lost.
+    /// Read failures, invalid indices, payload overruns or invalid NetGUIDs.
     pub errors: u64,
     /// Declared bits inside a nested window the walk stepped past: what a nested
     /// array left in its window, and every object-reference field after an
     /// element's first. A tally, not an error.
     pub unconsumed_nested_bits: u64,
-    /// Bits left in the root window after the index terminator (a nonzero
-    /// trailer included). A stop that moves `errors` or `truncations` consumes
-    /// the rest of the stream, so it is not counted again here.
+    /// Bits left in the root window after the index terminator, including a
+    /// nonzero trailer. An abandoned tail does not count again here.
     pub unconsumed_root_bits: u64,
     /// Times an element or array level ended at EOF instead of its explicit `0`
     /// terminator: the only sign a payload cut short is not a complete one.
@@ -187,7 +192,8 @@ impl StructArrayDecoder {
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
     ) -> &[FlattenedField] {
-        self.walk(data, bit_count, schema, declared, stats, true)
+        self.walk::<false>(data, bit_count, schema, declared, stats, true)
+            .0
     }
 
     /// Like [`decode_struct_array_exact`], with the same counter requirements.
@@ -198,10 +204,32 @@ impl StructArrayDecoder {
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
     ) -> &[FlattenedField] {
-        self.walk(data, bit_count, None, declared, stats, false)
+        self.walk::<false>(data, bit_count, None, declared, stats, false)
+            .0
     }
 
-    fn walk(
+    /// Check wire keys before projecting an array into uniquely indexed rows.
+    /// With a schema this follows [`Self::decode`] (including nested arrays
+    /// and optional zero trailers). With `None` it follows [`Self::decode_exact`].
+    ///
+    /// Returns `None` if the walk encounters a repeated index in one array
+    /// or a repeated handle in one element. The walk still counts the leaves
+    /// it emits. Check [`ArrayDecodeStats::is_clean`] even for `Some`. Framing
+    /// errors and per-level count or depth limits can hide duplicates.
+    pub fn decode_unique(
+        &mut self,
+        data: &[u8],
+        bit_count: u32,
+        schema: Option<&ArrayFieldSchema>,
+        declared: &[Option<&str>],
+        stats: &mut ArrayDecodeStats,
+    ) -> Option<&[FlattenedField]> {
+        let (fields, duplicate) =
+            self.walk::<true>(data, bit_count, schema, declared, stats, schema.is_some());
+        (!duplicate).then_some(fields)
+    }
+
+    fn walk<const UNIQUE: bool>(
         &mut self,
         data: &[u8],
         bit_count: u32,
@@ -209,12 +237,13 @@ impl StructArrayDecoder {
         declared: &[Option<&str>],
         stats: &mut ArrayDecodeStats,
         trailer: bool,
-    ) -> &[FlattenedField] {
+    ) -> (&[FlattenedField], bool) {
         if bit_count == 0 {
-            return &[];
+            return (&[], false);
         }
         self.path.clear();
-        let mut sink = StructSink {
+        let mut sink = StructSink::<UNIQUE> {
+            duplicate: false,
             trailer,
             declared,
             schema,
@@ -222,12 +251,14 @@ impl StructArrayDecoder {
             path: &mut self.path,
             output: &mut self.fields,
             used: 0,
-            leaf_cap_hit: false,
+            path_bytes_left: Some(MAX_TOTAL_PATH_BYTES),
         };
         walk_root(data, bit_count, &mut sink, stats);
-        let used = sink.used;
+        let StructSink {
+            used, duplicate, ..
+        } = sink;
         self.dirty_end = self.dirty_end.max(used);
-        &self.fields[..used]
+        (&self.fields[..used], duplicate)
     }
 
     /// Release outliers before retaining this decoder between packets.
@@ -275,16 +306,40 @@ pub fn decode_object_ref_array_with_stats(
     bit_count: u32,
     stats: &mut ArrayDecodeStats,
 ) -> Vec<(u32, u32)> {
+    object_refs::<false>(data, bit_count, stats).output
+}
+
+/// Like [`decode_object_ref_array_with_stats`], returning `None` if the walk
+/// encounters repeated element indices or repeated handles within an element.
+/// Check [`ArrayDecodeStats::is_clean`] even for `Some` since an incomplete
+/// walk can miss duplicates.
+pub fn decode_unique_object_ref_array(
+    data: &[u8],
+    bit_count: u32,
+    stats: &mut ArrayDecodeStats,
+) -> Option<Vec<(u32, u32)>> {
+    let sink = object_refs::<true>(data, bit_count, stats);
+    (!sink.duplicate).then_some(sink.output)
+}
+
+fn object_refs<const UNIQUE: bool>(
+    data: &[u8],
+    bit_count: u32,
+    stats: &mut ArrayDecodeStats,
+) -> ObjectSink<UNIQUE> {
     let mut sink = ObjectSink {
+        duplicate: false,
         item: None,
         output: Vec::new(),
     };
     walk_root(data, bit_count, &mut sink, stats);
-    sink.output
+    sink
 }
 
 /// What each walker does where the two differ; the framing loops are shared.
 trait Sink {
+    const CHECK_DUPLICATES: bool;
+    fn record_duplicate(&mut self);
     /// Whether an index terminator may carry the optional trailer.
     fn trailer(&self) -> bool;
     /// The rest of the stream after a limit hit: kept or skipped.
@@ -309,10 +364,9 @@ fn walk_root(data: &[u8], bit_count: u32, sink: &mut impl Sink, stats: &mut Arra
     stats.unconsumed_root_bits += reader.bits_remaining();
 }
 
-/// One array level. Every stop that moves `errors` or `truncations` consumes
-/// the rest of the stream (skipped, or kept by `keep_tail`), so the caller's
+/// Abandoning an array level consumes its remaining bits so the caller's
 /// residual tally never counts the same stop twice.
-fn walk_array(reader: &mut BitReader<'_>, sink: &mut impl Sink, stats: &mut ArrayDecodeStats) {
+fn walk_array<S: Sink>(reader: &mut BitReader<'_>, sink: &mut S, stats: &mut ArrayDecodeStats) {
     let Ok(element_count) = reader.read_int_packed() else {
         stats.errors += 1;
         reader.skip_remaining();
@@ -323,6 +377,8 @@ fn walk_array(reader: &mut BitReader<'_>, sink: &mut impl Sink, stats: &mut Arra
         sink.keep_tail(reader, stats);
         return;
     }
+    // A sparse delta can visit any index below the declared capacity.
+    let mut seen = [0u64; (MAX_ELEMENTS as usize).div_ceil(64)];
     for elements_seen in 0..=MAX_ELEMENTS {
         if reader.at_end() {
             stats.implicit_terminations += 1;
@@ -359,6 +415,14 @@ fn walk_array(reader: &mut BitReader<'_>, sink: &mut impl Sink, stats: &mut Arra
             reader.skip_remaining();
             return;
         }
+        if S::CHECK_DUPLICATES {
+            let word = &mut seen[(index / 64) as usize];
+            let mask = 1u64 << (index % 64);
+            if *word & mask != 0 {
+                sink.record_duplicate();
+            }
+            *word |= mask;
+        }
         stats.elements_decoded += 1;
         // An element that did not close has tallied why; reading on would count
         // the same bits again.
@@ -371,11 +435,14 @@ fn walk_array(reader: &mut BitReader<'_>, sink: &mut impl Sink, stats: &mut Arra
 
 /// One element's fields. Returns whether it closed on its zero handle; every
 /// other exit has moved a counter first.
-fn walk_fields(
+fn walk_fields<S: Sink>(
     reader: &mut BitReader<'_>,
-    sink: &mut impl Sink,
+    sink: &mut S,
     stats: &mut ArrayDecodeStats,
 ) -> bool {
+    // Handles can span u32. Bound storage by field count and keep it sorted.
+    // The usual ascending sequence only needs to append.
+    let mut seen = SmallVec::<[u32; MAX_FIELDS_PER_ELEMENT as usize]>::new();
     for field_idx in 0..=MAX_FIELDS_PER_ELEMENT {
         if reader.at_end() {
             stats.implicit_terminations += 1;
@@ -407,6 +474,16 @@ fn walk_fields(
             reader.skip_remaining();
             return false;
         };
+        if S::CHECK_DUPLICATES {
+            if seen.last().is_some_and(|&prev| prev >= handle) {
+                match seen.binary_search(&handle) {
+                    Ok(_) => sink.record_duplicate(),
+                    Err(at) => seen.insert(at, handle),
+                }
+            } else {
+                seen.push(handle);
+            }
+        }
         sink.field(handle, sub, stats);
     }
     false
@@ -437,7 +514,8 @@ fn take_zero_int_packed(reader: &mut BitReader<'_>) -> vrf_bitio::Result<bool> {
 
 /// The struct walker: one leaf per field, recursing into the schema's nested
 /// arrays, with the path built in one reused buffer.
-struct StructSink<'a, 'd> {
+struct StructSink<'a, 'd, const UNIQUE: bool> {
+    duplicate: bool,
     trailer: bool,
     /// Names the REPLAY declares for this group's handles, indexed by handle.
     declared: &'a [Option<&'d str>],
@@ -447,11 +525,11 @@ struct StructSink<'a, 'd> {
     output: &'a mut Vec<FlattenedField>,
     /// Previous calls may have left more rows in the vector.
     used: usize,
-    /// The leaf cap was reached and its truncation already counted.
-    leaf_cap_hit: bool,
+    /// None after either output limit has counted its truncation.
+    path_bytes_left: Option<usize>,
 }
 
-impl StructSink<'_, '_> {
+impl<const UNIQUE: bool> StructSink<'_, '_, UNIQUE> {
     /// Push `sub`'s bits as one leaf at `.<label>`.
     fn emit(
         &mut self,
@@ -460,17 +538,20 @@ impl StructSink<'_, '_> {
         mut sub: BitReader<'_>,
         label: impl FnOnce(&mut String),
     ) {
-        if self.used >= MAX_TOTAL_LEAVES {
-            // One truncation however many leaves follow: the walk goes on
-            // without allocating, so the rest of the stream is still tallied.
-            stats.truncations += u64::from(!self.leaf_cap_hit);
-            self.leaf_cap_hit = true;
+        let Some(remaining) = self.path_bytes_left else {
             return;
-        }
-        let bit_count = sub.bits_remaining();
+        };
         let prefix_len = self.path.len();
         self.path.push('.');
         label(self.path);
+        if self.used >= MAX_TOTAL_LEAVES || self.path.len() > remaining {
+            self.path.truncate(prefix_len);
+            self.path_bytes_left = None;
+            stats.truncations += 1;
+            return;
+        }
+        self.path_bytes_left = Some(remaining - self.path.len());
+        let bit_count = sub.bits_remaining();
         if self.output.len() == self.used {
             self.output.push(FlattenedField::default());
         }
@@ -487,7 +568,13 @@ impl StructSink<'_, '_> {
     }
 }
 
-impl Sink for StructSink<'_, '_> {
+impl<const UNIQUE: bool> Sink for StructSink<'_, '_, UNIQUE> {
+    const CHECK_DUPLICATES: bool = UNIQUE;
+
+    fn record_duplicate(&mut self) {
+        self.duplicate = true;
+    }
+
     fn trailer(&self) -> bool {
         self.trailer
     }
@@ -549,12 +636,19 @@ impl Sink for StructSink<'_, '_> {
 
 /// The object-reference walker. `item` is `None` until an element's first
 /// populated field, then that field's NetGUID if it decoded.
-struct ObjectSink {
+struct ObjectSink<const UNIQUE: bool> {
+    duplicate: bool,
     item: Option<Option<u32>>,
     output: Vec<(u32, u32)>,
 }
 
-impl Sink for ObjectSink {
+impl<const UNIQUE: bool> Sink for ObjectSink<UNIQUE> {
+    const CHECK_DUPLICATES: bool = UNIQUE;
+
+    fn record_duplicate(&mut self) {
+        self.duplicate = true;
+    }
+
     fn trailer(&self) -> bool {
         true
     }
@@ -660,6 +754,81 @@ mod tests {
         bits.int_packed(0); // end outer element
         bits.int_packed(0); // outer array terminator
         bits.finish()
+    }
+
+    #[test]
+    fn unique_walk_checks_handles_at_each_depth_and_resets_between_walks() {
+        let mut decoder = StructArrayDecoder::default();
+        for h in [4, 127, 128, u32::MAX - 1] {
+            // Index 0 and handle 4 are also used by the parent.
+            let inner = one_element_with_handles(&[(h, 0), (7, 3), (h, 1)]);
+            let (raw, bits) = nested(&inner, 0);
+            let mut stats = ArrayDecodeStats::default();
+            assert!(
+                decoder
+                    .decode_unique(&raw, bits, Some(&OUTER), &[], &mut stats)
+                    .is_none()
+            );
+            assert!(stats.is_clean());
+            assert_eq!(stats.fields_emitted, 3);
+            assert_eq!(
+                decoder
+                    .decode(&raw, bits, Some(&OUTER), &[], &mut stats)
+                    .len(),
+                3
+            );
+
+            let (raw, bits) = nested(&one_element_with_handles(&[(h, 0), (7, 3)]), 0);
+            let fields = decoder
+                .decode_unique(&raw, bits, Some(&OUTER), &[], &mut stats)
+                .unwrap();
+            assert_eq!(fields.len(), 2);
+            assert!(stats.is_clean());
+        }
+    }
+
+    #[test]
+    fn unique_objects_check_empty_handles_up_to_the_field_limit() {
+        for (last, expected) in [(1, Some(vec![(0, 5)])), (2, None)] {
+            let mut bits = BitWriter::new();
+            bits.int_packed(1).int_packed(1);
+            // Descending, empty fields leave the GUID slot open. The final
+            // field either fills the gap or repeats the lowest prior handle.
+            for encoded in (2..=MAX_FIELDS_PER_ELEMENT).rev() {
+                bits.int_packed(encoded).int_packed(0);
+            }
+            bits.int_packed(last).int_packed(8).int_packed(5);
+            let (raw, width) = bits.int_packed(0).int_packed(0).finish();
+            let mut stats = ArrayDecodeStats::default();
+            assert_eq!(decode_object_ref_array(&raw, width), [(0, 5)]);
+            assert_eq!(
+                decode_unique_object_ref_array(&raw, width, &mut stats),
+                expected
+            );
+            assert!(stats.is_clean(), "{stats:?}");
+            assert_eq!(stats.fields_emitted, 1);
+        }
+    }
+
+    #[test]
+    fn duplicate_empty_elements_count_even_without_flattened_paths() {
+        let mut bits = BitWriter::new();
+        bits.int_packed(MAX_ELEMENTS);
+        for index in [MAX_ELEMENTS, 1, MAX_ELEMENTS] {
+            bits.int_packed(index).int_packed(0);
+        }
+        let (raw, width) = bits.int_packed(0).finish();
+        let mut stats = ArrayDecodeStats::default();
+        let mut decoder = StructArrayDecoder::default();
+        assert!(
+            decoder
+                .decode_unique(&raw, width, None, &[], &mut stats)
+                .is_none()
+        );
+        assert!(decode_unique_object_ref_array(&raw, width, &mut stats).is_none());
+        assert_eq!(stats.fields_emitted, 0);
+        assert_eq!(stats.elements_decoded, 6);
+        assert!(stats.is_clean());
     }
 
     #[test]
@@ -1640,6 +1809,24 @@ mod tests {
         assert_eq!(stats.truncations, 1, "{stats:?}");
         assert_eq!(stats.elements_decoded, 4096);
         assert_eq!(stats.errors, 0, "{stats:?}");
+    }
+
+    #[test]
+    fn total_path_bytes_are_capped_and_counted_once() {
+        // The 4-byte prefix and a multibyte name take exactly 1 MiB per leaf.
+        let name = "\u{e9}".repeat((1 << 19) - 2);
+        let expected = format!("[0].{name}");
+        let declared = [Some(name.as_str())];
+        let mut decoder = StructArrayDecoder::default();
+        for (count, truncations) in [(18, 1), (16, 0)] {
+            let (data, bits) = many_leaves(1, count);
+            let mut stats = ArrayDecodeStats::default();
+            let fields = decoder.decode(&data, bits, None, &declared, &mut stats);
+            assert_eq!(fields.len(), 16);
+            assert!(fields.iter().all(|f| f.path == expected));
+            assert_eq!(stats.fields_emitted, 16);
+            assert_eq!(anomalies(&stats), [0, truncations, 0, 0, 0], "{stats:?}");
+        }
     }
 
     #[test]

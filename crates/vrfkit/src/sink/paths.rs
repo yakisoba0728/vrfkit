@@ -280,6 +280,7 @@ impl ExportSink<'_> {
                 key.archetype_net_guid.map(NetworkGuid),
                 actor_net_guid.0,
                 &mut missed,
+                &mut self.channel_state.path_scratch,
             )
         } else {
             lookup.resolve_subobject_group_path(header, &mut missed)
@@ -344,9 +345,11 @@ impl<'a> BlockLookup<'a> {
         archetype: Option<NetworkGuid>,
         actor_guid: u32,
         missed: &mut bool,
+        scratch: &'a mut String,
     ) -> (Cow<'a, str>, &'static str) {
         let (package_path, archetype_path) = traced_archetype_paths(self.cache, archetype, missed);
-        let combined = combined_candidate(package_path, archetype_path);
+        let combined = combined_candidate(package_path, archetype_path)
+            .map(|parts| joined_path(scratch, parts));
 
         // A ClassNetCache block accepts only a `_ClassNetCache` group: the key
         // `AggroBot_PC.AggroBot_PC_C` would otherwise bind the 14-field
@@ -381,10 +384,7 @@ impl<'a> BlockLookup<'a> {
         // The best candidate even unmatched: the export needs a path, and the
         // raw bits still ship.
         if let Some(combined) = combined {
-            (
-                combined.into(),
-                "actor_archetype_combined_unresolved_fallback",
-            )
+            (combined, "actor_archetype_combined_unresolved_fallback")
         } else if let Some(package_path) = package_path {
             (
                 package_path.into(),
@@ -483,14 +483,17 @@ impl<'a> BlockLookup<'a> {
 }
 
 impl ExportSink<'_> {
-    /// `(outer path, path)` of a valid archetype GUID; either is `None` while
-    /// the cache lacks it. Actor records own both strings.
-    pub(super) fn archetype_paths(
+    /// Actor opens and closes carry the same class and archetype paths.
+    /// Build only the strings owned by the record.
+    pub(super) fn actor_paths(
         &self,
         archetype: Option<NetworkGuid>,
     ) -> (Option<String>, Option<String>) {
         let (outer, path) = traced_archetype_paths(self.cache, archetype, &mut false);
-        (outer.map(str::to_owned), path.map(str::to_owned))
+        let class = combined_candidate(outer, path)
+            .map(|parts| parts.concat())
+            .or_else(|| outer.map(str::to_owned));
+        (class, path.map(str::to_owned))
     }
 
     /// A ClassNetCache block's function count: its group's declared slot count,
@@ -579,10 +582,10 @@ fn leaf(path: &str) -> &str {
 /// `package_path` joined with the class name of the archetype's leaf
 /// (`Default__` stripped), unless the package path already ends with it:
 /// `/Game/Characters/AggroBot/AggroBot_PC` + `Default__AggroBot_PC_C`.
-pub(super) fn combined_candidate(
-    package_path: Option<&str>,
-    archetype_path: Option<&str>,
-) -> Option<String> {
+fn combined_candidate<'a>(
+    package_path: Option<&'a str>,
+    archetype_path: Option<&'a str>,
+) -> Option<[&'a str; 3]> {
     let pkg = package_path?;
     let class_leaf = leaf(archetype_path?);
     if class_leaf.is_empty() {
@@ -593,13 +596,22 @@ pub(super) fn combined_candidate(
         .strip_suffix(class_name)
         .is_some_and(|prefix| prefix.ends_with(['.', ':']))
     {
-        return Some(pkg.to_owned());
+        return Some([pkg, "", ""]);
     }
-    let mut combined = String::with_capacity(pkg.len() + 1 + class_name.len());
-    combined.push_str(pkg);
-    combined.push('.');
-    combined.push_str(class_name);
-    Some(combined)
+    Some([pkg, ".", class_name])
+}
+
+/// Most lookup keys fit a small reusable buffer. A long wire name still
+/// participates in the lookup without growing the buffer for the whole pass.
+pub(super) fn joined_path<'a>(scratch: &'a mut String, parts: [&str; 3]) -> Cow<'a, str> {
+    let len = parts.iter().map(|part| part.len()).sum::<usize>();
+    if len > 256 {
+        return Cow::Owned(parts.concat());
+    }
+    scratch.clear();
+    scratch.reserve(len);
+    scratch.extend(parts);
+    Cow::Borrowed(scratch)
 }
 
 /// The [`KNOWN_SUBOBJECT_CLASS_PATHS`] target for `object_path`'s leaf and kind.
@@ -826,6 +838,7 @@ mod tests {
             kind: GroupKind::RepLayout,
         };
         let declared = "/Game/Effects/Smoke.Smoke_C";
+        let mut scratch = String::new();
         for (archetype, actor, path, source) in [
             (
                 Some(NetworkGuid(8)),
@@ -837,13 +850,14 @@ mod tests {
             (None, 11, "Unmapped", "actor_guid_unresolved_fallback"),
         ] {
             let mut missed = false;
-            let (resolved, label) = lookup.resolve_actor_group_path(archetype, actor, &mut missed);
+            let (resolved, label) =
+                lookup.resolve_actor_group_path(archetype, actor, &mut missed, &mut scratch);
             assert!(matches!(resolved, Cow::Borrowed(hit) if hit == path));
             assert_eq!(label, source);
             assert!(!missed);
         }
         let mut missed = false;
-        let (unknown, label) = lookup.resolve_actor_group_path(None, 12, &mut missed);
+        let (unknown, label) = lookup.resolve_actor_group_path(None, 12, &mut missed, &mut scratch);
         assert_eq!(unknown, "<unknown:12>");
         assert_eq!(label, "actor_unknown");
         assert!(missed);
@@ -1161,5 +1175,40 @@ mod tests {
         assert_eq!(all(&mut rig, "schema update"), [false; 6]);
         rig.cache.set_net_guid_path(90, "SomeStaticProp", None);
         all(&mut rig, "actor guid path inserted");
+    }
+
+    #[test]
+    fn long_utf8_combined_candidates_match_aliases_and_preserve_fallback() {
+        let name = format!("{}\u{e9}", "x".repeat(240));
+        let class_leaf = format!("Smoke_C{}", "\u{e9}".repeat(8));
+        let package = format!("/Game/Characters/{name}");
+        let archetype = format!("Default__{class_leaf}");
+        let combined = format!("{package}.{class_leaf}");
+        let core = format!("/Game/Characters/_Core/{name}.{class_leaf}");
+        assert!(combined.len() > 256 && core.len() > 256);
+        let run = |group: Option<&str>| -> (String, &'static str) {
+            let mut rig = Rig::default();
+            if let Some(group) = group {
+                rig.cache
+                    .add_export_group(NetFieldExportGroup::new(group.to_owned(), 1, 4))
+                    .unwrap();
+            }
+            rig.cache
+                .set_net_guid_path(8, &archetype, Some(NetworkGuid(9)));
+            rig.cache.set_net_guid_path(9, &package, None);
+            let mut sink = rig.sink();
+            sink.on_actor_open(&channel_open(5, 42, 8));
+            assert_eq!(sink.records.actors[0].class_path.as_ref(), Some(&combined));
+            sink.on_content_block(5, NetworkGuid(42), &actor_block(true));
+            (
+                sink.current_group_path.to_string(),
+                sink.current_group_resolution_source,
+            )
+        };
+        assert_eq!(run(Some(&core)), (core, "actor_archetype_combined"));
+        assert_eq!(
+            run(None),
+            (combined, "actor_archetype_combined_unresolved_fallback")
+        );
     }
 }

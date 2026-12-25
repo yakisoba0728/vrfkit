@@ -15,7 +15,8 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use crate::checkpoints::{
-    CheckpointDecode, CheckpointEvent, CheckpointOutput, CheckpointTotals, decode_checkpoint,
+    CheckpointDecode, CheckpointEvent, CheckpointMode, CheckpointOutput, CheckpointTotals,
+    decode_checkpoint,
 };
 use crate::error::CliError;
 use crate::oracle::{Verdict, verdict_from_stats};
@@ -503,19 +504,17 @@ fn read_main_stream(
                 replay_data_trailing_bytes += unread as u64;
             }
             Chunk::Checkpoint(payload) if options.checkpoints => {
-                let index = u32::try_from(checkpoints.chunks).map_err(|_| {
-                    CliError::Usage("too many checkpoint chunks to index".to_owned())
-                })?;
                 let mut checkpoint_stats = ExportStats::default();
                 let decoded = decode_checkpoint(
                     payload,
                     &replay,
-                    index,
+                    checkpoints.chunks,
                     CheckpointDecode {
                         schema_limits: options.schema_limits,
-                        movement_capture: options.movement_capture(),
-                        failure_aggregate: None,
-                        field_row_offset: checkpoints.field_rows,
+                        mode: CheckpointMode::Records {
+                            movement_capture: options.movement_capture(),
+                            field_row_offset: checkpoints.field_rows,
+                        },
                         scratch: &mut snapshot,
                     },
                     &mut checkpoint_stats,
@@ -589,7 +588,7 @@ fn read_main_stream(
         partial_rows: counts.partials,
         frame_skips: pass.frame_skips,
         non_finite_frame_times: pass.non_finite_frame_times,
-        network: pass.reader.stats().clone(),
+        network: pass.reader.into_stats(),
         decode_counters: stats.counters().into_iter().collect(),
         decode_error_count: stats.overlay.error_report.total_errors(),
         decode_errors: stats.overlay.error_report.top_n(32),

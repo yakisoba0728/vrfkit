@@ -6,15 +6,12 @@
 //! also formatted and hashed `"Function.Param"` and hashed its parameter
 //! group's long path again.
 //!
-//! Nothing here can serve a stale answer. The group position and the path's
-//! hash state are stamped with `NetGuidCache::schema_generation`, which every
-//! path-to-position change bumps; the whole memo starts over when it moves. The
-//! field itself is read live from the cache, so a field set after the memo was
-//! filled is seen: a [`FieldPlan`] is reused only after the live name text and
-//! checksum equal the ones it was built from, and a [`ParamPlan`] only after its
-//! `"Function.Param"` text and checksum do. A renamed field re-plans instead of
-//! shipping the old spelling or the old route. What the memo saves is the
-//! hashing and the string matching, not the lookup of the current value.
+//! Only the group position and RPC parameter group lookup depend on the set
+//! of paths. Refresh them on first use after a schema change. The path text
+//! and hash stay fixed for the lifetime of the entry. Read the field live
+//! from the cache even on a hit. A [`FieldPlan`] needs the same declaration
+//! status, name and checksum. A [`ParamPlan`] also needs the same function
+//! and group status. A live rename therefore updates both spelling and route.
 //!
 //! The overlay's resolution lives inside the plan: it is a pure function of the
 //! group path (the entry), the handle (the slot), the field name and the
@@ -22,8 +19,8 @@
 //! name and checksum it was built from. One lookup and one validation therefore
 //! serve the route and the resolution of a field. An RPC parameter the group
 //! does not declare (or whose function has no parameter group) gets an unnamed
-//! plan too, validated against its `"{function}._h{handle}"` text, so only a
-//! new (function, handle) pays formatting and resolution.
+//! plan too. Its slot supplies the handle, so a hit only has to check the
+//! function and whether the group was known.
 
 use std::sync::Arc;
 
@@ -47,7 +44,6 @@ const MAX_HANDLES: usize = 1_024;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct FieldNameMemo {
-    schema_generation: u64,
     /// Keyed by the address of the interned path's text. The entry holds the
     /// `Arc` itself, so the address cannot be freed and reused by other text
     /// while its entry exists.
@@ -63,12 +59,13 @@ pub(super) struct FieldNameMemo {
 #[derive(Debug, Clone)]
 pub(super) struct GroupNames {
     path: Arc<str>,
-    /// Position of the group `path` names in `NetGuidCache::groups`.
-    group: Option<usize>,
+    /// The lookup and the RPC parameter groups are valid for this generation.
+    lookup: GroupLookup,
     /// The overlay key's hash state for `path`, computed once.
     hash: GroupHashState,
-    /// What the hot loop derives from each field's declaration, by handle.
-    plans: Vec<Option<FieldPlan>>,
+    /// Slots are sparse. Keep one pointer per hole and allocate the full
+    /// plan only for handles that actually occur.
+    plans: Vec<Option<Box<FieldPlan>>>,
     /// The `"Function.Param"` pooled name and route of each RPC parameter.
     params: Vec<Option<ParamPlan>>,
     /// The parameter group each RPC handle's function names, for a block of
@@ -81,20 +78,8 @@ pub(super) struct GroupNames {
 pub(super) struct FieldPlan {
     /// The pooled name: the declared one, or the overlay handle table's for a
     /// group declared without names.
-    name: Option<Arc<str>>,
-    /// Whether the cache declared the field (name and checksum below are then
-    /// its own).
-    declared: bool,
-    checksum: Option<u32>,
-    route: FieldRoute,
-    /// The overlay's resolution for exactly this name, checksum and handle.
-    overlay: OverlayResolution,
-}
-
-/// What a field row needs from its handle's [`FieldPlan`].
-#[derive(Debug, Clone)]
-pub(super) struct FieldInfo {
     pub(super) name: Option<Arc<str>>,
+    /// Only a declared field has a checksum, including a declared zero.
     pub(super) checksum: Option<u32>,
     pub(super) route: FieldRoute,
     pub(super) overlay: OverlayResolution,
@@ -102,12 +87,11 @@ pub(super) struct FieldInfo {
 
 #[derive(Debug, Clone)]
 struct ParamPlan {
-    qualified: Arc<str>,
+    info: ParamInfo,
+    /// Byte offset of the inserted dot. Either input can contain more dots,
+    /// and only the unqualified parameter keys the overlay.
+    function_len: usize,
     checksum: Option<u32>,
-    route: ParamRoute,
-    /// The overlay's resolution for this declared parameter name, checksum and
-    /// handle in the parameter group.
-    overlay: OverlayResolution,
     /// Whether the plan came from a declared parameter name (as opposed to a
     /// synthesized `"{function}._h{handle}"`).
     named: bool,
@@ -126,38 +110,52 @@ pub(super) struct ParamInfo {
 
 #[derive(Debug, Clone)]
 struct ParamGroupSlot {
-    function: Box<str>,
+    function: Arc<str>,
     group: Option<Arc<str>>,
 }
 
-impl FieldNameMemo {
-    /// The entry for `path`, created (and the group looked up by text) on first
-    /// use and whenever the cache's schema generation has moved.
-    pub(super) fn group(&mut self, cache: &NetGuidCache, path: &Arc<str>) -> &mut GroupNames {
-        let generation = cache.schema_generation();
-        if self.schema_generation != generation || self.groups.len() >= MAX_GROUPS {
-            self.index.clear();
-            self.groups.clear();
-            self.last = None;
-            self.schema_generation = generation;
+#[derive(Debug, Clone, Copy)]
+struct GroupLookup {
+    generation: u64,
+    group: Option<usize>,
+    slots: usize,
+}
+
+impl GroupLookup {
+    fn new(cache: &NetGuidCache, path: &str) -> Self {
+        let group = cache.group_index_by_path(path);
+        let slots = group
+            .and_then(|i| cache.groups().get(i))
+            .map_or(0, |g| g.fields.len().min(MAX_HANDLES));
+        Self {
+            generation: cache.schema_generation(),
+            group,
+            slots,
         }
+    }
+}
+
+impl FieldNameMemo {
+    /// Find or create the entry for `path`. Look up the live group by text
+    /// once per generation, including on a hit for the last path.
+    pub(super) fn group(&mut self, cache: &NetGuidCache, path: &Arc<str>) -> &mut GroupNames {
         let key = Arc::as_ptr(path).cast::<u8>() as usize;
         let position = match self.last {
             Some((last_key, position)) if last_key == key => position,
             _ => {
+                if self.groups.len() >= MAX_GROUPS && !self.index.contains_key(&key) {
+                    self.index.clear();
+                    self.groups.clear();
+                }
                 let groups = &mut self.groups;
                 let position = *self.index.entry(key).or_insert_with(|| {
-                    let group = cache.group_index_by_path(path);
-                    let slots = group
-                        .and_then(|i| cache.groups().get(i))
-                        .map_or(0, |g| g.fields.len().min(MAX_HANDLES));
                     groups.push(GroupNames {
                         path: Arc::clone(path),
-                        group,
+                        lookup: GroupLookup::new(cache, path),
                         hash: group_hash_state(path),
-                        plans: Vec::with_capacity(slots),
-                        params: Vec::with_capacity(slots),
-                        param_groups: Vec::with_capacity(slots),
+                        plans: Vec::new(),
+                        params: Vec::new(),
+                        param_groups: Vec::new(),
                     });
                     groups.len() - 1
                 });
@@ -165,7 +163,14 @@ impl FieldNameMemo {
                 position
             }
         };
-        &mut self.groups[position]
+        let entry = &mut self.groups[position];
+        if entry.lookup.generation != cache.schema_generation() {
+            entry.lookup = GroupLookup::new(cache, path);
+            // Even an unrelated new group can make a suffix ambiguous.
+            // Field and parameter plans validate their complete inputs live.
+            entry.param_groups.clear();
+        }
+        entry
     }
 }
 
@@ -192,7 +197,6 @@ impl FieldPlan {
         let overlay = resolve_overlay(&TABLE, path, hash, name.as_deref(), handle, checksum);
         Self {
             name,
-            declared: declared.is_some(),
             checksum,
             route,
             overlay,
@@ -204,20 +208,9 @@ impl FieldPlan {
     fn built_from(&self, declared: Option<(&str, u32)>) -> bool {
         match declared {
             Some((name, checksum)) => {
-                self.declared
-                    && self.checksum == Some(checksum)
-                    && self.name.as_deref() == Some(name)
+                self.checksum == Some(checksum) && self.name.as_deref() == Some(name)
             }
-            None => !self.declared,
-        }
-    }
-
-    fn info(&self) -> FieldInfo {
-        FieldInfo {
-            name: self.name.clone(),
-            checksum: self.checksum,
-            route: self.route,
-            overlay: self.overlay,
+            None => self.checksum.is_none(),
         }
     }
 }
@@ -226,7 +219,7 @@ impl GroupNames {
     /// Position of this path's group in `NetGuidCache::groups`, as
     /// `NetGuidCache::group_index_by_path` returned it under this generation.
     pub(super) fn group_index(&self) -> Option<usize> {
-        self.group
+        self.lookup.group
     }
 
     /// The overlay key's hash state for this entry's path.
@@ -243,123 +236,75 @@ impl GroupNames {
         names: &mut NameInterner,
         handle: u32,
         declared: Option<(&str, u32)>,
-    ) -> FieldInfo {
-        let Some(slot) = slot(&mut self.plans, handle) else {
-            return FieldPlan::build(&self.path, self.hash, names, handle, declared).info();
+    ) -> FieldPlan {
+        let mut build = || FieldPlan::build(&self.path, self.hash, names, handle, declared);
+        let Some(slot) = slot(&mut self.plans, handle, self.lookup.slots) else {
+            return build();
         };
-        if let Some(hit) = slot.as_ref().filter(|plan| plan.built_from(declared)) {
-            return hit.info();
-        }
-        let plan = FieldPlan::build(&self.path, self.hash, names, handle, declared);
-        let info = plan.info();
-        *slot = Some(plan);
-        info
+        slot.take_if(|plan| !plan.built_from(declared));
+        slot.get_or_insert_with(|| Box::new(build()))
+            .as_ref()
+            .clone()
     }
 
-    /// `"{function}.{param}"` pooled, the parameter's route and its overlay
-    /// resolution, for the parameter at `handle` whose declared checksum is
-    /// `checksum`.
+    /// Return a pooled name and decode plan for one RPC parameter.
+    /// An absent declaration uses `_h{handle}` for display only. A declared
+    /// parameter can have that exact name and still resolve differently.
     pub(super) fn param(
         &mut self,
         names: &mut NameInterner,
         handle: u32,
         function: &str,
-        param: &str,
+        param: Option<&str>,
         checksum: Option<u32>,
-    ) -> ParamInfo {
-        let path = &self.path;
-        let hash = self.hash;
-        let build = |names: &mut NameInterner| ParamPlan {
-            qualified: names.intern_fmt(|out| {
-                out.push_str(function);
-                out.push('.');
-                out.push_str(param);
-            }),
-            checksum,
-            route: ParamRoute::classify(
-                function,
-                Some(param),
-                handle,
-                checksum,
-                Some(path.as_ref()),
-            ),
-            overlay: resolve_overlay(&TABLE, path, hash, Some(param), handle, checksum),
-            named: true,
-            grouped: true,
-        };
-        let info = |plan: &ParamPlan| ParamInfo {
-            qualified: Arc::clone(&plan.qualified),
-            route: plan.route,
-            overlay: plan.overlay,
-        };
-        let Some(slot) = slot(&mut self.params, handle) else {
-            return info(&build(names));
-        };
-        if let Some(hit) = slot.as_ref().filter(|hit| {
-            hit.named
-                && hit.grouped
-                && hit.checksum == checksum
-                && is_qualified(&hit.qualified, function, param)
-        }) {
-            return info(hit);
-        }
-        let plan = build(names);
-        let out = info(&plan);
-        *slot = Some(plan);
-        out
-    }
-
-    /// The plan for an RPC parameter the group does not declare (or whose
-    /// function has no parameter group): `"{function}._h{handle}"`, with
-    /// `grouped` telling whether the route is classified against this entry's
-    /// path or with no parameter group. Pure in those inputs, so cached beside
-    /// the declared plans and revalidated by text and `grouped`.
-    pub(super) fn param_unnamed(
-        &mut self,
-        names: &mut NameInterner,
-        handle: u32,
-        function: &str,
         grouped: bool,
     ) -> ParamInfo {
-        let path = &self.path;
-        let hash = self.hash;
-        let build = |names: &mut NameInterner| ParamPlan {
-            qualified: names.intern_fmt(|out| {
-                out.push_str(function);
-                out.push_str("._h");
+        let slot = slot(&mut self.params, handle, self.lookup.slots);
+        if let Some(hit) = slot.as_deref().and_then(Option::as_ref) {
+            let text = &hit.info.qualified;
+            // The slot fixes the handle, including the generated digits for
+            // an unnamed parameter. Only a declared suffix needs comparing.
+            if hit.named == param.is_some()
+                && hit.grouped == grouped
+                && hit.checksum == checksum
+                && hit.function_len == function.len()
+                && text[..hit.function_len] == *function
+                && param.is_none_or(|name| text[hit.function_len + 1..] == *name)
+            {
+                return hit.info.clone();
+            }
+        }
+        let (qualified, pooled) = names.intern_fmt_with_status(|out| {
+            out.push_str(function);
+            out.push('.');
+            if let Some(name) = param {
+                out.push_str(name);
+            } else {
+                out.push_str("_h");
                 push_u32(out, handle);
-            }),
-            checksum: None,
+            }
+        });
+        let info = ParamInfo {
+            qualified,
             route: ParamRoute::classify(
                 function,
-                None,
+                param,
                 handle,
-                None,
-                grouped.then_some(path.as_ref()),
+                checksum,
+                grouped.then_some(&self.path),
             ),
-            overlay: resolve_overlay(&TABLE, path, hash, None, handle, None),
-            named: false,
-            grouped,
+            overlay: resolve_overlay(&TABLE, &self.path, self.hash, param, handle, checksum),
         };
-        let info = |plan: &ParamPlan| ParamInfo {
-            qualified: Arc::clone(&plan.qualified),
-            route: plan.route,
-            overlay: plan.overlay,
-        };
-        let Some(slot) = slot(&mut self.params, handle) else {
-            return info(&build(names));
-        };
-        if let Some(hit) = slot.as_ref().filter(|hit| {
-            !hit.named
-                && hit.grouped == grouped
-                && is_unnamed_qualified(&hit.qualified, function, handle)
-        }) {
-            return info(hit);
+        if let Some(slot) = slot.filter(|_| pooled) {
+            *slot = Some(ParamPlan {
+                info: info.clone(),
+                function_len: function.len(),
+                checksum,
+                named: param.is_some(),
+                grouped,
+            });
         }
-        let plan = build(names);
-        let out = info(&plan);
-        *slot = Some(plan);
-        out
+        info
     }
 
     /// The parameter group `function` names for the RPC at `handle`, from
@@ -367,18 +312,18 @@ impl GroupNames {
     pub(super) fn param_group(
         &mut self,
         handle: u32,
-        function: &str,
+        function: &Arc<str>,
         compute: impl FnOnce() -> Option<Arc<str>>,
     ) -> Option<Arc<str>> {
-        let Some(slot) = slot(&mut self.param_groups, handle) else {
+        let Some(slot) = slot(&mut self.param_groups, handle, self.lookup.slots) else {
             return compute();
         };
-        if let Some(hit) = slot.as_ref().filter(|hit| *hit.function == *function) {
+        if let Some(hit) = slot.as_ref().filter(|hit| hit.function == *function) {
             return hit.group.clone();
         }
         let group = compute();
         *slot = Some(ParamGroupSlot {
-            function: function.into(),
+            function: Arc::clone(function),
             group: group.clone(),
         });
         group
@@ -386,55 +331,22 @@ impl GroupNames {
 }
 
 /// `handle`'s slot in `slots`, grown on demand; `None` past [`MAX_HANDLES`].
-fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32) -> Option<&mut Option<T>> {
+fn slot<T: Clone>(slots: &mut Vec<Option<T>>, handle: u32, hint: usize) -> Option<&mut Option<T>> {
     let index = usize::try_from(handle).ok().filter(|&i| i < MAX_HANDLES)?;
     if slots.len() <= index {
+        if slots.capacity() == 0 {
+            slots.reserve_exact(hint.max(index + 1));
+        }
         slots.resize(index + 1, None);
     }
     slots.get_mut(index)
-}
-
-/// Whether `text` is exactly `"{function}.{param}"`.
-fn is_qualified(text: &str, function: &str, param: &str) -> bool {
-    text.len() == function.len() + 1 + param.len()
-        && text.starts_with(function)
-        && text[function.len()..].starts_with('.')
-        && text.ends_with(param)
-}
-
-/// Whether `text` is exactly the canonical `"{function}._h{handle}"`.
-fn is_unnamed_qualified(text: &str, function: &str, handle: u32) -> bool {
-    let Some(rest) = text
-        .strip_prefix(function)
-        .and_then(|rest| rest.strip_prefix("._h"))
-    else {
-        return false;
-    };
-    let bytes = rest.as_bytes();
-    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
-        return false;
-    }
-    let mut value = 0u32;
-    for &byte in bytes {
-        if !byte.is_ascii_digit() {
-            return false;
-        }
-        let Some(next) = value
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(u32::from(byte - b'0')))
-        else {
-            return false;
-        };
-        value = next;
-    }
-    value == handle
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sink::MeasuredArrayRoute;
-    use crate::sink::blobs::{ArrayKind, PlayerField, StructBlob};
+    use crate::sink::blobs::{ArrayKind, Expansion, PlayerField, StructBlob};
     use vrf_schema::{NetFieldExport, NetFieldExportGroup};
 
     fn cache_with(path: &str, index: u32, fields: &[(u32, &str)]) -> NetGuidCache {
@@ -467,7 +379,7 @@ mod tests {
         assert_eq!(&*name(entry, &mut interner, ("Health", 0)), "Health");
         assert_eq!(&*name(entry, &mut interner, ("Shield", 0)), "Shield");
         let qualified = |entry: &mut GroupNames, interner: &mut NameInterner, f, p| {
-            entry.param(interner, 2, f, p, None).qualified
+            entry.param(interner, 2, f, Some(p), None, true).qualified
         };
         assert_eq!(
             &*qualified(entry, &mut interner, "Fire", "Damage"),
@@ -505,16 +417,22 @@ mod tests {
         let mut memo = FieldNameMemo::default();
         let cache = NetGuidCache::new();
         let entry = memo.group(&cache, &path);
-        let tracked = Some(ArrayKind::Measured(MeasuredArrayRoute::TrackedRewards));
+        let tracked = Some(Expansion::Array(ArrayKind::Measured(
+            MeasuredArrayRoute::TrackedRewards,
+        )));
         let right = entry.field(&mut interner, 3, Some(("TrackedRewards", 976_048_801)));
-        assert_eq!(right.route.array, tracked);
+        assert_eq!(right.route.expansion, tracked);
         let wrong = entry.field(&mut interner, 3, Some(("TrackedRewards", 1)));
-        assert_eq!((wrong.checksum, wrong.route.array), (Some(1), None));
+        assert_eq!((wrong.checksum, wrong.route.expansion), (Some(1), None));
         let again = entry.field(&mut interner, 3, Some(("TrackedRewards", 976_048_801)));
-        assert_eq!(again.route.array, tracked);
+        assert_eq!(again.route.expansion, tracked);
         let undeclared = entry.field(&mut interner, 3, None);
         assert_eq!((undeclared.name, undeclared.checksum), (None, None));
         assert_eq!(undeclared.route, FieldRoute::PLAIN);
+
+        let zero = entry.field(&mut interner, 3, Some(("TrackedRewards", 0)));
+        assert_eq!(zero.checksum, Some(0));
+        assert_eq!(entry.field(&mut interner, 3, None).name, None);
     }
 
     /// Every declaration the additive passes own, as (group, handle, name,
@@ -523,7 +441,7 @@ mod tests {
         let plain = FieldRoute::PLAIN;
         let player = |player| FieldRoute { player, ..plain };
         let measured = |route| FieldRoute {
-            array: Some(ArrayKind::Measured(route)),
+            expansion: Some(Expansion::Array(ArrayKind::Measured(route))),
             ..plain
         };
         vec![
@@ -549,12 +467,22 @@ mod tests {
                 player(PlayerField::Other),
             ),
             (
+                "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
+                12,
+                "FocusProjectiles",
+                957_945_936,
+                FieldRoute {
+                    player: PlayerField::Other,
+                    ..measured(MeasuredArrayRoute::FocusProjectiles)
+                },
+            ),
+            (
                 "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
                 7,
                 "RoundResults",
                 14,
                 FieldRoute {
-                    blob: Some(StructBlob::RoundResults),
+                    expansion: Some(Expansion::Blob(StructBlob::RoundResults)),
                     ..plain
                 },
             ),
@@ -564,7 +492,7 @@ mod tests {
                 "TeamEconomy",
                 15,
                 FieldRoute {
-                    blob: Some(StructBlob::TeamEconomy),
+                    expansion: Some(Expansion::Blob(StructBlob::TeamEconomy)),
                     ..plain
                 },
             ),
@@ -574,7 +502,7 @@ mod tests {
                 "RoundInfos",
                 16,
                 FieldRoute {
-                    blob: Some(StructBlob::RoundInfos),
+                    expansion: Some(Expansion::Blob(StructBlob::RoundInfos)),
                     ..plain
                 },
             ),
@@ -598,7 +526,7 @@ mod tests {
                 "MultiContents",
                 17,
                 FieldRoute {
-                    multi_contents: true,
+                    expansion: Some(Expansion::MultiContents),
                     ..plain
                 },
             ),
@@ -608,7 +536,7 @@ mod tests {
                 "Rounds",
                 18,
                 FieldRoute {
-                    array: Some(ArrayKind::Rounds),
+                    expansion: Some(Expansion::Array(ArrayKind::Rounds)),
                     ..plain
                 },
             ),
@@ -618,7 +546,7 @@ mod tests {
                 "AbilityCastsThisRound",
                 19,
                 FieldRoute {
-                    array: Some(ArrayKind::AbilityCasts),
+                    expansion: Some(Expansion::Array(ArrayKind::AbilityCasts)),
                     ..plain
                 },
             ),
@@ -686,7 +614,7 @@ mod tests {
                 for (path, handle, ..) in declarations() {
                     let path = arc(path);
                     let (name, checksum) = live(cache, &path, handle);
-                    let fresh = FieldInfo {
+                    let fresh = FieldPlan {
                         name: Some(Arc::from(name.as_str())),
                         checksum: Some(checksum),
                         route: classify_field_route(&path, Some(&name), Some(checksum)),
@@ -754,9 +682,9 @@ mod tests {
         let moved = memo
             .group(&cache, &path)
             .field(&mut interner, 10, Some(("TrackedRewards", 5)));
-        assert_eq!(moved.route.array, None);
+        assert_eq!(moved.route.expansion, None);
 
-        // A schema change starts the memo over, and the answers still match.
+        // An unrelated registration refreshes group positions on next use.
         cache
             .add_export_group(NetFieldExportGroup::new(
                 "/Script/Late.Group".to_owned(),
@@ -783,7 +711,14 @@ mod tests {
             let fresh =
                 ParamRoute::classify(function, Some("WorldLocation"), 0, checksum, Some(&path));
             for _ in 0..2 {
-                let plan = entry.param(&mut interner, 0, function, "WorldLocation", checksum);
+                let plan = entry.param(
+                    &mut interner,
+                    0,
+                    function,
+                    Some("WorldLocation"),
+                    checksum,
+                    true,
+                );
                 assert_eq!(plan.route, fresh, "{checksum:?}");
                 assert_eq!(
                     &*plan.qualified,
@@ -809,13 +744,36 @@ mod tests {
             &mut interner,
             1,
             function,
-            "WorldLocation",
+            Some("WorldLocation"),
             Some(2_052_180_909),
+            true,
         );
         assert!(
             !other.route.targeting_for_test(),
             "targeting is the handle-0 parameter"
         );
+    }
+
+    #[test]
+    fn a_qualified_name_does_not_identify_the_parameter_boundary() {
+        let path: Arc<str> = Arc::from("/Script/Game.Thing:Fire");
+        let mut memo = FieldNameMemo::default();
+        let entry = memo.group(&NetGuidCache::new(), &path);
+        let mut names = NameInterner::default();
+        // A dot is allowed in both declarations. Only the unqualified
+        // parameter name determines the effect-array route.
+        for (function, param) in [
+            ("Fire", "Extra.FloatValues"),
+            ("Fire.Extra", "FloatValues"),
+            ("Fire", "Extra.FloatValues"),
+        ] {
+            let plan = entry.param(&mut names, 1, function, Some(param), Some(7), true);
+            assert_eq!(&*plan.qualified, "Fire.Extra.FloatValues");
+            assert_eq!(
+                plan.route,
+                ParamRoute::classify(function, Some(param), 1, Some(7), Some(&path)),
+            );
+        }
     }
 
     /// The parameter group a handle's function names is recomputed after a
@@ -827,21 +785,35 @@ mod tests {
         let param_path = "/Script/Game.Thing:Fire";
         let mut memo = FieldNameMemo::default();
         let mut cache = NetGuidCache::new();
+        let function: Arc<str> = Arc::from("Fire");
         let find = |memo: &mut FieldNameMemo, cache: &NetGuidCache| {
-            memo.group(cache, &block).param_group(3, "Fire", || {
+            memo.group(cache, &block).param_group(3, &function, || {
                 cache
                     .get_group_by_path(param_path)
                     .map(|g| Arc::from(g.path.as_str()))
             })
         };
         assert_eq!(find(&mut memo, &cache), None);
+        let cached = memo.group(&cache, &block).param_groups[3].as_ref().unwrap();
+        assert!(Arc::ptr_eq(&function, &cached.function));
+        assert_eq!(find(&mut memo, &cache), None);
+        cache
+            .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
+            .unwrap();
+        assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
+        // A replacement removes the parameter group at that same index.
+        cache
+            .add_export_group(NetFieldExportGroup::new("/Other".into(), 2, 4))
+            .unwrap();
         assert_eq!(find(&mut memo, &cache), None);
         cache
             .add_export_group(NetFieldExportGroup::new(param_path.to_owned(), 2, 4))
             .unwrap();
         assert_eq!(find(&mut memo, &cache).as_deref(), Some(param_path));
         // Another function at the same handle is not served the first's group.
-        let other = memo.group(&cache, &block).param_group(3, "Reload", || None);
+        let other = memo
+            .group(&cache, &block)
+            .param_group(3, &Arc::from("Reload"), || None);
         assert_eq!(other, None);
     }
 
@@ -876,7 +848,7 @@ mod tests {
             let got = entry.field(&mut interner, 3, Some((name, checksum)));
             assert_eq!(got.overlay, direct(name, checksum), "{name} / {checksum}");
             // The parameter plan resolves under the same rules.
-            let param = entry.param(&mut interner, 3, "F", name, Some(checksum));
+            let param = entry.param(&mut interner, 3, "F", Some(name), Some(checksum), true);
             assert_eq!(param.overlay, direct(name, checksum), "{name} / {checksum}");
         }
     }
@@ -895,7 +867,9 @@ mod tests {
             ("Fire", 0, true),
             ("Fire", 1, true),
             ("Fire", 1, false),
+            ("Heal", 1, false),
             ("Reload", 1, false),
+            ("Reload", u32::MAX, true),
         ] {
             let fresh_route = ParamRoute::classify(
                 function,
@@ -907,31 +881,102 @@ mod tests {
             let fresh_overlay = resolve_overlay(&TABLE, &path, state, None, handle, None);
             let qualified = format!("{function}._h{handle}");
             for _ in 0..2 {
-                let plan = entry.param_unnamed(&mut interner, handle, function, grouped);
+                let plan = entry.param(&mut interner, handle, function, None, None, grouped);
                 assert_eq!(&*plan.qualified, qualified.as_str());
                 assert_eq!(plan.route, fresh_route);
                 assert_eq!(plan.overlay, fresh_overlay);
             }
         }
-        assert!(is_unnamed_qualified("Fire._h0", "Fire", 0));
-        assert!(is_unnamed_qualified("Fire._h4294967295", "Fire", u32::MAX));
-        assert!(!is_unnamed_qualified("Fire._h00", "Fire", 0));
-        assert!(!is_unnamed_qualified("Fire._h", "Fire", 0));
-        assert!(!is_unnamed_qualified("Fire._h4294967296", "Fire", 0));
-        assert!(!is_unnamed_qualified("Fire._h2x", "Fire", 2));
-        assert!(!is_unnamed_qualified("Fire._h3", "Fire", 2));
+        // The same display text can be a declaration or a fallback.
+        for param in [Some("_h0"), None, Some("_h0")] {
+            let plan = entry.param(&mut interner, 0, "Fire", param, None, true);
+            assert_eq!(&*plan.qualified, "Fire._h0");
+            assert_eq!(entry.params[0].as_ref().unwrap().named, param.is_some());
+        }
     }
 
-    /// A schema change discards the remembered position, so a path the cache
-    /// moved is looked up again.
     #[test]
-    fn a_schema_change_drops_the_remembered_group() {
+    fn a_schema_change_refreshes_the_live_position_and_slot_hint() {
         let path: Arc<str> = Arc::from("/Script/Game.Thing");
         let mut memo = FieldNameMemo::default();
         let mut cache = NetGuidCache::new();
         assert_eq!(memo.group(&cache, &path).group_index(), None);
-        let group = NetFieldExportGroup::new(path.to_string(), 1, 4);
-        cache.add_export_group(group).unwrap();
+        for count in [4, 12] {
+            cache
+                .declare_export_group(path.to_string(), 1, count)
+                .unwrap();
+            let entry = memo.group(&cache, &path);
+            assert_eq!(entry.group_index(), Some(0));
+            assert_eq!(entry.lookup.slots, count as usize);
+
+            cache.release_group_lookup_tables();
+            let entry = memo.group(&cache, &path);
+            assert_eq!(entry.group_index(), None);
+            assert_eq!(entry.lookup.slots, 0);
+        }
+    }
+
+    #[test]
+    fn an_alias_takeover_and_replacement_refresh_the_live_group() {
+        let path: Arc<str> = Arc::from("/Game/Characters/Jett/Jett.Jett_C");
+        let takeover = "/Game/_Core/Characters/Jett/Jett.Jett_C";
+        let mut memo = FieldNameMemo::default();
+        let mut cache = cache_with(&path, 1, &[(0, "Old")]);
         assert_eq!(memo.group(&cache, &path).group_index(), Some(0));
+        for (name, position) in [(takeover, Some(1)), ("/Script/G.New", Some(0))] {
+            cache
+                .add_export_group(NetFieldExportGroup::new(name.into(), 2, 1))
+                .unwrap();
+            assert_eq!(memo.group(&cache, &path).group_index(), position);
+        }
+        cache.clear();
+        assert_eq!(memo.group(&cache, &path).group_index(), None);
+    }
+
+    #[test]
+    fn a_full_memo_keeps_hits_and_caps_new_entries() {
+        let cache = NetGuidCache::new();
+        let mut memo = FieldNameMemo::default();
+        let first = Arc::from("First");
+        memo.group(&cache, &first);
+        for i in 1..MAX_GROUPS {
+            memo.group(&cache, &Arc::from(i.to_string()));
+        }
+        memo.group(&cache, &first);
+        assert_eq!(memo.groups.len(), MAX_GROUPS);
+        memo.group(&cache, &Arc::from("Last"));
+        assert_eq!(memo.groups.len(), 1);
+    }
+
+    /// One function prefix can recur in thousands of distinct display names.
+    #[test]
+    fn the_pool_and_parameter_plans_bound_generated_text_together() {
+        let mut memo = FieldNameMemo::default();
+        let mut interner = NameInterner::default();
+        let entry = memo.group(&NetGuidCache::new(), &Arc::from("/Script/Game.Thing"));
+        let function = "f".repeat(128 * 1024);
+        let mut name = |handle| {
+            let plan = entry.param(&mut interner, handle, &function, None, None, false);
+            assert_eq!(&*plan.qualified, format!("{function}._h{handle}"));
+            Arc::clone(&plan.qualified)
+        };
+
+        let first = name(0);
+        // Each handle has distinct text. Count it once if the pool or a
+        // parameter plan still holds a strong reference after the walk.
+        let names: Vec<_> = (1..80)
+            .chain([u32::MAX - 1])
+            .map(|handle| Arc::downgrade(&name(handle)))
+            .collect();
+        let retained = first.len()
+            + names
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|text| text.len())
+                .sum::<usize>();
+        assert!(retained <= 8 * 1024 * 1024, "retained {retained} bytes");
+        assert!(Arc::ptr_eq(&first, &name(0)));
+        // Rows with a repeated new spelling can still share it past the cap.
+        assert!(Arc::ptr_eq(&name(80), &name(80)));
     }
 }

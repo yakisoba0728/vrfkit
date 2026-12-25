@@ -5,7 +5,11 @@
 //! rows even on error. Both X/Y pairs have the same leaf names. Their checksums
 //! distinguish `NewGrid.Min` from `NewGrid.Max`. See `docs/CELLULAR_PATCHES.md`.
 
-use crate::{FVector, decode::read_fixed_vector_normal};
+use crate::{
+    FVector,
+    decode::read_fixed_vector_normal,
+    wire::{is_zero_padded, read_minimal_packed, short_field_width},
+};
 use vrf_bitio::{BitError, BitReader};
 
 #[cfg(test)]
@@ -119,14 +123,17 @@ fn version(branch: &str, route: Route) -> Result<&str, Error> {
 // At most 169 nodes measured. Even the largest count and one-based index
 // require just two groups. Reject overlong representations of small values.
 fn expect(r: &mut BitReader<'_>, wanted: u32) -> Result<(), Error> {
-    let start = r.position();
-    if r.read_int_packed()? != wanted || r.position() - start != if wanted < 128 { 8 } else { 16 } {
+    let actual = read_minimal_packed(r)?.ok_or(Error::Array)?;
+    if actual != wanted {
         return Err(Error::Array);
     }
     Ok(())
 }
 
 fn leaf(r: &mut BitReader<'_>, handle: u32, width: u32) -> Result<(), Error> {
+    if let Some(actual) = short_field_width(r, handle) {
+        return (actual == width).then_some(()).ok_or(Error::Array);
+    }
     expect(r, handle + 1)?;
     expect(r, width)
 }
@@ -202,23 +209,24 @@ impl Grid {
         let mut r = BitReader::with_bit_len(p.raw_bits, p.bit_count.into())?;
         expect(&mut r, count)?;
         let mut nodes = Vec::with_capacity(count as usize);
+        let mut low = f32::MAX;
+        let mut high = -f32::MAX;
+        let mut found = false;
         for i in 0..count {
             expect(&mut r, i + 1)?;
             let x = self.min[0] + (i as i32 % self.line_size);
             let y = self.min[1] + (i as i32 / self.line_size);
-            nodes.push(node(&mut r, [x, y], route)?);
+            let n = node(&mut r, [x, y], route)?;
+            if n.status == 3 {
+                low = low.min(n.floor_z);
+                high = high.max(n.ceiling_z);
+                found |= n.distance == self.max_distance;
+            }
+            nodes.push(n);
         }
         expect(&mut r, 0)?;
         if !r.at_end() {
             return Err(Error::Array);
-        }
-        let mut low = f32::MAX;
-        let mut high = -f32::MAX;
-        let mut found = false;
-        for n in nodes.iter().filter(|n| n.status == 3) {
-            low = low.min(n.floor_z);
-            high = high.max(n.ceiling_z);
-            found |= n.distance == self.max_distance;
         }
         if !found || low != self.lowest_node || high != self.highest_node {
             return Err(Error::Summary);
@@ -230,8 +238,7 @@ impl Grid {
 fn check(p: Parameter<'_>, checksum: u32, width: u32) -> Result<(), Error> {
     if p.compatible_checksum != checksum
         || p.bit_count != width
-        || p.raw_bits.len() != (width as usize).div_ceil(8)
-        || (width % 8 != 0 && p.raw_bits[p.raw_bits.len() - 1] >> (width % 8) != 0)
+        || !is_zero_padded(p.raw_bits, width)
     {
         return Err(Error::Parameter);
     }

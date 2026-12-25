@@ -3,6 +3,8 @@
 //! original executables (`tools/capture_native_transforms.py`). A failure here
 //! invalidates everything downstream.
 
+#![forbid(unsafe_code)]
+
 include!("data/golden_vectors.rs");
 include!("data/native_vectors.rs");
 include!("data/recovered_1310_vectors.rs");

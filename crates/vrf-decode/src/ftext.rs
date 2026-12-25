@@ -2,10 +2,14 @@
 //!
 //! It preserves wire identifiers and argument trees; it makes no localization
 //! or gameplay-meaning inference.
+
+use crate::format::WriteNumbers;
 use core::fmt::{self, Write};
 use thiserror::Error;
 use vrf_bitio::{BitError, BitReader};
 
+pub(crate) const STRING_TABLE_HISTORY: u8 = 11;
+const FORMAT_HISTORY: u8 = 3;
 const MAX_STRING_BYTES: u64 = 64 * 1024;
 const MAX_DEPTH: u16 = 16;
 const MAX_NODES: u16 = 256;
@@ -21,8 +25,7 @@ pub enum FTextTree {
     AsNumber {
         flags: u32,
         /// The source double's bits: exact and comparable (`f64` is not
-        /// `Eq`). Always finite -- a non-finite value is refused while
-        /// decoding, because JSON has no spelling for it.
+        /// `Eq`). Decoding rejects non-finite numbers.
         source_bits: u64,
         /// `FNumberFormattingOptions`, when the text carries its own.
         format: Option<FTextNumberFormat>,
@@ -129,34 +132,42 @@ pub fn decode_ftext_tree(data: &[u8], bit_count: u32) -> Result<FTextTree, FText
 /// `FieldType::FTextTree`. The trailing-bit check is the caller's:
 /// `decode_field` refuses leftover bits for every type alike.
 pub(crate) fn decode_ftext_tree_from(r: &mut BitReader<'_>) -> Result<FTextTree, FTextTreeError> {
-    let mut nodes = 0;
-    decode_tree(r, 0, &mut nodes)
+    decode_tree(r, 0, &mut 0, None)
 }
-impl FTextTree {
-    /// The wire history byte.
-    pub(crate) fn history(&self) -> u8 {
-        match self {
-            Self::AsNumber { .. } => 4,
-            Self::StringTable { .. } => 11,
-            Self::Format { .. } => 3,
-            Self::Empty { .. } => 255,
-        }
-    }
 
-    /// JSON for additive `value_str`; it retains flags, history and wire values.
+impl FTextTree {
+    /// JSON for additive `value_str`. It retains flags, history and wire values.
+    /// A caller-built tree with a non-finite source renders that number as
+    /// `null`. Such values are refused during wire decoding.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut s = String::new();
+        // Typical encoded sizes, including the fixed JSON keys. Larger
+        // numbers, escapes or nested values grow the buffer as needed.
+        let capacity = match self {
+            Self::Empty { .. } => 48,
+            Self::StringTable { table, key, .. } => 96 + table.name.len() + key.len(),
+            Self::AsNumber {
+                culture, format, ..
+            } => culture.len() + if format.is_some() { 320 } else { 128 },
+            Self::Format { .. } => 192,
+        };
+        let mut s = String::with_capacity(capacity);
         self.write_json(&mut s).expect("String write");
         s
     }
+
     fn write_json(&self, s: &mut String) -> fmt::Result {
+        s.push_str("{\"flags\":");
+        let flags = match self {
+            Self::StringTable { flags, .. }
+            | Self::Format { flags, .. }
+            | Self::AsNumber { flags, .. }
+            | Self::Empty { flags } => *flags,
+        };
+        s.write_u32(flags)?;
         match self {
-            Self::StringTable { flags, table, key } => {
-                write!(
-                    s,
-                    r#"{{"flags":{flags},"history":11,"kind":"string_table","table":{{"name":"#
-                )?;
+            Self::StringTable { table, key, .. } => {
+                s.push_str(r#","history":11,"kind":"string_table","table":{"name":"#);
                 json_string(s, &table.name)?;
                 write!(s, r#","number":{}}},"key":"#, table.number)?;
                 json_string(s, key)?;
@@ -164,14 +175,9 @@ impl FTextTree {
                 Ok(())
             }
             Self::Format {
-                flags,
-                source,
-                arguments,
+                source, arguments, ..
             } => {
-                write!(
-                    s,
-                    r#"{{"flags":{flags},"history":3,"kind":"format","source":"#
-                )?;
+                s.push_str(r#","history":3,"kind":"format","source":"#);
                 source.write_json(s)?;
                 s.push_str(r#","arguments":["#);
                 for (i, a) in arguments.iter().enumerate() {
@@ -190,21 +196,24 @@ impl FTextTree {
                 s.push_str("]}");
                 Ok(())
             }
-            Self::Empty { flags } => {
-                write!(s, r#"{{"flags":{flags},"history":255,"kind":"empty"}}"#)
+            Self::Empty { .. } => {
+                s.push_str(r#","history":255,"kind":"empty"}"#);
+                Ok(())
             }
             Self::AsNumber {
-                flags,
                 source_bits,
                 format,
                 culture,
+                ..
             } => {
-                // `{}`: shortest round-trip spelling, never exponent form.
-                write!(
-                    s,
-                    r#"{{"flags":{flags},"history":4,"kind":"as_number","source":{{"tag":3,"double":{}}},"format":"#,
-                    f64::from_bits(*source_bits)
-                )?;
+                s.push_str(r#","history":4,"kind":"as_number","source":{"tag":3,"double":"#);
+                let source = f64::from_bits(*source_bits);
+                if source.is_finite() {
+                    s.write_f64(source)?;
+                } else {
+                    s.push_str("null");
+                }
+                s.push_str(r#"},"format":"#);
                 match format {
                     Some(f) => write!(
                         s,
@@ -238,36 +247,94 @@ fn charge_node_budget(nodes: &mut u16) -> Result<(), FTextTreeError> {
     Ok(())
 }
 
-fn decode_tree(
+/// Read only a history tag when no tree is requested. Skipped
+/// values still participate in all depth, size and count checks.
+trait TextOutput: Sized {
+    const RETAIN: bool;
+    fn node(history: u8, build: impl FnOnce() -> FTextTree) -> Self;
+    fn format(self, flags: u32, arguments: Vec<FTextArgument>) -> Self;
+    fn into_argument(self) -> Option<FTextArgumentValue>;
+}
+
+impl TextOutput for FTextTree {
+    const RETAIN: bool = true;
+    fn node(_: u8, build: impl FnOnce() -> Self) -> Self {
+        build()
+    }
+    fn format(self, flags: u32, arguments: Vec<FTextArgument>) -> Self {
+        Self::Format {
+            flags,
+            source: Box::new(self),
+            arguments,
+        }
+    }
+    fn into_argument(self) -> Option<FTextArgumentValue> {
+        Some(FTextArgumentValue::Text(Box::new(self)))
+    }
+}
+
+// The history byte suffices for validation and for the key-only decoder.
+impl TextOutput for u8 {
+    const RETAIN: bool = false;
+    fn node(history: u8, _: impl FnOnce() -> FTextTree) -> Self {
+        history
+    }
+    fn format(self, _: u32, _: Vec<FTextArgument>) -> Self {
+        FORMAT_HISTORY
+    }
+    fn into_argument(self) -> Option<FTextArgumentValue> {
+        None
+    }
+}
+
+/// Read the full history, optionally keeping just a top-level string-table
+/// key. Non-table histories still need complete validation before the caller
+/// can report an unsupported history.
+#[inline]
+pub(crate) fn validate_text_history(
+    r: &mut BitReader<'_>,
+    key: Option<&mut String>,
+) -> Result<u8, FTextTreeError> {
+    decode_tree(r, 0, &mut 0, key)
+}
+
+#[inline]
+fn decode_tree<T: TextOutput>(
     r: &mut BitReader<'_>,
     depth: u16,
     nodes: &mut u16,
-) -> Result<FTextTree, FTextTreeError> {
+    out_key: Option<&mut String>,
+) -> Result<T, FTextTreeError> {
     if depth >= MAX_DEPTH {
         return Err(FTextTreeError::DepthLimit { limit: MAX_DEPTH });
     }
     charge_node_budget(nodes)?;
-    let flags = r.read_bits(32)? as u32;
-    let history = r.read_bits(8)? as u8;
+    let flags = r.read_u32()?;
+    let history = r.read_u8()?;
     match history {
-        11 => {
+        STRING_TABLE_HISTORY => {
             if r.read_bit()? {
                 return Err(FTextTreeError::UnsupportedNameForm);
             };
-            let name = read_string(r)?;
+            let name = read_string(r, T::RETAIN)?;
             let number = r.read_i32()?;
             if number < 0 {
                 return Err(FTextTreeError::NegativeNameSuffix { number });
             };
-            let key = read_string(r)?;
-            Ok(FTextTree::StringTable {
+            let key = if let Some(dst) = out_key {
+                *dst = read_string(r, true)?;
+                String::new()
+            } else {
+                read_string(r, T::RETAIN)?
+            };
+            Ok(T::node(history, || FTextTree::StringTable {
                 flags,
                 table: FTextName { name, number },
                 key,
-            })
+            }))
         }
-        3 => {
-            let source = Box::new(decode_tree(r, depth + 1, nodes)?);
+        FORMAT_HISTORY => {
+            let source = decode_tree::<T>(r, depth + 1, nodes, None)?;
             let actual = r.read_i32()?;
             if !(0..=MAX_FORMAT_ARGUMENTS).contains(&actual) {
                 return Err(FTextTreeError::InvalidArgumentCount {
@@ -275,29 +342,30 @@ fn decode_tree(
                     actual,
                 });
             };
-            let mut arguments = Vec::with_capacity(actual as usize);
+            let mut arguments = Vec::with_capacity(if T::RETAIN { actual as usize } else { 0 });
             for _ in 0..actual {
                 charge_node_budget(nodes)?;
-                let name = read_string(r)?;
-                let tag = r.read_bits(8)? as u8;
+                let name = read_string(r, T::RETAIN)?;
+                let tag = r.read_u8()?;
                 let value = match tag {
-                    0 => FTextArgumentValue::U64Bits(r.read_u64()?),
-                    4 => FTextArgumentValue::Text(Box::new(decode_tree(r, depth + 1, nodes)?)),
+                    0 => {
+                        let raw = r.read_u64()?;
+                        T::RETAIN.then_some(FTextArgumentValue::U64Bits(raw))
+                    }
+                    4 => decode_tree::<T>(r, depth + 1, nodes, None)?.into_argument(),
                     _ => return Err(FTextTreeError::UnsupportedArgumentTag { tag }),
                 };
-                arguments.push(FTextArgument { name, tag, value });
+                if let Some(value) = value {
+                    arguments.push(FTextArgument { name, tag, value });
+                }
             }
-            Ok(FTextTree::Format {
-                flags,
-                source,
-                arguments,
-            })
+            Ok(source.format(flags, arguments))
         }
         4 => {
             // `FFormatArgumentValue`: a type byte, then the value. Only a
             // double (3) has been observed; any other type is refused rather
             // than read with a guessed width.
-            let tag = r.read_bits(8)? as u8;
+            let tag = r.read_u8()?;
             if tag != 3 {
                 return Err(FTextTreeError::UnsupportedArgumentTag { tag });
             }
@@ -309,7 +377,7 @@ fn decode_tree(
                 Some(FTextNumberFormat {
                     always_sign: read_archive_bool(r)?,
                     use_grouping: read_archive_bool(r)?,
-                    rounding_mode: r.read_bits(8)? as u8 as i8,
+                    rounding_mode: r.read_u8()? as i8,
                     minimum_integral_digits: r.read_i32()?,
                     maximum_integral_digits: r.read_i32()?,
                     minimum_fractional_digits: r.read_i32()?,
@@ -318,19 +386,19 @@ fn decode_tree(
             } else {
                 None
             };
-            let culture = read_string(r)?;
-            Ok(FTextTree::AsNumber {
+            let culture = read_string(r, T::RETAIN)?;
+            Ok(T::node(history, || FTextTree::AsNumber {
                 flags,
                 source_bits: source.to_bits(),
                 format,
                 culture,
-            })
+            }))
         }
         255 => {
             if flags != 0 || r.read_i32()? != 0 {
                 Err(FTextTreeError::InvalidEmptyForm)
             } else {
-                Ok(FTextTree::Empty { flags })
+                Ok(T::node(history, || FTextTree::Empty { flags }))
             }
         }
         _ => Err(FTextTreeError::UnsupportedHistory {
@@ -338,6 +406,7 @@ fn decode_tree(
         }),
     }
 }
+
 /// An archive `bool`: Unreal serializes it as a whole u32.
 fn read_archive_bool(r: &mut BitReader<'_>) -> Result<bool, FTextTreeError> {
     match r.read_u32()? {
@@ -346,8 +415,22 @@ fn read_archive_bool(r: &mut BitReader<'_>) -> Result<bool, FTextTreeError> {
         value => Err(FTextTreeError::InvalidBool { value }),
     }
 }
+
 /// A length past the payload is `InvalidLength`, as `read_fstring` reports it.
-fn read_string(r: &mut BitReader<'_>) -> Result<String, FTextTreeError> {
+#[inline]
+fn read_string(r: &mut BitReader<'_>, retain: bool) -> Result<String, FTextTreeError> {
+    if !retain {
+        // Revisit rejected strings only, to distinguish the FText-specific
+        // size and terminator errors from encoding failures.
+        let mut probe = r.clone();
+        if probe
+            .validate_terminated_fstring(MAX_STRING_BYTES as i64)
+            .is_ok()
+        {
+            *r = probe;
+            return Ok(String::new());
+        }
+    }
     let start = r.position();
     let length = r.read_i32()?;
     if length == 0 {
@@ -391,19 +474,27 @@ fn read_string(r: &mut BitReader<'_>) -> Result<String, FTextTreeError> {
     };
     text.ok_or_else(|| BitError::InvalidString { position: start }.into())
 }
+
 pub(crate) fn json_string(s: &mut String, value: &str) -> fmt::Result {
     s.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            c if c <= '\u{1f}' => write!(s, "\\u{:04x}", c as u32)?,
-            c => s.push(c),
+    // Only ASCII bytes need escaping, so each cut is a UTF-8 boundary.
+    let mut start = 0;
+    for (i, byte) in value.bytes().enumerate() {
+        if byte >= b' ' && byte != b'"' && byte != b'\\' {
+            continue;
         }
+        s.push_str(&value[start..i]);
+        match byte {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            b'\n' => s.push_str("\\n"),
+            b'\r' => s.push_str("\\r"),
+            b'\t' => s.push_str("\\t"),
+            _ => write!(s, "\\u{byte:04x}")?,
+        }
+        start = i + 1;
     }
+    s.push_str(&value[start..]);
     s.push('"');
     Ok(())
 }
@@ -574,6 +665,22 @@ mod tests {
     }
 
     #[test]
+    fn caller_built_non_finite_numbers_still_render_as_json() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let tree = FTextTree::AsNumber {
+                flags: 0,
+                source_bits: value.to_bits(),
+                format: None,
+                culture: String::new(),
+            };
+            assert_eq!(
+                tree.to_json(),
+                r#"{"flags":0,"history":4,"kind":"as_number","source":{"tag":3,"double":null},"format":null,"culture":""}"#
+            );
+        }
+    }
+
+    #[test]
     fn as_number_reads_the_no_options_branch_and_a_culture() {
         let mut bits = BitWriter::new();
         bits.number_head(0, -2.5).u32(0).string("ko-KR");
@@ -659,6 +766,8 @@ mod tests {
             for unit in units {
                 invalid.bits(unit, width);
             }
+            let (raw, count) = invalid.finish();
+            crate::tests::assert_validation_parity(crate::FieldType::FText, &raw, count);
             assert!(matches!(
                 decode(&invalid),
                 Err(FTextTreeError::BitIo(BitError::InvalidString { .. }))
@@ -716,6 +825,30 @@ mod tests {
                     Err(FTextTreeError::NodeLimit { .. })
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn json_string_escapes_controls_and_keeps_unicode_and_del() {
+        let mut s = String::new();
+        json_string(&mut s, "a \u{0}\u{1f}\"\\\n\r\tb\u{7f}\u{e9}\u{1f600}z").unwrap();
+        assert_eq!(
+            s,
+            "\"a \\u0000\\u001f\\\"\\\\\\n\\r\\tb\u{7f}\u{e9}\u{1f600}z\""
+        );
+    }
+
+    #[test]
+    fn validate_nested_text_at_every_cut_and_alignment() {
+        let mut bits = BitWriter::new();
+        bits.u32(1).u8(3);
+        bits.format_head(2).i32(1).string("arg").u8(4);
+        bits.table(3, "\u{1f600}", 4, "K\u{e9}y");
+        bits.i32(0);
+        assert!(matches!(decode(&bits), Ok(FTextTree::Format { .. })));
+        let (raw, bit_count) = bits.finish();
+        for field_type in [crate::FieldType::FText, crate::FieldType::FTextTree] {
+            crate::tests::assert_validation_parity(field_type, &raw, bit_count);
         }
     }
 }

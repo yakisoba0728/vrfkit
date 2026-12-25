@@ -1,60 +1,112 @@
-//! A string pool for the two name columns of `fields.parquet`: a row's name
-//! costs a refcount, not an allocation (the lookup still hashes), and buffered
-//! rows share one copy. Arrow sees only `&str`, so the Parquet bytes do not
-//! depend on it. Counts: docs/PERFORMANCE_NOTES.md#name-interning.
+//! String sharing for the two name columns of `fields.parquet`. A hit
+//! costs a refcount and lets buffered rows share the text. Arrow sees only
+//! `&str`, so cache admission has no effect on Parquet bytes.
 
 use std::sync::Arc;
 
 use vrf_schema::FxHashSet;
 
-/// Ceiling on pooled names, a bound on wire-driven input: an unnamed RPC
-/// parameter is `"{function}._h{handle}"` with the handle off the wire. Past the
-/// cap `intern` still returns a correct, unshared `Arc<str>`. The reference
-/// replay pools 4,557 names.
+/// The two sets share this limit. It affects sharing only, never the spelling.
 const MAX_POOLED_NAMES: usize = 65_536;
 
-/// Pool of interned names, plus the scratch buffer [`Self::intern_fmt`] builds
-/// them in so no caller allocates a `String` only to throw it away.
+/// Reclaim unused strings after this much new declaration or path text.
+/// Live rows and memo entries can share more than this.
+const PRUNE_INTERVAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// One long function prefix can be repeated for thousands of wire handles.
+/// Allow 4 MiB of new display text for the lifetime of the pool, and another
+/// 4 MiB for recent names that rows can share even after that first limit.
+const FORMATTED_BYTES_PER_SET: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, Default)]
 pub struct NameInterner {
-    pool: FxHashSet<Arc<str>>,
+    pool: NamePool,
     scratch: String,
 }
 
 impl NameInterner {
-    /// Pool `s` and return the shared handle.
+    /// Share a declaration or path.
     pub fn intern(&mut self, s: &str) -> Arc<str> {
-        pooled(&mut self.pool, s)
+        self.pool.intern(s, false).0
     }
 
-    /// Build a name with `f` in the scratch buffer, then pool it: the
-    /// allocation-free path for the composed names (RPC parameters, array
-    /// leaves, struct-blob members), which are the majority of rows.
+    /// Build a display name in the reusable scratch buffer.
     pub fn intern_fmt(&mut self, f: impl FnOnce(&mut String)) -> Arc<str> {
-        let Self { pool, scratch } = self;
-        scratch.clear();
-        f(scratch);
-        pooled(pool, scratch)
+        self.intern_fmt_with_status(f).0
     }
 
-    /// Number of distinct names currently pooled. Diagnostic only.
+    /// Also report whether a parameter plan may keep a copy of the handle.
+    /// Only the primary set can lend names to a long-lived cache.
+    pub fn intern_fmt_with_status(&mut self, f: impl FnOnce(&mut String)) -> (Arc<str>, bool) {
+        self.scratch.clear();
+        f(&mut self.scratch);
+        self.pool.intern(&self.scratch, true)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.pool.len()
     }
 }
 
-/// The pooled handle for `s`, pooled now if it is new and the pool is under
-/// [`MAX_POOLED_NAMES`].
-fn pooled(pool: &mut FxHashSet<Arc<str>>, s: &str) -> Arc<str> {
-    if let Some(existing) = pool.get(s) {
-        return Arc::clone(existing);
+#[derive(Debug, Clone, Default)]
+struct NamePool {
+    primary: FxHashSet<Arc<str>>,
+    plain_bytes_since_prune: usize,
+    /// Lifetime allowance used by generated names. Pruning does not refund it.
+    formatted_bytes: usize,
+    recent: FxHashSet<Arc<str>>,
+    recent_bytes: usize,
+}
+
+impl NamePool {
+    fn len(&self) -> usize {
+        self.primary.len() + self.recent.len()
     }
-    let interned: Arc<str> = Arc::from(s);
-    if pool.len() < MAX_POOLED_NAMES {
-        pool.insert(Arc::clone(&interned));
+
+    fn intern(&mut self, s: &str, formatted: bool) -> (Arc<str>, bool) {
+        if let Some(existing) = self.primary.get(s) {
+            return (Arc::clone(existing), true);
+        }
+        if !formatted {
+            // Count misses even at capacity so obsolete names can make way
+            // for new ones. Removing a live name here could force each row
+            // to allocate its own copy on the next lookup.
+            self.plain_bytes_since_prune = self.plain_bytes_since_prune.saturating_add(s.len());
+            if self.plain_bytes_since_prune > PRUNE_INTERVAL_BYTES {
+                self.primary.retain(|name| Arc::strong_count(name) > 1);
+                self.plain_bytes_since_prune = 0;
+            }
+        }
+        let charge = if formatted { s.len() } else { 0 };
+        let recent = charge > FORMATTED_BYTES_PER_SET - self.formatted_bytes;
+        if recent {
+            if let Some(existing) = self.recent.get(s) {
+                return (Arc::clone(existing), false);
+            }
+        }
+
+        let name: Arc<str> = Arc::from(s);
+        if self.primary.len() == MAX_POOLED_NAMES || charge > FORMATTED_BYTES_PER_SET {
+            return (name, false);
+        }
+        // Only rows and the recent set share these names. Clearing this set
+        // releases the text as soon as its last row leaves the pipeline.
+        if self.len() == MAX_POOLED_NAMES
+            || (recent && charge > FORMATTED_BYTES_PER_SET - self.recent_bytes)
+        {
+            self.recent.clear();
+            self.recent_bytes = 0;
+        }
+        if recent {
+            self.recent.insert(Arc::clone(&name));
+            self.recent_bytes += charge;
+        } else {
+            self.primary.insert(Arc::clone(&name));
+            self.formatted_bytes += charge;
+        }
+        (name, !recent)
     }
-    interned
 }
 
 /// Append the canonical decimal form of `value` to `out`, without the
@@ -119,6 +171,48 @@ mod tests {
         // A name minted after the cap is still correct, just unshared.
         let over = interner.intern("a name the pool never saw");
         assert_eq!(&*over, "a name the pool never saw");
+        assert!(!Arc::ptr_eq(&over, &interner.intern(&over)));
+    }
+
+    #[test]
+    fn new_declarations_release_unused_text_but_keep_live_paths_shared() {
+        let mut names = NameInterner::default();
+        let path = names.intern("/Script/Game.Live");
+        let obsolete = Arc::downgrade(&names.intern("/Script/Game.Old"));
+        let prefix = "x".repeat(128 * 1024);
+        for handle in 0..80 {
+            let text = format!("{prefix}{handle}");
+            assert_eq!(&*names.intern(&text), text);
+        }
+        assert!(obsolete.upgrade().is_none());
+        assert!(Arc::ptr_eq(&path, &names.intern(&path)));
+        assert!(names.len() <= 1 + PRUNE_INTERVAL_BYTES / prefix.len());
+    }
+
+    #[test]
+    fn generated_names_at_the_byte_limit_can_outlive_the_recent_set() {
+        let mut pool = NamePool::default();
+        let mut block = "x".repeat(FORMATTED_BYTES_PER_SET);
+        let (first, cacheable) = pool.intern(&block, true);
+        assert!(cacheable);
+        assert!(Arc::ptr_eq(&first, &pool.intern(&block, true).0));
+        assert_eq!(pool.formatted_bytes, block.len());
+
+        let (row, cacheable) = pool.intern("recent", true);
+        assert!(!cacheable);
+        assert!(Arc::ptr_eq(&row, &pool.intern("recent", true).0));
+        block.replace_range(..1, "y");
+        assert!(!pool.intern(&block, true).1);
+        assert_eq!(pool.recent_bytes, block.len());
+        assert_eq!(Arc::strong_count(&row), 1);
+        assert_eq!(&*row, "recent");
+
+        block.push('z');
+        let (large, cacheable) = pool.intern(&block, true);
+        assert!(!cacheable);
+        assert_eq!(Arc::strong_count(&large), 1);
+        assert_eq!(&*large, block);
+        assert_eq!(pool.len(), 2);
     }
 
     #[test]

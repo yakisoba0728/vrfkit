@@ -7,9 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
-use vrf_container::{ChunkIterator, ChunkType, decompress_replay_data_into, parse_preamble};
+use vrf_container::{ChunkType, read_chunk_header, read_preamble, read_replay_data_into};
 use vrf_frame::walk_frames_with_exports;
 use vrf_schema::NetGuidCache;
 
@@ -86,29 +86,37 @@ impl Timeline {
     }
 }
 
-fn trace(data: &[u8], out: &mut impl Write) -> Result<()> {
-    let preamble = parse_preamble(data)?;
-    let mut chunks = ChunkIterator::new(data, preamble.remaining_offset);
+fn trace(mut input: impl Read + Seek, out: &mut impl Write) -> Result<()> {
+    let len = input.seek(SeekFrom::End(0))?;
+    let preamble = read_preamble(&mut input)?;
+    let mut position = preamble.remaining_offset as u64;
     let mut timeline = Timeline::default();
     let mut plain = Vec::new();
     let mut trailing = 0_u64;
     let mut unknown = 0_u64;
     writeln!(out, "vrfkit-field-exports\t1")?;
-    while let Some(chunk) = chunks.next_chunk()? {
-        match chunk.chunk_type {
-            ChunkType::ReplayData => {
-                let payload = &data[chunk.data_offset..][..chunk.size_in_bytes as usize];
-                trailing += decompress_replay_data_into(
-                    payload,
-                    preamble.info.compressed,
-                    preamble.info.encrypted,
-                    &mut plain,
-                )? as u64;
-                timeline.chunk(&plain, preamble.header.flags, out)?;
+    // Seeking alone can succeed past EOF. Check each extent first, even for
+    // chunks that cannot contribute field declarations to the main stream.
+    while let Some((kind, size)) = read_chunk_header(&mut input, len.saturating_sub(position))? {
+        position += 8 + size as u64;
+        if kind == ChunkType::ReplayData {
+            trailing += read_replay_data_into(
+                &mut input,
+                size,
+                preamble.info.compressed,
+                preamble.info.encrypted,
+                &mut plain,
+            )? as u64;
+            timeline.chunk(&plain, preamble.header.flags, out)?;
+        } else {
+            unknown += u64::from(matches!(kind, ChunkType::Unknown(_)));
+            if size != 0 {
+                input.seek(SeekFrom::Start(position))?;
             }
-            ChunkType::Unknown(_) => unknown += 1,
-            ChunkType::Checkpoint | ChunkType::Event | ChunkType::Header => {}
         }
+    }
+    if input.seek(SeekFrom::End(0))? != len {
+        return Err("replay length changed while tracing".into());
     }
     let cache = &timeline.cache;
     writeln!(
@@ -142,14 +150,15 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         return Err(USAGE.into());
     }
-    let bytes = std::fs::read(path)?;
-    trace(&bytes, &mut BufWriter::new(io::stdout().lock()))
+    let input = BufReader::new(std::fs::File::open(path)?);
+    trace(input, &mut BufWriter::new(io::stdout().lock()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vrf_testkit::{BitWrite, BitWriter, Info, chunk, header_payload, pack, replay_info};
+    use std::io::Cursor;
+    use vrf_testkit::{BitWrite, BitWriter, chunk, pack, replay_preamble};
 
     fn frame(declare: bool, handle: Option<u32>, packets: u32) -> Vec<u8> {
         let mut w = BitWriter::new();
@@ -179,8 +188,7 @@ mod tests {
     }
 
     fn replay(handle: u32) -> Vec<u8> {
-        let mut bytes = replay_info(&Info::default());
-        bytes.extend(chunk(0, &header_payload()));
+        let mut bytes = replay_preamble();
         for data in [
             frame(true, Some(1), 3),
             [
@@ -203,7 +211,7 @@ mod tests {
     #[test]
     fn absolute_indices_across_chunks_preserve_empty_fields_and_frames() {
         let mut out = Vec::new();
-        trace(&replay(0), &mut out).unwrap();
+        trace(Cursor::new(replay(0)), &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(
@@ -222,12 +230,34 @@ mod tests {
         let mut out = Vec::new();
         let mut data = replay(0);
         data.pop();
-        assert!(trace(&data, &mut out).is_err());
+        assert!(trace(Cursor::new(data), &mut out).is_err());
         assert!(!out.windows(3).any(|w| w == b"\nS\t"));
         out.clear();
-        assert!(trace(&replay(5), &mut out).is_err());
+        assert!(trace(Cursor::new(replay(5)), &mut out).is_err());
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("\t5\t5\t9876\n"));
         assert!(text.ends_with("S\t4\t4\t4\t2\t1\t1\t0\t0\t0\t0\n"));
+    }
+
+    #[test]
+    fn skipped_unknown_trailing_and_truncated_chunks() {
+        let mut out = Vec::new();
+        let mut data = replay(0);
+        data.extend(chunk(3, &[]));
+        data.extend(chunk(9, &[1, 2, 3]));
+        data.extend(chunk(1, &[0u8; 17]));
+        assert!(trace(Cursor::new(data), &mut out).is_err());
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .ends_with("S\t4\t4\t4\t2\t1\t0\t0\t0\t1\t1\n")
+        );
+
+        let mut out = Vec::new();
+        let mut data = replay(0);
+        data.extend(chunk(2, &[1, 2, 3, 4]));
+        data.pop();
+        assert!(trace(Cursor::new(data), &mut out).is_err());
+        assert!(!out.windows(3).any(|w| w == b"\nS\t"));
     }
 }

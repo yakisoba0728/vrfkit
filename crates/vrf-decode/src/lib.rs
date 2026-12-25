@@ -9,11 +9,11 @@
 //! value. Nothing here ever substitutes a plausible value for one it could not
 //! read.
 //!
-//! [`decode_field`] reads one declared [`FieldType`] (the variants and their
-//! readers say what each consumes). Three decoders key off the field's name or
-//! array shape instead: [`decode_struct_array`] for RepLayout arrays,
-//! [`structs`] for named struct blobs and [`effect`] for the `EffectContainer`
-//! arrays (a JSON array in `value_str`). They are additive the same way.
+//! [`decode_field`] reads one declared [`FieldType`]. The type and its reader
+//! describe how many bits it consumes. Three optional decoders use the
+//! field's name or array shape. They handle RepLayout arrays, named struct
+//! blobs and `EffectContainer` arrays. The last of these produces a JSON
+//! array in `value_str`.
 //!
 //! # Module map
 //!
@@ -28,6 +28,8 @@
 //! | `array` | The RepLayout dynamic-array walker and the nesting schema |
 //! | `structs` | The three named struct blobs, one module each |
 //! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
+//! | `wire` | Exact zero padding and minimal packed integers for strict routes |
+//! | `connection_status` | Opt-in reader for player connection status arrays |
 //! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
 //! | `fastarray` | FastArray custom-delta framing |
 //! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
@@ -40,18 +42,18 @@
 //!
 //! # Feature flags
 //!
-//! [`decode_field`] and the model types are the always-compiled core. The four
-//! decoders on top are independent of each other and all on by default:
+//! [`decode_field`] and the model types are always available. The four
+//! features below are independent and enabled by default.
 //!
 //! | Feature | Brings in |
 //! |---------|-----------|
-//! | `overlay` | [`OverlayTable`], [`apply_overlay_with_handle`], `OVERLAY_TABLE` and the checksum and scoped tables |
-//! | `array` | [`decode_struct_array`] and [`COMBAT_ROUNDS_SCHEMA`] |
-//! | `structs` | [`structs`] |
-//! | `effect` | [`effect`] |
+//! | `overlay` | `OverlayTable`, `apply_overlay_with_handle`, `OVERLAY_TABLE` and the checksum and scoped tables |
+//! | `array` | RepLayout arrays via `decode_struct_array` and schemas such as `COMBAT_ROUNDS_SCHEMA` |
+//! | `structs` | Named struct blob decoders in `structs` |
+//! | `effect` | `EffectContainer` array decoders in `effect` |
 //!
-//! `overlay` is the one worth dropping if the primitive decoders are all you
-//! want: it is what pulls in the overlay tables.
+//! Disable `overlay` to leave out the overlay tables when you only need the
+//! primitive decoders.
 
 #![forbid(unsafe_code)]
 
@@ -59,6 +61,7 @@ mod decode;
 mod format;
 mod ftext;
 mod types;
+mod wire;
 
 pub mod cnc;
 
@@ -103,7 +106,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 
-pub use decode::{DecodeError, DecodedValue, FieldType, decode_field};
+pub use decode::{DecodeError, DecodedValue, FieldType, decode_field, validate_field_reader};
 pub use ftext::{
     FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree, FTextTreeError,
     decode_ftext_tree,
@@ -118,13 +121,16 @@ pub use array::{
     COMBAT_ROUNDS_SCHEMA, COMBAT_ROUNDS_SCHEMA_1310, FlattenedField, LIFE_CHANGE_BY_SECTION_SCHEMA,
     LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310, LIFE_CHANGE_SECTION_SCHEMA,
     LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, MAX_ELEMENTS, MAX_FIELDS_PER_ELEMENT,
-    MAX_RECURSION_DEPTH, MAX_TOTAL_LEAVES, StructArrayDecoder, decode_object_ref_array,
-    decode_object_ref_array_with_stats, decode_struct_array, decode_struct_array_exact,
+    MAX_RECURSION_DEPTH, MAX_TOTAL_LEAVES, MAX_TOTAL_PATH_BYTES, StructArrayDecoder,
+    decode_object_ref_array, decode_object_ref_array_with_stats, decode_struct_array,
+    decode_struct_array_exact, decode_unique_object_ref_array,
 };
 #[cfg(feature = "overlay")]
 pub use checksum_table::CHECKSUM_TYPES;
 #[cfg(feature = "effect")]
-pub use effect::{EffectArrayKind, EffectBlobError, decode_effect_blob_json};
+pub use effect::{
+    EffectArrayKind, EffectBlobError, decode_effect_blob_json, validate_effect_blob_reader,
+};
 #[cfg(feature = "overlay")]
 pub use overlay::{
     DecodeErrorKind, GroupHashState, MAX_OVERLAY_ERROR_BUCKETS, OverlayEntry, OverlayErrorReport,
@@ -137,9 +143,8 @@ pub use overlay::{
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};
 
-/// Hex fixtures for the effect and struct-blob tests; the bit encoders are
-/// `vrf_testkit`'s.
-#[cfg(all(test, any(feature = "effect", feature = "structs")))]
+/// Hex fixtures for array, effect and struct-blob tests.
+#[cfg(all(test, any(feature = "array", feature = "effect", feature = "structs")))]
 pub(crate) mod test_bits {
     /// Bytes from hex digits; whitespace between them is ignored.
     pub(crate) fn hex(digits: &str) -> Vec<u8> {

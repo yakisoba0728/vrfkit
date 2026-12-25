@@ -7,6 +7,21 @@ use arrow_array::{BinaryArray, BooleanArray, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::{Arc, OnceLock};
 
+use crate::ExportError;
+
+/// Utf8 and Binary use signed 32-bit offsets. Check lengths before reserving
+/// the Arrow buffer, including repeated references to one shared string.
+fn column_bytes(mut lengths: impl Iterator<Item = usize>) -> Result<usize, ExportError> {
+    lengths
+        .try_fold(0usize, usize::checked_add)
+        .filter(|&bytes| bytes <= i32::MAX as usize)
+        .ok_or_else(offset_overflow)
+}
+
+pub(crate) fn offset_overflow() -> ExportError {
+    ExportError::Usage("Arrow column exceeds the signed 32-bit offset limit".into())
+}
+
 /// A non-null boolean column, sized from the actual rows.
 #[allow(dead_code)]
 fn boolean_values(values: impl ExactSizeIterator<Item = bool> + Clone) -> BooleanArray {
@@ -37,26 +52,25 @@ fn optional_boolean_values(
 /// A non-null UTF-8 column, with its value buffer sized from the actual rows:
 /// `from_iter_values` starts at 1024 bytes and doubles, copying every realloc.
 #[allow(dead_code)]
-fn string_values<'a>(values: impl ExactSizeIterator<Item = &'a str> + Clone) -> StringArray {
+fn string_values<'a>(
+    values: impl ExactSizeIterator<Item = &'a str> + Clone,
+) -> Result<StringArray, ExportError> {
     let rows = values.len();
-    let bytes = values.clone().map(str::len).sum::<usize>();
+    let bytes = column_bytes(values.clone().map(str::len))?;
     let mut builder = StringBuilder::with_capacity(rows, bytes);
     for value in values {
         builder.append_value(value);
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 /// A nullable UTF-8 column, sized like [`string_values`].
 #[allow(dead_code)]
 fn optional_string_values<'a>(
     values: impl ExactSizeIterator<Item = Option<&'a str>> + Clone,
-) -> StringArray {
+) -> Result<StringArray, ExportError> {
     let rows = values.len();
-    let bytes = values
-        .clone()
-        .map(|value| value.map_or(0, str::len))
-        .sum::<usize>();
+    let bytes = column_bytes(values.clone().map(|value| value.map_or(0, str::len)))?;
     let mut builder = StringBuilder::with_capacity(rows, bytes);
     for value in values {
         match value {
@@ -64,31 +78,30 @@ fn optional_string_values<'a>(
             None => builder.append_null(),
         }
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 /// A non-null binary column, sized like [`string_values`].
 #[allow(dead_code)]
-fn binary_values<'a>(values: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> BinaryArray {
+fn binary_values<'a>(
+    values: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+) -> Result<BinaryArray, ExportError> {
     let rows = values.len();
-    let bytes = values.clone().map(<[u8]>::len).sum::<usize>();
+    let bytes = column_bytes(values.clone().map(<[u8]>::len))?;
     let mut builder = BinaryBuilder::with_capacity(rows, bytes);
     for value in values {
         builder.append_value(value);
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 /// A nullable binary column, sized like [`string_values`].
 #[allow(dead_code)]
 fn optional_binary_values<'a>(
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone,
-) -> BinaryArray {
+) -> Result<BinaryArray, ExportError> {
     let rows = values.len();
-    let bytes = values
-        .clone()
-        .map(|value| value.map_or(0, <[u8]>::len))
-        .sum::<usize>();
+    let bytes = column_bytes(values.clone().map(|value| value.map_or(0, <[u8]>::len)))?;
     let mut builder = BinaryBuilder::with_capacity(rows, bytes);
     for value in values {
         match value {
@@ -96,7 +109,7 @@ fn optional_binary_values<'a>(
             None => builder.append_null(),
         }
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 /// Declares a table's columns once, in file order. `$schema()` is the Arrow
@@ -125,8 +138,8 @@ macro_rules! columns {
         impl crate::record::$row {
             pub(crate) fn columns<'a>(
                 rows: impl ExactSizeIterator<Item = &'a Self> + Clone,
-            ) -> Vec<arrow_array::ArrayRef> {
-                vec![$(column!(rows $name $(@opt $opt)? $(@kind $kind)? $(($($size),*))? $(@get $get)?)),+]
+            ) -> Result<Vec<arrow_array::ArrayRef>, crate::ExportError> {
+                Ok(vec![$(column!(rows $name $(@opt $opt)? $(@kind $kind)? $(($($size),*))? $(@get $get)?)),+])
             }
         }
     };
@@ -164,7 +177,7 @@ macro_rules! column {
         column!(@array optional_boolean_values($rows.clone().map($get)))
     };
     ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal) @get $get:expr) => {
-        column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes))
+        column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes)?)
     };
     ($rows:ident $name:ident @opt $prim:ident @get $get:expr) => {
         column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter(
@@ -179,44 +192,44 @@ macro_rules! column {
         column!(@array optional_boolean_values($rows.clone().map(|r| r.$name)))
     };
     ($rows:ident $name:ident @kind str) => {
-        column!(@array string_values($rows.clone().map(|r| &*r.$name)))
+        column!(@array string_values($rows.clone().map(|r| &*r.$name))?)
     };
     ($rows:ident $name:ident @opt str) => {
-        column!(@array optional_string_values($rows.clone().map(|r| r.$name.as_deref())))
+        column!(@array optional_string_values($rows.clone().map(|r| r.$name.as_deref()))?)
     };
     ($rows:ident $name:ident @kind bytes) => {
-        column!(@array binary_values($rows.clone().map(|r| &*r.$name)))
+        column!(@array binary_values($rows.clone().map(|r| &*r.$name))?)
     };
     ($rows:ident $name:ident @opt bytes) => {
-        column!(@array optional_binary_values($rows.clone().map(|r| r.$name.as_deref())))
+        column!(@array optional_binary_values($rows.clone().map(|r| r.$name.as_deref()))?)
     };
     ($rows:ident $name:ident @kind dict($distinct:literal, $bytes:literal)) => {
         column!(@array crate::dictionary::dict_strs(
             $rows.clone().map(|r| Some(&*r.$name)),
             $distinct,
             $bytes,
-        ))
+        )?)
     };
     ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal)) => {
         column!(@array crate::dictionary::dict_strs(
             $rows.clone().map(|r| r.$name.as_deref()),
             $distinct,
             $bytes,
-        ))
+        )?)
     };
     ($rows:ident $name:ident @kind dict_interned($distinct:literal, $bytes:literal)) => {
         column!(@array crate::dictionary::dict_interned(
             $rows.clone().map(|r| &r.$name),
             $distinct,
             $bytes,
-        ))
+        )?)
     };
     ($rows:ident $name:ident @opt dict_interned($distinct:literal, $bytes:literal)) => {
         column!(@array crate::dictionary::dict_interned_opt(
             $rows.clone().map(|r| r.$name.as_ref()),
             $distinct,
             $bytes,
-        ))
+        )?)
     };
     ($rows:ident $name:ident @kind $prim:ident) => {
         column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter_values(

@@ -19,7 +19,7 @@ use crate::sink::ExportStats;
 /// the same struct, so it and this summary cannot report different values.
 #[derive(Default)]
 pub(crate) struct RunTotals {
-    pub chunks_processed: u32,
+    pub chunks_processed: u64,
     /// Chunks of a type no reader knows, skipped whole.
     pub unknown_chunks: u64,
     /// DemoFrames walked in the ReplayData stream. Packets are counted inside
@@ -60,6 +60,14 @@ pub(crate) struct RunTotals {
     pub sink: ExportStats,
     /// [`stale_checkpoint_note`] of the destination before publication.
     pub stale_checkpoint_note: Option<String>,
+}
+
+impl RunTotals {
+    /// Count a completed ReplayData chunk even if it held no frames.
+    pub(crate) fn record_replay_data(&mut self, unread: usize) {
+        self.chunks_processed += 1;
+        self.replay_data_trailing_bytes += unread as u64;
+    }
 }
 
 /// Print the whole `=== Export complete ===` report.
@@ -801,16 +809,9 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("vrfkit_{tag}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
     #[test]
     fn a_leftover_checkpoint_table_is_named_when_this_run_did_not_write_one() {
-        let dir = temp_dir("stale_cp");
+        let dir = vrf_testkit::TestDir::temp();
         assert_eq!(
             stale_checkpoint_note(&dir, false),
             None,
@@ -826,18 +827,16 @@ mod tests {
 
         // With the flag, the file is this run's own output and says nothing.
         assert_eq!(stale_checkpoint_note(&dir, true), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Two exports to one destination are supported, and the other's
     /// publication can swap the directory before this run's summary.
     #[test]
     fn an_unreadable_file_size_is_a_visible_absence() {
-        let dir = temp_dir("sizes");
+        let dir = vrf_testkit::TestDir::temp();
         fs::write(dir.join("five.parquet"), b"12345").expect("write");
         assert_eq!(file_size(&dir.join("five.parquet")), "5");
         assert_eq!(file_size(&dir.join("missing.parquet")), "?");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -794,6 +794,7 @@ fn movement_context_distinguishes_repeated_arrays_and_sparse_update_indices() {
         })
         .collect();
     assert_eq!(actual, expected);
+    assert_eq!(result.update_count, 16, "two declared capacities of eight");
     assert_eq!(result.total_moves, 6);
     assert_eq!(result.error_count, 0);
 
@@ -1003,4 +1004,138 @@ fn the_plain_decode_agrees_with_the_raw_decode_on_what_it_emits() {
     assert_eq!(moves.len(), raw.len());
     assert_eq!(raw[0].movement.timestamp, moves[0].timestamp);
     assert_eq!(raw[0].movement.shooter_character_net_guid, 5);
+}
+
+/// Cut the logical movement payload inside an otherwise complete envelope.
+/// Cutting only the RPC would fail its length check before the first move.
+#[test]
+fn decoded_move_prefixes_and_counters_agree_at_every_bit_cut() {
+    let extras = WireExtras {
+        optional_byte: Some(0xAB),
+        ..WireExtras::default()
+    };
+    let first = build_move_with(true, 7, 1.0, 2.0, 3.0, &extras);
+    let second = build_move(false, 8, 4.0, 5.0, 6.0);
+    let first_end = 8 + 3 + first.len();
+    let mut payload = section(&[first, second], &[]);
+    let second_end = payload.len() - 3;
+    payload.u16((payload.len() + 24) as u16).u8(0xA3).u8(0xA4);
+    let rpc = |cut| build_rpc_payload(11, &native_envelope(&payload[..cut]));
+    let complete = rpc(payload.len());
+    let mut expected = Vec::new();
+    let (data, bits) = complete.finish();
+    let mut reader = BitReader::with_bit_len(&data, bits.into()).unwrap();
+    let ok = decode_movement_rpc_raw(&mut reader, |m, c| {
+        expected.push((movement_values(m.movement), c, m.wire));
+    })
+    .unwrap();
+    assert_eq!((ok.total_moves, ok.error_count), (2, 0));
+
+    for cut in 0..=payload.len() {
+        let count = usize::from(cut >= first_end) + usize::from(cut >= second_end);
+        let body = rpc(cut);
+        let (plain, moves) = decode(&body);
+        let (context, located) = decode_with_context(&body);
+        let (data, bits) = body.finish();
+        let mut reader = BitReader::with_bit_len(&data, bits.into()).unwrap();
+        let mut raw = Vec::new();
+        let detailed = decode_movement_rpc_raw(&mut reader, |m, c| {
+            raw.push((movement_values(m.movement), c, m.wire));
+        })
+        .unwrap();
+        assert_eq!(format!("{plain:?}"), format!("{context:?}"), "cut {cut}");
+        assert_eq!(format!("{plain:?}"), format!("{detailed:?}"), "cut {cut}");
+        assert_eq!(raw, expected[..count], "cut {cut}");
+        assert_eq!((moves.len(), located.len()), (count, count));
+        for (i, (m, context)) in located.into_iter().enumerate() {
+            assert_eq!(movement_values(m), raw[i].0);
+            assert_eq!(movement_values(moves[i]), raw[i].0);
+            assert_eq!(context, raw[i].1);
+        }
+    }
+}
+
+#[test]
+fn only_a_complete_sentinel_releases_the_move_before_a_missing_terminator() {
+    use crate::MovementError;
+    use crate::moves::parse_movement_section;
+    use vrf_bitio::BitError;
+
+    let (bytes, bits) = section(&[build_move(true, 7, 1.0, 2.0, 3.0)], &[]).finish();
+    let end = u64::from(bits) - 3; // After the sentinel, before the zero marker.
+    for (length, position, requested) in [
+        (end - 1, end - 1, 1),
+        (end, end, 3),
+        (end + 1, end, 3),
+        (end + 2, end, 3),
+    ] {
+        let mut reader = BitReader::with_bit_len(&bytes, length).unwrap();
+        let mut result = RpcDecodeResult::default();
+        let mut emitted = Vec::new();
+        let error = parse_movement_section::<false>(&mut reader, 11, &mut result, &mut |mv, _| {
+            emitted.push(mv.timestamp);
+        })
+        .unwrap_err();
+        let MovementError::Bit(error) = error else {
+            panic!("expected EOF at {length} bits, got {error:?}");
+        };
+        assert_eq!(
+            error,
+            BitError::Eof {
+                position,
+                length,
+                requested
+            }
+        );
+        assert_eq!(reader.position(), position);
+        assert_eq!(emitted, &[7][..usize::from(length >= end)]);
+        assert_eq!(result.total_moves, u32::from(length >= end));
+    }
+}
+
+#[test]
+fn the_first_move_probe_commits_only_a_matching_header() {
+    use crate::MovementError::{Bit, InvalidMagic, MarkerMismatch};
+    use crate::moves::parse_movement_section;
+    use vrf_bitio::BitError;
+
+    let read = |magic, marker, length, position| {
+        let mut bits = BitWriter::new();
+        bits.u8(magic).bits(marker, 3).repeat(true, 25);
+        let bytes = pack(&bits);
+        let mut reader = BitReader::with_bit_len(&bytes, length).unwrap();
+        let mut result = RpcDecodeResult::default();
+        let status = parse_movement_section::<false>(&mut reader, 11, &mut result, &mut |_, _| {
+            panic!("an incomplete header cannot emit a move")
+        });
+        assert_eq!(reader.position(), position);
+        assert_eq!(result.total_moves, 0);
+        status
+    };
+    for length in [11, 36] {
+        assert!(matches!(read(0, 1, length, 8), Err(InvalidMagic(0))));
+        assert!(matches!(
+            read(MOVEMENT_MAGIC, 2, length, 11),
+            Err(MarkerMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        read(MOVEMENT_MAGIC, 0, length, 11).unwrap();
+    }
+    for (length, position, requested) in
+        [(0, 0, 8), (7, 0, 8), (10, 8, 3), (11, 11, 25), (35, 11, 25)]
+    {
+        let Err(Bit(e)) = read(MOVEMENT_MAGIC, 1, length, position) else {
+            panic!("expected EOF at {length} bits");
+        };
+        assert_eq!(
+            e,
+            BitError::Eof {
+                position,
+                length,
+                requested
+            }
+        );
+    }
 }

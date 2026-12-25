@@ -1,5 +1,7 @@
 //! Public API regressions through the real container, frame and packet paths.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;
@@ -11,31 +13,9 @@ use vrfkit::{
 };
 
 fn replay(frames: &[u8]) -> Vec<u8> {
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     data.extend(chunk(1, &replay_data(frames, frames.len())));
     data
-}
-
-/// A static actor with an unresolved ClassNetCache block. Seven zero wire
-/// bits become 0x61: the 12.10 tail XOR is 0xe5 and seed is 7 ^ actor 3.
-fn unresolved_packet() -> Vec<u8> {
-    let mut payload = BitWriter::new();
-    payload
-        .int_packed(3)
-        .extend_bits(&[false, true]) // ClassNetCache, actor
-        .int_packed(7)
-        .extend_bits(&[false; 7]);
-    let mut bits = BitWriter::new();
-    bits.extend_bits(&[true, true, false, false, true])
-        .int_packed(2)
-        .extend_bits(&[false, false, false, false])
-        .bit(true)
-        .int_packed(1)
-        .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-        .extend_bits(&payload)
-        .bit(true);
-    pack(&bits)
 }
 
 fn event_chunk() -> Vec<u8> {
@@ -141,6 +121,65 @@ fn records_and_native_events_preserve_raw_data_and_file_order() {
     assert_eq!(summary.network.unresolved_rpc_payloads_preserved, 1);
     assert_eq!(summary.decode_counters["fields_emitted"], 1);
     assert_eq!(summary.block_verdict(), ValidationVerdict::Passed);
+}
+
+#[test]
+fn diagnostic_payload_samples_match_the_first_96_decoded_bytes() {
+    for len in [96, 97] {
+        let packet = unresolved_packet_with(2, &vec![false; len * 8]);
+        let data = replay(&frame(1.0, &[], 0, &[&packet]));
+        let mut raw = Vec::new();
+        ReplayReader
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    raw.extend_from_slice(batch.fields[0].raw_bits.as_deref().unwrap());
+                }
+                Ok::<(), Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(raw.len(), len);
+        let prefix: String = raw[..96].iter().map(|byte| format!("{byte:02x}")).collect();
+        let report = check_diagnostic_counts(&data, Default::default());
+        assert!(report.contains(&format!("\"payload_hex\": \"{prefix}\"")));
+        assert!(report.contains(&format!("\"payload_truncated\": {}", len > 96)));
+    }
+}
+
+#[test]
+fn rejected_partials_retain_the_wire_close_reason_and_unaligned_payload() {
+    for reason in 0..15 {
+        let mut bits = BitWriter::new();
+        bits.extend_bits(&[true, false, true]) // control, no open, close
+            .serialized_int(reason, 15)
+            .bit(false)
+            .bit(true) // reliable
+            .int_packed(2)
+            .extend_bits(&[false, false, true, false])
+            .extend_bits(&[false, true]) // final partial without an initial
+            .bit(true)
+            .int_packed(1)
+            .serialized_int(13, 2 * 1024 * 8)
+            .bits(0x15a6, 13)
+            .bit(true);
+        let data = replay(&frame(1.0, &[], 0, &[&pack(&bits)]));
+        let mut partials = Vec::new();
+        ReplayReader
+            .read(&data, |event| {
+                if let ReplayEvent::Records(batch) = event {
+                    partials.extend_from_slice(batch.partials);
+                }
+                Ok::<(), Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(partials.len(), 1);
+        let row = &partials[0];
+        assert_eq!(row.reason, "missing_initial");
+        assert!(row.close);
+        assert_eq!(row.dormant, reason == 1);
+        assert_eq!(row.close_reason, reason as u8);
+        assert_eq!(row.bit_count, 13);
+        assert_eq!(row.raw_bits, [0xa6, 0x15]);
+    }
 }
 
 #[test]

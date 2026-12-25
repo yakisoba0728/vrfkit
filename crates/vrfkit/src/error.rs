@@ -64,11 +64,15 @@ impl CliError {
     /// Attach a snapshot's identity to a container or frame failure raised
     /// inside it. Other errors (consumer stops, export writes, schema errors
     /// that already name the checkpoint) pass through unchanged.
-    pub(crate) fn in_checkpoint(self, checkpoint_index: u32, checkpoint_id: Option<&str>) -> Self {
+    pub(crate) fn in_checkpoint(
+        self,
+        checkpoint_index: u32,
+        checkpoint_id: Option<impl Into<String>>,
+    ) -> Self {
         match self {
             Self::Container(_) | Self::Frame(_) => Self::Checkpoint {
                 checkpoint_index,
-                checkpoint_id: checkpoint_id.map(str::to_owned),
+                checkpoint_id: checkpoint_id.map(Into::into),
                 error: Box::new(self),
             },
             other => other,
@@ -88,10 +92,10 @@ pub(crate) fn io_at(path: &Path, error: io::Error) -> io::Error {
     )
 }
 
-/// Open a replay for reading, naming the path on failure. A directory is
+/// Open a replay and return its length, naming the path on failure. A directory is
 /// refused by name: Windows reports it only as "access denied", and elsewhere
 /// the open succeeds and the first read fails.
-pub(crate) fn open_input(path: &Path) -> io::Result<File> {
+pub(crate) fn open_input(path: &Path) -> io::Result<(File, u64)> {
     let is_directory = || {
         io::Error::new(
             io::ErrorKind::IsADirectory,
@@ -101,7 +105,7 @@ pub(crate) fn open_input(path: &Path) -> io::Result<File> {
     match File::open(path) {
         Ok(file) => match file.metadata() {
             Ok(metadata) if metadata.is_dir() => Err(is_directory()),
-            Ok(_) => Ok(file),
+            Ok(metadata) => Ok((file, metadata.len())),
             Err(error) => Err(io_at(path, error)),
         },
         Err(_) if path.is_dir() => Err(is_directory()),

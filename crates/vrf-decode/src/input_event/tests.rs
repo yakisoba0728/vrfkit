@@ -247,3 +247,29 @@ fn padding_prefix_and_every_truncation_are_checked() {
         assert!(read(&bits).is_err());
     }
 }
+
+#[test]
+fn malformed_prefix_and_body_error_variants_are_preserved() {
+    use BitError::{Eof, IntPackedOverflow, MalformedIntPacked};
+    let error = |raw: &[u8]| decode(raw, raw.len() as u32 * 8, EARLY).unwrap_err();
+    let eof = |position, length, requested| {
+        Error::Bits(Eof {
+            position,
+            length,
+            requested,
+        })
+    };
+
+    assert_eq!(error(&[1; 4]), eof(32, 32, 8));
+    assert_eq!(
+        error(&[1; 5]),
+        Error::Bits(MalformedIntPacked { position: 0 })
+    );
+    assert_eq!(
+        error(&[1, 1, 1, 1, 32]),
+        Error::Bits(IntPackedOverflow { position: 0 })
+    );
+    assert_eq!(error(&[1, 2, 0]), Error::Framing);
+    assert_eq!(error(&[2, 0, 0]), eof(0, 1, 4));
+    assert_eq!(error(&[10, 34, 1]), Error::Unsupported);
+}

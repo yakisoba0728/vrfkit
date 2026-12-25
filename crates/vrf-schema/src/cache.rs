@@ -111,6 +111,20 @@ pub struct NetGuidCache {
 }
 
 impl NetGuidCache {
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn reserve_checkpoint_guids(&mut self, capacity: usize) {
+        self.guids.reserve(capacity);
+    }
+
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn reserve_checkpoint_groups(&mut self, capacity: usize) {
+        let n = capacity.min(self.limits.max_groups);
+        self.groups.reserve_exact(n);
+        self.by_index.reserve(n);
+        self.by_path.reserve(n);
+        self.by_leaf.reserve(n);
+    }
+
     /// `by_leaf` sentinel: two or more groups share the leaf.
     pub(crate) const AMBIGUOUS_LEAF: usize = usize::MAX;
 
@@ -218,6 +232,26 @@ impl NetGuidCache {
         path_name_index: u32,
         slots: usize,
     ) -> Result<GroupAdmission> {
+        // Every registered group contributes an index. Only an explicit
+        // release can leave groups behind with no index at all.
+        let released = self.by_index.is_empty() && !self.groups.is_empty();
+        if released {
+            self.rebuild_group_indexes();
+        }
+        let admission = self.check_admission(path, path_name_index, slots);
+        if released && admission.is_err() {
+            // A refusal must leave lookup results and the generation intact.
+            self.drop_group_indexes();
+        }
+        admission
+    }
+
+    fn check_admission(
+        &mut self,
+        path: &str,
+        path_name_index: u32,
+        slots: usize,
+    ) -> Result<GroupAdmission> {
         let existing_by_path = self.by_path.get(path).copied();
         let existing_by_index = self.by_index.get(&path_name_index).copied();
 
@@ -286,7 +320,7 @@ impl NetGuidCache {
             // slots stay valid and are kept.
             let identity_changed = self.groups[idx].path != group.path
                 || self.groups[idx].path_name_index != group.path_name_index;
-            self.groups[idx].merge_from(&group);
+            self.groups[idx].merge_slots(group.fields.into_iter());
             self.groups[idx].path = group.path;
             self.groups[idx].path_name_index = group.path_name_index;
             // Only a changed spelling or index retires lookup keys. Field
@@ -430,30 +464,7 @@ impl NetGuidCache {
         path: impl AsRef<str>,
         outer: Option<NetworkGuid>,
     ) {
-        let outer = outer.filter(|g| g.is_valid());
-        let inserted = match self.guids.entry(net_guid) {
-            Entry::Occupied(mut entry) => {
-                let existing = entry.get_mut();
-                if &*existing.path == path.as_ref() && existing.outer == outer {
-                    return;
-                }
-                existing.path = Arc::from(path.as_ref());
-                existing.outer = outer;
-                false
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(GuidEntry {
-                    path: Arc::from(path.as_ref()),
-                    outer,
-                });
-                true
-            }
-        };
-        if inserted {
-            self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
-        } else {
-            self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
-        }
+        self.register_guid(net_guid, path.as_ref(), outer);
     }
 
     /// [`Self::set_net_guid_path`] from an already shared path: a reference
@@ -465,26 +476,35 @@ impl NetGuidCache {
         path: Arc<str>,
         outer: Option<NetworkGuid>,
     ) {
+        self.register_guid(net_guid, path, outer);
+    }
+
+    // Compare before converting. Unchanged borrowed paths need no allocation,
+    // and an already shared path moves into the cache on a real write.
+    fn register_guid(
+        &mut self,
+        net_guid: u32,
+        path: impl AsRef<str> + Into<Arc<str>>,
+        outer: Option<NetworkGuid>,
+    ) {
         let outer = outer.filter(|g| g.is_valid());
-        let inserted = match self.guids.entry(net_guid) {
+        match self.guids.entry(net_guid) {
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
-                if existing.path == path && existing.outer == outer {
+                if existing.path.as_ref() == path.as_ref() && existing.outer == outer {
                     return;
                 }
-                existing.path = path;
+                existing.path = path.into();
                 existing.outer = outer;
-                false
+                self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
             }
             Entry::Vacant(entry) => {
-                entry.insert(GuidEntry { path, outer });
-                true
+                entry.insert(GuidEntry {
+                    path: path.into(),
+                    outer,
+                });
+                self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
             }
-        };
-        if inserted {
-            self.guid_insert_generation = self.guid_insert_generation.wrapping_add(1);
-        } else {
-            self.guid_mutate_generation = self.guid_mutate_generation.wrapping_add(1);
         }
     }
 
@@ -586,12 +606,17 @@ impl NetGuidCache {
 
     /// Drop the path-to-group lookup indexes while keeping the declared
     /// groups, GUID map and counters. Bumps [`Self::schema_generation`], since
-    /// every group-path lookup now misses.
+    /// every group-path lookup now misses. The next successful group
+    /// registration restores the indexes for all retained groups.
     pub fn release_group_lookup_tables(&mut self) {
+        self.drop_group_indexes();
+        self.schema_generation = self.schema_generation.wrapping_add(1);
+    }
+
+    fn drop_group_indexes(&mut self) {
         self.by_path = FxHashMap::default();
         self.by_index = FxHashMap::default();
         self.by_leaf = FxHashMap::default();
-        self.schema_generation = self.schema_generation.wrapping_add(1);
     }
 
     /// Drop the NetGUID-to-path table while keeping groups and counters. Bumps
@@ -874,6 +899,12 @@ mod tests {
             (start.0 + 1, start.1),
             "unchanged is no write"
         );
+        let independent: Arc<str> = Arc::from("/Game/Test.Test_C");
+        cache.set_net_guid_path_arc(17, independent, Some(NetworkGuid(0)));
+        assert_eq!(cache.get_outer_guid(17), None);
+        assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
+        cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
+        assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
         cache.set_net_guid_path_arc(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
         assert_eq!(
             (

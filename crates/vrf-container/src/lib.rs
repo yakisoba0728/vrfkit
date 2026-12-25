@@ -22,7 +22,7 @@
 //! |---------|-----------|
 //! | `oodle` | The `oozextract` dependency. Plaintext chunks still parse; a compressed archive reports [`ContainerError::OodleUnsupported`] |
 //! | `event` | `parse_event_chunk` and `EventChunk` |
-//! | `checkpoint` | `parse_checkpoint_chunk`, `decompress_checkpoint`, `decompress_checkpoint_into`, `decompress_checkpoint_with_trailing` and `CheckpointChunk` |
+//! | `checkpoint` | `parse_checkpoint_chunk`, `parse_checkpoint_chunk_with_id`, `decompress_checkpoint`, `decompress_checkpoint_into`, `decompress_checkpoint_with_trailing` and `CheckpointChunk` |
 //!
 //! Info, header and chunk iteration are never gated: nothing can be read without them.
 
@@ -42,7 +42,7 @@ mod checkpoint;
 #[cfg(feature = "event")]
 mod event;
 
-pub use chunk::{ChunkIterator, ChunkType, RawChunk};
+pub use chunk::{ChunkIterator, ChunkType, RawChunk, read_chunk_header};
 pub use error::{ContainerError, ContainerReadError};
 pub use header::{ReplayHeader, ReplayVersion};
 pub use info::ReplayInfo;
@@ -50,13 +50,14 @@ pub use limits::MAX_ENCODED_CHUNK_SIZE;
 pub use oodle::{
     ReplayDataMeta, decompress_replay_data, decompress_replay_data_into,
     decompress_replay_data_with_trailing, parse_replay_data_meta, read_replay_data,
+    read_replay_data_into,
 };
 pub use preamble::{Preamble, PreambleReadError, parse_preamble, read_preamble};
 
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{
     CheckpointChunk, decompress_checkpoint, decompress_checkpoint_into,
-    decompress_checkpoint_with_trailing, parse_checkpoint_chunk,
+    decompress_checkpoint_with_trailing, parse_checkpoint_chunk, parse_checkpoint_chunk_with_id,
 };
 #[cfg(feature = "event")]
 pub use event::{

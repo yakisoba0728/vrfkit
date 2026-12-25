@@ -73,9 +73,10 @@ impl MeasuredArrayRoute {
         Self::AttachmentDataAssets,
     ];
 
-    /// Whether a leaf this route's rules refuse drops the whole array
-    /// (counted in `array_leaf_decode_errors`) instead of leaving it raw.
-    pub(super) const fn is_all_or_nothing(self) -> bool {
+    /// Require exact framing and an admitted declaration and width for every
+    /// member before emitting any children. Once admitted, a value decode
+    /// failure leaves that child's raw bytes intact.
+    pub(super) const fn requires_exact_members(self) -> bool {
         matches!(
             self,
             Self::ActiveBlinds
@@ -95,8 +96,8 @@ impl MeasuredArrayRoute {
 /// Releases 13.10 and later move the members of the combat-round and
 /// life-change struct arrays, so those arrays decode with a second schema
 /// ([`Self::Release1310`]). Every supported branch is classified by name in
-/// [`Self::pinned`], so a new build must be placed in a family deliberately.
-/// Pinned by `layouts_are_pinned_for_every_supported_branch`.
+/// `ArrayRoutePlan::pinned`. The independent layout test requires a pin
+/// for each newly supported build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NestedArrayLayout {
     /// 11.06-13.09 member layout, and the fallback for an unregistered branch.
@@ -106,51 +107,6 @@ pub(super) enum NestedArrayLayout {
 }
 
 impl NestedArrayLayout {
-    /// The family measured for `branch`; `None` for a branch with no pin, which
-    /// the tests pin as exactly the branches `vrf_transform` does not register.
-    /// No wildcard arm covers a supported branch: each is listed.
-    pub(super) fn pinned(branch: &str) -> Option<Self> {
-        match branch {
-            "++Ares-Core+release-11.06"
-            | "++Ares-Core+release-11.07"
-            | "++Ares-Core+release-11.08"
-            | "++Ares-Core+release-11.09"
-            | "++Ares-Core+release-11.10"
-            | "++Ares-Core+release-11.11"
-            | "++Ares-Core+release-12.00"
-            | "++Ares-Core+release-12.01"
-            | "++Ares-Core+release-12.02"
-            | "++Ares-Core+release-12.03"
-            | "++Ares-Core+release-12.04"
-            | "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.06"
-            | "++Ares-Core+release-12.07"
-            | "++Ares-Core+release-12.08"
-            | "++Ares-Core+release-12.09"
-            | "++Ares-Core+release-12.10"
-            | "++Ares-Core+release-12.11"
-            | "++Ares-Core+release-13.00"
-            | "++Ares-Core+release-13.01"
-            | "++Ares-Core+release-13.02"
-            | "++Ares-Core+release-13.04"
-            | "++Ares-Core+release-13.05"
-            | "++Ares-Core+release-13.06"
-            | "++Ares-Core+release-13.08"
-            | "++Ares-Core+release-13.09" => Some(Self::Legacy),
-            "++Ares-Core+release-13.10"
-            | "++Ares-Core+release-13.11"
-            | "++Ares-Core+release-china-13.11" => Some(Self::Release1310),
-            _ => None,
-        }
-    }
-
-    /// The layout to decode `branch` with: an unpinned branch keeps the legacy
-    /// layout, as it did before the family was named (its routes stay off
-    /// through [`MeasuredArrayRoutes::for_branch`] as well).
-    pub(super) fn for_branch(branch: &str) -> Self {
-        Self::pinned(branch).unwrap_or(Self::Legacy)
-    }
-
     /// Whether the 13.10 member layouts apply.
     pub(super) const fn is_release_1310(self) -> bool {
         matches!(self, Self::Release1310)
@@ -158,8 +114,8 @@ impl NestedArrayLayout {
 }
 
 /// A replay branch's admitted routes and nested-array layout, both resolved
-/// from the branch string. A pass computes it once; resolving it per packet
-/// compared the branch against every pinned name 530,000 times per replay.
+/// from the branch string once per pass. Looking up the branch per packet
+/// repeated this work 530,000 times on the reference replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArrayRoutePlan {
     routes: MeasuredArrayRoutes,
@@ -167,13 +123,95 @@ pub(crate) struct ArrayRoutePlan {
 }
 
 impl ArrayRoutePlan {
-    /// The plan for `branch`; an unknown branch admits no route and keeps the
-    /// legacy layout.
+    /// An unknown branch admits no measured route and keeps the legacy layout.
     pub(crate) fn for_branch(branch: &str) -> Self {
-        Self {
-            routes: MeasuredArrayRoutes::for_branch(branch),
-            layout: NestedArrayLayout::for_branch(branch),
-        }
+        Self::pinned(branch).unwrap_or(Self {
+            routes: MeasuredArrayRoutes::NONE,
+            layout: NestedArrayLayout::Legacy,
+        })
+    }
+
+    /// Each supported branch selects both a wire layout and a positive list
+    /// of measured routes. The independent test tables pin all 18 decisions
+    /// per branch, including routes missing from a single-build fixture.
+    fn pinned(branch: &str) -> Option<Self> {
+        use MeasuredArrayRoute::{
+            AbilityEffectLocations, ActiveBlinds, ActorListActors,
+            AllPlayersObfuscatedPlayerInformation, AttachChildren, AttachmentDataAssets,
+            AuthUsingCharacters, FocusProjectiles, KillData, NetworkedProjectilePath as Path,
+            PlayspaceAuthPlayspaces, RequestedIgnoreActors, SelectedV2, ServerActiveEffects,
+            SpawnedAttributes, SpottedCharactersOnDeath, TrackedRewards,
+            VisibleCharacterOverrides as Visible,
+        };
+        use NestedArrayLayout::{Legacy, Release1310};
+
+        const COMMON: MeasuredArrayRoutes = MeasuredArrayRoutes::NONE.with(&[
+            ServerActiveEffects,
+            SpawnedAttributes,
+            PlayspaceAuthPlayspaces,
+        ]);
+        // The 12.10, 12.11 and 13.00 fixtures carry no character PC.
+        const FIXTURES: MeasuredArrayRoutes = COMMON.with(&[
+            AllPlayersObfuscatedPlayerInformation,
+            TrackedRewards,
+            SelectedV2,
+        ]);
+        const CHARACTERS: MeasuredArrayRoutes = COMMON.with(&[
+            KillData,
+            RequestedIgnoreActors,
+            FocusProjectiles,
+            ActorListActors,
+            AuthUsingCharacters,
+            AttachChildren,
+            AttachmentDataAssets,
+            SpottedCharactersOnDeath,
+            AbilityEffectLocations,
+        ]);
+        // DynamicMappings shifts the nested SelectedV2 handle on 11.06-11.08.
+        const SELECTED: MeasuredArrayRoutes = CHARACTERS.with(&[SelectedV2]);
+        // The two OwnerExclusivePlayerInfo arrays use different handles before 12.04.
+        const OWNER: MeasuredArrayRoutes =
+            SELECTED.with(&[AllPlayersObfuscatedPlayerInformation, TrackedRewards]);
+        // Through 12.04 the SourceID and EffectID handles are swapped.
+        // Later 12.x builds have a hardcoded SourceID with a different width.
+        const BLINDS: MeasuredArrayRoutes = OWNER.with(&[ActiveBlinds]);
+        const FULL: MeasuredArrayRoutes = BLINDS.with(&[Path, Visible]);
+
+        // Include Path and Visible only where the samples carried them.
+        let (layout, routes) = match branch {
+            "++Ares-Core+release-11.06" => (Legacy, CHARACTERS.with(&[Visible])),
+            "++Ares-Core+release-11.07" | "++Ares-Core+release-11.08" => {
+                (Legacy, CHARACTERS.with(&[Path, Visible]))
+            }
+            "++Ares-Core+release-11.09" => (Legacy, SELECTED.with(&[Path])),
+            "++Ares-Core+release-11.10"
+            | "++Ares-Core+release-11.11"
+            | "++Ares-Core+release-12.00"
+            | "++Ares-Core+release-12.01"
+            | "++Ares-Core+release-12.02"
+            | "++Ares-Core+release-12.03" => (Legacy, SELECTED.with(&[Path, Visible])),
+            "++Ares-Core+release-12.04"
+            | "++Ares-Core+release-12.05"
+            | "++Ares-Core+release-12.08" => (Legacy, OWNER.with(&[Path, Visible])),
+            "++Ares-Core+release-12.06" => (Legacy, OWNER),
+            "++Ares-Core+release-12.07" => (Legacy, OWNER.with(&[Visible])),
+            "++Ares-Core+release-12.09" => (Legacy, OWNER.with(&[Path])),
+            "++Ares-Core+release-12.10"
+            | "++Ares-Core+release-12.11"
+            | "++Ares-Core+release-13.00" => (Legacy, FIXTURES),
+            "++Ares-Core+release-13.01"
+            | "++Ares-Core+release-13.02"
+            | "++Ares-Core+release-13.04"
+            | "++Ares-Core+release-13.05"
+            | "++Ares-Core+release-13.06"
+            | "++Ares-Core+release-13.09" => (Legacy, FULL),
+            "++Ares-Core+release-13.08" => (Legacy, BLINDS.with(&[Visible])),
+            "++Ares-Core+release-13.10"
+            | "++Ares-Core+release-13.11"
+            | "++Ares-Core+release-china-13.11" => (Release1310, FULL),
+            _ => return None,
+        };
+        Some(Self { layout, routes })
     }
 
     pub(super) const fn routes(self) -> MeasuredArrayRoutes {
@@ -193,302 +231,14 @@ impl MeasuredArrayRoutes {
     /// No route: every parent stays one raw row, and no child is emitted.
     pub(super) const NONE: Self = Self(0);
 
-    const fn of(routes: &[MeasuredArrayRoute]) -> Self {
-        let mut bits = 0;
+    const fn with(self, routes: &[MeasuredArrayRoute]) -> Self {
+        let mut bits = self.0;
         let mut i = 0;
         while i < routes.len() {
             bits |= routes[i].bit();
             i += 1;
         }
         Self(bits)
-    }
-
-    /// The routes admitted for `branch` (the header's branch string); an unknown
-    /// branch admits nothing. Pinned by `routes_are_pinned_for_every_supported_branch`.
-    /// Legacy entries: all 48 11.06-12.09 replays (three per build) and the
-    /// single public 12.10/12.11/13.00 fixtures, main stream and checkpoints.
-    /// Held back:
-    ///
-    /// - `AllPlayersObfuscatedPlayerInformation`, `TrackedRewards` < 12.04: handles +3.
-    /// - `SelectedV2` 11.06-11.08: a zero-width `DynamicMappings` at 13 moves the nested array.
-    /// - `ActiveBlinds`, every legacy build: `SourceID`/`EffectID` swapped through 12.04,
-    ///   9-bit hardcoded-name `SourceID`s from 12.05; refusals move `array_leaf_decode_errors`.
-    /// - Any route with no child observed on a build (the path on 11.06, 12.06, 12.07, 13.08).
-    ///
-    /// See BUILD_VERIFICATION.md for the 13.11 check of all nine routes.
-    ///
-    /// The three property-array routes (`VisibleCharacterOverrides`,
-    /// `AuthUsingCharacters`, `SpawnedAttributes`) are admitted separately, by
-    /// [`Self::property_routes`].
-    pub(super) fn for_branch(branch: &str) -> Self {
-        Self(
-            Self::structured_routes(branch).0
-                | Self::property_routes(branch).0
-                | Self::nested_routes(branch).0,
-        )
-    }
-
-    /// The two routes added after the property arrays: the RPC parameter array
-    /// `SoundTheAlarm.SpottedCharactersOnDeath` and the `EffectLocations`
-    /// vectors inside `AbilityCastsThisRound`. A build is listed only where a
-    /// replay carried the array and every counter stayed at zero.
-    fn nested_routes(branch: &str) -> Self {
-        use MeasuredArrayRoute::{AbilityEffectLocations, SpottedCharactersOnDeath};
-        match branch {
-            "++Ares-Core+release-11.06"
-            | "++Ares-Core+release-11.07"
-            | "++Ares-Core+release-11.08"
-            | "++Ares-Core+release-11.09"
-            | "++Ares-Core+release-11.10"
-            | "++Ares-Core+release-11.11"
-            | "++Ares-Core+release-12.00"
-            | "++Ares-Core+release-12.01"
-            | "++Ares-Core+release-12.02"
-            | "++Ares-Core+release-12.03"
-            | "++Ares-Core+release-12.04"
-            | "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.06"
-            | "++Ares-Core+release-12.07"
-            | "++Ares-Core+release-12.08"
-            | "++Ares-Core+release-12.09"
-            | "++Ares-Core+release-13.01"
-            | "++Ares-Core+release-13.02"
-            | "++Ares-Core+release-13.04"
-            | "++Ares-Core+release-13.05"
-            | "++Ares-Core+release-13.06"
-            | "++Ares-Core+release-13.08"
-            | "++Ares-Core+release-13.09"
-            | "++Ares-Core+release-13.10"
-            | "++Ares-Core+release-13.11"
-            | "++Ares-Core+release-china-13.11" => {
-                Self::of(&[SpottedCharactersOnDeath, AbilityEffectLocations])
-            }
-            _ => Self::NONE,
-        }
-    }
-
-    /// The object-reference property arrays, on the builds a replay carried
-    /// them with every array counter at zero (the rest stay off).
-    /// `SpawnedAttributes` is on all 29 builds; `AuthUsingCharacters`,
-    /// `AttachChildren` and `AttachmentDataAssets` are unobserved on 12.10,
-    /// 12.11 and 13.00; `VisibleCharacterOverrides` is unobserved on 11.09,
-    /// 12.06, 12.09, 12.10, 12.11 and 13.00.
-    fn property_routes(branch: &str) -> Self {
-        use MeasuredArrayRoute::{
-            AttachChildren, AttachmentDataAssets, AuthUsingCharacters, SpawnedAttributes,
-            VisibleCharacterOverrides,
-        };
-        const ALL3: &[MeasuredArrayRoute] = &[
-            VisibleCharacterOverrides,
-            AuthUsingCharacters,
-            SpawnedAttributes,
-            AttachChildren,
-            AttachmentDataAssets,
-        ];
-        const NO_VISIBLE: &[MeasuredArrayRoute] = &[
-            AuthUsingCharacters,
-            SpawnedAttributes,
-            AttachChildren,
-            AttachmentDataAssets,
-        ];
-        const ONLY_SPAWNED: &[MeasuredArrayRoute] = &[SpawnedAttributes];
-        match branch {
-            "++Ares-Core+release-11.06"
-            | "++Ares-Core+release-11.07"
-            | "++Ares-Core+release-11.08"
-            | "++Ares-Core+release-11.10"
-            | "++Ares-Core+release-11.11"
-            | "++Ares-Core+release-12.00"
-            | "++Ares-Core+release-12.01"
-            | "++Ares-Core+release-12.02"
-            | "++Ares-Core+release-12.03"
-            | "++Ares-Core+release-12.04"
-            | "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.07"
-            | "++Ares-Core+release-12.08"
-            | "++Ares-Core+release-13.01"
-            | "++Ares-Core+release-13.02"
-            | "++Ares-Core+release-13.04"
-            | "++Ares-Core+release-13.05"
-            | "++Ares-Core+release-13.06"
-            | "++Ares-Core+release-13.08"
-            | "++Ares-Core+release-13.09"
-            | "++Ares-Core+release-13.10"
-            | "++Ares-Core+release-13.11"
-            | "++Ares-Core+release-china-13.11" => Self::of(ALL3),
-            "++Ares-Core+release-11.09"
-            | "++Ares-Core+release-12.06"
-            | "++Ares-Core+release-12.09" => Self::of(NO_VISIBLE),
-            "++Ares-Core+release-12.10"
-            | "++Ares-Core+release-12.11"
-            | "++Ares-Core+release-13.00" => Self::of(ONLY_SPAWNED),
-            _ => Self::NONE,
-        }
-    }
-
-    /// The nine structured-array routes.
-    fn structured_routes(branch: &str) -> Self {
-        use MeasuredArrayRoute::{
-            ActiveBlinds, ActorListActors, AllPlayersObfuscatedPlayerInformation as PlayerInfo,
-            FocusProjectiles, KillData, NetworkedProjectilePath as ProjectilePath,
-            PlayspaceAuthPlayspaces, RequestedIgnoreActors, SelectedV2, ServerActiveEffects,
-            TrackedRewards,
-        };
-        match branch {
-            "++Ares-Core+release-13.11" | "++Ares-Core+release-china-13.11" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ActiveBlinds,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-11.06" => Self::of(&[
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-11.07" | "++Ares-Core+release-11.08" => Self::of(&[
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-11.09"
-            | "++Ares-Core+release-11.10"
-            | "++Ares-Core+release-11.11"
-            | "++Ares-Core+release-12.00"
-            | "++Ares-Core+release-12.01"
-            | "++Ares-Core+release-12.02"
-            | "++Ares-Core+release-12.03" => Self::of(&[
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-12.04" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            // FocusProjectiles: every character PC declares the array (45/46
-            // on 12.04+, 47/48 on 11.06-12.03) and every parent parsed on
-            // every build except 12.10, 12.11 and 13.00, whose fixtures carry
-            // no character PC and stay off.
-            "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.08"
-            | "++Ares-Core+release-12.09" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-12.06" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-12.07" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-12.10"
-            | "++Ares-Core+release-12.11"
-            | "++Ares-Core+release-13.00" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                ServerActiveEffects,
-                PlayspaceAuthPlayspaces,
-            ]),
-            // The builds every route was first measured on.
-            "++Ares-Core+release-13.01"
-            | "++Ares-Core+release-13.02"
-            | "++Ares-Core+release-13.04"
-            | "++Ares-Core+release-13.05"
-            | "++Ares-Core+release-13.06"
-            | "++Ares-Core+release-13.10" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ActiveBlinds,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            "++Ares-Core+release-13.09" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ActiveBlinds,
-                ProjectilePath,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            // The one sample declares no MulticastSetPath group: the path is unobserved.
-            "++Ares-Core+release-13.08" => Self::of(&[
-                PlayerInfo,
-                TrackedRewards,
-                SelectedV2,
-                KillData,
-                ServerActiveEffects,
-                RequestedIgnoreActors,
-                ActiveBlinds,
-                FocusProjectiles,
-                ActorListActors,
-                PlayspaceAuthPlayspaces,
-            ]),
-            _ => Self::NONE,
-        }
     }
 
     /// Whether `route` may expand its parent on this branch.
@@ -500,8 +250,8 @@ impl MeasuredArrayRoutes {
 #[cfg(test)]
 mod tests {
     use super::MeasuredArrayRoute as Route;
-    use super::MeasuredArrayRoutes;
     use super::NestedArrayLayout::{self, Legacy, Release1310};
+    use super::{ArrayRoutePlan, MeasuredArrayRoutes};
     use Route::{
         ActiveBlinds, ActorListActors, AllPlayersObfuscatedPlayerInformation as PlayerInfo,
         AttachChildren, AttachmentDataAssets, FocusProjectiles, KillData,
@@ -509,7 +259,7 @@ mod tests {
         SelectedV2, ServerActiveEffects, TrackedRewards,
     };
 
-    /// 13.09: every structured route.
+    /// Every structured route was measured on these builds.
     const ALL: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -553,7 +303,7 @@ mod tests {
         ActorListActors,
         PlayspaceAuthPlayspaces,
     ];
-    /// 12.04: everything but ActiveBlinds.
+    /// 12.04, 12.05, 12.08 and 12.09 admit every structured route except ActiveBlinds.
     const B1204: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -566,34 +316,7 @@ mod tests {
         ActorListActors,
         PlayspaceAuthPlayspaces,
     ];
-    /// 12.05, 12.08 and 12.09 qualify FocusProjectiles but not ActiveBlinds.
-    const B1205: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
-        ProjectilePath,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
-    ];
-    /// 13.01-13.06, 13.10, 13.11 and china 13.11: every structured route.
-    const B1311: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
-        ActiveBlinds,
-        ProjectilePath,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
-    ];
-    /// 12.07: no projectile path in any sample.
+    /// 12.06 and 12.07 have no projectile path in any sample.
     const B1207: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -605,19 +328,7 @@ mod tests {
         ActorListActors,
         PlayspaceAuthPlayspaces,
     ];
-    /// 12.06: as 12.07.
-    const B1206: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
-    ];
-    /// 12.10, 12.11 and 13.00: the only four routes their one fixture holds.
+    /// 12.10, 12.11 and 13.00: the five structured routes in each fixture.
     const FIXTURE: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
@@ -655,24 +366,24 @@ mod tests {
         ("++Ares-Core+release-12.02", B1109),
         ("++Ares-Core+release-12.03", B1109),
         ("++Ares-Core+release-12.04", B1204),
-        ("++Ares-Core+release-12.05", B1205),
-        ("++Ares-Core+release-12.06", B1206),
+        ("++Ares-Core+release-12.05", B1204),
+        ("++Ares-Core+release-12.06", B1207),
         ("++Ares-Core+release-12.07", B1207),
-        ("++Ares-Core+release-12.08", B1205),
-        ("++Ares-Core+release-12.09", B1205),
+        ("++Ares-Core+release-12.08", B1204),
+        ("++Ares-Core+release-12.09", B1204),
         ("++Ares-Core+release-12.10", FIXTURE),
         ("++Ares-Core+release-12.11", FIXTURE),
         ("++Ares-Core+release-13.00", FIXTURE),
-        ("++Ares-Core+release-13.01", B1311),
-        ("++Ares-Core+release-13.02", B1311),
-        ("++Ares-Core+release-13.04", B1311),
-        ("++Ares-Core+release-13.05", B1311),
-        ("++Ares-Core+release-13.06", B1311),
+        ("++Ares-Core+release-13.01", ALL),
+        ("++Ares-Core+release-13.02", ALL),
+        ("++Ares-Core+release-13.04", ALL),
+        ("++Ares-Core+release-13.05", ALL),
+        ("++Ares-Core+release-13.06", ALL),
         ("++Ares-Core+release-13.08", B1308),
         ("++Ares-Core+release-13.09", ALL),
-        ("++Ares-Core+release-13.10", B1311),
-        ("++Ares-Core+release-13.11", B1311),
-        ("++Ares-Core+release-china-13.11", B1311),
+        ("++Ares-Core+release-13.10", ALL),
+        ("++Ares-Core+release-13.11", ALL),
+        ("++Ares-Core+release-china-13.11", ALL),
     ];
 
     #[test]
@@ -687,7 +398,7 @@ mod tests {
         assert_eq!(pinned, supported);
 
         for (branch, routes) in PINNED {
-            let admitted = MeasuredArrayRoutes::for_branch(branch);
+            let admitted = ArrayRoutePlan::for_branch(branch).routes();
             for route in Route::ALL {
                 if PROPERTY_ROUTES.contains(&route) || NESTED_ROUTES.contains(&route) {
                     continue;
@@ -728,7 +439,7 @@ mod tests {
         let mut on = 0;
         for version in vrf_transform::ALL_VERSIONS {
             let branch = version.branch();
-            let admitted = MeasuredArrayRoutes::for_branch(branch);
+            let admitted = ArrayRoutePlan::for_branch(branch).routes();
             for route in NESTED_ROUTES {
                 assert_eq!(
                     admitted.admits(route),
@@ -815,7 +526,7 @@ mod tests {
         let pinned: Vec<&str> = PROPERTY_PINNED.iter().map(|row| row.0).collect();
         assert_eq!(pinned, supported);
         for &(branch, visible, auth, spawned, attach, assets) in PROPERTY_PINNED {
-            let admitted = MeasuredArrayRoutes::for_branch(branch);
+            let admitted = ArrayRoutePlan::for_branch(branch).routes();
             assert_eq!(
                 admitted.admits(Route::VisibleCharacterOverrides),
                 visible,
@@ -893,8 +604,16 @@ mod tests {
             "classify every registered build's layout family"
         );
         for (branch, layout) in LAYOUTS {
-            assert_eq!(NestedArrayLayout::pinned(branch), Some(*layout), "{branch}");
-            assert_eq!(NestedArrayLayout::for_branch(branch), *layout, "{branch}");
+            assert_eq!(
+                ArrayRoutePlan::pinned(branch).map(|p| p.layout()),
+                Some(*layout),
+                "{branch}"
+            );
+            assert_eq!(
+                ArrayRoutePlan::for_branch(branch).layout(),
+                *layout,
+                "{branch}"
+            );
             assert_eq!(layout.is_release_1310(), *layout == Release1310, "{branch}");
         }
         // Not vacuous: both families are in use.
@@ -913,8 +632,12 @@ mod tests {
             "++Ares-Core+release-china-13.10",
             "++Ares-Core+release-13.11 ",
         ] {
-            assert_eq!(NestedArrayLayout::pinned(branch), None, "{branch:?}");
-            assert_eq!(NestedArrayLayout::for_branch(branch), Legacy, "{branch:?}");
+            assert_eq!(ArrayRoutePlan::pinned(branch), None, "{branch:?}");
+            assert_eq!(
+                ArrayRoutePlan::for_branch(branch).layout(),
+                Legacy,
+                "{branch:?}"
+            );
         }
     }
 
@@ -928,7 +651,7 @@ mod tests {
             "++Ares-Core+release-12.12",
             "++Ares-Core+release-13.05 ",
         ] {
-            let admitted = MeasuredArrayRoutes::for_branch(branch);
+            let admitted = ArrayRoutePlan::for_branch(branch).routes();
             assert_eq!(admitted, MeasuredArrayRoutes::NONE, "{branch:?}");
             for route in Route::ALL {
                 assert!(!admitted.admits(route), "{branch:?}: {route:?}");

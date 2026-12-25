@@ -1,10 +1,6 @@
-//! The replay pieces vrf-testkit leaves to its callers, shared by the binary
-//! tests and, by path, the driver's unit tests.
+//! Synthetic DemoFrames, ReplayData and Checkpoint payloads, and actor packets.
 
-// Each includer uses a different subset.
-#![allow(dead_code)]
-
-use vrf_testkit::*;
+use super::*;
 
 /// One DemoFrame under `header_payload`'s flags: no exports or streaming
 /// levels, the ExternalData blobs `(numBits, netGuid)` -- each followed by
@@ -79,20 +75,57 @@ pub fn checkpoint(index: u32, archive: &[u8], trailing: usize) -> Vec<u8> {
     buf
 }
 
+/// A single reliable bunch. The optional partial flags are (initial, final).
+pub fn reliable_packet(
+    channel: u32,
+    payload: &[bool],
+    open: bool,
+    partial: Option<(bool, bool)>,
+) -> Vec<u8> {
+    let mut bits = BitWriter::new();
+    bits.bit(open); // control present only for the channel open
+    if open {
+        bits.bit(true).bit(false); // open, close
+    }
+    bits.bit(false)
+        .bit(true) // paused, reliable
+        .int_packed(channel)
+        .bit(false)
+        .bit(false)
+        .bit(partial.is_some())
+        .bit(false); // exports, mapped GUIDs, partial, VALORANT bit
+    if let Some((initial, final_fragment)) = partial {
+        bits.bit(initial).bit(final_fragment);
+    }
+    bits.bit(true)
+        .int_packed(1) // reliable channel FName
+        .serialized_int(payload.len() as u32, 16_384)
+        .extend_bits(payload)
+        .bit(true); // packet sentinel
+    pack(&bits)
+}
+
+/// A static actor with an unresolved ClassNetCache block. Seven zero wire
+/// bits become 0x61: the 12.10 tail XOR is 0xe5 and seed is 7 ^ actor 3.
+pub fn unresolved_packet() -> Vec<u8> {
+    unresolved_packet_with(2, &[false; 7])
+}
+
+/// One static actor open with the given opaque ClassNetCache block.
+pub fn unresolved_packet_with(channel: u32, wire_bits: &[bool]) -> Vec<u8> {
+    let mut payload = BitWriter::new();
+    payload
+        .int_packed(3)
+        .extend_bits(&[false, true]) // ClassNetCache, actor
+        .int_packed(wire_bits.len() as u32)
+        .extend_bits(wire_bits);
+    reliable_packet(channel, &payload, true, None)
+}
+
 /// A packet whose one reliable bunch opens a partial reassembly on channel 2
 /// and never finishes it: 8 payload bits at end of stream.
 pub fn unfinished_partial_packet() -> Vec<u8> {
     let mut payload = BitWriter::new();
     payload.int_packed(3);
-    let mut bits = BitWriter::new();
-    bits.extend_bits(&[true, true, false, false, true]) // control, open, close, paused, reliable
-        .int_packed(2) // channel index
-        .extend_bits(&[false, false, true, false]) // exports, must be mapped, partial, Valorant
-        .extend_bits(&[true, false]) // partial initial, partial final
-        .bit(true) // hardcoded channel name
-        .int_packed(1)
-        .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-        .extend_bits(&payload)
-        .bit(true); // end-of-packet marker
-    pack(&bits)
+    reliable_packet(2, &payload, true, Some((true, false)))
 }

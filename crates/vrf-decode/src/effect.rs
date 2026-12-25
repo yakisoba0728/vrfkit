@@ -56,7 +56,7 @@ pub use elements::{
     decode_effect_vectors, decode_effect_vectors_at,
 };
 pub use framing::scan_element_handles;
-pub use json::decode_effect_blob_json;
+pub use json::{decode_effect_blob_json, validate_effect_blob_reader};
 
 /// Errors that can occur while decoding an effect array blob.
 #[derive(Debug, Clone, thiserror::Error)]

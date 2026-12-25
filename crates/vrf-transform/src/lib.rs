@@ -162,12 +162,7 @@ impl core::fmt::Display for UnsupportedBranch {
             f,
             "no payload transform is registered for replay branch '{}'; known branches: {}",
             self.branch,
-            ALL_VERSIONS
-                .iter()
-                .copied()
-                .map(TransformVersion::branch)
-                .collect::<Vec<_>>()
-                .join(", ")
+            BRANCH_NAMES.join(", ")
         )
     }
 }
@@ -297,6 +292,7 @@ macro_rules! transforms {
         /// does not change the public type; [`TransformVersion`] is
         /// non-exhaustive for the same reason.
         pub const ALL_VERSIONS: &[TransformVersion] = &[$(TransformVersion::$variant),+];
+        const BRANCH_NAMES: &[&str] = &[$(TransformVersion::$variant.branch()),+];
 
         impl TransformVersion {
             /// The replay branch string this transform decodes.
@@ -388,10 +384,15 @@ mod tests {
         let err = TransformVersion::require("++Ares-Core+release-99.99").unwrap_err();
         assert_eq!(err.branch, "++Ares-Core+release-99.99");
         let text = err.to_string();
-        assert!(text.contains("release-99.99"), "{text}");
-        for v in ALL_VERSIONS {
-            assert!(text.contains(v.branch()), "{text}");
-        }
+        let branches: Vec<_> = ALL_VERSIONS.iter().map(|v| v.branch()).collect();
+        assert_eq!(
+            text,
+            format!(
+                "no payload transform is registered for replay branch '{}'; known branches: {}",
+                err.branch,
+                branches.join(", ")
+            )
+        );
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! Export wiring: one effect blob in, one JSON array out.
 
-use super::elements::{
-    EffectData, decode_effect_floats_at, decode_effect_objects_at, decode_effect_vectors_at,
-};
-use super::framing::{new_blob_reader, scan_element_handles};
+use vrf_bitio::BitReader;
+
+use super::elements::{EffectValue, walk_elements};
+use super::framing::{MAX_ARRAY_COUNT, new_blob_reader, scan_reader};
 use super::{EffectArrayKind, EffectBlobError, EffectHandles, Result};
-use crate::format::{push_f64, push_u32};
-use crate::types::push_vector_json;
+use crate::format::{WriteNumbers, push_u32};
+use crate::framing::read_array_count;
+use crate::types::{FVector, Geometry, VectorJson};
 
 /// Decode one effect-array blob and render it as a JSON array.
 ///
@@ -26,69 +27,80 @@ pub fn decode_effect_blob_json(
     raw: &[u8],
     bit_count: u32,
 ) -> Result<String> {
-    // `None` means no element carries a field, so any pair decodes the blob
-    // identically.
-    let handles = scan_element_handles(raw, bit_count)?.unwrap_or(EffectHandles::from_base(0));
-    let mut reader = new_blob_reader(raw, bit_count)?;
-
-    // Not pre-reserved: sizing from the element count measured no faster end
-    // to end and cost resident memory in the export's row buffer.
+    // Reserving by count increased resident memory in the export's row buffer.
     let mut out = String::new();
+    out.push('[');
+    check_blob(kind, new_blob_reader(raw, bit_count)?, Some(&mut out))?;
+    out.push(']');
+    Ok(out)
+}
+
+/// Check an exact effect array window without copying its bits, collecting
+/// elements or formatting JSON. All remaining bits belong to the array.
+///
+/// # Errors
+/// The same structural, numeric and trailing-bit errors as
+/// [`decode_effect_blob_json`] for this window.
+pub fn validate_effect_blob_reader(kind: EffectArrayKind, reader: BitReader<'_>) -> Result<()> {
+    check_blob(kind, reader, None)
+}
+
+fn check_blob(
+    kind: EffectArrayKind,
+    mut reader: BitReader<'_>,
+    out: Option<&mut String>,
+) -> Result<()> {
+    // No populated element means any pair decodes the blob identically.
+    let handles = scan_reader(reader.clone())?.unwrap_or(EffectHandles::from_base(0));
     match kind {
         EffectArrayKind::Float => {
-            let elements = decode_effect_floats_at(&mut reader, handles)?;
-            push_elements(&mut out, &elements, |out, index, v| {
-                if !v.is_finite() {
-                    return Err(EffectBlobError::NonFiniteFloat { index });
-                }
-                // Widened first: the f64 text is what the export pins.
-                push_f64(out, f64::from(v));
-                Ok(())
+            // The export pins the f64 spelling of a widened f32.
+            check_values(&mut reader, handles, out, f32::is_finite, |out, v| {
+                let _ = out.write_f64(f64::from(v));
             })?;
         }
         EffectArrayKind::Object => {
-            let elements = decode_effect_objects_at(&mut reader, handles)?;
-            push_elements(&mut out, &elements, |out, _, v| {
-                push_u32(out, v);
-                Ok(())
-            })?;
+            check_values(&mut reader, handles, out, |_| true, push_u32)?;
         }
         EffectArrayKind::Vector => {
-            let elements = decode_effect_vectors_at(&mut reader, handles)?;
-            push_elements(&mut out, &elements, |out, index, v| {
-                if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
-                    return Err(EffectBlobError::NonFiniteFloat { index });
-                }
-                push_vector_json(out, &v);
-                Ok(())
-            })?;
+            check_values(
+                &mut reader,
+                handles,
+                out,
+                |v: FVector| v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
+                |out, v| {
+                    let _ = VectorJson(&v).write_to(out);
+                },
+            )?;
         }
     }
 
-    // Checked after the decode, which stops at the terminator by design.
-    // Every remaining bit counts, a sub-byte tail included: `bit_count` is the
-    // declared payload, so four unread bits are as wrong as forty.
+    // The declared payload includes even sub-byte tails.
     let remaining = reader.bits_remaining();
     if remaining > 0 {
         return Err(EffectBlobError::ResidualBits { remaining });
     }
-
-    Ok(out)
+    Ok(())
 }
 
-/// Write `elements` as comma-separated `{"tag":..,"value":..}` objects in a
-/// JSON array; `push_value` renders a present value, an absent one is `null`.
-/// Floats use an exact-integer fast path and otherwise go through `Display`,
-/// the shortest round-trip form: faster printers write `1E20` where Rust
-/// writes `100000000000000000000`, and the export oracle pins these bytes.
-/// Tags and object values use the direct `u32` writer, avoiding `Formatter`.
-fn push_elements<V: Copy>(
-    out: &mut String,
-    elements: &[EffectData<V>],
-    mut push_value: impl FnMut(&mut String, usize, V) -> Result<()>,
+fn check_values<V: EffectValue>(
+    reader: &mut BitReader<'_>,
+    handles: EffectHandles,
+    mut out: Option<&mut String>,
+    finite: impl Fn(V) -> bool,
+    push_value: impl Fn(&mut String, V),
 ) -> Result<()> {
-    out.push('[');
-    for (index, element) in elements.iter().enumerate() {
+    let count = read_array_count(reader, MAX_ARRAY_COUNT)?;
+    let mut non_finite = None;
+    walk_elements(reader, handles, count, |index, element| {
+        // A later structural error has priority over a non-finite value.
+        if element.value.is_some_and(|value| !finite(value)) {
+            non_finite.get_or_insert(index);
+            out = None;
+        }
+        let Some(out) = out.as_deref_mut() else {
+            return;
+        };
         if index > 0 {
             out.push(',');
         }
@@ -101,11 +113,13 @@ fn push_elements<V: Copy>(
             None => out.push_str("{\"tag\":null,\"value\":"),
         }
         match element.value {
-            Some(v) => push_value(out, index, v)?,
+            Some(v) => push_value(out, v),
             None => out.push_str("null"),
         }
         out.push('}');
+    })?;
+    if let Some(index) = non_finite {
+        return Err(EffectBlobError::NonFiniteFloat { index });
     }
-    out.push(']');
     Ok(())
 }

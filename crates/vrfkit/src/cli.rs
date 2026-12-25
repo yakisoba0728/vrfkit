@@ -135,10 +135,10 @@ enum InfoRequest {
 /// literally named `-h` or `-V` is reached as `./-h` or `./-V`, or after `--`.
 fn info_request(subcommand: &str, rest: &[String]) -> Option<InfoRequest> {
     let valued_options = valued_options(subcommand);
-    let mut rest = rest.iter();
+    // A missing path must not hide the end marker from the information scan.
+    let mut rest = rest.iter().take_while(|arg| arg.as_str() != "--");
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--" => return None,
             valued if valued_options.contains(&valued) => {
                 rest.next();
             }
@@ -168,6 +168,14 @@ fn parse<'a, const F: usize, const V: usize>(
     let (mut set, mut values) = ([false; F], [None; V]);
     let mut file: Option<&'a str> = None;
     let mut options_ended = false;
+    // Recognize both spellings when considering the next token as a path.
+    let option = |arg: &'a str| {
+        let (key, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let index = valued.iter().position(|(name, _)| *name == key)?;
+        Some((index, value))
+    };
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         let surplus = |arg: &str, options_ended: bool| {
@@ -193,29 +201,19 @@ fn parse<'a, const F: usize, const V: usize>(
                 return Err(duplicate(arg));
             }
             set[i] = true;
-        } else if let Some(i) = valued.iter().position(|(option, _)| arg == option) {
+        } else if let Some((i, inline)) = option(arg) {
+            let (name, missing) = valued[i];
             if values[i].is_some() {
-                return Err(duplicate(arg));
+                return Err(duplicate(name));
             }
-            let value = rest
-                .next()
-                .filter(|v| {
-                    v.as_str() != "--"
-                        && !flags.contains(&v.as_str())
-                        && !valued.iter().any(|(key, _)| *key == v.as_str())
+            let value = inline
+                .or_else(|| {
+                    rest.next()
+                        .map(String::as_str)
+                        .filter(|v| *v != "--" && !flags.contains(v) && option(v).is_none())
                 })
-                .ok_or_else(|| CliError::Usage(valued[i].1.to_string()))?;
-            values[i] = Some(value.as_str());
-        } else if let Some((i, value)) = arg.split_once('=').and_then(|(name, value)| {
-            let i = valued.iter().position(|(option, _)| *option == name)?;
-            Some((i, value))
-        }) {
-            if values[i].is_some() {
-                return Err(duplicate(valued[i].0));
-            }
-            if value.is_empty() {
-                return Err(CliError::Usage(valued[i].1.to_string()));
-            }
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| CliError::Usage(missing.to_string()))?;
             values[i] = Some(value);
         } else {
             return Err(surplus(arg, options_ended));
@@ -416,6 +414,8 @@ mod tests {
             &["export", "a.vrf", "--out", "--checkpoints"],
             &["export", "a.vrf", "--out", "--"],
             &["export", "a.vrf", "--out="],
+            &["export", "a.vrf", "--out", ""],
+            &["export", "a.vrf", "--out", "--out=elsewhere"],
         ] {
             assert_eq!(usage_message(missing), "--out requires a directory path");
         }
@@ -426,6 +426,8 @@ mod tests {
     fn the_end_of_options_hides_info_flags() {
         let rest = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         assert_eq!(info_request("export", &rest(&["--", "-V"])), None);
+        assert_eq!(info_request("export", &rest(&["--out", "--", "-h"])), None);
+        assert_eq!(info_request("diag", &rest(&["--json", "--", "-V"])), None);
         assert_eq!(
             info_request("export", &rest(&["-V", "--"])),
             Some(InfoRequest::Version)

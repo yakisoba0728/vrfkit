@@ -7,11 +7,11 @@
 //!
 //! - [`dict_strs`] hashes the string with a multiplicative hash, cheaper than
 //!   arrow's for the short strings these columns hold.
-//! - [`dict_interned`] and [`dict_interned_opt`] first look the `Arc<str>`'s
-//!   address up: producers intern their names, so a whole column is a few
-//!   hundred distinct allocations and a row costs one hash of a `usize`, not
-//!   of the text. An address never seen falls back to the text, so the same
-//!   string behind two allocations is still one dictionary entry.
+//! - The `fields` and `checkpoint-context` features enable `dict_interned`
+//!   and `dict_interned_opt`. Both first look up the address of the `Arc<str>`.
+//!   Rows sharing an allocation reuse its key after hashing a single `usize`.
+//!   A new address triggers a text lookup so identical strings behind
+//!   different allocations still share one dictionary entry.
 //!
 //! The dictionary's value buffer is sized for the distinct values a column
 //! can hold, `min(distinct, rows)`, not for one value per row.
@@ -24,6 +24,9 @@ use std::sync::Arc;
 use arrow_array::DictionaryArray;
 use arrow_array::builder::{PrimitiveBuilder, StringBuilder};
 use arrow_array::types::Int32Type;
+
+use crate::ExportError;
+use crate::schema::offset_overflow;
 
 /// `rustc_hash`'s multiplier (2^64 / pi, rounded), the mixing rustc exercises.
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
@@ -101,15 +104,21 @@ impl<'a> Dictionary<'a> {
 
     /// The key of `text`, adding it to the dictionary if it is new.
     #[inline]
-    fn key_of(&mut self, text: &'a str) -> i32 {
-        if let Some(&key) = self.by_text.get(text) {
-            return key;
+    fn key_of(&mut self, text: &'a str) -> Result<i32, ExportError> {
+        let next_key = self.by_text.len();
+        match self.by_text.entry(text) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let key = i32::try_from(next_key).map_err(|_| offset_overflow())?;
+                // Repeated strings have keys but no additional value bytes.
+                if self.values.values_slice().len().saturating_add(text.len()) > i32::MAX as usize {
+                    return Err(offset_overflow());
+                }
+                self.values.append_value(text);
+                entry.insert(key);
+                Ok(key)
+            }
         }
-        let key = i32::try_from(self.by_text.len())
-            .expect("a dictionary column cannot hold 2^31 distinct strings");
-        self.values.append_value(text);
-        self.by_text.insert(text, key);
-        key
     }
 
     fn finish(self) -> DictionaryArray<Int32Type> {
@@ -130,18 +139,18 @@ pub(crate) fn dict_strs<'a>(
     values: impl ExactSizeIterator<Item = Option<&'a str>>,
     distinct: usize,
     bytes_per_value: usize,
-) -> DictionaryArray<Int32Type> {
+) -> Result<DictionaryArray<Int32Type>, ExportError> {
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
     for value in values {
         match value {
             Some(text) => {
-                let key = dictionary.key_of(text);
+                let key = dictionary.key_of(text)?;
                 dictionary.keys.append_value(key);
             }
             None => dictionary.keys.append_null(),
         }
     }
-    dictionary.finish()
+    Ok(dictionary.finish())
 }
 
 #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
@@ -150,7 +159,7 @@ pub(crate) fn dict_interned<'a>(
     values: impl ExactSizeIterator<Item = &'a Arc<str>>,
     distinct: usize,
     bytes_per_value: usize,
-) -> DictionaryArray<Int32Type> {
+) -> Result<DictionaryArray<Int32Type>, ExportError> {
     dict_interned_opt(values.map(Some), distinct, bytes_per_value)
 }
 
@@ -160,36 +169,38 @@ pub(crate) fn dict_interned_opt<'a>(
     values: impl ExactSizeIterator<Item = Option<&'a Arc<str>>>,
     distinct: usize,
     bytes_per_value: usize,
-) -> DictionaryArray<Int32Type> {
+) -> Result<DictionaryArray<Int32Type>, ExportError> {
     let mut dictionary = Dictionary::new(values.len(), distinct, bytes_per_value);
     // Every allocation seen so far and its key. The column holds each `Arc`
     // for the whole build, so an address names one allocation throughout.
     let mut by_address: FxMap<usize> =
         FxMap::with_capacity_and_hasher(distinct.min(values.len()), BuildHasherDefault::default());
-    // Rows repeat the previous row's group often enough to skip even that.
-    let mut previous: Option<(usize, i32)> = None;
+    // Adjacent rows often use the same name. Even an empty Arc<str> has
+    // a non-null data pointer, so zero marks a cold cache.
+    let mut previous = (0, 0);
     for value in values {
         let Some(name) = value else {
             dictionary.keys.append_null();
             continue;
         };
         let address = Arc::as_ptr(name).cast::<u8>() as usize;
-        let key = match previous {
-            Some((last, key)) if last == address => key,
-            _ => match by_address.entry(address) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let key = dictionary.key_of(name);
-                    entry.insert(key);
-                    key
-                }
-            },
+        if previous.0 == address {
+            dictionary.keys.append_value(previous.1);
+            continue;
+        }
+        let key = match by_address.entry(address) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let key = dictionary.key_of(name)?;
+                entry.insert(key);
+                key
+            }
         };
-        previous = Some((address, key));
+        previous = (address, key);
         dictionary.keys.append_value(key);
     }
     drop(by_address);
-    dictionary.finish()
+    Ok(dictionary.finish())
 }
 
 #[cfg(test)]
@@ -255,12 +266,15 @@ mod tests {
         for values in interned_cases() {
             let texts: Vec<Option<&str>> = values.iter().map(|v| Some(v.as_ref())).collect();
             let expected = reference(&texts, 256, 20);
-            assert_same(&dict_interned(values.iter(), 256, 20), &expected);
+            assert_same(&dict_interned(values.iter(), 256, 20).unwrap(), &expected);
             assert_same(
-                &dict_interned_opt(values.iter().map(Some), 256, 20),
+                &dict_interned_opt(values.iter().map(Some), 256, 20).unwrap(),
                 &expected,
             );
-            assert_same(&dict_strs(texts.iter().copied(), 256, 20), &expected);
+            assert_same(
+                &dict_strs(texts.iter().copied(), 256, 20).unwrap(),
+                &expected,
+            );
         }
     }
 
@@ -273,7 +287,7 @@ mod tests {
         let a: Arc<str> = Arc::from("a");
         let b: Arc<str> = Arc::from("b");
         let a_again: Arc<str> = Arc::from("a");
-        let rows: Vec<Vec<Option<&Arc<str>>>> = vec![
+        let mut rows: Vec<Vec<Option<&Arc<str>>>> = vec![
             vec![None],
             vec![None, None, None],
             vec![
@@ -288,14 +302,28 @@ mod tests {
             ],
             vec![Some(&b), Some(&a), None],
         ];
+        let many: Vec<Arc<str>> = (0..2049).map(|i| Arc::from(format!("v{i}"))).collect();
+        let equal: Vec<Arc<str>> = (0..2049).map(|i| Arc::from(format!("v{i}"))).collect();
+        let mut large: Vec<Option<&Arc<str>>> = Vec::new();
+        for name in &many {
+            large.push(None);
+            large.push(Some(name));
+            large.push(Some(name));
+        }
+        large.extend(many.iter().map(Some));
+        large.extend(equal.iter().map(Some));
+        rows.push(large);
         for values in rows {
             let texts: Vec<Option<&str>> = values.iter().map(|v| v.map(|s| s.as_ref())).collect();
             let expected = reference(&texts, 128, 30);
             assert_same(
-                &dict_interned_opt(values.iter().copied(), 128, 30),
+                &dict_interned_opt(values.iter().copied(), 128, 30).unwrap(),
                 &expected,
             );
-            assert_same(&dict_strs(texts.iter().copied(), 128, 30), &expected);
+            assert_same(
+                &dict_strs(texts.iter().copied(), 128, 30).unwrap(),
+                &expected,
+            );
         }
     }
 
@@ -316,9 +344,9 @@ mod tests {
         ];
         for column in columns {
             let expected = reference(column, 8, 4);
-            assert_same(&dict_strs(column.iter().copied(), 8, 4), &expected);
+            assert_same(&dict_strs(column.iter().copied(), 8, 4).unwrap(), &expected);
         }
-        let all_null = dict_strs([None, None].into_iter(), 4, 4);
+        let all_null = dict_strs([None, None].into_iter(), 4, 4).unwrap();
         assert_eq!((all_null.values().len(), all_null.null_count()), (0, 2));
     }
 
@@ -329,7 +357,7 @@ mod tests {
         let texts: Vec<String> = (0..3000).map(|i| format!("value-{}", i % 2500)).collect();
         let refs: Vec<Option<&str>> = texts.iter().map(|t| Some(t.as_str())).collect();
         assert_same(
-            &dict_strs(refs.iter().copied(), 16, 1),
+            &dict_strs(refs.iter().copied(), 16, 1).unwrap(),
             &reference(&refs, 16, 1),
         );
     }

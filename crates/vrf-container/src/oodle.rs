@@ -7,7 +7,7 @@
 
 mod reader;
 
-pub use reader::read_replay_data;
+pub use reader::{read_replay_data, read_replay_data_into};
 
 use crate::error::ContainerError;
 use crate::io::le_u32;
@@ -124,17 +124,25 @@ pub fn decompress_replay_data_with_trailing(
 
 /// As [`decompress_replay_data_with_trailing`], writing the plaintext into
 /// `out` instead of a new `Vec` so a caller can reuse one buffer across
-/// chunks. `out` is cleared first and holds exactly the plaintext on success
-/// and nothing on error. A buffer retaining more than 16 MiB from an earlier
-/// call is shrunk to that before this call sizes it, so a single large chunk
-/// is not kept alive by the buffer's owner.
+/// chunks. `out` holds exactly the plaintext on success and nothing on error.
+/// Before sizing the output, this releases excess capacity retained beyond
+/// 16 MiB from an earlier chunk.
 pub fn decompress_replay_data_into(
     payload: &[u8],
     compressed: bool,
     encrypted: bool,
     out: &mut Vec<u8>,
 ) -> Result<usize, ContainerError> {
-    out.clear();
+    // Keep initialized bytes for the codec to overwrite on reuse.
+    decompress_payload(payload, compressed, encrypted, out).inspect_err(|_| out.clear())
+}
+
+fn decompress_payload(
+    payload: &[u8],
+    compressed: bool,
+    encrypted: bool,
+    out: &mut Vec<u8>,
+) -> Result<usize, ContainerError> {
     if encrypted {
         return Err(ContainerError::EncryptedNotSupported);
     }
@@ -189,31 +197,11 @@ pub(crate) fn shrink_retained(out: &mut Vec<u8>) {
 }
 
 /// Decompress one Oodle archive (layout on [`decompress_replay_data`]) into
-/// `out`, which is empty on error and holds exactly the plaintext on success,
-/// and return the count of archive bytes the codec never read.
+/// `out` and return the count of archive bytes the codec never read.
+/// The public ReplayData and checkpoint functions clear `out` on error.
 /// `declared_size` includes the 8-byte header; `expected_decompressed` is
 /// `MemorySizeInBytes` for ReplayData and `None` for a checkpoint.
 pub(crate) fn decompress_oodle_archive_into(
-    archive: &[u8],
-    declared_size: i32,
-    expected_decompressed: Option<i32>,
-    context: &'static str,
-    out: &mut Vec<u8>,
-) -> Result<usize, ContainerError> {
-    let result = decompress_oodle_archive_into_inner(
-        archive,
-        declared_size,
-        expected_decompressed,
-        context,
-        out,
-    );
-    if result.is_err() {
-        out.clear();
-    }
-    result
-}
-
-fn decompress_oodle_archive_into_inner(
     archive: &[u8],
     declared_size: i32,
     expected_decompressed: Option<i32>,
@@ -309,8 +297,8 @@ fn archive_sizes(
 /// process-global hook belongs to the application, so the default one still
 /// prints the codec's panic message to stderr before the error is returned.
 /// Under `panic = "abort"` there is nothing to catch and the process exits.
-/// `out` is the caller's, so it is asserted unwind-safe and emptied on every
-/// error: a half-written buffer is never observable.
+/// We assert unwind safety for the codec's borrow of `out` because the public
+/// readers clear it on every error, including a caught panic or framing error.
 #[cfg(feature = "oodle")]
 fn inflate_into(
     input: &mut impl Read,
@@ -324,19 +312,16 @@ fn inflate_into(
         *out = Vec::new();
     }
     zero_into(out, decompressed_size)?;
-    let result = catch_codec_panic(std::panic::AssertUnwindSafe(|| {
+    catch_codec_panic(std::panic::AssertUnwindSafe(|| {
         inflate_unguarded(input, out)
-    }));
-    if result.is_err() {
-        out.clear();
-    }
-    result
+    }))
+    .inspect_err(|_| out.clear())
 }
 
 /// Make `out` exactly `size` bytes, or fail if the allocator cannot provide
 /// them. The codec overwrites every byte on success, and [`inflate_into`]
-/// clears `out` on error, so a reused buffer keeps its initialized length:
-/// only newly grown bytes are zeroed, not the whole checkpoint again.
+/// clears `out` on codec errors. When reusing the allocation, we therefore
+/// only need to zero newly grown bytes.
 ///
 /// Otherwise a fresh zeroed allocation replaces it, which the OS serves as
 /// untouched pages that become resident only as the codec fills them;

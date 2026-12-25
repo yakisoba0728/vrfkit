@@ -22,6 +22,10 @@ pub enum FrameError {
     #[error("frame time {seconds} s is outside the representable millisecond range")]
     TimeOutOfRange { seconds: f32 },
 
+    /// A walk cannot represent the next index or the cumulative count.
+    #[error("{counter} exceeds its representable range")]
+    CountOverflow { counter: &'static str },
+
     #[error("{context}: needed {needed} bytes, only {available} available")]
     Truncated {
         context: &'static str,

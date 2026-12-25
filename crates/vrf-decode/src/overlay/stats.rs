@@ -3,6 +3,7 @@
 //! failed. The reference replay records zero decode errors, so all but the
 //! plain counters is a cold path, written for clarity.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use vrf_bitio::BitError;
@@ -158,6 +159,29 @@ pub struct OverlayErrorRow {
     pub error_kind: DecodeErrorKind,
 }
 
+// Borrow names during ranking. One long path can be shared by thousands
+// of buckets even when the caller wants only the first few rows.
+struct RankedBucket<'a> {
+    count: u64,
+    group: &'a str,
+    field: &'a str,
+    key: BucketKey,
+    declared_type: String,
+}
+
+impl RankedBucket<'_> {
+    fn order(&self) -> (Reverse<u64>, &str, &str, &str, u32, DecodeErrorKind) {
+        (
+            Reverse(self.count),
+            self.group,
+            self.field,
+            &self.declared_type,
+            self.key.1,
+            self.key.2,
+        )
+    }
+}
+
 impl OverlayErrorReport {
     /// Record a decode failure.
     pub fn record(
@@ -206,43 +230,61 @@ impl OverlayErrorReport {
         })
     }
 
-    /// Merge another report into this one (additive counts). A bucket this
-    /// report would have to open past the cap joins the overflow tally, as does
-    /// everything `other` had already overflowed.
+    fn ranked(&self, n: usize) -> Vec<RankedBucket<'_>> {
+        if n == 0 || self.buckets == 0 {
+            return Vec::new();
+        }
+        let mut rows = Vec::with_capacity(self.buckets);
+        rows.extend(self.iter().map(|(group, field, key, count)| RankedBucket {
+            count,
+            group,
+            field,
+            key,
+            declared_type: format!("{:?}", key.0),
+        }));
+        let compare = |a: &RankedBucket<'_>, b: &RankedBucket<'_>| a.order().cmp(&b.order());
+        if n < rows.len() {
+            rows.select_nth_unstable_by(n, compare);
+            rows.truncate(n);
+        }
+        rows.sort_unstable_by(compare);
+        rows
+    }
+
+    /// Merge another report into this one. Existing buckets keep counting.
+    /// If the remaining slots cannot fit all new buckets, admit them in
+    /// `other`'s [`Self::top_n`] order. Everything else joins the overflow
+    /// tally, along with the overflow that `other` already recorded.
     pub fn merge_from(&mut self, other: &Self) {
-        for (group, field, key, count) in other.iter() {
-            self.add(group, field, key, count);
+        let room = MAX_OVERLAY_ERROR_BUCKETS - self.buckets;
+        if room != 0 && other.buckets > room {
+            // Only a partially filled report can make admission depend
+            // on the order in which we visit the incoming hash buckets.
+            for row in other.ranked(other.buckets) {
+                self.add(row.group, row.field, row.key, row.count);
+            }
+        } else {
+            for (group, field, key, count) in other.iter() {
+                self.add(group, field, key, count);
+            }
         }
         self.overflow += other.overflow;
     }
 
-    /// Return the top `n` error sources sorted by descending count.
+    /// Return the top `n` error sources by descending count. Ties use the
+    /// group, field, declared type spelling, bit count and error kind.
     pub fn top_n(&self, n: usize) -> Vec<OverlayErrorRow> {
-        let mut rows: Vec<OverlayErrorRow> = self
-            .iter()
-            .map(|(gp, fn_, (field_type, bc, ek), cnt)| OverlayErrorRow {
-                count: cnt,
-                group_path: gp.to_owned(),
-                field_name: fn_.to_owned(),
-                declared_type: format!("{field_type:?}"),
-                bit_count: bc,
-                error_kind: ek,
+        self.ranked(n)
+            .into_iter()
+            .map(|row| OverlayErrorRow {
+                count: row.count,
+                group_path: row.group.to_owned(),
+                field_name: row.field.to_owned(),
+                declared_type: row.declared_type,
+                bit_count: row.key.1,
+                error_kind: row.key.2,
             })
-            .collect();
-        // Descending count, then the row's identity: ties left in HashMap
-        // order varied run to run and made the report non-reproducible.
-        rows.sort_by(|a, b| {
-            b.count.cmp(&a.count).then_with(|| {
-                a.group_path
-                    .cmp(&b.group_path)
-                    .then_with(|| a.field_name.cmp(&b.field_name))
-                    .then_with(|| a.declared_type.cmp(&b.declared_type))
-                    .then_with(|| a.bit_count.cmp(&b.bit_count))
-                    .then_with(|| a.error_kind.cmp(&b.error_kind))
-            })
-        });
-        rows.truncate(n);
-        rows
+            .collect()
     }
 
     /// Total number of distinct error buckets kept (at most
@@ -412,6 +454,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn top_n_orders_shared_keys_by_type_width_kind_and_slices_n() {
+        let mut report = OverlayErrorReport::default();
+        let (group, field) = (
+            "GroupPathRepeatedAcrossBuckets",
+            "FieldNameRepeatedAcrossBuckets",
+        );
+        for (ty, bits, kind) in [
+            (FieldType::UInt32, 32, DecodeErrorKind::Eof),
+            (FieldType::Int32, 16, DecodeErrorKind::Residual),
+            (FieldType::Int32, 32, DecodeErrorKind::Eof),
+            (FieldType::Int32, 32, DecodeErrorKind::Malformed),
+            (FieldType::Bool, 1, DecodeErrorKind::ZeroBits),
+        ] {
+            report.record(group, field, ty, bits, kind);
+        }
+        let all = report.top_n(usize::MAX);
+        fn key(row: &OverlayErrorRow) -> (&str, u32, DecodeErrorKind) {
+            (row.declared_type.as_str(), row.bit_count, row.error_kind)
+        }
+        let full: Vec<_> = all.iter().map(key).collect();
+        assert_eq!(
+            full,
+            vec![
+                ("Bool", 1, DecodeErrorKind::ZeroBits),
+                ("Int32", 16, DecodeErrorKind::Residual),
+                ("Int32", 32, DecodeErrorKind::Eof),
+                ("Int32", 32, DecodeErrorKind::Malformed),
+                ("UInt32", 32, DecodeErrorKind::Eof),
+            ]
+        );
+        assert!(
+            all.iter()
+                .all(|r| r.group_path == group && r.field_name == field)
+        );
+        assert!(report.top_n(0).is_empty());
+        assert_eq!(
+            report.top_n(3).iter().map(key).collect::<Vec<_>>(),
+            full[..3]
+        );
+    }
+
     /// Distinct keys past the cap are tallied, not kept: the count stays exact
     /// and an existing bucket keeps counting.
     #[test]
@@ -486,6 +570,41 @@ mod tests {
         assert_eq!(a.total_errors(), 2 * TIED.len() as u64);
         assert_eq!(a.overflow_errors(), 0);
         assert!(a.top_n(TIED.len()).iter().all(|row| row.count == 2));
+    }
+
+    #[test]
+    fn a_partial_merge_uses_the_same_order_as_top_n() {
+        let mut left = OverlayErrorReport::default();
+        for bits in 0..(MAX_OVERLAY_ERROR_BUCKETS - 2) as u32 {
+            left.record("Kept", "field", FieldType::Byte, bits, DecodeErrorKind::Eof);
+        }
+        let mut incoming = tied_report();
+        // Even if it ranks below the two new buckets, a previously
+        // admitted key must still count.
+        incoming.record("Kept", "field", FieldType::Byte, 0, DecodeErrorKind::Eof);
+        // Make the last new bucket in this particular hash iteration the
+        // most frequent. The result must depend only on the counts and keys.
+        let (group, field, ..) = incoming
+            .iter()
+            .filter(|(name, ..)| *name != "Kept")
+            .last()
+            .unwrap();
+        let (group, field) = (group.to_owned(), field.to_owned());
+        incoming.record(&group, &field, FieldType::Int32, 32, DecodeErrorKind::Eof);
+        let expected = incoming.top_n(2);
+        let total = left.total_errors() + incoming.total_errors();
+        left.merge_from(&incoming);
+        assert_eq!(left.total_errors(), total);
+        assert_eq!(left.bucket_count(), MAX_OVERLAY_ERROR_BUCKETS);
+        assert_eq!(left.overflow_errors(), (TIED.len() - 2) as u64);
+        let rows = left.top_n(3);
+        assert_eq!(rows[0].count, 2);
+        assert_eq!(rows[1].count, 2);
+        assert_eq!(rows[1].group_path, "Kept");
+        for (index, row) in [0, 2].into_iter().zip(expected) {
+            assert_eq!(rows[index].group_path, row.group_path);
+            assert_eq!(rows[index].field_name, row.field_name);
+        }
     }
 
     /// Every `BitError`, and only `Eof` is an EOF.

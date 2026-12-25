@@ -249,31 +249,36 @@ fn nested_redundancy_and_unmeasured_variants_fail_closed() {
 
 #[test]
 fn one_id_cannot_be_updated_twice_or_also_deleted_in_a_window() {
-    let mut deletes = BitWriter::new();
-    deletes
-        .bit(true)
-        .i32(9)
-        .i32(7)
-        .i32(2)
-        .i32(0)
-        .i32(55)
-        .i32(55);
-    assert!(read(&deletes, Window::Body).is_err());
-    let mut both = body(&fields());
-    let id = both[129..161].to_vec();
-    both[161..193].copy_from_slice(&id);
-    assert!(read(&both, Window::Body).is_err());
-    let change = body(&fields());
-    let mut twice = BitWriter::new();
-    twice
-        .bit(true)
-        .i32(9)
-        .i32(7)
-        .i32(0)
-        .i32(2)
-        .extend_bits(&change[161..])
-        .extend_bits(&change[161..]);
-    assert!(read(&twice, Window::Body).is_err());
+    let item = &body(&fields())[header().len()..];
+    let build = |ids: &[i32], split: usize| {
+        let mut b = BitWriter::new();
+        b.bit(true)
+            .i32(9)
+            .i32(7)
+            .i32(split as i32)
+            .i32((ids.len() - split) as i32);
+        for id in &ids[..split] {
+            b.i32(*id);
+        }
+        for id in &ids[split..] {
+            b.i32(*id).extend_bits(item);
+        }
+        b
+    };
+    for total in [2, 8, 9] {
+        // All updates, a duplicate across lists, and all deletions.
+        for split in [0, total / 2, total] {
+            let mut ids: Vec<i32> = (0..total as i32).collect();
+            let d = read(&build(&ids, split), Window::Body).unwrap();
+            assert_eq!(d.deleted_replication_ids, &ids[..split]);
+            assert_eq!(d.changed_items.len(), total - split);
+            ids[total - 1] = ids[0];
+            assert_eq!(
+                read(&build(&ids, split), Window::Body).unwrap_err(),
+                Error::DuplicateId
+            );
+        }
+    }
 }
 
 #[test]

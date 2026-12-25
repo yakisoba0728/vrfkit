@@ -1,50 +1,52 @@
-//! The three crates that read FStrings each declare their own cap, because the
-//! constant is private to each: a cap that drifts in one would accept (or
-//! refuse) a string the others refuse (or accept). The definitions are compared
-//! as source text since no crate exports its constant.
+//! Exercise the archive FString cap through both storing and validating readers.
+//! Each input includes the full body, so a refusal cannot be a short read.
 
-use std::path::Path;
+#![forbid(unsafe_code)]
 
-/// The definitions of `MAX_FSTRING_BYTES` in `relative` (under `crates/`), as
-/// whitespace-free right-hand sides.
-fn definitions(relative: &str) -> Vec<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join(relative);
-    let source = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-    source
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (_, rest) = line.split_once("const MAX_FSTRING_BYTES: i64 =")?;
-            let value = rest.trim().strip_suffix(';')?;
-            Some(value.split_whitespace().collect::<String>())
-        })
-        .collect()
-}
+use vrf_bitio::BitReader;
+use vrf_frame::{FLAG_HAS_STREAMING_FIXES, walk_demo_frames, walk_frames_detailed};
+use vrf_net::packet::RawPacketReader;
+use vrf_schema::{NetGuidCache, read_net_field_exports};
+use vrf_testkit::{add_fstring, add_int_packed};
 
 #[test]
 fn every_crate_caps_fstrings_at_the_same_size() {
-    let files = [
-        "vrf-container/src/limits.rs",
-        "vrf-frame/src/sections.rs",
-        "vrf-schema/src/reader.rs",
-    ];
-    let found: Vec<(&str, Vec<String>)> = files
-        .iter()
-        .map(|file| (*file, definitions(file)))
-        .collect();
-    for (file, values) in &found {
-        assert_eq!(
-            values.len(),
-            1,
-            "{file}: expected exactly one MAX_FSTRING_BYTES definition, found {values:?}"
-        );
-    }
-    let first = &found[0].1[0];
-    assert_eq!(first, "1024*1024", "the measured cap is 1 MiB");
-    for (file, values) in &found {
-        assert_eq!(&values[0], first, "{file} disagrees with {}", found[0].0);
+    const MIB: usize = 1024 * 1024;
+    // The terminating zero counts towards the limit.
+    for (name, accept) in [("a".repeat(MIB - 1), true), ("a".repeat(MIB), false)] {
+        let mut data = Vec::new();
+        add_fstring(&mut data, &name); // event id
+        data.extend([0; 20]); // empty group, metadata, times and payload
+        assert_eq!(vrf_container::parse_event_chunk(&data).is_ok(), accept);
+
+        data.clear();
+        add_int_packed(&mut data, 1); // one command
+        add_int_packed(&mut data, 1); // group index
+        add_int_packed(&mut data, 1); // includes a declaration
+        add_fstring(&mut data, &name);
+        data.extend([0; 2]); // zero slots and no descriptor
+        let exports = read_net_field_exports(&mut BitReader::new(&data), &mut NetGuidCache::new());
+        assert_eq!(exports.is_ok(), accept);
+
+        data.clear();
+        data.extend([0; 10]); // level index, time and no exports
+        add_int_packed(&mut data, 1); // one compact level
+        add_fstring(&mut data, &name);
+        data.extend([0; 14]); // external offset, terminator, seen level and packet size
+        let flags = FLAG_HAS_STREAMING_FIXES;
+        let plain = walk_demo_frames(&data, flags, &mut NetGuidCache::new(), |_, _| {});
+        let detailed = walk_frames_detailed(&data, flags, &mut NetGuidCache::new(), |_, _| {});
+        assert_eq!(plain.is_ok(), accept);
+        assert_eq!(detailed.is_ok(), accept);
+
+        // A reliable bunch on channel 1 with an inline FName. Probe the
+        // packet reader directly to bypass the frame's smaller packet cap.
+        data.clear();
+        data.extend([0x14, 0]);
+        add_fstring(&mut data, &name);
+        data.extend([0, 0, 0, 0, 0, 0x40]); // number, 14-bit width and sentinel
+        let packet = RawPacketReader::new().read_packet(&data, 0, |_, _| {});
+        assert_eq!(!packet.is_malformed, accept);
+        assert_eq!(packet.bunch_count, u32::from(accept));
     }
 }

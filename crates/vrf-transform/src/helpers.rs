@@ -127,8 +127,11 @@ pub fn substitute_bytes_u32(v: u32, table: &[u8; 256]) -> u32 {
     out
 }
 
-/// Read a little-endian `u64` at `offset`. The staging loop guarantees the
-/// bounds (here and in `read_u32`), so the `expect` cannot fire.
+/// Read a little-endian `u64` at `offset`.
+///
+/// # Panics
+///
+/// Panics unless `buf` contains eight bytes starting at `offset`.
 #[inline]
 #[must_use]
 pub fn read_u64(buf: &[u8], offset: usize) -> u64 {
@@ -140,6 +143,10 @@ pub fn read_u64(buf: &[u8], offset: usize) -> u64 {
 }
 
 /// Read a little-endian `u32` at `offset`.
+///
+/// # Panics
+///
+/// Panics unless `buf` contains four bytes starting at `offset`.
 #[inline]
 #[must_use]
 pub fn read_u32(buf: &[u8], offset: usize) -> u32 {
@@ -151,12 +158,20 @@ pub fn read_u32(buf: &[u8], offset: usize) -> u32 {
 }
 
 /// Write a little-endian `u64` at `offset`.
+///
+/// # Panics
+///
+/// Panics unless `buf` contains eight bytes starting at `offset`.
 #[inline]
 pub fn write_u64(buf: &mut [u8], offset: usize, value: u64) {
     buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Write a little-endian `u32` at `offset`.
+///
+/// # Panics
+///
+/// Panics unless `buf` contains four bytes starting at `offset`.
 #[inline]
 pub fn write_u32(buf: &mut [u8], offset: usize, value: u32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());

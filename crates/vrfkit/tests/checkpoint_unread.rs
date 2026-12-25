@@ -8,6 +8,8 @@
 //! the archive, and apart from the ReplayData archive's own unread bytes,
 //! which `ReplayData unread` already counts.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -62,7 +64,6 @@ fn diag_counts_checkpoint_bytes_the_codec_never_read() {
         json_u64(&json, "replay_data_trailing_bytes"),
         REPLAY_DATA_UNREAD
     );
-    std::fs::remove_dir_all(dir).ok();
 }
 
 #[cfg(feature = "export")]
@@ -98,5 +99,4 @@ fn export_counts_checkpoint_bytes_the_codec_never_read() {
         json_u64(&manifest, "replay_data_trailing_bytes"),
         REPLAY_DATA_UNREAD
     );
-    std::fs::remove_dir_all(dir).ok();
 }

@@ -11,9 +11,13 @@
 
 use crate::content::ContentBlockHeader;
 
-/// Upper bound on [`NetStats::diagnostics`]: a wrong transform can fail one
-/// block per bunch, ~100 MB of events; this is ~3 MB.
+/// Maximum retained events. At this limit the event structures alone take
+/// about 3 MiB. Their paths have a separate byte budget.
 pub const MAX_DIAGNOSTIC_EVENTS: usize = 16_384;
+
+/// Combined UTF-8 bytes of actor and archetype paths in the event log.
+/// A checkpoint can supply a long path that many events would each copy.
+pub const MAX_DIAGNOSTIC_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Declares [`NetStats`] with `counters`, `counters_mut` and `absorb` over one
 /// field list, so a counter cannot be summed or published by one and missed by
@@ -23,12 +27,27 @@ macro_rules! net_stats {
         /// Cumulative counters for one replay's replication pass. Outside
         /// this crate, start from `default()` and assign fields: counters
         /// are added without that path breaking.
-        #[derive(Debug, Clone, Default)]
+        #[derive(Clone, Default)]
         #[non_exhaustive]
         pub struct NetStats {
             $($(#[$doc])* pub $name: u64,)*
-            /// Diagnostic events, capped at [`MAX_DIAGNOSTIC_EVENTS`].
+            /// Earliest events up to [`MAX_DIAGNOSTIC_EVENTS`] and
+            /// [`MAX_DIAGNOSTIC_PATH_BYTES`]. Use [`Self::record_diagnostic`]
+            /// to append events. Direct edits of this vector do not adjust
+            /// the cumulative path budget or the dropped-event counter.
             pub diagnostics: Vec<DiagnosticEvent>,
+            // Includes the first over-budget event, closing this log to
+            // further appends so it always describes a contiguous prefix.
+            diagnostic_path_bytes: usize,
+        }
+
+        impl std::fmt::Debug for NetStats {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("NetStats")
+                    $(.field(stringify!($name), &self.$name))*
+                    .field("diagnostics", &self.diagnostics)
+                    .finish()
+            }
         }
 
         impl NetStats {
@@ -43,15 +62,19 @@ macro_rules! net_stats {
                 vec![$((stringify!($name), &mut self.$name)),*]
             }
 
-            /// Add every counter from a completed independent pass; its events
-            /// are appended up to the cap and the rest counted as dropped.
+            /// Add every counter and drain the completed pass's events into
+            /// this log, subject to both caps. Packet and bunch numbers
+            /// remain local to their original pass.
             pub fn absorb(&mut self, other: &mut Self) {
                 $(self.$name += other.$name;)*
-                let room = MAX_DIAGNOSTIC_EVENTS.saturating_sub(self.diagnostics.len());
-                let keep = room.min(other.diagnostics.len());
-                self.diagnostics.extend(other.diagnostics.drain(..keep));
-                self.diagnostics_dropped += other.diagnostics.len() as u64;
-                other.diagnostics.clear();
+                for event in other.diagnostics.drain(..) {
+                    self.record_diagnostic(|| event);
+                }
+                // If the source refused an event by size, a later pass
+                // cannot supply events beyond the missing one.
+                if std::mem::take(&mut other.diagnostic_path_bytes) > MAX_DIAGNOSTIC_PATH_BYTES {
+                    self.diagnostic_path_bytes = usize::MAX;
+                }
             }
         }
     };
@@ -154,7 +177,8 @@ net_stats! {
     /// Open bunches that failed to complete on a channel holding a live actor,
     /// which is retired (no close fabricated) so later bunches are not framed
     /// under its schema. For a clean package-map-export failure this alone
-    /// names the lost open. Opens carried by partial fragments are not covered.
+    /// names the lost open. A rejected or unfinished partial open retires
+    /// only the actor that was live when its initial fragment arrived.
     failed_reopens_while_open,
     /// Bunches that reached framing with payload left and no open actor on
     /// their channel, dropped whole. Never framed, so they count as bunches
@@ -235,14 +259,24 @@ impl NetStats {
             .checked_sub(self.unresolved_rpc_payloads_preserved)
     }
 
-    /// Record one diagnostic event, or count it dropped if the log is full; the
-    /// closure builds the event only when it will be kept.
+    /// Record one event or count it as dropped. The first event whose paths
+    /// exceed the byte budget closes the log. Once either cap has stopped
+    /// collection, subsequent calls skip the closure entirely.
     pub fn record_diagnostic(&mut self, event: impl FnOnce() -> DiagnosticEvent) {
-        if self.diagnostics.len() < MAX_DIAGNOSTIC_EVENTS {
-            self.diagnostics.push(event());
-        } else {
-            self.diagnostics_dropped += 1;
+        if self.diagnostics.len() < MAX_DIAGNOSTIC_EVENTS
+            && self.diagnostic_path_bytes <= MAX_DIAGNOSTIC_PATH_BYTES
+        {
+            let event = event();
+            self.diagnostic_path_bytes = self
+                .diagnostic_path_bytes
+                .saturating_add(event.actor_path.as_ref().map_or(0, String::len))
+                .saturating_add(event.class_path.as_ref().map_or(0, String::len));
+            if self.diagnostic_path_bytes <= MAX_DIAGNOSTIC_PATH_BYTES {
+                self.diagnostics.push(event);
+                return;
+            }
         }
+        self.diagnostics_dropped += 1;
     }
 }
 
@@ -277,11 +311,12 @@ pub enum SkipReason {
 pub struct DiagnosticEvent {
     /// Why this event was recorded.
     pub reason: SkipReason,
-    /// Packet index (0-based, global across the replay).
+    /// Packet index (0-based, global within this pass). For an assembled
+    /// partial, this and the bunch indexes identify its final fragment.
     pub packet_id: i32,
     /// Bunch index within this packet (0-based).
     pub bunch_index_in_packet: u32,
-    /// Global bunch index across the entire replay (0-based).
+    /// Global bunch index within this pass (0-based).
     pub global_bunch_index: u64,
     /// Per-channel bunch count (how many bunches this channel has seen).
     pub channel_bunch_index: u64,
@@ -298,9 +333,10 @@ pub struct DiagnosticEvent {
     /// The archetype's path in the sink's GUID cache (not a class path,
     /// despite the name), when it has one.
     pub class_path: Option<String>,
-    /// Bunch header flags.
+    /// Bunch header flags. A partial opens on the initial fragment and
+    /// carries its close and dormancy flags on the final fragment.
     pub bunch_flags: BunchFlagSnapshot,
-    /// Declared bunch payload bit count (from bunch header).
+    /// Bunch payload length in bits, summed over all fragments of a partial.
     pub payload_bit_count: i32,
     /// Bits consumed in the bunch payload before this event.
     pub consumed_bits: u64,
@@ -477,6 +513,53 @@ mod tests {
             stats.diagnostics[MAX_DIAGNOSTIC_EVENTS - 1].block_index_in_bunch,
             MAX_DIAGNOSTIC_EVENTS as u32 - 1
         );
+    }
+
+    #[test]
+    fn diagnostic_paths_are_bounded_across_events_and_passes() {
+        // A single checkpoint GUID can supply a long path to many failures.
+        let append = |stats: &mut NetStats, i| {
+            stats.record_diagnostic(|| DiagnosticEvent {
+                actor_path: Some("a".repeat(1 << 20)),
+                class_path: Some("b".repeat(1 << 20)),
+                ..event(i)
+            });
+        };
+        let mut first = NetStats::default();
+        let mut second = NetStats::default();
+        for i in 0..3 {
+            append(&mut first, i);
+        }
+        for i in 3..7 {
+            append(&mut second, i);
+        }
+        // Eight MiB fits exactly. The first excess closes the log, even
+        // to a subsequent event that would take no path bytes at all.
+        second.record_diagnostic(|| DiagnosticEvent {
+            class_path: Some("x".into()),
+            ..event(7)
+        });
+        assert_eq!(second.diagnostics.len(), 4);
+        second.record_diagnostic(|| panic!("the log is full"));
+        assert_eq!(second.diagnostics_dropped, 2);
+
+        first.absorb(&mut second);
+        assert!(second.diagnostics.is_empty());
+        assert_eq!(first.diagnostics.len(), 4);
+        assert_eq!(first.diagnostics[3].block_index_in_bunch, 3);
+        assert_eq!(first.diagnostics_dropped, 5);
+        first.record_diagnostic(|| panic!("aggregate log is full"));
+        assert_eq!(first.diagnostics_dropped, 6);
+
+        // Even if all retained events fit in a fresh target, the gap at
+        // the end of their source still prevents appending a later pass.
+        let mut total = NetStats::default();
+        total.absorb(&mut first);
+        let mut later = NetStats::default();
+        later.record_diagnostic(|| event(8));
+        total.absorb(&mut later);
+        assert_eq!(total.diagnostics.len(), 4);
+        assert_eq!(total.diagnostics_dropped, 7);
     }
 
     /// Absorbing a pass twice doubles every counter under its own name, and

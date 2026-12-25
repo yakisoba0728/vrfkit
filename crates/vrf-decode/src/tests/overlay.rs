@@ -33,7 +33,7 @@ fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, ava
         None,
     );
     let mut expected = OverlayStats::default();
-    crate::apply_overlay_resolved(
+    let applied = crate::apply_overlay_resolved(
         resolved,
         "/test",
         Some(name),
@@ -41,6 +41,7 @@ fn assert_in_place(table: &OverlayTable, name: &str, data: &[u8], bits: u32, ava
         bits,
         &mut expected,
     );
+    assert_eq!(resolved.is_typed(), applied.is_some(), "{name}");
     for start in 0..8 {
         let (raw, len) = BitWriter::new()
             .repeat(true, start)
@@ -60,6 +61,7 @@ fn borrowed_overlay_respects_field_boundaries_and_zero_bit_enums() {
         entry("Enum", FieldType::EnumRemainingBits),
         entry("Position", FieldType::VectorFloat),
         entry("Raw", FieldType::Raw),
+        entry("Skip", FieldType::Skip),
     ];
     let table = OverlayTable::new(ENTRIES);
     let (raw, len) = BitWriter::new()
@@ -75,6 +77,7 @@ fn borrowed_overlay_respects_field_boundaries_and_zero_bit_enums() {
     assert_in_place(&table, "Enum", &[], 0, 0);
     assert_in_place(&table, "Enum", &raw, 1, 0);
     assert_in_place(&table, "Raw", &raw, 8, len);
+    assert_in_place(&table, "Skip", &raw, 8, len);
     assert_in_place(&table, "Unknown", &raw, 8, len);
 }
 
@@ -132,6 +135,10 @@ fn run(
             table, group, state, name, handle, checksum, raw, bits, &mut stats,
         ),
     };
+    if let Some(handle) = handle {
+        let resolution = crate::resolve_overlay(table, group, state, name, handle, checksum);
+        assert_eq!(resolution.is_typed(), result.is_some(), "{group} {name:?}");
+    }
     (result, stats)
 }
 
@@ -1635,4 +1642,60 @@ fn hashed_field_resolution_matches_the_path_entry_point() {
             "{group} {field:?} {handle:?} {checksum:?}"
         );
     }
+}
+
+#[test]
+fn validation_matches_decoding_for_variable_width_payloads() {
+    static ENTRIES: [OverlayEntry; 7] = [
+        entry("Bytes", FieldType::ByteArray { max_bytes: 8 }),
+        entry("Guid", FieldType::Guid),
+        entry("Name", FieldType::FName),
+        entry("Net", FieldType::UniqueNetIdRepl),
+        entry("String", FieldType::FString),
+        entry("Text", FieldType::FText),
+        entry("Tree", FieldType::FTextTree),
+    ];
+    let table = OverlayTable::new(&ENTRIES);
+    let check = |field: &str, payload: &mut BitWriter| {
+        // Include a trailing bit and leave the rest of the backing buffer
+        // readable. No validator may consume data beyond its own window.
+        let (data, len) = payload.bit(true).finish();
+        for bits in 0..=len {
+            assert_in_place(&table, field, &data, bits, len);
+        }
+    };
+    let write = BitWriter::new;
+    check("Name", write().bit(true).int_packed(317));
+    check("Name", write().bit(true).repeat(true, 40));
+    for number in [1, -1] {
+        check("Name", write().bit(false).fstring("A").i32(number));
+    }
+    check("String", write().fstring("Level"));
+    check("String", write().i32(-2).u16(0xd800).u16(0));
+    check("Net", write().u8(248).fstring("R").fstring("a"));
+    check("Net", write().u8(248).fstring("R").i32(2).bytes(b"aX"));
+    check("Guid", write().u32(1).u32(2).u32(3).u32(4));
+    check("Bytes", write().int_packed(3).bytes(&[1, 2, 3]));
+    for field in ["Text", "Tree"] {
+        let mut text = write();
+        text.u32(0)
+            .u8(11)
+            .bit(false)
+            .fstring("Table")
+            .i32(0)
+            .fstring("Key");
+        check(field, &mut text);
+        check(field, write().u32(0).u8(10));
+        check(field, write().u32(0).u8(255).i32(0));
+    }
+    let mut number = write();
+    number
+        .u32(0)
+        .u8(4)
+        .u8(3)
+        .bits(1.5f64.to_bits(), 64)
+        .u32(0)
+        .i32(0);
+    check("Tree", &mut number);
+    check("Tree", write().u32(0).u8(3).u32(0).u8(255).i32(0).i32(0));
 }

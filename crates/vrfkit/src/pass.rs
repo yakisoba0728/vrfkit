@@ -10,7 +10,7 @@ use vrf_container::{
     ChunkIterator, ChunkType, ContainerError, Preamble, decompress_replay_data_with_trailing,
 };
 use vrf_export::{CheckpointIdentity, NetGuidRecord};
-use vrf_frame::{FrameSkips, walk_demo_frames};
+use vrf_frame::{FrameError, FrameSkips, walk_demo_frames};
 use vrf_net::pipeline::ReplicationReader;
 use vrf_schema::{NetGuidCache, NetGuidEntry, SchemaLimits};
 
@@ -66,7 +66,6 @@ pub(crate) enum Chunk<'d> {
     /// (`decompress_replay_data_with_trailing`).
     ReplayData(&'d [u8], usize),
     Checkpoint(&'d [u8]),
-    #[cfg_attr(not(feature = "export"), allow(dead_code))]
     Event(&'d [u8]),
 }
 
@@ -182,8 +181,8 @@ impl<'a> Pass<'a> {
         self.walk_inner(frames, stats, true, drain)
     }
 
-    /// The validation and diagnostic main passes consume every decode and
-    /// counter, but no fields or movement records leave the packet.
+    /// Validation and diagnostics consume every decode and counter without
+    /// retaining output rows.
     pub fn walk_for_stats(
         &mut self,
         frames: &[u8],
@@ -201,7 +200,7 @@ impl<'a> Pass<'a> {
         &mut self,
         frames: &[u8],
         stats: &mut ExportStats,
-        retain_fields_and_movement: bool,
+        retain_rows: bool,
         mut drain: impl FnMut(&mut RecordBuffers) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let array_routes = self.array_routes;
@@ -219,16 +218,28 @@ impl<'a> Pass<'a> {
             if failed.is_some() {
                 return;
             }
+            // The network reader uses signed packet IDs for partial
+            // reassembly and provenance. Refuse the first unrepresentable
+            // ID before either the reader or a consumer sees this packet.
+            let Ok(packet_id) = i32::try_from(*packets) else {
+                failed = Some(
+                    FrameError::CountOverflow {
+                        counter: "packet ID",
+                    }
+                    .into(),
+                );
+                return;
+            };
             // Lent, not folded: the totals are counted in place.
             let mut packet = ExportSink::new(cache, channels, buffers, stats);
             packet.set_array_routes(array_routes);
-            packet.retain_fields_and_movement = retain_fields_and_movement;
+            packet.retain_rows = retain_rows;
             if let Some((checkpoint, fields, blocks)) = block_scope {
                 packet.enable_checkpoint_block_context(checkpoint.clone(), *fields, *blocks);
             }
             packet.time_ms = pkt.time_ms;
             packet.packet_id = *packets;
-            reader.process_packet(pkt.data, *packets as i32, &mut packet);
+            reader.process_packet(pkt.data, packet_id, &mut packet);
             *packets += 1;
             if let Some((_, fields, blocks)) = block_scope {
                 *fields += buffers.fields.len() as u64;
@@ -241,7 +252,12 @@ impl<'a> Pass<'a> {
         if let Some(error) = failed {
             return Err(error);
         }
-        self.frames += walk.frames;
+        self.frames = self
+            .frames
+            .checked_add(walk.frames)
+            .ok_or(FrameError::CountOverflow {
+                counter: "frame count",
+            })?;
         self.frame_skips.absorb(walk.skipped);
         self.non_finite_frame_times += u64::from(walk.non_finite_times);
         Ok(())
@@ -327,47 +343,24 @@ pub(crate) fn net_guid_rows(cache: &NetGuidCache) -> Vec<NetGuidRecord> {
 }
 
 #[cfg(test)]
-#[path = "../tests/common/replay.rs"]
-pub(crate) mod replay_fixtures;
-
-#[cfg(test)]
 mod tests {
     use vrf_container::parse_preamble;
-    use vrf_testkit::{
-        BitWrite, BitWriter, Info, add_i32, add_u32, chunk, header_payload, pack, replay_info,
-    };
+    use vrf_testkit::replay::{frame, replay_data, unresolved_packet_with};
+    use vrf_testkit::{chunk, header_payload, replay_preamble, unpack};
 
-    use super::replay_fixtures::frame;
     use super::*;
 
     /// An unresolved actor ClassNetCache block emits one opaque field,
     /// regardless of how the branch interprets the byte of payload.
     fn open_packet(channel: u32) -> Vec<u8> {
-        let mut payload = BitWriter::new();
-        payload
-            .int_packed(3)
-            .extend_bits(&[false, true])
-            .int_packed(8)
-            .bits(42, 8);
-        let mut bits = BitWriter::new();
-        bits.extend_bits(&[true, true, false, false, true]) // control, open, close, paused, reliable
-            .int_packed(channel)
-            .extend_bits(&[false, false, false, false]) // exports, must be mapped, partial, Valorant
-            .bit(true) // hardcoded channel name
-            .int_packed(1)
-            .serialized_int(payload.len() as u32, 2 * 1024 * 8)
-            .extend_bits(&payload)
-            .bit(true); // end-of-packet marker
-        pack(&bits)
+        unresolved_packet_with(channel, &unpack(&[42]))
     }
 
     /// Every packet's sink counts into the one `ExportStats` the caller lent,
     /// so its tallies match the reader's across packets and walks.
     #[test]
     fn walk_accumulates_every_packets_sink_counters() {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
-        let preamble = parse_preamble(&data).unwrap();
+        let preamble = test_preamble();
         let replay = Replay::new(&preamble);
         let mut pass = Pass::new(&replay).unwrap();
         let mut counts = Pass::new(&replay).unwrap();
@@ -391,24 +384,55 @@ mod tests {
         assert_eq!(counters.fields_emitted, 4);
     }
 
-    /// An uncompressed ReplayData chunk of 4 frame bytes declaring
-    /// `memory_size`: anything but 4 fails decompression.
-    fn replay_data(memory_size: i32) -> Vec<u8> {
-        let mut buf = Vec::new();
-        add_u32(&mut buf, 0);
-        add_u32(&mut buf, 60_000);
-        add_i32(&mut buf, 4);
-        add_i32(&mut buf, memory_size);
-        buf.extend([0; 4]);
-        chunk(1, &buf)
+    fn test_preamble() -> Preamble {
+        parse_preamble(&replay_preamble()).unwrap()
+    }
+
+    #[test]
+    fn packet_ids_cannot_wrap_into_negative_provenance() {
+        let preamble = test_preamble();
+        let mut pass = Pass::new(&Replay::new(&preamble)).unwrap();
+        pass.packets = i32::MAX as u32;
+        let mut stats = ExportStats::default();
+        let frames = frame(1.0, &[], 0, &[&open_packet(2), &open_packet(4)]);
+        let mut seen = Vec::new();
+        let result = pass.walk(&frames, &mut stats, |rows| {
+            seen.push(rows.fields[0].packet_id);
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(CliError::Frame(FrameError::CountOverflow {
+                counter: "packet ID"
+            }))
+        ));
+        assert_eq!(seen, [i32::MAX as u32]);
+        assert_eq!(pass.reader.stats().packets, 1);
+    }
+
+    #[test]
+    fn frame_totals_cannot_wrap_across_chunks() {
+        let preamble = test_preamble();
+        let mut pass = Pass::new(&Replay::new(&preamble)).unwrap();
+        pass.frames = u32::MAX - 1;
+        let mut stats = ExportStats::default();
+        let empty = frame(1.0, &[], 0, &[]);
+        pass.walk_for_stats(&empty, &mut stats).unwrap();
+        assert_eq!(pass.frames, u32::MAX);
+        assert!(matches!(
+            pass.walk_for_stats(&empty, &mut stats),
+            Err(CliError::Frame(FrameError::CountOverflow {
+                counter: "frame count"
+            }))
+        ));
+        assert_eq!(pass.frames, u32::MAX);
     }
 
     /// A chunk type no reader knows is counted, never handed over.
     #[test]
     fn unknown_chunk_types_are_counted() {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
-        data.extend(replay_data(4));
+        let mut data = replay_preamble();
+        data.extend(chunk(1, &replay_data(&[0; 4], 4)));
         data.extend(chunk(4, &[0; 64]));
         data.extend(chunk(0, &header_payload()));
         let preamble = parse_preamble(&data).unwrap();
@@ -424,10 +448,9 @@ mod tests {
     /// after the chunk before it, and an `on_chunk` error wins over it.
     #[test]
     fn errors_arrive_at_their_own_chunk_and_on_chunk_errors_stop_the_walk() {
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
+        let mut data = replay_preamble();
         for memory_size in [4, 5, 4] {
-            data.extend(replay_data(memory_size));
+            data.extend(chunk(1, &replay_data(&[0; 4], memory_size)));
         }
         let preamble = parse_preamble(&data).unwrap();
         let replay = Replay::new(&preamble);

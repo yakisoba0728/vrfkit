@@ -1,5 +1,7 @@
 //! Synthetic movement through the real public Reader and partial-bunch path.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::convert::Infallible;
@@ -135,30 +137,6 @@ fn content_block(input_body: &[bool]) -> BitWriter {
     block
 }
 
-fn packet(payload: &[bool], open: bool, partial: Option<(bool, bool)>) -> Vec<u8> {
-    let mut bits = BitWriter::new();
-    bits.bit(open); // control present only for the channel open
-    if open {
-        bits.bit(true).bit(false); // open, close
-    }
-    bits.bit(false)
-        .bit(true) // paused, reliable
-        .int_packed(2)
-        .bit(false)
-        .bit(false)
-        .bit(partial.is_some())
-        .bit(false); // exports, mapped GUIDs, partial, VALORANT bit
-    if let Some((initial, final_fragment)) = partial {
-        bits.bit(initial).bit(final_fragment);
-    }
-    bits.bit(true)
-        .int_packed(1) // reliable channel FName
-        .serialized_int(payload.len() as u32, 16_384)
-        .extend_bits(payload)
-        .bit(true); // packet sentinel
-    pack(&bits)
-}
-
 fn replay(input_body: &[bool]) -> Vec<u8> {
     let block = content_block(input_body);
     let mut opened = BitWriter::new();
@@ -166,13 +144,13 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
     // Empty packets create non-adjacent fragment IDs without changing the
     // reliable sequence on channel2. An ordinary packet then checks reset.
     let packets = [
-        packet(&opened[..8], true, Some((true, false))),
+        reliable_packet(2, &opened[..8], true, Some((true, false))),
         vec![1],
-        packet(&opened[8..16], false, Some((false, false))),
+        reliable_packet(2, &opened[8..16], false, Some((false, false))),
         vec![1],
         vec![1],
-        packet(&opened[16..], false, Some((false, true))),
-        packet(&block, false, None),
+        reliable_packet(2, &opened[16..], false, Some((false, true))),
+        reliable_packet(2, &block, false, None),
     ];
     let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
     let mut frames = frame(1.25, &[], 0, &refs);
@@ -196,8 +174,7 @@ fn replay(input_body: &[bool]) -> Vec<u8> {
         .i32((guid.len() / 8) as i32)
         .extend_bits(&guid);
     frames.splice(8..10, pack(&exports));
-    let mut result = replay_info(&Info::default());
-    result.extend(chunk(0, &header_payload()));
+    let mut result = replay_preamble();
     result.extend(chunk(1, &replay_data(&frames, frames.len())));
     result
 }
@@ -456,6 +433,7 @@ fn checkpoint_movement_keeps_provenance_raw_rpc_and_all_native_counters() {
         assert_eq!(field.raw_bits.as_deref(), Some(expected_raw.as_slice()));
     }
     assert_eq!(summary.checkpoints.movement_rows, 8);
+    check_diagnostic_counts(&combined, summary.checkpoints);
     assert_eq!(completed.len(), 2);
     for index in 0..2 {
         assert_eq!(

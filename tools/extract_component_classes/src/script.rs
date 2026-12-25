@@ -86,30 +86,47 @@ pub fn parse_script_objects(bytes: &[u8]) -> Result<ScriptObjects> {
     Ok(ScriptObjects { objects })
 }
 
+/// Follow the outer chain to the package. Script objects include the package
+/// in their map, while local exports have an implicit package root. The same
+/// depth limit rejects cycles and unbounded chains in either map.
+pub fn object_path<T: AsRef<str>>(
+    package: Option<&str>,
+    mut index: u64,
+    lookup: impl Fn(u64) -> Option<(u64, T)>,
+) -> Option<String> {
+    if is_null(index) {
+        return None;
+    }
+    let root_depth = usize::from(package.is_some());
+    let mut chain = Vec::new();
+    while !is_null(index) {
+        if chain.len() + root_depth > 64 {
+            return None;
+        }
+        let (outer, name) = lookup(index)?;
+        chain.push(name);
+        index = outer;
+    }
+    let mut path = package.unwrap_or_default().to_owned();
+    for (i, name) in chain.into_iter().rev().enumerate() {
+        match i + root_depth {
+            0 => {}
+            2 => path.push(':'),
+            _ => path.push('.'),
+        }
+        path.push_str(name.as_ref());
+    }
+    Some(path)
+}
+
 impl ScriptObjects {
-    /// The full path of a script object, `None` if the index is unknown or its
-    /// outer chain breaks.
+    /// The full path of a script object, absent for a null index, unknown
+    /// object or broken outer chain.
     pub fn path_of(&self, index: u64) -> Option<String> {
-        let mut chain = Vec::new();
-        let mut at = index;
-        while !is_null(at) {
-            if chain.len() > 64 {
-                return None;
-            }
+        object_path(None, index, |at| {
             let obj = self.objects.get(&at)?;
-            chain.push(obj);
-            at = obj.outer;
-        }
-        let mut path = String::new();
-        for (depth, obj) in chain.iter().rev().enumerate() {
-            match depth {
-                0 => {}
-                2 => path.push(':'),
-                _ => path.push('.'),
-            }
-            path.push_str(&obj.name);
-        }
-        Some(path)
+            Some((obj.outer, &obj.name))
+        })
     }
 
     /// Rebuild every path and hash it as the engine does; the result must be the
@@ -214,6 +231,21 @@ pub(crate) mod tests {
         assert_eq!(check.objects, 4);
         assert_eq!(check.hash_matches, 4);
         assert_eq!(check.hash_mismatches, 0);
+    }
+
+    #[test]
+    fn null_missing_and_cyclic_objects_have_no_path() {
+        let bytes = build_script_objects(
+            &["A", "B", "C"],
+            &[
+                (0, 0, "A", Some("B")),
+                (1, 0, "B", Some("A")),
+                (2, 0, "C", Some("Absent")),
+            ],
+        );
+        let objects = parse_script_objects(&bytes).unwrap();
+        assert_eq!(objects.verify().paths_resolved, 0);
+        assert_eq!(objects.path_of(u64::MAX), None);
     }
 
     /// The hash check catches a renamed object; a mis-separated path would

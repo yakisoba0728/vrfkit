@@ -14,6 +14,8 @@
 //! cannot pass for it. Between the main chunks sit one chunk of an unknown type
 //! and a second Header, so every `Unknown chunks` output must read 1, not 0 or 2.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::path::PathBuf;
@@ -39,8 +41,7 @@ fn replay(dir: &std::path::Path) -> PathBuf {
     let main_chunk = |frames: &[u8]| chunk(1, &replay_data(frames, frames.len()));
     let checkpoint_chunk =
         |index, frames: &[u8]| chunk(2, &checkpoint(index, &checkpoint_tables(frames), 0));
-    let mut data = replay_info(&Info::default());
-    data.extend(chunk(0, &header_payload()));
+    let mut data = replay_preamble();
     data.extend(main_chunk(&frame(f32::NAN, &[(12, 6), (17, 9)], 4, &[])));
     data.extend(checkpoint_chunk(
         0,
@@ -96,7 +97,6 @@ fn validate_reports_the_replay_data_frame_skips() {
         format!("{MAIN_NON_FINITE} non-finite")
     );
     assert_eq!(line_value(&run.stdout, "Unknown chunks:"), "1");
-    std::fs::remove_dir_all(dir).ok();
 }
 
 /// `diag` reports the main pass under `chunks` with a `replay_data_` prefix,
@@ -127,7 +127,6 @@ fn diag_reports_each_pass_frame_skips() {
         CHECKPOINT_NON_FINITE
     );
     assert_eq!(json_u64(&json, "unknown"), 1);
-    std::fs::remove_dir_all(dir).ok();
 }
 
 /// `export --checkpoints` reports each pass twice: a summary line on stderr
@@ -212,5 +211,4 @@ fn export_reports_each_pass_frame_skips_in_summary_and_manifest() {
         published,
         std::fs::read(serial.join("manifest.json")).unwrap()
     );
-    std::fs::remove_dir_all(dir).ok();
 }

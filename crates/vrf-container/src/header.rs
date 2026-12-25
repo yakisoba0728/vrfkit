@@ -33,14 +33,13 @@
 //! | ... | u8 | BuildConfig |
 //! | ... | u8 | BuildTargetType |
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::ContainerError;
 use crate::io::{read_f32, read_fstring, read_guid, read_i32, read_u16, read_u32};
 use crate::limits::{
     CUSTOM_VERSION_ENTRY_BYTES, EXPECTED_ENGINE_NET_PROTO_VERSION, EXPECTED_NETWORK_VERSION,
-    MAX_CUSTOM_VERSION_COUNT, MAX_FSTRING_BYTES, MAX_GAME_SPECIFIC_DATA, MAX_LEVEL_NAMES_AND_TIMES,
-    NETWORK_MAGIC,
+    MAX_CUSTOM_VERSION_COUNT, MAX_GAME_SPECIFIC_DATA, MAX_LEVEL_NAMES_AND_TIMES, NETWORK_MAGIC,
 };
 
 /// Replay version embedded in the header.
@@ -169,7 +168,11 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
     let minor = read_u16(&mut reader, "replay version minor")?;
     let patch = read_u16(&mut reader, "replay version patch")?;
     let changelist = read_u32(&mut reader, "replay version changelist")?;
-    let branch = read_fstring(&mut reader, "replay version branch", MAX_FSTRING_BYTES)?;
+    let branch = read_fstring(
+        &mut reader,
+        "replay version branch",
+        MAX_ARCHIVE_FSTRING_BYTES,
+    )?;
 
     let replay_version = ReplayVersion {
         major,
@@ -231,7 +234,7 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
     }
     let mut level_names_and_times = Vec::with_capacity(level_count as usize);
     for _ in 0..level_count {
-        let name = read_fstring(&mut reader, "level name", MAX_FSTRING_BYTES)?;
+        let name = read_fstring(&mut reader, "level name", MAX_ARCHIVE_FSTRING_BYTES)?;
         let time = read_u32(&mut reader, "level time")?;
         level_names_and_times.push((name, time));
     }
@@ -251,7 +254,7 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
         game_specific_data.push(read_fstring(
             &mut reader,
             "game specific data entry",
-            MAX_FSTRING_BYTES,
+            MAX_ARCHIVE_FSTRING_BYTES,
         )?);
     }
 
@@ -260,7 +263,7 @@ pub(crate) fn parse_replay_header(payload: &[u8]) -> Result<ReplayHeader, Contai
     let frame_limit_in_ms = read_f32(&mut reader, "frame limit")?;
     let checkpoint_limit_in_ms = read_f32(&mut reader, "checkpoint limit")?;
 
-    let platform = read_fstring(&mut reader, "platform", MAX_FSTRING_BYTES)?;
+    let platform = read_fstring(&mut reader, "platform", MAX_ARCHIVE_FSTRING_BYTES)?;
     let build_config = reader
         .read_u8()
         .map_err(|e| ContainerError::BitIo(e.to_string()))?;

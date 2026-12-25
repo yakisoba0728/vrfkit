@@ -12,6 +12,8 @@
 //! whole against `vrf_container::KNOWN_EVENT_GROUPS`, so a group missing on
 //! either side fails.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::PathBuf;
 

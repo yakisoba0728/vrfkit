@@ -35,6 +35,7 @@ mod diagnose;
 mod driver;
 mod error;
 pub mod gameplay;
+mod groups;
 mod inspect;
 mod json;
 #[cfg(feature = "export")]

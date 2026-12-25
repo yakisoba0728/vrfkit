@@ -14,11 +14,10 @@
 //! | ... | i32 | SizeInBytes |
 //! | ... | [u8; SizeInBytes] | payload |
 
-use vrf_bitio::BitReader;
+use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 
 use crate::error::ContainerError;
 use crate::io::{declared_body, read_fstring, read_i32, read_u32};
-use crate::limits::MAX_FSTRING_BYTES;
 
 /// A parsed Event chunk: the six header fields plus its raw payload, borrowed
 /// from the chunk bytes. The payload is
@@ -200,6 +199,10 @@ pub fn event_payload_seconds_matches_time(time_ms: u32, seconds: f32) -> bool {
 /// left over, so a changed arity cannot yield values read out of the FString.
 #[must_use]
 pub fn parse_event_payload(payload: &[u8], word_count: usize) -> Option<EventPayload> {
+    parse_payload(payload, word_count, EventValidation::Layout)
+}
+
+fn parse_payload(payload: &[u8], word_count: usize, mode: EventValidation) -> Option<EventPayload> {
     // tag + words + FString length + f32, checked before allocating `words`.
     let fixed_bytes = 12usize.checked_add(word_count.checked_mul(4)?)?;
     if fixed_bytes > payload.len() {
@@ -212,7 +215,11 @@ pub fn parse_event_payload(payload: &[u8], word_count: usize) -> Option<EventPay
     for _ in 0..word_count {
         words.push(reader.read_u32().ok()?);
     }
-    let name = reader.read_fstring(MAX_FSTRING_BYTES).ok()?;
+    let name = match mode {
+        EventValidation::Strict => reader.read_terminated_fstring(MAX_ARCHIVE_FSTRING_BYTES),
+        EventValidation::Layout => reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES),
+    }
+    .ok()?;
     let seconds = reader.read_f32().ok()?;
     if !reader.at_end() {
         return None;
@@ -230,8 +237,15 @@ pub fn parse_event_payload(payload: &[u8], word_count: usize) -> Option<EventPay
 /// FString must all match, else `None`.
 #[must_use]
 pub fn parse_known_event_payload(group: &str, payload: &[u8]) -> Option<EventPayload> {
-    let known = known_event_group(group)?;
-    let parsed = parse_event_payload(payload, known.word_count)?;
+    parse_known_payload(known_event_group(group)?, payload, EventValidation::Layout)
+}
+
+fn parse_known_payload(
+    known: KnownEventGroup,
+    payload: &[u8],
+    mode: EventValidation,
+) -> Option<EventPayload> {
+    let parsed = parse_payload(payload, known.word_count, mode)?;
     (parsed.name == known.payload_name && parsed.tag == known.payload_tag).then_some(parsed)
 }
 
@@ -285,42 +299,13 @@ pub fn validate_known_event(
             return Err(EventValidationError::TrailingBytes);
         }
     }
-    let word_count =
-        known_event_word_count(&event.group).ok_or(EventValidationError::UnknownGroup)?;
-    if mode == EventValidation::Strict && !terminated_name(event.payload, word_count) {
-        return Err(EventValidationError::Layout);
-    }
-    let payload = parse_known_event_payload(&event.group, event.payload)
-        .ok_or(EventValidationError::Layout)?;
+    let known = known_event_group(&event.group).ok_or(EventValidationError::UnknownGroup)?;
+    let payload =
+        parse_known_payload(known, event.payload, mode).ok_or(EventValidationError::Layout)?;
     if !event_payload_seconds_matches_time(event.time1, payload.seconds) {
         return Err(EventValidationError::Time);
     }
     Ok(payload)
-}
-
-/// Whether the enum-name FString after `word_count` words ends in its NUL
-/// terminator (one byte, or two for a negative UTF-16 length).
-fn terminated_name(payload: &[u8], word_count: usize) -> bool {
-    let offset = 4 + 4 * word_count;
-    let Some(length_bytes) = payload.get(offset..offset + 4) else {
-        return false;
-    };
-    let length = i32::from_le_bytes(length_bytes.try_into().expect("four-byte slice"));
-    let Some(width) = (length.unsigned_abs() as usize).checked_mul(if length < 0 { 2 } else { 1 })
-    else {
-        return false;
-    };
-    let Some(end) = (offset + 4).checked_add(width) else {
-        return false;
-    };
-    let Some(name) = payload.get(offset + 4..end) else {
-        return false;
-    };
-    if length < 0 {
-        name.ends_with(&[0, 0])
-    } else {
-        name.last() == Some(&0)
-    }
 }
 
 /// Parse an Event chunk: the region `data[chunk.data_offset .. + chunk.size_in_bytes]`
@@ -334,9 +319,9 @@ fn terminated_name(payload: &[u8], word_count: usize) -> bool {
 pub fn parse_event_chunk(payload: &[u8]) -> Result<EventChunk<'_>, ContainerError> {
     let mut reader = BitReader::new(payload);
 
-    let id = read_fstring(&mut reader, "event id", MAX_FSTRING_BYTES)?;
-    let group = read_fstring(&mut reader, "event group", MAX_FSTRING_BYTES)?;
-    let metadata = read_fstring(&mut reader, "event metadata", MAX_FSTRING_BYTES)?;
+    let id = read_fstring(&mut reader, "event id", MAX_ARCHIVE_FSTRING_BYTES)?;
+    let group = read_fstring(&mut reader, "event group", MAX_ARCHIVE_FSTRING_BYTES)?;
+    let metadata = read_fstring(&mut reader, "event metadata", MAX_ARCHIVE_FSTRING_BYTES)?;
     let time1 = read_u32(&mut reader, "event time1")?;
     let time2 = read_u32(&mut reader, "event time2")?;
     let size_in_bytes = read_i32(&mut reader, "event payload size")?;

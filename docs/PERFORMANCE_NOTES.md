@@ -34,10 +34,22 @@ line.
 
 Code: `BitReader::read_int_packed` in `crates/vrf-bitio/src/lib.rs`.
 
-Only the fifth chunk, at shift 28, can overrun a `u32`, and `16u32 << 28` is
-zero: folded in unchecked it returns `Ok(0)`, which ends the property loop
-above. The check is peeled out of the loop, so the one-to-four byte path
-(every value below 2^28) runs exactly the instructions it did before.
+The first four continuation bits determine the encoded length. A single
+word holds all five possible bytes even at a seven-bit offset. The reader
+checks that length against the logical window before using the payload.
+If a byte is missing, the reader advances past the complete continuation
+bytes and reports an eight-bit read at the first incomplete byte. This also
+works when the backing buffer contains more data after the window.
+
+Only the fifth chunk, at shift 28, can overrun a `u32`. A set continuation
+bit there means the value failed to terminate. Otherwise the payload must
+fit four bits. Without that check, `16u32 << 28` could silently produce a
+zero property terminator.
+
+The reader keeps its cursor and end as absolute offsets so reads index
+the buffer directly. Public offsets and errors stay relative to the window.
+RepLayout headers check for an eight-bit terminator, a 16-bit header or a
+24-bit header before falling back to separate packed reads.
 
 ### copy_bits_to: the byte-aligned path
 
@@ -196,6 +208,19 @@ distinct group paths and 4,557 distinct field names. With `String` columns a
 row cost up to three heap allocations; interning makes it a refcount and lets
 buffered rows share one copy. The Parquet bytes do not change.
 
+A long RPC function name can appear in thousands of distinct generated
+names, including unnamed parameters such as `Function._h42`. In addition
+to its 65,536-entry limit, the pool reserves up to 4 MiB for newly composed
+text that parameter plans can retain. Another 4 MiB lets buffered rows
+share recent names. When that set fills, the pool clears it. Existing rows
+keep their complete strings. The byte limits exclude declared names, paths,
+scratch capacity and text still held by rows after eviction.
+
+When misses for declared names and paths exceed 4 MiB, the pool scans its
+primary set, releases strings it alone owns and resets the interval. Rows,
+memos and cloned pools keep their strings shared. Live names can exceed
+4 MiB.
+
 ### Group-path resolution memo
 
 Code: the memo in `crates/vrfkit/src/sink/paths.rs`.
@@ -271,12 +296,25 @@ thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
 
 The current worker splits packets at the 8,192-row Arrow batch boundary
 and queues at most one full buffer per table. Its consumer builds a batch
-directly from a matching buffer and offers it back for reuse. A short batch,
-a byte budget or pending rows use the ordinary push path, so Parquet still
-sees the same writes and row-group cuts. The snapshot pass adds the identity
-as it appends each field, avoiding a second packet-sized vector.
+directly from a matching buffer and offers it back for reuse. For tables
+with a byte budget the full batch must fit strictly below the remaining
+budget. At equality, trailing rows with empty values belong to the next
+group. A possible cut, a short batch or pending rows use the ordinary
+push path so threaded and serial writes share the same row-group cuts.
+The snapshot pass adds the identity as it appends each field, avoiding
+a second packet-sized vector.
 
 ## Columnar output (vrf-export)
+
+### Keeping large values within Arrow offsets
+
+[Writer byte budgets](RUST_API.md#parquet-writer-limits) count the expanded
+checkpoint ID because Arrow writes it into each row. A batch of 8,192 rows
+sharing a 256 KiB ID would need 2 GiB in a single string column, one byte
+beyond its offset range. The checkpoint actor writer splits this example
+into 256 groups of 32 rows when the paths are empty. Events also count the
+raw payload and all four strings. The budget applies across Arrow batches
+until the group closes.
 
 ### Sparse nullable columns vs Arrow Union
 

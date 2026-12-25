@@ -9,8 +9,10 @@ pub(crate) mod scalar;
 
 use vrf_bitio::BitReader;
 
-use crate::ftext::{FTextTree, decode_ftext_tree_from};
-use crate::types::{FRepMovement, FRotator, FTransform, FVector};
+use crate::ftext::{
+    FTextTree, STRING_TABLE_HISTORY, decode_ftext_tree_from, validate_text_history,
+};
+use crate::types::Geometry;
 
 /// Every primitive type the overlay can decode. Parametric variants carry
 /// their configuration inline, so the overlay table needs no side data.
@@ -148,31 +150,41 @@ pub fn decode_field(
     )
 }
 
-#[cfg(feature = "overlay")]
-pub(crate) fn check_field(ft: FieldType, reader: BitReader<'_>) -> Result<(), DecodeError> {
-    decode_exact(ft, reader)
+/// Check the entire unread window with the same rules as [`decode_field`].
+/// Error positions are relative to the supplied cursor. Limit the reader to
+/// the field's declared width so the window excludes any following padding.
+/// The decoder checks strings and geometry without formatting the result.
+#[inline]
+pub fn validate_field_reader(
+    field_type: FieldType,
+    mut reader: BitReader<'_>,
+) -> Result<(), DecodeError> {
+    decode_exact(field_type, reader.sub_reader(reader.bits_remaining())?)
 }
 
 // The same reader and exact-consumption check serve both modes. A stats-only
-// walk still validates geometry, including every component and scale, but
-// never formats a discarded vector, rotator, transform or movement string.
+// walk still checks the encoding of every string and the full geometry or
+// text structure. It can omit formatting and storage for discarded values.
 trait FieldOutput {
+    const RETAIN: bool;
     fn scalar(value: DecodedValue) -> Self;
-    fn geometry(value: impl RenderValue) -> Self;
+    fn formatted(value: impl RenderValue) -> Self;
 }
 
 impl FieldOutput for DecodedValue {
+    const RETAIN: bool = true;
     fn scalar(value: DecodedValue) -> Self {
         value
     }
-    fn geometry(value: impl RenderValue) -> Self {
+    fn formatted(value: impl RenderValue) -> Self {
         Self::Str(value.render_string())
     }
 }
 
 impl FieldOutput for () {
+    const RETAIN: bool = false;
     fn scalar(_: DecodedValue) {}
-    fn geometry(_: impl RenderValue) {}
+    fn formatted(_: impl RenderValue) {}
 }
 
 fn decode_exact<T: FieldOutput>(
@@ -199,44 +211,49 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
         FieldType::UInt64 => scalar::decode_u64(r)?,
         FieldType::Float => F64(f64::from(r.read_f32()?)),
         FieldType::Double => F64(r.read_f64()?),
-        FieldType::FString => Str(r.read_fstring(64 * 1024)?),
-        FieldType::FText => match decode_ftext_tree_from(r).map_err(DecodeError::FTextTree)? {
-            FTextTree::StringTable { key, .. } => Str(key),
-            tree => {
-                return Err(DecodeError::UnsupportedTextHistory {
-                    history_type: tree.history(),
-                });
+        FieldType::FString => Str(scalar::read_string(r, 64 * 1024, T::RETAIN)?),
+        FieldType::FTextTree if T::RETAIN => {
+            return Ok(T::formatted(
+                decode_ftext_tree_from(r).map_err(DecodeError::FTextTree)?,
+            ));
+        }
+        FieldType::FText | FieldType::FTextTree => {
+            let mut key = String::new();
+            let history_type = validate_text_history(r, T::RETAIN.then_some(&mut key))
+                .map_err(DecodeError::FTextTree)?;
+            if ft == FieldType::FText && history_type != STRING_TABLE_HISTORY {
+                return Err(DecodeError::UnsupportedTextHistory { history_type });
             }
-        },
-        FieldType::FTextTree => Str(decode_ftext_tree_from(r)
-            .map_err(DecodeError::FTextTree)?
-            .to_json()),
-        FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024)?),
-        FieldType::UniqueNetIdRepl => scalar::decode_unique_net_id_repl(r)?,
+            Str(key)
+        }
+        FieldType::FName => Str(scalar::read_fname::<DecodeError>(r, 64 * 1024, T::RETAIN)?),
+        FieldType::UniqueNetIdRepl => Str(scalar::read_unique_net_id_repl(r, T::RETAIN)?),
         // Both are wire IntPacked values; only the declared type tells them apart.
         FieldType::ObjectNetGuid | FieldType::GameplayTag => I64(i64::from(r.read_int_packed()?)),
-        FieldType::Guid => Str(scalar::read_guid(r)?),
+        FieldType::Guid => Str(scalar::read_guid(r, T::RETAIN)?),
         FieldType::SerializedInt { max } => I64(i64::from(r.read_serialized_int(max)?)),
         FieldType::EnumRemainingBits => scalar::decode_enum_remaining_bits(r)?,
-        FieldType::ByteArray { max_bytes } => Str(scalar::read_byte_array_hex(r, max_bytes)?),
-        FieldType::VectorFloat => return Ok(T::geometry(geometry::read_float_vector(r)?)),
-        FieldType::VectorDouble => return Ok(T::geometry(geometry::read_double_vector(r)?)),
+        FieldType::ByteArray { max_bytes } => {
+            Str(scalar::read_byte_array_hex(r, max_bytes, T::RETAIN)?)
+        }
+        FieldType::VectorFloat => return Ok(T::formatted(geometry::read_float_vector(r)?)),
+        FieldType::VectorDouble => return Ok(T::formatted(geometry::read_double_vector(r)?)),
         FieldType::VectorNetQuantize { scale } => {
-            return Ok(T::geometry(geometry::read_vector_net_quantize(r, scale)?));
+            return Ok(T::formatted(geometry::read_vector_net_quantize(r, scale)?));
         }
         FieldType::VectorNetQuantizeNormal => {
-            return Ok(T::geometry(geometry::read_fixed_vector_normal(r)?));
+            return Ok(T::formatted(geometry::read_fixed_vector_normal(r)?));
         }
-        FieldType::RotationShort => return Ok(T::geometry(geometry::read_rotation(r, 16)?)),
-        FieldType::RotationByte => return Ok(T::geometry(geometry::read_rotation(r, 8)?)),
-        FieldType::Transform => return Ok(T::geometry(geometry::read_transform(r)?)),
+        FieldType::RotationShort => return Ok(T::formatted(geometry::read_rotation(r, 16)?)),
+        FieldType::RotationByte => return Ok(T::formatted(geometry::read_rotation(r, 8)?)),
+        FieldType::Transform => return Ok(T::formatted(geometry::read_transform(r)?)),
         FieldType::RepMovement { rotation, location } => {
-            return Ok(T::geometry(geometry::read_rep_movement(
+            return Ok(T::formatted(geometry::read_rep_movement(
                 r, rotation, location,
             )?));
         }
         FieldType::StationaryRepMovement { location } => {
-            return Ok(T::geometry(geometry::read_stationary_rep_movement(
+            return Ok(T::formatted(geometry::read_stationary_rep_movement(
                 r, location,
             )?));
         }
@@ -246,25 +263,22 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
 }
 
 /// Render through the model type's direct writer, preserving the exact
-/// `Display` bytes without `Formatter` dispatch. Not pre-reserved: sizing from
-/// the type measured no faster end to end and raised peak RSS by ~3 MB of dead
-/// row-buffer space.
+/// `Display` bytes. Capacity hints account for spare space held by live
+/// field rows, especially the very short integral vectors.
 trait RenderValue {
     fn render_string(self) -> String;
 }
 
-macro_rules! render_via_write_to {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl RenderValue for $ty {
-                fn render_string(self) -> String {
-                    let mut out = String::new();
-                    self.write_to(&mut out);
-                    out
-                }
-            }
-        )*
-    };
+impl RenderValue for FTextTree {
+    fn render_string(self) -> String {
+        self.to_json()
+    }
 }
 
-render_via_write_to!(FVector, FRotator, FTransform, FRepMovement);
+impl<T: Geometry> RenderValue for T {
+    fn render_string(self) -> String {
+        let mut out = String::with_capacity(self.initial_capacity());
+        let _ = self.write_to(&mut out);
+        out
+    }
+}

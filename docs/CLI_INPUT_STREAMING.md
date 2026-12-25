@@ -28,7 +28,10 @@ codec boundary preserves unread bytes even when buffering has already
 fetched them. The cursor then reads any remaining payload, including a
 trailer, so an I/O error there still fails the walk. An uncompressed
 ReplayData body goes straight into its output. `export --low-resource`
-uses this same reader on the main thread without prefetch.
+uses `read_replay_data_into` on the main thread without prefetch. It reuses
+one buffer for Event bodies and ReplayData plaintext. A short Event exposes
+only its declared bytes and leaves the rest of the buffer initialized for
+the next compressed chunk. The buffer is released before the checkpoint pass.
 
 For `export --checkpoints`, a third independent cursor reads only checkpoint
 bodies. The checkpoint decode pass still runs beside the main pass, starts a

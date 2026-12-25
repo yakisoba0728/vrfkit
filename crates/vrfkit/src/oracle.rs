@@ -129,7 +129,7 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
         Ok(())
     })?;
 
-    pass.finish();
+    pass.reader.finish();
     let stats = pass.reader.stats();
     let elapsed = start.elapsed();
 
@@ -241,11 +241,11 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
             stats.diagnostics.len()
         );
     } else {
+        let shown = stats.diagnostics.len();
+        let dropped = stats.diagnostics_dropped;
+        let total = diagnostic_total(shown, dropped);
         println!(
-            "=== Diagnostic Events ({} total, {} shown, {} dropped at the cap) ===",
-            stats.diagnostics.len() + stats.diagnostics_dropped as usize,
-            stats.diagnostics.len(),
-            stats.diagnostics_dropped
+            "=== Diagnostic Events ({total} total, {shown} shown, {dropped} dropped at the cap) ==="
         );
     }
 
@@ -316,6 +316,12 @@ fn verdict_line(verdict: Verdict) -> &'static str {
         Verdict::ValidationFailed => "FAIL - ReplayData validation found loss (exit 1)",
         Verdict::NoContentBlocks => "CANNOT VALIDATE - no content blocks found (exit 2)",
     }
+}
+
+// Only the retained prefix has to fit in memory. Keep the full counter
+// even on 32-bit hosts and allow for the carry from adding the prefix.
+fn diagnostic_total(shown: usize, dropped: u64) -> u128 {
+    shown as u128 + u128::from(dropped)
 }
 
 /// Print a breakdown of where skipped bits come from, zeros included, so a
@@ -417,6 +423,12 @@ mod tests {
         skip_reason_row, verdict_from_stats,
     };
     use vrf_net::stats::{NetStats, SkipReason};
+
+    #[test]
+    fn capped_diagnostics_keep_the_full_count() {
+        assert_eq!(super::diagnostic_total(1, u64::from(u32::MAX)), 1 << 32);
+        assert_eq!(super::diagnostic_total(1, u64::MAX), 1 << 64);
+    }
 
     /// Each known reason has its own breakdown row; the `Unclassified` row
     /// (the last) is reserved for reasons this match does not know.

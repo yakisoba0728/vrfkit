@@ -9,16 +9,18 @@
 //! unresolvable is `?`, never a guess.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 
 use crate::cityhash::{INDEX_MASK, hash_package_name};
 use crate::container::Container;
+use crate::names::with_number;
 use crate::reader::{Result, fail};
 use crate::script::{
     KIND_EXPORT, KIND_NULL, KIND_PACKAGE_IMPORT, KIND_SCRIPT_IMPORT, ScriptObjects, index_kind,
-    is_null,
+    is_null, object_path,
 };
 use crate::toc::CHUNK_EXPORT_BUNDLE_DATA;
-use crate::zen::{ExportEntry, PackageHeader, declared_header_size, parse_package_header};
+use crate::zen::{ExportEntry, PackageHeader, parse_package_header};
 
 pub const GEN_VARIABLE_SUFFIX: &str = "_GEN_VARIABLE";
 pub const CDO_PREFIX: &str = "Default__";
@@ -78,6 +80,13 @@ pub struct PackageScan {
     pub classes: Vec<(u64, ClassExport)>,
 }
 
+fn local_export(pkg: &PackageHeader, index: u64) -> Option<&ExportEntry> {
+    if index_kind(index) != KIND_EXPORT {
+        return None;
+    }
+    pkg.exports.get(usize::try_from(index).ok()?)
+}
+
 pub fn class_ref(pkg: &PackageHeader, package_id: u64, index: u64) -> ClassRef {
     match index_kind(index) {
         KIND_NULL => ClassRef::Null,
@@ -98,7 +107,7 @@ pub fn class_ref(pkg: &PackageHeader, package_id: u64, index: u64) -> ClassRef {
             };
             ClassRef::Package(hash_package_name(name), name.clone(), hash)
         }
-        KIND_EXPORT => match pkg.exports.get(index as usize) {
+        KIND_EXPORT => match local_export(pkg, index) {
             Some(e) => ClassRef::Local(package_id, e.public_export_hash, pkg.export_name(e)),
             None => ClassRef::Bad(format!(
                 "local export {index} outside {} exports",
@@ -118,11 +127,9 @@ fn is_class_object(script: &ScriptObjects, export: &ExportEntry) -> bool {
     if index_kind(export.class_index) != KIND_SCRIPT_IMPORT || is_null(export.super_index) {
         return false;
     }
-    script.path_of(export.class_index).is_some_and(|p| {
-        p.rsplit(['.', ':'])
-            .next()
-            .is_some_and(|leaf| leaf.ends_with("Class"))
-    })
+    script
+        .path_of(export.class_index)
+        .is_some_and(|path| path.ends_with("Class"))
 }
 
 pub fn scan_header(
@@ -132,74 +139,59 @@ pub fn scan_header(
 ) -> (Vec<Candidate>, Vec<(u64, ClassExport)>) {
     let mut candidates = Vec::new();
     let mut classes = Vec::new();
-    for export in &pkg.exports {
-        let base = export
-            .object_name
-            .base(&pkg.names)
-            .unwrap_or("?")
-            .to_owned();
-        let rendered = pkg.export_name(export);
-        let outer = if index_kind(export.outer_index) == KIND_EXPORT {
-            pkg.exports.get(export.outer_index as usize)
-        } else {
-            None
-        };
-        let outer_name = outer.map_or_else(String::new, |o| pkg.export_name(o));
-
-        if is_class_object(script, export) && export.public_export_hash != 0 {
-            let path = match outer {
-                None => format!("{}.{rendered}", pkg.name),
-                Some(_) => format!("{}.{outer_name}:{rendered}", pkg.name),
-            };
-            classes.push((
-                export.public_export_hash,
-                ClassExport {
-                    path,
-                    super_ref: class_ref(pkg, package_id, export.super_index),
-                },
-            ));
+    for (index, export) in pkg.exports.iter().enumerate() {
+        if export.public_export_hash != 0 && is_class_object(script, export) {
+            // A broken outer chain cannot define a locally resolvable class.
+            let path = object_path(Some(&pkg.name), index as u64, |at| {
+                let object = local_export(pkg, at)?;
+                Some((object.outer_index, pkg.export_name(object)))
+            });
+            if let Some(path) = path {
+                classes.push((
+                    export.public_export_hash,
+                    ClassExport {
+                        path,
+                        super_ref: class_ref(pkg, package_id, export.super_index),
+                    },
+                ));
+            }
         }
 
-        if let Some(stem) = base.strip_suffix(GEN_VARIABLE_SUFFIX) {
-            let numbered = export.object_name.number != 0;
-            let instance = if numbered {
-                format!("{stem}_{}", export.object_name.number - 1)
-            } else {
-                stem.to_owned()
-            };
-            candidates.push(Candidate {
-                kind: "gen_variable",
-                instance,
-                export: rendered,
-                outer: outer_name,
-                class: class_ref(pkg, package_id, export.class_index),
-                numbered,
-            });
+        // Most exports contribute neither a class nor a component. Borrow
+        // their base names and render only the rows that leave this scan.
+        let base = export.object_name.base(&pkg.names).unwrap_or("?");
+        let stem = base.strip_suffix(GEN_VARIABLE_SUFFIX);
+        let outer = local_export(pkg, export.outer_index);
+        if stem.is_none()
+            && !outer.is_some_and(|o| {
+                o.object_name
+                    .base(&pkg.names)
+                    .is_ok_and(|name| name.starts_with(CDO_PREFIX))
+            })
+        {
             continue;
         }
-        let is_cdo_child = outer.is_some_and(|o| {
-            o.object_name
-                .base(&pkg.names)
-                .unwrap_or("")
-                .starts_with(CDO_PREFIX)
+        let rendered = pkg.export_name(export);
+        let number = export.object_name.number;
+        let (kind, instance, numbered) = match stem {
+            Some(stem) => ("gen_variable", with_number(stem, number), number != 0),
+            None => ("cdo_subobject", rendered.clone(), false),
+        };
+        candidates.push(Candidate {
+            kind,
+            instance,
+            export: rendered,
+            outer: outer.map_or_else(String::new, |o| pkg.export_name(o)),
+            class: class_ref(pkg, package_id, export.class_index),
+            numbered,
         });
-        if is_cdo_child {
-            candidates.push(Candidate {
-                kind: "cdo_subobject",
-                instance: rendered.clone(),
-                export: rendered,
-                outer: outer_name,
-                class: class_ref(pkg, package_id, export.class_index),
-                numbered: false,
-            });
-        }
     }
     (candidates, classes)
 }
 
 pub fn scan_package(
     container: &Container,
-    ucas: &mut std::fs::File,
+    ucas: &mut (impl Read + Seek),
     job: &Job,
     script: &ScriptObjects,
 ) -> Result<PackageScan> {
@@ -213,20 +205,7 @@ pub fn scan_package(
             job.entry, id.chunk_type
         ));
     }
-    let chunk = toc.chunks[job.entry];
-    let block_size = u64::from(toc.block_size);
-    let first_block = block_size - chunk.offset % block_size;
-    let mut data = container.read_chunk(ucas, job.entry, first_block)?;
-    let header_size = u64::from(declared_header_size(&data)?);
-    if header_size > data.len() as u64 {
-        if header_size > chunk.length {
-            return fail(format!(
-                "header size {header_size} exceeds the {}-byte chunk",
-                chunk.length
-            ));
-        }
-        data = container.read_chunk(ucas, job.entry, header_size)?;
-    }
+    let data = container.read_package_header(ucas, job.entry)?;
     let pkg = parse_package_header(&data)?;
     let package_id_matches = hash_package_name(&pkg.name) == id.id;
     let file_stem_matches = job.file.as_ref().map(|f| {
@@ -328,15 +307,15 @@ pub fn resolve(class: &ClassRef, script: &ScriptObjects, classes: &ClassTable) -
 /// Walk a Blueprint class's super chain to the first native class. `?` when a
 /// link cannot be followed; the walk is bounded so a cycle ends as `?` too.
 fn native_ancestor(start: &ClassRef, script: &ScriptObjects, classes: &ClassTable) -> String {
-    let mut at = start.clone();
+    let mut at = start;
     for _ in 0..64 {
         match at {
             ClassRef::Script(index) => {
-                return script.path_of(index).unwrap_or_else(|| "?".to_owned());
+                return script.path_of(*index).unwrap_or_else(|| "?".to_owned());
             }
             ClassRef::Package(id, _, hash) | ClassRef::Local(id, hash, _) => {
-                match classes.get(&(id, hash)) {
-                    Some(found) => at = found.super_ref.clone(),
+                match classes.get(&(*id, *hash)) {
+                    Some(found) => at = &found.super_ref,
                     None => return "?".to_owned(),
                 }
             }
@@ -348,9 +327,14 @@ fn native_ancestor(start: &ClassRef, script: &ScriptObjects, classes: &ClassTabl
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
     use super::*;
     use crate::script::parse_script_objects;
     use crate::script::tests::{script_from_paths, script_index};
+    use crate::toc::parse_toc;
+    use crate::toc::tests::{build_toc, one_chunk_toc};
     use crate::zen::tests::{PackageSpec, build_package};
 
     fn script() -> ScriptObjects {
@@ -664,5 +648,105 @@ mod tests {
             r.native_class,
             "/Script/ShooterGame.EquippableStateMachineComponent"
         );
+    }
+
+    #[test]
+    fn a_class_path_includes_numbered_and_nonpublic_outers() {
+        let class = script_index("/Script/Engine.BlueprintGeneratedClass");
+        let parent = script_index("/Script/ShooterGame.AresCharacter");
+        let got = classes_of(&PackageSpec {
+            names: vec!["/Game/P", "A", "B", "C"],
+            exports: vec![
+                (1, 0, u64::MAX, u64::MAX, u64::MAX, 0),
+                (2, 3, 0, u64::MAX, u64::MAX, 0),
+                (3, 0, 1, class, parent, 0x1111),
+            ],
+            ..PackageSpec::default()
+        });
+        assert_eq!(got, [(0x1111, "/Game/P.A:B_2.C".to_owned())]);
+    }
+
+    #[test]
+    fn invalid_outer_chains_leave_the_class_unresolved() {
+        let script = script();
+        let class = script_index("/Script/Engine.BlueprintGeneratedClass");
+        let parent = script_index("/Script/ShooterGame.AresCharacter");
+        // Out of bounds, self-cycle, two-node cycle, foreign object.
+        for outer in [5, 0, 1, parent] {
+            let bytes = build_package(&PackageSpec {
+                names: vec!["/Game/P", "A", "B"],
+                exports: vec![
+                    (1, 0, outer, class, parent, 0x1111),
+                    (2, 0, 0, u64::MAX, u64::MAX, 0),
+                ],
+                ..PackageSpec::default()
+            });
+            let pkg = parse_package_header(&bytes).unwrap();
+            let table: ClassTable = scan_header(&pkg, 7, &script)
+                .1
+                .into_iter()
+                .map(|(hash, class)| ((7, hash), class))
+                .collect();
+            let r = resolve(&class_ref(&pkg, 7, 0), &script, &table);
+            assert_eq!(
+                (r.class.as_str(), r.class_kind),
+                ("?", "export_unresolved"),
+                "{outer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_size_prefix_can_cross_a_block_boundary() {
+        // The blocks below are consecutive. Reject a second read of any
+        // block, including the one that supplied the summary.
+        struct Once(Cursor<Vec<u8>>);
+        impl Read for Once {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Once {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                assert_eq!(pos, std::io::SeekFrom::Start(self.0.position()));
+                self.0.seek(pos)
+            }
+        }
+
+        let pkg = character();
+        let script = script();
+        let id = hash_package_name("/Game/Characters/BP_Agent");
+        let job = Job {
+            container: 0,
+            entry: 0,
+            file: None,
+        };
+        // Each split of the first eight bytes, and two ordinary placements.
+        for offset in [0, 56, 57, 58, 59, 60, 61, 62, 63] {
+            let n = (offset + pkg.len()).div_ceil(64);
+            let mut bytes = vec![0xaa; n * 64];
+            bytes[offset..offset + pkg.len()].copy_from_slice(&pkg);
+            // A body block is declared but absent. Reading past the header
+            // would fail on that block.
+            let blocks: Vec<_> = (0..=n).map(|i| (i as u64 * 64, 64, 64, 0)).collect();
+            let mut spec = one_chunk_toc(
+                CHUNK_EXPORT_BUNDLE_DATA,
+                (offset as u64, pkg.len() as u64 + 64),
+                64,
+                vec![],
+                &blocks,
+            );
+            spec.chunks[0].0.id = id;
+            let container = Container {
+                name: "test".to_owned(),
+                ucas_path: PathBuf::new(),
+                toc: parse_toc(&build_toc(&spec)).unwrap(),
+            };
+            let got = scan_package(&container, &mut Once(Cursor::new(bytes)), &job, &script)
+                .unwrap_or_else(|e| panic!("offset {offset}: {e}"));
+            assert!(got.package_id_matches);
+            assert_eq!(got.candidates.len(), 3);
+            assert_eq!(got.classes.len(), 1);
+        }
     }
 }

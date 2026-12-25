@@ -8,18 +8,18 @@ use std::sync::Arc;
 use smallvec::{SmallVec, smallvec};
 use vrf_bitio::BitReader;
 use vrf_decode::{
-    ArrayFieldSchema, DecodeErrorKind, EffectArrayKind, EffectBlobError, FieldType,
-    LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
-    LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
-    apply_overlay_resolved, decode_effect_blob_json,
+    ArrayDecodeStats, ArrayFieldSchema, DecodeErrorKind, DecodedValue, EffectArrayKind,
+    EffectBlobError, FieldType, FlattenedField, LIFE_CHANGE_BY_SECTION_SCHEMA,
+    LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310, LIFE_CHANGE_SECTION_SCHEMA,
+    LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310, apply_overlay_resolved, decode_effect_blob_json,
+    validate_effect_blob_reader,
 };
-use vrf_schema::{FxHashSet, NetGuidCache};
+use vrf_schema::NetGuidCache;
 
 use vrf_export::FieldValue;
 
-use super::{ChannelState, ExportSink, FieldValues, MeasuredArrayRoute};
-
-type DecodedLeafColumns = (Option<i64>, Option<f64>, Option<bool>, Option<String>);
+use super::field_names::ParamInfo;
+use super::{ChannelState, ExportSink, ExportStats, FieldValues, MeasuredArrayRoute};
 
 /// Replay-local memo of successful small effect arrays. The wire bytes repeat
 /// for float and object parameters. Vectors are almost always distinct. A
@@ -32,13 +32,28 @@ pub(super) struct EffectMemo(vrf_schema::FxHashMap<Box<[u8]>, CachedEffect>);
 struct CachedEffect {
     kind: EffectArrayKind,
     bits: u32,
-    json: String,
+    // A validation hit has no display text. An export hit can serve both.
+    json: Option<String>,
 }
 
 impl EffectMemo {
     const MAX_ENTRIES: usize = 256;
     const MAX_PAYLOAD_BYTES: usize = 80;
     const MAX_JSON_BYTES: usize = 192;
+
+    fn lookup(&self, kind: EffectArrayKind, raw: &[u8], bits: u32) -> Option<&CachedEffect> {
+        // A byte comparison alone would treat padding as payload.
+        self.0
+            .get(raw)
+            .filter(|hit| hit.kind == kind && hit.bits == bits)
+    }
+
+    fn remember(&mut self, raw: &[u8], value: CachedEffect) {
+        if self.0.len() >= Self::MAX_ENTRIES {
+            self.0.clear();
+        }
+        self.0.insert(raw.into(), value);
+    }
 
     fn decode(
         &mut self,
@@ -49,27 +64,51 @@ impl EffectMemo {
         if kind == EffectArrayKind::Vector || raw.len() > Self::MAX_PAYLOAD_BYTES {
             return decode_effect_blob_json(kind, raw, bits);
         }
-        if let Some(hit) = self.0.get(raw) {
-            // A byte comparison alone would treat padding as payload.
-            if hit.kind == kind && hit.bits == bits {
-                return Ok(hit.json.clone());
-            }
+        if let Some(json) = self
+            .lookup(kind, raw, bits)
+            .and_then(|hit| hit.json.as_ref())
+        {
+            return Ok(json.clone());
         }
         let json = decode_effect_blob_json(kind, raw, bits)?;
         if json.len() <= Self::MAX_JSON_BYTES {
-            if self.0.len() >= Self::MAX_ENTRIES {
-                self.0.clear();
-            }
-            self.0.insert(
-                raw.into(),
+            self.remember(
+                raw,
                 CachedEffect {
                     kind,
                     bits,
-                    json: json.clone(),
+                    json: Some(json.clone()),
                 },
             );
         }
         Ok(json)
+    }
+
+    fn validate(
+        &mut self,
+        kind: EffectArrayKind,
+        reader: BitReader<'_>,
+    ) -> Result<(), EffectBlobError> {
+        let remaining = reader.bits_remaining();
+        if kind == EffectArrayKind::Vector || remaining > (Self::MAX_PAYLOAD_BYTES * 8) as u64 {
+            return validate_effect_blob_reader(kind, reader);
+        }
+        let bits = remaining as u32;
+        let mut key = [0; Self::MAX_PAYLOAD_BYTES];
+        let raw = &mut key[..(bits as usize).div_ceil(8)];
+        reader.clone().copy_bits_to(raw, remaining)?;
+        if self.lookup(kind, raw, bits).is_none() {
+            validate_effect_blob_reader(kind, reader)?;
+            self.remember(
+                raw,
+                CachedEffect {
+                    kind,
+                    bits,
+                    json: None,
+                },
+            );
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +177,15 @@ pub(super) struct ParamRoute {
 }
 
 impl ParamRoute {
+    /// Array routes need a copied window for their child decoders, even
+    /// when the caller retains only counters. Effects only fill the parent.
+    fn has_children(self) -> bool {
+        self.life_change.is_some()
+            || self.targeting
+            || self.projectile_path
+            || self.spotted_characters
+    }
+
     /// Whether the map-click identity matched, for the memo's tests.
     #[cfg(test)]
     pub(super) fn targeting_for_test(self) -> bool {
@@ -173,12 +221,60 @@ impl ParamRoute {
     }
 }
 
+impl ExportStats {
+    /// Effect arrays use the overlay's error channel, including when the
+    /// original field had no type. Validation and export count them alike.
+    fn record_effect<T>(
+        &mut self,
+        result: Result<T, EffectBlobError>,
+        group: &str,
+        field: &str,
+        bits: u32,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.effect_blobs_decoded += 1;
+                Some(value)
+            }
+            Err(err) => {
+                self.overlay.decoded_err += 1;
+                self.overlay.error_report.record(
+                    group,
+                    field,
+                    FieldType::Raw,
+                    bits,
+                    effect_error_kind(&err),
+                );
+                None
+            }
+        }
+    }
+}
+
 impl ExportSink<'_> {
-    /// Walk an RPC payload as a RepLayout parameter stream, naming each
-    /// parameter from the group [`Self::compute_rpc_param_group_path`] finds, or
-    /// `{func}._h{N}` without one.
+    /// Test adapter for [`Self::try_parse_rpc_params_retaining`]. Accept a
+    /// borrowed function name and report whether the walk produced a
+    /// parameter without requiring the test to handle the raw fallback.
+    #[cfg(test)]
+    pub(super) fn try_parse_rpc_params(
+        &mut self,
+        rpc_handle: u32,
+        reader: BitReader<'_>,
+        function_name: Option<&str>,
+    ) -> bool {
+        self.try_parse_rpc_params_retaining(
+            rpc_handle,
+            reader,
+            function_name.map(Arc::from).as_ref(),
+        )
+        .is_ok()
+    }
+
+    /// Walk an RPC as a RepLayout parameter stream. Name parameters from the
+    /// group [`Self::compute_rpc_param_group_path`] finds, using `{func}._h{N}`
+    /// for parameters without a declared name.
     ///
-    /// The `FunctionParameters` grammar:
+    /// The `FunctionParameters` grammar allows one trailing alignment bit.
     /// ```text
     ///   propertyChecksum : 1 bit (ignored)
     ///   loop:
@@ -188,32 +284,18 @@ impl ExportSink<'_> {
     ///     payloadBits    : IntPacked
     ///     fieldPayload   : sub-reader of payloadBits bits
     /// ```
-    /// plus one trailing alignment bit, consumed when exactly one remains
-    /// (`FunctionParameters && BitsRemaining == 1 -> SkipBits(1)`).
     ///
-    /// `false` only when no parameter row was emitted (the caller then emits the
-    /// raw row). A walk that breaks on a malformed read keeps its rows and bumps
-    /// `truncated_rpcs`; after such a break, or a suffix past the terminator, the
-    /// whole payload is added as one more row.
-    #[cfg(test)]
-    pub(super) fn try_parse_rpc_params(
-        &mut self,
-        rpc_handle: u32,
-        reader: BitReader<'_>,
-        function_name: Option<&str>,
-    ) -> bool {
-        self.try_parse_rpc_params_retaining(rpc_handle, reader, function_name)
-            .is_ok()
-    }
-
-    /// [`Self::try_parse_rpc_params`], handing the untouched reader back when
-    /// no parameter row was emitted so the caller can keep the whole payload
-    /// without cloning the reader up front.
+    /// An unreadable header or payload length overrun increments `truncated_rpcs`.
+    /// With no complete parameter, return the untouched reader for the raw
+    /// fallback. Otherwise keep the parameters and return `Ok`. More than one
+    /// bit after a terminator adds the full suffix to `rpc_suffix_bits_dropped`.
+    /// In row capture mode, both this suffix and a truncated walk cause the
+    /// reader to preserve the entire RPC alongside any complete parameters.
     pub(super) fn try_parse_rpc_params_retaining<'r>(
         &mut self,
         rpc_handle: u32,
         reader: BitReader<'r>,
-        function_name: Option<&str>,
+        function_name: Option<&Arc<str>>,
     ) -> Result<(), BitReader<'r>> {
         let Some(func_name) = function_name else {
             return Err(reader);
@@ -297,28 +379,42 @@ impl ExportSink<'_> {
                 .flatten();
             let param_name: Option<&str> = param_export.map(|f| f.name.as_str());
             let param_checksum: Option<u32> = param_export.map(|f| f.compatible_checksum);
-            let (full_field_name, route, resolution) = match param_name {
-                Some(pn) => {
-                    let plan = entry.param(names, param_handle, func_name, pn, param_checksum);
-                    (plan.qualified, plan.route, plan.overlay)
-                }
-                None => {
-                    let plan = entry.param_unnamed(names, param_handle, func_name, grouped);
-                    (plan.qualified, plan.route, plan.overlay)
-                }
-            };
+            let ParamInfo {
+                qualified: full_field_name,
+                route,
+                overlay: resolution,
+            } = entry.param(
+                names,
+                param_handle,
+                func_name,
+                param_name,
+                param_checksum,
+                grouped,
+            );
 
-            // A parameter with an additive route still needs its copied
-            // payload, even on a stats-only walk.
+            // No child rows need these bits. A typed overlay takes priority
+            // over the effect pass, so keep that case on the full path.
             let overlay_group = param_group_path_ref.unwrap_or(&self.current_group_path);
-            if !self.retain_fields_and_movement && route == ParamRoute::default() {
+            if !self.retain_rows
+                && !route.has_children()
+                && (route.effect.is_none() || !resolution.is_typed())
+            {
                 self.stats.check_plain_field(
                     resolution,
                     overlay_group,
                     param_name,
-                    sub,
+                    sub.clone(),
                     payload_bits,
                 );
+                // copy_raw_bits supplies no payload for a zero-bit field.
+                if let Some(kind) = route.effect.filter(|_| payload_bits != 0) {
+                    self.stats.record_effect(
+                        self.channel_state.effects.validate(kind, sub),
+                        overlay_group,
+                        &full_field_name,
+                        payload_bits,
+                    );
+                }
                 emitted_any = true;
                 continue;
             }
@@ -345,25 +441,12 @@ impl ExportSink<'_> {
             {
                 if let (Some(kind), Some(raw)) = (route.effect, raw_bits.as_deref()) {
                     // `payload_bits`, not `raw.len() * 8`: the padding is not data.
-                    match self.channel_state.effects.decode(kind, raw, payload_bits) {
-                        Ok(json) => {
-                            value_str = Some(json);
-                            self.stats.effect_blobs_decoded += 1;
-                        }
-                        Err(err) => {
-                            // Reaches "Decode errors": `stats.overlay` is the only
-                            // channel that survives the packet, so "Rows offered"
-                            // over-reports by the failure count (0 measured).
-                            self.stats.overlay.decoded_err += 1;
-                            self.stats.overlay.error_report.record(
-                                overlay_group,
-                                &full_field_name,
-                                FieldType::Raw,
-                                payload_bits,
-                                effect_error_kind(&err),
-                            );
-                        }
-                    }
+                    value_str = self.stats.record_effect(
+                        self.channel_state.effects.decode(kind, raw, payload_bits),
+                        overlay_group,
+                        &full_field_name,
+                        payload_bits,
+                    );
                 }
             }
 
@@ -480,7 +563,7 @@ impl ExportSink<'_> {
                 }
             }
 
-            self.push_field(FieldValues {
+            self.push_field(|_| FieldValues {
                 handle: rpc_handle,
                 field_name: Some(full_field_name),
                 compatible_checksum: param_checksum,
@@ -504,10 +587,9 @@ impl ExportSink<'_> {
         // explain, and they suppress the caller's raw fallback, so add the
         // whole payload as one more row; the typed rows stay.
         if truncated || unexplained_suffix {
-            let field_name = self.channel_state.names.intern(func_name);
-            self.push_field(FieldValues {
+            self.push_field(|_| FieldValues {
                 handle: rpc_handle,
-                field_name: Some(field_name),
+                field_name: Some(Arc::clone(func_name)),
                 bit_count: whole_bit_count,
                 raw_bits: copy_raw_bits(whole_reader, whole_bit_count),
                 ..FieldValues::default()
@@ -530,27 +612,28 @@ impl ExportSink<'_> {
         raw: &[u8],
         bit_count: u32,
     ) {
-        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
-        let flattened = decoder.decode(raw, bit_count, Some(schema), &[], &mut self.stats.array);
-        for field in flattened {
-            let columns = match life_change_member_type(&field.path) {
-                Some(ft) => super::blobs::decode_leaf_with_stats(
-                    ft,
-                    &field.raw_bits,
-                    field.bit_count,
-                    &mut self.stats.array_leaf_decode_errors,
-                ),
-                None => (None, None, None, None),
+        self.with_array_decoders(|sink, arrays| {
+            let mut walk = ArrayDecodeStats::default();
+            let flattened =
+                arrays
+                    .outer
+                    .decode_unique(raw, bit_count, Some(schema), &[], &mut walk);
+            let Some(flattened) = sink.stats.accept_array(&walk, flattened) else {
+                return;
             };
-            self.push_child(
-                rpc_handle,
-                &[prefix, &field.path],
-                field.bit_count,
-                &field.raw_bits,
-                columns,
-            );
-        }
-        self.channel_state.recycle_fields(decoder);
+            for field in flattened {
+                let value = match life_change_member_type(&field.path) {
+                    Some(ft) => super::blobs::decode_leaf_with_stats(
+                        ft,
+                        field,
+                        &mut sink.stats.array_leaf_decode_errors,
+                        sink.retain_rows,
+                    ),
+                    None => FieldValue::None,
+                };
+                sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
+            }
+        })
     }
 
     /// Emit an RPC struct array's leaves when every element holds exactly
@@ -565,80 +648,32 @@ impl ExportSink<'_> {
         rpc_handle: u32,
         (raw, bit_count): (&[u8], u32),
         declared: &[Option<&str>],
-        members: &[(u32, &[u32], &str, FieldType)],
+        members: &[ExactMember<'_>],
     ) -> u64 {
-        let mut isolated = vrf_decode::ArrayDecodeStats::default();
-        let mut decoder = std::mem::take(&mut self.channel_state.array_fields);
-        let flattened = decoder.decode_exact(raw, bit_count, declared, &mut isolated);
-        self.stats.array.merge_from(&isolated);
-        if !isolated.is_clean() {
-            return 0;
-        }
-        let len = flattened.len() as u64;
-        let complete = isolated.fields_emitted == len
-            && isolated
-                .elements_decoded
-                .saturating_mul(members.len() as u64)
-                == len;
-        let prior_errors = self.stats.array_leaf_decode_errors;
-        let mut paths: FxHashSet<&str> = FxHashSet::default();
-        let mut failed = !complete;
-        let mut decoded: SmallVec<[DecodedLeafColumns; 8]> = SmallVec::new();
-        if !failed {
-            decoded.reserve(flattened.len());
-            for field in flattened {
-                let Some(&(.., kind)) = members.iter().find(|&&(handle, widths, suffix, _)| {
-                    field.handle == handle
-                        && widths.contains(&field.bit_count)
-                        && field.path.ends_with(suffix)
-                }) else {
-                    failed = true;
-                    break;
-                };
-                let finite = kind != FieldType::VectorDouble
-                    || field.raw_bits.chunks_exact(8).all(|chunk| {
-                        f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")).is_finite()
-                    });
-                if !finite || !paths.insert(field.path.as_str()) {
-                    failed = true;
-                    break;
+        self.with_array_decoders(|sink, arrays| {
+            let mut isolated = ArrayDecodeStats::default();
+            let flattened =
+                arrays
+                    .outer
+                    .decode_unique(raw, bit_count, None, declared, &mut isolated);
+            let Some(flattened) = sink.stats.accept_array(&isolated, flattened) else {
+                return 0;
+            };
+            let Some(values) = exact_array_values(flattened, &isolated, members, sink.retain_rows)
+            else {
+                let errors = &mut sink.stats.array_leaf_decode_errors;
+                *errors = errors.saturating_add(1);
+                return 0;
+            };
+            if sink.retain_rows {
+                for (field, value) in flattened.iter().zip(values) {
+                    sink.push_child(rpc_handle, &[prefix, &field.path], field, value);
                 }
-                let columns = super::blobs::decode_leaf_with_stats(
-                    kind,
-                    &field.raw_bits,
-                    field.bit_count,
-                    &mut self.stats.array_leaf_decode_errors,
-                );
-                let typed = match kind {
-                    FieldType::Float => columns.1.is_some_and(f64::is_finite),
-                    FieldType::ObjectNetGuid => columns.0.is_some(),
-                    _ => columns.3.is_some(),
-                };
-                if !typed {
-                    failed = true;
-                    break;
-                }
-                decoded.push(columns);
+            } else {
+                sink.stats.fields_emitted += isolated.fields_emitted;
             }
-        }
-        if failed {
-            if self.stats.array_leaf_decode_errors == prior_errors {
-                self.stats.array_leaf_decode_errors += 1;
-            }
-            return 0;
-        }
-        let pushed = flattened.len() as u64;
-        for (field, columns) in flattened.iter().zip(decoded) {
-            self.push_child(
-                rpc_handle,
-                &[prefix, &field.path],
-                field.bit_count,
-                &field.raw_bits,
-                columns,
-            );
-        }
-        self.channel_state.recycle_fields(decoder);
-        pushed
+            isolated.fields_emitted
+        })
     }
 
     /// [`Self::compute_rpc_param_group_path`], memoised on the block group's
@@ -647,7 +682,7 @@ impl ExportSink<'_> {
     fn find_rpc_param_group_path(
         &mut self,
         rpc_handle: u32,
-        function_name: &str,
+        function_name: &Arc<str>,
     ) -> Option<Arc<str>> {
         let Self {
             cache,
@@ -658,7 +693,13 @@ impl ExportSink<'_> {
         let cache: &NetGuidCache = cache;
         let entry = channel_state.field_names.group(cache, current_group_path);
         entry.param_group(rpc_handle, function_name, || {
-            Self::compute_rpc_param_group_path(cache, current_group_path, function_name)
+            Self::compute_rpc_param_group_path(
+                cache,
+                current_group_path,
+                function_name,
+                &mut channel_state.path_scratch,
+                &mut channel_state.names,
+            )
         })
     }
 
@@ -674,27 +715,74 @@ impl ExportSink<'_> {
         cache: &NetGuidCache,
         current_group_path: &str,
         function_name: &str,
+        scratch: &mut String,
+        names: &mut super::intern::NameInterner,
     ) -> Option<Arc<str>> {
         if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
-            let candidate = format!("{base}:{function_name}");
+            let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
             if cache.get_group_by_path(&candidate).is_some() {
-                return Some(Arc::from(candidate));
+                return Some(names.intern(&candidate));
             }
         }
 
-        let suffix = format!(":{function_name}");
-        let mut found: Option<&str> = None;
-        for group in cache.groups() {
-            if group.path.ends_with(&suffix) {
-                if found.is_some() {
-                    // Ambiguous: multiple groups match this function name.
-                    return None;
-                }
-                found = Some(&group.path);
-            }
-        }
-        found.map(Arc::from)
+        // Most groups have no colon here. Test that byte before comparing
+        // the whole function name, even when the name itself contains ':'.
+        let width = function_name.len() + 1;
+        let mut matches = cache.groups().iter().filter(|group| {
+            let path = group.path.as_bytes();
+            path.len() >= width
+                && path[path.len() - width] == b':'
+                && path.ends_with(function_name.as_bytes())
+        });
+        let only = matches.next()?;
+        matches.next().is_none().then(|| names.intern(&only.path))
     }
+}
+
+/// Handle, admitted bit widths, path suffix and type for one RPC array member.
+type ExactMember<'a> = (u32, &'a [u32], &'a str, FieldType);
+
+/// Validate the entire array before emitting any children. A stats-only
+/// walk needs the same decisions but can discard all values as it goes.
+fn exact_array_values(
+    fields: &[FlattenedField],
+    walk: &ArrayDecodeStats,
+    members: &[ExactMember<'_>],
+    retain: bool,
+) -> Option<SmallVec<[FieldValue; 8]>> {
+    let len = fields.len() as u64;
+    if walk.fields_emitted != len
+        || walk.elements_decoded.saturating_mul(members.len() as u64) != len
+    {
+        return None;
+    }
+    let mut values = SmallVec::new();
+    if retain {
+        values.reserve(fields.len());
+    }
+    // The walker already checked uniqueness at the element and handle
+    // boundaries. Each admitted handle has a distinct, fixed suffix.
+    for field in fields {
+        let &(.., kind) = members.iter().find(|&&(handle, widths, suffix, _)| {
+            field.handle == handle
+                && widths.contains(&field.bit_count)
+                && field.path.ends_with(suffix)
+        })?;
+        let value = if kind == FieldType::VectorDouble {
+            super::blobs::finite_vector(field, retain)?
+        } else {
+            let decoded = vrf_decode::decode_field(kind, &field.raw_bits, field.bit_count).ok()?;
+            match (kind, decoded) {
+                (FieldType::Float, DecodedValue::F64(v)) if v.is_finite() => FieldValue::F64(v),
+                (FieldType::ObjectNetGuid, DecodedValue::I64(v)) => FieldValue::I64(v),
+                _ => return None,
+            }
+        };
+        if retain {
+            values.push(value);
+        }
+    }
+    Some(values)
 }
 
 /// Copy `bit_count` bits out of `reader` into a fresh byte buffer. `None` for a
@@ -817,6 +905,100 @@ mod tests {
         LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     };
 
+    #[test]
+    fn rpc_parameter_groups_prefer_the_class_then_a_unique_suffix() {
+        use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+
+        let mut cache = NetGuidCache::new();
+        let block: Arc<str> = Arc::from("PC_ClassNetCache");
+        let mut memo = crate::sink::FieldNameMemo::default();
+        let mut names = Default::default();
+        for (index, (path, expected)) in [
+            ("Fire", None),
+            ("Other:MyFire", None),
+            ("Base:Fire", Some("Base:Fire")),
+            ("Rival:Fire", None),
+            ("PC:Fire", Some("PC:Fire")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache
+                .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
+                .unwrap();
+            let entry = memo.group(&cache, &block);
+            let found = entry.param_group(1, &Arc::from("Fire"), || {
+                super::ExportSink::compute_rpc_param_group_path(
+                    &cache,
+                    &block,
+                    "Fire",
+                    &mut String::new(),
+                    &mut names,
+                )
+            });
+            assert_eq!(found.as_deref(), expected);
+            let hit = entry.param_group(1, &Arc::from("Fire"), || panic!("expected a memo hit"));
+            assert_eq!(hit, found);
+        }
+    }
+
+    #[test]
+    fn rpc_group_suffix_can_include_colons_and_unicode() {
+        use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+
+        let mut cache = NetGuidCache::new();
+        for (index, (path, expected)) in [
+            // The prospective separator falls inside a UTF-8 code point.
+            ("X\u{e9}F\u{f6}:Bar", None),
+            ("Base:F\u{f6}:Bar", Some("Base:F\u{f6}:Bar")),
+            ("Rival:F\u{f6}:Bar", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache
+                .add_export_group(NetFieldExportGroup::new(path.into(), index as u32, 1))
+                .unwrap();
+            let found = super::ExportSink::compute_rpc_param_group_path(
+                &cache,
+                "PC_ClassNetCache",
+                "F\u{f6}:Bar",
+                &mut String::new(),
+                &mut Default::default(),
+            );
+            assert_eq!(found.as_deref(), expected);
+        }
+    }
+
+    /// A direct alias keeps its spelling even with an ambiguous suffix.
+    #[test]
+    fn rpc_group_alias_keeps_the_queried_path() {
+        use vrf_schema::{NetFieldExportGroup, NetGuidCache};
+        let core = "/Game/Characters/_Core/Example\u{e9}_C";
+        let class = format!("{core}_ClassNetCache");
+        for length in 255..=257 {
+            let function = format!("{}\u{e9}", "f".repeat(length - core.len() - 3));
+            let direct = format!("{core}:{function}");
+            let mut cache = NetGuidCache::new();
+            for (i, path) in [direct.replace("/_Core/", "/"), format!("Rival:{function}")]
+                .into_iter()
+                .enumerate()
+            {
+                cache
+                    .add_export_group(NetFieldExportGroup::new(path, i as u32, 1))
+                    .unwrap();
+            }
+            let hit = super::ExportSink::compute_rpc_param_group_path(
+                &cache,
+                &class,
+                &function,
+                &mut String::new(),
+                &mut Default::default(),
+            );
+            assert_eq!(hit.as_deref(), Some(direct.as_str()));
+        }
+    }
+
     /// The cached kind plus the layout family picks the schema for each
     /// (function, parameter) pair.
     #[test]
@@ -921,35 +1103,29 @@ mod tests {
         param: &str,
         array: &BitWriter,
     ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        use crate::sink::test_fixtures::Rig;
-        use vrf_schema::{NetFieldExport, NetFieldExportGroup};
+        parse_array_parameter(branch, function, param, array, true)
+    }
+
+    fn parse_array_parameter(
+        branch: &str,
+        function: &str,
+        param: &str,
+        array: &BitWriter,
+        retain: bool,
+    ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
+        use crate::sink::test_fixtures::{Rig, rpc_parameter};
 
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(NetFieldExportGroup::new(
-                format!("/Script/ShooterGame.ShooterGameState:{function}"),
-                7,
-                17,
-            ))
-            .unwrap();
-        assert!(rig.cache.set_field_on_group(
+        rig.declare_group(
             7,
-            NetFieldExport {
-                handle: 12,
-                compatible_checksum: 0,
-                name: param.into(),
-            },
-        ));
-        let mut payload = BitWriter::new();
-        payload
-            .bit(false)
-            .int_packed(13)
-            .int_packed(array.bit_len())
-            .extend_bits(array)
-            .int_packed(0);
-        let (raw, width) = payload.finish();
+            format!("/Script/ShooterGame.ShooterGameState:{function}"),
+            17,
+            [(12, param, 0)],
+        );
+        let (raw, width) = rpc_parameter(12, array);
         let stats = {
             let mut sink = rig.sink();
+            sink.retain_rows = retain;
             sink.enable_measured_array_routes(branch);
             sink.set_current_group_path(Arc::from(
                 "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache",
@@ -1099,23 +1275,85 @@ mod tests {
 
     #[test]
     fn temporary_death_array_malformed_windows_keep_raw_and_count_failures() {
+        let parse = |array: &BitWriter, retain| {
+            parse_array_parameter(
+                "++Ares-Core+release-13.10",
+                "MulticastReceivePlayerTemporaryDeathEvent_Point",
+                "LifeChangeEvents",
+                array,
+                retain,
+            )
+        };
+
         let mut truncated = temporary_death_array(32);
         truncated.truncate(truncated.len() - 20);
-        for array in [truncated, temporary_death_array(31)] {
-            let (records, stats) = parse_temporary_death(
+        let (rows, retained) = parse(&truncated, true);
+        let (empty, checked) = parse(&truncated, false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        assert_eq!(rows.fields.len(), 1, "only the raw parent");
+        let parent = &rows.fields[0];
+        assert_eq!(
+            parent.raw_bits.as_deref(),
+            Some(truncated.finish().0.as_slice())
+        );
+        assert_eq!(parent.bit_count, truncated.bit_len());
+        assert!(!retained.array.is_clean());
+        assert_eq!(retained.array.errors, 1);
+        assert_eq!(retained.array.fields_emitted, 3, "attempted leaves");
+        assert_eq!(retained.array_leaf_decode_errors, 0);
+
+        let bad = temporary_death_array(31);
+        let (rows, retained) = parse(&bad, true);
+        let (empty, checked) = parse(&bad, false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        assert_eq!(rows.fields.len(), 5, "four framed children and parent");
+        let parent = rows.fields.last().unwrap();
+        assert_eq!(parent.raw_bits.as_deref(), Some(bad.finish().0.as_slice()));
+        assert_eq!(parent.bit_count, bad.bit_len());
+        assert!(retained.array.is_clean());
+        assert_eq!(retained.array.fields_emitted, 4);
+        assert_eq!(retained.array_leaf_decode_errors, 1);
+        let failed = &rows.fields[1];
+        assert!(failed.value_f64().is_none());
+        assert_eq!(failed.bit_count, 31);
+        assert!(failed.raw_bits.is_some());
+    }
+
+    #[test]
+    fn temporary_death_repeated_index_zero_withholds_children() {
+        let one = temporary_death_array(32);
+        let body = &one[8..one.len() - 8];
+        let mut array = BitWriter::new();
+        array
+            .int_packed(2)
+            .extend_bits(body)
+            .extend_bits(body)
+            .int_packed(0);
+        let parse = |retain| {
+            parse_array_parameter(
                 "++Ares-Core+release-13.10",
                 "MulticastReceivePlayerTemporaryDeathEvent_Point",
                 "LifeChangeEvents",
                 &array,
-            );
-            let parent = records.fields.last().unwrap();
-            assert_eq!(
-                parent.raw_bits.as_deref(),
-                Some(array.finish().0.as_slice())
-            );
-            assert_eq!(parent.bit_count, array.bit_len());
-            assert!(!stats.array.is_clean() || stats.array_leaf_decode_errors > 0);
-        }
+                retain,
+            )
+        };
+        let (rows, retained) = parse(true);
+        let (empty, checked) = parse(false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        assert_eq!(rows.fields.len(), 1, "only the raw parent");
+        let parent = &rows.fields[0];
+        assert_eq!(
+            parent.raw_bits.as_deref(),
+            Some(array.finish().0.as_slice())
+        );
+        assert_eq!(parent.bit_count, array.bit_len());
+        assert!(retained.array.is_clean());
+        assert_eq!(retained.array.fields_emitted, 8, "attempted leaves");
+        assert_eq!(retained.array_leaf_decode_errors, 1);
     }
 
     fn float_effect(value: f32) -> (Vec<u8>, u32) {
@@ -1134,11 +1372,52 @@ mod tests {
     }
 
     #[test]
+    fn stats_only_effect_params_match_retained_rows_and_errors() {
+        for (value, expected) in [
+            (1.5, None),
+            (f32::NAN, Some(vrf_decode::DecodeErrorKind::Rejected)),
+        ] {
+            let (blob, width) = float_effect(value);
+            let mut bits = vrf_testkit::unpack(&blob);
+            bits.truncate(width as usize);
+            let parse = |retain| {
+                parse_array_parameter(
+                    "++Ares-Core+release-13.10",
+                    "PlayEffect",
+                    "FloatValues",
+                    &bits,
+                    retain,
+                )
+            };
+            let (rows, retained) = parse(true);
+            let (empty, checked) = parse(false);
+            assert!(empty.fields.is_empty());
+            assert_eq!(rows.fields.len(), 1);
+            assert_eq!(rows.fields[0].raw_bits.as_deref(), Some(blob.as_slice()));
+            assert_eq!(rows.fields[0].value_str().is_some(), expected.is_none());
+            assert_eq!(checked.counters(), retained.counters());
+            for stats in [checked, retained] {
+                assert_eq!(stats.effect_blobs_decoded, u64::from(expected.is_none()));
+                assert_eq!(stats.overlay.decoded_err, u64::from(expected.is_some()));
+                let errors = stats.overlay.error_report.top_n(1);
+                assert_eq!(errors.first().map(|r| r.error_kind), expected);
+            }
+        }
+    }
+
+    #[test]
     fn an_effect_hit_requires_the_same_kind_bits_and_bytes() {
         use EffectArrayKind::{Float, Object};
         let (raw, bits) = float_effect(1.5);
         let mut memo = EffectMemo::default();
         let expected = r#"[{"tag":1,"value":1.5}]"#;
+        let window = || vrf_bitio::BitReader::new(&raw);
+        memo.validate(Float, window()).unwrap();
+        assert!(memo.validate(Object, window()).is_err());
+        assert!(
+            memo.validate(Float, window().sub_reader(u64::from(bits - 1)).unwrap())
+                .is_err()
+        );
         assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
         assert_eq!(memo.0.len(), 1);
         // The same four bytes under the object grammar leave payload bits.

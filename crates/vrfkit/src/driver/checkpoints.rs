@@ -20,7 +20,7 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use super::writers::TableSink;
-use crate::checkpoints::{CheckpointDecode, CheckpointOutput, decode_checkpoint};
+use crate::checkpoints::{CheckpointDecode, CheckpointMode, CheckpointOutput, decode_checkpoint};
 use crate::error::CliError;
 use crate::pass::{Replay, net_guid_record, sorted_net_guid_entries};
 use crate::sink::{ExportStats, MovementCapture};
@@ -164,17 +164,16 @@ fn process_chunk<W: Write + Send>(
     plain: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     let CheckpointPass { stats, partials } = out;
-    let checkpoint_index = u32::try_from(stats.chunks)
-        .map_err(|_| CliError::Usage("too many checkpoint chunks to index".to_owned()))?;
     let decoded = decode_checkpoint(
         payload,
         replay,
-        checkpoint_index,
+        stats.chunks,
         CheckpointDecode {
             schema_limits: SchemaLimits::default(),
-            movement_capture: MovementCapture::Rows,
-            failure_aggregate: None,
-            field_row_offset: stats.field_rows,
+            mode: CheckpointMode::Records {
+                movement_capture: MovementCapture::Rows,
+                field_row_offset: stats.field_rows,
+            },
             scratch: plain,
         },
         &mut stats.sink,
@@ -219,7 +218,7 @@ fn process_chunk<W: Write + Send>(
     stats.block_rows_written += decoded.rows.blocks;
     stats.actor_rows_written += decoded.rows.actors;
     stats.movement_rows_dropped += decoded.rows.movement;
-    stats.absorb_chunk_net(&mut pass.reader.stats().clone(), decoded.rows.actors);
+    stats.absorb_chunk_net(&mut pass.reader.into_stats(), decoded.rows.actors);
     // The snapshot's group declarations are no longer needed; release their
     // lookup tables before building and writing the final GUID rows.
     pass.cache.release_group_lookup_tables();
@@ -251,10 +250,10 @@ fn process_chunk<W: Write + Send>(
 #[cfg(test)]
 mod tests {
     use vrf_container::{ChunkType, parse_preamble};
-    use vrf_testkit::{Info, chunk, header_payload, replay_info};
+    use vrf_testkit::replay::{checkpoint, checkpoint_tables, frame, unfinished_partial_packet};
+    use vrf_testkit::{chunk, replay_preamble};
 
     use super::*;
-    use crate::pass::replay_fixtures::*;
 
     /// The main thread writes these rows as they come back, so each must
     /// already name its own snapshot; no measured replay has one.
@@ -262,8 +261,7 @@ mod tests {
     fn partial_rows_come_back_labelled_with_their_own_checkpoint() {
         let packet = unfinished_partial_packet();
         let snapshot = checkpoint_tables(&frame(1.5, &[], 0, &[&packet]));
-        let mut data = replay_info(&Info::default());
-        data.extend(chunk(0, &header_payload()));
+        let mut data = replay_preamble();
         for index in 0..2 {
             data.extend(chunk(2, &checkpoint(index, &snapshot, 0)));
         }

@@ -32,27 +32,36 @@ fn fill_decimal(buf: &mut [u8; 21], value: u64, negative: bool) -> &[u8] {
     &buf[pos..]
 }
 
+// Round-tripping the magnitude through a signed integer also rejects
+// fractions. The bound excludes NaNs, infinities and saturated casts.
+// Keep the sign separately so a zero magnitude can still print as -0.
 fn exact_f64_integer(value: f64) -> Option<(u64, bool)> {
-    if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_EXACT_F64_INT {
-        let negative = value.is_sign_negative();
-        let magnitude = if negative { -value } else { value } as u64;
-        Some((magnitude, negative))
+    let abs = value.abs();
+    let magnitude = abs as i64;
+    if abs <= MAX_EXACT_F64_INT && magnitude as f64 == abs {
+        Some((magnitude as u64, value.is_sign_negative()))
     } else {
         None
     }
 }
 
 fn exact_f32_integer(value: f32) -> Option<(u64, bool)> {
-    if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_EXACT_F32_INT {
-        let negative = value.is_sign_negative();
-        let magnitude = if negative { -value } else { value } as u64;
-        Some((magnitude, negative))
+    let abs = value.abs();
+    let magnitude = abs as i32;
+    if abs <= MAX_EXACT_F32_INT && magnitude as f32 == abs {
+        Some((magnitude as u64, value.is_sign_negative()))
     } else {
         None
     }
 }
 
 fn write_decimal<W: fmt::Write + ?Sized>(w: &mut W, value: u64, negative: bool) -> fmt::Result {
+    if value < 10 {
+        if negative {
+            w.write_str("-")?;
+        }
+        return w.write_char(char::from(b'0' + value as u8));
+    }
     let mut buf = [0u8; 21];
     let bytes = fill_decimal(&mut buf, value, negative);
     match core::str::from_utf8(bytes) {
@@ -61,64 +70,44 @@ fn write_decimal<W: fmt::Write + ?Sized>(w: &mut W, value: u64, negative: bool) 
     }
 }
 
-/// `value` as `u32`'s `Display` text, without `core::fmt`'s argument machinery.
-pub(crate) fn fmt_u32(f: &mut fmt::Formatter<'_>, value: u32) -> fmt::Result {
-    write_decimal(f, u64::from(value), false)
+/// Keep the exact-integer path shared. For other floats the public
+/// Display implementations forward the original formatter flags, while
+/// direct string output uses the default spelling.
+pub(crate) trait WriteNumbers: fmt::Write {
+    fn display_float(&mut self, value: impl fmt::Display) -> fmt::Result;
+
+    fn write_u32(&mut self, value: u32) -> fmt::Result {
+        write_decimal(self, u64::from(value), false)
+    }
+
+    fn write_f64(&mut self, value: f64) -> fmt::Result {
+        match exact_f64_integer(value) {
+            Some((magnitude, negative)) => write_decimal(self, magnitude, negative),
+            None => self.display_float(value),
+        }
+    }
+
+    fn write_f32(&mut self, value: f32) -> fmt::Result {
+        match exact_f32_integer(value) {
+            Some((magnitude, negative)) => write_decimal(self, magnitude, negative),
+            None => self.display_float(value),
+        }
+    }
 }
 
-/// Append `value`'s decimal text to a `String`.
+impl WriteNumbers for String {
+    fn display_float(&mut self, value: impl fmt::Display) -> fmt::Result {
+        write!(self, "{value}")
+    }
+}
+
+impl WriteNumbers for fmt::Formatter<'_> {
+    fn display_float(&mut self, value: impl fmt::Display) -> fmt::Result {
+        value.fmt(self)
+    }
+}
+
+/// Append a decimal handle to a path or field name.
 pub(crate) fn push_u32(out: &mut String, value: u32) {
-    let mut buf = [0u8; 21];
-    let bytes = fill_decimal(&mut buf, u64::from(value), false);
-    if let Ok(s) = core::str::from_utf8(bytes) {
-        out.push_str(s);
-    }
-}
-
-/// `value` as `f64`'s `Display` text on an existing formatter.
-pub(crate) fn fmt_f64(f: &mut fmt::Formatter<'_>, value: f64) -> fmt::Result {
-    match exact_f64_integer(value) {
-        Some((magnitude, negative)) => write_decimal(f, magnitude, negative),
-        None => fmt::Display::fmt(&value, f),
-    }
-}
-
-/// `value` as `f32`'s `Display` text on an existing formatter.
-pub(crate) fn fmt_f32(f: &mut fmt::Formatter<'_>, value: f32) -> fmt::Result {
-    match exact_f32_integer(value) {
-        Some((magnitude, negative)) => write_decimal(f, magnitude, negative),
-        None => fmt::Display::fmt(&value, f),
-    }
-}
-
-/// Append `value` as `f64`'s `Display` text to a `String`.
-pub(crate) fn push_f64(out: &mut String, value: f64) {
-    match exact_f64_integer(value) {
-        Some((magnitude, negative)) => {
-            let mut buf = [0u8; 21];
-            let bytes = fill_decimal(&mut buf, magnitude, negative);
-            if let Ok(s) = core::str::from_utf8(bytes) {
-                out.push_str(s);
-            }
-        }
-        None => {
-            let _ = write!(out, "{value}");
-        }
-    }
-}
-
-/// Append `value` as `f32`'s `Display` text to a `String`.
-pub(crate) fn push_f32(out: &mut String, value: f32) {
-    match exact_f32_integer(value) {
-        Some((magnitude, negative)) => {
-            let mut buf = [0u8; 21];
-            let bytes = fill_decimal(&mut buf, magnitude, negative);
-            if let Ok(s) = core::str::from_utf8(bytes) {
-                out.push_str(s);
-            }
-        }
-        None => {
-            let _ = write!(out, "{value}");
-        }
-    }
+    let _ = out.write_u32(value);
 }
