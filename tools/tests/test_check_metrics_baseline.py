@@ -18,6 +18,13 @@ from support import TempDirTestCase, run_cli
 import check_metrics_baseline as guard
 
 
+def load_isolated_guard(name):
+    spec = importlib.util.spec_from_file_location(name, guard.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # A healthy 13.02 fixture run, as pinned.
 HEALTHY = {
     "rounds_rpc": 21,
@@ -165,16 +172,9 @@ class WiringTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.object(guard, "COMPUTE_METRICS", Path("compute_metrics.py")))
 
-    def test_non_object_output_is_a_metrics_failure(self):
-        with mock.patch.object(guard.sc, "run", return_value=(0, "")), \
-                mock.patch.object(Path, "read_text", return_value="null"):
-            data, stage, why = guard.run_pipeline(Path("vrfkit"), Path("m.vrf"), Path("e"), Path("b"))
-        self.assertIsNone(data)
-        self.assertEqual(stage, "metrics")
-        self.assertIn("JSON object", why)
-
-    def test_ambiguous_or_nonfinite_metrics_json_is_a_metrics_failure(self):
+    def test_bad_metrics_json_is_a_metrics_failure(self):
         for text, reason in (
+                ("null", "JSON object"),
                 ('{"kills": 1, "kills": 2}', "duplicate JSON key"),
                 ('{"damage_dealt": NaN}', "nonfinite JSON value"),
                 ('{"damage_dealt": Infinity}', "nonfinite JSON value"),
@@ -185,9 +185,9 @@ class WiringTests(unittest.TestCase):
                     mock.patch.object(Path, "read_text", return_value=text):
                 data, stage, why = guard.run_pipeline(
                     Path("vrfkit"), Path("m.vrf"), Path("e"), Path("b"))
-            self.assertIsNone(data)
-            self.assertEqual(stage, "metrics")
-            self.assertIn(reason, why)
+                self.assertIsNone(data)
+                self.assertEqual(stage, "metrics")
+                self.assertIn(reason, why)
 
     def test_a_stage_that_fails_or_times_out_is_a_controlled_stage_error(self):
         for effect, stage, why in (([(0, ""), (3, "a\nboom")], "bundle", "rc=3: a | boom"),
@@ -222,10 +222,8 @@ class BaselineJsonTests(TempDirTestCase):
                     guard.load_replays(baseline)
 
     def test_invalid_default_does_not_prevent_a_valid_custom_baseline(self):
-        spec = importlib.util.spec_from_file_location("isolated_metrics", guard.__file__)
-        module = importlib.util.module_from_spec(spec)
         with mock.patch.object(Path, "read_text", return_value='{"replays": []}'):
-            spec.loader.exec_module(module)
+            module = load_isolated_guard("isolated_metrics")
         custom = self.tmp() / "custom.json"
         with self.assertRaisesRegex(ValueError, "replays"):
             module.load_replays(custom)
@@ -340,6 +338,21 @@ class ExtractShapeTests(unittest.TestCase):
         self.assertEqual(got["kills"], 7)            # unchanged
 
 
+_DELETE = object()
+
+
+def mutated_metrics(path, value=_DELETE):
+    metrics = copy.deepcopy(RAW_METRICS)
+    node = metrics
+    for key in path[:-1]:
+        node = node[key]
+    if value is _DELETE:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return metrics
+
+
 class MalformedMetricsTests(TempDirTestCase):
     """Malformed metrics JSON is a per-replay failure, not an exception out of
     `run_one`; a bug inside `extract` itself still propagates."""
@@ -358,21 +371,12 @@ class MalformedMetricsTests(TempDirTestCase):
     def test_missing_keys_are_per_replay_failures(self):
         for path in (("combat",), ("rounds", "round_count"),
                      ("combat", "per_player", "p1", "damage_dealt")):
-            metrics = copy.deepcopy(RAW_METRICS)
-            node = metrics
-            for key in path[:-1]:
-                node = node[key]
-            del node[path[-1]]
             with self.subTest(path=path):
-                self.assert_pipeline_failure(metrics)
-
-    def test_a_non_object_section_is_a_per_replay_failure(self):
-        metrics = copy.deepcopy(RAW_METRICS)
-        metrics["combat"] = []
-        self.assert_pipeline_failure(metrics)
+                self.assert_pipeline_failure(mutated_metrics(path))
 
     def test_wrong_container_types_are_per_replay_failures(self):
         for path, value in (
+                (("combat",), []),
                 (("combat", "per_player"), []),
                 (("combat", "per_player", "p1"), None),
                 (("players",), 3),
@@ -385,13 +389,8 @@ class MalformedMetricsTests(TempDirTestCase):
                 (("objective", "team_score"), []),
                 (("combat", "per_player", "p1", "damage_dealt"), "many"),
                 (("weapons", "shots_by_weapon", "Vandal"), "many")):
-            metrics = copy.deepcopy(RAW_METRICS)
-            node = metrics
-            for key in path[:-1]:
-                node = node[key]
-            node[path[-1]] = value
             with self.subTest(path=path, value=value):
-                self.assert_pipeline_failure(metrics)
+                self.assert_pipeline_failure(mutated_metrics(path, value))
 
     def test_zero_damage_retains_the_baseline_float_type(self):
         raw = copy.deepcopy(RAW_METRICS)
@@ -704,15 +703,6 @@ class MainWiringTests(TempDirTestCase):
         self.assertNotIn("Traceback", output)
         self.assertEqual(guard.run_one("b", None, Path("exe"))[1:], (None, "no replay path is configured for this build"))
 
-    def test_a_missing_baseline_is_a_controlled_failure(self):
-        self.stage_metrics(RAW_METRICS)
-        baseline = self.root / "does-not-exist.json"
-
-        code, output = self.run_main(["--baseline", str(baseline)])
-
-        self.assertEqual(code, 2, output)
-        self.assertIn("baseline not found", output)
-
     def test_invalid_jobs_fail_before_starting_workers(self):
         for jobs in ("0", "-1"):
             with self.subTest(jobs=jobs), mock.patch.object(guard, "ThreadPoolExecutor") as pool:
@@ -722,11 +712,11 @@ class MainWiringTests(TempDirTestCase):
                 pool.assert_not_called()
 
     def test_a_missing_baseline_fails_before_running_pipelines(self):
+        self.stage_metrics(RAW_METRICS)
+        baseline = self.root / "does-not-exist.json"
         with mock.patch.object(guard, "run_pipeline",
                                return_value=(None, "export", "should not run")) as run:
-            code, output = self.run_main(
-                ["--baseline", str(self.root / "absent.json")])
-
+            code, output = self.run_main(["--baseline", str(baseline)])
         self.assertEqual(code, 2, output)
         self.assertIn("baseline not found", output)
         run.assert_not_called()
@@ -782,11 +772,9 @@ class ValplayEnvTests(TempDirTestCase):
         root = self.tmp()
         (root / "pipeline/metrics").mkdir(parents=True)
         (root / "pipeline/metrics/compute_metrics.py").touch()
-        spec = importlib.util.spec_from_file_location("iso_metrics", guard.__file__)
-        mod = importlib.util.module_from_spec(spec)
         with mock.patch.dict(os.environ, {} if env is None else {"VRFKIT_VALPLAY_DIR": env},
                              clear=env is None), contextlib.chdir(root):
-            spec.loader.exec_module(mod)
+            mod = load_isolated_guard("iso_metrics")
             build = next(iter(mod.REPLAYS))
             with mock.patch.object(mod, "ThreadPoolExecutor") as pool:
                 code, out, _ = run_cli(mod.main, "--exe", sys.executable, "--update",

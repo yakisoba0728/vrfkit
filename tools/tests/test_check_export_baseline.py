@@ -17,8 +17,23 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
 import check_export_baseline as guard
+
+
+def checkpoint_quality(**overrides):
+    return {"checkpoint_actor_rows_dropped": 0,
+            "checkpoint_path_resolution_mode": "preceding_literal_zero_based",
+            "checkpoint_literal_paths": 1, "checkpoint_indexed_paths": 0,
+            "checkpoint_resolved_path_indices": 0, "checkpoint_guid_entries": 1,
+            **overrides}
+
+
+def write_parquet_tables(out, names):
+    out.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        pq.write_table(pa.table({"value": [1]}), out / f"{name}.parquet")
+    return out
 
 
 def measurement(**overrides):
@@ -154,42 +169,27 @@ class CrossCheckTests(TempDirTestCase):
 
     def test_checkpoint_measurement_requires_every_new_table_and_zero_dropped_actors(self):
         root = self.tmp()
-        out = root / "out"
-        out.mkdir()
-        for name in (*guard.PARQUET_FILES, "checkpoint_fields", "checkpoint_net_guids"):
-            pq.write_table(pa.table({"value": [1]}), out / f"{name}.parquet")
-        (out / "manifest.json").write_text(json.dumps({"quality": {"checkpoints": {
-            "checkpoint_actor_rows_dropped": 0,
-            "checkpoint_path_resolution_mode": "preceding_literal_zero_based",
-            "checkpoint_literal_paths": 1,
-            "checkpoint_indexed_paths": 0,
-            "checkpoint_resolved_path_indices": 0,
-            "checkpoint_guid_entries": 1}}}), encoding="utf-8")
+        out = write_parquet_tables(
+            root / "out", (*guard.PARQUET_FILES, "checkpoint_fields", "checkpoint_net_guids"))
+        (out / "manifest.json").write_text(json.dumps(
+            {"quality": {"checkpoints": checkpoint_quality()}}), encoding="utf-8")
         with patch.object(guard.sc.subprocess, "run", return_value=SimpleNamespace(
                 returncode=0, stdout="", stderr="")):
             with self.assertRaisesRegex(SystemExit, "checkpoint_actors.parquet"):
                 guard.measure(Path("fake.exe"), root / "sample.vrf", out, checkpoints=True)
 
-        (out / "manifest.json").write_text(json.dumps({"quality": {"checkpoints": {
-            "checkpoint_actor_rows_dropped": 1,
-            "checkpoint_path_resolution_mode": "preceding_literal_zero_based",
-            "checkpoint_literal_paths": 1,
-            "checkpoint_indexed_paths": 0,
-            "checkpoint_resolved_path_indices": 0,
-            "checkpoint_guid_entries": 1}}}), encoding="utf-8")
+        (out / "manifest.json").write_text(json.dumps({"quality": {
+            "checkpoints": checkpoint_quality(checkpoint_actor_rows_dropped=1)}}),
+            encoding="utf-8")
         self.assertIn("expected 0", " ".join(guard.checkpoint_manifest_errors(out)))
 
     def test_measure_reports_corrupt_parquet_bytes_instead_of_raising(self):
-        root = self.tmp()
-        out = root / "out"
-        out.mkdir()
-        for name in guard.PARQUET_FILES:
-            pq.write_table(pa.table({"value": [1]}), out / f"{name}.parquet")
+        out = write_parquet_tables(self.tmp() / "out", guard.PARQUET_FILES)
         (out / "partials.parquet").write_bytes(b"PAR1")
         with patch.object(guard.sc.subprocess, "run", return_value=SimpleNamespace(
                 returncode=0, stdout="", stderr="")):
             with self.assertRaisesRegex(SystemExit, "no readable Parquet file"):
-                guard.measure(Path("fake.exe"), root / "sample.vrf", out)
+                guard.measure(Path("fake.exe"), out.parent / "sample.vrf", out)
 
     def test_checkpoint_manifest_rejects_missing_and_mismatched_path_evidence(self):
         temp = self.tmp()
@@ -197,13 +197,10 @@ class CrossCheckTests(TempDirTestCase):
         manifest.write_text(json.dumps({"quality": {"checkpoints": {
             "checkpoint_actor_rows_dropped": 0}}}), encoding="utf-8")
         self.assertIn("omits required", " ".join(guard.checkpoint_manifest_errors(temp)))
-        manifest.write_text(json.dumps({"quality": {"checkpoints": {
-            "checkpoint_actor_rows_dropped": 0,
-            "checkpoint_path_resolution_mode": "legacy_decimal",
-            "checkpoint_literal_paths": 2,
-            "checkpoint_indexed_paths": 1,
-            "checkpoint_resolved_path_indices": 0,
-            "checkpoint_guid_entries": 4}}}), encoding="utf-8")
+        manifest.write_text(json.dumps({"quality": {"checkpoints": checkpoint_quality(
+            checkpoint_path_resolution_mode="legacy_decimal",
+            checkpoint_literal_paths=2, checkpoint_indexed_paths=1,
+            checkpoint_resolved_path_indices=0, checkpoint_guid_entries=4)}}), encoding="utf-8")
         problems = guard.checkpoint_manifest_errors(temp)
         self.assertTrue(any("mode" in problem for problem in problems), problems)
         self.assertTrue(any("literals + indices" in problem for problem in problems), problems)
@@ -212,10 +209,8 @@ class CrossCheckTests(TempDirTestCase):
     def test_manifest_path_counts_must_match_summary_and_have_integer_types(self):
         root = self.tmp()
         manifest = root / "manifest.json"
-        cp = {"checkpoint_actor_rows_dropped": 0,
-              "checkpoint_path_resolution_mode": "preceding_literal_zero_based",
-              "checkpoint_literal_paths": 2, "checkpoint_indexed_paths": 1,
-              "checkpoint_resolved_path_indices": 1, "checkpoint_guid_entries": 3}
+        cp = checkpoint_quality(checkpoint_literal_paths=2, checkpoint_indexed_paths=1,
+                                checkpoint_resolved_path_indices=1, checkpoint_guid_entries=3)
         counters = {"cp_literal_paths": 2, "cp_indexed_paths": 1,
                     "cp_resolved_path_indices": 1, "cp_guid_entries": 3}
         manifest.write_text(json.dumps({"quality": {"checkpoints": cp}}), encoding="utf-8")
@@ -237,25 +232,6 @@ class CrossCheckTests(TempDirTestCase):
                 changed = dict(cp, checkpoint_actor_rows_dropped=value)
                 manifest.write_text(json.dumps({"quality": {"checkpoints": changed}}), encoding="utf-8", newline="\n")
                 self.assertIn("expected 0", " ".join(guard.checkpoint_manifest_errors(root)))
-
-    def test_checkpoint_manifest_rejects_unreadable_json(self):
-        root = self.tmp()
-        manifest = root / "manifest.json"
-        valid = json.dumps({"quality": {"checkpoints": {
-            "checkpoint_actor_rows_dropped": 0,
-            "checkpoint_path_resolution_mode": "preceding_literal_zero_based",
-            "checkpoint_literal_paths": 1, "checkpoint_indexed_paths": 0,
-            "checkpoint_resolved_path_indices": 0, "checkpoint_guid_entries": 1,
-            "unused_note": "corrupt me"}}})
-        manifest.write_text(valid, encoding="utf-8")
-        self.assertEqual(guard.checkpoint_manifest_errors(root), [])
-        for name, content in (
-                ("bad utf-8", valid.encode("utf-8").replace(b"corrupt me", b"\xff")),
-                ("malformed JSON", b'{"quality": ')):
-            with self.subTest(name):
-                manifest.write_bytes(content)
-                self.assertIn("omits required",
-                              " ".join(guard.checkpoint_manifest_errors(root)))
 
 #: Checkpoint GUID declarations, independent of how an index is encoded:
 #: `(checkpoint_index, net_guid, wire outer, target)`, where `target` is a
@@ -348,6 +324,11 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         out = self.tmp()
         write_guid_tables(out, entries, main, duplicate)
         return guard.checkpoint_guid_crosscheck(out)
+
+    def assert_unreadable(self, out):
+        counts, errors = guard.checkpoint_guid_crosscheck(out)
+        self.assertIn("cannot read", " ".join(errors))
+        self.assertEqual(set(counts.values()), {0})
 
     def test_the_readers_rule_agrees_with_the_main_stream(self):
         counts, errors = self.crosscheck(encode_guid_entries())
@@ -519,23 +500,18 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         bad = pa.array(paths, pa.binary()).view(pa.string())
         pq.write_table(table.set_column(table.schema.get_field_index("literal_path"),
                                         "literal_path", bad), path)
-        counts, errors = guard.checkpoint_guid_crosscheck(out)
-        self.assertIn("cannot read", " ".join(errors))
-        self.assertFalse(any(counts.values()))
+        self.assert_unreadable(out)
 
     def test_a_missing_table_or_column_is_reported_not_raised(self):
         out = self.tmp()
         write_guid_tables(out, encode_guid_entries())
         (out / "net_guids.parquet").unlink()
-        counts, errors = guard.checkpoint_guid_crosscheck(out)
-        self.assertIn("cannot read", " ".join(errors))
+        self.assert_unreadable(out)
         write_guid_tables(out, encode_guid_entries())
         entries = read_parquet(out / "checkpoint_guid_entries.parquet")
         pq.write_table(entries.drop_columns(["name_index"]),
                        out / "checkpoint_guid_entries.parquet")
-        counts, errors = guard.checkpoint_guid_crosscheck(out)
-        self.assertIn("cannot read", " ".join(errors))
-        self.assertEqual(set(counts.values()), {0})
+        self.assert_unreadable(out)
 
     def test_corrupt_and_wrongly_typed_tables_are_reported_not_raised(self):
         out = self.tmp()
@@ -543,9 +519,7 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
             with self.subTest(corrupt=name):
                 write_guid_tables(out, encode_guid_entries())
                 (out / f"{name}.parquet").write_bytes(b"PAR1")
-                counts, errors = guard.checkpoint_guid_crosscheck(out)
-                self.assertIn("cannot read", " ".join(errors))
-                self.assertEqual(set(counts.values()), {0})
+                self.assert_unreadable(out)
         for table, column, to_type in (
                 ("checkpoint_guid_entries", "ordinal", pa.string()),
                 ("net_guids", "net_guid", pa.list_(pa.uint32()))):
@@ -558,9 +532,7 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                 source = source.set_column(source.schema.get_field_index(column),
                                            column, pa.array(values, type=to_type))
                 pq.write_table(source, out / f"{table}.parquet")
-                counts, errors = guard.checkpoint_guid_crosscheck(out)
-                self.assertIn("cannot read", " ".join(errors))
-                self.assertEqual(set(counts.values()), {0})
+                self.assert_unreadable(out)
 
     def test_null_required_entry_fields_are_malformed_not_raised(self):
         for column in ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
@@ -645,9 +617,8 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                 (MAIN_GUIDS, 1, 0, "cp_trailing_bytes=0 disagrees with summary 1"),
                 (MAIN_GUIDS, 0, 2, "checkpoint_actor_rows_dropped=2, expected 0")):
             with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as temp:
-                out = Path(temp)
-                for name in (*guard.PARQUET_FILES, *guard.CHECKPOINT_PARQUET_FILES):
-                    pq.write_table(pa.table({"value": [1]}), out / f"{name}.parquet")
+                out = write_parquet_tables(
+                    Path(temp), (*guard.PARQUET_FILES, *guard.CHECKPOINT_PARQUET_FILES))
                 write_guid_tables(out, encode_guid_entries(), main)
                 manifest["quality"]["checkpoints"]["checkpoint_actor_rows_dropped"] = dropped
                 (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -714,8 +685,11 @@ CP_FRAMES = {"external_data_blobs": 1, "external_data_bytes": 4, "game_specific_
 
 
 def manifest_quality():
-    return {"sink": dict(MAIN_SINK, movement_rpc_errors=0), **{f"frame_{k}": v for k, v in MAIN_FRAMES.items()},
-            "checkpoints": {"sink": dict(CP_SINK, movement_rpc_errors=0), "checkpoint_trailing_bytes": 14,
+    return {"sink": dict(MAIN_SINK, movement_rpc_errors=0),
+            **{f"frame_{k}": v for k, v in MAIN_FRAMES.items()},
+            "checkpoints": {"sink": dict(CP_SINK, movement_rpc_errors=0),
+                            **checkpoint_quality(),
+                            "checkpoint_trailing_bytes": 14,
                             **{f"checkpoint_frame_{k}": v for k, v in CP_FRAMES.items()}}}
 
 
@@ -797,6 +771,10 @@ class ManifestCheckTests(TempDirTestCase):
                 del sink["movement_rpc_errors"]
                 self.assertIn(f"manifest {scope_name}: missing or invalid native movement "
                               f"counter: movement_rpc_errors", self.errors(quality, counters))
+                sink["movement_rpc_errors"] = 0
+                sink["movement_component_streams"] = True
+                self.assertIn(f"manifest {scope_name}: missing or invalid native movement "
+                              f"counter: movement_component_streams", self.errors(quality, counters))
 
     def test_a_missing_or_non_count_value_is_named_not_read(self):
         for what, path in (
@@ -835,35 +813,33 @@ class ManifestCheckTests(TempDirTestCase):
 
     def test_malformed_json_cannot_attest_main_or_checkpoint_counts(self):
         root = self.tmp()
-        quality = manifest_quality()
-        quality["checkpoints"].update(
-            checkpoint_actor_rows_dropped=0, checkpoint_path_resolution_mode="preceding_literal_zero_based",
-            checkpoint_literal_paths=1, checkpoint_indexed_paths=0,
-            checkpoint_resolved_path_indices=0, checkpoint_guid_entries=1)
         path = root / "manifest.json"
-        valid = json.dumps({"quality": quality})
+        data = {"quality": manifest_quality()}
+        valid = json.dumps(data)
         path.write_text(valid, encoding="utf-8")
         self.assertEqual(guard.manifest_errors(root, AGREEING_COUNTERS, True), [])
         self.assertEqual(guard.checkpoint_manifest_errors(root), [])
-        for extra in ('"quality": null', '"x": NaN', '"x": Infinity', '"x": -Infinity', '"x": 1e309'):
-            with self.subTest(extra=extra):
-                path.write_text("{" + extra + ", " + valid[1:], encoding="utf-8")
-                self.assertIn("manifest omits its quality data",
-                              " ".join(guard.manifest_errors(root, AGREEING_COUNTERS, True)))
+        unreadable = "manifest omits its quality data"
+        malformed = [(label, text.encode("utf-8"), unreadable)
+                     for label, text in malformed_manifests(data)]
+        tail = valid[1:].encode("utf-8")
+        malformed += [
+            ("bad utf-8", b'{"quality": "\xff"}', unreadable),
+            ("bad utf-8 in unused note", b'{"unused_note": "\xff", ' + tail, unreadable),
+            ("quality array", b'{"quality": []}', "manifest omits main sink quality data"),
+            ("quality null", b'{"quality": null}', "manifest omits main sink quality data"),
+            ("null", b"null", unreadable),
+            ("duplicate quality", b'{"quality": null, ' + tail, unreadable),
+            ("negative infinite", b'{"extra": -Infinity, ' + tail, unreadable),
+            ("truncated quality", b'{"quality": ', unreadable),
+            ("invalid escape", b'{"quality": "\\xff"}', unreadable),
+        ]
+        for label, content, expected in malformed:
+            with self.subTest(label=label):
+                path.write_bytes(content)
+                self.assertIn(expected, " ".join(guard.manifest_errors(
+                    root, AGREEING_COUNTERS, True)))
                 self.assertIn("omits required", " ".join(guard.checkpoint_manifest_errors(root)))
-
-    def test_manifest_rejects_missing_quality_objects_and_boolean_counts(self):
-        root = self.tmp()
-        path = root / "manifest.json"
-        for data in (b"[]", b"null", b'{"quality": []}', b'{"quality": null}', b'{"quality": "\\xff"}'):
-            with self.subTest(data=data):
-                path.write_bytes(data)
-                self.assertIn("manifest omits", " ".join(guard.manifest_errors(root, AGREEING_COUNTERS, True)))
-                self.assertIn("omits required", " ".join(guard.checkpoint_manifest_errors(root)))
-        quality = manifest_quality()
-        quality["sink"]["movement_component_streams"] = True
-        self.assertIn("missing or invalid native movement counter: movement_component_streams",
-                      self.errors(quality, AGREEING_COUNTERS))
 
 
 class MainTests(TempDirTestCase):
@@ -965,36 +941,36 @@ class MainTests(TempDirTestCase):
                 self.assertIn(marker, output)
                 measured.assert_not_called()
 
-    def assert_refused(self, root: Path, *extra: str, corpus_dir: str | None = None):
-        code, output, measured = self.run_main(root, *extra, corpus_dir=corpus_dir)
+    def assert_refused(self, root: Path, *extra: str, corpus_dir: str | None = None,
+                       encoding=None):
+        code, output, measured = self.run_main(
+            root, *extra, corpus_dir=corpus_dir, encoding=encoding)
         self.assertEqual(code, 2, output)
         self.assertIn("FAILED:", output)
         self.assertNotIn("Traceback", output)
         measured.assert_not_called()
+        return output
 
     def test_malformed_baseline_path_on_a_restricted_console(self):
         root = self.tmp() / "결과"
         root.mkdir()
         baseline = root / "baseline.json"
         baseline.write_bytes(b"null")
-        code, output, measured = self.run_main(root, encoding="cp1252")
-        self.assertEqual(code, 2, output)
-        self.assertIn("FAILED:", output)
+        output = self.assert_refused(root, encoding="cp1252")
         self.assertIn("\\uacb0\\uacfc", output)
-        self.assertNotIn("Traceback", output)
-        measured.assert_not_called()
         self.assertEqual(baseline.read_bytes(), b"null")
 
     def test_unreadable_or_non_object_baseline_fails_before_the_export_runs(self):
         root = self.tmp()
         baseline = root / "baseline.json"
-        for name, content in (
-                ("bad utf-8", b'{"replay": "\xff"}'),
-                ("malformed JSON", b'{"replay": '),
-                ("array", b"[1]"),
-                ("null", b"null")):
-            with self.subTest(name):
+        for label, content in (("bad utf-8", b'{"replay": "\xff"}'), ("null", b"null"),
+                               ("truncated", b'{"replay": '), ("array", b"[1]")):
+            with self.subTest(label=label):
                 baseline.write_bytes(content)
+                self.assert_refused(root)
+        for label, text in malformed_manifests({"replay": "match.vrf"}):
+            with self.subTest(label=label):
+                baseline.write_text(text, encoding="utf-8")
                 self.assert_refused(root)
 
     def test_invalid_baseline_field_types_fail_before_the_export_runs(self):
