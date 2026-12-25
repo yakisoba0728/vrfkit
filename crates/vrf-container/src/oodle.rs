@@ -297,8 +297,8 @@ fn archive_sizes(
 /// process-global hook belongs to the application, so the default one still
 /// prints the codec's panic message to stderr before the error is returned.
 /// Under `panic = "abort"` there is nothing to catch and the process exits.
-/// `out` is the caller's, so it is asserted unwind-safe and emptied on every
-/// error: a half-written buffer is never observable.
+/// We assert unwind safety for the codec's borrow of `out` because the public
+/// readers clear it on every error, including a caught panic or framing error.
 #[cfg(feature = "oodle")]
 fn inflate_into(
     input: &mut impl Read,
@@ -320,8 +320,8 @@ fn inflate_into(
 
 /// Make `out` exactly `size` bytes, or fail if the allocator cannot provide
 /// them. The codec overwrites every byte on success, and [`inflate_into`]
-/// clears `out` on error, so a reused buffer keeps its initialized length:
-/// only newly grown bytes need zeroing.
+/// clears `out` on codec errors. When reusing the allocation, we therefore
+/// only need to zero newly grown bytes.
 ///
 /// Otherwise a fresh zeroed allocation replaces it, which the OS serves as
 /// untouched pages that become resident only as the codec fills them;
