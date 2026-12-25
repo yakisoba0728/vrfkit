@@ -186,12 +186,6 @@ impl ParamRoute {
             || self.spotted_characters
     }
 
-    /// Whether the map-click identity matched, for the memo's tests.
-    #[cfg(test)]
-    pub(super) fn targeting_for_test(self) -> bool {
-        self.targeting
-    }
-
     pub(super) fn classify(
         function: &str,
         param_name: Option<&str>,
@@ -324,24 +318,6 @@ impl ExportStats {
 }
 
 impl ExportSink<'_> {
-    /// Test adapter for [`Self::try_parse_rpc_params_retaining`]. Accept a
-    /// borrowed function name and report whether the walk produced a
-    /// parameter without requiring the test to handle the raw fallback.
-    #[cfg(test)]
-    pub(super) fn try_parse_rpc_params(
-        &mut self,
-        rpc_handle: u32,
-        reader: BitReader<'_>,
-        function_name: Option<&str>,
-    ) -> bool {
-        self.try_parse_rpc_params_retaining(
-            rpc_handle,
-            reader,
-            function_name.map(Arc::from).as_ref(),
-        )
-        .is_ok()
-    }
-
     /// Walk an RPC as a RepLayout parameter stream. Name parameters from the
     /// group [`Self::compute_rpc_param_group_path`] finds, using `{func}._h{N}`
     /// for parameters without a declared name.
@@ -1017,13 +993,20 @@ mod tests {
     use vrf_testkit::{BitWrite, BitWriter};
 
     use super::{
-        EffectArrayKind, EffectBlobError, EffectMemo, LifeChangeKind, copy_raw_bits,
+        EffectArrayKind, EffectBlobError, EffectMemo, LifeChangeKind, ParamRoute, copy_raw_bits,
         effect_error_kind, life_change_kind_for_param,
     };
     use vrf_decode::{
         LIFE_CHANGE_BY_SECTION_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA, LIFE_CHANGE_DAMAGE_SCHEMA_1310,
         LIFE_CHANGE_SECTION_SCHEMA, LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310,
     };
+
+    impl ParamRoute {
+        /// Whether the map-click identity matched, for the memo's tests.
+        pub(in crate::sink) fn targeting_for_test(self) -> bool {
+            self.targeting
+        }
+    }
 
     #[test]
     fn rpc_parameter_groups_prefer_the_class_then_a_unique_suffix() {

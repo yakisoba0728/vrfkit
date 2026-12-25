@@ -330,20 +330,6 @@ impl ExportSink<'_> {
         failed
     }
 
-    /// Capture one `PlayerIdentity` field of the current BombPlayerState actor,
-    /// classifying it from the current group.
-    #[cfg(test)]
-    fn record_player_identity(
-        &mut self,
-        field_name: Option<&str>,
-        subject: Option<&str>,
-        character: Option<i64>,
-    ) {
-        let player =
-            super::blobs::classify_field_route(&self.current_group_path, field_name, None).player;
-        self.record_player_field(player, subject, character);
-    }
-
     /// Capture one `PlayerIdentity` field of the current BombPlayerState actor.
     /// `player` is the cached [`FieldRoute::player`]: through `canonical_group`,
     /// as Swiftplay replicates these fields under
@@ -739,6 +725,24 @@ mod tests {
     };
     use crate::sink::{ExportStats, RecordBuffers};
     use vrf_testkit::{BitWrite, pack, unpack};
+
+    impl ExportSink<'_> {
+        /// Capture one `PlayerIdentity` field of the current actor, classifying
+        /// it from the current group.
+        fn record_player_identity(
+            &mut self,
+            field_name: Option<&str>,
+            subject: Option<&str>,
+            character: Option<i64>,
+        ) {
+            let route = crate::sink::blobs::classify_field_route(
+                &self.current_group_path,
+                field_name,
+                None,
+            );
+            self.record_player_field(route.player, subject, character);
+        }
+    }
 
     /// The subobject GUID a block records for its fields: `None` for an actor
     /// block whatever the header says, `Some(0)` for a subobject whose GUID is

@@ -770,12 +770,6 @@ impl<'a> ExportSink<'a> {
         }
     }
 
-    /// Admit the structured-array routes measured for `branch` ([`measured_routes`]).
-    #[cfg(test)]
-    pub(super) fn enable_measured_array_routes(&mut self, branch: &str) {
-        self.set_array_routes(ArrayRoutePlan::for_branch(branch));
-    }
-
     /// Admit a replay's routes and layout, resolved once by
     /// [`ArrayRoutePlan::for_branch`] rather than per packet.
     pub(crate) fn set_array_routes(&mut self, plan: ArrayRoutePlan) {
@@ -904,15 +898,41 @@ impl GuidPathSink for ExportSink<'_> {
     }
 }
 
-/// Builders shared by the sink's test modules.
+/// Builders and adapters shared by the sink's test modules.
 #[cfg(test)]
 mod test_fixtures {
+    use std::sync::Arc;
+
+    use vrf_bitio::BitReader;
     use vrf_net::content::ContentBlockHeader;
     use vrf_net::pipeline::ActorChannelState;
     use vrf_net::types::NetworkGuid;
     use vrf_schema::NetGuidCache;
 
-    use super::{ChannelState, ExportSink, ExportStats, RecordBuffers};
+    use super::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
+
+    impl ExportSink<'_> {
+        /// Admit the structured-array routes measured for `branch`.
+        pub(in crate::sink) fn enable_measured_array_routes(&mut self, branch: &str) {
+            self.set_array_routes(ArrayRoutePlan::for_branch(branch));
+        }
+
+        /// [`Self::try_parse_rpc_params_retaining`] with a borrowed function
+        /// name, reporting whether the walk produced a parameter.
+        pub(in crate::sink) fn try_parse_rpc_params(
+            &mut self,
+            rpc_handle: u32,
+            reader: BitReader<'_>,
+            function_name: Option<&str>,
+        ) -> bool {
+            self.try_parse_rpc_params_retaining(
+                rpc_handle,
+                reader,
+                function_name.map(Arc::from).as_ref(),
+            )
+            .is_ok()
+        }
+    }
 
     /// What a sink borrows, owned by one test.
     #[derive(Default)]
