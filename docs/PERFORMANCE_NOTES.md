@@ -203,7 +203,8 @@ across replays (`VRFKIT_JOBS`), not within one.
 Code: `crates/vrfkit/src/sink/intern.rs` and the name columns of `FieldRecord`
 in `crates/vrf-export/src/record.rs`.
 
-The reference replay emits 1,296,660 field rows but names only **475**
+When this was measured the reference replay emitted 1,296,660 field rows but
+named only **475**
 distinct group paths and 4,557 distinct field names. With `String` columns a
 row cost up to three heap allocations; interning makes it a refcount and lets
 buffered rows share one copy. The Parquet bytes do not change.
@@ -239,7 +240,7 @@ schema stamp; see [the 0.8.2 pass](#tier-1-hot-path-pass-and-rejected-experiment
 Code: `crates/vrfkit/src/sink/rpc.rs`.
 
 Walking ClassNetCache RPC payloads into one row per named parameter produces
-580,027 of the reference replay's 1,296,660 field rows (rows under a
+580,027 of the 1,296,660 field rows measured above (rows under a
 `_ClassNetCache` group with a function-qualified `Function.Param` name).
 
 ### Per-handle name and overlay memo
@@ -798,3 +799,40 @@ to retired user instructions in `validate` and 0.090% in serial
 checkpoint export. These differences isolate the two features within
 one build. The comparison with PR 104's parent includes other code
 changes. The shipping CLI has no such switches.
+
+## Whole-codebase passes (#107-#109)
+
+These figures come from the pull requests and were not measured again here.
+Each compares a pull request with its own base, so they do not add up.
+
+**#107, recovered readers.** No CPU, time or memory comparison was recorded.
+The output check covered all 1,073 replays: 13,527 of 13,949 checkpoint-export
+Parquet files were byte-identical to `266b6a77`, and the other 422 differed only
+in the `value_str` of newly typed movement rows (25,383 main, 132 checkpoint).
+
+**#108, Rust.** `0185fb11` -> `8f4d9c51` on the 13.01 reference replay, one CPU,
+medians of 11 alternating pairs.
+
+| Workload | Wall | CPU | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `validate` | -9.19% | -8.96% | -1.54% |
+| `export` | -6.58% | -5.40% | -0.75% |
+| `export --checkpoints` | -5.39% | -5.35% | -0.14% |
+| `export --checkpoints --low-resource` | -2.73% | -2.74% | -2.31% |
+| Movement wire records | -5.11% | -5.12% | -2.70% |
+| Diagnostics with payloads | -11.81% | -11.81% | -6.83% |
+
+Across the 1,073 replays, 40,774 Parquet files, 4,292 normalized manifests and
+665,260 counter values matched the base in six modes.
+
+**#109, Python.** Against `0185fb11`. The host, replay set and run order were not
+recorded, so use these to rank the tools rather than to predict a run.
+
+| Set | CPU | Wall | Peak RSS |
+| --- | ---: | ---: | ---: |
+| 15 workflows, 180 pairs | -20.4% | -12.1% | -25.6% |
+| 5 checks over many exports | -50.4% | -70.5% | -70.5% |
+
+The largest CPU drops were one `check_entry_survival` workload (-91.9%),
+`extract_blinds` (-48.3%), `extract_ability_resources` (-45.4%) and
+`extract_lives` (-36.6%). All 755 output pairs matched.
