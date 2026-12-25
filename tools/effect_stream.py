@@ -6,6 +6,7 @@ its own declarations, actors, channel, packet and raw windows.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 from functools import partial
 from itertools import groupby
 
@@ -115,14 +116,14 @@ def main(export, reader):
     split = {"commands": partial(effects.split_calls, heads=src.command_heads(reader.build)),
              "snapshots": partial(src.groups, build=reader.build),
              "communications": voice.grouped, "spike": spike.grouped}
-    stream = iter_selected(export / "fields.parquet", src.COLUMNS, mask)
-    for kind, block in groupby(stream, key=lambda pair: _route(pair[1], routes, reader)):
-        if kind in split:
-            for rows in split[kind](block):
-                yield kind, rows
-        elif kind is not None:
-            for pair in block:
-                yield kind, [pair]
+    with closing(iter_selected(export / "fields.parquet", src.COLUMNS, mask)) as stream:
+        for kind, block in groupby(stream, key=lambda pair: _route(pair[1], routes, reader)):
+            if kind in split:
+                for rows in split[kind](block):
+                    yield kind, rows
+            elif kind is not None:
+                for pair in block:
+                    yield kind, [pair]
 
 
 def plants(export):

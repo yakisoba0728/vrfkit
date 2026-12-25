@@ -33,7 +33,8 @@ class SourceTests(unittest.TestCase):
                 with self.subTest(build=build, head=chunk[0]["field_name"]):
                     found = batches([chunk, chunk], build)
                     self.assertEqual([len(c) for c in found], [len(chunk), len(chunk)])
-                    with mock.patch.object(stream, "iter_selected", return_value=enumerate(chunk + chunk)):
+                    pairs = (pair for pair in enumerate(chunk + chunk))
+                    with mock.patch.object(stream, "iter_selected", return_value=pairs):
                         self.assertEqual(list(stream.main(Path(), reader)), [("commands", c) for c in found])
             self.assertEqual([len(c) for c in batches(table, build)], list(map(len, table)))
 
