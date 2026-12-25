@@ -126,18 +126,30 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _resolve(path: Path) -> Path:
+def _resolve(path: Path, *, links=()) -> Path:
     """Allow a missing target without losing errors from existing ancestors."""
     try:
         if hasattr(os.path, "ALLOW_MISSING"):
             return path.resolve(strict=os.path.ALLOW_MISSING)
-        # Older maintenance releases stop at the first missing component.
-        # Check the normalized path too in case a later '..' leaves it.
-        with suppress(FileNotFoundError):
-            return path.resolve(strict=True)
-        resolved = path.resolve()
-        with suppress(FileNotFoundError):
-            return resolved.resolve(strict=True)
+        if ".." not in path.parts:
+            with suppress(FileNotFoundError):
+                return path.resolve(strict=True)
+        # Older strict resolvers stop at the first missing component.
+        # Check each step before a later '..' can erase a denied lookup.
+        absolute = path.absolute()
+        resolved = Path(absolute.anchor)
+        for part in absolute.parts[1:]:
+            step = resolved / part
+            try:
+                resolved = step.resolve(strict=True)
+            except FileNotFoundError:
+                if is_link(step):
+                    # Strict resolution can stop inside a link's target, too.
+                    if step in links:
+                        raise ValueError(f"symlink cycle at {step}") from None
+                    resolved = _resolve(resolved / step.readlink(), links=(*links, step))
+                else:
+                    resolved = step.resolve()
         return resolved
     except RuntimeError as exc:  # pathlib before Python 3.13 reports link cycles this way
         raise ValueError(f"cannot resolve {path}: {exc}") from exc

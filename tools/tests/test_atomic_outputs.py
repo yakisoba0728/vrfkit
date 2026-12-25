@@ -246,6 +246,15 @@ class AtomicOutputTests(TempDirTestCase):
                     with self.subTest(path=path, call=call.__name__), self.assertRaises(PermissionError):
                         call(*args)
 
+            # Older Python patch releases stop at the first missing component.
+            # A later '..' can also hide the denied lookup from a second pass.
+            with mock.patch.object(atomic_io, "os", wraps=os) as legacy:
+                del legacy.path.ALLOW_MISSING
+                base = root / "missing" / ".."
+                self.assertEqual(atomic_io.output_entry(base / "out"), root.resolve() / "out")
+                with self.assertRaises(PermissionError):
+                    atomic_io.output_entry(base / "locked" / "sub" / ".." / ".." / "out")
+
     def test_alias_check_refuses_a_link_cycle(self):
         link = self.tmp() / "cycle"
         try:
@@ -257,6 +266,34 @@ class AtomicOutputTests(TempDirTestCase):
             self.enterContext(mock.patch.object(Path, "resolve", side_effect=RuntimeError("loop")))
         with self.assertRaises((ValueError, OSError)):
             atomic_io.refuse_input_path(link, ())
+
+    def test_legacy_resolution_checks_the_target_of_a_dangling_parent_link(self):
+        root = self.tmp().resolve()
+        link = root / "link"
+        resolve = Path.resolve
+
+        def lookup(path, strict=False):
+            if path == link:
+                if strict:
+                    raise FileNotFoundError(path)
+                return resolve(root / readlink.return_value)
+            if path == root / "locked" and strict:
+                raise PermissionError(path)
+            return resolve(path, strict=strict)
+
+        # Simulate links even on Windows hosts without symlink privileges.
+        with (mock.patch.object(atomic_io, "os", wraps=os) as legacy,
+              mock.patch.object(Path, "resolve", lookup),
+              mock.patch.object(atomic_io, "is_link", lambda path: path == link),
+              mock.patch.object(Path, "readlink") as readlink):
+            del legacy.path.ALLOW_MISSING
+            base = Path("missing") / ".."
+            for target, error in ((base / "locked" / "..", PermissionError), (base / "link", ValueError)):
+                readlink.return_value = target
+                with self.subTest(target=target), self.assertRaises(error):
+                    atomic_io.output_entry(link / "out")
+            readlink.return_value = Path("missing")
+            self.assertEqual(atomic_io.output_entry(link / "out"), root / "missing" / "out")
 
     def test_creating_a_missing_parent_cannot_expose_an_existing_file(self):
         for error in (FileExistsError, PermissionError):
