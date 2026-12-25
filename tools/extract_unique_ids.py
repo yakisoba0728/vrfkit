@@ -206,6 +206,9 @@ def _load_manifest(export: Path) -> dict:
 
 def build(export: Path) -> dict:
     manifest = _load_manifest(export)
+    build_name = manifest.get("replay_build")
+    if build_name is not None and not isinstance(build_name, str):
+        raise InputError("manifest replay_build is not a string")
     players = manifest.get("players", [])
     if not isinstance(players, list):
         raise InputError("manifest players is not a list")
@@ -216,6 +219,8 @@ def build(export: Path) -> dict:
             raise InputError("manifest player entry is not an object")
         counts["manifest players"] += 1
         subject = player.get("subject")
+        if subject is not None and not isinstance(subject, str):
+            raise InputError("manifest player subject is not a string")
         if not subject:
             counts["manifest players without a subject"] += 1
             continue
@@ -384,7 +389,7 @@ def build(export: Path) -> dict:
     }
     return {
         "schema_version": SCHEMA_VERSION,
-        "build": manifest.get("replay_build"),
+        "build": build_name,
         "identities": identity_rows,
         "summary": summary,
         "counts": {key: counts[key] for key in COUNT_KEYS},
