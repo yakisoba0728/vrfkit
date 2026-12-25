@@ -229,6 +229,8 @@ struct WireExtras {
     optional_byte: Option<u8>,
     flag48: bool,
     variant1_flag: bool,
+    /// The position as 10-bit components with the scale bit, not raw floats.
+    scaled_position: Option<[u64; 3]>,
 }
 
 impl Default for WireExtras {
@@ -240,6 +242,7 @@ impl Default for WireExtras {
             optional_byte: None,
             flag48: false,
             variant1_flag: true,
+            scaled_position: None,
         }
     }
 }
@@ -254,7 +257,7 @@ fn build_move_with(
 ) -> BitWriter {
     let mut w = BitWriter::new();
     // Header (moveType, rotationYawMultiplier, movementState, unusedByte),
-    // rotationInput, timestamp, then position info 0: 3 x f32.
+    // rotationInput, timestamp, then the position: by default info 0, 3 x f32.
     w.bit(variant1)
         .u8(extras.yaw_multiplier)
         .u8(3)
@@ -263,7 +266,14 @@ fn build_move_with(
         w.u16(word);
     }
     w.int_packed(timestamp);
-    w.serialized_int(0, 128).f32(x).f32(y).f32(z);
+    match extras.scaled_position {
+        Some([x, y, z]) => w
+            .serialized_int(10 | (1 << 6), 128)
+            .bits(x, 10)
+            .bits(y, 10)
+            .bits(z, 10),
+        None => w.serialized_int(0, 128).f32(x).f32(y).f32(z),
+    };
     // hasOptionalByte (and the byte), flag48, packedAngles.
     match extras.optional_byte {
         Some(byte) => w.bit(true).u8(byte),
@@ -920,6 +930,7 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
         optional_byte: Some(0xAB),
         flag48: true,
         variant1_flag: false,
+        ..WireExtras::default()
     };
     let plain_extras = WireExtras {
         rotation_words: [1, 2, 3],
@@ -988,6 +999,22 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
         [0x23, 0x01, 0xEF, 0xBE, 0xFF, 0xFF]
     );
     assert_eq!(wire[3].rotation_input, rotation([0x8000; 3]));
+}
+
+/// Real positions arrive scaled: hundredths, where a velocity is in tenths.
+#[test]
+fn a_scaled_position_is_divided_by_one_hundred() {
+    let extras = WireExtras {
+        scaled_position: Some([125, 1024 - 250, 375]),
+        ..WireExtras::default()
+    };
+    let mv = build_move_with(true, 7, 0.0, 0.0, 0.0, &extras);
+    let (_, moves) = decode(&build_rpc_payload(11, &real_stream(&[mv])));
+    let [mv] = &moves[..] else {
+        panic!("{moves:?}");
+    };
+    assert_eq!((mv.pos_x, mv.pos_y, mv.pos_z), (1.25, -2.5, 3.75));
+    assert_eq!((mv.vel_x, mv.vel_y, mv.vel_z), (4.0, 5.0, 6.0));
 }
 
 /// Cut the logical movement payload inside an otherwise complete envelope.
