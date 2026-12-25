@@ -51,7 +51,8 @@ from atomic_io import load_manifest, path_exists, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
-from wire_bits import (InputError, checkpoint_groups, iter_selected, parse_array, read_selected, text)
+from wire_bits import (PROPERTY_SUFFIX, InputError, checkpoint_groups, iter_selected, parse_array,
+                       read_selected, text)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -102,15 +103,12 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
     named two ways fails the run. `names` limits the result to those names; a
     suffix of `_<number>_<32 hex>` (the game's property GUID suffix) is
     removed first."""
-    import re
-
-    suffix = re.compile(r"_\d+_[0-9A-F]{32}$")
     found: dict = {}
 
     def add(handle, name):
         if not isinstance(name, str):
             raise ValueError(f"{group_suffix} declaration has no name")
-        name = suffix.sub("", name)
+        name = PROPERTY_SUFFIX.sub("", name)
         if names is not None and name not in names:
             return
         if not is_u32(handle):

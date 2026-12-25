@@ -11,7 +11,6 @@ from collections import Counter, defaultdict
 from contextlib import closing
 import json
 from pathlib import Path
-import re
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -24,7 +23,7 @@ import extract_gameplay_effects as gas
 import extract_map_targeting as maps
 from inventory_slots import BUILDS, INVENTORY, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import PROPERTY_SUFFIX, WireError, iter_selected, read_parquet, text
 
 INPUTS = (*gas.INPUTS, "events.parquet")
 PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
@@ -43,7 +42,7 @@ BAD_STATS = ("array windows that did not parse", "EffectLocations windows that d
 
 def checked_statistics(export, declared, build, *, collect=()):
     if stats.GROUP in declared:
-        actual = {h: (re.sub(r"_\d+_[0-9A-F]{32}$", "", name), checksum)
+        actual = {h: (PROPERTY_SUFFIX.sub("", name), checksum)
                   for h, (name, checksum) in declared[stats.GROUP].items()}
         partial = stats.CAST_SIGNATURE | stats.EFFECT_SIGNATURE
         if build in EARLY_STATISTIC:

@@ -22,7 +22,6 @@ single bit. The report counts these fallbacks and unreadable values.
 from __future__ import annotations
 
 import math
-import re
 import statistics
 import struct
 from collections import Counter, defaultdict
@@ -33,8 +32,9 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
-from wire_bits import (VALUE_COLUMNS, InputError, WireError, check_typed_column, exact_ref, iter_selected,
-                       load_net_guids, read_parquet, same_number, text_mask, valid_window, vector_double)
+from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, check_typed_column,
+                       exact_ref, iter_selected, load_net_guids, property_names, read_parquet,
+                       same_number, text_mask, valid_window, vector_double)
 
 SCHEMA_VERSION = 1
 PLAYER_STATE = PLAYER_STATE_GROUPS[0]  # Swiftplay replays name their player state otherwise
@@ -45,8 +45,6 @@ GAME_STATE_SUFFIXES = (
     "Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache",
 )
 FRAME_TIME = "MulticastUpdateServerPerformanceInfo.ServerFrameTimeMs"
-FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
-_FIELD_SUFFIX = re.compile(FIELD_SUFFIX)
 APPLY = "NetMulticastApplyForceModule."
 REMOVE = "NetMulticastRemoveForceModule."
 CROSSHAIR_FLOATS = (
@@ -240,19 +238,9 @@ def _resolver(export: Path):
     return name
 
 
-def _field_names(column):
-    """Strip property GUID suffixes once per name, including in plain exports."""
-    if isinstance(column, pa.ChunkedArray):
-        return pa.chunked_array([_field_names(chunk) for chunk in column.chunks], type=pa.string())
-    if not pa.types.is_dictionary(column.type) or not pa.types.is_string(column.type.value_type):
-        column = pc.dictionary_encode(pc.cast(column, pa.string()))
-    names = pc.replace_substring_regex(column.dictionary, FIELD_SUFFIX, "")
-    return names.take(column.indices)
-
-
 def _mask(batch):
     state_group = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
-    field = _field_names(batch.column("field_name"))
+    field = property_names(batch.column("field_name"))
     state = pc.and_(state_group, pc.is_in(field, pa.array(STATE_FIELDS)))
     callout = pc.and_(text_mask(batch, "group_path", pc.ends_with, CALLOUT_SUFFIX),
                       pc.equal(field, "CurrentRegion"))
@@ -279,7 +267,7 @@ def build(export: Path) -> dict:
         if len(row) < len(_COLUMNS):
             row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
         group, field = row["group_path"], row["field_name"]
-        field = _FIELD_SUFFIX.sub("", field)
+        field = PROPERTY_SUFFIX.sub("", field)
         if group in PLAYER_STATE_GROUPS:
             counts["player state rows"] += 1
             if row["actor_net_guid"] not in players:

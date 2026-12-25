@@ -189,6 +189,18 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual([(r["reward_name"], r["credits"]) for r in rows], [("WinRound", 3000)])
         self.assertEqual(counts["round ends: equal"], 1)
 
+    def test_reward_mask_preserves_nulls_and_sliced_local_dictionaries(self):
+        suffix = "_1_" + "A1" * 16
+        groups = [OEPI, OEPI, STATE, MONEY, MONEY, None, OEPI]
+        names = [rr.PLAYERS, rr.ARRAY + suffix, "Owner" + suffix, "Money",
+                 "Money" + suffix.lower(), "Owner", None]
+        table = pa.table({"group_path": groups, "field_name": names})
+        expected = [True, True, True, True, False, None, None]
+        self.assertEqual(rr._mask(table).to_pylist(), expected)
+        parts = [pa.table([c.dictionary_encode() for c in part.columns], names=table.column_names)
+                 for part in (table.slice(0, 2), table.slice(2))]
+        self.assertEqual(rr._mask(pa.concat_tables(parts).slice(1)).to_pylist(), expected[1:])
+
     def test_same_packet_money_and_truncation_respect_physical_order(self):
         _, counts, problems = self.build([
             rewards_window(10, 1, [(0, element("WinRound", 1, 3000))]),

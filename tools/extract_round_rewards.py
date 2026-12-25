@@ -24,7 +24,6 @@ differs from its parent window's leaf fails the run.
 from __future__ import annotations
 
 import bisect
-import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -36,14 +35,13 @@ from atomic_io import load_manifest, parquet_cli
 from export_scan import declaration_groups
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
-from wire_bits import InputError, iter_selected, parse_array, text
+from wire_bits import PROPERTY_SUFFIX, InputError, iter_selected, parse_array, property_names, text_mask
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
 ARRAY = "TrackedRewards"
 EORB = "EndOfRoundBeforeRewardsMoney"
 PLAYERS = "AllPlayersObfuscatedPlayerInformation"
-FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
 REWARDS_LEN = 9
 CREDITS_INDEX = 1
 #: The credit cap: every capped round end in the 60-export sample lands on it.
@@ -134,13 +132,14 @@ def subject_unique_id(raw: bytes, bit_count: int) -> str:
 
 
 def _mask(batch):
-    group = text(batch, "group_path")
-    name = pc.replace_substring_regex(text(batch, "field_name"), FIELD_SUFFIX, "")
-    ours = pc.and_(pc.equal(group, OEPI), pc.or_(
+    info = text_mask(batch, "group_path", pc.equal, OEPI)
+    name = property_names(batch.column("field_name"))
+    ours = pc.and_(info, pc.or_(
         pc.or_(pc.starts_with(name, ARRAY), pc.is_in(name, value_set=pa.array([EORB, "Owner"]))),
         pc.starts_with(name, PLAYERS)))
-    state_owner = pc.and_(pc.is_in(group, value_set=pa.array(PLAYER_STATE_GROUPS)), pc.equal(name, "Owner"))
-    money = pc.and_(pc.equal(group, MONEY_GROUP), pc.equal(name, "Money"))
+    state = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
+    state_owner = pc.and_(state, pc.equal(name, "Owner"))
+    money = pc.and_(text_mask(batch, "group_path", pc.equal, MONEY_GROUP), pc.equal(name, "Money"))
     return pc.or_(pc.or_(ours, state_owner), money)
 
 
@@ -161,7 +160,7 @@ def _declarations(manifest: dict, problems: list[str]) -> dict[int, str]:
                 raise ValueError("invalid OwnerExclusivePlayerInfo field")
             if handle in declared:
                 problems.append(f"repeated OwnerExclusivePlayerInfo handle {handle}")
-            declared[handle] = re.sub(FIELD_SUFFIX, "", name)
+            declared[handle] = PROPERTY_SUFFIX.sub("", name)
     return declared or {}
 
 
@@ -184,7 +183,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                "bit_count", "raw_bits", "value_i64", "value_bool"]
     for ordinal, row in iter_selected(export / "fields.parquet", columns, _mask):
         group, raw_name, actor, t = row["group_path"], row["field_name"], row["actor_net_guid"], row["time_ms"]
-        name = re.sub(FIELD_SUFFIX, "", raw_name) if raw_name is not None else None
+        name = PROPERTY_SUFFIX.sub("", raw_name) if raw_name is not None else None
         if group == MONEY_GROUP:
             if row["value_i64"] is not None:
                 money[actor].append((t, row["packet_id"], ordinal, row["value_i64"]))

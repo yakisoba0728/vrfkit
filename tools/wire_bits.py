@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from io import BytesIO
 import math
+import re
 import struct
 
 import numpy as np
@@ -14,6 +15,7 @@ import pyarrow.parquet as pq
 
 MAX_ELEMENTS = 4096
 MAX_FIELDS = 128
+PROPERTY_SUFFIX = re.compile(r"_\d+_[0-9A-F]{32}$")
 _VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 VALUE_COLUMNS = tuple(_VALUE_TYPES)
 
@@ -491,6 +493,16 @@ def value_masks(batch, *, with_overlap=False):
 def text(batch, name):
     """A batch column as strings, for Arrow-side masks."""
     return pc.cast(batch.column(name), pa.string())
+
+
+def property_names(column):
+    """Strip the GUID suffix once per distinct name, including in plain exports."""
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array([property_names(chunk) for chunk in column.chunks], type=pa.string())
+    if not pa.types.is_dictionary(column.type) or not pa.types.is_string(column.type.value_type):
+        column = pc.dictionary_encode(pc.cast(column, pa.string()))
+    names = pc.replace_substring_regex(column.dictionary, PROPERTY_SUFFIX.pattern, "")
+    return names.take(column.indices)
 
 
 def _string_dictionary(column):
