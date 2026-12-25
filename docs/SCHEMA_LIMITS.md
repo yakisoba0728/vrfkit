@@ -14,6 +14,7 @@ exports and checkpoint schema tables:
 | --- | ---: |
 | Registered groups per cache | 4,096 |
 | Declared field slots across those groups, including holes | 1,048,576 |
+| Declarations that rebuild every group lookup | 256 |
 
 These are configurable resource policies, not assertions about the game's wire
 format. The existing per-group wire checks remain separate. One million slots
@@ -35,6 +36,13 @@ an index with a new group releases the old group's charge. Alias and index
 changes retain their existing merge behavior. An alias never takes a key from
 the group whose own path it is. `clear` resets usage and keeps the configured
 limits.
+
+A new spelling of a registered path, and an index reused for a new path, each
+rebuild every group lookup. With 4,096 groups that takes about 2 ms per
+12-byte command, so an unbounded run of them could hold the parser for hours. The
+budget counts both and refuses the next one. A path that only moves to a new
+index is updated in place and costs nothing. Exporting 57 replays with
+`--checkpoints`, up to 8 from each of 29 builds, rebuilt the lookups 0 times.
 
 `release_group_lookup_tables` and `release_lookup_tables` retain the groups
 and their slot charges. Group lookups miss until the next successful

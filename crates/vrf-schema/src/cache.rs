@@ -31,6 +31,10 @@ pub struct SchemaLimits {
     pub max_groups: usize,
     /// Maximum declared field slots across all registered groups.
     pub max_field_slots: usize,
+    /// Maximum declarations that rebuild every group lookup: a new spelling of
+    /// a group's path, or an index reused for a new path. A few wire bytes buy
+    /// milliseconds of work over a full table, and no measured replay does it.
+    pub max_lookup_rebuilds: usize,
 }
 
 impl Default for SchemaLimits {
@@ -38,6 +42,7 @@ impl Default for SchemaLimits {
         Self {
             max_groups: 4_096,
             max_field_slots: 1_048_576,
+            max_lookup_rebuilds: 256,
         }
     }
 }
@@ -56,6 +61,13 @@ impl SchemaLimits {
         self.max_field_slots = max_field_slots;
         self
     }
+
+    /// These limits with at most `max_lookup_rebuilds` lookup rebuilds.
+    #[must_use]
+    pub const fn with_max_lookup_rebuilds(mut self, max_lookup_rebuilds: usize) -> Self {
+        self.max_lookup_rebuilds = max_lookup_rebuilds;
+        self
+    }
 }
 
 /// A registered NetGUID: its path and its outer GUID, if any.
@@ -70,6 +82,8 @@ struct GroupAdmission {
     existing_by_path: Option<usize>,
     existing_by_index: Option<usize>,
     field_slots: usize,
+    /// The declaration retires lookup keys only a rebuild can take back.
+    rebuilds: bool,
 }
 
 /// Replay-wide schema accumulator: hashed lookups, and fields indexed by
@@ -88,6 +102,8 @@ pub struct NetGuidCache {
     limits: SchemaLimits,
     /// Sum of declared slots across `groups`, including holes.
     field_slots: usize,
+    /// Lookup rebuilds spent against [`SchemaLimits::max_lookup_rebuilds`].
+    lookup_rebuilds: usize,
     /// NetGUID value -> object path and outer NetGUID (containment hierarchy),
     /// in one table so a GUID costs one slot and one hash.
     guids: FxHashMap<u32, GuidEntry>,
@@ -204,14 +220,14 @@ impl NetGuidCache {
     ) -> Result<usize> {
         let admission = self.admit_group(&path, path_name_index, declared_slots as usize)?;
         if let Some(idx) = admission.existing_by_path {
-            let group = &mut self.groups[idx];
-            if group.path == path && group.path_name_index == path_name_index {
+            if !admission.rebuilds {
                 // A declaration contains no populated fields to merge. Keep
                 // the existing slots and grow only when the declaration does.
-                // Identical identity leaves every lookup key unchanged.
-                if declared_slots as usize > group.fields.len() {
-                    group.fields.resize(declared_slots as usize, None);
+                let fields = &mut self.groups[idx].fields;
+                if declared_slots as usize > fields.len() {
+                    fields.resize(declared_slots as usize, None);
                 }
+                self.move_to_index(idx, path_name_index);
                 self.field_slots = admission.field_slots;
                 self.schema_generation = self.schema_generation.wrapping_add(1);
                 return Ok(idx);
@@ -293,10 +309,22 @@ impl NetGuidCache {
         if field_slots > self.limits.max_field_slots {
             return Err(overflow());
         }
+        let rebuilds = match existing_by_path {
+            Some(idx) => self.groups[idx].path != path,
+            None => existing_by_index.is_some(),
+        };
+        if rebuilds && self.lookup_rebuilds >= self.limits.max_lookup_rebuilds {
+            return Err(SchemaError::ResourceLimit {
+                resource: "group lookup rebuilds",
+                requested: self.lookup_rebuilds.saturating_add(1),
+                limit: self.limits.max_lookup_rebuilds,
+            });
+        }
         Ok(GroupAdmission {
             existing_by_path,
             existing_by_index,
             field_slots,
+            rebuilds,
         })
     }
 
@@ -305,20 +333,14 @@ impl NetGuidCache {
             existing_by_path,
             existing_by_index,
             field_slots,
+            rebuilds,
         } = admission;
         let idx = if let Some(idx) = existing_by_path {
             // The same class re-declaring or extending its group: its handle
             // slots stay valid and are kept.
-            let identity_changed = self.groups[idx].path != group.path
-                || self.groups[idx].path_name_index != group.path_name_index;
             self.groups[idx].merge_slots(group.fields);
             self.groups[idx].path = group.path;
-            self.groups[idx].path_name_index = group.path_name_index;
-            // Only a changed spelling or index retires lookup keys. Field
-            // updates leave the path, index and leaf indexes exactly intact.
-            if identity_changed {
-                self.rebuild_group_indexes();
-            }
+            self.move_to_index(idx, group.path_name_index);
             idx
         } else if let Some(idx) = existing_by_index {
             // The index was reused for a path never seen: replace the group,
@@ -326,8 +348,6 @@ impl NetGuidCache {
             // new class never declared.
             self.groups[idx] = group;
             self.replaced_export_groups += 1;
-            // The old class's spellings and leaf claim go with it.
-            self.rebuild_group_indexes();
             idx
         } else {
             // A new group retires no key, so it registers alone rather than by
@@ -337,10 +357,25 @@ impl NetGuidCache {
             self.index_group(idx);
             idx
         };
+        if rebuilds {
+            // The old spellings and leaf claim go with the old path.
+            self.lookup_rebuilds += 1;
+            self.rebuild_group_indexes();
+        }
 
         self.field_slots = field_slots;
         self.schema_generation = self.schema_generation.wrapping_add(1);
         idx
+    }
+
+    /// Give group `idx` its new `path_name_index`. No two groups share one, so
+    /// this leaves what a rebuild would.
+    fn move_to_index(&mut self, idx: usize, path_name_index: u32) {
+        let old = std::mem::replace(&mut self.groups[idx].path_name_index, path_name_index);
+        if old != path_name_index {
+            self.by_index.remove(&old);
+            self.by_index.insert(path_name_index, idx);
+        }
     }
 
     /// Rebuild every lookup from `groups` after a merge or replacement, which
@@ -358,8 +393,8 @@ impl NetGuidCache {
 
     /// Register group `idx` in the lookups: every spelling of its path, its
     /// `path_name_index`, and its leaf. A group's own path always wins its key;
-    /// otherwise a later registration wins a spelling or an index. A second
-    /// claimant turns a leaf ambiguous.
+    /// between aliases the group later in `groups` does. A second claimant
+    /// turns a leaf ambiguous.
     ///
     /// For a group just pushed this leaves what a full rebuild would, since the
     /// maps already equal a rebuild of the older groups; the cache tests hold
@@ -626,6 +661,7 @@ impl NetGuidCache {
         self.by_leaf.clear();
         self.groups.clear();
         self.field_slots = 0;
+        self.lookup_rebuilds = 0;
         self.guids.clear();
     }
 
