@@ -24,14 +24,16 @@ use vrf_container::{
     EventValidation, EventValidationError, known_event_word_count, parse_event_chunk,
     validate_known_event,
 };
+use vrf_decode::OverlayErrorReport;
 use vrf_export::{
     ActorsTable, EventRecord, EventsTable, FieldsTable, MovementTable, NetGuidsTable,
     PartialRecord, PartialsTable,
 };
+use vrf_schema::NetGuidCache;
 
 use crate::error::{CliError, io_at};
 use crate::manifest::{self, ManifestQuality};
-use crate::pass::{Chunk, Pass, Replay, net_guid_record, sorted_net_guid_entries};
+use crate::pass::{Chunk, Pass, PassSummary, Replay, net_guid_record, sorted_net_guid_entries};
 use crate::reader_input::{CheckpointInput, FileInput};
 use publish::OutputTransaction;
 pub(crate) use summary::RunTotals;
@@ -86,6 +88,151 @@ impl Options<'_> {
             eprintln!("export: {message}");
         }
     }
+
+    /// The main walk's progress callback: fails once cancelled and, with
+    /// `progress`, reports at the end and at most every 500 ms before it.
+    fn main_progress(&self, start: Instant) -> impl FnMut(u64, u64) -> Result<(), CliError> + '_ {
+        let mut last = start;
+        move |position, len| {
+            self.check()?;
+            if self.progress && (position == len || last.elapsed().as_millis() >= 500) {
+                eprintln!(
+                    "export: main {}% ({position}/{len} bytes)",
+                    position.saturating_mul(100) / len.max(1)
+                );
+                last = Instant::now();
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The tables the main pass writes as it walks. `net_guids` is not one: it is
+/// written from the cache once the walk is over.
+struct MainTables<W: Write + Send> {
+    fields: TableSink<FieldsTable, W>,
+    movement: TableSink<MovementTable, W>,
+    actors: TableSink<ActorsTable, W>,
+    events: TableSink<EventsTable, W>,
+    partials: TableSink<PartialsTable, W>,
+}
+
+impl<W: Write + Send + 'static> MainTables<W> {
+    /// Every table's writer, over `create(file name)`. Unless `serial`,
+    /// `fields` and `movement` encode on their own threads; the others are a
+    /// couple of hundred rows, far below a thread's worth of encoding.
+    fn open(
+        mut create: impl FnMut(&str) -> Result<W, CliError>,
+        serial: bool,
+    ) -> Result<Self, CliError> {
+        Ok(Self {
+            fields: TableSink::open(&mut create, "fields", serial)?,
+            movement: TableSink::open(&mut create, "movement", serial)?,
+            actors: TableSink::open(&mut create, "actors", true)?,
+            events: TableSink::open(&mut create, "events", true)?,
+            partials: TableSink::open(&mut create, "partials", true)?,
+        })
+    }
+
+    /// Decode one chunk of the main stream into the tables.
+    fn write_chunk(
+        &mut self,
+        chunk: Chunk<'_>,
+        pass: &mut Pass<'_>,
+        totals: &mut RunTotals,
+    ) -> Result<(), CliError> {
+        match chunk {
+            Chunk::Event(payload) => write_event(payload, &mut self.events, totals)?,
+            Chunk::ReplayData(frames, unread) => {
+                pass.walk(frames, &mut totals.sink, |buffers| {
+                    self.fields.append(&mut buffers.fields)?;
+                    totals.movement_rows += buffers.movement.len() as u64;
+                    self.movement.append(&mut buffers.movement)?;
+                    self.actors.append(&mut buffers.actors)?;
+                    if !buffers.partials.is_empty() {
+                        push_partials(
+                            &mut self.partials,
+                            buffers.partials.drain(..),
+                            &mut totals.partial_rows,
+                            &mut totals.partial_bits,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                totals.record_replay_data(unread);
+            }
+            Chunk::Checkpoint(_) => {}
+        }
+        Ok(())
+    }
+
+    /// End the pass, write its last partial rows and release its decode state,
+    /// so the writers' final row groups do not run beside the reader, channel
+    /// state and record buffers. Then close every table but `partials`, which
+    /// still takes the snapshot pass's rows. The writers are joined here, so
+    /// their files are complete and their results checked before the elapsed
+    /// time is taken and any size is read.
+    fn finish_main_pass(
+        mut self,
+        mut pass: Pass<'_>,
+        totals: &mut RunTotals,
+    ) -> Result<(PassSummary, TableSink<PartialsTable, W>), CliError> {
+        pass.finish();
+        push_partials(
+            &mut self.partials,
+            pass.buffers.partials.drain(..),
+            &mut totals.partial_rows,
+            &mut totals.partial_bits,
+        )?;
+        let mut summary = pass.into_summary();
+        summary.cache.release_group_lookup_tables();
+
+        self.fields.finish()?;
+        self.movement.finish()?;
+        self.actors.finish()?;
+        self.events.finish()?;
+        Ok((summary, self.partials))
+    }
+}
+
+/// Write `net_guids.parquet`. After the pass: a GUID's outer may be declared in
+/// a later chunk than the one that first referenced it.
+fn write_net_guids<W: Write + Send + 'static>(
+    create: impl FnOnce(&str) -> Result<W, CliError>,
+    cache: &mut NetGuidCache,
+    totals: &mut RunTotals,
+) -> Result<(), CliError> {
+    let net_guids = sorted_net_guid_entries(cache);
+    totals.net_guid_rows = net_guids.len();
+    let mut table = TableSink::<NetGuidsTable, _>::open(create, "net_guids", true)?;
+    table.extend(net_guids.iter().map(net_guid_record))?;
+    drop(net_guids);
+    table.finish()?;
+    cache.release_guid_lookup_tables();
+    Ok(())
+}
+
+/// Fold what the snapshot pass left for this thread into the main pass's and
+/// close `partials.parquet`, which is ordered by pass, then stream position.
+/// Returns both passes' decode errors: the only place a checkpoint-only one
+/// surfaces.
+fn absorb_checkpoint_pass<W: Write + Send + 'static>(
+    checkpoints: Option<&mut checkpoints::CheckpointPass>,
+    mut partials: TableSink<PartialsTable, W>,
+    totals: &mut RunTotals,
+) -> Result<OverlayErrorReport, CliError> {
+    let mut error_report = std::mem::take(&mut totals.sink.overlay.error_report);
+    if let Some(cp) = checkpoints {
+        error_report.merge_from(&cp.stats.sink.overlay.error_report);
+        push_partials(
+            &mut partials,
+            cp.partials.drain(..),
+            &mut cp.stats.partial_rows,
+            &mut cp.stats.partial_bits,
+        )?;
+    }
+    partials.finish()?;
+    Ok(error_report)
 }
 
 /// The abort the main pass raises against a concurrent snapshot pass.
@@ -166,11 +313,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         Ok(BufWriter::new(file))
     };
 
-    let mut actors = TableSink::<ActorsTable, _>::open(create, "actors", true)?;
-    // A couple of hundred rows, so inline like `actors`: far below a thread's
-    // worth of encoding.
-    let mut events = TableSink::open(create, "events", true)?;
-    let mut partials = TableSink::open(create, "partials", true)?;
+    let mut tables = MainTables::open(create, options.serial)?;
     // A serial run opens the snapshot tables only after the main pass is
     // done and released, so the two passes' encoders and decode state never
     // coexist; a concurrent one needs them up front.
@@ -178,24 +321,10 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         .then(|| checkpoints::CheckpointWriters::new(create, false))
         .transpose()?;
 
-    let mut fields = TableSink::<FieldsTable, _>::open(create, "fields", options.serial)?;
-    let mut movement = TableSink::<MovementTable, _>::open(create, "movement", options.serial)?;
-
     let mut pass = Pass::new(&replay)?;
     let mut totals = RunTotals::default();
 
-    let mut last = start;
-    let mut progress = |position: u64, len: u64| {
-        options.check()?;
-        if options.progress && (position == len || last.elapsed().as_millis() >= 500) {
-            eprintln!(
-                "export: main {}% ({position}/{len} bytes)",
-                position.saturating_mul(100) / len.max(1)
-            );
-            last = Instant::now();
-        }
-        Ok(())
-    };
+    let mut progress = options.main_progress(start);
     options.stage("main");
     // Raised when the main pass fails, so a concurrent snapshot pass stops at
     // its next chunk instead of decoding the rest of a replay whose export
@@ -207,31 +336,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
             false,
             options.serial,
             &mut progress,
-            &mut |chunk| {
-                match chunk {
-                    Chunk::Event(payload) => write_event(payload, &mut events, &mut totals)?,
-                    Chunk::ReplayData(frames, unread) => {
-                        pass.walk(frames, &mut totals.sink, |buffers| {
-                            fields.append(&mut buffers.fields)?;
-                            totals.movement_rows += buffers.movement.len() as u64;
-                            movement.append(&mut buffers.movement)?;
-                            actors.append(&mut buffers.actors)?;
-                            if !buffers.partials.is_empty() {
-                                push_partials(
-                                    &mut partials,
-                                    buffers.partials.drain(..),
-                                    &mut totals.partial_rows,
-                                    &mut totals.partial_bits,
-                                )?;
-                            }
-                            Ok(())
-                        })?;
-                        totals.record_replay_data(unread);
-                    }
-                    Chunk::Checkpoint(_) => {}
-                }
-                Ok(())
-            },
+            &mut |chunk| tables.write_chunk(chunk, &mut pass, &mut totals),
         )
     };
     let run_checkpoints = |input: CheckpointInput, writers| {
@@ -264,35 +369,8 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
     options.check()?;
     options.stage("finishing tables");
 
-    // End the pass and release its decode state before joining the
-    // table writers, so their final row groups do not run beside the
-    // reader, channel state and record buffers.
-    pass.finish();
-    push_partials(
-        &mut partials,
-        pass.buffers.partials.drain(..),
-        &mut totals.partial_rows,
-        &mut totals.partial_bits,
-    )?;
-    let mut summary = pass.into_summary();
-    summary.cache.release_group_lookup_tables();
-
-    // Joined before the elapsed time is taken and any file size is read,
-    // so both files are complete and both results are checked.
-    fields.finish()?;
-    movement.finish()?;
-    actors.finish()?;
-    events.finish()?;
-
-    // After the pass: a GUID's outer may be declared in a later chunk
-    // than the one that first referenced it.
-    let net_guids = sorted_net_guid_entries(&summary.cache);
-    totals.net_guid_rows = net_guids.len();
-    let mut net_guid_table = TableSink::<NetGuidsTable, _>::open(create, "net_guids", true)?;
-    net_guid_table.extend(net_guids.iter().map(net_guid_record))?;
-    drop(net_guids);
-    net_guid_table.finish()?;
-    summary.cache.release_guid_lookup_tables();
+    let (mut summary, partials) = tables.finish_main_pass(pass, &mut totals)?;
+    write_net_guids(create, &mut summary.cache, &mut totals)?;
 
     if let Some(input) = serial_input {
         options.stage("checkpoints");
@@ -300,21 +378,7 @@ pub fn run(vrf_path: &str, out_dir: &str, options: Options<'_>) -> Result<(), Cl
         checkpoints = Some(run_checkpoints(input, writers)?);
     }
     options.check()?;
-
-    // Both passes' decode errors: the only place a checkpoint-only one surfaces.
-    let mut error_report = std::mem::take(&mut totals.sink.overlay.error_report);
-    // After every main-pass row: partials.parquet is ordered by pass, then
-    // stream position.
-    if let Some(cp) = checkpoints.as_mut() {
-        error_report.merge_from(&cp.stats.sink.overlay.error_report);
-        push_partials(
-            &mut partials,
-            cp.partials.drain(..),
-            &mut cp.stats.partial_rows,
-            &mut cp.stats.partial_bits,
-        )?;
-    }
-    partials.finish()?;
+    let error_report = absorb_checkpoint_pass(checkpoints.as_mut(), partials, &mut totals)?;
 
     let net_stats = &summary.net;
     totals.export_groups = summary.cache.group_count();
