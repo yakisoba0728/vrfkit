@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from contextlib import closing
+from operator import itemgetter
 from pathlib import Path
 
 import pyarrow as pa
@@ -20,8 +20,9 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
 from export_scan import is_u32
-from player_identity import FINAL_PROVENANCE, load_player_bodies
-from wire_bits import InputError, iter_selected, read_parquet, require_u32_keys, text_mask
+from player_identity import FINAL_PROVENANCE, player_bodies
+from wire_bits import (InputError, column_records, iter_selected, read_parquet,
+                       require_u32_keys, text_mask)
 
 
 JOIN_KEYS = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
@@ -85,24 +86,33 @@ def _reference(rows: list[dict], field: str) -> dict:
     }
 
 
-def build(export_dir: Path) -> dict:
+def _sources(export_dir):
+    """Share the field projection while resolving identity before actor joins."""
     manifest = load_manifest(export_dir)
-    bodies = load_player_bodies(export_dir, manifest)
-    players = bodies.subjects
-    conflicting_player_guids = bodies.conflicts
-    actors = read_parquet(export_dir / "actors.parquet",
-                           columns=list(ACTOR_COLUMNS)).to_pylist()
+    names = pa.array(["Owner", "Instigator", "SpawnedCharacter"])
+    spawned, references = [], []
+    for ordinal, row in iter_selected(export_dir / "fields.parquet", list(FIELD_COLUMNS),
+                                      lambda b: text_mask(b, "field_name", pc.is_in, names)):
+        if row["field_name"] == "SpawnedCharacter":
+            spawned.append(row)
+        else:
+            references.append((ordinal, row))
+    bodies = player_bodies(manifest, spawned)
+    actors = list(column_records(read_parquet(
+        export_dir / "actors.parquet", columns=list(ACTOR_COLUMNS))))
     for ordinal, row in enumerate(actors):
         require_u32_keys(ordinal, row, "actors", *JOIN_KEYS)
-    owner_names = pa.array(["Owner", "Instigator"])
-    fields = iter_selected(export_dir / "fields.parquet", list(FIELD_COLUMNS),
-                           lambda batch: text_mask(batch, "field_name", pc.is_in, owner_names))
     fields_by_actor = defaultdict(list)
-    with closing(fields):
-        for ordinal, row in fields:
-            require_u32_keys(ordinal, row, "fields", *JOIN_KEYS)
-            fields_by_actor[row["actor_net_guid"]].append(row)
+    for ordinal, row in references:
+        require_u32_keys(ordinal, row, "fields", *JOIN_KEYS)
+        fields_by_actor[row["actor_net_guid"]].append(row)
+    return bodies, actors, fields_by_actor
 
+
+def build(export_dir: Path) -> dict:
+    bodies, actors, fields_by_actor = _sources(export_dir)
+    players = bodies.subjects
+    conflicting_player_guids = bodies.conflicts
     open_instances: dict[tuple[int, int], dict] = {}
     open_by_channel: dict[int, tuple[int, int]] = {}
     open_by_actor: dict[int, tuple[int, int]] = {}
@@ -175,7 +185,8 @@ def build(export_dir: Path) -> dict:
         }
         records.append(record)
 
-    for row in sorted(actors, key=lambda r: (_position(r), r["channel_index"])):
+    actors.sort(key=itemgetter("time_ms", "packet_id", "channel_index"))
+    for row in actors:
         event_counts[row["event"]] += 1
         guid, channel = row["actor_net_guid"], row["channel_index"]
         key = guid, channel

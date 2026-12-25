@@ -73,6 +73,8 @@ class AbilityLifecycleTests(TempDirTestCase):
                          "spawned_character_history_reference")
         self.assertEqual(doc["totals"]["linked_via_non_final_spawned_character"], 1)
         self.assertEqual(doc["totals"]["player_identity"]["non_final_spawned_character_pawns"], 1)
+        again, main, checkpoints = self.counted_field_scans(lifecycle.build, self.root)
+        self.assertEqual((again, main, checkpoints), (doc, 1, 0))
 
     def test_dormant_is_last_seen_evidence_and_not_close(self):
         path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"

@@ -225,10 +225,10 @@ class TempDirTestCase(unittest.TestCase):
                 self.assertTrue(readers)
                 self.assertTrue(all(reader.closed for reader in readers))
 
-    def counted_field_scans(self, extract, source, out):
+    def counted_field_scans(self, extract, *args):
         """Count main and checkpoint fields readers and verify both were closed."""
         with retained_parquet_readers() as readers:
-            receipt = extract(source, out)
+            receipt = extract(*args)
             self.assertTrue(readers and all(reader.closed for reader in readers))
             names = [Path(reader.test_path).name for reader in readers]
         return receipt, names.count("fields.parquet"), names.count("checkpoint_fields.parquet")
