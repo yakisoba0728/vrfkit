@@ -6,9 +6,9 @@ never closes. On Windows an open handle blocks the next atomic replace or
 cleanup of that file, and nothing fails until it does. This reads the source
 (like test_text_io_encoding.py), so a reader added later is held to the rule.
 
-A call is owned when it is part of a `with` item (`with pq.ParquetFile(p) as f`)
-or sits in the body of a `with` that opened the file it reads (`open`,
-`Path.open`, `pa.OSFile`, `pa.memory_map`): that handle's `with` closes it.
+A `with` item owns the reader if it manages the result directly or via
+`contextlib.closing`. A reader can also borrow a file handle while its
+`with` block is still open, including handles opened by `tempfile`.
 Names are resolved through the imports, so `from pyarrow.parquet import
 read_table` and `import pyarrow.parquet as parquet` are caught too.
 """
@@ -76,17 +76,47 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
             "with pa.OSFile(p, 'rb') as s:\n    pq.read_table(other)": 1,
             "import tempfile\nimport pyarrow.parquet as pq\n"
             "with tempfile.SpooledTemporaryFile() as s:\n    pq.read_table(other)": 1,
+            "import tempfile\nimport pyarrow.parquet as pq\n"
+            "with tempfile.NamedTemporaryFile() as s:\n    pq.read_table(other)": 1,
+            "import tempfile\nimport pyarrow.parquet as pq\n"
+            "with tempfile.TemporaryFile() as s:\n    pq.read_table(other)": 1,
+            "import os\nimport pyarrow.parquet as pq\n"
+            "with os.fdopen(fd, 'rb') as f:\n    pq.read_table(other)": 1,
+            pq + "with contextlib.closing(open(p, 'rb')) as s:\n    pq.read_table(other)": 1,
+            pq + "with contextlib.closing(pq.ParquetFile(p)) as f:\n    pq.read_table(other)": 1,
+            pq + "with suppress(pq.read_table(p)):\n    pq.read_table(other)": 2,
+            pq + "with other.closing(pq.ParquetFile(p)):\n    pass": 1,
             # owned
             pq + "with pq.ParquetFile(p) as f:\n    f.read()": 0,
             pq + "with pq.ParquetFile(p, pre_buffer=False) as f, other() as g:\n    pass": 0,
             pq + "with contextlib.closing(pq.ParquetFile(p)) as f:\n    pass": 0,
             pq + "with p.open('rb') as s:\n    pq.read_table(s)": 0,
+            pq + "with Path(p).open('rb') as s:\n    pq.read_table(s)": 0,
+            pq + "def use():\n    with close(PF(p)) as f:\n        pq.read_table(f)\n"
+            "from contextlib import closing as close\nfrom pyarrow.parquet import ParquetFile as PF": 0,
             pq + "with open(p, 'rb') as s:\n    f = pq.ParquetFile(s)": 0,
             pq + "with open(a, 'rb') as x, open(b, 'rb') as y:\n    pq.read_table(x)": 0,
             "import pyarrow as pa\nimport pyarrow.parquet as pq\n"
             "with pa.OSFile(p, 'rb') as s:\n    pq.read_table(s)": 0,
             "import tempfile\nimport pyarrow.parquet as pq\n"
             "with tempfile.SpooledTemporaryFile() as s:\n    pq.read_table(s)": 0,
+            "import tempfile\nimport pyarrow.parquet as pq\n"
+            "with tempfile.NamedTemporaryFile() as s:\n    pq.read_table(s)": 0,
+            "import tempfile\nimport pyarrow.parquet as pq\n"
+            "with tempfile.TemporaryFile() as s:\n    pq.read_table(s)": 0,
+            "import os\nimport pyarrow.parquet as pq\n"
+            "with os.fdopen(fd, 'rb') as f:\n    pq.read_table(f)": 0,
+            "from tempfile import NamedTemporaryFile as tmp\nimport pyarrow.parquet as pq\n"
+            "with tmp() as f:\n    pq.read_table(f)": 0,
+            "from builtins import open as o\nimport pyarrow.parquet as pq\n"
+            "with o(p, 'rb') as f:\n    pq.read_table(f)": 0,
+            "from pyarrow.parquet import ParquetFile as PF\nimport pyarrow.parquet as pq\n"
+            "with PF(p) as f:\n    pq.read_table(f)": 0,
+            pq + "with contextlib.closing(open(p, 'rb')) as s:\n    pq.read_table(s)": 0,
+            pq + "with contextlib.closing(pq.ParquetFile(p)) as f:\n    pq.read_table(f)": 0,
+            "from pyarrow.parquet import ParquetFile as PF\nimport pyarrow.parquet as pq\n"
+            "with contextlib.closing(PF(p)) as f:\n    pq.read_table(f)": 0,
+            pq + "with suppress(pq.read_table(p)):\n    pass": 1,
             # not a reader
             pq + "pq.write_table(t, p)": 0,
             "import other\nother.read_table(p)": 0,

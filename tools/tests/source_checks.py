@@ -23,7 +23,10 @@ READERS = {
 }
 #: A `with` item whose last name segment is one of these opens the file the
 #: body then reads, so the body's readers are owned by that handle.
-HANDLE_OPENERS = {"open", "OSFile", "memory_map", "ParquetFile", "SpooledTemporaryFile"}
+HANDLE_OPENERS = {
+    "open", "fdopen", "OSFile", "memory_map", "ParquetFile",
+    "SpooledTemporaryFile", "NamedTemporaryFile", "TemporaryFile",
+}
 
 
 def _mode(node: ast.Call, position: int) -> ast.expr | None:
@@ -103,10 +106,37 @@ def _eager_calls(node: ast.AST):
 
 def _uses_text(keywords: dict[str, ast.expr]) -> bool:
     """Text mode can be implicit in encoding/errors, or a non-literal flag."""
-    return "encoding" in keywords or "errors" in keywords or any(
+    return any(
         name in keywords
         and not (isinstance(keywords[name], ast.Constant) and not keywords[name].value)
-        for name in ("text", "universal_newlines"))
+        for name in ("encoding", "errors", "text", "universal_newlines"))
+
+
+def _unowned(readers, contexts, imports):
+    """Only the object being managed or a read from its handle is owned."""
+    if not readers:
+        return []
+    owned = set()
+    for context in contexts:
+        handles = set()
+        for item in context.items:
+            call = item.context_expr
+            if handles:
+                owned.update(n for n in _eager_calls(call) if _references_handle(n, handles))
+            if (isinstance(call, ast.Call) and len(call.args) == 1 and not call.keywords
+                    and _target(call.func, imports) in ("closing", "contextlib.closing")):
+                call = call.args[0]
+            if not isinstance(call, ast.Call):
+                continue
+            target = _target(call.func, imports) or getattr(call.func, "attr", "")
+            if target.rpartition(".")[2] in HANDLE_OPENERS:
+                owned.add(call)
+                if isinstance(item.optional_vars, ast.Name):
+                    handles.add(item.optional_vars.id)
+        if handles:
+            for statement in context.body:
+                owned.update(n for n in _eager_calls(statement) if _references_handle(n, handles))
+    return [call.lineno for call in readers if call not in owned]
 
 
 def _scan(source: str, filename: str) -> dict:
@@ -116,7 +146,7 @@ def _scan(source: str, filename: str) -> dict:
     subprocess_modules: set[str] = set()
     subprocess_functions: set[str] = set()
     imports: dict[str, str] = {}
-    owned: set[ast.Call] = set()
+    contexts = []
     calls: list[ast.Call] = []
 
     # Walking every file dominates these checks. Keep ast.walk's breadth-first
@@ -144,17 +174,7 @@ def _scan(source: str, filename: str) -> dict:
                     if alias.name in SUBPROCESS_CALLS:
                         subprocess_functions.add(alias.asname or alias.name)
         elif node_type is ast.With or node_type is ast.AsyncWith:
-            handles: set[str] = set()
-            for item in node.items:
-                owned.update(_eager_calls(item.context_expr))
-                opens_handle = (
-                    isinstance(item.context_expr, ast.Call)
-                    and (_dotted(item.context_expr.func) or "").rpartition(".")[2] in HANDLE_OPENERS)
-                if opens_handle and isinstance(item.optional_vars, ast.Name):
-                    handles.add(item.optional_vars.id)
-            if handles:
-                for statement in node.body:
-                    owned.update(n for n in _eager_calls(statement) if _references_handle(n, handles))
+            contexts.append(node)
         elif node_type is ast.Call:
             calls.append(node)
         for field in node._fields:
@@ -168,7 +188,7 @@ def _scan(source: str, filename: str) -> dict:
 
     flagged_text, checked_text = [], 0
     flagged_subprocess, checked_subprocess = [], 0
-    flagged_parquet, checked_parquet = [], 0
+    readers = []
     for node in calls:
         func = node.func
 
@@ -190,14 +210,12 @@ def _scan(source: str, filename: str) -> dict:
                     flagged_subprocess.append(node.lineno)
 
         if target in READERS:
-            checked_parquet += 1
-            if node not in owned:
-                flagged_parquet.append(node.lineno)
+            readers.append(node)
 
     return {
         unencoded_text_io: (flagged_text, checked_text),
         undecided_subprocess_text: (flagged_subprocess, checked_subprocess),
-        unowned_parquet_readers: (flagged_parquet, checked_parquet),
+        unowned_parquet_readers: (_unowned(readers, contexts, imports), len(readers)),
     }
 
 
@@ -218,5 +236,5 @@ def undecided_subprocess_text(source: str, filename: str = "<source>") -> tuple[
 
 
 def unowned_parquet_readers(source: str, filename: str = "<source>") -> tuple[list[int], int]:
-    """Lines of reader calls outside a with statement, and the reader call count."""
+    """Lines of reader calls without a managed reader or handle, and their total checked."""
     return _scan(source, filename)[unowned_parquet_readers]

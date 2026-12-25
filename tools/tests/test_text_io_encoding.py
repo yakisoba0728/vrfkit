@@ -3,8 +3,9 @@
 Without `encoding=`, Python decodes with the locale's code page (cp949 on a Korean
 Windows host), and CI cannot see it: every job sets PYTHONUTF8=1. So this reads the source.
 
-Checked: Path.read_text/write_text, builtin/io open, os.fdopen and Path.open, unless the
-mode is binary; `<module>.open` (tarfile.open, ...) has another signature and is skipped.
+Checks cover Path.read_text/write_text, builtin/io open, os.fdopen, Path.open and
+temporary files in text mode. Other module openers such as tarfile.open have
+different signatures and are skipped.
 Text-mode subprocess calls decode a child's output with the locale too, so each must name
 `encoding=` and an explicit `errors=`. The same applies to TextIOWrapper,
 which decodes file-backed child output.
@@ -52,7 +53,15 @@ class TextIoEncodingTests(unittest.TestCase):
             "import subprocess\nsubprocess.run(c, errors='replace')": 1,
             "import subprocess as sp\nsp.Popen(c, text=True)": 1,
             "from subprocess import check_output\ncheck_output(c, text=True)": 1,
+            "import subprocess\nsubprocess.run(c, encoding=None)": 0,
+            "import subprocess\nsubprocess.run(c, errors=None)": 0,
+            "import subprocess\nsubprocess.run(c, encoding=None, errors=None)": 0,
+            "import subprocess\nsubprocess.run(c, text=True, encoding=None)": 1,
+            "import subprocess\nsubprocess.run(c, text=True, errors=None)": 1,
+            "import subprocess\nsubprocess.run(c, text=True, encoding=None, errors=None)": 1,
+            "import subprocess\nsubprocess.run(c, text=False, encoding=None)": 0,
             "import subprocess\nsubprocess.run(c, text=True, encoding='utf-8', errors='strict')": 0,
+            "import subprocess\nsubprocess.run(c, encoding='utf-8', errors='strict')": 0,
             "import subprocess\nsubprocess.run(c, capture_output=True)": 0,
             "import io\nio.TextIOWrapper(stream)": 1,
             "from io import TextIOWrapper as reader\nreader(stream, encoding='utf-8')": 1,
