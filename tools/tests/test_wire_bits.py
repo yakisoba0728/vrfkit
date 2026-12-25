@@ -1000,6 +1000,17 @@ class ParquetHelperTests(TempDirTestCase):
         self.assertEqual(wire.column_values(pa.chunked_array([values, values]), memo), [None] * 8)
         self.assertEqual(memo, {"seen": "seen"})
 
+    def test_only_referenced_dictionary_strings_have_to_decode(self):
+        words = pa.array([b"used word", b"\xff"]).view(pa.string())
+        column = pa.DictionaryArray.from_arrays(pa.array([1, 0, None, 0], pa.int8()), words)
+        selected = column.slice(1)
+        chunks = pa.chunked_array([selected, selected])
+        result = wire.column_values(chunks, intern={})
+        self.assertEqual(result, chunks.to_pylist())
+        self.assertIs(result[0], result[-1])
+        with self.assertRaises(UnicodeDecodeError):
+            wire.column_values(column)
+
     def test_nullable_signaling_nan_is_a_value_even_with_strict_numpy(self):
         column = pa.array([0x7F800001, None, 0xFF800001], pa.uint32()).view(pa.float32())
         with np.errstate(invalid="raise"):

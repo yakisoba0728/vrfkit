@@ -589,11 +589,8 @@ def _dictionary_mask(column, predicate, args):
 
 def _selected_dictionary(column):
     """Limit sparse selections to the dictionary entries they reference."""
-    indices, values = column.indices, column.dictionary
-    if len(indices) < len(values):
-        used = indices.dictionary_encode()
-        return used.indices, values.take(used.dictionary)
-    return indices, values
+    used = column.indices.dictionary_encode()
+    return used.indices, column.dictionary.take(used.dictionary)
 
 
 def column_values(column, intern=None):
@@ -613,8 +610,15 @@ def column_values(column, intern=None):
             result.extend(column_values(chunk, intern))
         return result
     if _string_dictionary(column):
-        indices, values = _selected_dictionary(column)
-        words = values.to_pylist()
+        indices, values = column.indices, column.dictionary
+        if len(indices) < len(values):
+            indices, values = _selected_dictionary(column)
+        try:
+            words = values.to_pylist()
+        except UnicodeDecodeError:
+            # An unused word can be invalid even when every row decodes.
+            indices, values = _selected_dictionary(column)
+            words = values.to_pylist()
         if intern is not None:
             words = [intern.setdefault(word, word) for word in words]
         # Keep dictionary decoding and interning even if no index is valid.
