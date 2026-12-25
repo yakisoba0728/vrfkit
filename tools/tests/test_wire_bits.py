@@ -862,6 +862,14 @@ class ParquetHelperTests(TempDirTestCase):
                 self.assertEqual(repr(result), repr(column.to_pylist()))
                 self.assertEqual(wire.column_values(pa.nulls(3, kind)), [None] * 3)
 
+    def test_all_null_columns_preserve_dictionary_scope(self):
+        for kind in (pa.binary(), pa.large_string(), pa.list_(pa.int32())):
+            self.assertEqual(wire.column_values(pa.nulls(4, kind).slice(1)), [None] * 3)
+        values = pa.DictionaryArray.from_arrays(pa.nulls(4, pa.int8()), pa.array(["seen"]))
+        memo = {}
+        self.assertEqual(wire.column_values(pa.chunked_array([values, values]), memo), [None] * 8)
+        self.assertEqual(memo, {"seen": "seen"})
+
     def test_nullable_signaling_nan_is_a_value_even_with_strict_numpy(self):
         column = pa.array([0x7F800001, None, 0xFF800001], pa.uint32()).view(pa.float32())
         with np.errstate(invalid="raise"):

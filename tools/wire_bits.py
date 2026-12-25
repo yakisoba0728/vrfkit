@@ -550,17 +550,20 @@ def column_values(column, intern=None):
         words = values.to_pylist()
         if intern is not None:
             words = [intern.setdefault(word, word) for word in words]
+        # Keep dictionary decoding and interning even if no index is valid.
+        if indices.null_count == len(indices):
+            return [None] * len(indices)
         # The signed index leaves -1 free even for a full int8 dictionary.
         lookup = np.asarray(words + [None], dtype=object)
         if indices.null_count:
             indices = pc.fill_null(pc.cast(indices, pa.int64()), -1)
         return lookup[indices.to_numpy()].tolist()
+    if column.null_count == len(column):
+        return [None] * len(column)
     if (pa.types.is_integer(column.type) or pa.types.is_boolean(column.type)
             or column.type in (pa.float32(), pa.float64())):
         if not column.null_count:
             return column.to_numpy(zero_copy_only=False).tolist()
-        if column.null_count == len(column):
-            return [None] * len(column)
         # Fill before conversion to preserve 64-bit integers exactly, then
         # restore the validity mask in the Python object array.
         fill = False if pa.types.is_boolean(column.type) else 0
