@@ -547,6 +547,15 @@ and `Binary` columns use signed 32-bit offsets. The built-in tables return
 `ExportError::Usage` when the data in one column exceeds this range. For a
 dictionary column the limit applies to its distinct values.
 
+The built-in field and actor tables, including their checkpoint versions,
+use multiple Arrow dictionary columns. On Linux i686 the default encoder
+can misalign 64-bit dictionary IDs in the embedded Arrow schema. PyArrow
+then rejects the file on open. The writer uses the same schema messages
+as x86_64 for those four schemas on targets with less than eight-byte
+`i64` alignment. Other custom `Table` schemas still use the encoder in
+`parquet`. PyArrow may reject their files on affected targets if the
+custom schemas use multiple Arrow dictionaries.
+
 ## Additions after 0.9.0
 
 Existing `ReplayReader` calls still compile. Consumers matching every

@@ -140,7 +140,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         }
         let schema = T::schema();
         let props = Self::writer_properties(row_group_size);
-        let writer = ArrowWriter::try_new(sink, schema, Some(props))?;
+        let writer = open_writer(sink, schema, props)?;
         let batch_rows = row_group_size.min(MAX_BUFFERED_ROWS);
         Ok(Self {
             writer,
@@ -297,6 +297,58 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         }
         Ok(())
     }
+}
+
+// Flatbuffers 25 uses the target's i64 alignment for Arrow dictionary IDs.
+// On i686 this can put the second ID four bytes off its required eight-byte
+// boundary. Rust on i686 reads its own files, but PyArrow rejects them.
+// The first ID is zero and omitted. Only these four built-in schemas have
+// additional IDs. The dictionary roundtrip test checks the actual footers
+// against parquet::arrow::encode_arrow_schema output recorded on x86_64.
+fn portable_ipc(schema: &Schema) -> Option<&'static str> {
+    use crate::schema::*;
+
+    if align_of::<i64>() >= 8 {
+        return None;
+    }
+
+    let messages = [
+        (actors_schema_ref(), include_str!("ipc/actors.b64")),
+        (fields_schema_ref(), include_str!("ipc/fields.b64")),
+        (
+            checkpoint_actors_schema_ref(),
+            include_str!("ipc/checkpoint_actors.b64"),
+        ),
+        (
+            checkpoint_fields_schema_ref(),
+            include_str!("ipc/checkpoint_fields.b64"),
+        ),
+    ];
+    messages.into_iter().find_map(|(known, encoded)| {
+        // Arrow equality ignores dictionary ordering. Keep a custom table's
+        // own metadata if its ordering differs from the built-in schema.
+        (schema == known.as_ref() && schema.contains(&known)).then(|| encoded.trim_end())
+    })
+}
+
+fn open_writer<W: Write + Send>(
+    sink: W,
+    schema: Arc<Schema>,
+    props: WriterProperties,
+) -> parquet::errors::Result<ArrowWriter<W>> {
+    use parquet::arrow::ARROW_SCHEMA_META_KEY;
+    use parquet::arrow::arrow_writer::ArrowWriterOptions;
+    use parquet::file::metadata::KeyValue;
+
+    let Some(ipc) = portable_ipc(&schema) else {
+        return ArrowWriter::try_new(sink, schema, Some(props));
+    };
+    let options = ArrowWriterOptions::new()
+        .with_properties(props)
+        .with_skip_arrow_metadata(true);
+    let mut writer = ArrowWriter::try_new_with_options(sink, schema, options)?;
+    writer.append_key_value_metadata(KeyValue::new(ARROW_SCHEMA_META_KEY.into(), ipc.to_owned()));
+    Ok(writer)
 }
 
 #[cfg(test)]

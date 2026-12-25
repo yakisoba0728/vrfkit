@@ -905,12 +905,41 @@ mod dictionary_encoding {
             "{table}: one row group expected"
         );
 
-        let expected_checked = T::schema()
+        // A 32-bit Rust reader can accept a misaligned dictionary ID that
+        // PyArrow rejects. Check each multi-dictionary footer against the
+        // portable IPC message recorded from its public schema on x86_64.
+        let schema = T::schema();
+        let mut problems = Vec::new();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/ipc/{table}.b64"));
+        let dictionaries = schema
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.data_type(), DataType::Dictionary(..)))
+            .count();
+        assert_eq!(
+            fixture.is_file(),
+            dictionaries > 1,
+            "{table}: check IPC fixture coverage"
+        );
+        if dictionaries > 1 {
+            let expected = fs::read_to_string(fixture).unwrap();
+            let ipc = metadata
+                .file_metadata()
+                .key_value_metadata()
+                .into_iter()
+                .flatten()
+                .find(|kv| kv.key == parquet::arrow::ARROW_SCHEMA_META_KEY)
+                .and_then(|kv| kv.value.as_deref());
+            if ipc != Some(expected.trim_end()) {
+                problems.push(format!("{table}: nonportable Arrow schema"));
+            }
+        }
+
+        let expected_checked = schema
             .fields()
             .iter()
             .filter(|field| field.data_type() != &DataType::Boolean)
             .count();
-        let mut problems = Vec::new();
         let mut checked = 0;
         for column in metadata.row_group(0).columns() {
             let name = column.column_descr().name();
@@ -1175,7 +1204,7 @@ mod dictionary_encoding {
         .concat();
         assert!(
             problems.is_empty(),
-            "{} problem(s) with DICTIONARY_COLUMNS:\n  {}",
+            "{} dictionary problem(s):\n  {}",
             problems.len(),
             problems.join("\n  ")
         );
