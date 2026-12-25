@@ -162,14 +162,19 @@ class DeclaredLayoutTests(support.TempDirTestCase):
 
 
 class ReferenceInputTests(support.TempDirTestCase):
-    def test_reference_input_errors_and_tolerances(self):
+    VALID = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports":[{"Interactions":[{"DamageDealt":35.0}]}]}]}}'
+
+    def damage_export(self):
         from test_to_valplay_bundle import write_export
 
-        export = write_export(self.tmp() / "export", [{
+        return write_export(self.tmp() / "export", [{
             "group_path": "/Game/Test.CombatReportComponent_C",
             "field_name": "Rounds[0].Reports[0].Interactions[0].DamageDealt",
             "handle": 18, "value_i64": 35}])
-        valid = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports":[{"Interactions":[{"DamageDealt":35.0}]}]}]}}'
+
+    def test_reference_input_errors_and_tolerances(self):
+        export = self.damage_export()
+        valid = self.VALID
         bracket = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports[0]":{"Interactions[0]":{"DamageDealt":35.0}}}]}}'
         deep = '{"CombatReportComponent":1,"payload":{"Rounds":' + "[" * 2000 + "35.0" + "]" * 2000 + "}}"
         cases = [
@@ -209,3 +214,15 @@ class ReferenceInputTests(support.TempDirTestCase):
             manifest.write_text(data, encoding="utf-8")
             with self.assertRaises(ValueError):
                 guard.load_ours(root / "fields.parquet")
+
+    def test_denied_manifest_is_refused_instead_of_using_legacy_handles(self):
+        export = self.damage_export()
+        manifest = export / "manifest.json"
+        reference = self.tmp() / "reference.ndjson"
+        reference.write_text(self.VALID + "\n", encoding="utf-8")
+        with support.denied_stat(manifest):
+            code, stdout, stderr = support.run_cli(
+                lambda args: guard.main(argv=args, interesting={SHAPE}),
+                "--reference", reference, "--ours", export / "fields.parquet")
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("FAILED:", stderr)

@@ -32,7 +32,8 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from atomic_io import atomic_write_text, console, iter_json_objects, load_manifest, refuse_input_path  # noqa: E402
+from atomic_io import (atomic_write_text, console, iter_json_objects, load_manifest,  # noqa: E402
+                       path_exists, refuse_input_path)
 from summary_counters import is_u64_count  # noqa: E402
 from wire_bits import column_rows, column_values, read_parquet  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
@@ -122,7 +123,7 @@ def compare_group_paths(cs_manifest: dict, vk_manifest: dict,
     cs_paths = {g["path"] for g in cs_manifest.get("net_field_export_groups", [])}
     vk_paths = {g["path"] for g in vk_manifest.get("net_field_export_groups", [])}
 
-    if vk_parquet_path.exists():
+    if path_exists(vk_parquet_path):
         with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
             source.schema_arrow.field("group_path")  # required even on an empty table
             groups = set()
@@ -226,7 +227,7 @@ def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
     lines.append(f"  Distinct (group, field) pairs from C#: {len(cs_pairs):,}")
     lines.append(f"  C# payload fields without a group/name: {cs_unnamed:,} (excluded)")
 
-    if not vk_parquet_path.exists():
+    if not path_exists(vk_parquet_path):
         lines.append("  fields.parquet not found — cannot compare.")
         return "\n".join(lines), [f"fields.parquet not found at {vk_parquet_path}"]
 
@@ -294,7 +295,7 @@ def compare_rpc_names(cs_events_path: Path, vk_parquet_path: Path) -> str:
     lines.append(f"  C# RPC distinct names: {len(cs_rpc_names)}")
     lines.append(f"  C# RPC total records: {sum(cs_rpc_names.values()):,}")
 
-    if vk_parquet_path.exists():
+    if path_exists(vk_parquet_path):
         vk_rpc_names = vrfkit_rpc_names(vk_parquet_path)
         lines.append(f"  vrfkit RPC distinct names: {len(vk_rpc_names)} (field_name "
                      f"prefixes of {sum(vk_rpc_names.values()):,} ClassNetCache rows)")
@@ -322,10 +323,10 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
     """
     lines = ["## 5. Movement value comparison\n"]
 
-    if not cs_movement_path.exists():
+    if not path_exists(cs_movement_path):
         lines.append("C# movement.ndjson not found.")
         return "\n".join(lines)
-    if not vk_movement_path.exists():
+    if not path_exists(vk_movement_path):
         lines.append("vrfkit movement.parquet not found.")
         return "\n".join(lines)
 

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, TempDirTestCase, retained_parquet_readers, run_cli
+from support import DEEP_JSON, TempDirTestCase, denied_stat, retained_parquet_readers, run_cli
 import compare_with_csharp as guard
 
 
@@ -149,17 +149,21 @@ class CoverageTextTests(TempDirTestCase):
         self.assertIn("Armor", joined)
 
 
+def write_matching_pair(events, parquet):
+    events.write_text(json.dumps({
+        "type": "export_group_received", "export_group_path": PAIR_A[0],
+        "payload": {PAIR_A[1]: 100},
+    }) + "\n", encoding="utf-8")
+    pq.write_table(pa.table({
+        "group_path": [PAIR_A[0]], "field_name": [PAIR_A[1]],
+    }), parquet)
+
+
 class InputLifetimeTests(TempDirTestCase):
     def inputs(self):
         root = self.tmp()
         events, parquet = root / "events.ndjson", root / "fields.parquet"
-        events.write_text(json.dumps({
-            "type": "export_group_received", "export_group_path": PAIR_A[0],
-            "payload": {PAIR_A[1]: 100},
-        }) + "\n", encoding="utf-8")
-        pq.write_table(pa.table({
-            "group_path": [PAIR_A[0]], "field_name": [PAIR_A[1]],
-        }), parquet)
+        write_matching_pair(events, parquet)
         return events, parquet
 
     def test_empty_tables_must_still_declare_the_comparison_columns(self):
@@ -232,6 +236,38 @@ class CliTests(TempDirTestCase):
             directory.mkdir()
             (directory / "manifest.json").write_text("{}", encoding="utf-8")
         return root, cs, vk
+
+    def movement_exports(self):
+        root, cs, vk = self.exports()
+        write_matching_pair(cs / "events.ndjson", vk / "fields.parquet")
+        (cs / "movement.ndjson").touch()
+        pq.write_table(pa.table({"time_ms": pa.array([], pa.uint32())}), vk / "movement.parquet")
+        return root, cs, vk
+
+    def test_denied_inputs_fail_instead_of_reporting_not_found(self):
+        root, cs, vk = self.movement_exports()
+        report = root / "report.txt"
+        report.write_bytes(b"prior")
+        for target in (cs / "movement.ndjson", vk / "movement.parquet", vk / "fields.parquet"):
+            with self.subTest(name=target.name), denied_stat(target):
+                code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", report)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("FAILED:", stderr)
+                self.assertNotIn("not found", stderr)
+                self.assertEqual(report.read_bytes(), b"prior")
+
+    def test_missing_movement_inputs_still_report_not_found(self):
+        for side, name, message in (
+            ("C#", "movement.ndjson", "C# movement.ndjson not found."),
+            ("vrfkit", "movement.parquet", "vrfkit movement.parquet not found."),
+        ):
+            with self.subTest(side=side):
+                root, cs, vk = self.movement_exports()
+                target = (cs if side == "C#" else vk) / name
+                target.unlink()
+                code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", root / "report.txt")
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(message, stdout)
 
     def run_main(self, *argv, encoding=None):
         with patch.multiple(guard, **{name: unittest.mock.Mock(return_value=value)

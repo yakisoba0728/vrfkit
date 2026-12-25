@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from atomic_io import console, iter_json_objects, load_manifest
+from atomic_io import console, is_file, iter_json_objects, load_manifest
 from wire_bits import iter_selected, text_mask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -125,7 +125,7 @@ def load_cs(path):
 
 def load_ours(parquet=DEFAULT_OURS):
     manifest_path = Path(parquet).with_name("manifest.json")
-    manifest = load_manifest(manifest_path.parent) if manifest_path.is_file() else {}
+    manifest = load_manifest(manifest_path.parent) if is_file(manifest_path) else {}
     declared_names = _declared_names(manifest)
     columns = ["group_path", "field_name", "handle",
                "value_i64", "value_f64", "value_bool", "value_str"]
