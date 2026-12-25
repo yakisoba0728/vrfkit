@@ -201,7 +201,12 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         }
         std::mem::swap(rows, &mut self.buffer);
         let result = self.flush_buffer();
-        std::mem::swap(rows, &mut self.buffer);
+        // On a budgeted table, keep a batch that failed conversion with
+        // its pending byte charge, just as push_batch does. Unbudgeted
+        // tables have always returned such a batch to the caller.
+        if T::MAX_BUFFERED_BYTES == 0 || self.buffer.is_empty() {
+            std::mem::swap(rows, &mut self.buffer);
+        }
         result
     }
 
@@ -307,10 +312,10 @@ mod tests {
     /// A budgeted table whose retained bytes are its payload length, so a test
     /// can compute the row that crosses the budget. Budget and row-group size
     /// match partials and the three checkpoint declaration tables.
-    struct Payload<const BYTES: usize>;
+    struct Payload<const BYTES: usize, const REJECT: bool = false>;
     type Budgeted = Payload<BUDGET>;
 
-    impl<const BYTES: usize> Table for Payload<BYTES> {
+    impl<const BYTES: usize, const REJECT: bool> Table for Payload<BYTES, REJECT> {
         type Row = Vec<u8>;
         const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
         const DICTIONARY_COLUMNS: &'static [&'static str] = &[];
@@ -329,6 +334,9 @@ mod tests {
         }
 
         fn build_batch(rows: &[Self::Row]) -> Result<RecordBatch, ExportError> {
+            if REJECT {
+                return Err(ExportError::Usage("rejected test batch".into()));
+            }
             RecordBatch::try_new(
                 Self::schema(),
                 vec![Arc::new(BinaryArray::from_iter_values(
@@ -336,6 +344,25 @@ mod tests {
                 ))],
             )
             .map_err(|e| ExportError::Parquet(e.into()))
+        }
+    }
+
+    #[test]
+    fn a_rejected_budgeted_batch_stays_with_the_writer_and_its_byte_count() {
+        for aligned in [false, true] {
+            let mut writer =
+                TableWriter::<Payload<5, true>, _>::with_row_group_size(Vec::new(), 4).unwrap();
+            let mut rows = vec![vec![1]; 4];
+            let result = if aligned {
+                writer.push_buffer(&mut rows)
+            } else {
+                writer.push_batch(rows.drain(..))
+            };
+            assert!(matches!(result, Err(ExportError::Usage(_))));
+            assert!(rows.is_empty());
+            assert_eq!(writer.buffered_rows(), 4);
+            assert_eq!(writer.pending_bytes, 4);
+            assert!(matches!(writer.finish(), Err(ExportError::Usage(_))));
         }
     }
 
