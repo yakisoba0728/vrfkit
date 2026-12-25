@@ -3253,6 +3253,21 @@ class EventOrderingContractTests(unittest.TestCase):
         }, separators=(",", ":")) + "\n" for row, payload in zip(rows, payloads, strict=True))
         self.assertEqual(run(rows).files["events.ndjson"], expected.encode())
 
+    def test_flat_numeric_payloads_match_json_encoder_bytes(self):
+        numbers = (-0.0, 2**62 + 1, 1e-12, float("nan"), float("inf"), -float("inf"), 5e-324)
+        fields, expected = [], []
+        for size in (1, 2, 6, 7):
+            payload = {}
+            for index, value in enumerate(numbers[:size]):
+                key = f'Key"{index}\n\\\u00e9'
+                field = "value_i64" if type(value) is int else "value_f64"
+                fields.append({"time_ms": size, "packet_id": size, "actor": 12,
+                               "group_path": "State", "field_name": key, "bit_count": 64, field: value})
+                payload[key] = value
+            expected.append(json.dumps(payload, separators=(",", ":")).encode())
+        lines = run(fields).files["events.ndjson"].splitlines()
+        self.assertEqual([line.split(b'"payload":', 1)[1][:-1] for line in lines], expected)
+
     def test_flat_numbers_preserve_key_order_collision_count_and_group_fallback(self):
         base = dict(time_ms=12, packet_id=1, actor=7, group_path="State", bit_count=64)
         fields = [{**base, "field_name": "A", "value_i64": n} for n in (1, 2, 3)]

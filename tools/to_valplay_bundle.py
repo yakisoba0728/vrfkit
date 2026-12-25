@@ -1895,19 +1895,32 @@ def _build_actor_events(export_dir: Path, verbose: bool, tally: "_Tally"):
     return guid_class, deque(entries)
 
 
-def _property_payload(cols, row_indices, tally, gp, flat_number, combat_report_names):
-    """Build a property payload, including all collision and blob accounting."""
-    report = COMBAT_REPORT_GROUP in gp
-    if flat_number and not report:
-        # Only bare names and exactly one numeric column. Every row
-        # contributes a value and repeated keys keep their first position.
-        names = cols.field_name
-        values = cols.typed
-        payload = {names[i]: values[i] for i in row_indices}
-        if len(payload) != len(row_indices):
-            tally.bump("property_key_collisions", len(row_indices) - len(payload))
-        return payload
+def _number_text(value):
+    # JSON uses repr for finite floats and has distinct non-finite tokens.
+    if type(value) is int or type(value) is float and math.isfinite(value):
+        return repr(value)
+    return _JSON.encode(value)
 
+
+def _flat_payload_text(cols, row_indices, tally, quote):
+    """Bare names and exactly one numeric column per row. Reuse quoted names."""
+    names, values = cols.field_name, cols.typed
+    if len(row_indices) == 1:
+        i = row_indices[0]
+        return '{' + quote(names[i]) + ':' + _number_text(values[i]) + '}'
+    # A repeated key keeps its first position and its last value.
+    payload = {names[i]: values[i] for i in row_indices}
+    if len(payload) != len(row_indices):
+        tally.bump("property_key_collisions", len(row_indices) - len(payload))
+    # The C encoder is faster for larger objects.
+    if len(payload) > 6:
+        return _JSON.encode(payload)
+    return '{' + ','.join([quote(k) + ':' + _number_text(v) for k, v in payload.items()]) + '}'
+
+
+def _property_payload(cols, row_indices, tally, gp, combat_report_names):
+    """Build a non-flat property payload, including all collision and blob accounting."""
+    report = COMBAT_REPORT_GROUP in gp
     col_fn = cols.field_name
     col_handle = cols.handle
     col_bits = cols.bit_count
@@ -2014,14 +2027,13 @@ def _property_event(cols, row_indices, tally, quote, flat_number, combat_report_
     actor, obj = cols.actor[first], cols.obj[first]
     gp = cols.group_names[cols.group_id[first]]
 
-    payload = _property_payload(cols, row_indices, tally, gp, flat_number, combat_report_names)
-    # Even an empty property group is an existence signal. In both event
-    # envelopes the only plain substitutions are integers and JSON null.
-    # The JSON encoder handles every string and every nested payload.
+    if flat_number and COMBAT_REPORT_GROUP not in gp:
+        payload_text = _flat_payload_text(cols, row_indices, tally, quote)
+    else:
+        payload_text = _JSON.encode(_property_payload(cols, row_indices, tally, gp, combat_report_names))
     return ('{"type":"export_group_received","time_ms":%d,"export_group_path":%s,'
             '"actor_net_guid":%d,"object_net_guid":%d,"payload":%s}'
-            % (ms, quote(gp), actor, obj if obj >= 0 else actor,
-               _JSON.encode(payload)))
+            % (ms, quote(gp), actor, obj if obj >= 0 else actor, payload_text))
 
 
 def _rpc_events(cols: _FieldColumns, row_indices: list, shot_ctx: _ShotContext,
