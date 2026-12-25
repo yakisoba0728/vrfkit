@@ -52,6 +52,23 @@ struct DiagCheckpointStats {
     failures: FailureAggregate,
 }
 
+/// Everything one diag walk counted, ready to render.
+struct DiagRun {
+    file_size: u64,
+    include_payloads: bool,
+    replay_data_chunks: u64,
+    replay_data_frames: u32,
+    replay_data_trailing_bytes: u64,
+    frame_skips: FrameSkips,
+    non_finite_frame_times: u64,
+    event_chunks: u64,
+    unknown_chunks: u64,
+    net_main: NetStats,
+    sink_main: ExportStats,
+    main_failures: FailureAggregate,
+    checkpoint: DiagCheckpointStats,
+}
+
 /// Run the diag pass over one replay, writing the aggregate JSON to
 /// `json_path` when given, to stdout otherwise.
 pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Result<(), CliError> {
@@ -64,29 +81,45 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         .transpose()?;
     eprintln!("reading {path}...");
     let (preamble, input) = FileInput::open(Path::new(path))?;
-    let file_size = input.len();
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
     eprintln!("branch: {branch}");
     eprintln!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
 
-    let mut main = Pass::new(&replay)?;
+    let run = walk_replay(input, &replay, include_payloads)?;
+    let json = render_document(path, branch, &run);
+    match destination {
+        Some(out) => write_json_file(out, &json)?,
+        None => println!("{json}"),
+    }
+    print_receipt(&run);
+    Ok(())
+}
+
+/// Walk ReplayData and every Checkpoint chunk, keeping the two apart.
+fn walk_replay(
+    input: FileInput,
+    replay: &Replay<'_>,
+    include_payloads: bool,
+) -> Result<DiagRun, CliError> {
+    let file_size = input.len();
+    let mut main = Pass::new(replay)?;
     main.channels.enable_failure_aggregate(include_payloads);
     let mut replay_data_chunks: u64 = 0;
     let mut event_chunks: u64 = 0;
     let mut replay_data_trailing_bytes: u64 = 0;
     let mut sink_main = ExportStats::default();
-    let mut cp_stats = DiagCheckpointStats {
+    let mut checkpoint = DiagCheckpointStats {
         failures: FailureAggregate::new(include_payloads),
         ..DiagCheckpointStats::default()
     };
 
-    let unknown_chunks = input.for_each_chunk_with_checkpoints(&replay, true, &mut |chunk| {
+    let unknown_chunks = input.for_each_chunk_with_checkpoints(replay, true, &mut |chunk| {
         match chunk {
             // Independent of replication, with no stream-failure signal.
             Chunk::Event(_) => event_chunks += 1,
             Chunk::Checkpoint(payload) => {
-                process_checkpoint_chunk(payload, &replay, include_payloads, &mut cp_stats)?;
+                process_checkpoint_chunk(payload, replay, include_payloads, &mut checkpoint)?;
             }
             Chunk::ReplayData(frames, unread) => {
                 replay_data_trailing_bytes += unread as u64;
@@ -98,14 +131,34 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
     })?;
 
     main.reader.finish();
-    let net_main = main.reader.into_stats();
-    let main_failures = main.channels.take_failure_aggregate();
+    Ok(DiagRun {
+        file_size,
+        include_payloads,
+        replay_data_chunks,
+        replay_data_frames: main.frames,
+        replay_data_trailing_bytes,
+        frame_skips: main.frame_skips,
+        non_finite_frame_times: main.non_finite_frame_times,
+        event_chunks,
+        unknown_chunks,
+        net_main: main.reader.into_stats(),
+        sink_main,
+        main_failures: main.channels.take_failure_aggregate(),
+        checkpoint,
+    })
+}
+
+/// The one JSON document, newline terminated. Its key order is part of the
+/// output, so a new member belongs beside its group.
+fn render_document(path: &str, branch: &str, run: &DiagRun) -> String {
+    let include_payloads = run.include_payloads;
+    let checkpoint = &run.checkpoint;
     let mut json = String::with_capacity(1 << 16);
     let mut doc = Object::begin(&mut json, 0);
     doc.add("schema_version", 4)
         .add("tool", ascii("vrfkit diag"))
         .add("file", ascii(path))
-        .add("file_size", file_size)
+        .add("file_size", run.file_size)
         .add("branch", ascii(branch))
         .add("build", ascii(build_label(branch)))
         .add(
@@ -115,53 +168,13 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
                  \"include_payloads\": {include_payloads}}}"
             ),
         );
-    let (main_skips, cp_skips) = (&main.frame_skips, &cp_stats.frame_skips);
-    let chunks = vec![
-        ("replay_data", replay_data_chunks),
-        ("replay_data_frames", u64::from(main.frames)),
-        ("event", event_chunks),
-        ("unknown", unknown_chunks),
-        ("replay_data_trailing_bytes", replay_data_trailing_bytes),
-        (
-            "replay_data_external_data_blobs",
-            main_skips.external_data_blobs,
-        ),
-        (
-            "replay_data_external_data_bytes",
-            main_skips.external_data_bytes,
-        ),
-        (
-            "replay_data_game_specific_bytes",
-            main_skips.game_specific_bytes,
-        ),
-        (
-            "replay_data_non_finite_frame_times",
-            main.non_finite_frame_times,
-        ),
-    ];
-    let checkpoint_meta = vec![
-        ("chunks", cp_stats.chunks),
-        ("frames", cp_stats.frames),
-        ("packets", cp_stats.packets),
-        ("trailing_bytes", cp_stats.trailing_bytes),
-        ("external_data_blobs", cp_skips.external_data_blobs),
-        ("external_data_bytes", cp_skips.external_data_bytes),
-        ("game_specific_bytes", cp_skips.game_specific_bytes),
-        ("non_finite_frame_times", cp_stats.non_finite_frame_times),
-        ("guid_entries", cp_stats.guid_entries),
-        ("group_records", cp_stats.group_records),
-        ("exported_fields", cp_stats.exported_fields),
-        ("field_rows_dropped", cp_stats.field_rows_dropped),
-        ("actor_rows_dropped", cp_stats.actor_rows_dropped),
-        ("movement_rows_dropped", cp_stats.movement_rows_dropped),
-    ];
     for (name, members) in [
-        ("chunks", chunks),
-        ("net_main", net_members(&net_main)),
-        ("sink_main", sink_main.counters()),
-        ("checkpoint_meta", checkpoint_meta),
-        ("net_checkpoint", net_members(&cp_stats.net)),
-        ("sink_checkpoint", cp_stats.sink.counters()),
+        ("chunks", chunk_members(run)),
+        ("net_main", net_members(&run.net_main)),
+        ("sink_main", run.sink_main.counters()),
+        ("checkpoint_meta", checkpoint_members(checkpoint)),
+        ("net_checkpoint", net_members(&checkpoint.net)),
+        ("sink_checkpoint", checkpoint.sink.counters()),
     ] {
         doc.object(name, |object| {
             for (key, value) in members {
@@ -170,36 +183,74 @@ pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Resul
         });
     }
     doc.object("failures", |failures| {
-        push_failure_aggregate(failures.key("main"), &main_failures, &net_main);
+        push_failure_aggregate(failures.key("main"), &run.main_failures, &run.net_main);
         push_failure_aggregate(
             failures.key("checkpoint"),
-            &cp_stats.failures,
-            &cp_stats.net,
+            &checkpoint.failures,
+            &checkpoint.net,
         );
     });
     doc.finish();
     json.push('\n');
+    json
+}
 
-    match destination {
-        Some(out) => write_json_file(out, &json)?,
-        None => println!("{json}"),
-    }
+/// The `chunks` object: the chunk counts and what ReplayData's frames skipped.
+fn chunk_members(run: &DiagRun) -> Vec<(&'static str, u64)> {
+    let skips = &run.frame_skips;
+    vec![
+        ("replay_data", run.replay_data_chunks),
+        ("replay_data_frames", u64::from(run.replay_data_frames)),
+        ("event", run.event_chunks),
+        ("unknown", run.unknown_chunks),
+        ("replay_data_trailing_bytes", run.replay_data_trailing_bytes),
+        ("replay_data_external_data_blobs", skips.external_data_blobs),
+        ("replay_data_external_data_bytes", skips.external_data_bytes),
+        ("replay_data_game_specific_bytes", skips.game_specific_bytes),
+        (
+            "replay_data_non_finite_frame_times",
+            run.non_finite_frame_times,
+        ),
+    ]
+}
 
-    // A one-line stderr receipt wherever the JSON went, so a caller sees the
-    // reconciliation without parsing JSON.
+/// The `checkpoint_meta` object.
+fn checkpoint_members(cp: &DiagCheckpointStats) -> Vec<(&'static str, u64)> {
+    let skips = &cp.frame_skips;
+    vec![
+        ("chunks", cp.chunks),
+        ("frames", cp.frames),
+        ("packets", cp.packets),
+        ("trailing_bytes", cp.trailing_bytes),
+        ("external_data_blobs", skips.external_data_blobs),
+        ("external_data_bytes", skips.external_data_bytes),
+        ("game_specific_bytes", skips.game_specific_bytes),
+        ("non_finite_frame_times", cp.non_finite_frame_times),
+        ("guid_entries", cp.guid_entries),
+        ("group_records", cp.group_records),
+        ("exported_fields", cp.exported_fields),
+        ("field_rows_dropped", cp.field_rows_dropped),
+        ("actor_rows_dropped", cp.actor_rows_dropped),
+        ("movement_rows_dropped", cp.movement_rows_dropped),
+    ]
+}
+
+/// A one-line stderr receipt wherever the JSON went, so a caller sees the
+/// reconciliation without parsing JSON.
+fn print_receipt(run: &DiagRun) {
+    let (main, cp) = (&run.main_failures, &run.checkpoint.failures);
     eprintln!(
         "diag: main failures {} (payloads preserved {}, real loss {}, reconciled {}) | \
          checkpoint failures {} (payloads preserved {}, real loss {}, reconciled {})",
-        main_failures.total_failures(),
-        main_failures.preserved_unresolved(),
-        main_failures.real_loss(),
-        main_failures.reconciles(&net_main),
-        cp_stats.failures.total_failures(),
-        cp_stats.failures.preserved_unresolved(),
-        cp_stats.failures.real_loss(),
-        cp_stats.failures.reconciles(&cp_stats.net),
+        main.total_failures(),
+        main.preserved_unresolved(),
+        main.real_loss(),
+        main.reconciles(&run.net_main),
+        cp.total_failures(),
+        cp.preserved_unresolved(),
+        cp.real_loss(),
+        cp.reconciles(&run.checkpoint.net),
     );
-    Ok(())
 }
 
 /// Refuse an output path that resolves to the replay itself: the JSON is built
