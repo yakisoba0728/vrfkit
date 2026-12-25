@@ -62,7 +62,7 @@ pub enum SchemaError {
     CheckpointBadPathKind { entry: u32, byte: u8 },
 
     #[error(
-        "checkpoint guid entry {entry}: path index {index} exceeds {literals} preceding literals"
+        "checkpoint guid entry {entry}: path index {index} is out of range for {literals} preceding literals"
     )]
     CheckpointPathIndexOutOfBounds {
         entry: u32,

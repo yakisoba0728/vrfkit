@@ -91,22 +91,13 @@ impl NetFieldExportGroup {
         self.fields.iter().filter_map(|slot| slot.as_ref())
     }
 
-    /// Merge `other`'s populated fields over this group's, growing it to
-    /// `other`'s length if that is larger.
-    pub fn merge_from(&mut self, other: &NetFieldExportGroup) {
-        self.merge_slots(other.fields.iter().cloned());
-    }
-
-    /// An owned registration can transfer the names directly. Holes leave
-    /// the existing slots alone in both forms of the merge.
-    pub(crate) fn merge_slots(
-        &mut self,
-        incoming: impl ExactSizeIterator<Item = Option<NetFieldExport>>,
-    ) {
+    /// Move `incoming`'s populated slots over this group's, growing it to
+    /// `incoming`'s length if that is larger; holes leave slots alone.
+    pub(crate) fn merge_slots(&mut self, incoming: Vec<Option<NetFieldExport>>) {
         if incoming.len() > self.fields.len() {
             self.fields.resize(incoming.len(), None);
         }
-        for (index, slot) in incoming.enumerate() {
+        for (index, slot) in incoming.into_iter().enumerate() {
             if let Some(field) = slot {
                 self.fields[index] = Some(field);
             }

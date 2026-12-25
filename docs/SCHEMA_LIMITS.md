@@ -33,9 +33,7 @@ An exact re-declaration costs no additional retained slots. Growing a group
 charges only the growth; declaring fewer slots keeps the old slots. Replacing
 an index with a new group releases the old group's charge. Alias and index
 changes retain their existing merge behavior. `clear` resets usage and keeps
-the configured limits. Mutable access to a group's public fields invalidates
-the cached count, so the next admission recomputes it; wire field updates do
-not take that path.
+the configured limits.
 
 `release_group_lookup_tables` and `release_lookup_tables` retain the groups
 and their slot charges. Group lookups miss until the next successful
@@ -77,9 +75,7 @@ fn main() -> Result<(), vrf_schema::SchemaError> {
 
 Zero is permitted: a zero group budget rejects every group, and a zero slot
 budget permits only empty groups subject to the group limit. Raising a budget
-raises the allocation an input can request. Direct mutation through the public
-mutable group accessor is a trusted caller operation; admission limits cannot
-prevent that caller from allocating outside the declaration APIs.
+raises the allocation an input can request.
 
 `SchemaError` is `#[non_exhaustive]`: downstream matches need a wildcard arm
 beside the new `ResourceLimit` variant. No exported column or valid-value decoding changes.
@@ -106,9 +102,9 @@ Each checkpoint permits at most **256 MiB of cumulative resolved UTF-8 GUID
 path bytes**. A short indexed reference can name a long literal, so the
 encoded archive size and GUID count alone do not bound expanded strings.
 The parser charges every declaration, including literal, indexed, legacy
-decimal and repeated-GUID entries, before cloning an indexed path, invoking
-that entry's observer or inserting it into the cache. The exact boundary is
-accepted; the next excess byte returns `SchemaError::ResourceLimit` for
+decimal and repeated-GUID entries, before invoking that entry's observer or
+inserting it into the cache; indexed text is shared, never copied. The exact
+boundary is accepted; the next excess byte returns `SchemaError::ResourceLimit` for
 `checkpoint resolved GUID path bytes`.
 
 Earlier observer calls remain provisional. A refused GUID entry is not
@@ -146,6 +142,6 @@ of the slot budget. These observations do not establish
 the maxima for untested builds or transient live-stream states.
 
 Regression tests use small explicit budgets for growth, replacement, aliases,
-cache resets, mutation, truncation precedence and checkpoint observations.
+cache resets, truncation precedence and checkpoint observations.
 The default group-limit regression uses empty groups, keeping test allocations
 small even when the limit is deliberately disabled during verification.

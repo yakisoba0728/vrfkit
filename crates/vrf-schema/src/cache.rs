@@ -86,21 +86,19 @@ pub struct NetGuidCache {
     /// Central storage for all groups.
     groups: Vec<NetFieldExportGroup>,
     limits: SchemaLimits,
-    /// Sum of declared slots, including holes, unless public mutable access
-    /// invalidated it. The wire readers never resize through that accessor.
+    /// Sum of declared slots across `groups`, including holes.
     field_slots: usize,
-    field_slots_dirty: bool,
     /// NetGUID value -> object path and outer NetGUID (containment hierarchy),
     /// in one table so a GUID costs one slot and one hash.
     guids: FxHashMap<u32, GuidEntry>,
-    /// Bumped whenever the set of group paths changes. See
+    /// Bumped whenever the set of group paths may change. See
     /// [`Self::schema_generation`].
     schema_generation: u64,
     /// Bumped when a NetGUID gains its first path. See
     /// [`Self::guid_insert_generation`].
     guid_insert_generation: u64,
-    /// Bumped when an existing NetGUID's path or outer changes, and by
-    /// [`Self::clear`]. See [`Self::guid_mutate_generation`].
+    /// Bumped when an existing NetGUID's path or outer changes, or the maps
+    /// are dropped. See [`Self::guid_mutate_generation`].
     guid_mutate_generation: u64,
     /// See [`Self::dropped_field_exports`].
     dropped_field_exports: u64,
@@ -165,13 +163,7 @@ impl NetGuidCache {
     /// Declared slots across all registered groups, including unpopulated ones.
     #[must_use]
     pub fn field_slot_count(&self) -> usize {
-        if self.field_slots_dirty {
-            self.groups
-                .iter()
-                .fold(0usize, |sum, group| sum.saturating_add(group.fields.len()))
-        } else {
-            self.field_slots
-        }
+        self.field_slots
     }
 
     /// The leaf index, for the resolvers in [`crate::resolve`].
@@ -180,17 +172,20 @@ impl NetGuidCache {
     }
 
     /// Changes whenever the set of group paths may have: on every successful
-    /// [`Self::add_export_group`], [`Self::declare_export_group`] and
-    /// [`Self::clear`]. It never tracks field
-    /// mutations, so a memo of field contents must not key on it.
+    /// [`Self::add_export_group`] and [`Self::declare_export_group`], and on
+    /// [`Self::clear`], [`Self::release_group_lookup_tables`] and
+    /// [`Self::release_lookup_tables`]. It never tracks field mutations, so a
+    /// memo of field contents must not key on it.
     #[must_use]
     pub fn schema_generation(&self) -> u64 {
         self.schema_generation
     }
 
-    /// Register a new export group or merge it into the one its path or index
-    /// already names, returning that group's index. A path and index naming
-    /// two different groups fail without mutating the cache. Resource limits
+    /// Register a new export group, or merge it into the one its path already
+    /// names, returning that group's index. An index reused for a path not yet
+    /// known replaces that group, counted in
+    /// [`Self::replaced_export_groups`]. A path and index naming two
+    /// different groups fail without mutating the cache. Resource limits
     /// are checked before mutation, but `group` is already allocated: wire
     /// readers should use [`Self::declare_export_group`] instead.
     pub fn add_export_group(&mut self, group: NetFieldExportGroup) -> Result<usize> {
@@ -247,7 +242,7 @@ impl NetGuidCache {
     }
 
     fn check_admission(
-        &mut self,
+        &self,
         path: &str,
         path_name_index: u32,
         slots: usize,
@@ -279,10 +274,6 @@ impl NetGuidCache {
             });
         }
 
-        if self.field_slots_dirty {
-            self.field_slots = self.field_slot_count();
-            self.field_slots_dirty = false;
-        }
         let old_slots = existing.map_or(0, |idx| self.groups[idx].fields.len());
         let kept_slots = if existing_by_path.is_some() {
             old_slots.max(slots)
@@ -320,7 +311,7 @@ impl NetGuidCache {
             // slots stay valid and are kept.
             let identity_changed = self.groups[idx].path != group.path
                 || self.groups[idx].path_name_index != group.path_name_index;
-            self.groups[idx].merge_slots(group.fields.into_iter());
+            self.groups[idx].merge_slots(group.fields);
             self.groups[idx].path = group.path;
             self.groups[idx].path_name_index = group.path_name_index;
             // Only a changed spelling or index retires lookup keys. Field
@@ -395,20 +386,6 @@ impl NetGuidCache {
         self.by_index.get(&path_name_index).copied()
     }
 
-    /// A group by its `path_name_index`, mutably, for its field slots only:
-    /// changing its `path` or `path_name_index` would leave the lookups stale.
-    #[must_use]
-    pub fn get_group_by_index_mut(
-        &mut self,
-        path_name_index: u32,
-    ) -> Option<&mut NetFieldExportGroup> {
-        let index = *self.by_index.get(&path_name_index)?;
-        // The caller can resize the public fields vector. Recount before the
-        // next admission so that it cannot bypass or stale the slot budget.
-        self.field_slots_dirty = true;
-        Some(&mut self.groups[index])
-    }
-
     /// Look up a group by its full path (ordinal, case-sensitive): the hottest
     /// lookup, 2,989,695 probes over the reference replay's export.
     #[must_use]
@@ -445,8 +422,9 @@ impl NetGuidCache {
     }
 
     /// Changes whenever a NetGUID that already had a path has its path or outer
-    /// replaced, and on [`Self::clear`]: a lookup that found a value may now
-    /// find another, so a memo over the maps forgets everything.
+    /// replaced, and on [`Self::clear`], [`Self::release_guid_lookup_tables`]
+    /// and [`Self::release_lookup_tables`]: a lookup that found a value may
+    /// now answer differently, so a memo over the maps forgets everything.
     #[must_use]
     pub fn guid_mutate_generation(&self) -> u64 {
         self.guid_mutate_generation
@@ -467,21 +445,9 @@ impl NetGuidCache {
         self.register_guid(net_guid, path.as_ref(), outer);
     }
 
-    /// [`Self::set_net_guid_path`] from an already shared path: a reference
-    /// count instead of allocating and copying the text again.
-    #[cfg_attr(not(feature = "checkpoint"), allow(dead_code))]
-    pub(crate) fn set_net_guid_path_arc(
-        &mut self,
-        net_guid: u32,
-        path: Arc<str>,
-        outer: Option<NetworkGuid>,
-    ) {
-        self.register_guid(net_guid, path, outer);
-    }
-
     // Compare before converting. Unchanged borrowed paths need no allocation,
     // and an already shared path moves into the cache on a real write.
-    fn register_guid(
+    pub(crate) fn register_guid(
         &mut self,
         net_guid: u32,
         path: impl AsRef<str> + Into<Arc<str>>,
@@ -634,7 +600,9 @@ impl NetGuidCache {
         self.release_guid_lookup_tables();
     }
 
-    /// Field exports that overwrote a populated handle with another name.
+    /// Field exports that overwrote a populated handle with another name,
+    /// counted by [`Self::set_field_on_group`] and the wire readers, not by
+    /// [`Self::add_export_group`]'s merge.
     #[must_use]
     pub fn renamed_field_exports(&self) -> u64 {
         self.renamed_field_exports
@@ -650,7 +618,6 @@ impl NetGuidCache {
         self.by_leaf.clear();
         self.groups.clear();
         self.field_slots = 0;
-        self.field_slots_dirty = false;
         self.guids.clear();
     }
 
@@ -673,6 +640,22 @@ mod tests {
     use super::*;
     use crate::export::NetFieldExport;
 
+    fn field(handle: u32, name: &str) -> NetFieldExport {
+        NetFieldExport {
+            handle,
+            compatible_checksum: 0,
+            name: name.into(),
+        }
+    }
+
+    /// The (insert, mutate) NetGUID generations.
+    fn gens(cache: &NetGuidCache) -> (u64, u64) {
+        (
+            cache.guid_insert_generation(),
+            cache.guid_mutate_generation(),
+        )
+    }
+
     #[test]
     fn property_exports_never_shadow_the_class_net_cache_group() {
         const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
@@ -681,17 +664,9 @@ mod tests {
         for properties_first in [false, true] {
             let mut cache = NetGuidCache::new();
             let mut properties = NetFieldExportGroup::new(CLASS.into(), 1, 4);
-            properties.set_field(NetFieldExport {
-                handle: 0,
-                compatible_checksum: 11,
-                name: "Property".into(),
-            });
+            properties.set_field(field(0, "Property"));
             let mut functions = NetFieldExportGroup::new(RPC.into(), 2, 9);
-            functions.set_field(NetFieldExport {
-                handle: 0,
-                compatible_checksum: 22,
-                name: "MulticastNotifyDamage_Base".into(),
-            });
+            functions.set_field(field(0, "MulticastNotifyDamage_Base"));
 
             if properties_first {
                 cache.add_export_group(properties).unwrap();
@@ -730,14 +705,7 @@ mod tests {
         cache
             .add_export_group(NetFieldExportGroup::new("/Script/G.Old".into(), 7, 2))
             .unwrap();
-        cache.set_field_on_group(
-            7,
-            NetFieldExport {
-                handle: 0,
-                compatible_checksum: 111,
-                name: "OldFieldZero".into(),
-            },
-        );
+        cache.set_field_on_group(7, field(0, "OldFieldZero"));
 
         // A re-declaration of the same path merges: not a replacement.
         cache
@@ -767,12 +735,7 @@ mod tests {
             .add_export_group(NetFieldExportGroup::new("/Script/G.A".into(), 7, 2))
             .unwrap();
         for (handle, name, renamed) in [(0, "A", 0), (0, "A", 0), (1, "B", 0), (0, "C", 1)] {
-            let field = NetFieldExport {
-                handle,
-                compatible_checksum: 0,
-                name: name.into(),
-            };
-            assert!(cache.set_field_on_group(7, field));
+            assert!(cache.set_field_on_group(7, field(handle, name)));
             assert_eq!(cache.renamed_field_exports(), renamed, "{handle} {name}");
         }
         let group = cache.get_group_by_index(7).unwrap();
@@ -790,14 +753,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.dropped_field_exports(), 0);
 
-        let placed = cache.set_field_on_group(
-            8,
-            NetFieldExport {
-                handle: 0,
-                compatible_checksum: 0,
-                name: "Orphan".into(),
-            },
-        );
+        let placed = cache.set_field_on_group(8, field(0, "Orphan"));
 
         assert!(!placed);
         assert_eq!(cache.dropped_field_exports(), 1);
@@ -831,12 +787,6 @@ mod tests {
     /// GUID maps relies on to keep answers that found a value.
     #[test]
     fn guid_generations_separate_inserts_from_changes() {
-        let gens = |cache: &NetGuidCache| {
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation(),
-            )
-        };
         let mut cache = NetGuidCache::new();
         let start = gens(&cache);
 
@@ -872,47 +822,29 @@ mod tests {
         );
     }
 
-    /// The shared-path setter follows the same insert/mutate rules as the
-    /// owned-string one.
+    /// An already shared path follows the same insert/mutate rules as a
+    /// borrowed one.
     #[test]
     fn shared_guid_paths_follow_the_same_generation_rules() {
         let mut cache = NetGuidCache::new();
-        let start = (
-            cache.guid_insert_generation(),
-            cache.guid_mutate_generation(),
-        );
+        let start = gens(&cache);
         let shared: Arc<str> = Arc::from("/Game/Test.Test_C");
-        cache.set_net_guid_path_arc(17, Arc::clone(&shared), None);
+        cache.register_guid(17, Arc::clone(&shared), None);
+        assert_eq!(gens(&cache), (start.0 + 1, start.1));
+        cache.register_guid(17, Arc::clone(&shared), None);
         assert_eq!(
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation()
-            ),
-            (start.0 + 1, start.1)
-        );
-        cache.set_net_guid_path_arc(17, Arc::clone(&shared), None);
-        assert_eq!(
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation()
-            ),
+            gens(&cache),
             (start.0 + 1, start.1),
             "unchanged is no write"
         );
         let independent: Arc<str> = Arc::from("/Game/Test.Test_C");
-        cache.set_net_guid_path_arc(17, independent, Some(NetworkGuid(0)));
+        cache.register_guid(17, independent, Some(NetworkGuid(0)));
         assert_eq!(cache.get_outer_guid(17), None);
         assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
         cache.set_net_guid_path(17, "/Game/Test.Test_C", None);
         assert!(Arc::ptr_eq(&cache.guids[&17].path, &shared));
-        cache.set_net_guid_path_arc(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
-        assert_eq!(
-            (
-                cache.guid_insert_generation(),
-                cache.guid_mutate_generation()
-            ),
-            (start.0 + 1, start.1 + 1)
-        );
+        cache.register_guid(17, Arc::from("/Game/Test.Other_C"), Some(NetworkGuid(1)));
+        assert_eq!(gens(&cache), (start.0 + 1, start.1 + 1));
         assert_eq!(cache.get_path_by_guid(17), Some("/Game/Test.Other_C"));
         assert_eq!(cache.get_outer_guid(17), Some(NetworkGuid(1)));
     }
@@ -988,11 +920,7 @@ mod tests {
     fn cache_gameplay_tag_lookup() {
         let mut cache = NetGuidCache::new();
         let mut group = NetFieldExportGroup::new("NetworkGameplayTagNodeIndex".into(), 99, 5);
-        group.set_field(NetFieldExport {
-            handle: 2,
-            compatible_checksum: 0,
-            name: "Ability.Active".into(),
-        });
+        group.set_field(field(2, "Ability.Active"));
         cache.add_export_group(group).unwrap();
 
         assert_eq!(cache.get_gameplay_tag_name(2).unwrap(), "Ability.Active");

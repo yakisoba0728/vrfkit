@@ -1,6 +1,7 @@
 //! Replay path aliases. One logical path has equivalent spellings: with or
-//! without a `Default__` leaf prefix, `/_Core/` under `/Game/Characters/`, and
-//! the `_ClassNetCache` suffix. Matching is ordinal and exact.
+//! without a `Default__` leaf prefix and the `_ClassNetCache` suffix, and with
+//! `/_Core/` removed from any path but inserted only under
+//! `/Game/Characters/`. Matching is ordinal and exact.
 
 /// Marks an export group as an RPC (ClassNetCache) group. The Python adapter
 /// under `tools/` keeps a copy that `crates/vrfkit/tests/adapter_contract.rs` pins.
