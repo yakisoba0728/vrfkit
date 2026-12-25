@@ -135,6 +135,18 @@ class MatchObservationTests(TempDirTestCase):
         })
         self.assertEqual(result["attribution_coverage"]["round_balance_player"]["joined"], 3)
 
+    def test_familiar_scalar_names_still_require_the_right_group(self):
+        root = self.tmp()
+        write_export(root)
+        expected = observations.build(root)
+        append_field_rows(root, [
+            (110, 5, 601, 500, "OwnerExclusivePlayerInfo", "Money", 1, None),
+            (111, 5, 601, 100, "AresInventory", "AuthResourceAmount", 2, None),
+            (112, 6, 900, 0, "PurchasedItemComponent", "LoadoutValue", 3, None),
+            (10, 1, 0, 300, "MoneyManagementComponent", "CurrentState", 401, None),
+        ])
+        self.assertEqual(observations.build(root), expected)
+
     def test_weapon_scoped_rpcs_are_counted_per_ammo_decrease(self):
         """Magazine 100's weapon is its outer 200, a dynamic actor with no
         net_guids row; the decrease 30 -> 28 is at t=20."""

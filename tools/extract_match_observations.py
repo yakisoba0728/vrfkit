@@ -17,6 +17,7 @@ import math
 import re
 from collections import defaultdict
 from functools import cache
+from operator import itemgetter
 from pathlib import Path
 
 import pyarrow as pa
@@ -54,7 +55,7 @@ def _collapse(samples):
     result = []
     ambiguous = 0
     previous = object()
-    ordered = sorted(samples, key=lambda row: row[:3])
+    ordered = sorted(samples, key=itemgetter(0, 1, 2))
     index = 0
     while index < len(ordered):
         time_ms, packet_id, _, value = ordered[index]
@@ -240,55 +241,56 @@ def build(export_dir: Path) -> dict:
     )):
         group = group or ""
 
-        if group.endswith("AmmoComponent") and name == "AuthResourceAmount" and integer is not None:
-            if path_of.get(obj) == MAGAZINE_PATH:
-                magazine[obj].append((time_ms, packet_id, row, integer))
-        elif group.endswith("AresInventory") and name in ("CurrentEquippable", "NewCurrentEquippable"):
-            if integer is not None:
+        if name == "CurrentState":
+            if group.endswith("EquippableStateMachineComponent") and integer is not None:
+                # By component: an equippable actor can own several.
+                state_machine[obj].append((time_ms, packet_id, row, integer))
+        elif name in ("CurrentEquippable", "NewCurrentEquippable"):
+            if group.endswith("AresInventory") and integer is not None:
                 # Current and New have no documented order inside a packet.
                 # Keyed by component AND actor: the actor alone joins wrong.
                 inventory[(obj, actor, name)].append((time_ms, packet_id, row, integer))
-        elif group.endswith("EquippableStateMachineComponent") and name == "CurrentState":
-            if integer is not None:
-                # By component: an equippable actor can own several.
-                state_machine[obj].append((time_ms, packet_id, row, integer))
-        elif group.endswith("MoneyManagementComponent") and name == "Money" and integer is not None:
+        elif name == "AuthResourceAmount":
+            if group.endswith("AmmoComponent") and integer is not None and path_of.get(obj) == MAGAZINE_PATH:
+                magazine[obj].append((time_ms, packet_id, row, integer))
+        elif name == "Money" and group.endswith("MoneyManagementComponent") and integer is not None:
             money[obj].append((time_ms, packet_id, row, integer))
-        elif group.endswith("TimedBomb_C") and name == "DefuseProgress":
+        elif name == "DefuseProgress" and group.endswith("TimedBomb_C"):
             value = floating if floating is not None else integer
             if value is not None:
                 if isinstance(value, float) and not math.isfinite(value):
                     nonfinite_defuse += 1
                     value = None
                 defuse_progress[actor].append((time_ms, packet_id, row, value))
-        elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
-            slot, value_kind = match.groups()
-            balances[(actor, int(slot), value_kind)].append((time_ms, packet_id, row, integer))
-        elif group.endswith("OwnerExclusivePlayerInfo") and name == "Owner" and integer is not None:
-            # The owning controller; 0 (cleared) is kept so it ends the join.
-            owner_info_controllers[actor].append((time_ms, packet_id, row, integer))
-        elif group in PLAYER_STATE_GROUPS and name == "Owner" and integer is not None:
-            # The inverse controller -> player state link.
-            player_controllers[actor].append((time_ms, packet_id, row, integer))
-            state_groups[actor] = group
-        elif group.endswith("BaseTeamState") and name in ("LoadoutValue", "AverageLoadoutValue"):
-            if integer is not None:
+        elif name == "Owner" and integer is not None:
+            if group.endswith("OwnerExclusivePlayerInfo"):
+                # A cleared controller (zero) ends the join.
+                owner_info_controllers[actor].append((time_ms, packet_id, row, integer))
+            elif group in PLAYER_STATE_GROUPS:
+                # The inverse controller -> player state link.
+                player_controllers[actor].append((time_ms, packet_id, row, integer))
+                state_groups[actor] = group
+        elif name in ("LoadoutValue", "AverageLoadoutValue"):
+            if group.endswith("BaseTeamState") and integer is not None:
                 team_samples[(
                     actor, "BaseTeamState", None, time_ms, packet_id, name
                 )].append(integer)
+        elif name in PURCHASE_FIELDS and group.endswith("PurchasedItemComponent"):
+            purchase_updates[(actor, obj)].append((time_ms, packet_id, row, name, integer))
+        elif name == SHOT_EFFECT_ID and group.endswith("ReplayEffectComponent_ClassNetCache"):
+            shot_times.append(time_ms)
+        elif (name == WEAPON_RPC and group.startswith("/Game/Equippables/Guns/")
+              and group.endswith("_ClassNetCache")):
+            weapon_rpc_times[actor].append(time_ms)
+        elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
+            slot, value_kind = match.groups()
+            balances[(actor, int(slot), value_kind)].append((time_ms, packet_id, row, integer))
         elif integer is not None and (match := TEAM_ECONOMY_RE.fullmatch(name or "")):
             slot, value_kind = match.groups()
             team_samples[(
                 actor, "BombGameState.TeamEconomy", int(slot), time_ms, packet_id, value_kind
             )].append(integer)
-        elif group.endswith("PurchasedItemComponent") and name in PURCHASE_FIELDS:
-            purchase_updates[(actor, obj)].append((time_ms, packet_id, row, name, integer))
-        elif (group.endswith("ReplayEffectComponent_ClassNetCache")
-              and name == SHOT_EFFECT_ID):
-            shot_times.append(time_ms)
-        elif (name == WEAPON_RPC and group.startswith("/Game/Equippables/Guns/")
-              and group.endswith("_ClassNetCache")):
-            weapon_rpc_times[actor].append(time_ms)
+    del fields
 
     shot_times.sort()
     for times in weapon_rpc_times.values():
