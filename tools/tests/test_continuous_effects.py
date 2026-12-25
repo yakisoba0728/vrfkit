@@ -702,6 +702,16 @@ class ReportTests(TempDirTestCase):
         with self.assert_failed_write_closes_readers(tool, "commands.ndjson") as out:
             tool.extract(src, out)
 
+    def test_only_differing_coordinates_are_repeated_in_parameter_windows(self):
+        invalid = stop()
+        invalid[1]["packet_id"] += 1
+        _, (play, ending), *_ = self.report([*rows(), *invalid])
+        self.assertEqual([play["status"], ending["status"]], ["decoded", "effect_parameter"])
+        self.assertFalse(any(play["identity"].keys() & p.keys() for p in play["parameters"]))
+        change = ending["parameters"][1]
+        self.assertEqual(ending["identity"].keys() & change.keys(), {"packet_id"})
+        self.assertEqual(change["packet_id"], invalid[1]["packet_id"])
+
     def test_bad_call_is_recorded_and_fails_the_cli(self):
         root = self.tmp()
         invalid = stop()

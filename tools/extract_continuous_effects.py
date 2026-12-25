@@ -57,9 +57,11 @@ def _fields(export, evidence, output, counts, reasons):
 
 
 def _window(first, ordinal, row):
-    return {"physical_row_ordinal": ordinal, "field_name": row["field_name"], "bit_count": row["bit_count"],
-            "compatible_checksum": row["compatible_checksum"], "raw_bits_hex": raw_hex(row["raw_bits"]),
-            **{k: row[k] for k in wire.COORDINATES if row[k] != first[k]}}
+    window = {"physical_row_ordinal": ordinal, "field_name": row["field_name"], "bit_count": row["bit_count"],
+              "compatible_checksum": row["compatible_checksum"], "raw_bits_hex": raw_hex(row["raw_bits"])}
+    if first is not None:
+        window.update({k: row[k] for k in wire.COORDINATES if row[k] != first[k]})
+    return window
 
 
 def _commands(source, decoder, commands, counts, reasons):
@@ -79,8 +81,10 @@ def _commands(source, decoder, commands, counts, reasons):
             counts["client_plays"] += event["function"] == wire.CLIENT
             counts["explicit_stop_type"] += event["stop_effect_type"] is not None
             commands.add(event, rows)
+        # A decoded call has already passed the same-coordinate check on every row.
+        compare = first if event is None else None
         yield {"identity": {k: first[k] for k in wire.COORDINATES}, "status": status, "event": event,
-               "parameters": [_window(first, ordinal, row) for ordinal, row in rows]}
+               "parameters": [_window(compare, ordinal, row) for ordinal, row in rows]}
 
 
 def write(export, stage):
