@@ -134,7 +134,9 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     exe, root, jobs = args.exe, args.corpus, args.jobs
 
-    scan = corpus_scan.discover(root, args.recursive)
+    scan = corpus_scan.discover_for_cli(root, args.recursive, args.redact_identifiers)
+    if scan is None:
+        return 1
     console(corpus_scan.scope_line(scan, args.redact_identifiers))
     files = scan.files
     if args.limit is not None:

@@ -94,17 +94,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.exe.is_file() or not args.corpus.is_dir() or (args.watch is not None and args.watch < 5):
         parser.error("provide an executable, a replay directory and a valid polling interval")
-    root, exe = args.out.resolve(), args.exe.resolve()
-    if root.is_relative_to(args.corpus.resolve()):
-        parser.error("choose an output outside the replay folder")
-    root.mkdir(parents=True, exist_ok=True)
-    previous, done = {}, {}
     try:
+        root, exe = args.out.resolve(), args.exe.resolve()
+        if root.is_relative_to(args.corpus.resolve()):
+            parser.error("choose an output outside the replay folder")
+        root.mkdir(parents=True, exist_ok=True)
+        previous, done = {}, {}
         while True:
             failures = 0
             binary_hash = sha256_file(exe)
             seen = {}
-            for source in sorted(find_replays(args.corpus, False)):
+            for source in find_replays(args.corpus, False):
                 try:
                     stat = source.stat()
                     stamp = (stat.st_size, stat.st_mtime_ns, binary_hash)
@@ -125,6 +125,9 @@ def main(argv=None):
             time.sleep(args.watch)
     except KeyboardInterrupt:
         return 130
+    except OSError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

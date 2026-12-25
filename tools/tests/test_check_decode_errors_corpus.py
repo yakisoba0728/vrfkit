@@ -663,3 +663,15 @@ class MainWiringTests(TempDirTestCase):
     def test_no_vrf_files_is_a_controlled_failure(self):
         code, output = self.run_main()
         self.assertEqual(code, 2, output)
+
+    def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
+        for redact in (False, True):
+            extra = ("--redact-identifiers",) if redact else ()
+            with (self.subTest(redact=redact),
+                  mock.patch.object(guard.corpus_scan, "discover",
+                                    side_effect=PermissionError("private-A-IDENTIFIER"))):
+                code, output = self.run_main(extra_args=extra)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED", output)
+                self.assertIn("PermissionError", output)
+                self.assertEqual("private-A-IDENTIFIER" in output, not redact)

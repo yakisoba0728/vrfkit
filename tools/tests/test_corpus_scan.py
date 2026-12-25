@@ -1,10 +1,13 @@
 """Guards for the shared `.vrf` corpus discovery: top level by default, the
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
+import os
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from support import TempDirTestCase
+from support import TempDirTestCase, denied_listing, denied_stat, link_denied
+import atomic_io
 import corpus_scan
 
 
@@ -20,10 +23,46 @@ class DiscoverTests(TempDirTestCase):
         self.assertEqual([p.name for p in scan.files], ["a.vrf", "b.vrf"])
         self.assertEqual((scan.excluded, scan.recursive), (3, False))
 
+    def test_stat_or_listing_failure_cannot_hide_a_replay(self):
+        for target in (self.root, self.root / "old", self.root / "a.vrf"):
+            deny = denied_stat if target.suffix else denied_listing
+            with self.subTest(target=target.name), deny(target):
+                for recursive in (False, True):
+                    with self.subTest(recursive=recursive), self.assertRaises(PermissionError):
+                        corpus_scan.discover(self.root, recursive)
+                with self.assertRaises(PermissionError):
+                    corpus_scan.find_replays(self.root, recursive=True)
+                if target.name == "old":
+                    self.assertEqual(len(corpus_scan.find_replays(self.root, recursive=False)), 2)
+
+    def test_missing_root_or_file_is_not_a_corpus(self):
+        for root in (self.root / "absent", self.root / "a.vrf"):
+            with self.subTest(root=root.name):
+                self.assertEqual(corpus_scan.find_replays(root, True), [])
+
+    def test_directories_are_excluded_and_directory_links_are_not_followed(self):
+        directory = self.root / "dir.vrf"
+        directory.mkdir()
+        (directory / ".hidden.VrF").touch()
+        (self.root / ".vrf").touch()
+        expected = ["a.vrf", "b.vrf", ".hidden.VrF", "c.vrf", "d.vrf", "e.vrf"]
+        try:
+            (self.root / "link").symlink_to(directory, target_is_directory=True)
+            (self.root / "link.vrf").symlink_to(self.root / "a.vrf")
+            expected.append("link.vrf")
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        scan = corpus_scan.discover(self.root, True)
+        self.assertCountEqual((p.name for p in scan.files), expected)
+        self.assertEqual(scan.files, sorted(scan.files))
+
     def test_non_recursive_discovery_checks_top_level_files_once(self):
-        with mock.patch.object(Path, "is_file", autospec=True, side_effect=Path.is_file) as checked:
+        with (mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as checked,
+              mock.patch.object(os, "scandir", wraps=os.scandir) as walk):
             corpus_scan.discover(self.root, recursive=False)
         self.assertEqual(checked.call_args_list.count(mock.call(self.root / "a.vrf")), 1)
+        self.assertEqual(walk.call_args_list, [mock.call(self.root), mock.call(self.root / "old")])
 
     def test_recursive_scans_everything_and_excludes_nothing(self):
         scan = corpus_scan.discover(self.root, recursive=True)
@@ -53,21 +92,31 @@ class DiscoverTests(TempDirTestCase):
         lower.write_bytes(b"")
         upper.write_bytes(b"")
 
-        class CaseSensitiveRoot:
-            """Expose POSIX-style glob results even when this test runs on Windows."""
+        with (mock.patch.object(Path, "glob", side_effect=AssertionError),
+              mock.patch.object(Path, "rglob", side_effect=AssertionError)):
+            scan = corpus_scan.discover(root, recursive=True)
+        self.assertEqual(scan.files, sorted([lower, upper]))
 
-            def glob(self, pattern):
-                if pattern == "*.vrf":
-                    return iter([lower])
-                if pattern == "*":
-                    return iter([lower, upper])
-                raise AssertionError(pattern)
-
-            rglob = glob
-
-        scan = corpus_scan.discover(CaseSensitiveRoot(), recursive=True)
-
-        self.assertEqual({p.name for p in scan.files}, {"UPPER.VRF", "lower.vrf"})
+    def test_windows_junctions_are_not_traversed_including_on_python_311(self):
+        for modern in (False, True):
+            entries = []
+            for name, junction in (("old", False), ("link", True)):
+                entry = mock.Mock(spec=["path", "is_dir", "stat"] + ["is_junction"] * modern)
+                entry.path = str(self.root / name)
+                entry.is_dir.return_value = True
+                if modern:
+                    entry.is_junction.return_value = junction
+                else:
+                    entry.stat.return_value = SimpleNamespace(st_reparse_tag=7 if junction else 0)
+                entries.append(entry)
+            with (self.subTest(modern=modern), mock.patch.object(atomic_io, "os") as win,
+                  mock.patch.object(atomic_io, "stat", IO_REPARSE_TAG_MOUNT_POINT=7),
+                  mock.patch.object(atomic_io, "is_dir", return_value=True)):
+                win.name = "nt"
+                win.scandir.return_value.__enter__.return_value = entries
+                _, paths, children = next(atomic_io.walk_directories(self.root))
+                self.assertEqual(paths, [self.root / "old", self.root / "link"])
+                self.assertEqual(children, [self.root / "old"])
 
 
 class ScopeLineTests(unittest.TestCase):

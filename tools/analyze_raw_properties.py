@@ -675,7 +675,9 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: corpus directory not found", file=sys.stderr)
         return 2
 
-    scan = corpus_scan.discover(args.corpus, recursive=args.recursive)
+    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, redact_identifiers=True)
+    if scan is None:
+        return 1
     candidates: dict[str, list[ReplayCandidate]] = defaultdict(list)
     unreadable = 0
     for replay in scan.files:

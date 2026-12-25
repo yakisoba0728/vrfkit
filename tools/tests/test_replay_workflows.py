@@ -94,6 +94,15 @@ class BatchTests(TempDirTestCase):
             path.write_bytes(b"table")
         return 0
 
+    def test_scan_or_setup_failure_stops_before_export(self):
+        for operation in ("find_replays", "sha256_file"):
+            with (self.subTest(operation=operation), mock.patch.object(batch, "run_child") as child,
+                  mock.patch.object(batch, operation, side_effect=PermissionError("inaccessible"))):
+                code, out, err = run_cli(batch.main, *self.args)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED", err)
+                child.assert_not_called()
+
     def test_incremental_refresh_keeps_distinct_replays_and_detects_changed_outputs(self):
         with mock.patch.object(batch, "run_child", side_effect=self.child) as child:
             for _ in range(2):

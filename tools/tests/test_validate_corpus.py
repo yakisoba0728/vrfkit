@@ -274,3 +274,15 @@ class MainWiringTests(TempDirTestCase):
         with self.assertRaises(SystemExit) as caught:
             guard.main(["validate_corpus.py", sys.executable, str(self.corpus)])
         self.assertIn("no .vrf under", str(caught.exception))
+
+    def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
+        for redact in (False, True):
+            extra = ("--redact-identifiers",) if redact else ()
+            with (self.subTest(redact=redact),
+                  mock.patch.object(guard.corpus_scan, "discover",
+                                    side_effect=PermissionError("private-A-IDENTIFIER"))):
+                code, output = self.run_main(extra_args=extra)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAILED", output)
+                self.assertIn("PermissionError", output)
+                self.assertEqual("private-A-IDENTIFIER" in output, not redact)

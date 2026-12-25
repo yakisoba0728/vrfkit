@@ -12,9 +12,17 @@ setting's doing.
 """
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from operator import attrgetter
 from pathlib import Path
+
+from atomic_io import console, is_file, walk_directories
+
+# Path ordering is component-wise. On POSIX the parts need no case folding.
+_ORDER = attrgetter("parts") if os.name == "posix" else None
 
 
 @dataclass(frozen=True)
@@ -29,16 +37,19 @@ class CorpusScan:
     excluded: int
 
 
-def _replays(root: Path, recursive: bool) -> Iterator[Path]:
-    candidates = root.rglob("*") if recursive else root.glob("*")
-    return (path for path in candidates if path.is_file() and path.suffix.casefold() == ".vrf")
+def _replays(root: Path, recursive: bool) -> Iterator[tuple[bool, Path]]:
+    for directory, entries, _ in walk_directories(root, recursive=recursive):
+        top = directory == root
+        for path in entries:
+            if path.suffix.casefold() == ".vrf" and is_file(path):
+                yield top, path
 
 
 def find_replays(root: Path, recursive: bool) -> list[Path]:
     """Replay files by suffix, case-insensitively on every host
     (`Path.glob("*.vrf")` follows the filesystem's case rules); a directory
     named `x.vrf` is not one."""
-    return sorted(_replays(root, recursive))
+    return sorted((path for _, path in _replays(root, recursive)), key=_ORDER)
 
 
 def discover(root: Path, recursive: bool) -> CorpusScan:
@@ -46,12 +57,12 @@ def discover(root: Path, recursive: bool) -> CorpusScan:
     counted in the same walk, never guessed."""
     files = []
     excluded = 0
-    for path in _replays(root, recursive=True):
-        if recursive or path.parent == root:
+    for top, path in _replays(root, recursive=True):
+        if recursive or top:
             files.append(path)
         else:
             excluded += 1
-    files.sort()
+    files.sort(key=_ORDER)
     return CorpusScan(files=files, scanned_root=root, recursive=recursive, excluded=excluded)
 
 
@@ -66,6 +77,16 @@ def diagnostic(detail: str, redact_identifiers: bool) -> str:
     if not redact_identifiers:
         return detail
     return detail.partition(":")[0]
+
+
+def discover_for_cli(root: Path, recursive: bool, redact_identifiers: bool) -> CorpusScan | None:
+    """Keep private paths out of discovery errors as well as per-replay diagnostics."""
+    try:
+        return discover(root, recursive)
+    except OSError as exc:
+        detail = type(exc).__name__ + (" (identifiers redacted)" if redact_identifiers else f": {exc}")
+        console(f"FAILED: cannot read corpus: {detail}", file=sys.stderr)
+        return None
 
 
 def scope_line(scan: CorpusScan, redact_identifiers: bool = False) -> str:

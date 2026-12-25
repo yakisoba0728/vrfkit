@@ -513,6 +513,22 @@ class SubprocessTimeoutTests(TempDirTestCase):
         self.assertNotIn("private-name", error.getvalue())
 
 
+class CorpusDiscoveryTests(TempDirTestCase):
+    def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
+        script = self.tmp() / "vrfkit.exe"
+        script.write_bytes(b"")
+        corpus = self.tmp()
+        (corpus / "private-A-IDENTIFIER.vrf").write_bytes(b"x")
+        with mock.patch.object(raw_inventory.corpus_scan, "discover",
+                               side_effect=PermissionError("private-A-IDENTIFIER")):
+            code, out, err = run_cli(raw_inventory.main, script, corpus)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("PermissionError", err)
+            self.assertIn("redacted", err)
+            self.assertNotIn("private-A-IDENTIFIER", err)
+            self.assertNotIn("Traceback", err)
+
+
 class InspectFailureCliTests(TempDirTestCase):
     def _cli(self, failure):
         script = self.tmp() / "vrfkit.exe"

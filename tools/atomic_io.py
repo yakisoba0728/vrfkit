@@ -50,6 +50,39 @@ def is_dir(path: Path) -> bool:
     return stat.S_ISDIR(_path_mode(path))
 
 
+def _junction(entry: os.DirEntry) -> bool:
+    if os.name != "nt":
+        return False
+    if hasattr(entry, "is_junction"):
+        return entry.is_junction()
+    # Python 3.11 on Windows can report a junction as an ordinary directory.
+    info = entry.stat(follow_symlinks=False)
+    return getattr(info, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def walk_directories(root: Path, *, recursive=True):
+    """Yield each directory, its entries and traversable children in scan order.
+
+    A missing root gives an empty scan. Unlike glob, a listing failure never
+    silently drops part of a corpus. Close each listing before yielding.
+    """
+    if not is_dir(root):
+        return
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        paths, children = [], []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                paths.append(path)
+                if recursive and entry.is_dir(follow_symlinks=False) and not _junction(entry):
+                    children.append(path)
+        yield directory, paths, children
+        # Match the stack order used by pathlib.rglob for nested exports.
+        pending.extend(children if sys.version_info >= (3, 13) else reversed(children))
+
+
 def export_inputs(export: Path) -> list[Path]:
     """Reserve the export's own files while allowing derived views to be refreshed."""
     tables = PARQUET_FILES + CHECKPOINT_PARQUET_FILES

@@ -236,7 +236,9 @@ def main() -> int:
         console(f"executable not found: {exe}", file=sys.stderr)
         return 2
 
-    scan = corpus_scan.discover(args.corpus, args.recursive)
+    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, args.redact_identifiers)
+    if scan is None:
+        return 2
     console(corpus_scan.scope_line(scan, args.redact_identifiers))
     files = scan.files
     if args.limit:
