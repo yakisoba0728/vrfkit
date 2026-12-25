@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, TempDirTestCase, replace_column_value, run_cli
+from support import DEEP_JSON, ExportTestCase, replace_column_value, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row
 import extract_player_profiles as profiles
 
@@ -36,12 +35,7 @@ def float32(value):
     return struct.pack("<f", value)
 
 
-class ProfileFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class ProfileFixture(ExportTestCase):
     def base_rows(self):
         return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
                 for p in (A, B)]
@@ -444,28 +438,13 @@ class CliTests(ProfileFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write(self.base_rows())
         out = self.root / "player_profiles.json"
-        code, stdout, _ = run_cli(profiles.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], profiles.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(profiles.COUNT_KEYS))
-        for key in profiles.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("2 player(s): 1 loadout(s)", stdout)
-        first = out.read_bytes()
-        run_cli(profiles.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            profiles, out,
+            "2 player(s): 1 loadout(s)")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(profiles.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(profiles.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(profiles, "fields.parquet", "manifest.json")
 
     def test_duplicate_player_keys_in_manifest_are_rejected(self):
         self.write(self.base_rows())

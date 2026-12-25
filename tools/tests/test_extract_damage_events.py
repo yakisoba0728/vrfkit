@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, retained_parquet_readers, run_cli, write_rows
+from support import ExportTestCase, read_parquet, retained_parquet_readers, run_cli, write_rows
 from wire_fixtures import field_row
 import extract_damage_events as damage
 
@@ -30,12 +30,7 @@ def invocation(t, actor, *, killed=False, sentinel=False, character=None):
         ("RespawnNumber", -1 if sentinel else 0, None, None, None))]
 
 
-class DamageFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class DamageFixture(ExportTestCase):
     def write(self, rows, deaths, *, shared_pawn=False):
         """`shared_pawn`: a second PlayerState names the same pawn, a conflict."""
         states = [STATE, STATE + 1] if shared_pawn else [STATE]

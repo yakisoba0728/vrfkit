@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import ExportTestCase, run_cli
 from wire_fixtures import FIELD_SCHEMA, array, field_row
 import extract_ability_stats as ability
 
@@ -98,12 +97,7 @@ def element_rows(t, packet, actor, index, *points, shown=None):
             for j, p in enumerate(points)]
 
 
-class AbilityFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class AbilityFixture(ExportTestCase):
     def write(self, rows, *, declared=True, players=None):
         ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
         pq.write_table(pa.Table.from_pylist(ordered, schema=FIELD_SCHEMA), self.export / "fields.parquet")
@@ -479,17 +473,9 @@ class CliTests(AbilityFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write([*cast_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [])])])
         out = self.root / "ability_stats.json"
-        code, stdout, _ = run_cli(ability.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], ability.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(ability.COUNT_KEYS))
-        for key in ability.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("1 cast(s) by 1 player(s): 0 effect(s)", stdout)
-        first = out.read_bytes()
-        run_cli(ability.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            ability, out,
+            "1 cast(s) by 1 player(s): 0 effect(s)")
 
     def test_a_non_finite_document_is_never_published(self):
         self.write([*cast_rows(100, 1, COMP_1, 0), window(100, 1, COMP_1, [(0, [])])])
@@ -512,10 +498,4 @@ class CliTests(AbilityFixture):
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write([*cast_rows(100, 1, COMP_1, 0)])
-        for target in (Path(ability.__file__), self.export / "fields.parquet"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(ability.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(ability, "fields.parquet")

@@ -200,6 +200,43 @@ class TempDirTestCase(unittest.TestCase):
         self.assertEqual(list(root.iterdir()), [])
 
 
+class ExportTestCase(TempDirTestCase):
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self.root / "export"
+        self.export.mkdir()
+
+    def assert_json_counts(self, module, out, *summaries):
+        """Each counter in the report also appears in the CLI output, including zeros."""
+        args = (module.main, "--export", self.export, "--out", out)
+        code, stdout, stderr = run_cli(*args)
+        self.assertEqual((code, stderr), (0, ""))
+        first = out.read_bytes()
+        document = json.loads(first.decode("utf-8"))
+        self.assertEqual(document["schema_version"], module.SCHEMA_VERSION)
+        self.assertEqual(list(document["counts"]), list(module.COUNT_KEYS))
+        lines = stdout.splitlines()
+        for key, value in document["counts"].items():
+            self.assertIs(type(value), int)
+            self.assertIn(f"  {key}: {value}", lines)
+        for fragment in summaries:
+            self.assertIn(fragment, stdout)
+        out.write_bytes(b"previous output")
+        self.assertEqual(run_cli(*args), (0, stdout, ""))
+        self.assertEqual(out.read_bytes(), first)
+        return document
+
+    def assert_output_aliases_refused(self, module, *inputs):
+        """The report may overwrite neither its own source nor any input."""
+        for target in (Path(module.__file__), *(self.export / name for name in inputs)):
+            with self.subTest(target=target.name):
+                before = target.read_bytes()
+                code, stdout, stderr = run_cli(module.main, "--export", self.export, "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("output aliases an input or implementation file", stderr)
+                self.assertEqual(target.read_bytes(), before)
+
+
 def read_parquet(path):
     """Materialize one fixture file and close its input before returning."""
     import pyarrow.parquet as pq

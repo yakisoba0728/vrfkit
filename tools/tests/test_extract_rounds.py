@@ -7,7 +7,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
+from support import ExportTestCase, TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
 import extract_rounds as rounds
 
 
@@ -90,12 +90,7 @@ class ParquetCliGuardTests(TempDirTestCase):
         self.assertEqual((code, "FAILED: bad column" in stderr), (1, True))
 
 
-class ExtractRoundsTests(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class ExtractRoundsTests(ExportTestCase):
     def write(self, fields, events):
         pq.write_table(pa.table({
             "time_ms": pa.array([r[0] for r in fields], pa.uint32()),

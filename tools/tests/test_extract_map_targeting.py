@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import ExportTestCase, run_cli
 from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row
 import extract_map_targeting as targeting
 
@@ -74,12 +73,7 @@ def write_recovery_tables(export, groups=(), slots=()):
                              "declared_slots": pa.array(slots, pa.uint32())}), export / "checkpoint_export_groups.parquet")
 
 
-class TargetingFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class TargetingFixture(ExportTestCase):
     def base_rows(self):
         return [*(row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16,
                       object_net_guid=None) for p in (A, B)), owner(1, 2, A["pawn"])]
@@ -494,26 +488,10 @@ class CliTests(TargetingFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write([*self.base_rows(), cursor(2000, 5, P1), *multi(2500, 9, [P1, P2])])
         out = self.root / "map_targeting.json"
-        code, stdout, _ = run_cli(targeting.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], targeting.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(targeting.COUNT_KEYS))
-        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
-        for key in targeting.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("1 cursor sample(s), 1 click event(s) (2 location(s))", stdout)
-        first = out.read_bytes()
-        run_cli(targeting.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            targeting, out,
+            "1 cursor sample(s), 1 click event(s) (2 location(s))")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(targeting.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(targeting.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(targeting, "fields.parquet", "manifest.json")

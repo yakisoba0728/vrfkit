@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import ExportTestCase, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 from atomic_io import strict_json_loads
 import extract_gunfight_state as gunfight
@@ -47,12 +46,7 @@ def machine(t, packet, name, actor=GUN, component=MACHINE, **kw):
     return row(t, packet, actor, gunfight.STATE_GROUP, name, object_net_guid=component, **kw)
 
 
-class GunfightFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class GunfightFixture(ExportTestCase):
     def base_rows(self):
         return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
                 for p in (A, B)] + [owner(1, 2, A["pawn"])]
@@ -358,29 +352,13 @@ class CliTests(GunfightFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write([*self.base_rows(), ammo(1100, 5, MAG, 25), ammo(1200, 8, MAG, 24)])
         out = self.root / "gunfight_state.json"
-        code, stdout, _ = run_cli(gunfight.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], gunfight.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(gunfight.COUNT_KEYS))
-        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
-        for key in gunfight.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("2 ammo write(s), 0 zoom record(s), 0 state transition(s) for 2 player(s)", stdout)
-        first = out.read_bytes()
-        run_cli(gunfight.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            gunfight, out,
+            "2 ammo write(s), 0 zoom record(s), 0 state transition(s) for 2 player(s)")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(gunfight.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(gunfight.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(gunfight, "fields.parquet", "manifest.json")
 
     def test_non_finite_members_are_counted_and_written_as_json_null(self):
         variants = [dict(value_f64=value) for value in (float("inf"), float("-inf"), float("nan"))]

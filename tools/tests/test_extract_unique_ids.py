@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, TempDirTestCase, read_parquet, run_cli
+from support import DEEP_JSON, ExportTestCase, read_parquet, run_cli
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_unique_ids as unique_ids
 
@@ -55,12 +54,7 @@ def checkpoint_row(t, packet, actor, field_name, raw, bit_count, value_str=None,
     }
 
 
-class UniqueIdFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class UniqueIdFixture(ExportTestCase):
     def write(self, rows, *, checkpoint_rows=None, players=None,
               build="++Ares-Core+release-test"):
         ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
@@ -323,19 +317,11 @@ class CliTests(UniqueIdFixture):
         raw, count = unique_window()
         self.write([row(100, 1, 10, "UniqueId", raw, count, typed_json())])
         out = self.root / "unique_ids.json"
-        code, stdout, stderr = run_cli(unique_ids.main, "--export", self.export, "--out", out)
-        self.assertEqual((code, stderr), (0, ""))
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], unique_ids.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(unique_ids.COUNT_KEYS))
-        for key in unique_ids.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("  prefixes: {'248': 1}", stdout)
-        self.assertIn("  types: {'Riot': 1}", stdout)
-        self.assertIn("1 row(s): 1 decoded, 1 main, 0 checkpoint", stdout)
-        first = out.read_bytes()
-        run_cli(unique_ids.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            unique_ids, out,
+            "  prefixes: {'248': 1}",
+            "  types: {'Riot': 1}",
+            "1 row(s): 1 decoded, 1 main, 0 checkpoint")
 
     def test_unusable_input_exits_one_and_writes_nothing(self):
         out = self.root / "unique_ids.json"
@@ -367,10 +353,4 @@ class CliTests(UniqueIdFixture):
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         raw, count = unique_window()
         self.write([row(100, 1, 10, "UniqueId", raw, count)])
-        for target in (Path(unique_ids.__file__), self.export / "fields.parquet"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(unique_ids.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(unique_ids, "fields.parquet")
