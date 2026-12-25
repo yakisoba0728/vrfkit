@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import DEEP_JSON, ExportTestCase, denied_stat, replace_column_value, run_cli
-from wire_fixtures import FIELD_SCHEMA, field_row
+from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_player_profiles as profiles
 
 PS = profiles.PLAYER_STATE
@@ -203,7 +203,7 @@ class PlayerStateTests(ProfileFixture):
                 row(10, 2, A["ps"], PS, "NumUltimatePoints", value_i64=3),
                 row(20, 4, A["ps"], PS, "NumUltimatePoints", value_i64=0),
                 row(20, 4, A["ps"], PS, "TotalAcquiredUltimatePoints", value_i64=7),
-                row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
+                row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True, bit_count=1, raw_bits=b"\1"),
                 row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
                 row(31, 6, A["ps"], PS, "bUltimateActive", value_bool=False),
                 row(32, 7, A["ps"], PS, "bUltimateActive", value_bool=True),
@@ -258,6 +258,22 @@ class PlayerStateTests(ProfileFixture):
         self.assertEqual((a["crosshair"]["Opacity"], a["crosshair"]["LineLength"]), (0.5, None))
         self.assertEqual(document["counts"]["rows with no usable value"], 2)
 
+    def test_state_conflicts_cannot_supply_a_measurement(self):
+        rows = [row(10, 2, A["ps"], PS, "Ping", value_bool=False, value_i64=41),
+                row(11, 3, A["ps"], PS, "bHasOutline", value_i64=1),
+                row(12, 4, A["ps"], PS, "Ping", value_i64=42, bit_count=16, raw_bits=b"\x28\0"),
+                row(13, 5, A["ps"], PS, "bShowLines", value_bool=True, bit_count=1, raw_bits=b"\0"),
+                row(14, 6, A["ps"], PS, "CompetitiveTier", value_i64=3, bit_count=32, raw_bits=b"\2\0\0\0"),
+                row(15, 7, A["ps"], PS, "Opacity", value_f64=0., bit_count=32, raw_bits=float32(-0.)),
+                row(16, 8, A["ps"], PS, "SpectatedPlayer", value_i64=20, bit_count=8, raw_bits=packed(10))]
+        result = self.build(rows)
+        profile = self.player(result, "subject-a")
+        self.assertIsNone(profile["ping_ms"])
+        self.assertIsNone(profile["competitive_tier"])
+        self.assertFalse(any(v is not None for v in profile["crosshair"].values()))
+        self.assertEqual(profile["spectating"]["switches"], 0)
+        self.assertEqual(result["counts"]["rows with no usable value"], len(rows))
+
     def test_a_player_state_field_with_a_property_guid_suffix_is_read(self):
         suffixed = "Opacity_0_" + "A" * 32
         document = self.build([row(10, 2, A["ps"], PS, suffixed, value_f64=0.5)])
@@ -295,7 +311,7 @@ class ServerAndWorldTests(ProfileFixture):
         return row(t, packet, 5, GAME_STATE, profiles.FRAME_TIME, **kw)
 
     def test_the_frame_time_is_read_typed_or_from_32_raw_bits(self):
-        rows = [self.frame(10, 2, value_f64=8.0),
+        rows = [self.frame(10, 2, value_f64=8.0, bit_count=32, raw_bits=float32(8.0)),
                 self.frame(11, 3, bit_count=32, raw_bits=float32(10.0)),
                 self.frame(12, 4, bit_count=32, raw_bits=float32(100.0)),
                 self.frame(13, 5, bit_count=32, raw_bits=float32(9.0))]
@@ -306,13 +322,26 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual((counts["frame times typed"], counts["frame times read from 32 raw bits"],
                           counts["frame times unreadable"]), (1, 3, 0))
 
+    def test_typed_values_survive_missing_optional_columns(self):
+        rows = [*self.base_rows(), self.frame(10, 2, value_f64=8.0),
+                row(11, 3, A["ps"], PS, "Ping", value_i64=41)]
+        self.write(rows)
+        path = self.export / "fields.parquet"
+        table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
+        pq.write_table(table.drop(["value_str", "bit_count", "raw_bits"]), path)
+        result = profiles.build(self.export)
+        self.assertEqual(result["summary"]["server_frame_time_ms"]["median"], 8.)
+        self.assertEqual(self.player(result, "subject-a")["ping_ms"]["median"], 41)
+
     def test_a_frame_time_that_is_neither_typed_nor_32_bits_is_unreadable_not_guessed(self):
         rows = [self.frame(10, 2, bit_count=16, raw_bits=b"\x00\x00"),
-                self.frame(11, 3, bit_count=32, raw_bits=float32(float("inf")))]
+                self.frame(11, 3, bit_count=32, raw_bits=float32(float("inf"))),
+                self.frame(12, 4, bit_count=32, raw_bits=float32(10.), value_f64=float("nan"))]
         document = self.build(rows)
         self.assertIsNone(document["summary"]["server_frame_time_ms"])
-        self.assertEqual((document["counts"]["frame times unreadable"],
-                          document["counts"]["frame times not finite"]), (1, 1))
+        counts = document["counts"]
+        self.assertEqual((counts["frame times typed"], counts["frame times unreadable"],
+                          counts["frame times not finite"]), (1, 1, 2))
 
     def test_a_malformed_frame_time_raw_window_is_unreadable_not_decoded(self):
         rows = [self.frame(10, 2, value_f64=8.0), self.frame(11, 3, bit_count=32)]
@@ -325,6 +354,15 @@ class ServerAndWorldTests(ProfileFixture):
                 self.assertEqual((counts["frame times typed"], counts["frame times read from 32 raw bits"],
                                   counts["frame times unreadable"], counts["frame times not finite"]),
                                  (1, 0, 1, 0))
+
+    def test_overlapping_or_wrong_typed_frame_times_are_unreadable_not_typed_or_raw(self):
+        for kw in ({"value_f64": 10.0, "value_i64": 123}, {"value_i64": 123}, {"value_f64": 99.0}):
+            with self.subTest(kw=kw):
+                document = self.build([self.frame(10, 2, bit_count=32, raw_bits=float32(10.0), **kw)])
+                self.assertIsNone(document["summary"]["server_frame_time_ms"])
+                c = document["counts"]
+                self.assertEqual((c["frame times typed"], c["frame times read from 32 raw bits"],
+                                  c["frame times unreadable"], c["frame times not finite"]), (0, 0, 1, 0))
 
     def test_swiftplay_game_state_frame_time_is_read_like_the_bomb_one(self):
         swiftplay = ("/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
@@ -390,6 +428,20 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual(same_pkt["counts"]["force module applies"], 2)
         self.assertEqual(same_pkt["counts"]["force module applies sharing a packet"], 1)
 
+    def test_agreeing_force_values_and_an_unsigned_handle(self):
+        rows = self.apply(10, 2)
+        raw = {"Module": packed(7001), "ModuleType": b"\0", "HandleNumber": b"\xff" * 4,
+               "SourceLocation": struct.pack("<3d", 1, 2, 3)}
+        for item in rows:
+            member = item["field_name"][len(profiles.APPLY):]
+            if member in raw:
+                item.update(raw_bits=raw[member], bit_count=len(raw[member]) * 8)
+            if member == "HandleNumber":
+                item["value_i64"] = 0xffffffff
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["rows with no usable value"], 0)
+        self.assertEqual(document["force_modules"][0]["handle_number"], 0xffffffff)
+
     def test_an_apply_whose_module_cannot_be_named_is_counted_not_dropped(self):
         document = self.build(self.apply(10, 2, module=9999, source=9998))
         (apply,) = document["force_modules"]
@@ -417,6 +469,26 @@ class ServerAndWorldTests(ProfileFixture):
                          (None, None, None))
         self.assertEqual(document["counts"]["rows with no usable value"], 2)
 
+    def test_bad_force_apply_members_and_noncanonical_vectors_are_unusable_and_counted_once(self):
+        for member, kw in (
+                ("Module", {"value_i64": 7001, "value_bool": True}),
+                ("Module", {"value_i64": 7001, "raw_bits": packed(7002), "bit_count": 16}),
+                ("Duration", {"value_i64": 9}),
+                ("Duration", {"value_f64": 3., "raw_bits": float32(4.), "bit_count": 32}),
+                ("SourceLocation", {"value_str": "(9,2,3)", "value_i64": 7}),
+                ("SourceLocation", {"value_str": "(1,2,3)", "raw_bits": struct.pack("<3d", 1, 2, 4),
+                                    "bit_count": 192}),
+                *[("SourceLocation", {"value_str": v}) for v in ("((1,2,3))", "(1,2,3))", "1,2,3)")]):
+            with self.subTest(member=member, kw=kw):
+                rows = [r for r in self.apply(10, 2, source=8001) if r["field_name"] != profiles.APPLY + member]
+                document = self.build([*rows, row(10, 2, 6, FORCE, profiles.APPLY + member, **kw)])
+                (apply,) = document["force_modules"]
+                self.assertEqual((document["counts"]["rows with no usable value"], apply["module"],
+                                  apply["duration"]),
+                                 (1, None if member == "Module" else "ForceModule_Tag_Heavy_C", None))
+                self.assertEqual((apply["source_x"], apply["source_y"], apply["source_z"]),
+                                 (None, None, None) if member == "SourceLocation" else (1.0, 2.0, 3.0))
+
     def test_actor_close_rows_without_a_class_do_not_erase_class_resolution(self):
         self.write([*self.base_rows(), *self.apply(10, 2, source=8001)], actors={})
         pq.write_table(pa.table({
@@ -438,6 +510,18 @@ class ServerAndWorldTests(ProfileFixture):
         document = self.build([row(10, 2, 6, FORCE, profiles.REMOVE + "ModuleType")])
         self.assertEqual(document["counts"]["force module removes"], 1)
         self.assertEqual(document["counts"]["rows with no usable value"], 1)
+        self.assertEqual(document["summary"]["force_module_removes_by_type"], {})
+
+    def test_overlapping_or_wrong_typed_callouts_and_removes_are_unusable_and_counted_once(self):
+        rows = [row(10, 2, A["pawn"], CALLOUT, "CurrentRegion", value_i64=5, value_bool=True),
+                row(11, 3, A["pawn"], CALLOUT, "CurrentRegion", value_bool=True),
+                row(12, 4, 6, FORCE, profiles.REMOVE + "ModuleType", value_i64=1, value_bool=True),
+                row(13, 5, 6, FORCE, profiles.REMOVE + "ModuleType", value_bool=True),
+                row(14, 6, 6, FORCE, profiles.REMOVE + "ModuleType", value_i64=2, bit_count=3, raw_bits=b"\1")]
+        document = self.build(rows)
+        c = document["counts"]
+        self.assertEqual((c["callout rows"], c["force module removes"], c["rows with no usable value"]), (2, 3, 5))
+        self.assertEqual(self.player(document, "subject-a")["callout_regions"]["distinct"], 0)
         self.assertEqual(document["summary"]["force_module_removes_by_type"], {})
 
 
