@@ -22,6 +22,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest
+from export_scan import is_u32
 from wire_bits import PendingTuples, iter_selected, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
@@ -99,6 +100,20 @@ def manifest_players(manifest: dict) -> list[dict]:
     return players
 
 
+def _player_identity(player):
+    """Allow absent legacy identifiers, but never coerce them into another player's keys."""
+    for key in ("actor_net_guid", "character_net_guid"):
+        if player.get(key) is not None and not is_u32(player[key]):
+            raise ValueError(f"manifest player {key} must be a u32")
+    subject = player.get("subject")
+    if subject is not None and not isinstance(subject, str):
+        raise ValueError("manifest player subject must be a string or null")
+    bodies = player.get("character_net_guids")
+    if "character_net_guids" in player and (not isinstance(bodies, list) or not all(map(is_u32, bodies))):
+        raise ValueError("manifest player character_net_guids must be a list of u32 values")
+    return player.get("actor_net_guid"), player.get("character_net_guid") or None, subject, bodies
+
+
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     """Join `SpawnedCharacter` rows and manifest players into bodies."""
     counts = dict.fromkeys(COUNT_KEYS, 0)
@@ -115,10 +130,12 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
         if value is None:
             counts["untyped_spawned_character_rows"] += 1
             continue
-        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+        if not is_u32(value):
             raise ValueError(f"SpawnedCharacter is not a u32 NetGUID: {value!r}")
-        history[int(row["actor_net_guid"])].append(
-            (int(row["packet_id"]), ordinal, int(row["time_ms"]), value))
+        for key in ("actor_net_guid", "packet_id", "time_ms"):
+            if not is_u32(row[key]):
+                raise ValueError(f"SpawnedCharacter {key} must be a u32")
+        history[row["actor_net_guid"]].append((row["packet_id"], ordinal, row["time_ms"], value))
     # Packet order, not time: a non-finite frame exports time_ms 0.
     history = {state: tuple((t, p, v) for p, _, t, v in sorted(writes))
                for state, writes in history.items()}
@@ -130,18 +147,17 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     subjects = defaultdict(set)
     finals = set()
     for player in manifest_players(manifest):
-        state = player.get("actor_net_guid")
-        character = player.get("character_net_guid")
+        state, character, subject, listed = _player_identity(player)
         if state is not None:
-            subject_of[int(state)] = player.get("subject")
-            final_of[int(state)] = int(character) if character else None
-            bodies_of[int(state)] = player.get("character_net_guids")
+            subject_of[state] = subject
+            final_of[state] = character
+            bodies_of[state] = listed
         if character:
-            finals.add(int(character))
-            if player.get("subject") is not None:
-                subjects[int(character)].add(player.get("subject"))
+            finals.add(character)
+            if subject is not None:
+                subjects[character].add(subject)
             if state is not None:
-                states[int(character)].add(int(state))
+                states[character].add(state)
 
     for state, writes in history.items():
         named = [value for _, _, value in writes if value]
