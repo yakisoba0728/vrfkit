@@ -39,6 +39,89 @@ const STAGING: &str = "staging";
 /// The kind of the prior destination, moved aside for one publication.
 const PREVIOUS: &str = "previous";
 
+/// The last component of a destination this run may replace: it names a
+/// directory, holds only export output and does not contain `input`. Creates
+/// nothing, so a refusal leaves the filesystem as it was.
+fn replaceable_name<'a>(destination: &'a Path, input: &Path) -> io::Result<&'a OsStr> {
+    // Staging and the prior-output backup are siblings named after the last
+    // component, so `.`, `..` and a root (no such component) are refused.
+    let file_name = destination.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "export destination {} does not end in a directory name: `.`, `..` and \
+                 filesystem roots are refused because the export is staged in a sibling \
+                 named after the last path component and renamed into place; name the \
+                 directory itself or a new subdirectory (e.g. --out export)",
+                destination.display()
+            ),
+        )
+    })?;
+    if destination.exists() && !destination.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "export destination exists but is not a directory: {}",
+                destination.display()
+            ),
+        ));
+    }
+    refuse_foreign_entries(destination)?;
+    refuse_input_inside(destination, input)?;
+    Ok(file_name)
+}
+
+/// `publish` replaces the whole directory, deleting whatever else it holds:
+/// refused before anything is decoded or created.
+fn refuse_foreign_entries(destination: &Path) -> io::Result<()> {
+    let foreign = foreign_entries(destination).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "could not list export destination {} to check that it holds only \
+                 export output: {error}",
+                destination.display()
+            ),
+        )
+    })?;
+    if foreign.count == 0 {
+        return Ok(());
+    }
+    let them = if foreign.count == 1 { "it" } else { "them" };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "export destination {} holds {foreign}; publishing \
+             replaces the whole directory and would delete {them} -- choose a new or \
+             empty directory, or remove {them} from this one",
+            destination.display()
+        ),
+    ))
+}
+
+/// A replay can have an export-owned filename, so the name allowlist alone
+/// cannot protect it. Resolves aliases on both sides.
+fn refuse_input_inside(destination: &Path, input: &Path) -> io::Result<()> {
+    let directory = match fs::canonicalize(destination) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_at(destination, error)),
+    };
+    let resolved_input = fs::canonicalize(input).map_err(|error| io_at(input, error))?;
+    if !resolved_input.starts_with(&directory) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "export destination {} contains the input replay {}; choose a different \
+             output directory",
+            destination.display(),
+            input.display()
+        ),
+    ))
+}
+
 /// Owns a unique sibling staging directory until it is published or
 /// abandoned. The destination is never opened for writing, so a failed run
 /// removes only staging; same-parent renames never cross volumes.
@@ -72,76 +155,7 @@ impl OutputTransaction {
         let spelled = destination.components().collect::<PathBuf>();
         let resolved = resolve_link(&spelled)?;
         let destination = resolved.as_deref().unwrap_or(&spelled);
-        // Staging and the prior-output backup are siblings named after the
-        // last component, so `.`, `..` and a root (no such component) are refused.
-        let file_name = destination.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "export destination {} does not end in a directory name: `.`, `..` and \
-                     filesystem roots are refused because the export is staged in a sibling \
-                     named after the last path component and renamed into place; name the \
-                     directory itself or a new subdirectory (e.g. --out export)",
-                    destination.display()
-                ),
-            )
-        })?;
-        if destination.exists() && !destination.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "export destination exists but is not a directory: {}",
-                    destination.display()
-                ),
-            ));
-        }
-        // `publish` replaces the whole directory, deleting whatever else it
-        // holds: refused here, before anything is decoded or created.
-        let foreign = foreign_entries(destination).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "could not list export destination {} to check that it holds only \
-                     export output: {error}",
-                    destination.display()
-                ),
-            )
-        })?;
-        if foreign.count != 0 {
-            let them = if foreign.count == 1 { "it" } else { "them" };
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "export destination {} holds {foreign}; publishing \
-                     replaces the whole directory and would delete {them} -- choose a new or \
-                     empty directory, or remove {them} from this one",
-                    destination.display()
-                ),
-            ));
-        }
-
-        // A replay can have an export-owned filename, so the name allowlist
-        // alone cannot protect it. Resolve aliases before creating staging.
-        match fs::canonicalize(destination) {
-            Ok(directory)
-                if fs::canonicalize(input)
-                    .map_err(|error| io_at(input, error))?
-                    .starts_with(&directory) =>
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "export destination {} contains the input replay {}; choose a different \
-                         output directory",
-                        destination.display(),
-                        input.display()
-                    ),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_at(destination, error)),
-        }
+        let file_name = replaceable_name(destination, input)?;
 
         let parent = usable_parent(destination);
         fs::create_dir_all(parent).map_err(|error| io_at(parent, error))?;
