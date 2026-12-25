@@ -78,6 +78,29 @@ class ProfileFixture(TempDirTestCase):
 
 
 class PlayerStateTests(ProfileFixture):
+    def test_field_mask_handles_suffixes_and_local_dictionaries(self):
+        suffix = "_0_" + "AB" * 16
+        labels = ["Ping" + suffix, "CurrentRegion" + suffix, profiles.APPLY + "Module",
+                  profiles.FRAME_TIME + suffix, "Ping" + suffix.lower(),
+                  "Ping" + suffix.replace("0", "\u0660"), "Ping" + suffix + "\n", None]
+        groups = [PS, CALLOUT, FORCE, GAME_STATE, PS, PS, PS, PS, PS, None]
+        indices = pa.array([0, 1, 2, 3, 4, 5, 6, 7, None, 0], pa.int8())
+        names = pa.DictionaryArray.from_arrays(indices, pa.array(labels))
+        first = pa.record_batch([pa.array(groups).dictionary_encode(), names],
+                                names=["group_path", "field_name"])
+        second = pa.record_batch([pa.array([PS]).dictionary_encode(),
+                                  pa.array(["Other"]).dictionary_encode().cast(names.type)],
+                                 names=first.schema.names)
+        expected = [True] * 4 + [False] * 3 + [None] * 3
+        table = pa.Table.from_batches([first, second])
+        self.assertEqual(profiles._mask(first).to_pylist(), expected)
+        self.assertEqual(profiles._mask(table.slice(1)).to_pylist(), expected[1:] + [False])
+        self.assertEqual(profiles._mask(pa.table(table.to_pydict())).to_pylist(), expected + [False])
+
+    def test_mask_checks_group_before_field(self):
+        with self.assertRaisesRegex(KeyError, "group_path"):
+            profiles._mask(pa.table({"time_ms": [1]}))
+
     def test_a_loadout_is_joined_by_subject_with_opaque_ids_only(self):
         document = self.build([])
         loadout = self.player(document, "subject-a")["loadout"]

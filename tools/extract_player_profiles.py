@@ -33,7 +33,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
-from wire_bits import iter_selected, load_net_guids, read_parquet, text, valid_window
+from wire_bits import iter_selected, load_net_guids, read_parquet, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 PLAYER_STATE = PLAYER_STATE_GROUPS[0]  # Swiftplay replays name their player state otherwise
@@ -45,6 +45,7 @@ GAME_STATE_SUFFIXES = (
 )
 FRAME_TIME = "MulticastUpdateServerPerformanceInfo.ServerFrameTimeMs"
 FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
+_FIELD_SUFFIX = re.compile(FIELD_SUFFIX)
 APPLY = "NetMulticastApplyForceModule."
 REMOVE = "NetMulticastRemoveForceModule."
 CROSSHAIR_FLOATS = (
@@ -204,14 +205,27 @@ def _resolver(export: Path):
     return name
 
 
+def _field_names(column):
+    """Strip property GUID suffixes once per name, including in plain exports."""
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array([_field_names(chunk) for chunk in column.chunks], type=pa.string())
+    if not pa.types.is_dictionary(column.type) or not pa.types.is_string(column.type.value_type):
+        column = pc.dictionary_encode(pc.cast(column, pa.string()))
+    names = pc.replace_substring_regex(column.dictionary, FIELD_SUFFIX, "")
+    return names.take(column.indices)
+
+
 def _mask(batch):
-    group, raw_field = text(batch, "group_path"), text(batch, "field_name")
-    field = pc.replace_substring_regex(raw_field, FIELD_SUFFIX, "")
-    state = pc.and_(pc.is_in(group, value_set=pa.array(PLAYER_STATE_GROUPS)), pc.is_in(field, value_set=pa.array(STATE_FIELDS)))
-    callout = pc.and_(pc.ends_with(group, CALLOUT_SUFFIX), pc.equal(field, "CurrentRegion"))
-    force = pc.and_(pc.ends_with(group, FORCE_SUFFIX), pc.starts_with(field, "NetMulticast"))
-    server = pc.and_(pc.or_(*[pc.ends_with(group, suffix) for suffix in GAME_STATE_SUFFIXES]),
-                     pc.equal(field, FRAME_TIME))
+    state_group = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
+    field = _field_names(batch.column("field_name"))
+    state = pc.and_(state_group, pc.is_in(field, pa.array(STATE_FIELDS)))
+    callout = pc.and_(text_mask(batch, "group_path", pc.ends_with, CALLOUT_SUFFIX),
+                      pc.equal(field, "CurrentRegion"))
+    force = pc.and_(text_mask(batch, "group_path", pc.ends_with, FORCE_SUFFIX),
+                    pc.starts_with(field, "NetMulticast"))
+    game_state = text_mask(batch, "group_path", lambda g: pc.or_(
+        *[pc.ends_with(g, suffix) for suffix in GAME_STATE_SUFFIXES]))
+    server = pc.and_(game_state, pc.equal(field, FRAME_TIME))
     return pc.or_(pc.or_(state, callout), pc.or_(force, server))
 
 
@@ -229,7 +243,7 @@ def build(export: Path) -> dict:
     applies, removes, frames = defaultdict(list), Counter(), []
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
         group, field = row["group_path"], row["field_name"]
-        field = re.sub(FIELD_SUFFIX, "", field)
+        field = _FIELD_SUFFIX.sub("", field)
         if group in PLAYER_STATE_GROUPS:
             counts["player state rows"] += 1
             if row["actor_net_guid"] not in players:
