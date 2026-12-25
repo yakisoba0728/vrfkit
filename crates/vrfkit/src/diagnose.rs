@@ -356,7 +356,7 @@ fn process_checkpoint_chunk(
     cp.trailing_bytes += decoded.metadata.trailing_bytes;
     cp.net.absorb(&mut decoded.pass.reader.into_stats());
     cp.failures
-        .absorb(&mut decoded.pass.channels.take_failure_aggregate());
+        .absorb(decoded.pass.channels.take_failure_aggregate());
 
     cp.chunks += 1;
     cp.frames += u64::from(decoded.pass.frames);
