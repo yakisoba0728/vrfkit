@@ -336,8 +336,8 @@ mod tests {
         ServerActiveEffects,
         PlayspaceAuthPlayspaces,
     ];
-    /// 13.08: every route but the path, which its one sample never declares,
-    /// plus FocusProjectiles.
+    /// 13.08: every structured route but the path, which its one sample never
+    /// declares.
     const B1308: &[Route] = &[
         PlayerInfo,
         TrackedRewards,
