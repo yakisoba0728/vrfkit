@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import DEEP_JSON, TOOLS, TempDirTestCase, run_cli
+from support import DEEP_JSON, TOOLS, TempDirTestCase, denied_stat, run_cli
 import extract_checksum_types as gen
 
 #: The one multi-field braced type, in the one-line spelling `render` writes.
@@ -410,3 +410,73 @@ class MalformedEvidenceTests(TempDirTestCase):
         self.assertIn("disagree", stderr)
         self.assertNotIn("Traceback", stderr)
         self.assertEqual(out.read_text(encoding="utf-8"), before)
+
+
+class TableAccessTests(TempDirTestCase):
+    def setUp(self):
+        self.export = self.tmp()
+        (self.export / "manifest.json").write_text(json.dumps({
+            "net_field_export_groups": [{"path": "/g", "fields": [
+                {"name": "f", "compatible_checksum": 1}]}],
+        }), encoding="utf-8")
+        tables = {
+            "TABLE_RS": ('pub static OVERLAY_TABLE: [OverlayEntry; 1] = [\n'
+                         '    OverlayEntry { group_path: "/g", field_name: "f", field_type: FieldType::Int32 },\n];\n'),
+            "SCOPED_RS": ('static SCOPED_TYPES: [(&str, &str, u32, FieldType); 1] = [\n'
+                          '    ("scoped", "/g", 2, FieldType::Int32),\n];\n'),
+            "OUT_RS": gen.render({1: "FieldType::Int32"}),
+        }
+        for name, text in tables.items():
+            path = self.export / getattr(gen, name).name
+            path.write_text(text, encoding="utf-8", newline="\n")
+            self.enterContext(mock.patch.object(gen, name, path))
+        self.write = self.enterContext(mock.patch.object(gen, "atomic_write_text"))
+
+    def invoke(self, *args):
+        return run_cli(gen.main, "--export", self.export, *args, prog="extract_checksum_types")
+
+    def assert_refused(self, *args):
+        self.write.reset_mock()
+        code, stdout, stderr = self.invoke(*args)
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("FAILED:", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.write.assert_not_called()
+        return stderr
+
+    def test_denied_inputs_cannot_pass_or_trigger_a_rewrite(self):
+        for path in (gen.OUT_RS, gen.SCOPED_RS, self.export / "manifest.json"):
+            for args in (("--check",), ()):
+                with self.subTest(path=path.name, args=args), denied_stat(path):
+                    self.assertIn("Permission denied", self.assert_refused(*args))
+
+    def test_check_requires_a_regular_committed_table(self):
+        gen.OUT_RS.unlink()
+        self.assert_refused("--check")
+        gen.OUT_RS.mkdir()
+        self.assert_refused("--check")
+        self.assert_refused()
+
+    def test_scoped_exclusions_are_required_even_in_write_mode(self):
+        gen.SCOPED_RS.unlink()
+        for args in (("--check",), ()):
+            with self.subTest(args=args):
+                self.assert_refused(*args)
+
+    def test_table_read_failures_are_reported(self):
+        with mock.patch.object(Path, "read_text", side_effect=OSError("unreadable table")):
+            self.assertIn("unreadable table", self.assert_refused("--check"))
+        gen.OUT_RS.write_bytes(b"\xff")
+        self.assert_refused("--check")
+
+    def test_missing_out_rs_bootstraps_in_write_mode(self):
+        gen.OUT_RS.unlink()
+        code, stdout, stderr = self.invoke()
+        self.assertEqual(code, 0, stdout + stderr)
+        self.write.assert_called_once_with(gen.OUT_RS, gen.render({1: "FieldType::Int32"}))
+
+    def test_write_error_is_reported(self):
+        self.write.side_effect = OSError("disk full")
+        code, _, stderr = self.invoke()
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED: disk full", stderr)

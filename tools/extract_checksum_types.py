@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 import overlay_mirror
-from atomic_io import atomic_write_text, console, strict_json_loads
+from atomic_io import atomic_write_text, console, is_file, path_lexists, strict_json_loads
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -62,6 +62,8 @@ def normalize_type(ftype: str) -> str:
 
 def parse(path: Path, parser):
     """`parser` over one Rust table; a table that does not parse whole exits."""
+    if not is_file(path):
+        raise ValueError(f"expected a table file at {path}")
     try:
         return parser(path.read_text(encoding="utf-8"))
     except overlay_mirror.ParseError as err:
@@ -78,8 +80,6 @@ def load_scoped_checksums() -> set[int]:
     """Checksums carried by a scoped exact identity. They are never learned
     here: a scoped type must stay reachable only through its exact group,
     field and checksum, never by checksum alone."""
-    if not SCOPED_RS.is_file():
-        return set()
     return {checksum for _name, _group, checksum, _ftype
             in parse(SCOPED_RS, overlay_mirror.scoped_entries)}
 
@@ -135,9 +135,9 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
     return resolved, conflicts
 
 
-def load_committed() -> dict[int, str]:
+def load_committed(*, required=False) -> dict[int, str]:
     """The committed checksum -> type map, `{}` before the first write."""
-    if not OUT_RS.is_file():
+    if not required and not path_lexists(OUT_RS):
         return {}
     return {c: normalize_type(t) for c, t in parse(OUT_RS, overlay_mirror.checksum_entries)}
 
@@ -265,19 +265,22 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    manifests = [d / "manifest.json" for d in args.export]
-    missing = [m for m in manifests if not m.is_file()]
-    if missing:
-        console(f"FAILED: no manifest at {missing[0]}", file=sys.stderr)
-        return 2
-
-    table = load_overlay_table()
-    scoped_checksums = load_scoped_checksums()
     try:
-        resolved, conflicts = learn(manifests, table, scoped_checksums)
-    except ValueError as exc:
+        return _generate(args)
+    except (OSError, ValueError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
+
+
+def _generate(args) -> int:
+    manifests = [d / "manifest.json" for d in args.export]
+    for path in manifests:
+        if not is_file(path):
+            raise ValueError(f"no manifest at {path}")
+    table = load_overlay_table()
+    scoped_checksums = load_scoped_checksums()
+    resolved, conflicts = learn(manifests, table, scoped_checksums)
+    committed = load_committed(required=args.check)
 
     for checksum, (types, names) in sorted(conflicts.items()):
         console(f"  dropped {checksum}: {names} declared as {types}")
@@ -285,7 +288,6 @@ def main() -> int:
           f"{len(resolved)} checksums, {len(conflicts)} dropped, "
           f"{len(scoped_checksums)} scoped checksums excluded")
 
-    committed = load_committed()
     stale_scoped = sorted(set(committed) & scoped_checksums)
     if stale_scoped:
         message = (f"committed checksums are scoped identities and must not be "
