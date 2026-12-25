@@ -5,6 +5,7 @@ cache holds only the small (flagged lines, checked count) results, never a sourc
 or an AST.
 """
 import ast
+import re
 from collections import deque
 from functools import cache
 from pathlib import Path
@@ -27,6 +28,11 @@ HANDLE_OPENERS = {
     "open", "fdopen", "OSFile", "memory_map", "ParquetFile",
     "SpooledTemporaryFile", "NamedTemporaryFile", "TemporaryFile",
 }
+# Even a static alias has to spell the imported name somewhere in this file.
+_SCAN_TOKEN = re.compile(r"\b(?:" + "|".join(sorted(
+    HANDLE_OPENERS | {"read_text", "write_text", "subprocess", "TextIOWrapper"}
+    | {name.rpartition(".")[2] for name in READERS}
+)) + r")\b", re.ASCII)
 
 
 def _mode(node: ast.Call, position: int) -> ast.expr | None:
@@ -140,6 +146,12 @@ def _unowned(readers, contexts, imports):
 
 
 def _scan(source: str, filename: str) -> dict:
+    tree = ast.parse(source, filename)
+    # Skip only the walk, keeping syntax errors visible. For non-ASCII
+    # identifiers rely on the parser's Unicode normalization.
+    if source.isascii() and not _SCAN_TOKEN.search(source):
+        return {unencoded_text_io: ([], 0), undecided_subprocess_text: ([], 0),
+                unowned_parquet_readers: ([], 0)}
     # Collect all module names before classifying calls, including those in
     # functions defined before an import. Keep ast.walk's diagnostic order.
     modules: set[str] = set()
@@ -151,7 +163,7 @@ def _scan(source: str, filename: str) -> dict:
 
     # Walking every file dominates these checks. Keep ast.walk's breadth-first
     # order without constructing child iterators at each node.
-    todo = deque([ast.parse(source, filename)])
+    todo = deque([tree])
     while todo:
         node = todo.popleft()
         node_type = type(node)

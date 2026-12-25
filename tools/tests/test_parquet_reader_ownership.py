@@ -122,6 +122,8 @@ class ParquetReaderOwnershipTests(unittest.TestCase):
             "import other\nother.read_table(p)": 0,
             "read_table(p)": 0,
             pq + "reader.ParquetFile(p)": 0,
+            pq + "pq.read_tables(p)": 0,
+            "read_tables = 1\n" + pq + "pq.read_table(p)": 1,
         }
         for source, expected in cases.items():
             with self.subTest(source=source):

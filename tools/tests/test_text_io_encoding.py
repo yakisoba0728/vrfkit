@@ -68,6 +68,7 @@ class TextIoEncodingTests(unittest.TestCase):
             "import io\nio.TextIOWrapper(stream, encoding='utf-8', errors='strict')": 0,
             "import subprocess\nsubprocess.run(c, text=False)": 0,
             "runner.run(suite, text=True)": 0,
+            "from ｓｕｂｐｒｏｃｅｓｓ import check_output as ｃｏ\nｃｏ(c, text=True)": 1,
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -101,6 +102,8 @@ class TextIoEncodingTests(unittest.TestCase):
             "p.open('xb')": 0,
             "os.fdopen(fd, 'w', encoding=e)": 0,
             "import tarfile\ntarfile.open(fileobj=f)": 0,
+            "opened = 1\nopen(name)": 1,
+            "import tempfile as ｔ\nｔ.ＳｐｏｏｌｅｄＴｅｍｐｏｒａｒｙＦｉｌｅ(mode='w')": 1,
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
