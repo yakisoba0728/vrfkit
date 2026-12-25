@@ -189,7 +189,7 @@ def _lifetime(actors, channels, ident, active=active_at):
     channel, c_status = active(channels.get(ident["channel_index"], ()), ident)
     matched = actor is not None and channel is not None and actor == channel
     return {"status": "active" if matched else "unresolved", "actor_status": a_status,
-            "channel_status": c_status, "actor_open": actor, "channel_open": channel}
+            "channel_status": c_status, "actor_open": actor, "channel_open": actor if matched else channel}
 
 
 def _token_comparison(prior, current, previous_route, current_route):
@@ -285,15 +285,20 @@ def _packet_view(node, prior, life, packet_count, packets):
 def build(raw, actor_rows, *, array=list):
     """Build each strict node and its packet view together. With the CLI's
     append-only arrays, only the last node of each state key must stay live."""
-    actors, channels = _traces(actor_rows)
+    return _build(_traces(actor_rows), raw["observations"], array)
+
+
+def _build(traces, source, array):
+    actors, channels = traces
     # Accept both the standalone raw document and the private projection.
     observations = []
-    for obs in raw["observations"]:
+    for obs in source:
         if "source_rows" in obs:
             ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
         else:
             ordinals = obs["physical_row_ordinals"]
         observations.append((ordinals, obs))
+    del source
     observations.sort(key=lambda item: min(item[0]))
     scope_epochs, actor_epochs = collections.Counter(), collections.Counter()
     last_objects, last_clocks, previous = {}, {}, {}
@@ -314,7 +319,11 @@ def build(raw, actor_rows, *, array=list):
     strict_counts = _view_counts("continuity")
     packet_counts = _view_counts("packet_view")
     packet_counts["resolved_from_strict_ineligible"] = 0
-    for ordinals, obs in observations:
+    # Consume the private list in stable order. Release each group once its
+    # nodes have been written instead of retaining all the input to the end.
+    observations.reverse()
+    while observations:
+        ordinals, obs = observations.pop()
         ident, state = obs["identity"], obs["section_state"]
         actor_id, object_id = ident["actor_net_guid"], ident["object_net_guid"]
         scope = actor_id, object_id
@@ -441,7 +450,8 @@ def actor_rows(path):
 def extract(export, *, array=list):
     before = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
-    timeline = build(raw, list(actor_rows(export / "actors.parquet")), array=array)
+    traces = _traces(list(actor_rows(export / "actors.parquet")))
+    timeline = _build(traces, raw.pop("observations"), array)
     after = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     if before != after:
         raise ValueError("input changed during extraction")

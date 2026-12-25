@@ -38,6 +38,15 @@ def token(value, role="VictimRespawnNumber", ordinal=1):
 
 
 class TimelineTests(TempDirTestCase):
+    def test_build_keeps_input_intact_and_physical_ties_stable(self):
+        rows = [observation(2, 3), observation(1, 1), observation(1, 2)]
+        raw = {"observations": rows.copy()}
+        for _ in range(2):
+            result = tool.build(raw, [event(0, 0)])
+            self.assertEqual([n["origin"]["coordinate"]["time_ms"] for n in result["nodes"]],
+                             [1, 2, 3])
+            self.assertEqual(raw["observations"], rows)
+
     def test_positive_adjacency_retains_source_and_unproved_life(self):
         node = run([observation(1, 1, 75.0), observation(2, 2)])["nodes"][-1]
         self.assertTrue(node["continuity"]["eligible"])
@@ -543,9 +552,8 @@ class HashingTests(unittest.TestCase):
         calls = []
         with mock.patch.object(tool.extract_section_observations, "extract",
                                side_effect=lambda export, **kw: calls.append(kw) or
-                               {"counts": {}, "provenance": {"replay_build": "x"}}), \
+                               {"observations": [], "counts": {}, "provenance": {"replay_build": "x"}}), \
              mock.patch.object(tool, "actor_rows", return_value=iter(())), \
-             mock.patch.object(tool, "build", return_value={}), \
              mock.patch.object(tool, "sha", side_effect=lambda p: "h") as sha:
             tool.extract(Path("e"))
         self.assertEqual(calls, [{"hash_inputs": False, "timeline_only": True}])
@@ -556,9 +564,9 @@ class HashingTests(unittest.TestCase):
     def test_changed_input_still_rejected(self):
         digests = iter("abcdefghijklmnopqrstuvwxyz")
         with mock.patch.object(tool.extract_section_observations, "extract",
-                               return_value={"counts": {}, "provenance": {"replay_build": "x"}}), \
+                               return_value={"observations": [], "counts": {},
+                                             "provenance": {"replay_build": "x"}}), \
              mock.patch.object(tool, "actor_rows", return_value=iter(())), \
-             mock.patch.object(tool, "build", return_value={}), \
              mock.patch.object(tool, "sha", side_effect=lambda p: next(digests)):
             with self.assertRaisesRegex(ValueError, "input changed"):
                 tool.extract(Path("e"))
