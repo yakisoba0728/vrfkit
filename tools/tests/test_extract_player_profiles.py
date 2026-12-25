@@ -7,7 +7,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, ExportTestCase, replace_column_value, run_cli
+from support import DEEP_JSON, ExportTestCase, denied_stat, replace_column_value, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row
 import extract_player_profiles as profiles
 
@@ -397,6 +397,13 @@ class ServerAndWorldTests(ProfileFixture):
         counts = document["counts"]
         self.assertEqual((counts["force module applies"], counts["force module applies with an unnamed module"],
                           counts["force module applies with an unnamed source"]), (1, 1, 1))
+
+    def test_denied_optional_lookup_tables_fail_without_replacing_the_report(self):
+        self.write([*self.base_rows(), *self.apply(10, 2, source=8001)])
+        out = self.root / "player_profiles.json"
+        for name in ("net_guids.parquet", "actors.parquet"):
+            with self.subTest(table=name), denied_stat(self.export / name):
+                self.assert_export_refused(profiles.main, self.export, out, prior=b"previous")
 
     def test_non_finite_force_module_values_are_null_and_counted(self):
         rows = [row(10, 2, 6, FORCE, profiles.APPLY + "Character", value_i64=A["pawn"]),

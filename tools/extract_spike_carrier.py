@@ -38,7 +38,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, console, export_inputs, load_manifest, refuse_input_path
+from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
+                       refuse_input_path)
 from player_identity import EARLIER_PROVENANCE, player_bodies
 from wire_bits import column_values, iter_selected, text_mask
 
@@ -164,7 +165,7 @@ def load(out_dir: Path):
 
     events = {}
     ev_path = out_dir / "events.parquet"
-    if ev_path.exists():
+    if path_exists(ev_path):
         events = _read_events(ev_path)
     return fields, a, manifest, events
 
@@ -350,7 +351,7 @@ def main() -> int:
     try:
         refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
         rows, events, malformed_round_meta, identity = build(args.export)
-    except (ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 

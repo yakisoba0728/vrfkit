@@ -36,7 +36,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import parquet_cli  # also imported from here by the other Parquet views
+from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
 from wire_bits import iter_selected, read_selected, text, text_mask
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
@@ -135,7 +135,7 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
     `file`, or {} when the export has no such table (a hand-made fixture). A
     GUID named two ways maps to None and is counted under `key`."""
     path = export / f"{file}.parquet"
-    if not path.exists():
+    if not path_exists(path):
         return {}
     guid = "net_guid" if file == "net_guids" else "actor_net_guid"
     rows = read_selected(path, [guid, column], mask)

@@ -31,7 +31,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import load_manifest, run_json_cli, strict_json_loads
+from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
 from wire_bits import iter_selected, load_net_guids, read_parquet, text_mask, valid_window
 
@@ -183,11 +183,11 @@ def _vector(value):
 def _resolver(export: Path):
     names = {}
     path = export / "net_guids.parquet"
-    if path.exists():
+    if path_exists(path):
         names = {guid: name for guid, name in load_net_guids(export, "path").items() if name}
     classes = {}
     path = export / "actors.parquet"
-    if path.exists():
+    if path_exists(path):
         table = read_parquet(path, columns=["actor_net_guid", "class_path"])
         seen = defaultdict(set)
         for guid, class_path in zip(table.column("actor_net_guid").to_pylist(),

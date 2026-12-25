@@ -7,7 +7,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
+from support import ExportTestCase, TempDirTestCase, denied_stat, read_parquet, retained_parquet_readers, run_cli
 import extract_rounds as rounds
 
 
@@ -575,6 +575,14 @@ class BombColumnsTests(TempDirTestCase):
         self.write([(1500, 50, 46, "ChosenCeremonyForRound", 4242, None)], self.EVENTS[:1], actors={})
         rows, counts, _ = rounds.build(self.export)
         self.assertEqual((rows[0]["ceremony"], counts["ceremony GUIDs without a class"]), (None, 1))
+
+    def test_denied_lookup_tables_fail_without_replacing_the_output(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.5, -2.5, 3.0)),
+                    (1500, 50, 46, rounds.CEREMONY, self.CEREMONY_ACTOR, None)], self.EVENTS[:2])
+        out = self.export.parent / "rounds.parquet"
+        for name in ("net_guids.parquet", "actors.parquet"):
+            with self.subTest(table=name), denied_stat(self.export / name):
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
 
     def test_team_results_must_repeat_the_winner(self):
         winner = result_rows(1500, 0, "Blue", "defender", "defuse")
