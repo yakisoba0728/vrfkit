@@ -2,8 +2,8 @@
 
 use vrf_bitio::BitReader;
 
+use super::Result;
 use super::framing::{decode_elements, member_name};
-use super::{Result, StructBlobError};
 
 /// Names this blob in error messages.
 const CONTEXT: &str = "TeamEconomy";
@@ -21,40 +21,18 @@ pub struct TeamEconomyUpdate {
     pub average_loadout_value: Option<i32>,
 }
 
-/// Decode a `BombGameState.TeamEconomy` blob under the fixed 12.06-13.01
-/// handles: 56 ReplicationId (IntPacked), 57 LoadoutValue and 58
-/// AverageLoadoutValue (Int32). Replay parsers should use
-/// [`decode_team_economy_declared`], which also reads the older 53..=55 layout.
-pub fn decode_team_economy(reader: &mut BitReader<'_>) -> Result<Vec<TeamEconomyUpdate>> {
-    decode_members(reader, |handle| match handle {
-        56 => Ok("241"),
-        57 => Ok("LoadoutValue"),
-        58 => Ok("AverageLoadoutValue"),
-        _ => Err(StructBlobError::UnsupportedHandle {
-            handle,
-            context: CONTEXT,
-        }),
-    })
-}
-
-/// Decode TeamEconomy under the enclosing group's declarations. The
-/// replication ID is declared as hardcoded FName index `241` (read as
-/// IntPacked); unknown or missing declarations are errors, never a fallback.
+/// Decode a `BombGameState.TeamEconomy` blob under the enclosing group's
+/// declarations. The replication ID is declared as hardcoded FName index `241`
+/// (read as IntPacked); unknown or missing declarations are errors, never a
+/// fallback.
 pub fn decode_team_economy_declared(
     reader: &mut BitReader<'_>,
     declared: &[Option<&str>],
 ) -> Result<Vec<TeamEconomyUpdate>> {
-    decode_members(reader, |handle| member_name(declared, handle, CONTEXT))
-}
-
-fn decode_members<'a>(
-    reader: &mut BitReader<'_>,
-    name_for: impl FnMut(u32) -> Result<&'a str>,
-) -> Result<Vec<TeamEconomyUpdate>> {
     decode_elements(
         reader,
         CONTEXT,
-        name_for,
+        |handle| member_name(declared, handle, CONTEXT),
         |index| TeamEconomyUpdate {
             index,
             ..TeamEconomyUpdate::default()
@@ -83,6 +61,7 @@ fn decode_members<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::StructBlobError;
     use super::*;
 
     // 12.01 sample-1, first TeamEconomy update. No player identifiers.

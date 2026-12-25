@@ -62,6 +62,15 @@ fn bomb_game_state_1309() -> Vec<Option<&'static str>> {
     d
 }
 
+/// `BombGameState_C` from 12.06 to 13.01: TeamEconomy members at 56..=58.
+fn bomb_game_state_economy() -> Vec<Option<&'static str>> {
+    let mut d = vec![None; 59];
+    d[56] = Some("241");
+    d[57] = Some("LoadoutValue");
+    d[58] = Some("AverageLoadoutValue");
+    d
+}
+
 /// `OwnerExclusivePlayerInfo`, identical on both builds measured.
 fn owner_exclusive_player_info() -> Vec<Option<&'static str>> {
     let mut d = vec![None; 45];
@@ -233,7 +242,8 @@ fn a_zero_bit_blob_is_an_error_for_every_decoder() {
     assert!(eof(err.clone()), "RoundResults: {err:?}");
     let err = decode_round_infos(&mut reader(&[]), &owner_exclusive_player_info()).unwrap_err();
     assert!(eof(err.clone()), "RoundInfos: {err:?}");
-    let err = decode_team_economy(&mut reader(&[])).unwrap_err();
+    let err =
+        decode_team_economy_declared(&mut reader(&[]), &bomb_game_state_economy()).unwrap_err();
     assert!(eof(err.clone()), "TeamEconomy: {err:?}");
 }
 
@@ -264,7 +274,7 @@ fn team_economy_rows_decode_to_the_pinned_values() {
             .collect();
         let data = hex(digits);
         assert_eq!(
-            decode_team_economy(&mut reader(&data)).unwrap(),
+            decode_team_economy_declared(&mut reader(&data), &bomb_game_state_economy()).unwrap(),
             want,
             "{digits}"
         );

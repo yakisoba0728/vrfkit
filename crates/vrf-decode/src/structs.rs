@@ -15,9 +15,8 @@
 //! Handle numbers are a per-build layout detail: 13.02 moved `RoundResults`'
 //! members down by eight, which a handle-keyed decoder reads as nothing. So the
 //! decoders take, besides a `reader` over exactly the blob's declared bits,
-//! `declared`: the enclosing group's field export names indexed by handle
-//! (only the fixed-handle `decode_team_economy` does not). An empty declaration
-//! is an error, never a fallback to build-specific numbers.
+//! `declared`: the enclosing group's field export names indexed by handle. An
+//! empty declaration is an error, never a fallback to build-specific numbers.
 //!
 //! Members and payload types, with each build's handles as a reading aid ONLY:
 //!
@@ -35,9 +34,7 @@
 //!   samples, 56..=58 from 12.06): `241`, the ReplicationId declared as a
 //!   hardcoded FName index (IntPacked), and `LoadoutValue`,
 //!   `AverageLoadoutValue` (Int32). From 13.02 the property lives in
-//!   separately replicated BaseTeamState actors. `decode_team_economy` keeps
-//!   the fixed 56..=58 layout; `decode_team_economy_declared` follows the
-//!   declaration.
+//!   separately replicated BaseTeamState actors.
 
 mod framing;
 mod round_infos;
@@ -51,7 +48,7 @@ pub use round_infos::{PlayerRoundInfo, decode_round_infos};
 pub use round_results::{
     AresRoundOutcome, AresTeamRole, RoundResult, TeamRoundResult, decode_round_results,
 };
-pub use team_economy::{TeamEconomyUpdate, decode_team_economy, decode_team_economy_declared};
+pub use team_economy::{TeamEconomyUpdate, decode_team_economy_declared};
 
 /// Errors that can occur while decoding a struct-array blob.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -66,9 +63,6 @@ pub enum StructBlobError {
     IndexOutOfBounds { index: u32, count: u32 },
     #[error("field payload {bits} bits exceeds remaining {remaining}")]
     PayloadTooLarge { bits: u32, remaining: u64 },
-    /// `decode_team_economy` only.
-    #[error("unsupported field handle {handle} in {context}")]
-    UnsupportedHandle { handle: u32, context: &'static str },
     /// Nothing to select a member with.
     #[error("undeclared field handle {handle} in {context}")]
     UndeclaredHandle { handle: u32, context: &'static str },
