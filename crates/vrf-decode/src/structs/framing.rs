@@ -10,11 +10,13 @@ use crate::framing::{
 /// Maximum element count of a struct blob.
 const MAX_ARRAY_COUNT: u32 = 128;
 
-/// The element loop all three blobs share. Per field, in this order: header,
-/// field-count limit, window, `name_for(handle)`, then `member` (reads the
-/// window into the row and returns the label a leftover is reported under, or
-/// `None` for a name without an arm), then the window-consumed check. The
-/// order decides which error a malformed blob reports, so it is written once.
+/// The element loop all three blobs share. An element index may not repeat
+/// (indices need not ascend). Per field, in this order: header, field-count
+/// limit, window, `name_for(handle)`, repeated-handle check, then `member`
+/// (reads the window into the row and returns the label a leftover is reported
+/// under, or `None` for a name without an arm), then the window-consumed check.
+/// The order decides which error a malformed blob reports, so it is written
+/// once. Repeats are keyed on the handle: `EliminatedTeams` is one name at two.
 pub(super) fn decode_elements<'d, R>(
     reader: &mut BitReader<'_>,
     context: &'static str,
@@ -24,8 +26,16 @@ pub(super) fn decode_elements<'d, R>(
 ) -> Result<Vec<R>> {
     let count = read_array_count(reader, MAX_ARRAY_COUNT)?;
     let mut rows = Vec::new();
+    // Bit `n` set once element index `n` has been read.
+    const _: () = assert!(MAX_ARRAY_COUNT <= u128::BITS);
+    let mut seen_indices = 0u128;
     while let Some(index) = read_element_index(reader, count)? {
+        if seen_indices & (1 << index) != 0 {
+            return Err(StructBlobError::DuplicateIndex { index, context });
+        }
+        seen_indices |= 1 << index;
         let mut row = new_row(index);
+        let mut handles = [0u32; MAX_FIELDS_PER_ELEMENT as usize];
         for field_idx in 0..=MAX_FIELDS_PER_ELEMENT {
             let Some((handle, bit_count)) = read_field_header(reader)? else {
                 break;
@@ -36,6 +46,14 @@ pub(super) fn decode_elements<'d, R>(
             // Advances the parent past the window, whatever `member` reads.
             let mut sub = reader.sub_reader(u64::from(bit_count))?;
             let name = name_for(handle)?;
+            if handles[..field_idx as usize].contains(&handle) {
+                return Err(StructBlobError::DuplicateMember {
+                    name: name.to_owned(),
+                    handle,
+                    context,
+                });
+            }
+            handles[field_idx as usize] = handle;
             let Some(label) = member(&mut row, name, &mut sub)? else {
                 return Err(StructBlobError::UnsupportedMember {
                     name: name.to_owned(),

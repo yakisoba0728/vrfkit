@@ -79,6 +79,16 @@ pub enum StructBlobError {
         handle: u32,
         context: &'static str,
     },
+    /// A second element would export a second row for one index.
+    #[error("element index {index} is repeated in {context}")]
+    DuplicateIndex { index: u32, context: &'static str },
+    /// A second value would silently overwrite the first.
+    #[error("member {name} (handle {handle}) is repeated in one element of {context}")]
+    DuplicateMember {
+        name: String,
+        handle: u32,
+        context: &'static str,
+    },
     #[error("too many fields in element ({context})")]
     TooManyFields { context: &'static str },
     /// Reported, because `None` means "not sent".
