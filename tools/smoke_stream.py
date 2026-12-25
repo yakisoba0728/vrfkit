@@ -102,8 +102,7 @@ class Samples(Movement):
 
     def __init__(self, table):
         super().__init__(table)
-        self.times = ((self.data["character_net_guid"].astype(np.uint64) << 32)
-                      | self.data["time_ms"].astype(np.uint64))[self.order]
+        self.times = self._actor_keys("time_ms")[self.order]
         if np.any(self.times[1:] < self.times[:-1]):
             raise WireError("smoke_movement_order")
 

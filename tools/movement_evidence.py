@@ -98,10 +98,22 @@ class Movement:
             raise ValueError("missing movement coordinates")
         self.data = {k: column.to_numpy() for k, column in coordinates.items()}
         self.data.update((k, table[k].to_numpy()) for k in self.FLOATS)
-        actor = self.data["character_net_guid"].astype(np.uint64)
-        keys = (actor << 32) | self.data["packet_id"].astype(np.uint64)
-        self.order = np.argsort(keys, kind="stable")
-        self.keys = keys[self.order]
+        self.order, self.keys = self._sorted_index(self._actor_keys("packet_id"))
+
+    def _actor_keys(self, column):
+        """Pack two validated u32s in a single new buffer, leaving Arrow views intact."""
+        keys = self.data["character_net_guid"].astype(np.uint64)
+        keys <<= 32
+        keys |= self.data[column]
+        return keys
+
+    @staticmethod
+    def _sorted_index(keys):
+        order = np.argsort(keys, kind="stable")
+        # A permutation of n rows only needs to represent indices through n - 1.
+        if len(order) <= 1 << 31:
+            order = order.astype(np.int32, copy=False)
+        return order, keys[order]
 
     @classmethod
     def read(cls, export):

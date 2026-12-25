@@ -9,8 +9,6 @@ from __future__ import annotations
 from bisect import bisect_right
 import math
 
-import numpy as np
-
 from movement_evidence import Movement
 
 
@@ -45,12 +43,8 @@ class Motion(Movement):
 
     def __init__(self, table):
         super().__init__(table)
-        actor = self.data["character_net_guid"].astype(np.uint64)
-        dates = (actor << 32) | self.data["time_ms"].astype(np.uint64)
         # Use the inherited sample accessor, whose input is in packet order.
-        dates = dates[self.order]
-        self.to_packet = np.argsort(dates, kind="stable")
-        self.dates = dates[self.to_packet]
+        self.to_packet, self.dates = self._sorted_index(self._actor_keys("time_ms")[self.order])
 
     def control(self, actor, time):
         """Last single sample within the preceding 25 ms of a shifted time."""
