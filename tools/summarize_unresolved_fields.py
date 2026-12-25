@@ -26,7 +26,7 @@ import pyarrow.parquet as pq
 
 from atomic_io import atomic_write_json, console, staged_pair, strict_json_loads
 from export_scan import discover_exports, skipped_report
-from wire_bits import VALUE_COLUMNS, value_masks
+from wire_bits import VALUE_COLUMNS, column_rows, value_masks
 
 
 CATALOG_COLUMNS = ("group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits")
@@ -91,7 +91,7 @@ def _require_schema(parquet: pq.ParquetFile, path: Path) -> None:
         raise InputError(f"{path}: raw_bits must be binary, got {raw}")
 
 
-def _scalar_sum(values: pa.Array) -> int:
+def _scalar_sum(values: pa.Array | pa.ChunkedArray) -> int:
     return int(pc.sum(values).as_py() or 0)
 
 
@@ -105,15 +105,48 @@ def _uint_key(value: int | None) -> tuple[int, int]:
 
 
 def _upsert_groups(connection: sqlite3.Connection, table: str, build: str, grouped: pa.Table) -> None:
-    columns = [grouped.column(name).to_pylist()
-               for name in ("group_path", "field_name", "compatible_checksum", *AGGREGATE_COLUMNS)]
-    paths, fields, checksums, *aggregates = columns
     connection.executemany(
         f"""INSERT INTO groups({GROUP_KEY}, {', '.join(AGGREGATE_COLUMNS)})
             VALUES ({', '.join('?' * (len(KEY_COLUMNS) + len(AGGREGATE_COLUMNS)))}) {MERGE_AGGREGATES}""",
         ((table, build, *_text_key(path), *_text_key(field_name), *_uint_key(checksum), *values)
-         for path, field_name, checksum, *values in zip(paths, fields, checksums, *aggregates)),
+         for path, field_name, checksum, *values in column_rows(grouped)),
     )
+
+
+def _group_untyped(filtered: pa.RecordBatch) -> pa.Table:
+    """Group one batch, then release its byte windows and masks before writing to SQLite."""
+    bits = filtered["bit_count"]
+    raw = filtered["raw_bits"]
+    if pa.types.is_dictionary(raw.type):
+        raw = raw.dictionary_decode()
+    # Widen before adding seven so UINT32_MAX does not wrap to an empty payload.
+    wide = pc.cast(bits, pa.int64())
+    expected = pc.divide_checked(pc.add(wide, 7), 8)
+    length = pc.binary_length(raw)
+    present = pc.is_valid(raw)
+    zero = pa.scalar(0, bits.type)
+    empty = pc.fill_null(pc.equal(length, 0), False)
+    valid = pc.fill_null(pc.equal(length, expected), False)
+    nonempty = pc.not_equal(bits, zero)
+    missing = pc.and_(pc.invert(present), nonempty)
+    preserved = pc.and_(valid, nonempty)
+    keys = ["group_path", "field_name", "compatible_checksum"]
+    # Arrow sums both Boolean and uint32 inputs into uint64.
+    columns = pa.table({
+        **{key: filtered[key] for key in keys},
+        "bit_count": bits,
+        "raw_present_rows": present,
+        "preserved_raw_rows": preserved,
+        "preserved_raw_bit_sum": pc.if_else(preserved, bits, zero),
+        "missing_raw_nonempty_rows": missing,
+        "missing_declared_bit_sum": pc.if_else(missing, bits, zero),
+        "zero_bit_marker_rows": pc.and_(pc.invert(nonempty), pc.or_(pc.invert(present), empty)),
+        "wrong_raw_length_rows": pc.and_(present, pc.invert(valid)),
+    })
+    grouped = columns.group_by(keys, use_threads=False).aggregate(
+        [("bit_count", "count"), ("bit_count", "sum"), *((name, "sum") for name in AGGREGATE_COLUMNS[2:])]
+    )
+    return grouped.rename_columns([*keys, *AGGREGATE_COLUMNS])
 
 
 def _scan_table(connection: sqlite3.Connection, directory: Path, export_id: str,
@@ -134,48 +167,11 @@ def _scan_table(connection: sqlite3.Connection, directory: Path, export_id: str,
             totals["untyped_rows"] += untyped_rows
             if not untyped_rows:
                 continue
-            # Filter to untyped rows first so masks and the group table are built
-            # only for rows that can contribute to the catalog.
-            filtered = batch.select(CATALOG_COLUMNS).filter(untyped)
-            bits = filtered["bit_count"]
-            raw = filtered["raw_bits"]
-            if pa.types.is_dictionary(raw.type):
-                raw = raw.dictionary_decode()
-            totals["untyped_declared_bit_sum"] += _scalar_sum(bits)
-            # Widen before adding seven: a valid uint32 bit_count can be
-            # UINT32_MAX, and uint32 addition would wrap to a plausible zero.
-            bit_count_u64 = pc.cast(bits, pa.uint64())
-            expected_bytes = pc.divide_checked(pc.add(bit_count_u64, pa.scalar(7, pa.uint64())), pa.scalar(8, pa.uint64()))
-            raw_length = pc.binary_length(raw)
-            raw_present = pc.is_valid(raw)
-            bit_is_zero = pc.equal(bits, pa.scalar(0, bits.type))
-            raw_is_empty = pc.fill_null(pc.equal(raw_length, pa.scalar(0)), False)
-            valid_raw = pc.fill_null(pc.equal(pc.cast(raw_length, pa.uint64()), expected_bytes), False)
-            zero_marker = pc.and_(bit_is_zero, pc.or_(pc.invert(raw_present), raw_is_empty))
-            missing_nonempty = pc.and_(pc.invert(raw_present), pc.invert(bit_is_zero))
-            preserved = pc.and_(valid_raw, pc.invert(bit_is_zero))
-            wrong_length = pc.and_(raw_present, pc.invert(valid_raw))
-            for name, mask in (("raw_present_rows", raw_present), ("preserved_raw_rows", preserved),
-                               ("missing_raw_nonempty_rows", missing_nonempty),
-                               ("zero_bit_marker_rows", zero_marker), ("wrong_raw_length_rows", wrong_length)):
-                totals[f"untyped_{name}"] += _scalar_sum(mask)
-            totals["untyped_preserved_raw_bit_sum"] += _scalar_sum(pc.filter(bits, preserved))
-            totals["untyped_missing_declared_bit_sum"] += _scalar_sum(pc.filter(bits, missing_nonempty))
-            bits_i64 = pc.cast(bits, pa.int64())
-            selected = pa.Table.from_arrays([
-                filtered["group_path"], filtered["field_name"], filtered["compatible_checksum"], bits,
-                pc.cast(raw_present, pa.int64()), pc.cast(preserved, pa.int64()),
-                pc.cast(missing_nonempty, pa.int64()), pc.cast(zero_marker, pa.int64()), pc.cast(wrong_length, pa.int64()),
-                pc.if_else(missing_nonempty, bits_i64, pa.scalar(0, pa.int64())),
-                pc.if_else(preserved, bits_i64, pa.scalar(0, pa.int64())),
-            ], names=["group_path", "field_name", "compatible_checksum", "bit_count", "raw_present_rows",
-                        "preserved_raw_rows", "missing_raw_nonempty_rows", "zero_bit_marker_rows",
-                        "wrong_raw_length_rows", "missing_declared_bit_sum", "preserved_raw_bit_sum"])
-            grouped = selected.group_by(["group_path", "field_name", "compatible_checksum"], use_threads=False).aggregate(
-                [("bit_count", "count"), ("bit_count", "sum"), *((name, "sum") for name in AGGREGATE_COLUMNS[2:])]
-            ).rename_columns(["group_path", "field_name", "compatible_checksum", *AGGREGATE_COLUMNS])
+            grouped = _group_untyped(batch.select(CATALOG_COLUMNS).filter(untyped))
+            for name in AGGREGATE_COLUMNS[1:]:
+                totals[f"untyped_{name}"] += _scalar_sum(grouped[name])
             _upsert_groups(connection, table, build, grouped)
-            del filtered, grouped, selected
+            del grouped
         if totals["physical_rows"] != parquet.metadata.num_rows:
             raise InputError(f"{path}: scanned rows disagree with Parquet footer")
         # Each worker owns one fresh shard for one export. Record its file

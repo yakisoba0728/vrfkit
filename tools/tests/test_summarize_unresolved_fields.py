@@ -419,9 +419,14 @@ class RawPriorityTests(TempDirTestCase):
     def test_maximum_uint32_bit_count_cannot_wrap_to_a_zero_byte_payload(self):
         td = self.tmp()
         root = td / "one"
-        self.write_export(root, [field("/A", "huge", None, (1 << 32) - 1, b"")])
-        report, _catalog = priority.summarize([root])
-        self.assertEqual(report["tables"]["fields"]["untyped_wrong_raw_length_rows"], 1)
+        width = (1 << 32) - 1
+        self.write_export(root, [field("/A", "huge", None, width, raw) for raw in (b"", None, None)])
+        report, catalog = priority.summarize([root])
+        totals = report["tables"]["fields"]
+        self.assertEqual(totals["untyped_wrong_raw_length_rows"], 1)
+        self.assertEqual(totals["untyped_declared_bit_sum"], 3 * width)
+        self.assertEqual(totals["untyped_missing_declared_bit_sum"], 2 * width)
+        self.assertEqual(catalog[0]["missing_declared_bit_sum"], 2 * width)
 
     def test_missing_nonempty_and_zero_bit_markers_are_not_preserved_raw(self):
         rows = [field("/A", "missing", None, 8, None), field("/A", "zero-null", None, 0, None),
