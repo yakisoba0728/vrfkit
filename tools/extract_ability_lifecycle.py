@@ -12,20 +12,21 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
+from export_scan import is_u32
 from player_identity import FINAL_PROVENANCE, load_player_bodies
-from wire_bits import iter_selected, read_parquet, text_mask
+from wire_bits import InputError, iter_selected, read_parquet, require_u32_keys, text_mask
 
 
-ACTOR_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid",
-                 "event", "class_path")
-FIELD_COLUMNS = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-                 "group_path", "field_name", "value_i64")
+JOIN_KEYS = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
+ACTOR_COLUMNS = (*JOIN_KEYS, "event", "class_path")
+FIELD_COLUMNS = (*JOIN_KEYS, "object_net_guid", "group_path", "field_name", "value_i64")
 ACTOR_EVENTS = ("open", "close", "dormant")
 UNRESOLVED_REASONS = (
     "channel_reused_without_close", "same_packet_channel_reopen_ambiguous",
@@ -61,16 +62,18 @@ def classify_candidate(class_path: str | None) -> dict | None:
 
 
 def _position(row: dict) -> tuple[int, int]:
-    return int(row["time_ms"]), int(row["packet_id"])
+    return row["time_ms"], row["packet_id"]
 
 
 def _reference(rows: list[dict], field: str) -> dict:
-    evidence = [
-        {"net_guid": int(row["value_i64"]), "time_ms": int(row["time_ms"]),
-         "packet_id": int(row["packet_id"])}
-        for row in rows if row.get("field_name") == field
-        and row.get("value_i64") is not None
-    ]
+    evidence = []
+    for row in rows:
+        if row.get("field_name") != field or row.get("value_i64") is None:
+            continue
+        guid = row["value_i64"]
+        if not is_u32(guid):
+            raise InputError(f"invalid {field} value_i64 reference")
+        evidence.append({"net_guid": guid, "time_ms": row["time_ms"], "packet_id": row["packet_id"]})
     values = sorted({row["net_guid"] for row in evidence if row["net_guid"] != 0})
     only_null = bool(evidence) and not values
     return {
@@ -89,13 +92,16 @@ def build(export_dir: Path) -> dict:
     conflicting_player_guids = bodies.conflicts
     actors = read_parquet(export_dir / "actors.parquet",
                            columns=list(ACTOR_COLUMNS)).to_pylist()
+    for ordinal, row in enumerate(actors):
+        require_u32_keys(ordinal, row, "actors", *JOIN_KEYS)
     owner_names = pa.array(["Owner", "Instigator"])
-    fields = [row for _, row in iter_selected(
-        export_dir / "fields.parquet", list(FIELD_COLUMNS),
-        lambda batch: text_mask(batch, "field_name", pc.is_in, owner_names))]
+    fields = iter_selected(export_dir / "fields.parquet", list(FIELD_COLUMNS),
+                           lambda batch: text_mask(batch, "field_name", pc.is_in, owner_names))
     fields_by_actor = defaultdict(list)
-    for row in fields:
-        fields_by_actor[int(row["actor_net_guid"])].append(row)
+    with closing(fields):
+        for ordinal, row in fields:
+            require_u32_keys(ordinal, row, "fields", *JOIN_KEYS)
+            fields_by_actor[row["actor_net_guid"]].append(row)
 
     open_instances: dict[tuple[int, int], dict] = {}
     open_by_channel: dict[int, tuple[int, int]] = {}
@@ -107,8 +113,8 @@ def build(export_dir: Path) -> dict:
     def finish(open_row: dict, close_row: dict | None, superseded: bool = False,
                evidence_end: tuple[int, int] | None = None) -> None:
         start, end = _position(open_row), (_position(close_row) if close_row else None)
-        bounded = [row for row in fields_by_actor[int(open_row["actor_net_guid"])]
-                   if int(row["channel_index"]) == int(open_row["channel_index"])
+        bounded = [row for row in fields_by_actor[open_row["actor_net_guid"]]
+                   if row["channel_index"] == open_row["channel_index"]
                    and _position(row) >= start
                    and (end is None or _position(row) <= end)
                    and (evidence_end is None or _position(row) < evidence_end)]
@@ -144,18 +150,18 @@ def build(export_dir: Path) -> dict:
                    if row["event"] == "dormant" and (end is None or _position(row) <= end)]
         record = {
             **open_row["classification"],
-            "actor_net_guid": int(open_row["actor_net_guid"]),
-            "channel_index": int(open_row["channel_index"]),
+            "actor_net_guid": open_row["actor_net_guid"],
+            "channel_index": open_row["channel_index"],
             "class_path": open_row["class_path"],
-            "opened_time_ms": int(open_row["time_ms"]),
-            "opened_packet_id": int(open_row["packet_id"]),
-            "closed_time_ms": int(close_row["time_ms"]) if close_row else None,
-            "closed_packet_id": int(close_row["packet_id"]) if close_row else None,
+            "opened_time_ms": open_row["time_ms"],
+            "opened_packet_id": open_row["packet_id"],
+            "closed_time_ms": close_row["time_ms"] if close_row else None,
+            "closed_packet_id": close_row["packet_id"] if close_row else None,
             "lifecycle_status": "closed" if close_row else "right_censored",
-            "last_seen_event_time_ms": max([int(open_row["time_ms"])] +
-                [int(row["time_ms"]) for row in open_row["following_events"]]),
-            "dormant_observations": [{"time_ms": int(row["time_ms"]),
-                                      "packet_id": int(row["packet_id"])} for row in dormant],
+            "last_seen_event_time_ms": max([open_row["time_ms"]] +
+                [row["time_ms"] for row in open_row["following_events"]]),
+            "dormant_observations": [{"time_ms": row["time_ms"],
+                                      "packet_id": row["packet_id"]} for row in dormant],
             "replicated_owner": owner,
             "replicated_instigator": instigator,
             "linked_player_net_guid": player_link,
@@ -169,9 +175,9 @@ def build(export_dir: Path) -> dict:
         }
         records.append(record)
 
-    for row in sorted(actors, key=lambda r: (_position(r), int(r["channel_index"]))):
+    for row in sorted(actors, key=lambda r: (_position(r), r["channel_index"])):
         event_counts[row["event"]] += 1
-        guid, channel = int(row["actor_net_guid"]), int(row["channel_index"])
+        guid, channel = row["actor_net_guid"], row["channel_index"]
         key = guid, channel
         if row["event"] == "open":
             classification = classify_candidate(row.get("class_path"))
@@ -196,8 +202,8 @@ def build(export_dir: Path) -> dict:
             wake_same_packet = False
             for prior_key in prior_keys:
                 previous = open_instances.pop(prior_key)
-                previous_channel = int(previous["channel_index"])
-                previous_guid = int(previous["actor_net_guid"])
+                previous_channel = previous["channel_index"]
+                previous_guid = previous["actor_net_guid"]
                 same_actor = previous_guid == guid
                 same_channel = previous_channel == channel
                 prior_same_packet = same_packet or _position(previous) == _position(row)

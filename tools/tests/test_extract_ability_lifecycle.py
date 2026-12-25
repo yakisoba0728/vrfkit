@@ -5,7 +5,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, replace_column_value
 import extract_ability_lifecycle as lifecycle
 
 
@@ -259,3 +259,50 @@ class AbilityLifecycleTests(TempDirTestCase):
         self.assertEqual(row["replicated_instigator"]["net_guid"], 50)
         self.assertEqual(row["replicated_owner"]["status"], "conflicting_updates")
         self.assertIsNone(row["linked_player_net_guid"])
+
+    def assert_rejected(self, filename, column, value):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        self.write([self.actor(10, 1, 7, 100, "open", path)],
+                   [self.field(20, 2, 7, 100, "Owner", 50),
+                    self.field(20, 2, 7, 100, "Instigator", 50)])
+        replace_column_value(self.root / filename, column, value)
+        with self.subTest(filename=filename, column=column, value=value), self.assertRaises(ValueError):
+            lifecycle.build(self.root)
+
+    def test_rejects_malformed_float_clocks(self):
+        for filename in ("actors.parquet", "fields.parquet"):
+            for column in ("time_ms", "packet_id"):
+                for value in (10.5, float("inf")):
+                    self.assert_rejected(filename, column, value)
+
+    def test_rejects_negative_and_too_large_u32(self):
+        for filename in ("actors.parquet", "fields.parquet"):
+            for column in ("time_ms", "packet_id", "actor_net_guid", "channel_index"):
+                for value in (-1, 2**32):
+                    self.assert_rejected(filename, column, value)
+
+    def test_rejects_integral_float_join_keys(self):
+        for filename in ("actors.parquet", "fields.parquet"):
+            for column, value in (("actor_net_guid", 100.0), ("channel_index", 7.0)):
+                self.assert_rejected(filename, column, value)
+
+    def test_rejects_malformed_value_i64_on_linked_reference(self):
+        for value in (50.5, 50.0, "50", True, -1, 2**32):
+            self.assert_rejected("fields.parquet", "value_i64", value)
+
+    def test_ignored_component_value_is_never_used_as_a_reference(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        nested = self.field(11, 2, 7, 100, "Owner", 50)
+        nested["object_net_guid"] = 101
+        self.write([self.actor(10, 1, 7, 100, "open", path)], [nested])
+        replace_column_value(self.root / "fields.parquet", "value_i64", 50.5)
+        row = lifecycle.build(self.root)["records"][0]
+        self.assertIn("component_reference_rows_ignored", row["unresolved_reasons"])
+        self.assertIsNone(row["linked_player_net_guid"])
+
+    def test_null_reference_value_is_preserved(self):
+        path = "/Game/Characters/Sarge/S0/Ability_Q/Zone.Zone_C"
+        doc = self.write([self.actor(10, 1, 7, 100, "open", path)],
+                         [self.field(11, 2, 7, 100, "Owner", None)])
+        owner = doc["records"][0]["replicated_owner"]
+        self.assertEqual((owner["status"], owner["evidence"]), ("missing", []))
