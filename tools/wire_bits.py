@@ -751,8 +751,8 @@ def read_selected(path, columns, mask):
     selected rows are ever Python objects."""
     out = {name: [] for name in columns}
     with pq.ParquetFile(path, pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
-            hits = batch.filter(mask(batch))
+        for _, batch, selected in selected_batches(source, columns, mask):
+            hits = batch.filter(selected)
             for name in columns:
                 out[name] += column_values(hits.column(name))
     return out

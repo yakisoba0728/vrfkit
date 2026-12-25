@@ -757,6 +757,13 @@ class ParquetHelperTests(TempDirTestCase):
         got = wire.read_selected(path, ["t", "v"], lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3))
         self.assertEqual(got, {"t": [3, 19, 35], "v": [3, 19, 35]})
 
+    def test_empty_selection_still_requires_projected_columns(self):
+        path = self.window_file(self.tmp())
+        mask = lambda batch: wire.pc.less(batch["t"], 0)
+        self.assertEqual(wire.read_selected(path, ["t", "v"], mask), {"t": [], "v": []})
+        with self.assertRaisesRegex(KeyError, "missing"):
+            wire.read_selected(path, ["t", "missing"], mask)
+
     def test_read_parquet_does_not_use_threads_unless_asked(self):
         path = self.window_file(self.tmp())
         seen = []
