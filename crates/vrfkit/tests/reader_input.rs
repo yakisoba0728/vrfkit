@@ -43,9 +43,10 @@ fn event() -> Vec<u8> {
 fn mixed_replay() -> Vec<u8> {
     let mut data = replay_preamble();
     data.extend(event());
+    let complete = unresolved_packet_with(3, &[false; 7]);
+    let partial = unfinished_partial_packet();
     for time in [1.0, 2.0] {
-        let packet = unfinished_partial_packet();
-        let frames = frame(time, &[], 0, &[&packet]);
+        let frames = frame(time, &[], 0, &[&complete, &partial]);
         data.extend(chunk(1, &replay_data(&frames, frames.len())));
         data.extend(chunk(99, &[7; 123]));
         data.extend(chunk(0, &[]));
@@ -83,6 +84,7 @@ fn file_callbacks_and_summary_equal_slice_input_in_wire_order() {
     assert_eq!(file.event_trailing_bytes, 3);
     assert_eq!(file.skipped_checkpoint_chunks, 2);
     assert_eq!(file.unknown_chunks, 4);
+    assert_eq!(file.field_rows, 2);
     assert!(file.partial_rows > 0);
     assert_eq!(fs::read(path).unwrap(), data);
 }
@@ -93,6 +95,7 @@ fn every_truncated_chunk_preserves_errors_and_prior_callbacks() {
     let start = replay_preamble().len();
     let dir = scratch("reader-input", "truncation");
     let path = dir.join("replay.vrf");
+    let mut failed_after_fields = false;
     for end in start..data.len() {
         let data = &data[..end];
         fs::write(&path, data).unwrap();
@@ -102,7 +105,11 @@ fn every_truncated_chunk_preserves_errors_and_prior_callbacks() {
             Ok::<(), Infallible>(())
         });
         let mut actual_events = Vec::new();
+        let mut fields = 0;
         let actual = ReplayReader.read_path(&path, |event| {
+            if let ReplayEvent::Records(batch) = &event {
+                fields += batch.fields.len();
+            }
             actual_events.push(format!("{event:?}"));
             Ok::<(), Infallible>(())
         });
@@ -112,7 +119,12 @@ fn every_truncated_chunk_preserves_errors_and_prior_callbacks() {
             "prefix {end}"
         );
         assert_eq!(actual_events, expected_events, "prefix {end}");
+        failed_after_fields |= actual.is_err() && fields == 2;
     }
+    assert!(
+        failed_after_fields,
+        "a late error must preserve both fields"
+    );
 }
 
 #[test]
