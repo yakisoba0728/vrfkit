@@ -128,12 +128,10 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
     if not path_exists(path):
         return {}
     guid = "net_guid" if file == "net_guids" else "actor_net_guid"
-    rows = read_selected(path, [guid, column], mask)
+    rows = read_selected(path, [guid, column], mask, u32_keys=(guid,))
     out = {}
     conflicted = set()
     for g, value in zip(rows[guid], rows[column]):
-        if not is_u32(g):
-            raise InputError(f"{file} has invalid {guid}")
         if value is None:
             out.setdefault(g, None)
             continue

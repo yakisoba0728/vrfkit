@@ -334,14 +334,10 @@ class ExtractRoundsTests(ExportTestCase):
         self.assertEqual(self.run_main(self.export / "fields.parquet")[0], 1)
 
 
-class BombColumnsTests(TempDirTestCase):
+class BombColumnsTests(ExportTestCase):
     """The plant, defuse and ceremony columns, from a hand-made full export."""
 
     SITE_A, SITE_B, CEREMONY_ACTOR = 1573, 1591, 54
-
-    def setUp(self):
-        self.export = self.tmp() / "export"
-        self.export.mkdir()
 
     def write(self, fields, events=(), *, net_guids=None, actors=None):
         """`fields` are (time, packet, actor, name, value_i64, value_str)."""
@@ -619,24 +615,12 @@ class BombColumnsTests(TempDirTestCase):
     def test_float_optional_field_keys_fail_cleanly_when_present(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     (1200, 20, 46, "BombPlantStartRPC.Planter", None, None)], self.EVENTS[:2])
-        path, out = self.export / "fields.parquet", self.export.parent / "rounds.parquet"
-        table = read_parquet(path)
-        for column in ("packet_id", "actor_net_guid"):
-            with self.subTest(column=column):
-                pq.write_table(table.set_column(table.schema.get_field_index(column), column,
-                                                table[column].cast(pa.float64())), path)
-                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+        self.assert_rejects_float_keys(rounds, ("fields", "packet_id"), ("fields", "actor_net_guid"))
 
     def test_site_and_ceremony_lookup_keys_must_be_integers(self):
-        for file, key in (("net_guids", "net_guid"), ("actors", "actor_net_guid")):
-            with self.subTest(file=file):
-                self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
-                            (1500, 50, 46, rounds.CEREMONY, self.CEREMONY_ACTOR, None)],
-                           self.EVENTS[:2])
-                path = self.export / f"{file}.parquet"
-                table = read_parquet(path)
-                pq.write_table(table.set_column(0, key, table[key].cast(pa.float64())), path)
-                self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet")
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1500, 50, 46, rounds.CEREMONY, self.CEREMONY_ACTOR, None)], self.EVENTS[:2])
+        self.assert_rejects_float_keys(rounds, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
 
     def test_out_of_range_ceremony_planter_and_defuser_references_are_refused(self):
         for name in (rounds.CEREMONY, rounds.PLANTER, rounds.DEFUSER):

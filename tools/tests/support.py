@@ -172,6 +172,7 @@ class TempDirTestCase(unittest.TestCase):
         self.assertNotIn("Traceback", stderr)
         self.assertEqual(out.read_bytes() if out.exists() else None, prior)
         self.assertFalse(list(out.parent.glob(".vrfkit-*")))
+        return stderr
 
     def assert_rejects_bad_roster(self, main, export):
         """A player-state join needs one unambiguous subject per actor."""
@@ -274,6 +275,22 @@ class ExportTestCase(TempDirTestCase):
         self.root = self.tmp()
         self.export = self.root / "export"
         self.export.mkdir()
+
+    def assert_rejects_float_keys(self, module, *keys):
+        """Floating-point IDs can compare equal to an integer lookup key."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for table, name in keys:
+            with self.subTest(table=table, column=name):
+                path = self.export / f"{table}.parquet"
+                rows = read_parquet(path)
+                index = rows.column_names.index(name)
+                pq.write_table(rows.set_column(index, name, rows[name].cast(pa.float64())), path)
+                try:
+                    self.assert_export_refused(module.main, self.export, self.root / "out", prior=b"saved")
+                finally:
+                    pq.write_table(rows, path)
 
     def assert_json_counts(self, module, out, *summaries):
         """Each counter in the report also appears in the CLI output, including zeros."""

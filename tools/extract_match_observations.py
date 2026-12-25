@@ -24,8 +24,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
+from export_scan import is_u32
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import column_values, load_net_guids, read_parquet, read_selected, text_mask
+from wire_bits import InputError, column_rows, load_net_guids, read_parquet, read_selected, text_mask
 
 
 MAGAZINE_PATH = "MagazineAmmo"
@@ -131,10 +132,21 @@ def _value_at(timeline, time_ms: int, packet_id: int):
     return values[index] if index >= 0 else None
 
 
-def _read_columns(path: Path, columns: list[str], *, observation_fields=False) -> dict[str, list]:
-    if not observation_fields:
-        table = read_parquet(path, columns=columns)
-        return {name: column_values(table.column(name)) for name in table.column_names}
+def _event_times(path):
+    times = {"roundStarted": [], "spikeDefused": [], "switchTeams": []}
+    columns = ["group", "time1"]
+    events = read_parquet(path, columns=columns)
+    for ordinal, (group, time) in enumerate(column_rows(events.select(columns))):
+        if group in times:
+            if not is_u32(time):
+                raise InputError(f"events row {ordinal} has invalid time1")
+            times[group].append(time)
+    for values in times.values():
+        values.sort()
+    return times
+
+
+def _observation_fields(path):
     # Keep selected rows in physical order without retaining all field columns.
     scalar_names = pa.array(sorted(PURCHASE_FIELDS | {
         "AuthResourceAmount", "CurrentEquippable", "NewCurrentEquippable",
@@ -147,7 +159,10 @@ def _read_columns(path: Path, columns: list[str], *, observation_fields=False) -
         return pc.or_kleene(pc.is_in(names, value_set=scalar_names),
                             pc.match_substring_regex(names, pattern))
 
-    return read_selected(path, columns, lambda batch: text_mask(batch, "field_name", observed))
+    keys = ("time_ms", "packet_id", "actor_net_guid")
+    columns = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
+    return read_selected(path, columns, lambda batch: text_mask(batch, "field_name", observed),
+                         u32_keys=keys, nullable_u32=("object_net_guid",))
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
@@ -202,22 +217,11 @@ def build(export_dir: Path) -> dict:
     path_of = {guid: path for guid, (path, _) in net.items() if path}
     outer_of = {guid: outer for guid, (_, outer) in net.items() if outer is not None}
 
-    events = _read_columns(export_dir / "events.parquet", ["group", "time1"])
-    round_starts = sorted(time for group, time in zip(events["group"], events["time1"])
-                          if group == "roundStarted")
-    defuse_events = sorted(time for group, time in zip(events["group"], events["time1"])
-                           if group == "spikeDefused")
-    switch_windows = _team_switch_windows(
-        sorted(time for group, time in zip(events["group"], events["time1"])
-               if group == "switchTeams"),
-        round_starts)
+    events = _event_times(export_dir / "events.parquet")
+    round_starts, defuse_events = events["roundStarted"], events["spikeDefused"]
+    switch_windows = _team_switch_windows(events["switchTeams"], round_starts)
 
-    fields = _read_columns(
-        export_dir / "fields.parquet",
-        ["time_ms", "packet_id", "actor_net_guid", "object_net_guid",
-         "group_path", "field_name", "value_i64", "value_f64"],
-        observation_fields=True,
-    )
+    fields = _observation_fields(export_dir / "fields.parquet")
 
     magazine = defaultdict(list)
     inventory = defaultdict(list)

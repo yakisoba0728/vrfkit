@@ -52,7 +52,7 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
 from wire_bits import (PROPERTY_SUFFIX, InputError, checkpoint_groups, iter_selected, parse_array,
-                       read_selected, text)
+                       selected_guid_names, text)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -382,17 +382,12 @@ def _purchases(export, manifest, subjects, purchase, first_owner, starts, round_
                counts) -> list:
     counts["purchase actors"] = len(purchase)
     bodies = load_player_bodies(export, manifest).subjects
-    wanted = pa.array(sorted(purchase), pa.uint32())
     classes = {}
-    actors = read_selected(export / "actors.parquet", ["actor_net_guid", "class_path"],
-                           lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted))
-    for guid, path in zip(actors["actor_net_guid"], actors["class_path"]):
+    for guid, path in selected_guid_names(export, purchase, actors=True):
         classes.setdefault(guid, path)
     items = {item: None for item in {p.get("Purchaseable") for p in purchase.values()} if item}
     if items:
-        named = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                              lambda b: pc.is_in(b.column("net_guid"), value_set=pa.array(sorted(items), pa.uint32())))
-        items.update(zip(named["net_guid"], named["path"]))
+        items.update(selected_guid_names(export, items))
     rows = []
     for actor, record in sorted(purchase.items(),
                                 key=lambda kv: _position(kv[1].get("time_ms"), kv[0])):

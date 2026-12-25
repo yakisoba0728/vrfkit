@@ -493,6 +493,10 @@ class PurchaseTests(EconomyFixture):
         self.assertIsNone(p["purchaseable"])
         self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
 
+    def test_float_registry_keys_are_refused_before_publishing(self):
+        self.write([*self.base_rows(), *self.purchase(1100, 500)])
+        self.assert_rejects_float_keys(economy, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
+
 
 class CliTests(EconomyFixture):
     def test_the_cli_writes_sorted_json_and_prints_every_count(self):

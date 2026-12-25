@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, read_parquet, replace_column_value, run_cli
 import extract_match_observations as observations
 
 
@@ -291,12 +291,38 @@ class MatchObservationTests(TempDirTestCase):
         empty = read_parquet(fields).slice(0, 0)
         pq.write_table(empty, fields)
         self.assertEqual(run_cli(observations.main, "--export", root, "--out", out)[0], 0)
-        out.write_bytes(b"previous")
         pq.write_table(empty.drop(["packet_id"]), fields)
-        code, text, error = run_cli(observations.main, "--export", root, "--out", out)
-        self.assertEqual((code, text), (1, ""))
+        error = self.assert_export_refused(observations.main, root, out, prior=b"previous")
         self.assertIn("packet_id", error)
-        self.assertEqual(out.read_bytes(), b"previous")
+
+    def test_malformed_integer_clocks_and_guids_are_refused(self):
+        root = self.tmp()
+        for table, column, values in (
+            ("fields", "time_ms", (10.0, 20.5, -1, 2**32, None)),
+            ("fields", "packet_id", (1.0, 1.5, -1, 2**32, None)),
+            ("fields", "actor_net_guid", (701.0, -1, 2**32, None)),
+            ("fields", "object_net_guid", (100.0, -1, 2**32)),
+            ("net_guids", "net_guid", (100.0, -1, 2**32, None)),
+            ("net_guids", "outer_net_guid", (600.0, -1, 2**32)),
+            ("events", "time1", (55.0, 55.5, -1, 2**32, None)),
+        ):
+            write_export(root)
+            path = root / f"{table}.parquet"
+            if column == "net_guid":  # Avoid hitting the duplicate guard first.
+                pq.write_table(read_parquet(path).slice(0, 1), path)
+            for value in values:
+                with self.subTest(table=table, column=column, value=value):
+                    replace_column_value(path, column, value)
+                    error = self.assert_export_refused(
+                        observations.main, root, root / "report.json", prior=b"previous")
+                    self.assertIn(column, error)
+
+    def test_optional_integer_key_nulls_remain_valid(self):
+        root = self.tmp()
+        write_export(root)
+        replace_column_value(root / "fields.parquet", "object_net_guid", None)
+        replace_column_value(root / "net_guids.parquet", "outer_net_guid", None)
+        observations.build(root)
 
     def test_a_repeated_net_guid_fails_loudly(self):
         root = self.tmp(); write_export(root)
@@ -547,9 +573,9 @@ class MatchObservationTests(TempDirTestCase):
     def test_transaction_snapshot_window_boundaries_and_empty_buyer(self):
         root = self.tmp()
         result = self._transactions(root, [
-            (-1, 1, 100, 1100), (0, 2, 100, 1000), (3999, 3, 100, 2000), (4000, 4, 100, 1000),
-            (-1, 1, 300, 1200), (0, 2, 300, 1000), (3999, 3, 300, 2100), (4001, 4, 300, 1000),
-            (-1, 1, 400, 1100), (0, 2, 400, 1000),
+            (0, 1, 100, 1100), (0, 2, 100, 1000), (3999, 3, 100, 2000), (4000, 4, 100, 1000),
+            (0, 1, 300, 1200), (0, 2, 300, 1000), (3999, 3, 300, 2100), (4001, 4, 300, 1000),
+            (0, 1, 400, 1100), (0, 2, 400, 1000),
         ], [(2000, 200, 200), (2000, 999, 201), (9000, 200, 202), (100, 400, 203)])
         rows = {(r["purchasing_player_state_guid"], r["time_ms"]):
                 (r["nearby_money_decrease_count_2s"], r["nearest_money_decrease_ms"],

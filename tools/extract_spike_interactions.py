@@ -200,7 +200,8 @@ def _site_letters(export: Path, counts) -> dict:
     table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
                           lambda b: string_flags(
                               b.column("path"),
-                              lambda path: path is not None and path.startswith("BombDestination_")))
+                              lambda path: path is not None and path.startswith("BombDestination_")),
+                          u32_keys=("net_guid",))
     out = {}
     for guid, path in zip(table["net_guid"], table["path"]):
         if guid in out and out[guid][1] != path:
@@ -223,7 +224,8 @@ def _bomb_spawns(export: Path) -> dict:
                               string_flags(b.column("event"), lambda event: event == "open"),
                               string_flags(b.column("class_path"),
                                            lambda path: path is not None
-                                           and path.endswith(TIMED_BOMB_SUFFIX))))
+                                           and path.endswith(TIMED_BOMB_SUFFIX))),
+                          u32_keys=("actor_net_guid", "time_ms"))
     spawns = {}
     for guid, time_ms in zip(table["actor_net_guid"], table["time_ms"]):
         spawns[guid] = min(time_ms, spawns.get(guid, time_ms))

@@ -776,10 +776,11 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
     return selected.values(), conflicts
 
 
-def read_selected(path, columns, mask):
+def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=()):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
-    selected rows are ever Python objects."""
+    selected rows are ever Python objects. Validate named integer keys on
+    those rows before conversion. Only nullable_u32 allows a missing value."""
     out = {name: [] for name in columns}
     columns = list(out)  # A repeated projection still has one list per name.
     with pq.ParquetFile(path, pre_buffer=False) as source:
@@ -789,8 +790,25 @@ def read_selected(path, columns, mask):
             if not hits.num_rows:
                 continue
             for name in columns:
-                out[name].extend(column_values(hits.column(name)))
+                column = hits.column(name)
+                if name in u32_keys or name in nullable_u32:
+                    column = uint32_column(column, name, path.stem)
+                    if name in u32_keys and column.null_count:
+                        raise InputError(f"{path.name} has a null {name}")
+                out[name].extend(column_values(column))
     return out
+
+
+def selected_guid_names(export, guids, *, actors=False):
+    """Selected registry paths or actor classes, preserving repeats and null names."""
+    if actors:
+        path, key, name = export / "actors.parquet", "actor_net_guid", "class_path"
+    else:
+        path, key, name = export / "net_guids.parquet", "net_guid", "path"
+    wanted = pa.array(sorted(guids), pa.uint32())
+    table = read_selected(path, [key, name], lambda b: pc.is_in(b[key], value_set=wanted),
+                          u32_keys=(key,))
+    return zip(table[key], table[name], strict=True)
 
 
 def _row_group_outside(group, index, low, high):

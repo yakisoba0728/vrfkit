@@ -40,7 +40,6 @@ from functools import partial
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
@@ -50,7 +49,7 @@ from player_identity import _spawned_pending, load_player_bodies, player_bodies
 from replication_schema import registries
 from rpc_signatures import MAP_CLASSES, TELEPORT
 from wire_bits import (InputError, PendingTuples, iter_selected, parse_array,
-                       read_selected, string_flags, vector_double)
+                       selected_guid_names, string_flags, vector_double)
 
 SCHEMA_VERSION = 1
 COMPONENT_GROUP = "/Script/ShooterGame.MapTargetingStateComponent"
@@ -366,11 +365,8 @@ def _finish_call(call, counts) -> dict:
 
 
 def _classes(export, guids, counts) -> dict:
-    wanted = pa.array(sorted(guids), pa.uint32())
-    table = read_selected(export / "actors.parquet", ["actor_net_guid", "class_path"],
-                          lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted))
     seen = defaultdict(set)
-    for guid, path in zip(table["actor_net_guid"], table["class_path"]):
+    for guid, path in selected_guid_names(export, guids, actors=True):
         paths = seen[guid]  # a close may supply the only row, with no class
         if path is not None:
             paths.add(path)

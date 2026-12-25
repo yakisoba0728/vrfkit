@@ -792,6 +792,21 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaisesRegex(KeyError, "missing"):
             wire.read_selected(path, ["t", "missing"], mask)
 
+    def test_selected_keys_are_checked_only_on_hits_and_keep_nullable_values(self):
+        path = self.tmp() / "fields.parquet"
+        pq.write_table(pa.table({"id": [2**32 - 1, -1, None, 0],
+                                 "outer": [None, 0, 1, 2**32]}), path, row_group_size=2)
+
+        def select(mask):
+            return wire.read_selected(path, ["id", "outer"], mask,
+                                      u32_keys=("id",), nullable_u32=("outer",))
+
+        self.assertEqual(select(lambda b: wire.pc.is_null(b["outer"])),
+                         {"id": [2**32 - 1], "outer": [None]})
+        for i, key in enumerate(("id", "id", "outer")):
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, key):
+                select(lambda b: wire.pc.equal(b["outer"], [0, 1, 2**32][i]))
+
     def test_required_columns_must_be_unambiguous_even_without_rows(self):
         path = self.tmp() / "empty.parquet"
         empty = pa.array([], pa.int32())

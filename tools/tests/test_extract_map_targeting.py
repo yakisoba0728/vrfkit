@@ -501,3 +501,7 @@ class CliTests(TargetingFixture):
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(targeting, "fields.parquet", "manifest.json")
+
+    def test_float_selected_actor_guids_are_refused(self):
+        self.write([*self.base_rows(), cursor(2000, 5, P1)])
+        self.assert_rejects_float_keys(targeting, ("actors", "actor_net_guid"))

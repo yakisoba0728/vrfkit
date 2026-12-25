@@ -46,7 +46,7 @@ from atomic_io import load_manifest, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_selected, text_mask
+from wire_bits import Bits, InputError, iter_selected, selected_guid_names, text_mask
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -324,11 +324,8 @@ def _add_member(open_records, out, key, member, value, row, ordinal, counts, sha
 
 
 def _equippable_classes(export, guids, reset_guids, counts) -> dict:
-    wanted = pa.array(sorted(guids | reset_guids), pa.uint32())
-    table = read_selected(export / "actors.parquet", ["actor_net_guid", "class_path"],
-                          lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted))
     seen = defaultdict(set)
-    for guid, path in zip(table["actor_net_guid"], table["class_path"]):
+    for guid, path in selected_guid_names(export, guids | reset_guids, actors=True):
         if path is not None:
             seen[guid].add(path)
     counts["equippable actors without an actors row"] = len((guids | reset_guids) - set(seen))
@@ -339,11 +336,8 @@ def _equippable_classes(export, guids, reset_guids, counts) -> dict:
 def _guid_names(export, guids) -> dict:
     if not guids:
         return {}
-    wanted = pa.array(sorted(guids), pa.uint32())
-    table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                          lambda b: pc.is_in(b.column("net_guid"), value_set=wanted))
     names = {}
-    for guid, path in zip(table["net_guid"], table["path"]):
+    for guid, path in selected_guid_names(export, guids):
         names.setdefault(guid, path)
     return names
 

@@ -384,6 +384,10 @@ class CliTests(GunfightFixture):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(gunfight, "fields.parquet", "manifest.json")
 
+    def test_float_registry_keys_are_refused_before_publishing(self):
+        self.write([*self.base_rows(), ammo(1100, 5, MAG, 25)])
+        self.assert_rejects_float_keys(gunfight, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
+
     def test_non_finite_members_are_counted_and_written_as_json_null(self):
         variants = [dict(value_f64=value) for value in (float("inf"), float("-inf"), float("nan"))]
         # Both infinities, quiet NaN and signaling NaN on the wire.

@@ -667,3 +667,9 @@ class CliTests(SpikeFixture):
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
         self.assert_output_aliases_refused(spike, "fields.parquet", "manifest.json")
+
+    def test_float_selected_guids_and_spawn_clocks_are_refused(self):
+        self.write([*self.base_rows(), *flat(start(2000, 10, A["pawn"]), effect(6000, 30),
+                                               planted(6000, 31, A["pawn"]))])
+        self.assert_rejects_float_keys(spike, ("actors", "actor_net_guid"), ("actors", "time_ms"),
+                                       ("net_guids", "net_guid"))
