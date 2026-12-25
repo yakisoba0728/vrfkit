@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import struct
 import unittest
+from unittest import mock
 
 from support import TempDirTestCase, write_rows
 from blind_assets import DECOY, GUIDE
@@ -184,6 +185,19 @@ class CallTests(unittest.TestCase):
 
 
 class SelectionTests(TempDirTestCase):
+    def test_failed_split_closes_the_packet_reader(self):
+        def fail(rows, build):
+            next(rows)
+            raise ValueError("split failed")
+
+        with mock.patch.object(be.fx, "grouped", fail), self.assert_parquet_error(ValueError, "split failed"):
+            self.select([command()])
+
+    def test_failed_decode_closes_the_packet_reader(self):
+        with mock.patch.object(be, "_decode", side_effect=ValueError("decode failed")):
+            with self.assert_parquet_error(ValueError, "decode failed"):
+                self.select([command(), command(STOP)])
+
     def select(self, batches, *, entries=None, reg=REG, build=fx.BUILD, group_size=4):
         out = self.tmp()
         rows = [row for group in batches for _, row in group]

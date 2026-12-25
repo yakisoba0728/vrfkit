@@ -7,6 +7,7 @@ an omitted play clock, are observations and never decide a tie.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 import math
 import struct
 
@@ -73,13 +74,13 @@ def _packets(export, mask, split):
     def packet(batch):
         return pc.is_in(batch.column("packet_id"), packets)
 
-    rows = iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])
-    for group in split(rows):
-        found = [i for i, _ in group if i in markers]
-        if found:
-            for i in found:
-                del markers[i]
-            yield group
+    with closing(iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])) as rows:
+        for group in split(rows):
+            found = [i for i, _ in group if i in markers]
+            if found:
+                for i in found:
+                    del markers[i]
+                yield group
     if markers:
         raise WireError("blind_effect_boundary")
 
@@ -180,7 +181,8 @@ class Effects:
 
     @classmethod
     def read(cls, export, roster, entries):
-        return cls(roster, entries, selected(export, roster, entries))
+        with closing(selected(export, roster, entries)) as groups:
+            return cls(roster, entries, groups)
 
     def connect(self, entry, rule):
         index, values = entry["entry_index"], entry["values"]

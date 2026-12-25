@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import struct
 import unittest
+from unittest import mock
 
 from support import TempDirTestCase, write_rows
 import blind_cues as cues
@@ -120,6 +121,14 @@ class CueTests(unittest.TestCase):
 
 
 class CueStream(TempDirTestCase):
+    def test_failed_decode_closes_the_packet_reader(self):
+        out = self.tmp()
+        rows = [row for group in (command(), command(305)) for _, row in group]
+        write_rows(out / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=3)
+        with mock.patch.object(cues, "decode", side_effect=ValueError("decode failed")):
+            with self.assert_parquet_error(ValueError, "decode failed"):
+                cues.Cues.read(out, roster(MODERN))
+
     def test_packet_markers_preserve_contiguous_windows_and_typed_disagreements(self):
         out = self.tmp()
         rows = [field_row(field_name="other", group_path="other")]
