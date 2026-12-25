@@ -19,7 +19,7 @@ use vrf_schema::NetGuidCache;
 
 use crate::driver::RunTotals;
 use crate::driver::checkpoints::CheckpointStats;
-use crate::error::CliError;
+use crate::error::{CliError, io_at};
 use crate::json::{Object, Optional, verbatim};
 use crate::sink::{ExportStats, PlayerIdentity};
 
@@ -171,7 +171,7 @@ pub fn write_manifest(
     doc.finish();
     text.push('\n');
 
-    fs::write(path, text)?;
+    fs::write(path, text).map_err(|error| io_at(path, error))?;
     Ok(())
 }
 
@@ -357,6 +357,34 @@ mod tests {
         let mut text = String::new();
         write_player(&mut text, guid, id);
         text
+    }
+
+    /// The path says which export could not be finished.
+    #[test]
+    fn a_manifest_that_cannot_be_written_names_its_path() {
+        let preamble = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
+        let directory = vrf_testkit::TestDir::temp();
+        let path = directory.path().join("absent").join("manifest.json");
+        let error = write_manifest(
+            &path,
+            "match.vrf",
+            0,
+            &preamble,
+            &NetGuidCache::default(),
+            &[],
+            &ManifestQuality {
+                run: &RunTotals::default(),
+                net: &NetStats::default(),
+                error_report: &OverlayErrorReport::default(),
+                checkpoints: None,
+            },
+        )
+        .expect_err("the directory does not exist");
+        assert!(matches!(error, CliError::Io(_)), "{error:?}");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]
