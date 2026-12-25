@@ -509,18 +509,19 @@ class MainTests(TempDirTestCase):
     def executable(self, name, mutation="", *, checkpoints=False):
         script = self.root / (name + ".py")
         tables = bench.MAIN_TABLES + (bench.CHECKPOINT_TABLES if checkpoints else ())
+        manifest = json.dumps(valid_manifest(checkpoints))
         script.write_text(
-            "import json, pathlib, sys\n"
-            "out=pathlib.Path(sys.argv[sys.argv.index('--out')+1]); out.mkdir()\n"
-            f"manifest={valid_manifest(checkpoints)!r}\n"
+            "import os, sys\n"
+            "out=sys.argv[sys.argv.index('--out')+1]; os.mkdir(out)\n"
             f"tables={tables!r}\n"
-            "for table in tables: (out/(table+'.parquet')).write_bytes(b'PAR1syntheticPAR1')\n"
+            "for table in tables:\n"
+            "    with open(os.path.join(out,table+'.parquet'),'wb') as f: f.write(b'PAR1syntheticPAR1')\n"
             f"text={valid_log(checkpoints)!r}\n" + mutation + "\n"
-            "(out/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')\n"
+            f"with open(os.path.join(out,'manifest.json'),'w',encoding='utf-8') as f: f.write({manifest!r})\n"
             "print(text)\n", encoding="utf-8")
         return script
 
-    def run_benchmark(self, baseline, candidate, **kwargs):
+    def run_benchmark(self, baseline, candidate, *, warmups=1, repeats=2, extra=()):
         output = self.root / "report.json"
         work = self.root / "private-work"
         real_worker = bench.run_worker
@@ -530,9 +531,9 @@ class MainTests(TempDirTestCase):
 
         argv = ["--baseline-exe", str(baseline), "--candidate-exe", str(candidate),
                 "--replay", str(self.replay), "--work-dir", str(work), "--output", str(output),
-                "--warmups", "1", "--repeats", "2"]
+                "--warmups", str(warmups), "--repeats", str(repeats)]
         with mock.patch.object(bench, "run_worker", side_effect=python_script), contextlib.redirect_stdout(io.StringIO()) as stdout:
-            result = bench.main([*argv, *kwargs.get("extra", [])])
+            result = bench.main([*argv, *extra])
         return result, json.loads(output.read_text(encoding="utf-8")), stdout.getvalue()
 
     def test_complete_run_is_paired_private_and_preserves_input(self):
@@ -565,18 +566,24 @@ class MainTests(TempDirTestCase):
         result, report, stdout = self.run_benchmark(
             self.executable("baseline", check, checkpoints=True),
             self.executable("candidate", check, checkpoints=True),
-            extra=["--low-resource", "--checkpoints"])
+            repeats=1, extra=["--low-resource", "--checkpoints"])
         self.assertEqual(result, 0, stdout)
         self.assertTrue(report["configuration"]["low_resource"])
         self.assertTrue(report["configuration"]["checkpoints"])
+        self.assertEqual([(sample["phase"], sample["variant"]) for sample in report["samples"]],
+                         [("warmup", "baseline"), ("warmup", "candidate"),
+                          ("measured", "baseline"), ("measured", "candidate")])
         self.assertEqual(len(report["reference_output"]["tables"]), 13)
 
     def test_changed_raw_output_invalidates_even_equal_counters(self):
-        mutation = "(out/'fields.parquet').write_bytes(b'PAR1MUTATION!PAR1')"
+        mutation = "with open(os.path.join(out,'fields.parquet'),'wb') as f: f.write(b'PAR1MUTATION!PAR1')"
         result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation))
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertIsNone(report["comparison"])
+        self.assertEqual(report["samples"][-1]["exit_code"], 0)
+        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
+                         .read_text(encoding="utf-8"), "export outputs or counters differ")
         self.assertNotIn("reference_output", report)
 
     def test_real_failed_export_does_not_become_a_fast_sample(self):
@@ -591,10 +598,15 @@ class MainTests(TempDirTestCase):
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertIsNone(report["comparison"])
+        self.assertEqual(report["samples"][-1]["exit_code"], 0)
+        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
+                         .read_text(encoding="utf-8"),
+                         "summary counter is missing, duplicated or out of range")
 
     def test_input_mutation_is_detected_after_measurements(self):
-        mutation = "pathlib.Path(sys.argv[2]).write_bytes(b'CHANGED')"
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation))
+        mutation = "with open(sys.argv[2],'wb') as f: f.write(b'CHANGED')"
+        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation),
+                                               warmups=0, repeats=1)
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertNotEqual(report["provenance_before"]["input"], report["provenance_after"]["input"])
