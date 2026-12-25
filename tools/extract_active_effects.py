@@ -29,7 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import (atomic_write_file, console, export_inputs, output_entry, path_exists, refuse_input_path,
+from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
                        require_regular_output, run_file_cli, staged_pair)
 from wire_bits import iter_selected, text_mask
 
@@ -317,6 +317,24 @@ def _write_pair(out: Path, effects: pa.Table, track_path: Path, movements: pa.Ta
         _write_table(staged_tracks, movements)
 
 
+def _outputs(args):
+    """Reserve even optional export tables while allowing derived files to be regenerated."""
+    inputs = [*export_inputs(args.export), Path(__file__)]
+    targets = []
+    for out in (args.out, args.tracks):
+        if out is None:
+            continue
+        target = require_regular_output(out)
+        protected = inputs + targets
+        refuse_input_path(target, protected)
+        if any(path.resolve() in target.parents for path in protected):
+            raise ValueError(f"output lies under a reserved file: {out}")
+        if any(target in path.parents for path in targets):
+            raise ValueError("one output cannot contain the other")
+        targets.append(target)
+    return targets
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--export", type=Path, required=True,
@@ -325,35 +343,25 @@ def main(argv=None) -> int:
                     help="output active_effects.parquet path")
     ap.add_argument("--tracks", type=Path, help="also write actor_tracks.parquet here")
     args = ap.parse_args(argv)
-    outputs = [args.out, *([args.tracks] if args.tracks else [])]
-    # Reserve even optional export tables while allowing derived files to be regenerated.
-    inputs = [*export_inputs(args.export), Path(__file__)]
     try:
-        for i, out in enumerate(outputs):
-            refuse_input_path(out, inputs + outputs[:i])
-            target = output_entry(out)
-            require_regular_output(target)
-            if any(path.resolve() in target.parents for path in inputs + outputs[:i]):
-                raise ValueError(f"output lies under a reserved file: {out}")
-            if any(target in path.resolve().parents for path in outputs[:i]):
-                raise ValueError("one output cannot contain the other")
+        _outputs(args)
         rows, tally = build_with_tally(args.export)
         cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
         table = pa.Table.from_pydict(cols, schema=SCHEMA)
         if args.tracks:
             track_rows, untyped = tracks(args.export)
             track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
-        else:
-            # Match staged_pair's final check after a potentially long scan.
-            require_regular_output(output_entry(args.out))
+        # A link or its parent may have changed during the scan. Publish to
+        # the entries verified here, even for a single table.
+        outputs = _outputs(args)
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
     if args.tracks:
-        _write_pair(args.out, table, args.tracks, track_table)
+        _write_pair(outputs[0], table, outputs[1], track_table)
     else:
-        _write_table(args.out, table)
+        _write_table(outputs[0], table)
 
     by_type = Counter(r["effect_type"] for r in rows)
     by_kind = Counter(r["actor_kind"] for r in rows)
