@@ -285,12 +285,12 @@ impl ExportSink<'_> {
     ///     fieldPayload   : sub-reader of payloadBits bits
     /// ```
     ///
-    /// A malformed parameter header or payload increments `truncated_rpcs`.
-    /// With no complete parameter, return the untouched reader so the caller
-    /// can preserve the whole RPC. Otherwise keep the decoded parameters and
-    /// return `Ok`. A truncated walk or more than one bit after a terminator
-    /// also produces a row for the full raw payload when retaining rows.
-    /// The walk counts the entire unexplained suffix in `rpc_suffix_bits_dropped`.
+    /// An unreadable header or payload length overrun increments `truncated_rpcs`.
+    /// With no complete parameter, return the untouched reader for the raw
+    /// fallback. Otherwise keep the parameters and return `Ok`. More than one
+    /// bit after a terminator adds the full suffix to `rpc_suffix_bits_dropped`.
+    /// In row capture mode, both this suffix and a truncated walk cause the
+    /// reader to preserve the entire RPC alongside any complete parameters.
     pub(super) fn try_parse_rpc_params_retaining<'r>(
         &mut self,
         rpc_handle: u32,

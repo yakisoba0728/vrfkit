@@ -2,9 +2,9 @@
 //! types, so they compile with `parquet` off and a consumer such as `vrfkit
 //! validate` gets records without arrow, parquet or zstd in its build.
 //!
-//! The two name columns are `Arc<str>`, interned by the producer: 475 distinct
-//! `group_path` values cover a replay, so a row costs a refcount, not an
-//! allocation (docs/PERFORMANCE_NOTES.md#name-interning).
+//! The producer shares repeated names through `Arc<str>`. The reference
+//! replay has 475 distinct `group_path` values. Pool hits need only a
+//! reference count increment (docs/PERFORMANCE_NOTES.md#name-interning).
 
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -16,10 +16,10 @@ use std::sync::Arc;
 pub const UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME: &str =
     "__vrfkit_unresolved_class_net_cache_payload__";
 
-/// The typed value of one field row: at most one of the four value columns is
-/// non-null, so one tagged slot holds what the four `Option`s did and the
-/// record is 32 bytes smaller. `None` is the all-null row: the field has no
-/// overlay type, or its decode failed and the raw bits stand alone.
+/// The typed value of one field row. At most one of the four value columns
+/// is populated, so a single tagged slot can represent them all.
+/// [`FieldValue::None`] means all four are null. Check [`FieldRecord::raw_bits`]
+/// independently to see whether the row carries a payload.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum FieldValue {
     /// No typed value: the `value_*` columns are all null.

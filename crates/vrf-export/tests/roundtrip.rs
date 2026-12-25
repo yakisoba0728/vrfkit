@@ -239,6 +239,13 @@ fn field_null_preservation() {
     assert!(!raw_bits.is_null(2));
     assert!(raw_bits.value(2).is_empty());
     assert!(raw_bits.is_null(3));
+    let bits = col(&batch, "bit_count").as_primitive::<UInt32Type>();
+    for row in [2, 3] {
+        assert_eq!(bits.value(row), 0);
+        for name in ["value_i64", "value_f64", "value_bool", "value_str"] {
+            assert!(col(&batch, name).is_null(row), "{name} on row {row}");
+        }
+    }
 
     let value_i64 = col(&batch, "value_i64").as_primitive::<Int64Type>();
     assert!(!value_i64.is_null(0));

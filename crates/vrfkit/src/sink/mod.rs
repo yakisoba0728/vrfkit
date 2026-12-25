@@ -272,22 +272,22 @@ pub struct ExportStats {
     pub movement_component_input_headers: u64,
     pub movement_component_discrepancy_headers: u64,
 
-    /// RPC payloads whose parameter loop broke on a malformed read before the
-    /// zero-handle terminator. The walk keeps its rows and reports success, so
-    /// this is the only signal of an abandoned walk. Zero on valid replays.
+    /// RPCs with an unreadable parameter header or a payload length past
+    /// the end of the RPC. The reader keeps any complete parameters and
+    /// preserves the full RPC when capturing rows.
     pub truncated_rpcs: u64,
 
-    /// RPC parameter walks begun (a function name resolved): the work whose
-    /// zero `truncated_rpcs` is evidence of.
+    /// RPC parameter walks begun after resolving a function name and
+    /// reading the property checksum bit.
     pub rpc_param_walks: u64,
 
-    /// Bits after an RPC's zero-handle terminator beyond the one alignment bit
-    /// `FunctionParameters` allows. Counted, not rejected, and not lost: the
-    /// payload also gets a whole-payload row, so every counted bit is in
-    /// `raw_bits`. Nonzero on the main pass of 21 of 24 corpus builds, all from
+    /// Total bits left after the zero-handle terminator in RPCs with more
+    /// than one bit left. A single alignment bit contributes zero. Longer
+    /// suffixes count in full. When capturing rows, the reader preserves
+    /// the entire payload in `raw_bits`, including the suffix.
     /// `ActiveGameplayEffects` on `AresAbilitySystemComponent_ClassNetCache`
-    /// (custom-delta data past the zero handle; see `ActiveGameplayEffects` in
-    /// docs/DATA.md); a suffix on any other handle would be new.
+    /// carries custom-delta data past the zero handle. See the description
+    /// of `ActiveGameplayEffects` in docs/DATA.md.
     pub rpc_suffix_bits_dropped: u64,
 
     /// Failed typed leaves and clean array walks refused during projection,
