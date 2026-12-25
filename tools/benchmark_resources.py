@@ -25,7 +25,8 @@ import threading
 import time
 from types import SimpleNamespace
 
-from atomic_io import atomic_write_json, output_entry, sha256_file, strict_json_loads
+from atomic_io import (atomic_write_json, is_dir, output_entry, path_exists, path_lexists,
+                       sha256_file, strict_json_loads)
 import summary_counters as sc
 
 
@@ -362,10 +363,9 @@ def benchmark(argv=None) -> int:
     args.work_dir = output_entry(args.work_dir)
     args.output = output_entry(args.output)
     for path in (args.work_dir, args.output):
-        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+        if any(path_exists(parent) and not is_dir(parent) for parent in path.parents):
             parser.error("work directory and report parents must be directories")
-    if (args.work_dir.exists() or args.work_dir.is_symlink() or args.output.exists()
-            or args.output.is_symlink() or args.output in paths.values()
+    if (path_lexists(args.work_dir) or path_lexists(args.output) or args.output in paths.values()
             or args.output.is_relative_to(args.work_dir)
             or args.work_dir.is_relative_to(args.output)):
         parser.error("work directory and report must be new paths, outside each other, and must not alias inputs")

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase
+from support import TempDirTestCase, denied_lstat, denied_stat
 import benchmark_resources as bench
 import summary_counters as sc
 
@@ -645,6 +645,27 @@ class MainTests(TempDirTestCase):
         self.assertFalse((self.root / "private-work").exists())
         self.assertFalse((self.root / "blocked-direct").exists())
         self.assertFalse((self.root / "blocked-ancestor").exists())
+
+    def test_denied_existing_output_is_refused_without_overwrite(self):
+        exe = self.executable("baseline")
+        output = self.root / "report.json"
+        output.write_bytes(b"previous")
+        work = self.root / "private-work"
+        argv = ["--baseline-exe", str(exe), "--candidate-exe", str(exe),
+                "--replay", str(self.replay), "--output", str(output),
+                "--work-dir", str(work), "--warmups", "0", "--repeats", "1"]
+        fake = {"status": "failed", "exit_code": 1, "measurements": {}}
+        with (denied_stat(output), denied_lstat(output),
+              mock.patch.object(bench, "run_worker", return_value=fake) as run,
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = bench.main(argv)
+        self.assertEqual(output.read_bytes(), b"previous")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED:", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+        run.assert_not_called()
+        self.assertFalse(work.exists())
 
 
 if __name__ == "__main__":
