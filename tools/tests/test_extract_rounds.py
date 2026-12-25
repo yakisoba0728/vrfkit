@@ -133,6 +133,37 @@ class ExtractRoundsTests(ExportTestCase):
                 self.assertEqual(out.read_bytes(), b"previous")
                 self.assertFalse(list(self.root.glob(".vrfkit-*")))
 
+    def test_non_integer_numeric_keys_fail_cleanly_without_publication(self):
+        fields = [*phase_rows(1000, post=False), (1300, rounds.PLANTED_AT_SITE, 1, None),
+                  (1500, rounds.SET_PHASE, 5, None)]
+        self.write(fields, [("roundStarted", 1011, 0), ("spikePlanted", 2200, None)])
+        out = self.root / "rounds.parquet"
+        fields_path, events_path = self.export / "fields.parquet", self.export / "events.parquet"
+        ft, et = read_parquet(fields_path), read_parquet(events_path)
+        ftimes, fvalues = ft["time_ms"].to_pylist(), ft["value_i64"].to_pylist()
+        etimes, ewords = et["time1"].to_pylist(), et["word0"].to_pylist()
+        cases = (
+            (fields_path, ft, "time_ms", [float(t) for t in ftimes]),
+            (fields_path, ft, "time_ms", [1000.5, 1000.5, *ftimes[2:]]),
+            (fields_path, ft, "time_ms", [-1000, -1000, *ftimes[2:]]),
+            (fields_path, ft, "time_ms", [*ftimes[:-1], 2**32 + 1500]),
+            (fields_path, ft, "time_ms", [*ftimes[:-1], None]),
+            (fields_path, ft, "value_i64", [float(v) if v is not None else None for v in fvalues]),
+            (fields_path, ft, "value_i64", [*fvalues[:-2], 1.5, fvalues[-1]]),
+            (events_path, et, "time1", [float(t) for t in etimes]),
+            (events_path, et, "time1", [1011.5, etimes[1]]),
+            (events_path, et, "time1", [etimes[0], 2200.5]),
+            (events_path, et, "time1", [etimes[0], 2**32 + 2200]),
+            (events_path, et, "word0", [0.0, None]),
+            (events_path, et, "word0", [0.5, None]),
+        )
+        for path, table, column, values in cases:
+            with self.subTest(path=path.name, column=column, values=values):
+                pq.write_table(table.set_column(table.schema.get_field_index(column), column,
+                                                pa.array(values)), path)
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+            pq.write_table(table, path)
+
     def test_a_round_is_its_phases_joined_to_its_events_and_result(self):
         rows, counts, problems = rounds.build(self.two_rounds())
         self.assertEqual(problems, [])
@@ -584,6 +615,40 @@ class BombColumnsTests(TempDirTestCase):
         for name in ("net_guids.parquet", "actors.parquet"):
             with self.subTest(table=name), denied_stat(self.export / name):
                 self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+
+    def test_float_optional_field_keys_fail_cleanly_when_present(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1200, 20, 46, "BombPlantStartRPC.Planter", None, None)], self.EVENTS[:2])
+        path, out = self.export / "fields.parquet", self.export.parent / "rounds.parquet"
+        table = read_parquet(path)
+        for column in ("packet_id", "actor_net_guid"):
+            with self.subTest(column=column):
+                pq.write_table(table.set_column(table.schema.get_field_index(column), column,
+                                                table[column].cast(pa.float64())), path)
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+
+    def test_site_and_ceremony_lookup_keys_must_be_integers(self):
+        for file, key in (("net_guids", "net_guid"), ("actors", "actor_net_guid")):
+            with self.subTest(file=file):
+                self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                            (1500, 50, 46, rounds.CEREMONY, self.CEREMONY_ACTOR, None)],
+                           self.EVENTS[:2])
+                path = self.export / f"{file}.parquet"
+                table = read_parquet(path)
+                pq.write_table(table.set_column(0, key, table[key].cast(pa.float64())), path)
+                self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet")
+
+    def test_missing_optional_columns_and_null_word0_are_preserved(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1200, 20, 46, "BombPlantStartRPC.Planter", None, None)],
+                   [("roundStarted", 1010, None), ("spikePlanted", 1300, None)])
+        path, out = self.export / "fields.parquet", self.export.parent / "rounds.parquet"
+        pq.write_table(read_parquet(path).drop(["packet_id", "actor_net_guid"]), path)
+        code, _, stderr = run_cli(rounds.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stderr), (0, ""))
+        rows = read_parquet(out).to_pylist()
+        self.assertEqual([(r["round_number"], r["plant_x"], r["plant_site"], r["plant_attempts"])
+                          for r in rows], [(None, 1.0, 0, 1), (None, None, None, 0)])
 
     def test_team_results_must_repeat_the_winner(self):
         winner = result_rows(1500, 0, "Blue", "defender", "defuse")
