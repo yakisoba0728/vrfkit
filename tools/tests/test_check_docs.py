@@ -14,7 +14,7 @@ from contextlib import ExitStack, suppress
 from unittest.mock import MagicMock, Mock, patch
 from subprocess import TimeoutExpired
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_listing, run_cli
 import check_docs as guard
 
 
@@ -24,6 +24,14 @@ USAGE_MENTIONING_EVERYTHING = " ".join(
 
 
 class ToolCoverageTests(unittest.TestCase):
+    def test_tool_and_module_checks_refuse_listing_errors(self):
+        tools = guard.REPO / "tools"
+        with denied_listing(tools), self.assertRaises(PermissionError):
+            guard.check_tools("")
+        with (denied_listing(tools / "tests"), patch.object(guard, "_run", return_value=(1, "")),
+              self.assertRaises(PermissionError)):
+            guard.measure_tests()
+
     def test_an_undocumented_tool_is_reported(self):
         problems = guard.check_tools("only_one.py is documented")
         self.assertTrue(problems)
@@ -53,11 +61,20 @@ class ToolCoverageTests(unittest.TestCase):
         self.assertFalse(any("test_thing" in p for p in problems))
 
 
-class CrateCoverageTests(unittest.TestCase):
+class CrateCoverageTests(TempDirTestCase):
     def test_a_missing_crate_row_is_reported(self):
         problems = guard.check_crates("`vrf-bitio` only")
         self.assertTrue(problems)
         self.assertTrue(any("vrfkit" in p for p in problems))
+
+    def test_an_unlistable_crates_directory_is_not_reported_as_clean(self):
+        root = self.tmp()
+        (root / "crates" / "foo").mkdir(parents=True)
+        (root / "crates" / "foo" / "Cargo.toml").write_text("", encoding="utf-8")
+        with patch.object(guard, "REPO", root):
+            self.assertTrue(guard.check_crates(""))
+            with denied_listing(root / "crates"), self.assertRaises(PermissionError):
+                guard.check_crates("")
 
 
 class LinkTests(TempDirTestCase):
@@ -401,10 +418,28 @@ class TableSizeTests(unittest.TestCase):
         self.assertFalse(guard.quotes_number("11,133", "1,133"))
 
 
-class SourceTableSizeTests(unittest.TestCase):
+class SourceTableSizeTests(TempDirTestCase):
     """Rust prose and Cargo.toml quote the table size too."""
 
     LIVE = {"1188", "1,188"}
+
+    def test_an_unlistable_crate_tree_is_not_reported_as_clean(self):
+        root = self.tmp()
+        table = root / "crates" / "vrf-decode" / "src" / "table.rs"
+        table.parent.mkdir(parents=True)
+        table.write_text("OVERLAY_TABLE: [OverlayEntry; 5]\n"
+                         "OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 2]\n",
+                         encoding="utf-8")
+        blocked = root / "crates" / "blocked" / "src"
+        blocked.mkdir(parents=True)
+        (blocked / "lib.rs").write_text("// 9-entry table\n", encoding="utf-8")
+        with patch.object(guard, "REPO", root):
+            problems = guard.check_source_table_size()
+            self.assertTrue(any("blocked/src/lib.rs" in p for p in problems), problems)
+            for target in (root / "crates", root / "crates" / "blocked"):
+                with self.subTest(target=target.name), denied_listing(target):
+                    with self.assertRaises(PermissionError):
+                        guard.check_source_table_size()
 
     def test_a_stale_size_is_reported_with_its_line(self):
         text = "one\n// the 1,185-entry generated table\nthree"
@@ -1134,7 +1169,7 @@ class CargoToolchainTests(unittest.TestCase):
             self.assertEqual(cargo[:len(expected)], expected)
 
 
-class LinkedDocDiscoveryTests(unittest.TestCase):
+class LinkedDocDiscoveryTests(TempDirTestCase):
     def test_docs_in_subdirectories_are_link_checked_too(self):
         checked = {p.relative_to(guard.REPO).as_posix() for p in guard.link_checked_docs()}
         nested = {p.relative_to(guard.REPO).as_posix() for p in (guard.REPO / "docs").rglob("*.md")
@@ -1154,6 +1189,19 @@ class LinkedDocDiscoveryTests(unittest.TestCase):
             found = {p.relative_to(Path(t)).as_posix() for p in guard.link_checked_docs()}
         self.assertLessEqual({f"{folder}/top.md", f"{folder}/deep/mid.md", f"{folder}/deep/er/low.md"}, found)
         self.assertNotIn(f"{folder}/deep/x.txt", found)
+
+    def test_unlistable_docs_directories_are_not_silently_skipped(self):
+        root = self.tmp()
+        nested = root / "docs" / "archive"
+        nested.mkdir(parents=True)
+        old = nested / "old.md"
+        old.write_text("[x](gone.md)\n", encoding="utf-8")
+        with patch.object(guard, "REPO", root):
+            self.assertIn(old, guard.link_checked_docs())
+            for target in (root / "docs", nested):
+                with self.subTest(target=target.name), denied_listing(target):
+                    with self.assertRaises(PermissionError):
+                        guard.link_checked_docs()
 
 
 class DocCoverageTests(unittest.TestCase):

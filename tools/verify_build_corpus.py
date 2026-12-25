@@ -21,10 +21,11 @@ import re
 import subprocess
 import time
 
-from atomic_io import atomic_write_text, sha256_file, strict_json_loads
+from atomic_io import atomic_write_text, is_dir, path_exists, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
+from package_release import crate_sources
 import summary_counters
 from validate_corpus import parse_oracle_output
 import validate_type_evidence as evidence
@@ -297,8 +298,8 @@ def _new_path(parser, path):
     # Check the canonical name too: missing/../existing can fail exists()
     # until the parent is created, then alias a replay or the executable.
     resolved = path.resolve()
-    if (path.is_symlink() or resolved.exists() or resolved.is_symlink()
-            or any(parent.exists() and not parent.is_dir() for parent in resolved.parents)):
+    if (path.is_symlink() or path_exists(resolved) or resolved.is_symlink()
+            or any(path_exists(parent) and not is_dir(parent) for parent in resolved.parents)):
         parser.error("work directory and report must be new paths")
     return resolved
 
@@ -361,12 +362,12 @@ def _verify(args, parser):
     except OSError:
         parser.error("cannot read replay file")
     print(f"{len(files)} paths; {len(unique)} unique replays; {len(files)-len(unique)} duplicates", flush=True)
+    tracked_sources = crate_sources(REPO) + [REPO / "Cargo.lock", REPO / "Cargo.toml"]
+    source_digest = hashlib.sha256("\n".join(
+        f"{p.relative_to(REPO).as_posix()} {sha256_file(p)}" for p in tracked_sources).encode()).hexdigest()
     args.work_dir.mkdir(parents=True, mode=0o700)
     atomic_write_text(args.work_dir / "inputs.json", json.dumps(
         {digest: str(path) for digest, path in unique.items()}, indent=2) + "\n")
-    tracked_sources = sorted((REPO / "crates").rglob("*.rs")) + sorted((REPO / "crates").rglob("Cargo.toml")) + [REPO / "Cargo.lock", REPO / "Cargo.toml"]
-    source_digest = hashlib.sha256("\n".join(
-        f"{p.relative_to(REPO).as_posix()} {sha256_file(p)}" for p in tracked_sources).encode()).hexdigest()
     exe_hash = sha256_file(args.exe)
     provenance = {"date_utc": datetime.now(timezone.utc).isoformat(),
                   "parser_commit": args.parser_commit,

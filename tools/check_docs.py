@@ -61,8 +61,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
-from atomic_io import console, strict_json_loads
-from package_release import workspace_version
+from atomic_io import console, path_exists, strict_json_loads, walk_directories
+from package_release import crate_sources, workspace_version
 from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
 
 REPO = Path(__file__).resolve().parent.parent
@@ -296,10 +296,19 @@ def check_transform_evidence(build_doc: str, registry: str,
     return problems
 
 
-def check_tools(usage: str) -> list[str]:
+def _tools() -> set[str]:
+    return {p.name for p in (REPO / "tools").iterdir() if p.match("*.py")}
+
+
+def _crates() -> set[str]:
+    return {p.name for p in (REPO / "crates").iterdir() if path_exists(p / "Cargo.toml")}
+
+
+def check_tools(usage: str, shipped=None) -> list[str]:
     """Every shipped tool is documented, and every documented tool ships."""
     problems = []
-    shipped = {p.name for p in (REPO / "tools").glob("*.py")}
+    if shipped is None:
+        shipped = _tools()
     named = {n for n in SCRIPT_RE.findall(usage) if not n.startswith("test_")}
 
     for name in sorted(shipped - named):
@@ -309,8 +318,9 @@ def check_tools(usage: str) -> list[str]:
     return problems
 
 
-def check_crates(usage: str) -> list[str]:
-    crates = {p.parent.name for p in (REPO / "crates").glob("*/Cargo.toml")}
+def check_crates(usage: str, crates=None) -> list[str]:
+    if crates is None:
+        crates = _crates()
     return [f"crate {c} has no row in the docs/USAGE.md layer table"
             for c in sorted(crates) if f"`{c}`" not in usage]
 
@@ -460,11 +470,9 @@ def check_source_table_size() -> list[str]:
     n = int(lengths[0])
     live = {lengths[0], f"{n:,}"}
 
-    sources = sorted((REPO / "crates").rglob("*.rs"))
-    sources += sorted((REPO / "crates").rglob("Cargo.toml"))
     return [f"{path.relative_to(REPO).as_posix()}:{i}: says {quoted}-entry "
             f"table; it is {n:,}"
-            for path in sources
+            for path in crate_sources(REPO)
             for i, quoted in stale_entry_phrases(read(path), live)]
 
 
@@ -580,7 +588,8 @@ def link_checked_docs() -> list[Path]:
     """Every doc whose relative links are checked: `ALL_DOCS`, docs/*.md and
     `LINK_ONLY_DOCS`."""
     paths = {REPO / name for name in (*ALL_DOCS, *LINK_ONLY_DOCS)}
-    paths.update((REPO / "docs").rglob("*.md"))
+    for _, entries, _ in walk_directories(REPO / "docs"):
+        paths.update(path for path in entries if path.match("*.md"))
     return sorted(paths)
 
 
@@ -1154,7 +1163,7 @@ def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]
     counts and any problems, including ignored Rust or skipped Python tests.
     """
     if modules is None:
-        modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
+        modules = sorted(p.name for p in (REPO / "tools" / "tests").iterdir() if p.match("test_*.py"))
     children = _Children()
     pool = ThreadPoolExecutor(max_workers=pool_workers())
     try:
@@ -1219,11 +1228,12 @@ def check_docs(fast: bool) -> int:
     registry = read(REPO / "crates/vrf-transform/src/lib.rs")
     links = {path: local_links(doc(path)) for path in link_checked_docs()}
     anchors_checked: dict[str, list] = {}
+    tools, crates = _tools(), _crates()
 
     # One entry per check: the summary prints len(checks), never a literal.
     checks = [
-        check_tools(usage),
-        check_crates(usage),
+        check_tools(usage, tools),
+        check_crates(usage, crates),
         check_table_sizes(docs),
         stale_table_size_claims(every, table_lengths()),
         check_source_table_size(),
@@ -1243,7 +1253,7 @@ def check_docs(fast: bool) -> int:
         check_transform_evidence(
             doc(REPO / "docs/BUILD_VERIFICATION.md"),
             registry,
-            {path.name: read(path) for path in TRANSFORM_VECTORS.glob("*.rs")}),
+            {path.name: read(path) for path in TRANSFORM_VECTORS.iterdir() if path.match("*.rs")}),
         anchor_problems(anchors_checked, links=links),
         check_mojibake({path.relative_to(REPO).as_posix(): doc(path) for path in links}),
     ]
@@ -1265,10 +1275,8 @@ def check_docs(fast: bool) -> int:
         checks.append(run_problems)
     problems = [p for found in checks for p in found]
 
-    n_tools = len(list((REPO / "tools").glob("*.py")))
-    n_crates = len({p.parent.name for p in (REPO / "crates").glob("*/Cargo.toml")})
     print(f"docs: {len(ALL_DOCS)} files ({len(links)} link-checked)   "
-          f"{n_tools} tools, {n_crates} crates, "
+          f"{len(tools)} tools, {len(crates)} crates, "
           f"{len(anchors_checked.get('docs', []))} doc links and "
           f"{len(anchors_checked.get('code', []))} code references to docs, "
           f"{len(checks)} checks")

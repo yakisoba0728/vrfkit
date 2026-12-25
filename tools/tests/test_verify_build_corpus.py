@@ -14,7 +14,7 @@ from io import StringIO
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, denied_listing, denied_stat
 import verify_build_corpus as audit
 
 
@@ -623,6 +623,25 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report["provenance"]["evidence_sha256"], hashlib.sha256(raw).hexdigest())
 
+    def test_denied_crate_subfolder_cannot_omit_the_source_digest(self):
+        repo = self.tmp()
+        (repo / "Cargo.toml").write_bytes(b"[workspace]\n")
+        (repo / "Cargo.lock").write_bytes(b"version = 3\n")
+        blocked = repo / "crates" / "blocked"
+        (blocked / "src").mkdir(parents=True)
+        (blocked / "src" / "lib.rs").write_bytes(b"// crate\n")
+        (blocked / "Cargo.toml").write_bytes(b"[package]\n")
+        with (patch.object(audit, "REPO", repo),
+              patch.object(audit, "checkout_commit", return_value=None),
+              denied_listing(blocked),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            self.run_command()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.root / "work").exists())
+
     def test_work_directory_is_created_private(self):
         mkdir = Path.mkdir
         with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir) as create:
@@ -732,6 +751,32 @@ class AuditCommandTests(TempDirTestCase):
         with patch.object(audit, "atomic_write_text", side_effect=write), self.assertRaises(SystemExit):
             self.run_command()
         self.assertEqual(self.output.read_bytes(), b"keep")
+
+    def test_denied_stat_on_existing_report_is_refused_without_overwrite(self):
+        self.output.write_bytes(b"keep me")
+        with (denied_stat(self.output),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            self.run_command()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertEqual(self.output.read_bytes(), b"keep me")
+        self.assertFalse((self.root / "work").exists())
+
+    def test_denied_stat_on_existing_work_is_refused_without_replacement(self):
+        work = self.root / "work"
+        work.mkdir()
+        keep = work / "inputs.json"
+        keep.write_bytes(b"keep work")
+        with (denied_stat(work),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            self.run_command()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertEqual(keep.read_bytes(), b"keep work")
+        self.assertEqual(list(work.iterdir()), [keep])
+        self.assertFalse(self.output.exists())
 
     def progress_run(self, count, *, fail_at=None, jobs=1):
         for number in range(count - 1):  # setUp already wrote a.vrf

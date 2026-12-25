@@ -22,7 +22,7 @@ import tomllib
 import zipfile
 import zlib
 
-from atomic_io import display_text, sha256_file, strict_json_loads
+from atomic_io import display_text, sha256_file, strict_json_loads, walk_directories
 
 REPO = Path(__file__).resolve().parents[1]
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -40,6 +40,18 @@ def validate_identity(tag: str, commit: str) -> bool:
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("commit must be the full lowercase Git SHA")
     return match[1] is not None
+
+
+def crate_sources(repository: Path) -> list[Path]:
+    """Rust sources followed by crate manifests, in the order hashed by the build audit."""
+    sources, manifests = [], []
+    for _, paths, _ in walk_directories(repository / "crates"):
+        for path in paths:
+            if path.match("*.rs"):
+                sources.append(path)
+            elif path.match("Cargo.toml"):
+                manifests.append(path)
+    return sorted(sources) + sorted(manifests)
 
 
 def workspace_version(repository: Path = REPO) -> str:
