@@ -713,21 +713,18 @@ impl ReplicationSink for ExportSink<'_> {
     /// failure also goes to the bounded
     /// [`FailureAggregate`](super::failure_stats::FailureAggregate).
     fn on_stream_failure(&mut self, failure: StreamFailure) {
-        // The line is only kept while the list has room; a stream that fails
-        // every block would otherwise format and drop one per block.
-        if self.channel_state.has_stream_failure_room() {
-            let line = format!(
-                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={}",
+        let group = &self.current_group_path;
+        self.channel_state.push_stream_failure(|| {
+            format!(
+                "{:?} actor={} bits={} function_count={} consumed={} skipped={} group={group}",
                 failure.kind,
                 failure.actor_net_guid.0,
                 failure.bit_count,
                 failure.function_count,
                 failure.consumed_bits,
                 failure.remaining_bits,
-                self.current_group_path,
-            );
-            self.channel_state.push_stream_failure(line);
-        }
+            )
+        });
         if let Some(failures) = self.channel_state.failures.as_mut() {
             failures.note_failure(&failure, Arc::clone(&self.current_group_path));
         }

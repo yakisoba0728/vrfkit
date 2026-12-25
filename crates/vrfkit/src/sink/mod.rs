@@ -98,18 +98,13 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
-    /// Record one stream failure, up to the cap.
-    pub fn push_stream_failure(&mut self, line: String) {
+    /// Record one stream failure, up to the cap. `line` is built only while the
+    /// list has room: a stream that fails every block would otherwise format
+    /// and drop one line per block.
+    pub fn push_stream_failure(&mut self, line: impl FnOnce() -> String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
-            self.stream_failures.push(line);
+            self.stream_failures.push(line());
         }
-    }
-
-    /// Whether [`Self::push_stream_failure`] would keep another line, so a caller
-    /// can skip formatting one that would be dropped.
-    #[must_use]
-    pub fn has_stream_failure_room(&self) -> bool {
-        self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS
     }
 
     #[must_use]
