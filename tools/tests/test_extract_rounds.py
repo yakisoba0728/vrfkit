@@ -638,6 +638,18 @@ class BombColumnsTests(TempDirTestCase):
                 pq.write_table(table.set_column(0, key, table[key].cast(pa.float64())), path)
                 self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet")
 
+    def test_out_of_range_ceremony_planter_and_defuser_references_are_refused(self):
+        for name in (rounds.CEREMONY, rounds.PLANTER, rounds.DEFUSER):
+            for value in (-1, 2**32):
+                with self.subTest(name=name, value=value):
+                    plant = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0),
+                                       planter=value if name == rounds.PLANTER else 1220)
+                    if name != rounds.PLANTER:
+                        plant.append((1500, 31, 88, name, value, None))
+                    self.write(plant, self.EVENTS[:3])
+                    self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet",
+                                               prior=b"previous")
+
     def test_missing_optional_columns_and_null_word0_are_preserved(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
                     (1200, 20, 46, "BombPlantStartRPC.Planter", None, None)],

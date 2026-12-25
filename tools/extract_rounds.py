@@ -192,6 +192,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         name, t, value = row["field_name"], row["time_ms"], row["value_i64"]
         if value is not None and (type(value) is not int or not -(1 << 63) <= value < 1 << 63):
             raise InputError(f"fields row {ordinal} has invalid value_i64")
+        if name in (PLANTER, DEFUSER, CEREMONY) and value is not None and not is_u32(value):
+            raise InputError(f"fields row {ordinal} has invalid {name} NetGUID")
         if name == SET_PHASE:
             column = PHASE_COLUMNS.get(value)
             counts[f"phase {value}" if column else "phase other"] += 1
