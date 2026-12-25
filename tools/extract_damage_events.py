@@ -38,9 +38,9 @@ from equippable_table import EQUIPPABLE_BY_PATH
 from atomic_io import load_manifest, parquet_cli
 from export_scan import is_u32
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
-from wire_bits import (VALUE_COLUMNS, InputError, check_typed_column, dictionary_column_to_pylist,
-                       iter_selected, load_net_guids, read_parquet, require_field_clock, string_flags,
-                       vector_text)
+from wire_bits import (VALUE_COLUMNS, InputError, character_deaths, check_typed_column,
+                       dictionary_column_to_pylist, iter_selected, load_net_guids, read_parquet,
+                       require_field_clock, string_flags, vector_text)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -295,12 +295,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if out["killed"] and (out["victim_subject"] or victim in identity.conflicts):
             blows[victim].append(out["time_ms"])
 
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
-    groups = events.column("group").to_pylist()
-    for group, time_ms, victim in zip(groups, events.column("time1").to_pylist(),
-                                      events.column("word1").to_pylist()):
-        if group == "characterDeath":
-            deaths[victim].append(time_ms)
+    for _, time_ms, victim in character_deaths(export):
+        deaths[victim].append(time_ms)
     for victim in blows.keys() | deaths.keys():
         blow_all, death_all = blows[victim], deaths[victim]
         blow_times = sorted(t for t in blow_all if type(t) is int)

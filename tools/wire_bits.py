@@ -470,6 +470,22 @@ def load_net_guids(export, *columns):
     return out
 
 
+def character_deaths(export):
+    """Yield physical ordinal, clock and victim for each characterDeath event.
+
+    Callers account for missing evidence separately. A populated key must
+    have the exported integer type and range before any match or subtraction.
+    """
+    columns = ["group", "time1", "word1"]
+    table = read_parquet(export / "events.parquet", columns=columns)
+    for ordinal, row in enumerate(column_records(table.select(columns))):
+        if row["group"] == "characterDeath":
+            for key in ("time1", "word1"):
+                if row[key] is not None:
+                    require_u32_keys(ordinal, row, "events", key)
+            yield ordinal, row["time1"], row["word1"]
+
+
 def present(column):
     """Validity of a batch column, including nulls in dictionary values."""
     if pa.types.is_dictionary(column.type):

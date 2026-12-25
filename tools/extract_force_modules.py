@@ -25,7 +25,7 @@ from force_tracks import History
 from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations
 from rope_evidence import Evidence
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text_mask
+from wire_bits import WireError, character_deaths, iter_selected, load_net_guids, text_mask
 
 INPUTS = (*GAS_INPUTS, "events.parquet", "movement.parquet")
 OUTPUTS = ("observations.ndjson", "handles.ndjson", "ropes.ndjson", "damage.ndjson", "rope_evidence.ndjson")
@@ -92,10 +92,9 @@ def _read(export, build, declared, guids, actors, history, motion, file, counts,
 
 def _handles(export, history, matches, counts):
     deaths = defaultdict(list)
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
-    for i, event in enumerate(events.to_pylist()):
-        if event["group"] == "characterDeath" and event["time1"] is not None:
-            deaths[event["word1"]].append((event["time1"], i))
+    for i, time_ms, victim in character_deaths(export):
+        if time_ms is not None:
+            deaths[victim].append((time_ms, i))
     for handle in history.handles(counts):
         hits, nearby = [], []
         point = history.points.get(handle["apply_row_ordinal"])

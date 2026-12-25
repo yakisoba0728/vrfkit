@@ -1,7 +1,7 @@
 """Synthetic cross-stream controls for Paprika's force and item records."""
 import struct
 
-from support import TempDirTestCase
+from support import TempDirTestCase, run_cli
 from wire_bits import WireError
 from wire_fixtures import field_row, malformed_windows, packed
 import levitation_force as force
@@ -58,6 +58,15 @@ def forces():
 
 class ForceTests(TempDirTestCase):
     read = base.ReaderTests.read
+
+    def test_death_link_rejects_a_fractional_clock(self):
+        root = self.tmp()
+        src = base.export(root, *forces(), declarations=DECLARED, bindings=REGISTRY, deaths=((1799.5, 20),))
+        out = root / "out"
+        code, text, error = run_cli(base.tool.main, "--export-dir", src, "--out-dir", out)
+        self.assertEqual((code, text), (1, ""))
+        self.assertIn("time1", error)
+        self.assertFalse(out.exists())
 
     def test_force_overlay_and_zero_sign_must_match_raw(self):
         location = struct.pack("<ddd", -0., -200., 480.)

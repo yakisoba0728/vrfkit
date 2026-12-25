@@ -167,6 +167,16 @@ class ExtractDamageEventsTests(DamageFixture):
                           counts["deaths without a killing blow"]), (1, 0, 1, 1))
         self.assertTrue(problems)
 
+    def test_invalid_death_keys_cannot_pair_with_a_killing_blow(self):
+        self.write(invocation(50, PAWN, killed=True), [])
+        for time, victim in ((50, float(PAWN)), (-1, PAWN)):
+            with self.subTest(time=time, victim=victim):
+                pq.write_table(pa.table({"group": ["characterDeath"], "time1": [time], "word1": [victim]}),
+                               self.export / "events.parquet")
+                code, stdout, out = self.run_main()
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertFalse(out.exists())
+
 
 SALVO = "/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C"
 EXPLOSION = ("/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion."

@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import (VALUE_COLUMNS, WireError, check_typed_column, iter_selected, read_parquet,
+from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, iter_selected,
                        require_vector_double, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
@@ -167,10 +167,8 @@ def attach(export, zones, scene, guids, declared, windows, counts):
         else:
             removes[_handle(call)].append(call)
     deaths = defaultdict(list)
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
-    for ordinal, row in enumerate(events.to_pylist()):
-        if row["group"] == "characterDeath":
-            deaths[row["word1"]].append((ordinal, row["time1"]))
+    for ordinal, time_ms, victim in character_deaths(export):
+        deaths[victim].append((ordinal, time_ms))
 
     for (actor, time), entries in targets.items():
         candidates = applies.get((actor, time))
