@@ -106,6 +106,16 @@ class MainTests(TempDirTestCase):
                 self.assertEqual(code, 0, err)
                 self.assert_unchanged(whole_table())
 
+    def test_a_console_that_cannot_encode_the_table_path_still_gets_a_verdict(self):
+        path = self.tmp() / "\uacb0\uacfc" / "table.rs"
+        path.parent.mkdir()
+        for drop, expected in ((set(), 0), ({atc.EXPECTED[0][:2]}, 1)):
+            with self.subTest(expected=expected), mock.patch.object(atc, "TABLE_RS", path):
+                path.write_text(whole_table(drop=drop), encoding="utf-8")
+                code, out, err = run_cli(atc.main, "--check", encoding="cp1252")
+                self.assertEqual(code, expected, err)
+                self.assertIn(r"\uacb0\uacfc", err if expected else out)
+
     def test_absent_exact_pins_are_inserted_in_order(self):
         """Every ADDITION and a dropped correction go back in sorted, the
         length is resynced, and the handle table comes through untouched."""

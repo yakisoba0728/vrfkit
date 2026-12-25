@@ -113,15 +113,19 @@ def main(argv=None) -> int:
     except (OSError, ValueError, TypeError, KeyError, IndexError, FloatingPointError) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    share = inside / live if live else 0.0
+    share = inside / live if live else None
     console(f"{map_url}: {json.dumps(constants, sort_keys=True)}")
     print(f"  movement rows: {total}, parked: {total - live}, live: {live}")
-    print(f"  live rows inside [0,1]^2: {inside} ({share:.4%})")
+    percent = "?" if share is None else f"{share:.4%}"
+    print(f"  live rows inside [0,1]^2: {inside} ({percent})")
     if live:
         (u_lo, u_hi), (v_lo, v_hi) = bounds
         print(f"  u {u_lo:.3f}..{u_hi:.3f}, v {v_lo:.3f}..{v_hi:.3f}")
+    if share is None:
+        print("FAILED: no live movement rows", file=sys.stderr)
+        return 1
     if share < MIN_INSIDE:
-        print(f"FAILED: {share:.4%} of live rows inside, below {MIN_INSIDE:.0%}", file=sys.stderr)
+        print(f"FAILED: {percent} of live rows inside, below {MIN_INSIDE:.0%}", file=sys.stderr)
         return 1
     return 0
 

@@ -18,7 +18,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, console
 
 TABLE_RS = Path(__file__).parent.parent / "crates" / "vrf-decode" / "src" / "table.rs"
 
@@ -708,13 +708,13 @@ def main(argv: list[str] | None = None) -> int:
     fixed, problems = apply(entries)
     content = render_table(table, fixed)
     for line in problems:
-        print(f"FAILED: {line}", file=sys.stderr)
+        console(f"FAILED: {line}", file=sys.stderr)
     if check and content != on_disk:
         diff = list(difflib.unified_diff(on_disk.splitlines(), content.splitlines(),
                                          "table.rs", "applied", n=0, lineterm=""))
-        print(f"FAILED: applying the pins changes {TABLE_RS}; run without --check:\n"
-              + "\n".join(diff[:60]) + (f"\n... {len(diff) - 60} more" if len(diff) > 60 else ""),
-              file=sys.stderr)
+        console(f"FAILED: applying the pins changes {TABLE_RS}; run without --check:\n"
+                + "\n".join(diff[:60]) + (f"\n... {len(diff) - 60} more" if len(diff) > 60 else ""),
+                file=sys.stderr)
         return 1
     if problems:
         return 1
@@ -723,9 +723,9 @@ def main(argv: list[str] | None = None) -> int:
     changed = sum(entries.get(key) != ftype for key, ftype in fixed.items())
     kinds = Counter(ftype if ftype in ("FieldType::Raw", "FieldType::Skip") else "typed"
                     for ftype in fixed.values())
-    print(f"{'verified' if check else 'applied'}: all {expectation_count(content)} pins hold "
-          f"in {TABLE_RS}, {changed} entries changed; {len(fixed)} entries: {kinds['typed']} "
-          f"typed, {kinds['FieldType::Skip']} Skip, {kinds['FieldType::Raw']} Raw")
+    console(f"{'verified' if check else 'applied'}: all {expectation_count(content)} pins hold "
+            f"in {TABLE_RS}, {changed} entries changed; {len(fixed)} entries: {kinds['typed']} "
+            f"typed, {kinds['FieldType::Skip']} Skip, {kinds['FieldType::Raw']} Raw")
     return 0
 
 
