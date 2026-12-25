@@ -243,6 +243,7 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
     """`(rows, untyped rows by class)` for actor_tracks.parquet, in wire order."""
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str"]
     names = pa.array(TRACK_FIELDS)
+    empty_track = dict.fromkeys(TRACK_SCHEMA.names)
     selected = iter_selected(export / "fields.parquet", columns,
                              lambda b: text_mask(b, "field_name", pc.is_in, names))
     rows, untyped = [], Counter()
@@ -250,7 +251,7 @@ def tracks(export: Path) -> tuple[list[dict], Counter]:
         for _, row in selected:
             if not isinstance(row["group_path"], str):
                 raise ValueError("track has no group_path")
-            out = dict.fromkeys(TRACK_SCHEMA.names)
+            out = empty_track.copy()
             out.update(time_ms=row["time_ms"], packet_id=row["packet_id"], actor_net_guid=row["actor_net_guid"],
                        class_name=row["group_path"].rsplit(".", 1)[-1].removesuffix("_ClassNetCache"),
                        source=row["field_name"].split(".", 1)[0])
