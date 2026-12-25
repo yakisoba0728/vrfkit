@@ -485,6 +485,11 @@ def tail(text: str, lines: int = 3, width: int = 200) -> str:
 _launching = ContextVar("launching", default=None)
 
 
+def _stop_signals() -> tuple:
+    others = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
+    return (signal.SIGINT, *others)
+
+
 @contextmanager
 def termination_signals():
     """Let a CLI unwind its child processes on the first catchable interruption."""
@@ -504,12 +509,41 @@ def termination_signals():
             raise error
         pending.append(error)
 
-    signals = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
     previous = {}
     try:
-        for signum in (signal.SIGINT, *signals):
+        for signum in _stop_signals():
             current = signal.getsignal(signum)
             if current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL):
+                previous[signum] = current
+                signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextmanager
+def rearmed_signals():
+    """Let one more signal raise, for a cleanup wait inside `termination_signals`.
+
+    Ignored signals stay ignored, as does every signal after that one.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    raised = False
+
+    def stop(signum, frame):
+        nonlocal raised
+        if not raised:
+            raised = True
+            raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for signum in _stop_signals():
+            current = signal.getsignal(signum)
+            if callable(current):
                 previous[signum] = current
                 signal.signal(signum, stop)
         yield

@@ -120,7 +120,8 @@ fresh output root if you edited a saved table). Each pass prints the corpus
 scope and `exported N / unchanged N / failed N`; a pass that finds no top-level
 `.vrf` exits 1. `--watch 15` polls every 15 seconds and prints those lines only
 when it attempted something or the scope changed; new files must be stable
-across two polls, and an unreadable folder is reported and retried. Ctrl+C,
+across two polls, and an unreadable folder is reported and retried. An
+unreadable subdirectory only turns the scope's counts into `?`. Ctrl+C,
 SIGTERM and SIGHUP cancel the current child cooperatively; a second one, or 60
 seconds without an exit, kills it.
 

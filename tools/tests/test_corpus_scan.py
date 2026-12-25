@@ -75,6 +75,16 @@ class DiscoverTests(TempDirTestCase):
                     f"; {linked} linked directories not followed"), corpus_scan.scope_line(scan))
                 self.assertNotIn("f.vrf", [p.name for p in scan.files])
 
+    def test_a_link_whose_target_cannot_be_examined_is_counted_as_not_followed(self):
+        link = self.root / "link"
+        link.touch()
+        links = mock.patch.object(corpus_scan, "is_link", side_effect=lambda path: path == link)
+        with links, denied_stat(link):
+            for recursive in (False, True):
+                with self.subTest(recursive=recursive):
+                    scan = corpus_scan.discover(self.root, recursive)
+                    self.assertEqual((len(scan.files), scan.linked_dirs), (5 if recursive else 2, 1))
+
     def test_non_recursive_discovery_checks_top_level_files_once(self):
         with (mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as checked,
               mock.patch.object(os, "scandir", wraps=os.scandir) as walk):

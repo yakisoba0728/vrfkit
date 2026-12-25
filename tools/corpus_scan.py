@@ -35,16 +35,27 @@ class CorpusScan:
     recursive: bool
     #: `.vrf` files under `scanned_root`, in subdirectories, NOT included in
     #: `files` because `recursive` was False. Always 0 when `recursive` is True.
-    excluded: int
+    #: None when the caller could not count them; `scope_line` prints `?`.
+    excluded: int | None
     #: Directory links and junctions met by the walk, which follows none.
-    linked_dirs: int = 0
+    linked_dirs: int | None = 0
+
+
+def _linked_directory(path: Path) -> bool:
+    """Count a link whose target cannot be examined: no scan follows it either way."""
+    if not is_link(path):
+        return False
+    try:
+        return is_dir(path)
+    except OSError:
+        return True
 
 
 def _replays(root: Path, recursive: bool, links: list | None = None) -> Iterator[tuple[bool, Path]]:
     for directory, entries, _ in walk_directories(root, recursive=recursive):
         top = directory == root
         for path in entries:
-            if links is not None and is_link(path) and is_dir(path):
+            if links is not None and _linked_directory(path):
                 links.append(path)
             if path.suffix.casefold() == ".vrf" and is_file(path):
                 yield top, path
@@ -100,9 +111,10 @@ def scope_line(scan: CorpusScan, redact_identifiers: bool = False, *, hint: bool
     a caller that has no --recursive option to suggest."""
     mode = "recursive" if scan.recursive else "top-level only"
     root = "<private corpus>" if redact_identifiers else str(scan.scanned_root)
+    excluded, linked = ("?" if n is None else n for n in (scan.excluded, scan.linked_dirs))
     line = (f"corpus scope: {len(scan.files)} .vrf file(s) under "
-            f"{root} ({mode}); {scan.excluded} more in "
+            f"{root} ({mode}); {excluded} more in "
             f"subdirectories excluded")
     if hint and not scan.recursive:
         line += " (pass --recursive to include)"
-    return f"{line}; {scan.linked_dirs} linked directories not followed"
+    return f"{line}; {linked} linked directories not followed"

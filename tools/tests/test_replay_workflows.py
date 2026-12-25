@@ -12,7 +12,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, denied_lstat, run_cli
+from support import TempDirTestCase, denied_listing, denied_lstat, run_cli
 from atomic_io import export_inputs, sha256_file
 import export_replays as batch
 import replay_timeline as timeline
@@ -188,10 +188,47 @@ class BatchTests(TempDirTestCase):
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(signal.getsignal(signum), previous)
 
+    def test_a_second_signal_kills_the_running_export_and_a_third_changes_nothing(self):
+        other = signal.SIGBREAK if os.name == "nt" else signal.SIGTERM
+        for first, second in ((signal.SIGINT, signal.SIGINT), (other, other), (other, signal.SIGINT)):
+            before = [signal.getsignal(signum) for signum in (signal.SIGINT, other)]
+            signals, killed = [first, second], []
+            child = child_process(None)
+
+            def wait(timeout=None):
+                signal.raise_signal(signals.pop(0))
+                return 1  # Only reached if the signal was ignored.
+
+            def kill(process, **_):
+                signal.raise_signal(second)
+                killed.append(process)
+
+            child.wait.side_effect = wait
+            with (self.subTest(first=first, second=second),
+                  mock.patch.object(batch.subprocess, "Popen", return_value=child),
+                  mock.patch.object(batch, "kill_tree", side_effect=kill)):
+                try:
+                    code = run_cli(batch.main, *self.args)[0]
+                except SystemExit as exc:
+                    code = exc.code
+                self.assertEqual((code, killed, signals), (128 + first, [child], []))
+                self.assertEqual([signal.getsignal(s) for s in (signal.SIGINT, other)], before)
+
+    def test_an_unreadable_subdirectory_costs_the_counts_not_the_export(self):
+        (self.corpus / "old").mkdir()
+        with (denied_listing(self.corpus / "old"),
+              mock.patch.object(batch, "run_child", side_effect=self.child)):
+            code, out, err = run_cli(batch.main, *self.args)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "exported match.vrf\n" + report(self.corpus, excluded="?", exported=1)
+                         .replace("; 0 linked", "; ? linked"))
+
     def test_scan_or_setup_failure_stops_before_export(self):
-        for operation in ("discover", "sha256_file"):
-            with (self.subTest(operation=operation), mock.patch.object(batch, "run_child") as child,
-                  mock.patch.object(batch, operation, side_effect=PermissionError("inaccessible"))):
+        for operation in ("listing", "sha256_file"):
+            failure = (denied_listing(self.corpus) if operation == "listing" else
+                       mock.patch.object(batch, operation, side_effect=PermissionError("inaccessible")))
+            with (self.subTest(operation=operation), failure,
+                  mock.patch.object(batch, "run_child") as child):
                 code, out, err = run_cli(batch.main, *self.args)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("FAILED", err)

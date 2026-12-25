@@ -11,8 +11,9 @@ import time
 
 from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs, is_file,
                        is_link, path_lexists, sha256_file, staging_directory)
-from corpus_scan import discover, scope_line
-from summary_counters import kill_tree, managed_process, spawn_options, termination_signals
+from corpus_scan import CorpusScan, discover, find_replays, scope_line
+from summary_counters import (kill_tree, managed_process, rearmed_signals, spawn_options,
+                              termination_signals)
 
 #: A cancelled export stops at its next chunk boundary; past this it is killed.
 CANCEL_GRACE_SECONDS = 60
@@ -44,7 +45,8 @@ def run_child(command, cancel):
         else:
             best_effort_stderr("Cancelling after the current chunk...")
         try:
-            _wait(child, CANCEL_GRACE_SECONDS)
+            with rearmed_signals():
+                _wait(child, CANCEL_GRACE_SECONDS)
         except OSError as exc:
             best_effort_stderr(f"Cannot wait for export: {exc}")
         except BaseException:  # the grace ran out, or a second interrupt arrived
@@ -99,10 +101,20 @@ def table_hashes(directory, checkpoints):
             if checkpoints or not p.name.startswith("checkpoint_")}
 
 
+def scan_top_level(corpus):
+    """The top-level replays. An unreadable subdirectory costs only the counts of
+    what is not exported (`None`); an unreadable top level still raises."""
+    try:
+        return discover(corpus, False)
+    except OSError:
+        return CorpusScan(files=find_replays(corpus, False), scanned_root=corpus,
+                          recursive=False, excluded=None, linked_dirs=None)
+
+
 def export_pass(args, root, exe, done, previous):
     """One pass over the folder: its scope, the counts and each file's stamp."""
     binary_hash = sha256_file(exe)
-    scan = discover(args.corpus, False)
+    scan = scan_top_level(args.corpus)
     counts = dict(exported=0, unchanged=0, failed=0)
     seen = {}
     for source in scan.files:
