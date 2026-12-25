@@ -298,6 +298,12 @@ fn archive_sizes(
 /// process-global hook belongs to the application, so the default one still
 /// prints the codec's panic message to stderr before the error is returned.
 /// Under `panic = "abort"` there is nothing to catch and the process exits.
+///
+/// A stack overflow is no panic, and `oozextract` 0.5.4 nests entropy arrays
+/// without a depth limit: a crafted 10 KB archive (1,700 levels) overflows a
+/// 2 MiB thread stack and aborts the process past this boundary. Only the codec
+/// can refuse the depth.
+///
 /// We assert unwind safety for the codec's borrow of `out` because the public
 /// readers clear it on every error, including a caught panic or framing error.
 #[cfg(feature = "oodle")]
