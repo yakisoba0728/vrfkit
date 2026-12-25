@@ -208,6 +208,14 @@ distinct group paths and 4,557 distinct field names. With `String` columns a
 row cost up to three heap allocations; interning makes it a refcount and lets
 buffered rows share one copy. The Parquet bytes do not change.
 
+A long RPC function name can appear in thousands of distinct generated
+names, including unnamed parameters such as `Function._h42`. In addition
+to its 65,536-entry limit, the pool reserves up to 4 MiB for newly composed
+text that parameter plans can retain. Another 4 MiB lets buffered rows
+share recent names. When that set fills, the pool clears it. Existing rows
+keep their complete strings. The byte limits exclude declared names, paths,
+scratch capacity and text still held by rows after eviction.
+
 ### Group-path resolution memo
 
 Code: the memo in `crates/vrfkit/src/sink/paths.rs`.

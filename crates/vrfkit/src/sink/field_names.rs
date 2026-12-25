@@ -300,17 +300,18 @@ impl GroupNames {
                 return hit.info.clone();
             }
         }
+        let (qualified, pooled) = names.intern_fmt_with_status(|out| {
+            out.push_str(function);
+            out.push('.');
+            if let Some(name) = param {
+                out.push_str(name);
+            } else {
+                out.push_str("_h");
+                push_u32(out, handle);
+            }
+        });
         let info = ParamInfo {
-            qualified: names.intern_fmt(|out| {
-                out.push_str(function);
-                out.push('.');
-                if let Some(name) = param {
-                    out.push_str(name);
-                } else {
-                    out.push_str("_h");
-                    push_u32(out, handle);
-                }
-            }),
+            qualified,
             route: ParamRoute::classify(
                 function,
                 param,
@@ -320,7 +321,7 @@ impl GroupNames {
             ),
             overlay: resolve_overlay(&TABLE, &self.path, self.hash, param, handle, checksum),
         };
-        if let Some(slot) = slot {
+        if let Some(slot) = slot.filter(|_| pooled) {
             *slot = Some(ParamPlan {
                 info: info.clone(),
                 function_len: function.len(),
@@ -962,5 +963,37 @@ mod tests {
         assert_eq!(memo.groups.len(), MAX_GROUPS);
         memo.group(&cache, &Arc::from("Last"));
         assert_eq!(memo.groups.len(), 1);
+    }
+
+    /// One function prefix can recur in thousands of distinct display names.
+    #[test]
+    fn the_pool_and_parameter_plans_bound_generated_text_together() {
+        let mut memo = FieldNameMemo::default();
+        let mut interner = NameInterner::default();
+        let entry = memo.group(&NetGuidCache::new(), &Arc::from("/Script/Game.Thing"));
+        let function = "f".repeat(128 * 1024);
+        let mut name = |handle| {
+            let plan = entry.param(&mut interner, handle, &function, None, None, false);
+            assert_eq!(&*plan.qualified, format!("{function}._h{handle}"));
+            Arc::clone(&plan.qualified)
+        };
+
+        let first = name(0);
+        // Each handle has distinct text. Count it once if the pool or a
+        // parameter plan still holds a strong reference after the walk.
+        let names: Vec<_> = (1..80)
+            .chain([u32::MAX - 1])
+            .map(|handle| Arc::downgrade(&name(handle)))
+            .collect();
+        let retained = first.len()
+            + names
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|text| text.len())
+                .sum::<usize>();
+        assert!(retained <= 8 * 1024 * 1024, "retained {retained} bytes");
+        assert!(Arc::ptr_eq(&first, &name(0)));
+        // Rows with a repeated new spelling can still share it past the cap.
+        assert!(Arc::ptr_eq(&name(80), &name(80)));
     }
 }
