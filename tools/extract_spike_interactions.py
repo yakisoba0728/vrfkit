@@ -60,6 +60,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_json_cli
+from domain_report import closed_counts
 from export_scan import read_round_starts
 from player_identity import load_player_bodies
 from wire_bits import (Bits, InputError, iter_selected, read_selected, string_codes,
@@ -421,14 +422,11 @@ def build(export: Path) -> dict:
     for i, record in enumerate(defuses):
         record["defuse_index"] = i
 
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:  # a counter the summary would never print
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
             "plant_attempts": plants, "defuse_attempts": defuses,
             "players": _players(subjects, plants, defuses), "rounds": _rounds(plants, defuses),
             "summary": _summary(plants, defuses),
-            "counts": {key: counts[key] for key in COUNT_KEYS}}
+            "counts": closed_counts(counts, COUNT_KEYS)}
 
 
 def _order(record):

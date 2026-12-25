@@ -3,12 +3,13 @@ import io
 import json
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
 import domain_report
-from domain_report import Report, source_files
+from domain_report import Report, closed_counts, source_files
 
 TOOLS = Path(domain_report.__file__).parent
 
@@ -58,6 +59,12 @@ class SourceFileTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_a_counter_no_summary_would_print_is_an_error(self):
+        self.assertEqual(list(closed_counts(Counter(b=2, a=1), ("a", "b", "idle")).items()),
+                         [("a", 1), ("b", 2), ("idle", 0)])
+        with self.assertRaisesRegex(ValueError, "stray"):
+            closed_counts(Counter(a=1, stray=0), ("a",))
+
     def test_a_rejected_row_is_counted_twice_and_still_written(self):
         out = io.StringIO()
         report = Report({"rows": out}, ("rows", "rejected", "idle"))

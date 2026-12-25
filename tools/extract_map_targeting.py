@@ -44,7 +44,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
-from domain_report import source_files
+from domain_report import closed_counts, source_files
 from export_scan import read_round_starts
 from extract_recovered_rpcs import observation, schema_for
 from player_identity import _spawned_pending, load_player_bodies, player_bodies
@@ -286,16 +286,13 @@ def _place(record: dict, actors: dict, histories: dict, bodies: dict, rounds: tu
 
 def _document(manifest: dict, subjects: list, cursor: list, clicks: list, rpcs: list,
               counts: Counter) -> dict:
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:  # a counter the summary would never print
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     summary = {"cursor_samples": len(cursor), "click_events": len(clicks),
                "click_locations": sum(len(c["locations"]) for c in clicks),
                "clicks_by_kind": dict(sorted(Counter(c["kind"] for c in clicks).items())),
                "clicks_by_ability": dict(sorted(Counter(c["ability"] or "null" for c in clicks).items()))}
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
             "players": _players(subjects, cursor, clicks, rpcs), "cursor_samples": cursor,
-            "clicks": clicks, "summary": summary, "counts": {key: counts[key] for key in COUNT_KEYS}}
+            "clicks": clicks, "summary": summary, "counts": closed_counts(counts, COUNT_KEYS)}
 
 
 def _build(export: Path, *, recover_unresolved=False, include_ordinals=False,

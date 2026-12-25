@@ -43,6 +43,13 @@ def source_files(script):
     return tuple(sorted(found))
 
 
+def closed_counts(counts, names):
+    """`counts` in the order of `names`, or ValueError for a counter the summary would never print."""
+    if stray := sorted(set(counts) - set(names)):
+        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
+    return {name: counts[name] for name in names}
+
+
 class Report:
     """The open streams of one report, its zero-inclusive counts and its rejections."""
 

@@ -33,6 +33,7 @@ from pathlib import Path
 import pyarrow.compute as pc
 
 from atomic_io import is_file, load_manifest, path_exists, run_json_cli, strict_json_loads
+from domain_report import closed_counts
 from wire_bits import InputError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
@@ -382,15 +383,12 @@ def build(export: Path) -> dict:
     counts["distinct decoded types"] = len(tally.types)
     counts["distinct unmatched ids"] = len(tally.unmatched_ids)
 
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     return {
         "schema_version": SCHEMA_VERSION,
         "build": build_name,
         "identities": _identity_rows(tally.identities),
         "summary": _summary(tally),
-        "counts": {key: counts[key] for key in COUNT_KEYS},
+        "counts": closed_counts(counts, COUNT_KEYS),
     }
 
 

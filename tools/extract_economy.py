@@ -70,6 +70,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, path_exists, run_json_cli
+from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import declaration_groups, is_u32, read_round_starts
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
@@ -482,7 +483,7 @@ def build(export: Path) -> dict:
                "start_members_reported": bool(counts["RoundInfos start members non-zero"])}
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
             "round_snapshots": snapshots, "purchases": purchases, "summary": summary,
-            "counts": {key: counts[key] for key in COUNT_KEYS}}
+            "counts": closed_counts(counts, COUNT_KEYS)}
 
 
 def window_of_round(starts, numbers, number):

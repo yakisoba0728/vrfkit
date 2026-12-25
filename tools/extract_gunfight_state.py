@@ -46,6 +46,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_json_cli
+from domain_report import closed_counts
 from equippable_table import EQUIPPABLE_BY_PATH
 from export_scan import read_round_starts
 from player_identity import load_player_bodies
@@ -333,12 +334,9 @@ def build(export: Path) -> dict:
         for record in items:
             _place(record, actors, holder, rounds, counts)
     players = _players(subjects, records, scan.resets, holder, counts)
-    stray = sorted(set(counts) - set(COUNT_KEYS))
-    if stray:  # a counter the summary would never print
-        raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
     return {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"),
             "players": players, "ammo": scan.ammo, "zoom": scan.zoom, "state_transitions": scan.state,
-            "summary": _summary(len(subjects), *records), "counts": {key: counts[key] for key in COUNT_KEYS}}
+            "summary": _summary(len(subjects), *records), "counts": closed_counts(counts, COUNT_KEYS)}
 
 
 def _add_member(open_records, out, member, value, row, ordinal, counts, shared_counter, fields):
