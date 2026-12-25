@@ -62,6 +62,11 @@ pub(crate) struct CheckpointStats {
     pub sink: ExportStats,
     /// Replication/framing counters from every finalized checkpoint reader.
     pub net: NetStats,
+    /// The three schema-loss counts of [`vrf_schema::NetGuidCache`], summed
+    /// over each chunk's own cache; the main pass's cache sees none of them.
+    pub dropped_field_exports: u64,
+    pub replaced_export_groups: u64,
+    pub renamed_field_exports: u64,
 }
 
 impl CheckpointStats {
@@ -205,6 +210,9 @@ fn process_chunk<W: Write + Send>(
     stats.actor_rows_written += decoded.rows.actors;
     stats.movement_rows_dropped += decoded.rows.movement;
     stats.absorb_chunk_net(&mut pass.reader.into_stats(), decoded.rows.actors);
+    stats.dropped_field_exports += pass.cache.dropped_field_exports();
+    stats.replaced_export_groups += pass.cache.replaced_export_groups();
+    stats.renamed_field_exports += pass.cache.renamed_field_exports();
     // The snapshot's group declarations are no longer needed; release their
     // lookup tables before building and writing the final GUID rows.
     pass.cache.release_group_lookup_tables();

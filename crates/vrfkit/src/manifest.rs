@@ -289,6 +289,12 @@ fn write_checkpoints(out: &mut Object<'_>, cp: &CheckpointStats) {
     .add("checkpoint_partial_bits", cp.partial_bits)
     .add("checkpoint_actor_rows_dropped", cp.actor_rows_dropped)
     .add("checkpoint_movement_rows_dropped", cp.movement_rows_dropped)
+    .add("checkpoint_dropped_field_exports", cp.dropped_field_exports)
+    .add(
+        "checkpoint_replaced_export_groups",
+        cp.replaced_export_groups,
+    )
+    .add("checkpoint_renamed_field_exports", cp.renamed_field_exports)
     .object("net", |net| write_net(net, &cp.net))
     .object("sink", |sink| write_sink(sink, &cp.sink));
 }
@@ -491,6 +497,9 @@ mod tests {
             partial_bits: next("checkpoint_partial_bits"),
             actor_rows_dropped: next("checkpoint_actor_rows_dropped"),
             movement_rows_dropped: next("checkpoint_movement_rows_dropped"),
+            dropped_field_exports: next("checkpoint_dropped_field_exports"),
+            replaced_export_groups: next("checkpoint_replaced_export_groups"),
+            renamed_field_exports: next("checkpoint_renamed_field_exports"),
             sink: ExportStats::default(),
             net: NetStats::default(),
         };
