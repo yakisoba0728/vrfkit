@@ -686,14 +686,21 @@ def load_specifications(path: Path) -> list[dict]:
     """A specification list, or `scoped_type_evidence.json` (`{"entries":
     [...]}`), whose RPC parameter group `Class:Function` is exported as group
     `Class_ClassNetCache`, field `Function.field`."""
+    return _load_with_digest(path)[0]
+
+
+def _load_with_digest(path: Path) -> tuple[list[dict], str]:
+    """Parse and fingerprint the same snapshot, including its original line endings."""
     try:
-        document = strict_json_loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        document = strict_json_loads(raw.decode("utf-8"))
     except OSError as exc:
         raise InputError(f"cannot read evidence specification {path}: {exc.strerror or exc}") from exc
     except ValueError as exc:  # JSONDecodeError, or bytes that are not UTF-8
         raise InputError(f"evidence specification {path} is not valid JSON: {exc}") from exc
+    digest = hashlib.sha256(raw).hexdigest()
     if not isinstance(document, dict):
-        return document
+        return document, digest
     entries = document.get("entries")
     if not isinstance(entries, list):
         raise InputError(f'evidence specification {path} is an object without an "entries" list')
@@ -708,7 +715,7 @@ def load_specifications(path: Path) -> list[dict]:
                                    "checksum": entry["checksum"], "type": entry["type"]})
         except (KeyError, TypeError) as exc:
             raise InputError(f"invalid scoped evidence entry in {path}: {entry!r}") from exc
-    return specifications
+    return specifications, digest
 
 
 REPORT_NAME = "validate_type_evidence"
@@ -768,7 +775,7 @@ def _run(args, parser):
         # never an earlier pass.
         atomic_write_text(args.output, unfinished_report("incomplete", "validation did not finish"))
     try:
-        specifications = load_specifications(args.evidence)
+        specifications, digest = _load_with_digest(args.evidence)
         report = validate(args.export_root, specifications, args.export_ids, args.compare_typed)
     except (InputError, OSError) as exc:
         if args.output:
@@ -787,7 +794,7 @@ def _run(args, parser):
         "parquet_files": report.pop("parquet_files"),
         "export_ids": sorted(args.export_ids) if args.export_ids else None,
         "specification": str(args.evidence.resolve()),
-        "specification_sha256": hashlib.sha256(args.evidence.read_bytes()).hexdigest(),
+        "specification_sha256": digest,
     }
     rendered = json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
     if args.output:

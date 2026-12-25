@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import struct
@@ -481,6 +482,22 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual(codes, (1, 0, 1))
         self.assertEqual(output.getvalue().count('"g::absent"'), 2)
         self.assertEqual(errors.getvalue(), "no specified identity was observed\n")
+
+    def test_provenance_hashes_the_exact_specification_that_was_validated(self):
+        root, spec = self.fixture()
+        original = spec.read_bytes() + b"\r\n"
+        spec.write_bytes(original)
+
+        def change_specification(*args):
+            result = validate(*args)
+            spec.write_bytes(original.replace(b"Int32", b"Bool"))
+            return result
+
+        with mock.patch.object(validate_type_evidence, "validate", change_specification):
+            code, out, err = run_cli(main, root, spec)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["provenance"]["specification_sha256"],
+                         hashlib.sha256(original).hexdigest())
 
     def test_a_failed_run_never_leaves_an_earlier_report_at_output(self):
         root, spec = self.fixture()
