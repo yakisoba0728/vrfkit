@@ -26,7 +26,7 @@ import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import WireError, column_records, iter_selected, read_parquet, text
 
 INPUTS = sorted(set(ground.INPUTS) | set(gas.INPUTS) | {"movement.parquet"})
 COUNTERS = (
@@ -180,7 +180,8 @@ def write(export, stage):
     b = ground.extract(export, stage / "ground")
     records = read_parquet(export / "actors.parquet",
                            columns=["event", "actor_net_guid", "time_ms", "class_path"])
-    actors = patches.actors(records.to_pylist())
+    actors = patches.actors(column_records(records))
+    del records
     guids, _ = registries(export, False)
     links = Links(actors, main_declarations(manifest), guids[None])
     changes = list(effects(stage / "effects", actors))

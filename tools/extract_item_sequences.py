@@ -23,7 +23,7 @@ from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
 EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
@@ -77,7 +77,8 @@ def write(export, stage):
     with closing(_writes(export, build, collect=(pending,))) as rows:
         gear = Equipment(build, declared, actors, registry, rows)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = Evidence(gear, events.to_pylist())
+    evidence = Evidence(gear, list(column_records(events)))
+    del events
     selected, errors = Counter(), Counter()
     records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"

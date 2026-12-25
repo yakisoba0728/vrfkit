@@ -21,7 +21,7 @@ from extract_patch_effects import effects
 from inventory_slots import BUILDS
 from movement_evidence import Actors, Movement
 from replication_schema import main_declarations
-from wire_bits import WireError, load_net_guids, read_parquet
+from wire_bits import WireError, column_records, load_net_guids, read_parquet
 
 INPUTS = (*gas.INPUTS, "movement.parquet")
 SOURCES = (
@@ -113,7 +113,7 @@ def write(export, stage):
         raise WireError("unvalidated_build")
     declared = main_declarations(manifest)
     registry = load_net_guids(export, "path", "outer_net_guid")
-    actors = Actors(read_parquet(export / "actors.parquet", columns=ACTORS).to_pylist())
+    actors = Actors(column_records(read_parquet(export / "actors.parquet", columns=ACTORS)))
     targets = {None: {n for n, (path, _) in registry.items() if path == steps.FOOT}}
     reports = {k: [] for k in CALLS}
     for population, ids in (("fields", targets), ("checkpoint_fields", stream.checkpoints(export))):

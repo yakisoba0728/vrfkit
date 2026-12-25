@@ -33,7 +33,7 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
 from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, check_typed_column,
-                       exact_ref, iter_selected, load_net_guids, property_names, read_parquet,
+                       column_rows, exact_ref, iter_selected, load_net_guids, property_names, read_parquet,
                        same_number, text_mask, valid_window, vector_double)
 
 SCHEMA_VERSION = 1
@@ -221,10 +221,10 @@ def _resolver(export: Path):
     classes = {}
     path = export / "actors.parquet"
     if path_exists(path):
-        table = read_parquet(path, columns=["actor_net_guid", "class_path"])
+        columns = ["actor_net_guid", "class_path"]
+        table = read_parquet(path, columns=columns)
         seen = defaultdict(set)
-        for guid, class_path in zip(table.column("actor_net_guid").to_pylist(),
-                                    table.column("class_path").to_pylist()):
+        for guid, class_path in column_rows(table.select(columns)):
             if class_path:
                 seen[guid].add(class_path)
         classes = {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}

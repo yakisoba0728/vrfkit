@@ -20,8 +20,8 @@ from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
-from wire_bits import (PendingTuples, WireError, iter_selected, raw_hex, read_parquet, text_mask,
-                       valid_window)
+from wire_bits import (PendingTuples, WireError, column_records, iter_selected, raw_hex,
+                       read_parquet, text_mask, valid_window)
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -68,7 +68,7 @@ def _declared(manifest):
 def _classes(export):
     classes = {}
     actors = read_parquet(export / "actors.parquet", columns=["event", "actor_net_guid", "class_path"])
-    for row in actors.to_pylist():
+    for row in column_records(actors):
         if row["event"] == "open":
             guid, path = row["actor_net_guid"], row["class_path"]
             if classes.setdefault(guid, path) != path:

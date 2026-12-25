@@ -18,7 +18,7 @@ import continuous_effects as wire
 from continuous_tracks import Commands
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, read_parquet, text
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, raw_hex, read_parquet, text
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
 COLUMNS = [*wire.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
@@ -107,7 +107,7 @@ def write(export, stage):
             write_line(reloads, reload)
     events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0", "word1"])
     with (stage / "beam.ndjson").open("w", encoding="utf-8", newline="\n") as beam:
-        for update in evidence.beam(events.to_pylist(), counts):
+        for update in evidence.beam(column_records(events), counts):
             write_line(beam, update)
     return {"schema_version": 1, "replay_build": decoder.build, "counts": counts, "rejection_reasons": reasons,
             "output_sha256": {name: sha(stage / name) for name in OUTPUTS},

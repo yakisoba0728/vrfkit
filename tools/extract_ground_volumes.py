@@ -37,7 +37,7 @@ import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
 from export_scan import declaration_groups, declaration_members
-from wire_bits import (Bits, InputError, WireError, checkpoint_groups, fastarray_header,
+from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
                        iter_selected, load_net_guids, raw_hex, read_parquet, text_mask)
 
 SCHEMA_VERSION = 2
@@ -369,7 +369,7 @@ def owner_classes(export_dir: Path) -> dict:
     """actor GUID -> set of class paths on its `open` events."""
     owners = {}
     table = read_parquet(export_dir / "actors.parquet", columns=["actor_net_guid", "event", "class_path"])
-    for row in table.to_pylist():
+    for row in column_records(table):
         if row["event"] == "open" and row["class_path"]:
             owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"])
     return owners

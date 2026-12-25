@@ -25,7 +25,7 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, rows_at, text_mask
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet, rows_at, text_mask
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -110,8 +110,9 @@ def check(export):
     declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM))
     scope, history, counts = main_history(export, build, players, declared)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = connection_events.summarize(events.to_pylist(), tuple(players), history.first_full_ms,
+    evidence = connection_events.summarize(list(column_records(events)), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
+    del events
     saved = counters(True)
     seen = set()
     actors = _actors(export, True)

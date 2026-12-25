@@ -14,7 +14,7 @@ import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import run_json_cli, sha256_file as file_sha
-from wire_bits import InputError, exact_ref, iter_selected, raw_hex, read_parquet, text, text_mask
+from wire_bits import InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet, text, text_mask
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
@@ -241,12 +241,13 @@ def extract(export):
     manifest_hash = file_sha(export/'manifest.json')
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
-    actor_rows = read_parquet(export/'actors.parquet',use_threads=False).to_pylist()
-    identity = ActorIdentityIndex(actor_rows,player_state_rows(export/'fields.parquet'))
+    actor_rows = list(column_records(read_parquet(export / 'actors.parquet', use_threads=False)))
+    identity = ActorIdentityIndex(actor_rows, player_state_rows(export / 'fields.parquet'))
+    del actor_rows
     deaths = []
     identity_counts = Counter({side+':'+status: 0 for side in ('killer', 'victim')
                                for status in IDENTITY_STATUSES})
-    event_rows = read_parquet(export/'events.parquet',use_threads=False).to_pylist()
+    event_rows = list(column_records(read_parquet(export / 'events.parquet', use_threads=False)))
     rounds = []
     for ordinal, row in enumerate(event_rows):
         if row['group'] == 'roundStarted':
@@ -274,6 +275,7 @@ def extract(export):
                       victim_identity=victim,identity_relation=relation,
                       round_identity=resolve_round(rounds,row['time1']))
         deaths.append(record)
+    del event_rows
     complete_indices = [i for i,x in enumerate(observations['observations'])
                         if x['source_table']=='fields' and x['members_complete']]
     complete = [observations['observations'][i] for i in complete_indices]
