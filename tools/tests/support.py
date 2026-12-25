@@ -58,33 +58,28 @@ def denied_stat(target):
         yield
 
 
+def _refusing(target, lookup):
+    """`lookup`, raising PermissionError when asked about `target`."""
+    def check(path=".", *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == target:
+            raise PermissionError(errno.EACCES, "Permission denied", str(target))
+        return lookup(path, *args, **kwargs)
+    return check
+
+
 @contextlib.contextmanager
 def denied_lstat(target):
     """Refuse the entry check used by lexists, including a dangling link."""
-    def deny(lookup):
-        def check(path, *args, **kwargs):
-            if isinstance(path, (str, os.PathLike)) and Path(path) == target:
-                raise PermissionError(errno.EACCES, "Permission denied", str(target))
-            return lookup(path, *args, **kwargs)
-        return check
-
-    with (mock.patch.object(os, "lstat", deny(os.lstat)),
-          mock.patch.object(Path, "lstat", deny(Path.lstat))):
+    with (mock.patch.object(os, "lstat", _refusing(target, os.lstat)),
+          mock.patch.object(Path, "lstat", _refusing(target, Path.lstat))):
         yield
 
 
 @contextlib.contextmanager
 def denied_listing(target):
     """Allow direct access to known children but refuse to list this directory."""
-    def deny(listing):
-        def check(path="."):
-            if isinstance(path, (str, os.PathLike)) and Path(path) == target:
-                raise PermissionError(errno.EACCES, "Permission denied", str(target))
-            return listing(path)
-        return check
-
-    with (mock.patch.object(os, "scandir", deny(os.scandir)),
-          mock.patch.object(os, "listdir", deny(os.listdir))):
+    with (mock.patch.object(os, "scandir", _refusing(target, os.scandir)),
+          mock.patch.object(os, "listdir", _refusing(target, os.listdir))):
         yield
 
 

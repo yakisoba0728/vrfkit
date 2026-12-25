@@ -14,6 +14,7 @@ import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 
 PARQUET_FILES = ("fields", "movement", "actors", "net_guids", "events", "partials")
@@ -182,11 +183,18 @@ def require_regular_output(path: Path) -> Path:
 
 
 def refuse_input_path(out: Path, protected) -> None:
-    """Refuse an output that resolves to a protected path. A hard link to an
-    input needs no check: the atomic writers replace the name, not the file."""
+    """Refuse an output that resolves to a protected path, which catches a
+    symlink to an input (the atomic writers write through one). A hard link
+    needs no check: they replace the name, not the shared file. A path that
+    differs only by case is refused when it is the same file."""
     target = _resolve(out)
+    spelled = str(target).casefold()
     if ((target.suffix.lower() == ".py" and target.parent == _resolve(Path(__file__)).parent
-         and is_file(target)) or any(target == _resolve(path) for path in protected)):
+         and is_file(target)) or any(
+             # A case-insensitive file system resolves one file under either spelling.
+             target == path or (str(path).casefold() == spelled and path_exists(target)
+                                and path_exists(path) and os.path.samefile(target, path))
+             for path in map(_resolve, protected))):
         raise ValueError(f"output aliases an input or implementation file: {out}")
 
 
@@ -341,6 +349,13 @@ def _batch_step(step, size):
     return step
 
 
+def _indentation(indent) -> tuple[str, str]:
+    """The newline and the one-level indent `json.dumps` uses for `indent`."""
+    if indent is None:
+        return "", ""
+    return "\n", " " * indent if isinstance(indent, int) else indent
+
+
 class _Spool:
     """An append-only top-level array whose counts may precede it in the JSON.
 
@@ -352,12 +367,10 @@ class _Spool:
     def __init__(self, stream, options):
         self.stream = stream
         self.options = options
-        indent = options["indent"]
-        self.unit = "" if indent is None else (" " * indent if isinstance(indent, int) else indent)
-        self.newline = "" if indent is None else "\n"
+        self.newline, self.unit = _indentation(options["indent"])
         self.close = self.newline + "]"
         separators = options.get("separators")
-        self.separator = separators[0] if separators else (", " if indent is None else ",")
+        self.separator = separators[0] if separators else (", " if options["indent"] is None else ",")
         self.batch = []
         self.size = 0
         self.step = 16
@@ -433,6 +446,22 @@ def _heavy(value) -> bool:
     return all(type(key) is str for key in value)
 
 
+class _Layout(NamedTuple):
+    """What the pieces of one document share."""
+
+    options: dict  # the json.dumps keywords for any subtree
+    newline: str
+    unit: str
+
+    def reindent(self, text, depth):
+        return text.replace("\n", "\n" + self.unit * depth) if self.newline and depth else text
+
+    def batch_body(self, text, depth):
+        # Strip "[" + newline + unit and newline + "]", then indent the rows.
+        return self.reindent(text[1 + len(self.newline) + len(self.unit):len(text) - len(self.newline) - 1],
+                             depth)
+
+
 def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii: bool = True,
                 allow_nan: bool = True, separators=None, **dumps):
     """Strings whose concatenation is `json.dumps(document, ...)`, none larger
@@ -444,75 +473,82 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
     `json.dumps` (`json.dump` takes the pure-Python path) and never one string.
     A dict is split only when every key is a str; any other value is one call.
     """
-    item_sep, key_sep = separators or ((",", ": ") if indent is not None else (", ", ": "))
+    separators = separators or ((",", ": ") if indent is not None else (", ", ": "))
     options = dict(dumps, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii,
-                   allow_nan=allow_nan, separators=(item_sep, key_sep))
-    unit = "" if indent is None else (" " * indent if isinstance(indent, int) else indent)
-    newline = "" if indent is None else "\n"
+                   allow_nan=allow_nan, separators=separators)
+    yield from _pieces(document, 0, _Layout(options, *_indentation(indent)))
 
-    def reindent(text, depth):
-        return text.replace("\n", "\n" + unit * depth) if newline and depth else text
 
-    def batch_body(text, depth):
-        # Strip "[" + newline + unit and newline + "]", then indent the rows.
-        return reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1], depth)
+def _pieces(value, depth, layout):
+    if isinstance(value, dict) and _heavy(value):
+        yield from _dict_pieces(value, depth, layout)
+    elif isinstance(value, _Spool):
+        for chunk in value.pieces():
+            yield layout.reindent(chunk, depth)
+    elif isinstance(value, JsonRows):
+        yield from _rows_pieces(value, depth, layout)
+    elif isinstance(value, list) and _heavy(value):
+        yield from _list_pieces(value, depth, layout)
+    else:
+        yield layout.reindent(json.dumps(value, **layout.options), depth)
 
-    def pieces(value, depth):
-        inner = newline + unit * (depth + 1)
-        close = newline + unit * depth
-        if isinstance(value, dict) and _heavy(value):
-            yield "{" + inner
-            first = True
-            for key, child in sorted(value.items()) if sort_keys else value.items():
-                yield ("" if first else item_sep + inner) + json.dumps(
-                    key, ensure_ascii=ensure_ascii) + key_sep
-                first = False
-                yield from pieces(child, depth + 1)
-            yield close + "}"
-        elif isinstance(value, _Spool):
-            for chunk in value.pieces():
-                yield reindent(chunk, depth)
-        elif isinstance(value, JsonRows):
-            count = 0
-            for batch in value.batches():
-                if batch:
-                    yield (item_sep if count else "[") + inner
-                    yield batch_body(json.dumps(batch, **options), depth)
-                    count += len(batch)
-            if count != len(value):
-                raise ValueError("unexpected JSON row count")
-            yield close + "]" if count else "[]"
-        elif isinstance(value, list) and _heavy(value):
-            yield "[" + inner
-            first, batch, step = True, [], 64
 
-            def flush():
-                nonlocal first, batch, step
-                text = json.dumps(batch, **options)
-                batch = []
-                step = _batch_step(step, len(text))
-                lead = "" if first else item_sep + inner
-                first = False
-                return lead + batch_body(text, depth)
+def _dict_pieces(value, depth, layout):
+    item_sep, key_sep = layout.options["separators"]
+    inner = layout.newline + layout.unit * (depth + 1)
+    yield "{" + inner
+    first = True
+    for key, child in sorted(value.items()) if layout.options["sort_keys"] else value.items():
+        yield ("" if first else item_sep + inner) + json.dumps(
+            key, ensure_ascii=layout.options["ensure_ascii"]) + key_sep
+        first = False
+        yield from _pieces(child, depth + 1, layout)
+    yield layout.newline + layout.unit * depth + "}"
 
-            for child in value:
-                if _heavy(child):
-                    if batch:
-                        yield flush()
-                    yield "" if first else item_sep + inner
-                    first = False
-                    yield from pieces(child, depth + 1)
-                    continue
-                batch.append(child)
-                if len(batch) >= step:
-                    yield flush()
+
+def _rows_pieces(value, depth, layout):
+    item_sep = layout.options["separators"][0]
+    inner = layout.newline + layout.unit * (depth + 1)
+    count = 0
+    for batch in value.batches():
+        if batch:
+            yield (item_sep if count else "[") + inner
+            yield layout.batch_body(json.dumps(batch, **layout.options), depth)
+            count += len(batch)
+    if count != len(value):
+        raise ValueError("unexpected JSON row count")
+    yield layout.newline + layout.unit * depth + "]" if count else "[]"
+
+
+def _list_pieces(value, depth, layout):
+    item_sep = layout.options["separators"][0]
+    inner = layout.newline + layout.unit * (depth + 1)
+    yield "[" + inner
+    first, batch, step = True, [], 64
+
+    def flush():
+        nonlocal first, batch, step
+        text = json.dumps(batch, **layout.options)
+        batch = []
+        step = _batch_step(step, len(text))
+        lead = "" if first else item_sep + inner
+        first = False
+        return lead + layout.batch_body(text, depth)
+
+    for child in value:
+        if _heavy(child):
             if batch:
                 yield flush()
-            yield close + "]"
-        else:
-            yield reindent(json.dumps(value, **options), depth)
-
-    yield from pieces(document, 0)
+            yield "" if first else item_sep + inner
+            first = False
+            yield from _pieces(child, depth + 1, layout)
+            continue
+        batch.append(child)
+        if len(batch) >= step:
+            yield flush()
+    if batch:
+        yield flush()
+    yield layout.newline + layout.unit * depth + "]"
 
 
 def atomic_write_json(path: Path, document, *, indent=2, sort_keys: bool = False,
@@ -624,7 +660,10 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
         raise ValueError("output directory already exists")
     before = {name: sha256_file(export_dir / name) for name in inputs}
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    with staging_directory(out_dir.parent, prefix=prefix) as stage:
+    with staging_directory(out_dir.parent, prefix=prefix) as private:
+        # The staging directory is 0700; the published child gets the umask's mode.
+        stage = private / "stage"
+        stage.mkdir()
         receipt = write(stage)
         after = {name: sha256_file(export_dir / name) for name in before}
         if before != after:
@@ -642,16 +681,23 @@ def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str
 
 def atomic_write_file(path: Path, write) -> None:
     """Replace a file atomically with what `write(handle)` writes to a binary
-    handle -- `atomic_write_text` for writers such as pq.write_table."""
+    handle -- `atomic_write_text` for writers such as pq.write_table.
+
+    An existing file keeps its permission bits; a new one gets the umask's.
+    A symlink is written through (the link stays), if it stays in the directory."""
     _check_parent_creation(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     parent = _resolve(path.parent)
     target = require_descendant(path, parent)
-    # The destination may already occupy a full filename component.
-    fd, temporary_name = tempfile.mkstemp(prefix=".vrfkit-", suffix=".tmp", dir=parent)
-    temporary = Path(temporary_name)
+    # A short name, since the destination's may be at the limit. Not mkstemp, which is 0600.
+    temporary = parent / f".vrfkit-{os.urandom(8).hex()}.tmp"
+    handle = temporary.open("xb")
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with handle:
+            if os.name == "posix":
+                with suppress(FileNotFoundError):
+                    # Before the first byte, so the copy is never more readable than the original.
+                    os.fchmod(handle.fileno(), target.stat().st_mode & 0o777)
             write(handle)
             handle.flush()
             os.fsync(handle.fileno())
@@ -677,6 +723,31 @@ def _backup_output(out: Path, backup: Path) -> None:
             shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
+
+
+def _roll_back(out, backup, staged, other_stage, had_output, label) -> bool:
+    """Undo a first rename whose partner failed. False keeps the backup."""
+    try:
+        restore = not path_exists(staged) and path_exists(other_stage)
+    except OSError as exc:
+        # An uncertain rename outcome must not discard a recovery copy.
+        recovery = f" Check {backup} for the previous file." if had_output else ""
+        best_effort_stderr(f"FAILED: cannot verify {label} publication: {exc}.{recovery}")
+        return False
+    if not restore:
+        return True
+    # Only the first rename completed. Keep its backup outside the staging
+    # directory if the restore also fails.
+    try:
+        if had_output:
+            os.replace(backup, out)
+        else:
+            out.unlink()
+    except OSError as exc:
+        action = (f"restore the previous {label} file from {backup}"
+                  if had_output else f"remove the new {label} file at {out}")
+        best_effort_stderr(f"FAILED: {action}: {exc}")
+    return False
 
 
 @contextmanager
@@ -711,26 +782,9 @@ def staged_pair(out: Path, other: Path, *, label="output"):
             os.replace(staged, out)
             os.replace(other_stage, other)
         except BaseException:
-            try:
-                restore = not path_exists(staged) and path_exists(other_stage)
-            except OSError as exc:
-                # An uncertain rename outcome must not discard a recovery copy.
-                discard = restore = False
-                recovery = f" Check {backup} for the previous file." if had_output else ""
-                best_effort_stderr(f"FAILED: cannot verify {label} publication: {exc}.{recovery}")
-            if restore:
-                # Only the first rename completed. Keep its backup outside
-                # the staging directory if the restore also fails.
-                discard = False
-                try:
-                    if had_output:
-                        os.replace(backup, out)
-                    else:
-                        out.unlink()
-                except OSError as exc:
-                    action = (f"restore the previous {label} file from {backup}"
-                              if had_output else f"remove the new {label} file at {out}")
-                    best_effort_stderr(f"FAILED: {action}: {exc}")
+            # Stays False if the rollback itself is interrupted.
+            discard, keep = False, discard
+            discard = _roll_back(out, backup, staged, other_stage, had_output, label) and keep
             raise
         finally:
             if discard:
