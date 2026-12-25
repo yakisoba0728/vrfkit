@@ -11,7 +11,7 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import BUILDS, reference
-from wire_bits import InputError, WireError, check_effect_pairs, parse_array, valid_window
+from wire_bits import InputError, WireError, check_effect_pairs, parse_array, require_vector_double, valid_window
 
 BASE = "/Script/ShooterGame.LocationalEffectManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -63,12 +63,8 @@ def _check_text(row, prefix, exact, fmt):
 
 
 def _position(row):
-    raw = row["raw_bits"]
-    if not valid_window(raw, row["bit_count"], 192):
-        raise WireError("effect_position_width")
-    point = struct.unpack("<ddd", raw)
-    if not all(map(math.isfinite, point)):
-        raise WireError("effect_position")
+    point = require_vector_double(row["raw_bits"], row["bit_count"],
+                                  "effect_position_width", "effect_position")
     _check_text(row, "", point, "<ddd")
     return point
 

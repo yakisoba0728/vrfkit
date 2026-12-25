@@ -5,15 +5,12 @@ substitute a cell's bIsActive for the independently declared component bit.
 """
 from __future__ import annotations
 
-import math
-import struct
-
 from effect_links import witness
 from inventory_slots import BUILDS, reference
 from patch_effects import (
     CLASSES, COMPONENT_ACTIVE, FINAL_COUNT, VOLUME, prefix_component, prefix_value,
 )
-from wire_bits import InputError, WireError, check_typed_column, parse_array, valid_window
+from wire_bits import InputError, WireError, check_typed_column, parse_array, require_vector_double, valid_window
 
 # Owner classes are checked by full path first. Entries below are the build
 # suffixes with prefix writes for that class, including components without cells.
@@ -128,11 +125,7 @@ def decode(build, patch, row, ordinal, declared, guids):
             raise WireError("component_child_declaration")
         value = _child(raw, width, owner, obj, guids)
     else:
-        if not valid_window(raw, width, 192):
-            raise WireError("component_vector_width")
-        value = list(struct.unpack("<ddd", raw))
-        if not all(math.isfinite(x) for x in value):
-            raise WireError("component_vector_nonfinite")
+        value = list(require_vector_double(raw, width, "component_vector_width", "component_vector_nonfinite"))
     check_typed_column(row, typed, "component_overlay", expected=value)
     record = witness(row, ordinal, value)
     record["declaration"] = identity

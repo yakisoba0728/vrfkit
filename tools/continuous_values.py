@@ -6,7 +6,8 @@ import struct
 
 from atomic_io import strict_json_loads
 from inventory_slots import reference
-from wire_bits import ExactBits, WireError, check_effect_pairs, same_number, valid_window, vector_text_matches
+from wire_bits import (ExactBits, WireError, check_effect_pairs, require_vector_double, same_number,
+                       valid_window, vector_text_matches)
 
 SERVER = "DedicatedServerWorldSourceID"
 PAIR = {"FloatValues": 3, "VectorValues": 7, "ObjectValues": 11}
@@ -82,12 +83,7 @@ def small(row, width, typed):
 
 
 def vector(raw, width):
-    if not valid_window(raw, width, 192):
-        raise WireError("effect_vector_width")
-    xyz = struct.unpack("<ddd", raw)
-    if not all(map(math.isfinite, xyz)):
-        raise WireError("effect_vector_value")
-    return xyz
+    return require_vector_double(raw, width, "effect_vector_width", "effect_vector_value")
 
 
 def transform(row):

@@ -153,9 +153,8 @@ def vector_double(text, raw, bit_count):
     signs of zero cannot pass as identical. A missing source can be omitted,
     but conflicting evidence cannot establish a coordinate.
     """
-    typed = vector_text(text)
-    decoded = (struct.unpack("<3d", raw)
-               if bit_count == 192 and valid_window(raw, bit_count) else None)
+    typed = vector_text(text) if text is not None else None
+    decoded = struct.unpack("<3d", raw) if valid_window(raw, bit_count, 192) else None
     if ((typed and not all(map(math.isfinite, typed)))
             or (decoded and not all(map(math.isfinite, decoded)))):
         return None, "nonfinite"
@@ -167,6 +166,14 @@ def vector_double(text, raw, bit_count):
     if decoded is not None:
         return decoded, "raw"
     return None, "missing"
+
+
+def require_vector_double(raw, bit_count, width_error, value_error):
+    """Require three finite doubles from a complete window, preserving the caller's reasons."""
+    point, source = vector_double(None, raw, bit_count)
+    if point is None:
+        raise WireError(value_error if source == "nonfinite" else width_error)
+    return point
 
 
 class Bits:

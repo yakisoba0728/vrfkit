@@ -3,6 +3,7 @@
 Windows are built by wire_fixtures.py from the format, never by the module under
 test, so a reader that is wrong in the same way as its writer would still fail.
 """
+import struct
 import unittest
 import unittest.mock
 
@@ -357,6 +358,22 @@ class ParseArrayTests(unittest.TestCase):
 
 
 class LeafDecoderTests(unittest.TestCase):
+    def test_required_and_optional_vectors_preserve_zero_sign_and_failure_reasons(self):
+        raw = struct.pack("<3d", -0., 2., 3.)
+        point = wire.require_vector_double(raw, 192, "width", "value")
+        self.assertEqual(struct.pack("<3d", *point), raw)
+        self.assertEqual(wire.vector_double(None, raw, 192), (point, "raw"))
+        self.assertEqual(wire.vector_double("(0,2,3)", raw, 192), (None, "disagree"))
+        self.assertEqual(wire.vector_double("(-0,2,3)", None, None), (point, "typed"))
+        for data, width in ((raw, 191), (raw, 192.), (raw[:-1], 192), (None, 192)):
+            with self.subTest(width=width, data=data), self.assertRaisesRegex(wire.WireError, "^width$"):
+                wire.require_vector_double(data, width, "width", "value")
+        for x in (float("nan"), float("inf"), float("-inf")):
+            data = struct.pack("<3d", 1., x, 0.)
+            self.assertEqual(wire.vector_double(None, data, 192), (None, "nonfinite"))
+            with self.assertRaisesRegex(wire.WireError, "^value$"):
+                wire.require_vector_double(data, 192, "width", "value")
+
     def test_exact_ref_must_fill_its_leaf(self):
         raw = packed(300)
         self.assertEqual(wire.exact_ref(raw, len(raw) * 8), 300)

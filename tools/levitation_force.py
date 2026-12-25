@@ -16,8 +16,8 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import (VALUE_COLUMNS, WireError, check_typed_column, iter_selected,
-                       read_parquet, same_number, text_mask, valid_window, vector_text_matches)
+from wire_bits import (VALUE_COLUMNS, WireError, check_typed_column, iter_selected, read_parquet,
+                       require_vector_double, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -44,11 +44,7 @@ def _parameter(row, name):
         check_typed_column(row, "value_i64", "force_overlay")
         return guid
     if name == "SourceLocation":
-        if not valid_window(raw, width, 192):
-            raise WireError("force_vector_width")
-        value = struct.unpack("<ddd", raw)
-        if not all(math.isfinite(v) for v in value):
-            raise WireError("force_vector")
+        value = require_vector_double(raw, width, "force_vector_width", "force_vector")
         if row["value_str"] is not None and not vector_text_matches(row["value_str"], value):
             raise WireError("force_vector_text")
         check_typed_column(row, "value_str", "force_overlay")
