@@ -84,6 +84,8 @@ def footstep(rows, build, declared, actors, registry):
         raise WireError("cellular_footstep_actor")
     sig = effects.signature(SHOT, SLOTS, declared.get(effects.BASE + ":" + SHOT, {}))
     fields = effects.parameters(rows, sig, PROJECTIONS.keys())
+    for name, column in PROJECTIONS.items():
+        check_typed_column(fields[name], column, "cellular_footstep_overlay")
     container = effects.container(registry, fields["EffectContainer"])
     if container["container_path"] != FOOT or container["container_package"] != PACKAGE:
         raise WireError("cellular_footstep_container")
@@ -104,8 +106,6 @@ def footstep(rows, build, declared, actors, registry):
     clock = values.scalar(fields["StartMovementTime"], "<f", "value_f64")
     if alliance != 3 or clock < 0 or not (clock * 128).is_integer():
         raise WireError("cellular_footstep_values")
-    for name, column in PROJECTIONS.items():
-        check_typed_column(fields[name], column, "cellular_footstep_overlay")
     return {**container, "context_tag": tag, "patch_net_guid": patch, "recipient_net_guid": actor,
             "recipient_class": path, "is_character": character,
             "wait_on_actor_net_guid": 0, "transform": {"249": rotation, "Translation": translation, "Scale3D": scale},
