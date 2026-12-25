@@ -873,7 +873,7 @@ and accepts only the measured packed zero velocity.
 | `check_metrics_baseline.py` | **Semantics**: rounds, score, K/D/A |
 | `compare_combat_report.py` | Metrics-input multiset |
 | `compare_rpc_params.py` | RPC parameters and records against the C# export, with its listed expected differences |
-| `compare_with_csharp.py` | Same-input C# comparison with matching count units and unique packet/character/movement-time joins. `--out` writes the report outside the export directory (omitting it writes `comparison_report.txt` inside, which makes a later `vrfkit export --out` refuse that directory). Unknown and ambiguous matches stay explicit; exit 0 is report coverage, not value equality ([scope](REFERENCE_COMPARISON.md)) |
+| `compare_with_csharp.py` | Same-input C# comparison with matching count units and unique packet/character/movement-time joins. `--out` writes the report outside the export directory (omitting it writes `comparison_report.txt` inside, which makes a later `vrfkit export --out` refuse that directory). Unknown and ambiguous matches stay explicit, and rows with a non-finite value are counted and left out of the statistic; exit 0 is report coverage, not value equality, 1 means a comparison measured nothing and 2 bad input or an unwritable report ([scope](REFERENCE_COMPARISON.md)) |
 | `compare_movement_provenance.py` | Gates complete latest-update correspondence on actual initial-packet, actor/object/channel and wire update identities: unique groups, contiguous move counts, exact scalar and f32-bit parity; aggregates only ([MOVEMENT_COMPARISON.md](MOVEMENT_COMPARISON.md)) |
 | `movement_wire.py` | Checks the `movement_wire` Rust example against every main movement column and the final counters before publication ([movement inputs](MOVEMENT_INPUTS.md)) |
 | `extract_movement_inputs.py` | Add a [main movement companion](MOVEMENT_INPUTS.md), individual posture and mode witnesses, slide cues and flagged positions with the original replay and a trusted local `movement_wire` executable |
@@ -1120,10 +1120,9 @@ actor identities, related commands and panel state.
 #### What the bundle manifest carries
 
 The bundle forwards the export's `quality` object and
-`net_field_export_groups` list as JSON values. A missing
-`net_field_export_groups` key or unavailable quality becomes `null` in the
-bundle. When the key is present, its value must be a list, so an explicit
-`null` fails validation. A `ReplicatedMovement` string must decode to a JSON
+`net_field_export_groups` list as JSON values. A missing or `null`
+`net_field_export_groups` or unavailable quality becomes `null` in the
+bundle; any other value of the key must be a list. A `ReplicatedMovement` string must decode to a JSON
 object. Malformed declaration groups, invalid JSON, duplicate keys and
 non-finite JSON numbers stop conversion before publication.
 The `adapter` object records
@@ -1140,6 +1139,13 @@ The `losses` counters distinguish several kinds of information loss.
   (28,845 on 02d4d478). `payload_shape_conflicts` was zero on that replay.
 - `non_finite_movement_rows` counts rows containing `Infinity`, `-Infinity`
   or `NaN`. None occurred in the 1,018-export corpus.
+- `non_finite_event_values` counts the same numbers in `events.ndjson`, one by
+  one. They are written as they are, and a strict JSON parser rejects the line.
+- A shot's effect value is `null` when its bits do not exactly fill their
+  declared window, counted in `effect_half_read_pairs`. A tag sent twice keeps
+  its last value (`effect_duplicate_tags`), and attack vectors numbered past 15
+  are counted, not published (`shot_attack_vectors_unpublished`). These three
+  counters were zero on five exports from 11.06 to china-13.11.
 - `raw_blobs_unavailable` counts requested blobs that could not be built.
   A typed value can remain, or the field may be omitted. An undecoded
   `DamagedBone` is written as `null` and counted in `damaged_bone_undecoded`.
@@ -1372,7 +1378,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1258 Rust tests (Windows), 1257 Rust tests (non-Windows), and 4127 Python tests.
+1258 Rust tests (Windows), 1257 Rust tests (non-Windows), and 4180 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

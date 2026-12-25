@@ -750,7 +750,8 @@ in all 145 pairs across five workloads. These were bundle, timeline and
 JSONL for fields, movement and checkpoint net GUIDs. Per-command median
 RSS fell by 24.0% to 27.6%. Paired CPU changes ranged from -1.0% to
 +1.6%. The tools leave the allocator to the caller. Wheels and platforms
-can differ. The PyArrow 15 environment used for compatibility tests
+can differ, and so can the host: [a later measurement](#python-tooling-follow-up)
+found a CPU cost of 9% to 12%. The PyArrow 15 environment used for compatibility tests
 already selected jemalloc.
 
 Allow space for temporary files when using the streaming extractors.
@@ -836,3 +837,35 @@ recorded, so use these to rank the tools rather than to predict a run.
 The largest CPU drops were one `check_entry_survival` workload (-91.9%),
 `extract_blinds` (-48.3%), `extract_ability_resources` (-45.4%) and
 `extract_lives` (-36.6%). All 755 output pairs matched.
+
+## Python tooling follow-up
+
+Measured on the 13.01 reference replay's export (Python 3.13, one shared
+24-core Linux host). Outputs were compared by SHA-256.
+
+**The Arrow system pool is a trade, not a default.** `export_jsonl.py` on
+`fields`, two runs of each setting on each of three pinned cores:
+
+| Setting | CPU seconds | Peak RSS MiB |
+| --- | ---: | ---: |
+| mimalloc (this wheel's default) | 5.83-6.02 | 145-147 |
+| mimalloc, `MIMALLOC_PURGE_DELAY=0` | 6.87-6.99 | 120 |
+| The same with `MIMALLOC_ARENA_EAGER_COMMIT=0` | 7.07-7.22 | 101 |
+| `ARROW_DEFAULT_MEMORY_POOL=system` | 6.51-6.60 | 101 |
+
+Instructions differ by 0.6% and output bytes do not. Eight further pairs on one
+core gave the system pool +2.2% to +14.1% CPU. Unpinned runs on the same host
+had shown -7% to 0%, so compare allocators only on a pinned core.
+
+**Rejected in `export_jsonl.py`**, each with identical output:
+
+| Experiment | Result |
+| --- | --- |
+| Fold the JSON key text into the value tokens | CPU +8% to +12% |
+| 1,024-row or 512-row blocks | CPU +12% to +32% |
+| No float dictionary | CPU +30% (4% of the values are distinct) |
+| Check for non-finite values only on failure | instructions -3.1% on `movement`, +0.2% on `fields` |
+
+**Counting non-finite values in the bundle.** A text scan of each written block
+added 1.4% instructions. Encoding with `allow_nan=False` and counting only when
+that raises adds none that can be measured.

@@ -2,9 +2,10 @@
 
 ## [Unreleased]
 
-Everything merged after 0.9.0 (#101-#109): more typed fields and array routes,
-readers for the RPC windows an export preserves raw, a large set of Python
-evidence tools, and two whole-codebase correctness and performance passes.
+Changes after 0.9.0 (#101-#109 and a Python tooling follow-up): more typed
+fields and array routes, readers for the RPC windows an export preserves raw, a
+large set of Python evidence tools, and two whole-codebase correctness and
+performance passes.
 No Parquet column, `vrfkit` command or flag was added or removed. Re-export to
 pick up the new values: they add child rows and fill cells that were null.
 Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
@@ -142,6 +143,32 @@ Source-breaking for some callers; existing `ReplayReader` calls still compile. S
 - Outputs are staged, rechecked and replaced atomically; paired outputs roll back
   together. Text I/O is UTF-8 with LF, and diagnostics survive CP949 and CP1252
   consoles (#109).
+
+- Checks no longer pass without evidence. `check_decode_errors_corpus.py` gates
+  every network loss counter in the main and checkpoint passes (it read 7 of 18,
+  and none with `--checkpoints`), and `benchmark_resources.py` gates the same
+  lines. `check_unique_ids.py` fails on a listed player without a verified id,
+  `check_paprika_movement.py` on an unexplained anchor and `validate_corpus.py`
+  on a replay with 0 content blocks. `check_entry_survival.py`,
+  `check_rpc_frames.py`, `validate_ability_array_evidence.py` and an empty corpus
+  exit 2 when nothing could be checked.
+- `validate_ability_array_evidence.py` reads 11.06 member handles from the
+  export's declarations, `validate_metrics_corpus.py` tells `1` from `1.0`,
+  `compare_with_csharp.py` no longer reads a NaN as a match, and
+  `check_docs.py` checks wrapped links and the measured route count.
+- `to_valplay_bundle.py` publishes `null` for an effect value that does not fill
+  its declared bits and for a missing spawn axis, passes an undecoded shot flag
+  through, and counts non-finite event values, repeated effect tags and
+  unpublished attack vectors. Events are unchanged on five exports.
+- `export_replays.py` cancels its running export on SIGTERM and SIGHUP, prints the
+  corpus scope and result counts each pass, exits 1 when it finds no replay and
+  survives a passing read error under `--watch`.
+- Published files and report directories get ordinary (umask) permissions, not
+  0600 and 0700, and a rewrite keeps the target's mode. An output that names an
+  input in another letter case is refused.
+- A roster that gives one PlayerState two subjects is rejected.
+  `verify_build_corpus.py` survives a failed progress write, and an interrupt
+  cancels queued replays in the corpus audits and summaries.
 
 ### Performance
 
