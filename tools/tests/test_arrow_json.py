@@ -115,7 +115,7 @@ class CommandMemoryPoolTests(unittest.TestCase):
     def backend(self, script, run_name="__main__", **environ):
         env = {k: v for k, v in os.environ.items() if k != "ARROW_DEFAULT_MEMORY_POOL"}
         return subprocess.run([sys.executable, "-c", self.PROBE, run_name, str(TOOLS / script), "--help"],
-                              env=env | environ, capture_output=True, text=True, check=True).stdout.strip()
+                              env=env | environ, capture_output=True, encoding="utf-8", check=True).stdout.strip()
 
     def test_only_a_linux_command_changes_the_default(self):
         default = self.backend("arrow_json.py")
