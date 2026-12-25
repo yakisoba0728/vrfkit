@@ -332,6 +332,10 @@ class TracksTests(TempDirTestCase):
         self.assertIn("FAILED:", err)
         self.assertEqual(out.read_bytes(), b"previous")
 
+    def test_denied_actors_read_is_reported_as_an_input_error(self):
+        with denied_stat(self.export / "actors.parquet"):
+            self.assert_export_refused(effects.main, self.export, self.root / "active.parquet", prior=b"old")
+
     def test_refuses_a_link_created_during_extraction(self):
         out, saved = self.root / "effects.parquet", self.root / "saved"
         saved.write_bytes(b"previous")

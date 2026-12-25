@@ -29,7 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import (atomic_write_file, console, export_inputs, output_entry, refuse_input_path,
+from atomic_io import (atomic_write_file, console, export_inputs, output_entry, path_exists, refuse_input_path,
                        require_regular_output, staged_pair)
 from wire_bits import iter_selected, text_mask
 
@@ -137,7 +137,7 @@ def is_effect_class(class_path: str) -> bool:
 
 def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
     actors_path = out_dir / "actors.parquet"
-    if not actors_path.exists():
+    if not path_exists(actors_path):
         raise SystemExit(f"no actors.parquet in {out_dir} -- run `vrfkit export` first")
 
     wanted = ["time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z"]

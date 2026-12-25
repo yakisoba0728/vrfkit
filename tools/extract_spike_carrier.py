@@ -147,7 +147,7 @@ def _read_events(path: Path):
 
 def load(out_dir: Path):
     for name in ("fields.parquet", "actors.parquet", "manifest.json"):
-        if not (out_dir / name).exists():
+        if not path_exists(out_dir / name):
             raise SystemExit(f"no {name} in {out_dir} -- run `vrfkit export` first")
 
     # Batches are filtered in order, which keeps physical order within a

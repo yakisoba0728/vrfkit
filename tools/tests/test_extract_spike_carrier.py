@@ -472,12 +472,13 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertEqual([r["owner_net_guid"] for r in rows], [1510, 950, 45530])
         self.assertTrue(all(r["round_number"] is None for r in rows))
 
-    def test_denied_events_parquet_fails_cleanly_without_replacing_the_output(self):
+    def test_denied_input_fails_cleanly_without_replacing_the_output(self):
         root = self.export()
         out = root / "custody.parquet"
-        with denied_stat(root / "events.parquet"):
-            self.assert_export_refused(spike.main, root, out, prior=b"previous",
-                                       prog="extract_spike_carrier.py")
+        for name in ("events.parquet", "fields.parquet", "actors.parquet", "manifest.json"):
+            with self.subTest(name=name), denied_stat(root / name):
+                self.assert_export_refused(spike.main, root, out, prior=b"previous",
+                                           prog="extract_spike_carrier.py")
 
     def test_actors_packet_id_is_used_when_present(self):
         root = self.export()
