@@ -68,6 +68,7 @@ class RecordTests(unittest.TestCase):
     def test_malformed_and_contradictory_candidates_are_rejected(self):
         good = round_start(1000, 0)
         cases = [
+            (dict(death(1200, 80, 300), time1=10**400), "payload_time"),
             (dict(death(1200, 80, 300), payload_tag=9), "payload_tag"),
             (dict(switch(1100), payload_name="Other"), "payload_name"),
             (dict(death(1200, 80, 300), group="other"), "event_group"),
@@ -81,6 +82,7 @@ class RecordTests(unittest.TestCase):
                 self.assertEqual(len(events.records), 2)
                 self.assertEqual(events.records[1]["status"], status)
         for bad in (dict(good, payload_tag=3), dict(good, word0=1), dict(good, time1=1100),
+                    dict(good, time1=10**400),
                     dict(switch(1000), payload_name=ROUND), dict(switch(2000), payload_name=ROUND)):
             with self.subTest(bad=bad.get("group")):
                 with self.assertRaises(WireError):
@@ -298,6 +300,20 @@ class TemporaryTests(unittest.TestCase):
                 self.events.temporary(self.call(**change))
         with self.assertRaises(WireError):
             self.events.temporary([])
+
+    def test_out_of_order_and_tied_rows_keep_physical_order(self):
+        events = Events([
+            round_start(0, 0),
+            ultimate(9000, 300), ultimate(10000, 300), ultimate(9000, 300),
+            ultimate(9000, 20),
+            death(10010, 80, 300), death(9990, 80, 300),
+        ])
+        result = events.temporary({"time_ms": 10000, "target": {"character_net_guid": 300}})
+        self.assertEqual(result["ultimate_rows"], [1, 2, 3])
+        self.assertIsNone(result["ultimate_time_ms"])
+        self.assertEqual(result["death_rows"], [5, 6])
+        self.assertEqual(result["other_actor_ultimate_rows"], [4])
+        self.assertEqual(result["out_of_round_ultimate_rows"], [])
 
 
 if __name__ == "__main__":

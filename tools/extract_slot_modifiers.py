@@ -7,22 +7,20 @@ and snapshot. Missing compatibility stays null. See docs/INPUT_EVENTS.md.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
-import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from inventory_slots import (
     BUILDS, INVENTORY, LEGACY, MODIFIER, MODIFIER_FIELDS, SHIFTED, reference, slot_modifiers, slot_value,
 )
 from replication_schema import read_declarations
-from wire_bits import Bits, WireError, iter_selected, text
+from wire_bits import Bits, WireError, iter_selected, raw_hex, text
 
 INPUTS = ("manifest.json", "fields.parquet", "checkpoint_fields.parquet",
           "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet")
@@ -106,9 +104,8 @@ def _packet(rows, stream, build, declarations):
             parents.append((ordinal, row, key))
     for ordinal, row, key in parents:
         identity = {k: v for k, v in row.items() if k not in ("raw_bits", "value_i64")}
-        raw = row["raw_bits"]
         record = {"population": stream, "physical_row_ordinal": ordinal, "identity": identity,
-                  "raw_bits_hex": raw.hex() if raw is not None else None, "elements": None}
+                  "raw_bits_hex": raw_hex(row["raw_bits"]), "elements": None}
         try:
             declared = declarations.get(row.get("checkpoint_index"))
             _validate_layout(declared, build)
@@ -144,13 +141,13 @@ def observations(export, stream, build, declarations):
         return row.get("checkpoint_index"), row["packet_id"], row["time_ms"]
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    rows = iter_selected(export / f"{stream}.parquet", columns, mask)
-    for _, entries in groupby(rows, packet):
-        yield from _packet(entries, stream, build, declarations)
+    with closing(iter_selected(export / f"{stream}.parquet", columns, mask)) as rows:
+        for _, entries in groupby(rows, packet):
+            yield from _packet(entries, stream, build, declarations)
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared = read_declarations(export, manifest, {INVENTORY, MODIFIER})
     totals = {}
@@ -161,7 +158,7 @@ def write(export, stage):
             counts = totals[stream] = Counter(dict.fromkeys(COUNTERS, 0))
             for record in observations(export, stream, build, declared):
                 counts["windows"] += 1
-                handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+                write_line(handle, record)
                 if record["elements"] is None:
                     counts["rejected"] += 1
                     reasons[record["status"]] += 1
@@ -185,18 +182,8 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"slot-modifiers: {error}", file=sys.stderr)
-        return 1
-    for key in ("populations", "rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "slot-modifiers",
+                          summaries=("populations", "rejection_reasons"), error_detail=True)
 
 
 if __name__ == "__main__":

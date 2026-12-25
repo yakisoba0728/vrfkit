@@ -98,6 +98,14 @@ def result(directory):
 
 
 class SlotTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        rows = fixture(NEW)
+        rows.append(dict(rows[-1], packet_id=6))
+        self.assert_rejects_nonbinary_window(tool.extract, source(self.tmp(), NEW, rows))
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, source(self.tmp(), NEW))
+
     def test_component_and_item_declarations_reproduce(self):
         self.assertEqual(layout(OLD)[1][26], ("SlotModifiers", 92768346))
         self.assertEqual(tuple(layout(NEW)[1][i + 2][1] for i in range(17)), slots.SLOT_CHECKSUMS)

@@ -5,15 +5,12 @@ substitute a cell's bIsActive for the independently declared component bit.
 """
 from __future__ import annotations
 
-import math
-import struct
-
 from effect_links import witness
 from inventory_slots import BUILDS, reference
 from patch_effects import (
     CLASSES, COMPONENT_ACTIVE, FINAL_COUNT, VOLUME, prefix_component, prefix_value,
 )
-from wire_bits import InputError, WireError, parse_array
+from wire_bits import InputError, WireError, check_typed_column, parse_array, require_vector_double, valid_window
 
 # Owner classes are checked by full path first. Entries below are the build
 # suffixes with prefix writes for that class, including components without cells.
@@ -112,7 +109,7 @@ def decode(build, patch, row, ordinal, declared, guids):
         value = prefix_value(row, identity, guids)
         typed = "value_bool" if identity == COMPONENT_ACTIVE else "value_i64"
     elif h == 14:
-        if width != 1 or raw not in (b"\x00", b"\x01"):
+        if not valid_window(raw, width, 1) or raw[0] > 1:
             raise WireError("component_attach_bit")
         value, typed = bool(raw[0]), "value_bool"
     elif h == 2:
@@ -128,14 +125,8 @@ def decode(build, patch, row, ordinal, declared, guids):
             raise WireError("component_child_declaration")
         value = _child(raw, width, owner, obj, guids)
     else:
-        if width != 192 or not raw or len(raw) != 24:
-            raise WireError("component_vector_width")
-        value = list(struct.unpack("<ddd", raw))
-        if not all(math.isfinite(x) for x in value):
-            raise WireError("component_vector_nonfinite")
-    for column in ("value_i64", "value_f64", "value_bool", "value_str"):
-        if row[column] is not None and (column != typed or row[column] != value):
-            raise WireError("component_overlay")
+        value = list(require_vector_double(raw, width, "component_vector_width", "component_vector_nonfinite"))
+    check_typed_column(row, typed, "component_overlay", expected=value)
     record = witness(row, ordinal, value)
     record["declaration"] = identity
     if h == 4:

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
-from wire_fixtures import FIELD_SCHEMA, field_row
+from support import DEEP_JSON, ExportTestCase, denied_stat, replace_column_value, run_cli
+from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_player_profiles as profiles
 
 PS = profiles.PLAYER_STATE
@@ -36,12 +35,7 @@ def float32(value):
     return struct.pack("<f", value)
 
 
-class ProfileFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class ProfileFixture(ExportTestCase):
     def base_rows(self):
         return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
                 for p in (A, B)]
@@ -68,11 +62,39 @@ class ProfileFixture(TempDirTestCase):
     def build(self, rows, **kw):
         return profiles.build(self.write([*self.base_rows(), *rows], **kw))
 
+    def build_with_raw_bits(self, rows, raw_bits):
+        self.write([*self.base_rows(), *rows])
+        replace_column_value(self.export / "fields.parquet", "raw_bits", raw_bits)
+        return profiles.build(self.export)
+
     def player(self, document, subject):
         return next(p for p in document["players"] if p["subject"] == subject)
 
 
 class PlayerStateTests(ProfileFixture):
+    def test_field_mask_handles_suffixes_and_local_dictionaries(self):
+        suffix = "_0_" + "AB" * 16
+        labels = ["Ping" + suffix, "CurrentRegion" + suffix, profiles.APPLY + "Module",
+                  profiles.FRAME_TIME + suffix, "Ping" + suffix.lower(),
+                  "Ping" + suffix.replace("0", "\u0660"), "Ping" + suffix + "\n", None]
+        groups = [PS, CALLOUT, FORCE, GAME_STATE, PS, PS, PS, PS, PS, None]
+        indices = pa.array([0, 1, 2, 3, 4, 5, 6, 7, None, 0], pa.int8())
+        names = pa.DictionaryArray.from_arrays(indices, pa.array(labels))
+        first = pa.record_batch([pa.array(groups).dictionary_encode(), names],
+                                names=["group_path", "field_name"])
+        second = pa.record_batch([pa.array([PS]).dictionary_encode(),
+                                  pa.array(["Other"]).dictionary_encode().cast(names.type)],
+                                 names=first.schema.names)
+        expected = [True] * 4 + [False] * 3 + [None] * 3
+        table = pa.Table.from_batches([first, second])
+        self.assertEqual(profiles._mask(first).to_pylist(), expected)
+        self.assertEqual(profiles._mask(table.slice(1)).to_pylist(), expected[1:] + [False])
+        self.assertEqual(profiles._mask(pa.table(table.to_pydict())).to_pylist(), expected + [False])
+
+    def test_mask_checks_group_before_field(self):
+        with self.assertRaisesRegex(KeyError, "group_path"):
+            profiles._mask(pa.table({"time_ms": [1]}))
+
     def test_a_loadout_is_joined_by_subject_with_opaque_ids_only(self):
         document = self.build([])
         loadout = self.player(document, "subject-a")["loadout"]
@@ -100,6 +122,79 @@ class PlayerStateTests(ProfileFixture):
         document = self.build([], game_specific=[json.dumps({"playerLoadouts": [LOADOUT, stranger]})])
         self.assertEqual(document["counts"]["loadouts of players not in the manifest"], 1)
 
+    def test_malformed_nested_loadout_shapes_count_the_entry_and_apply_nothing(self):
+        for loadout in (
+                [1], [], {"items": ["I1"]}, {"items": []}, {"sprays": ["S1"]},
+                {"sprays": {"spraySelections": {"S1": 1}}}, {"expressions": ["E1"]},
+                {"expressions": {"aESSelections": {"E1": 1}}}, {"expressions": {"aESSelections": ["E1"]}},
+                {"items": {"I1": []}}, {"items": {"I1": {"sockets": ["SK"]}}},
+                {"items": {"I1": {"sockets": {"SK": []}}}},
+                {"items": {"I1": {"sockets": {"SK": {"item": ["SKI"]}}}}}):
+            with self.subTest(loadout=loadout):
+                bad = {"subject": "subject-b", "loadout": loadout}
+                document = self.build([], game_specific=[json.dumps({"playerLoadouts": [LOADOUT, bad]})])
+                counts = document["counts"]
+                self.assertEqual((counts["game_specific_data entries that did not parse"],
+                                  counts["loadouts"]), (1, 0))
+                self.assertEqual([p["loadout"] for p in document["players"]], [None, None])
+
+    def test_wrong_player_loadouts_shapes_count_the_entry_not_a_loadout(self):
+        for value in ({"subject": "subject-a"}, "subject-a", 5):
+            with self.subTest(value=value):
+                document = self.build([], game_specific=[
+                    json.dumps({"playerLoadouts": value}), json.dumps({"playerLoadouts": [LOADOUT]})])
+                counts = document["counts"]
+                self.assertEqual((counts["game_specific_data entries that did not parse"],
+                                  counts["loadouts"]), (1, 1))
+                self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
+    def test_duplicate_nonfinite_and_deep_json_entries_are_counted_and_skipped(self):
+        loadout = json.dumps(LOADOUT)
+        bad_entries = {
+            "duplicate key": '{"playerLoadouts": [%s], "playerLoadouts": []}' % loadout,
+            "nested duplicate key": '{"playerLoadouts": [{"subject": "subject-a", '
+                                    '"loadout": {"items": {}, "items": []}}]}',
+            "NaN": '{"playerLoadouts": [{"subject": "subject-a", '
+                   '"loadout": {"dynamicOptions": NaN}}]}',
+            "Infinity": '{"playerLoadouts": [{"subject": "subject-a", '
+                        '"loadout": {"dynamicOptions": Infinity}}]}',
+            "overflow": '{"playerLoadouts": [{"subject": "subject-a", '
+                        '"loadout": {"dynamicOptions": 1e309}}]}',
+            "deep": DEEP_JSON,
+        }
+        for name, bad in bad_entries.items():
+            with self.subTest(name):
+                document = self.build([], game_specific=[bad, json.dumps({"playerLoadouts": [LOADOUT]})])
+                counts = document["counts"]
+                self.assertEqual((counts["game_specific_data entries that did not parse"],
+                                  counts["loadouts"]), (1, 1))
+                self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
+    def test_non_loadout_metadata_and_duplicate_subjects_keep_their_semantics(self):
+        second = json.loads(json.dumps(LOADOUT))
+        second["characterId"] = "char-2"
+        document = self.build([], game_specific=[
+            json.dumps({"serializedVersion": 1}),
+            json.dumps({"subject": "subject-a"}),
+            json.dumps({"playerLoadouts": []}),
+            json.dumps({"playerLoadouts": None}),
+            json.dumps({"playerLoadouts": [LOADOUT]}),
+            json.dumps({"playerLoadouts": [second]}),
+        ])
+        counts = document["counts"]
+        self.assertEqual((counts["game_specific_data entries"],
+                          counts["game_specific_data entries that did not parse"],
+                          counts["loadouts"]), (6, 0, 2))
+        self.assertEqual(self.player(document, "subject-a")["loadout"]["character_id"], "char-2")
+
+    def test_loadouts_without_a_subject_are_counted_without_failing_the_entry(self):
+        document = self.build([], game_specific=[json.dumps({"playerLoadouts": [
+            "not an object", {"loadout": {}}, LOADOUT]})])
+        counts = document["counts"]
+        self.assertEqual((counts["game_specific_data entries that did not parse"],
+                          counts["loadouts"], counts["loadouts without a subject"]), (0, 3, 2))
+        self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
     def test_tier_crosshair_ultimate_and_ping_come_from_the_player_state(self):
         rows = [row(10, 2, A["ps"], PS, "CompetitiveTier", value_i64=8),
                 row(10, 2, A["ps"], PS, "Opacity", value_f64=0.75),
@@ -108,7 +203,7 @@ class PlayerStateTests(ProfileFixture):
                 row(10, 2, A["ps"], PS, "NumUltimatePoints", value_i64=3),
                 row(20, 4, A["ps"], PS, "NumUltimatePoints", value_i64=0),
                 row(20, 4, A["ps"], PS, "TotalAcquiredUltimatePoints", value_i64=7),
-                row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
+                row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True, bit_count=1, raw_bits=b"\1"),
                 row(30, 5, A["ps"], PS, "bUltimateActive", value_bool=True),
                 row(31, 6, A["ps"], PS, "bUltimateActive", value_bool=False),
                 row(32, 7, A["ps"], PS, "bUltimateActive", value_bool=True),
@@ -136,6 +231,18 @@ class PlayerStateTests(ProfileFixture):
         self.assertIs(self.player(document, "subject-b")["crosshair"]["bUseCustomColor"], False)
         self.assertEqual(document["counts"]["untyped one-bit rows read from the bit"], 2)
 
+    def test_a_malformed_one_bit_raw_window_is_no_usable_value_not_decoded(self):
+        rows = [row(10, 2, A["ps"], PS, "bUseCustomColor", value_bool=True),
+                row(11, 3, B["ps"], PS, "bUseCustomColor", bit_count=1)]
+        for bad in ([1], "x", b"\x01\x02"):
+            with self.subTest(raw_bits=bad):
+                document = self.build_with_raw_bits(rows, bad)
+                self.assertIs(self.player(document, "subject-a")["crosshair"]["bUseCustomColor"], True)
+                self.assertIsNone(self.player(document, "subject-b")["crosshair"]["bUseCustomColor"])
+                counts = document["counts"]
+                self.assertEqual((counts["untyped one-bit rows read from the bit"],
+                                  counts["rows with no usable value"]), (0, 1))
+
     def test_a_row_with_no_value_is_counted_and_leaves_the_member_null(self):
         rows = [row(10, 2, A["ps"], PS, "Opacity", bit_count=32, raw_bits=float32(1.0))]
         document = self.build(rows)
@@ -150,6 +257,22 @@ class PlayerStateTests(ProfileFixture):
         a = self.player(document, "subject-a")
         self.assertEqual((a["crosshair"]["Opacity"], a["crosshair"]["LineLength"]), (0.5, None))
         self.assertEqual(document["counts"]["rows with no usable value"], 2)
+
+    def test_state_conflicts_cannot_supply_a_measurement(self):
+        rows = [row(10, 2, A["ps"], PS, "Ping", value_bool=False, value_i64=41),
+                row(11, 3, A["ps"], PS, "bHasOutline", value_i64=1),
+                row(12, 4, A["ps"], PS, "Ping", value_i64=42, bit_count=16, raw_bits=b"\x28\0"),
+                row(13, 5, A["ps"], PS, "bShowLines", value_bool=True, bit_count=1, raw_bits=b"\0"),
+                row(14, 6, A["ps"], PS, "CompetitiveTier", value_i64=3, bit_count=32, raw_bits=b"\2\0\0\0"),
+                row(15, 7, A["ps"], PS, "Opacity", value_f64=0., bit_count=32, raw_bits=float32(-0.)),
+                row(16, 8, A["ps"], PS, "SpectatedPlayer", value_i64=20, bit_count=8, raw_bits=packed(10))]
+        result = self.build(rows)
+        profile = self.player(result, "subject-a")
+        self.assertIsNone(profile["ping_ms"])
+        self.assertIsNone(profile["competitive_tier"])
+        self.assertFalse(any(v is not None for v in profile["crosshair"].values()))
+        self.assertEqual(profile["spectating"]["switches"], 0)
+        self.assertEqual(result["counts"]["rows with no usable value"], len(rows))
 
     def test_a_player_state_field_with_a_property_guid_suffix_is_read(self):
         suffixed = "Opacity_0_" + "A" * 32
@@ -188,7 +311,7 @@ class ServerAndWorldTests(ProfileFixture):
         return row(t, packet, 5, GAME_STATE, profiles.FRAME_TIME, **kw)
 
     def test_the_frame_time_is_read_typed_or_from_32_raw_bits(self):
-        rows = [self.frame(10, 2, value_f64=8.0),
+        rows = [self.frame(10, 2, value_f64=8.0, bit_count=32, raw_bits=float32(8.0)),
                 self.frame(11, 3, bit_count=32, raw_bits=float32(10.0)),
                 self.frame(12, 4, bit_count=32, raw_bits=float32(100.0)),
                 self.frame(13, 5, bit_count=32, raw_bits=float32(9.0))]
@@ -199,13 +322,47 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual((counts["frame times typed"], counts["frame times read from 32 raw bits"],
                           counts["frame times unreadable"]), (1, 3, 0))
 
+    def test_typed_values_survive_missing_optional_columns(self):
+        rows = [*self.base_rows(), self.frame(10, 2, value_f64=8.0),
+                row(11, 3, A["ps"], PS, "Ping", value_i64=41)]
+        self.write(rows)
+        path = self.export / "fields.parquet"
+        table = pa.Table.from_pylist(rows, schema=FIELD_SCHEMA)
+        pq.write_table(table.drop(["value_str", "bit_count", "raw_bits"]), path)
+        result = profiles.build(self.export)
+        self.assertEqual(result["summary"]["server_frame_time_ms"]["median"], 8.)
+        self.assertEqual(self.player(result, "subject-a")["ping_ms"]["median"], 41)
+
     def test_a_frame_time_that_is_neither_typed_nor_32_bits_is_unreadable_not_guessed(self):
         rows = [self.frame(10, 2, bit_count=16, raw_bits=b"\x00\x00"),
-                self.frame(11, 3, bit_count=32, raw_bits=float32(float("inf")))]
+                self.frame(11, 3, bit_count=32, raw_bits=float32(float("inf"))),
+                self.frame(12, 4, bit_count=32, raw_bits=float32(10.), value_f64=float("nan"))]
         document = self.build(rows)
         self.assertIsNone(document["summary"]["server_frame_time_ms"])
-        self.assertEqual((document["counts"]["frame times unreadable"],
-                          document["counts"]["frame times not finite"]), (1, 1))
+        counts = document["counts"]
+        self.assertEqual((counts["frame times typed"], counts["frame times unreadable"],
+                          counts["frame times not finite"]), (1, 1, 2))
+
+    def test_a_malformed_frame_time_raw_window_is_unreadable_not_decoded(self):
+        rows = [self.frame(10, 2, value_f64=8.0), self.frame(11, 3, bit_count=32)]
+        for bad in ([0, 0, 192, 63], "abcd", b"\x00\x00\xc0?\x00"):
+            with self.subTest(raw_bits=bad):
+                document = self.build_with_raw_bits(rows, bad)
+                self.assertEqual(document["summary"]["server_frame_time_ms"],
+                                 {"count": 1, "min": 8.0, "median": 8.0, "p99": 8.0, "max": 8.0})
+                counts = document["counts"]
+                self.assertEqual((counts["frame times typed"], counts["frame times read from 32 raw bits"],
+                                  counts["frame times unreadable"], counts["frame times not finite"]),
+                                 (1, 0, 1, 0))
+
+    def test_overlapping_or_wrong_typed_frame_times_are_unreadable_not_typed_or_raw(self):
+        for kw in ({"value_f64": 10.0, "value_i64": 123}, {"value_i64": 123}, {"value_f64": 99.0}):
+            with self.subTest(kw=kw):
+                document = self.build([self.frame(10, 2, bit_count=32, raw_bits=float32(10.0), **kw)])
+                self.assertIsNone(document["summary"]["server_frame_time_ms"])
+                c = document["counts"]
+                self.assertEqual((c["frame times typed"], c["frame times read from 32 raw bits"],
+                                  c["frame times unreadable"], c["frame times not finite"]), (0, 0, 1, 0))
 
     def test_swiftplay_game_state_frame_time_is_read_like_the_bomb_one(self):
         swiftplay = ("/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/"
@@ -271,6 +428,20 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual(same_pkt["counts"]["force module applies"], 2)
         self.assertEqual(same_pkt["counts"]["force module applies sharing a packet"], 1)
 
+    def test_agreeing_force_values_and_an_unsigned_handle(self):
+        rows = self.apply(10, 2)
+        raw = {"Module": packed(7001), "ModuleType": b"\0", "HandleNumber": b"\xff" * 4,
+               "SourceLocation": struct.pack("<3d", 1, 2, 3)}
+        for item in rows:
+            member = item["field_name"][len(profiles.APPLY):]
+            if member in raw:
+                item.update(raw_bits=raw[member], bit_count=len(raw[member]) * 8)
+            if member == "HandleNumber":
+                item["value_i64"] = 0xffffffff
+        document = self.build(rows)
+        self.assertEqual(document["counts"]["rows with no usable value"], 0)
+        self.assertEqual(document["force_modules"][0]["handle_number"], 0xffffffff)
+
     def test_an_apply_whose_module_cannot_be_named_is_counted_not_dropped(self):
         document = self.build(self.apply(10, 2, module=9999, source=9998))
         (apply,) = document["force_modules"]
@@ -278,6 +449,13 @@ class ServerAndWorldTests(ProfileFixture):
         counts = document["counts"]
         self.assertEqual((counts["force module applies"], counts["force module applies with an unnamed module"],
                           counts["force module applies with an unnamed source"]), (1, 1, 1))
+
+    def test_denied_optional_lookup_tables_fail_without_replacing_the_report(self):
+        self.write([*self.base_rows(), *self.apply(10, 2, source=8001)])
+        out = self.root / "player_profiles.json"
+        for name in ("net_guids.parquet", "actors.parquet"):
+            with self.subTest(table=name), denied_stat(self.export / name):
+                self.assert_export_refused(profiles.main, self.export, out, prior=b"previous")
 
     def test_non_finite_force_module_values_are_null_and_counted(self):
         rows = [row(10, 2, 6, FORCE, profiles.APPLY + "Character", value_i64=A["pawn"]),
@@ -290,6 +468,26 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual((apply["source_x"], apply["source_y"], apply["source_z"]),
                          (None, None, None))
         self.assertEqual(document["counts"]["rows with no usable value"], 2)
+
+    def test_bad_force_apply_members_and_noncanonical_vectors_are_unusable_and_counted_once(self):
+        for member, kw in (
+                ("Module", {"value_i64": 7001, "value_bool": True}),
+                ("Module", {"value_i64": 7001, "raw_bits": packed(7002), "bit_count": 16}),
+                ("Duration", {"value_i64": 9}),
+                ("Duration", {"value_f64": 3., "raw_bits": float32(4.), "bit_count": 32}),
+                ("SourceLocation", {"value_str": "(9,2,3)", "value_i64": 7}),
+                ("SourceLocation", {"value_str": "(1,2,3)", "raw_bits": struct.pack("<3d", 1, 2, 4),
+                                    "bit_count": 192}),
+                *[("SourceLocation", {"value_str": v}) for v in ("((1,2,3))", "(1,2,3))", "1,2,3)")]):
+            with self.subTest(member=member, kw=kw):
+                rows = [r for r in self.apply(10, 2, source=8001) if r["field_name"] != profiles.APPLY + member]
+                document = self.build([*rows, row(10, 2, 6, FORCE, profiles.APPLY + member, **kw)])
+                (apply,) = document["force_modules"]
+                self.assertEqual((document["counts"]["rows with no usable value"], apply["module"],
+                                  apply["duration"]),
+                                 (1, None if member == "Module" else "ForceModule_Tag_Heavy_C", None))
+                self.assertEqual((apply["source_x"], apply["source_y"], apply["source_z"]),
+                                 (None, None, None) if member == "SourceLocation" else (1.0, 2.0, 3.0))
 
     def test_actor_close_rows_without_a_class_do_not_erase_class_resolution(self):
         self.write([*self.base_rows(), *self.apply(10, 2, source=8001)], actors={})
@@ -314,30 +512,40 @@ class ServerAndWorldTests(ProfileFixture):
         self.assertEqual(document["counts"]["rows with no usable value"], 1)
         self.assertEqual(document["summary"]["force_module_removes_by_type"], {})
 
+    def test_overlapping_or_wrong_typed_callouts_and_removes_are_unusable_and_counted_once(self):
+        rows = [row(10, 2, A["pawn"], CALLOUT, "CurrentRegion", value_i64=5, value_bool=True),
+                row(11, 3, A["pawn"], CALLOUT, "CurrentRegion", value_bool=True),
+                row(12, 4, 6, FORCE, profiles.REMOVE + "ModuleType", value_i64=1, value_bool=True),
+                row(13, 5, 6, FORCE, profiles.REMOVE + "ModuleType", value_bool=True),
+                row(14, 6, 6, FORCE, profiles.REMOVE + "ModuleType", value_i64=2, bit_count=3, raw_bits=b"\1")]
+        document = self.build(rows)
+        c = document["counts"]
+        self.assertEqual((c["callout rows"], c["force module removes"], c["rows with no usable value"]), (2, 3, 5))
+        self.assertEqual(self.player(document, "subject-a")["callout_regions"]["distinct"], 0)
+        self.assertEqual(document["summary"]["force_module_removes_by_type"], {})
+
 
 class CliTests(ProfileFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write(self.base_rows())
         out = self.root / "player_profiles.json"
-        code, stdout, _ = run_cli(profiles.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], profiles.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(profiles.COUNT_KEYS))
-        for key in profiles.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("2 player(s): 1 loadout(s)", stdout)
-        first = out.read_bytes()
-        run_cli(profiles.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            profiles, out,
+            "2 player(s): 1 loadout(s)")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(profiles.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(profiles.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(profiles, "fields.parquet", "manifest.json")
+
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(profiles.main, self.write(self.base_rows()))
+
+    def test_duplicate_player_keys_in_manifest_are_rejected(self):
+        self.write(self.base_rows())
+        out = self.root / "player_profiles.json"
+        (self.export / "manifest.json").write_bytes(
+            b'{"players":[{"actor_net_guid":1,"subject":"a","subject":"b"}]}')
+        code, _, stderr = run_cli(profiles.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("duplicate", stderr.lower())
+        self.assertFalse(out.exists())

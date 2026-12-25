@@ -36,16 +36,17 @@ from __future__ import annotations
 
 import argparse
 import functools
-import json
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
-from wire_bits import Bits, InputError, WireError, iter_selected, text_mask
+from atomic_io import load_manifest, run_json_cli
+from input_event import BUILDS as ACTION_BUILDS
+from wire_bits import VALUE_COLUMNS, Bits, WireError, iter_selected, text_mask, valid_window
 
 SCHEMA_VERSION = 1
 RPC = "ClientReplayReceiveInputEventProcessingCapture"
@@ -58,6 +59,7 @@ PAYLOAD_CAP = 65536
 TOP_PAYLOADS = 5
 _COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
             "field_name", "bit_count", "raw_bits", "value_i64"]
+OTHER_TYPED = ("other_typed", VALUE_COLUMNS[1:])
 COUNT_KEYS = (
     "input event rows", "input event calls", "input event calls sharing a packet",
     "input event unrecognised members", "input events without a PlayerID",
@@ -76,54 +78,66 @@ COUNT_KEYS = (
 def decode_window(raw, bit_count):
     """(n, tag, flag, payload_bits, payload) of one InputEventData window, or the
     reason it does not frame: the lengths are checked before any field is read."""
-    try:
-        bits = Bits(raw, bit_count)
-    except WireError:
+    if not valid_window(raw, bit_count) or bit_count < 8:
         return "framing: window too short for the length prefix"
-    try:
-        n = bits.packed()
-    except WireError as error:
-        if str(error) in (Bits.PACKED_OVERFLOW, Bits.PACKED_UNTERMINATED):
-            return "framing: length prefix is not one byte"
-        return "framing: window too short for the length prefix"
-    if bits.pos != 8:
+    first = raw[0]
+    if first & 1:
+        # The common one-byte prefix needs no reader. Let the shared decoder
+        # distinguish truncated continuations from other unsupported lengths.
+        try:
+            Bits(raw, bit_count).packed()
+        except WireError as error:
+            if str(error) == Bits.TRUNCATED:
+                return "framing: window too short for the length prefix"
         return "framing: length prefix is not one byte"
+    n = first >> 1
     if n < TAG_BITS + FLAG_BITS:
         return "framing: bit length below the tag and flag bits"
-    remaining = bits.remaining()
-    if remaining != -(-(n + 8) // 8) * 8:
+    remaining = bit_count - 8
+    if remaining != ((n + 15) // 8) * 8:
         return "framing: remaining bits differ from ceil((n + 8) / 8) * 8"
     # A one-byte length bounds this byte-aligned body to 17 bytes.
     # Read it once, including every padding bit counted in the payload.
-    body = int.from_bytes(raw[1:], "little")
+    body = int.from_bytes(raw, "little") >> 8
     tag = body & ((1 << TAG_BITS) - 1)
     flag = (body >> TAG_BITS) & ((1 << FLAG_BITS) - 1)
     shift = TAG_BITS + FLAG_BITS
     return n, tag, flag, remaining - shift, body >> shift
 
 
-def _player_id(typed, width, raw, counts):
-    if typed is not None:
-        return typed
-    if width == 32 and raw is not None:
-        try:
-            value = Bits(raw, 32).i32()
-        except InputError:
-            counts["PlayerID rows without a usable value"] += 1
-            return None
-        counts["PlayerID rows read from raw bits"] += 1
-        return value
+def _player_id(typed, width, raw, counts, other_typed):
+    if not other_typed and type(width) is int and width == 32:
+        if raw is None and type(typed) is int and -(2**31) <= typed < 2**31:
+            return typed
+        if isinstance(raw, bytes) and len(raw) == 4:
+            value = int.from_bytes(raw, "little", signed=True)
+            if typed is None:
+                counts["PlayerID rows read from raw bits"] += 1
+                return value
+            if type(typed) is int and typed == value:
+                return value
     counts["PlayerID rows without a usable value"] += 1
     return None
 
 
 def _mask(batch):
-    return text_mask(batch, "field_name", lambda names: pc.starts_with(names, RPC))
+    return text_mask(batch, "field_name", pc.starts_with, RPC)
+
+
+def _input_rows(path, build):
+    # Older builds usually have no capture RPC. Check the field names before
+    # loading the payloads, but always process a match on an unfamiliar build.
+    if isinstance(build, str) and build not in ACTION_BUILDS:
+        with closing(iter_selected(path, ["field_name"], _mask)) as probe:
+            if next(probe, None) is None:
+                return
+    yield from iter_selected(path, _COLUMNS, _mask, batch_size=16384, as_tuple=True,
+                             presence=OTHER_TYPED)
 
 
 def build(export: Path, include_events: bool = False, *, array=list) -> dict:
-    counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    counts = dict.fromkeys(COUNT_KEYS, 0)
+    replay_build = load_manifest(export).get("replay_build")
 
     subtypes = defaultdict(lambda: {"events": 0, "players": set(), "payloads": Counter(),
                                     "min": None, "max": None})
@@ -134,55 +148,57 @@ def build(export: Path, include_events: bool = False, *, array=list) -> dict:
                                                 "max": None, "repeats": 0, "steps_of_one": 0,
                                                 "jumps_up": 0, "decreases": 0}})
     events = array() if include_events else None
-    open_call, last_packet = None, -1
+    current = pid = data = None
+    has_pid = False
+    last_packet = -1
 
-    def finish(call):
-        if call is None:
+    def finish():
+        if current is None:
             return
         counts["input event calls"] += 1
-        data, pid = call["data"], call["player_id"]
         if data is None:
             counts["PlayerID rows without an input event"] += 1
             return
-        if not call["has_player_id"]:
+        if not has_pid:
             counts["input events without a PlayerID"] += 1
-        _event(call, data, pid, counts, subtypes, players, events)
+        _event(current, data, pid, counts, subtypes, players, events)
 
-    for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
-                                batch_size=16384, as_tuple=True):
-        time_ms, packet, channel, actor, obj, name, width, raw, typed = row
+    for _, row in _input_rows(export / "fields.parquet", replay_build):
+        time_ms, packet, channel, actor, obj, name, width, raw, typed, other_typed = row
         if packet < last_packet:
             counts["rows out of packet order"] += 1
-        last_packet = max(last_packet, packet)
+        else:
+            last_packet = packet
         counts["input event rows"] += 1
-        if name not in (PLAYER_ID, EVENT_DATA):
+        player = name == PLAYER_ID
+        if not player and name != EVENT_DATA:
             counts["input event unrecognised members"] += 1
             continue
-        key = (actor, obj, channel, packet, time_ms)
-        slot = "player_id" if name == PLAYER_ID else "data"
-        taken = open_call is not None and open_call["key"] == key and (
-            open_call["has_player_id"] if slot == "player_id" else open_call["data"] is not None)
-        if open_call is None or open_call["key"] != key or taken:
-            if taken:
+        # A repeated parameter starts another call at the same coordinates.
+        # An unreadable PlayerID still occupies its slot.
+        key = time_ms, packet, channel, actor, obj
+        same = current == key
+        if not same or (has_pid if player else data is not None):
+            if same:
                 counts["input event calls sharing a packet"] += 1
-            finish(open_call)
-            open_call = {"key": key, "time_ms": time_ms, "packet_id": packet,
-                         "channel_index": channel,
-                         "player_id": None, "has_player_id": False, "data": None}
-        if slot == "player_id":
-            open_call["player_id"] = _player_id(typed, width, raw, counts)
-            open_call["has_player_id"] = True
+            finish()
+            current = key
+            has_pid = False
+            pid = data = None
+        if player:
+            pid = _player_id(typed, width, raw, counts, other_typed)
+            has_pid = True
         else:
-            open_call["data"] = (raw, width)
-    finish(open_call)
+            data = (raw, width)
+    finish()
 
     stray = sorted(set(counts) - set(COUNT_KEYS))
     if stray:  # a counter the summary would never print
         raise ValueError(f"counters missing from COUNT_KEYS: {stray}")
-    document = {"schema_version": SCHEMA_VERSION, "build": manifest.get("replay_build"), "include_events": include_events,
+    document = {"schema_version": SCHEMA_VERSION, "build": replay_build, "include_events": include_events,
                 "players": _players(players), "subtypes": _subtypes(subtypes),
                 "summary": _summary(subtypes, players),
-                "counts": {key: counts[key] for key in COUNT_KEYS}}
+                "counts": counts}
     if include_events:
         document["events"] = events
     return document
@@ -197,15 +213,17 @@ _SEQUENCE_COUNT_KEYS = {
 
 
 def _event(call, data, pid, counts, subtypes, players, events):
+    time_ms, packet, channel, _, _ = call
     framed = decode_window(*data)
     entry = players[pid]
     entry["events"] += 1
-    entry["first_time_ms"] = call["time_ms"] if entry["first_time_ms"] is None else entry["first_time_ms"]
-    entry["last_time_ms"] = call["time_ms"]
+    if entry["first_time_ms"] is None:
+        entry["first_time_ms"] = time_ms
+    entry["last_time_ms"] = time_ms
     sequence = error = None
     if isinstance(framed, str):
         counts["input events whose framing did not decode"] += 1
-        counts[framed] += 1
+        counts[framed] = counts.get(framed, 0) + 1
         entry["unframed"] += 1
         error = framed
         n = tag = flag = width = payload = None
@@ -234,8 +252,8 @@ def _event(call, data, pid, counts, subtypes, players, events):
             else:
                 counts["payloads past the distinct cap"] += 1
     if events is not None:
-        events.append({"time_ms": call["time_ms"], "packet_id": call["packet_id"],
-                       "channel_index": call["channel_index"], "player_id": pid,
+        events.append({"time_ms": time_ms, "packet_id": packet,
+                       "channel_index": channel, "player_id": pid,
                        "bit_length": n, "tag": tag, "flag": flag, "payload_bits": width,
                        "payload": payload, "sequence": sequence, "framing_error": error})
 

@@ -9,6 +9,7 @@ fixed counter names and aggregate measurements. See docs/RESOURCE_BENCHMARKS.md.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -24,7 +25,8 @@ import threading
 import time
 from types import SimpleNamespace
 
-from atomic_io import atomic_write_json, sha256_file, strict_json_loads
+from atomic_io import (atomic_write_json, is_dir, output_entry, path_exists, path_lexists,
+                       sha256_file, strict_json_loads)
 import summary_counters as sc
 
 
@@ -34,11 +36,8 @@ CHECKPOINT_TABLES = ("checkpoint_actors", "checkpoint_blocks", "checkpoint_expor
                      "checkpoint_guid_entries", "checkpoint_net_guids")
 # Same zero-error contract as verify_build_corpus, without its PyArrow dependency.
 NET_ZERO, SINK_ZERO = sc.NET_ZERO, sc.SINK_ZERO
-QUALITY_ZERO = ("content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
-                "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
-                "unknown_chunks", "frame_non_finite_times")
-TALLIES = (("sink_rpcs_emitted", "rpcs"), ("sink_actor_opens", "actor_opens"),
-           ("sink_actor_closes", "actor_closes"), ("sink_content_blocks", "content_blocks"))
+QUALITY_ZERO = sc.QUALITY_ZERO + ("frame_non_finite_times",)
+TALLIES = sc.SINK_NET_EQUAL
 METRICS = ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
            "cpu_utilization_percent", "peak_rss_bytes", "input_mib_per_second",
            "io_input_blocks", "io_output_blocks", "output_bytes", "parquet_bytes")
@@ -55,7 +54,7 @@ def json_hash(value) -> str:
 
 def count(obj, key: str) -> int:
     value = obj[key]
-    if type(value) is not int or value < 0:
+    if not sc.is_u64_count(value):
         raise ValueError("invalid required counter")
     return value
 
@@ -70,7 +69,9 @@ def quality_check(manifest: dict, checkpoints: bool) -> None:
     scopes = [quality]
     if checkpoints:
         cp = quality["checkpoints"]
-        if count(cp, "checkpoint_trailing_bytes") or count(cp, "checkpoint_frame_non_finite_times"):
+        if (count(cp, "checkpoint_trailing_bytes") or count(cp, "checkpoint_frame_non_finite_times")
+                or count(cp, "checkpoint_actor_rows_dropped")
+                or any(count(cp["sink"], key) for key in sc.CHECKPOINT_SINK_ZERO)):
             raise ValueError("checkpoint error counter is nonzero")
         if not count(cp, "checkpoint_chunks"):
             raise ValueError("no checkpoint work observed")
@@ -106,19 +107,14 @@ def fingerprint(directory: Path, log: Path, checkpoints: bool, input_size: int) 
     quality_check(manifest, checkpoints)
     wanted = [key for key in sc.WHERE if checkpoints or not key.startswith("cp_")]
     text = log.read_text(encoding="utf-8", errors="replace")
-    lines = {sc.WHERE[key][0] for key in wanted}
-    if any(len(list(line.pattern.finditer(text))) != 1 for line in lines):
-        raise ValueError("summary counter is missing or duplicated")
     counters = sc.read(text, wanted)
     if any(value is None for value in counters.values()):
-        raise ValueError("summary counter is missing")
+        raise ValueError("summary counter is missing, duplicated or out of range")
     if counters["overlay_rows_offered"] != sum(counters[key] for key in (
             "overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
             "overlay_not_in_table", "overlay_no_field_name")):
         raise ValueError("summary overlay counters do not reconcile")
-    zero_summary = ("overlay_decode_errors", "malformed_packets", "unknown_chunks",
-                    "frame_non_finite_times", "event_layout_mismatches",
-                    *(key for key in SINK_ZERO if key != "overlay_decoded_err"))
+    zero_summary = (*QUALITY_ZERO, *NET_ZERO, *SINK_ZERO, "overlay_decode_errors", "rpc_payloads_lost")
     if any(counters[key] for prefix in ("", "cp_") for name in zero_summary
            if (key := prefix + name) in counters):
         raise ValueError("summary error counter is nonzero")
@@ -209,28 +205,26 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
     start = time.perf_counter()
     with log.open("xb") as stream:
         try:
-            with subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT) as process:
+            with sc.managed_process(command, stdout=stream, stderr=subprocess.STDOUT) as process:
                 expired = threading.Event()
 
                 def stop():
                     if process.poll() is None:
                         expired.set()
-                        try:
-                            process.kill()
-                        except ProcessLookupError:
-                            pass
+                        sc.kill_tree(process)
 
                 # wait(timeout) polls with increasing sleeps on POSIX, adding up
                 # to 50 ms to short runs. A watchdog permits a blocking wait.
                 timer = threading.Timer(timeout, stop)
                 timer.daemon = True
-                timer.start()
                 try:
+                    timer.start()
                     code = process.wait()
                     elapsed = time.perf_counter() - start
                 finally:
                     timer.cancel()
-                    timer.join()
+                    if timer.ident is not None:
+                        timer.join()
                 status = "timeout" if expired.is_set() else "completed"
                 if sys.platform == "win32":
                     # Before the context exit can release the process handle.
@@ -247,13 +241,29 @@ def measure(command: list[str], log: Path, timeout: float) -> dict:
     return {"status": status, "exit_code": code, "measurements": values}
 
 
+def _stop_worker(worker):
+    """Give the worker time to stop its own child before a forced exit."""
+    # Windows console signals reach both processes. terminate() would
+    # stop the worker without running its cleanup.
+    if sys.platform != "win32":
+        with suppress(OSError):
+            worker.terminate()
+    try:
+        worker.wait(timeout=20)  # covers taskkill (10 s) and reap (5 s)
+    except (OSError, subprocess.SubprocessError):
+        with suppress(OSError, subprocess.SubprocessError):
+            worker.kill()
+        with suppress(OSError, subprocess.SubprocessError):
+            worker.wait(timeout=5)
+
+
 def run_worker(command: list[str], directory: Path, timeout: float) -> dict:
     request, result, log = (directory / name for name in ("request.json", "measurement.json", "parser.log"))
     request.write_text(json.dumps({"command": command, "timeout": timeout}), encoding="utf-8")
+    args = [sys.executable, str(Path(__file__).resolve()), "--worker", str(request), str(result), str(log)]
     with (directory / "worker.log").open("xb") as errors:
-        process = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--worker",
-                                  str(request), str(result), str(log)],
-                                 stdout=errors, stderr=subprocess.STDOUT, check=False)
+        with sc.managed_process(args, stop=_stop_worker, stdout=errors, stderr=subprocess.STDOUT) as process:
+            process.wait()
     if process.returncode or not result.is_file():
         return {"status": "worker_error", "exit_code": None, "measurements": {}}
     return strict_json(result.read_text(encoding="utf-8"))
@@ -265,8 +275,7 @@ def validate_measurements(values: dict) -> None:
         value = values[name]
         if value is None and name != "wall_seconds":
             continue
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or value < 0
+        if (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
                 or (name in ("wall_seconds", "peak_rss_bytes") and value == 0)):
             raise ValueError("invalid resource measurement")
     cpu = [values[key] for key in ("cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds",
@@ -351,10 +360,18 @@ def benchmark(argv=None) -> int:
              "file_helpers": Path(__file__).resolve().with_name("atomic_io.py")}
     if any(not path.is_file() for path in paths.values()):
         parser.error("input and both executables must be existing files")
-    if (args.work_dir.exists() or args.work_dir.is_symlink() or args.output.exists()
-            or args.output.is_symlink() or args.output.resolve() in paths.values()
-            or args.output.resolve().is_relative_to(args.work_dir.resolve())
-            or args.work_dir.resolve().is_relative_to(args.output.resolve())):
+    parent_error = "work directory and report parents must be directories"
+    try:
+        args.work_dir = output_entry(args.work_dir)
+        args.output = output_entry(args.output)
+    except NotADirectoryError:
+        parser.error(parent_error)
+    for path in (args.work_dir, args.output):
+        if any(path_exists(parent) and not is_dir(parent) for parent in path.parents):
+            parser.error(parent_error)
+    if (path_lexists(args.work_dir) or path_lexists(args.output) or args.output in paths.values()
+            or args.output.is_relative_to(args.work_dir)
+            or args.work_dir.is_relative_to(args.output)):
         parser.error("work directory and report must be new paths, outside each other, and must not alias inputs")
     args.work_dir.mkdir(parents=True, mode=0o700)
     before = provenance(paths)
@@ -399,7 +416,8 @@ def benchmark(argv=None) -> int:
                 sample["measurements"] = values
             if measurement["status"] != "completed" or measurement["exit_code"] != 0:
                 raise ValueError("export process failed")
-            validate_measurements(values)
+            if not values:
+                raise ValueError("worker returned no measurements")
             output = fingerprint(export, directory / "parser.log", args.checkpoints, before["input"]["bytes"])
             values.update(output_bytes=output["output_bytes"], parquet_bytes=output["parquet_bytes"],
                           input_mib_per_second=before["input"]["bytes"] / (1024 ** 2) / values["wall_seconds"])
@@ -448,10 +466,15 @@ def main(argv=None) -> int:
         return 1
 
 
-if __name__ == "__main__":
+def cli():
     if len(sys.argv) == 5 and sys.argv[1] == "--worker":
         request = strict_json(Path(sys.argv[2]).read_text(encoding="utf-8"))
         result = measure(request["command"], Path(sys.argv[4]), request["timeout"])
         atomic_write_json(Path(sys.argv[3]), result, indent=None, ensure_ascii=True, allow_nan=False)
-    else:
-        raise SystemExit(main())
+        return 0
+    return main()
+
+
+if __name__ == "__main__":
+    with sc.termination_signals():
+        raise SystemExit(cli())

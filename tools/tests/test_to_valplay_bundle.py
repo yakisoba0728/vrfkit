@@ -5,6 +5,8 @@ import json
 import math
 import os
 import re
+import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -17,7 +19,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, read_parquet
+from support import (DEEP_JSON, TempDirTestCase, denied_lstat, dictionary_columns, read_parquet,
+                     refused_symlink, run_cli)
 import to_valplay_bundle as bundle
 
 
@@ -99,10 +102,15 @@ SPECS = {
 }
 
 
-def write_table(path: Path, rows, spec: dict) -> None:
-    pq.write_table(pa.table({
+def make_table(rows, spec, **overrides):
+    rows = list(rows)
+    return pa.table({
         name: pa.array([row.get(key or name, default) for row in rows], type=kind)
-        for name, (kind, key, default) in spec.items()}), path)
+        for name, (kind, key, default) in spec.items()} | overrides)
+
+
+def write_table(path: Path, rows, spec: dict) -> None:
+    pq.write_table(rows if isinstance(rows, pa.Table) else make_table(rows, spec), path)
 
 
 #: One innocuous replicated property, so a case about another table still
@@ -138,7 +146,7 @@ def write_export(path: Path, fields=MINIMAL_FIELD_ROWS, *, actors=(), movement=(
     path.mkdir(parents=True)
     for name, rows in (("fields", fields), ("actors", actors), ("movement", movement),
                        ("net_guids", net_guids), ("events", timeline)):
-        write_table(path / f"{name}.parquet", list(rows), SPECS[name])
+        write_table(path / f"{name}.parquet", rows, SPECS[name])
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return path
 
@@ -178,19 +186,39 @@ def run(fields=MINIMAL_FIELD_ROWS, *, verbose=False, **tables) -> Converted:
     return Converted(summary, files, printed.getvalue())
 
 
-class RequiredInputTests(unittest.TestCase):
+def drop_empty_column(export, table, column):
+    """Keep the table schema except for one required column, with no rows."""
+    path = export / f"{table}.parquet"
+    pq.write_table(read_parquet(path).slice(0, 0).drop([column]), path)
+
+
+class RequiredInputTests(TempDirTestCase):
     """`vrfkit export` writes every table and the manifest in one transaction;
     an export missing one is refused, naming it, before anything is written."""
 
     def test_each_missing_input_is_named_and_nothing_is_written(self):
+        template = write_export(self.tmp() / "template")
         for name in ("manifest.json", "fields.parquet", "actors.parquet",
                      "net_guids.parquet", "events.parquet", "movement.parquet"):
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                export = write_export(Path(tmp) / "export")
+            with self.subTest(name):
+                root = self.tmp()
+                export = shutil.copytree(template, root / "export")
                 (export / name).unlink()
                 with self.assertRaisesRegex(FileNotFoundError, f"^{re.escape(name)} not found"):
-                    bundle.convert(export, Path(tmp) / "out" / "bundle")
-                self.assertFalse((Path(tmp) / "out").exists())
+                    bundle.convert(export, root / "out" / "bundle")
+                self.assertFalse((root / "out").exists())
+
+    def test_empty_tables_missing_a_required_column_are_refused(self):
+        template = write_export(self.tmp() / "template")
+        for table in ("fields", "movement"):
+            for column in SPECS[table]:
+                with self.subTest(table=table, column=column):
+                    root = self.tmp()
+                    export = shutil.copytree(template, root / "export")
+                    drop_empty_column(export, table, column)
+                    with self.assertRaisesRegex((ValueError, KeyError), column):
+                        bundle.convert(export, root / "bundle")
+                    self.assertEqual(list(root.iterdir()), [export])
 
 
 class MovementCollapseTests(unittest.TestCase):
@@ -210,6 +238,40 @@ class MovementCollapseTests(unittest.TestCase):
         self.assertEqual(len(lines), 2, lines)
         self.assertIn('"x":2', lines[0])
         self.assertIn('"x":3', lines[1])
+
+    def test_out_of_range_and_negative_movement_keys_fail_the_cli(self):
+        for column, values in (
+            ("character_net_guid", [2**32, 0]),
+            ("character_net_guid", [-1, 0]),
+            ("packet_id", [2**32 + 1, 1]),
+            ("packet_id", [-1, 1]),
+        ):
+            with self.subTest(column=column, values=values), \
+                    tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                export = write_export(root / "export", movement=[
+                    {"time_ms": 1, "packet_id": 1, "char": 0, "pos_x": 1.0},
+                    {"time_ms": 2, "packet_id": 1, "char": 0, "pos_x": 2.0},
+                ])
+                path = export / "movement.parquet"
+                table = read_parquet(path)
+                index = table.schema.get_field_index(column)
+                table = table.set_column(
+                    index, column, pa.array(values, type=pa.int64()))
+                pq.write_table(table, path)
+                output = root / "bundle"
+                stderr = io.StringIO()
+                with (mock.patch.object(
+                        sys, "argv",
+                        ["to_valplay_bundle.py", str(export), "-o", str(output)]),
+                      mock.patch.object(bundle.gc, "disable"),
+                      contextlib.redirect_stdout(io.StringIO()),
+                      contextlib.redirect_stderr(stderr),
+                      self.assertRaises(SystemExit) as raised):
+                    bundle.main()
+                self.assertNotIn(raised.exception.code, (0, None))
+                self.assertIn(column, f"{raised.exception} {stderr.getvalue()}")
+                self.assertFalse(output.exists())
 
 
 #: float32 values where a vectorised shortcut and the per-value encoder can
@@ -286,6 +348,20 @@ class MovementTextRuleTests(unittest.TestCase):
         with numpy.errstate(invalid="raise"):
             for shorten in (True, False):
                 self.assertEqual(column_text(values, shorten=shorten), ["NaN", "NaN"])
+
+    def test_double_inputs_use_one_precision_rule_across_positional_boundaries(self):
+        values = numpy.array([0.1234567890123, 0.0001234567890123, 1.23456789e-6,
+                              -0.0, 0.0, 1e6, 1000000.125, float("inf"), float("nan")])
+        for shorten in (True, False):
+            texts, indices = bundle._json_scalar_column(values, shorten=shorten)
+            expected = [bundle._JSON.encode(bundle._f32_shortest(v) if shorten else v)
+                        for v in values.tolist()]
+            self.assertEqual(texts.take(indices).to_pylist(), expected)
+
+    def test_finite_positions_cannot_become_uncounted_infinities(self):
+        for value in (1e40, -1e40):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "float32"):
+                bundle._json_scalar_column(numpy.array([value]), shorten=True)
 
     def test_a_candidate_rounded_past_float32_is_skipped_on_every_python(self):
         # struct.pack("f", x) past FLT_MAX returns inf on 3.12 and raises
@@ -449,14 +525,19 @@ class MovementLineAssemblyTests(TempDirTestCase):
                 with self.assertRaisesRegex(ValueError, column):
                     bundle._write_movement(path, out, False)
 
-    def test_only_the_arrays_own_bytes_are_written(self):
-        """A slice shares its parent's data buffer, so the buffer holds bytes
-        before and after the slice's values; only the values are the text."""
-        sliced = pa.array(["a", "bb", "ccc", "dddd"], type=pa.string()).slice(1, 2)
-        self.assertEqual(bytes(bundle._string_bytes(sliced)), b"bbccc")
-
 
 class TransactionalConversionTests(TempDirTestCase):
+    def test_event_lines_stay_lf_with_windows_text_translation(self):
+        def windows_open(path, mode, *, encoding=None, newline=None):
+            if "b" not in mode and newline is None:
+                newline = "\r\n"
+            return open(path, mode, encoding=encoding, newline=newline)
+
+        with mock.patch.object(bundle, "open", windows_open, create=True):
+            events = run().files["events.ndjson"]
+        self.assertTrue(events.endswith(b"\n"))
+        self.assertNotIn(b"\r", events)
+
     @staticmethod
     def snapshot(path: Path) -> dict[str, bytes]:
         return {
@@ -499,6 +580,35 @@ class TransactionalConversionTests(TempDirTestCase):
         self.assertEqual(
             [p for p in root.iterdir() if p.name.startswith(".bundle.")], []
         )
+
+    def test_empty_table_missing_a_required_column_preserves_existing_bundle(self):
+        for table, column in (("fields", "value_str"), ("movement", "pos_x")):
+            with self.subTest(table=table):
+                root = self.tmp()
+                export = write_export(root / "export", movement=[
+                    {"time_ms": 1, "packet_id": 1, "char": 5, "pos_x": 1.0}])
+                output = root / "bundle"
+                bundle.convert(export, output)
+                before = self.snapshot(output)
+                self.assertTrue(before["events.ndjson"] and before["movement.ndjson"])
+                drop_empty_column(export, table, column)
+                with self.assertRaisesRegex((ValueError, KeyError), column):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+                self.assertEqual(set(root.iterdir()), {export, output})
+
+    def test_long_destination_can_be_staged_and_replaced(self):
+        # Leave room for only one of the old staging / backup suffixes,
+        # then for neither. Keep the Windows path short in UTF-16 units.
+        root = self.tmp()
+        export = write_export(root / "export")
+        for size in (80, 84):
+            output = root / ("\uc6d0" * size)
+            output.mkdir()
+            with self.subTest(size=size):
+                bundle.convert(export, output)
+                self.assertTrue((output / "manifest.json").is_file())
+                self.assertFalse(list(root.glob(".bundle.*")))
 
     def test_empty_directory_and_same_replay_can_be_published(self):
         root = self.tmp()
@@ -576,14 +686,10 @@ class TransactionalConversionTests(TempDirTestCase):
         target = root / "target"
         target.mkdir()
         output = root / "bundle"
-        try:
-            output.symlink_to(target, target_is_directory=True)
-        except OSError as exc:
-            self.skipTest(str(exc))
-        with self.assertRaises(ValueError):
-            bundle.convert(export, output)
-        self.assertTrue(output.is_symlink())
-        self.assertEqual(list(target.iterdir()), [])
+        with refused_symlink(output, target, "lstat", directory=True):
+            with self.assertRaisesRegex(ValueError, "refusing linked bundle"):
+                bundle.convert(export, output)
+            self.assertEqual(list(target.iterdir()), [])
 
     def test_success_never_modifies_the_source_manifest(self):
         root = self.tmp()
@@ -619,29 +725,271 @@ class TransactionalConversionTests(TempDirTestCase):
             bundle.convert(root / "export", root / "bundle")
         self.assertNotIn("Conversion ", printed.getvalue())
 
-    def test_backup_cleanup_failure_does_not_turn_a_committed_publish_into_failure(self):
-        root = self.tmp()
-        staging = root / ".bundle.staging"
-        output = root / "bundle"
-        export = write_export(root / "export")
-        bundle.convert(export, output)
-        before = self.snapshot(output)
+    def publish_fixture(self):
+        root, _, output, before = self.existing_bundle()
         key = json.loads(before["manifest.json"])["adapter"]["source_key"]
-        staging.mkdir()
+        transaction = root / ".bundle.staging"
+        staging = transaction / "new"
+        staging.mkdir(parents=True)
         (staging / "manifest.json").write_text("new", encoding="utf-8")
+        return transaction, output, key, before
 
+    def test_backup_cleanup_failure_does_not_turn_a_committed_publish_into_failure(self):
+        transaction, output, key, before = self.publish_fixture()
         stderr = io.StringIO()
         with (mock.patch.object(bundle, "_remove_old_bundle", side_effect=OSError("busy")),
               contextlib.redirect_stderr(stderr)):
-            bundle._publish_bundle(staging, output, key)
+            bundle._publish_bundle(transaction, output, key)
 
         self.assertEqual(
             (output / "manifest.json").read_text(encoding="utf-8"), "new"
         )
-        backups = list(root.glob(".bundle.backup.*"))
-        self.assertEqual(len(backups), 1, backups)
-        self.assertEqual(self.snapshot(backups[0]), before)
+        self.assertEqual(self.snapshot(transaction / "old"), before)
+        self.assertIn(str(transaction / "old"), stderr.getvalue())
         self.assertIn("backup", stderr.getvalue().lower())
+
+    @staticmethod
+    def broken_stderr(kind):
+        if kind == "closed":
+            stream = io.StringIO()
+            stream.close()
+            return stream
+        stream = mock.Mock(encoding="utf-8")
+        stream.write.side_effect = OSError("stderr closed")
+        return stream
+
+    def test_stage_cleanup_and_stderr_failures_keep_the_original_error(self):
+        for kind in ("closed", "broken"):
+            with self.subTest(kind=kind):
+                root = self.tmp()
+                export = write_export(root / "export")
+                output = root / "bundle"
+                with (mock.patch.object(bundle, "_convert_into",
+                                        side_effect=ValueError("convert failed")),
+                      mock.patch.object(bundle, "remove_tree",
+                                        side_effect=OSError("rmtree denied")),
+                      contextlib.redirect_stderr(self.broken_stderr(kind)),
+                      self.assertRaisesRegex(ValueError, "^convert failed$")):
+                    bundle.convert(export, output)
+                self.assertFalse(output.exists())
+                leftover, = root.glob(".bundle.*")
+                self.assertTrue(leftover.is_dir())
+
+    def test_backup_cleanup_failure_with_broken_stderr_still_publishes(self):
+        for kind in ("closed", "broken"):
+            with self.subTest(kind=kind):
+                root, export, output, before = self.existing_bundle()
+                with (mock.patch.object(bundle, "_remove_old_bundle",
+                                        side_effect=OSError("busy")),
+                      contextlib.redirect_stderr(self.broken_stderr(kind)),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    result = bundle.convert(export, output)
+                self.assertIn("tally", result)
+                self.assertNotEqual(self.snapshot(output)["manifest.json"],
+                                    before["manifest.json"])
+                transaction, = root.glob(".bundle.*")
+                self.assertEqual(self.snapshot(transaction / "old"), before)
+                self.assertFalse((transaction / "new").exists())
+
+    def existing_bundle(self):
+        root = self.tmp().resolve()
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        (export / "manifest.json").write_text(json.dumps({**MANIFEST, "replay_version": "changed"}),
+                                              encoding="utf-8")
+        return root, export, output, before
+
+    def test_denied_lstat_on_existing_or_absent_backup_refuses_publish(self):
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                transaction, output, key, before = self.publish_fixture()
+                backup = transaction / "old"
+                if exists:
+                    backup.mkdir()
+                    (backup / "marker").write_bytes(b"keep")
+                with denied_lstat(backup), self.assertRaises(PermissionError):
+                    bundle._publish_bundle(transaction, output, key)
+                self.assertEqual(self.snapshot(output), before)
+                if exists:
+                    self.assertEqual(self.snapshot(backup), {"marker": b"keep"})
+                else:
+                    self.assertFalse(backup.exists())
+
+    def test_rollback_with_denied_lstat_keeps_and_names_previous_bundle(self):
+        transaction, output, key, before = self.publish_fixture()
+        backup = transaction / "old"
+        real_replace = os.replace
+        stderr = io.StringIO()
+        with contextlib.ExitStack() as denied:
+            def fail_publish(src, dst):
+                if Path(dst).resolve() == output:
+                    denied.enter_context(denied_lstat(backup))
+                    raise OSError("rename failed")
+                return real_replace(src, dst)
+            with (mock.patch.object(bundle.os, "replace", side_effect=fail_publish),
+                  contextlib.redirect_stderr(stderr),
+                  self.assertRaises(OSError) as raised):
+                bundle._publish_bundle(transaction, output, key)
+        self.assertEqual(self.snapshot(backup), before)
+        self.assertFalse(output.exists())
+        self.assertIn(str(backup), f"{raised.exception}\n{stderr.getvalue()}")
+
+    def test_interrupt_after_moving_old_bundle_restores_it(self):
+        root, export, output, before = self.existing_bundle()
+        real_replace = os.replace
+
+        def interrupt_after_old(src, dst):
+            real_replace(src, dst)
+            if Path(src).resolve() == output.resolve():
+                raise KeyboardInterrupt
+
+        with (mock.patch.object(bundle, "_convert_into", return_value={}),
+              mock.patch.object(bundle.os, "replace", side_effect=interrupt_after_old),
+              self.assertRaises(KeyboardInterrupt)):
+            bundle.convert(export, output)
+        self.assertEqual((self.snapshot(output), sorted(p.name for p in root.iterdir())),
+                         (before, ["bundle", "export"]))
+
+    def test_interrupt_after_final_rename_keeps_new_and_names_previous_bundle(self):
+        root, export, output, before = self.existing_bundle()
+        replace = os.replace
+
+        def interrupt(src, dst):
+            replace(src, dst)
+            if Path(dst) == output:
+                raise KeyboardInterrupt
+
+        stderr = io.StringIO()
+        with (mock.patch.object(bundle.os, "replace", side_effect=interrupt),
+              contextlib.redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt)):
+            bundle.convert(export, output)
+        self.assertNotEqual(self.snapshot(output)["manifest.json"], before["manifest.json"])
+        old, = (p.parent for p in root.rglob("manifest.json") if p.read_bytes() == before["manifest.json"])
+        self.assertIn(str(old), stderr.getvalue())
+        self.assertEqual(self.snapshot(old), before)
+
+    def test_publish_does_not_need_a_backup_placeholder_rmdir(self):
+        root, real_rmdir = self.tmp(), Path.rmdir
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+
+        def refuse_backup_rmdir(path):
+            if path.name.startswith(".bundle.backup."):
+                raise OSError("busy")
+            return real_rmdir(path)
+
+        with mock.patch.object(Path, "rmdir", refuse_backup_rmdir):
+            bundle.convert(export, output)
+        self.assertEqual((self.snapshot(output), sorted(p.name for p in root.iterdir())),
+                         (before, ["bundle", "export"]))
+
+    def test_failed_rollback_keeps_old_bundle_and_names_its_path(self):
+        root, export, output, before = self.existing_bundle()
+        real_replace = os.replace
+
+        def fail_publish(src, dst):
+            if Path(dst).resolve() == output:
+                raise OSError("rename failed")
+            return real_replace(src, dst)
+        stderr = io.StringIO()
+        with (mock.patch.object(bundle.os, "replace", side_effect=fail_publish),
+              contextlib.redirect_stderr(stderr),
+              self.assertRaises(OSError) as raised):
+            bundle.convert(export, output)
+        old, = (p.parent for p in root.rglob("manifest.json") if p.read_bytes() == before["manifest.json"])
+        self.assertEqual(self.snapshot(old), before)
+        self.assertIn(str(old), f"{raised.exception}\n{stderr.getvalue()}")
+
+    def test_ambiguous_nonfinite_and_malformed_manifests_are_refused(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        field = {"handle": 20, "name": "DamageRecieved"}
+        combat = {"path": CombatReportLeafNameTests.GROUP, "fields": [field]}
+        tags = {"path": "NetworkGameplayTagNodeIndex", "fields": [field]}
+        bad_groups = [
+            {}, [None], [{}], [dict(combat, fields={})], [dict(combat, path=None)],
+            [dict(combat, path=1)], [combat, combat], [tags, tags],
+            [dict(tags, fields=[{"handle": 0}])],
+            [dict(combat, fields=[field, dict(field, name="HitsRecieved")])],
+            [dict(combat, fields=[{"name": "missing handle"}])],
+            [dict(combat, fields=[dict(field, name=7)])],
+            *([dict(combat, fields=[dict(field, handle=h)])] for h in (True, -1, 1 << 32, "20")),
+        ]
+        for text in ('{"x":1,"x":2}', '{"x":NaN}', '{"x":1e309}', '[]', '{"guid":1}',
+                     '{"guid":[0,0,0,false]}', '{"source_file":7}',
+                     *(json.dumps({"net_field_export_groups": g}) for g in bad_groups)):
+            with self.subTest(text=text):
+                (export / "manifest.json").write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    bundle.convert(export, output)
+                self.assertFalse(output.exists())
+                self.assertFalse(list(root.glob(".bundle.*")))
+
+    def test_existing_bundle_must_have_an_unambiguous_integer_schema_version(self):
+        root = self.tmp()
+        export = write_export(root / "export")
+        output = root / "bundle"
+        bundle.convert(export, output)
+        path = output / "manifest.json"
+        previous = json.loads(path.read_bytes())
+        version = previous["bundle_schema_version"]
+        for text in (json.dumps(dict(previous, bundle_schema_version=float(version))),
+                     '{"converter":"foreign",' + json.dumps(previous)[1:]):
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(text=text[:40]):
+                with self.assertRaisesRegex(ValueError, "refusing to replace"):
+                    bundle.convert(export, output)
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_malformed_registry_does_not_replace_existing_bundle(self):
+        root = self.tmp()
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        for guid, outer in ((1.0, 2), (1, -1)):
+            with self.subTest(guid=guid, outer=outer):
+                pq.write_table(pa.table({"net_guid": [guid], "outer_net_guid": [outer], "path": ["A"]}),
+                               export / "net_guids.parquet")
+                with self.assertRaisesRegex(ValueError, "net_guid"):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+                self.assertFalse(list(root.glob(".bundle.*")))
+
+    def test_invalid_replicated_movement_does_not_replace_existing_bundle(self):
+        root = self.tmp()
+        export, output = write_export(root / "export"), root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        for text in ('{"location":{"x":0,"x":1}}', '[]', 'null', '{"location":{"x":1e309}}', DEEP_JSON):
+            with self.subTest(prefix=text[:32]):
+                row = dict(MINIMAL_FIELD_ROWS[0], field_name="ReplicatedMovement", value_i64=None, value_str=text)
+                write_table(export / "fields.parquet", [row], SPECS["fields"])
+                with self.assertRaises(ValueError):
+                    bundle.convert(export, output)
+                self.assertEqual(self.snapshot(output), before)
+                self.assertFalse(list(root.glob(".bundle.*")))
+
+    def test_duplicate_key_manifest_does_not_replace_existing_bundle(self):
+        root = self.tmp()
+        export = write_export(root / "export", manifest={
+            "source_file": "match.vrf", "guid": [1, 2, 3, 4], "replay_version": "5.3.2"})
+        output = root / "bundle"
+        bundle.convert(export, output)
+        before = self.snapshot(output)
+        (export / "manifest.json").write_text(
+            '{"source_file":"match.vrf","guid":[1,2,3,4],'
+            '"replay_version":"5.3.2","replay_version":"changed"}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            bundle.convert(export, output)
+        with mock.patch.object(bundle.gc, "disable"), self.assertRaises(SystemExit) as raised:
+            run_cli(bundle.main, export, "-o", output, prog="to_valplay_bundle.py")
+        self.assertNotIn(raised.exception.code, (0, None))
+        self.assertIn("FAILED:", str(raised.exception))
+        self.assertEqual(self.snapshot(output), before)
+        self.assertFalse(list(root.glob(".bundle.*")))
 
 
 class DefaultOutputTests(TempDirTestCase):
@@ -668,8 +1016,58 @@ class DefaultOutputTests(TempDirTestCase):
             self.assertEqual(path.parent, name.parent)
             self.assertNotIn(":", path.name)
 
+    def test_overlong_stems_are_bounded_on_utf8_boundaries(self):
+        tmp = self.tmp()
+        for source, char in (
+            ("a" * 250 + ".vrf", "a"),
+            ("\u00e9" * 130 + ".vrf", "\u00e9"),
+            ("\uc6d0" * 100 + ".vrf", "\uc6d0"),
+        ):
+            with self.subTest(char=char):
+                name = bundle._default_output(tmp, {"source_file": source}).name
+                stem, separator, digest = name.rpartition("-")
+                self.assertLessEqual(len(name.encode("utf-8")), 255)
+                self.assertEqual(separator, "-")
+                self.assertRegex(digest, r"^[0-9a-f]{12}$")
+                self.assertTrue(stem and set(stem) == {char}, name)
+
+
+class StdioEncodingTests(TempDirTestCase):
+    def test_bundle_is_published_before_the_summary_on_strict_stdout(self):
+        root = self.tmp()
+        output = root / "bundle-\uacb0\uacfc"
+        with mock.patch.object(bundle.gc, "disable"):
+            _, stdout, stderr = run_cli(bundle.main, write_export(root / "export"), "-o", output,
+                                        prog="to_valplay_bundle.py", encoding="cp1252")
+        self.assertTrue((output / "manifest.json").is_file(), stderr)
+        self.assertIn(r"bundle-\uacb0\uacfc", stdout)
+
+    def test_missing_export_diagnostic_on_strict_stderr(self):
+        with mock.patch.object(bundle.gc, "disable"), self.assertRaises(SystemExit) as raised:
+            run_cli(bundle.main, self.tmp() / "\uacb0\uacfc-export",
+                    prog="to_valplay_bundle.py", encoding="cp1252")
+        self.assertIn(r"\uacb0\uacfc-export", str(raised.exception))
+
 
 class ShotEventTests(unittest.TestCase):
+    def test_nonfinite_effect_scalars_and_vectors_are_counted_as_unreadable(self):
+        tags = {1: "FiringState.AmmoRemaining", 2: "FiringState.AttackVector.1"}
+        for value in (math.nan, math.inf, -math.inf):
+            with self.subTest(value=value):
+                scalar = bytes.fromhex("02021010021240") + struct.pack("<f", value) + b"\0\0"
+                vector = bytes.fromhex("02021810041a8102") + struct.pack("<3d", 1, value, 3) + b"\0\0"
+                blobs = bundle._EffectBlobs(floats=bundle._EffectBlob(scalar, len(scalar) * 8),
+                                            vectors=bundle._EffectBlob(vector, len(vector) * 8))
+                tally = bundle._Tally()
+                event = bundle._build_shot_event(bundle._ShotContext(tags), 1, 2, 3, 4, 5,
+                                                 {"EffectID": 9}, blobs, tally)
+                self.assertEqual(event["shot"]["effect_id"], 9)
+                self.assertIsNone(event["shot"]["ammo_remaining"])
+                self.assertEqual(event["shot"]["attack_vectors"], [])
+                self.assertEqual(tally["effect_half_read_pairs"], 2)
+                self.assertEqual(tally["effect_array_residual_bits"], 0)
+                json.dumps(event, allow_nan=False)
+
     def build_shot(self, scalar_params: dict) -> dict:
         return bundle._build_shot_event(
             bundle._ShotContext({}),
@@ -811,6 +1209,12 @@ class EffectBlobBitLengthTests(unittest.TestCase):
     def test_absent_blob_decodes_to_an_empty_mapping(self):
         self.assertEqual(bundle._decode_effect_blob(None, self.SPEC, {}), {})
 
+    def test_a_none_tag_label_is_kept_and_unmapped_tags_fall_back(self):
+        decoded = bundle._decode_effect_blob(
+            bundle._EffectBlob(self.BLOB, 400), self.SPEC, {284: None})
+        self.assertEqual(decoded, {None: 1.0, "263": 5.0, "286": 1.0,
+                                   "285": -1509722752.0})
+
 
 class EffectFramingTallyTests(unittest.TestCase):
     """Bits a blob's framing leaves unaccounted for reach
@@ -830,6 +1234,26 @@ class EffectFramingTallyTests(unittest.TestCase):
     def test_a_well_formed_array_leaves_nothing(self):
         self.assertEqual(self.residual(self.ONE_ELEMENT), ([(284, 1.0)], 0))
 
+    def test_intpacked_stops_at_the_unsigned_32_bit_boundary(self):
+        for offset in (0, 3):
+            for encoded in (bytes([1, 1, 1, 1, 32]), bytes([1, 1, 1, 1, 1, 0])):
+                with self.subTest(offset=offset, encoded=encoded):
+                    raw = (int.from_bytes(encoded, "little") << offset).to_bytes(7, "little")
+                    reader = bundle._BitReader(raw, offset + 8 * len(encoded))
+                    reader.skip_bits(offset)
+                    with self.assertRaises(ValueError):
+                        reader.read_int_packed()
+                    self.assertEqual(reader.tell(), offset + 40)
+        self.assertEqual(bundle._BitReader(bytes([255] * 4 + [30]), 40).read_int_packed(), 2**32 - 1)
+
+    def test_an_overflowing_tag_is_a_half_pair_and_cannot_consume_the_value(self):
+        data = bytes.fromhex("02021050 0101010120 12400000803f0000")
+        tally = bundle._Tally()
+        self.assertEqual(bundle._decode_effect_elements(data, len(data) * 8, self.SPEC, tally),
+                         [(None, 1.0)])
+        self.assertEqual(tally["effect_half_read_pairs"], 1)
+        self.assertEqual(tally["effect_array_residual_bits"], 0)
+
     def test_a_tail_after_the_terminator_is_counted(self):
         self.assertEqual(self.residual(self.ONE_ELEMENT + bytes(6)), ([(284, 1.0)], 1))
 
@@ -843,7 +1267,7 @@ class EffectFramingTallyTests(unittest.TestCase):
         self.assertEqual(self.residual(bytes([0xFF, 0x04]) + bytes(40), 336), ([], 1))
 
     def test_an_unreadable_count_with_bits_left_is_counted(self):
-        # Six continuation bytes overflow IntPacked's 35-bit limit.
+        # The sixth continuation byte is outside the u32 window.
         self.assertEqual(self.residual(bytes([0xFF] * 6) + bytes(10)), ([], 1))
 
     def test_an_empty_array_is_not_counted(self):
@@ -851,6 +1275,11 @@ class EffectFramingTallyTests(unittest.TestCase):
         # the Rust decoder also accepts.
         self.assertEqual(self.residual(b"\x00"), ([], 0))
         self.assertEqual(self.residual(b"\x00\x00"), ([], 0))
+
+    def test_a_non_target_handle_is_skipped_with_its_payload(self):
+        # Handle 9 carries an 8-bit payload between tag 7 and value 8.
+        data = bytes.fromhex("0202102039041410ff12400000803f0000")
+        self.assertEqual(self.residual(data), ([(284, 1.0)], 0))
 
     def test_a_declared_element_that_never_arrives_is_a_half_read_pair(self):
         # Count 2, but only element 0 arrives before the array terminator.
@@ -1410,6 +1839,120 @@ class RpcObjectIdentityTests(unittest.TestCase):
         self.assertEqual(result.tally["rpc_param_collisions"], 0)
 
 
+class MultiRowRpcGroupTests(unittest.TestCase):
+    """The first named row identifies the RPC even if parameter names differ."""
+
+    def check_call(self, rows, name, payload, unnamed=1):
+        result = run(rows)
+        first = rows[0]
+        expected = json.dumps({
+            "type": "rpc_received", "time_ms": first["time_ms"], "function_name": name,
+            "actor_net_guid": first["actor"], "object_net_guid": first["object"], "payload": payload,
+        }, separators=(",", ":")) + "\n"
+        self.assertEqual(result.files["events.ndjson"], expected.encode())
+        self.assertEqual(result.tally["rpc_param_collisions"], 1)
+        self.assertEqual(result.tally["unnamed_rpc_rows"], unnamed)
+        for counter in ("unnamed_rpc_invocations", "multi_typed_rows", "raw_blobs_unavailable"):
+            self.assertEqual(result.tally[counter], 0, counter)
+
+    def test_plain_multi_row_group_pins_escaped_bytes_falsey_null_and_raw(self):
+        common = {"time_ms": 15, "packet_id": 2, "actor": 7, "object": 0,
+                  "group_path": RPC_GROUP, "handle": 4}
+        name = 'Fn"\n\\\u00e9'
+        rows = [
+            {**common, "field_name": f"{name}.Zero", "bit_count": 8, "value_i64": 0},
+            {**common, "field_name": "Other.Missing", "bit_count": 0},
+            {**common, "field_name": f"{name}.Flag", "bit_count": 1, "value_bool": False},
+            {**common, "field_name": "Other.Text", "bit_count": 0, "value_str": ""},
+            {**common, "field_name": f"{name}.Raw", "bit_count": 16, "raw_bits": b"\x01\x02"},
+            {**common, "field_name": name, "bit_count": 8, "value_i64": 9},
+            {**common, "field_name": f"Other.{name}", "bit_count": 8, "value_i64": 11},
+            {**common, "field_name": f"{name}.TypedRaw", "bit_count": 8,
+             "raw_bits": b"\x07", "value_i64": 7},
+        ]
+        payload = {"Zero": 0, "Flag": False, "Text": "",
+                   "Raw": {"BitCount": 16, "Data": "AQI="},
+                   name: 11, "TypedRaw": 7}
+        self.check_call(rows, name, payload, unnamed=0)
+        rows[1].update(field_name=None, bit_count=3, raw_bits=b"\x05")
+        self.check_call(rows, name, payload)
+
+    def test_damage_aliases_collide_and_raw_blobs_keep_types(self):
+        damage = "MulticastNotifyDamage_Point"
+        common = {"time_ms": 20, "packet_id": 2, "actor": 7, "object": 3,
+                  "group_path": RPC_GROUP, "handle": 1}
+        rows = [
+            {**common, "field_name": f"{damage}.bDamageKilledTarget",
+             "bit_count": 1, "value_bool": True},
+            {**common, "field_name": f"{damage}.DamageKilledTarget",
+             "bit_count": 1, "value_bool": False},
+            {**common, "field_name": f"{damage}.bAliveAfterDamage",
+             "bit_count": 1, "value_bool": False},
+            {**common, "field_name": f"{damage}.LifeChangeEvents",
+             "bit_count": 16, "raw_bits": b"\x02\x01", "value_str": "[{}]"},
+            {**common, "field_name": f"{damage}.DeathMontageEffectOverrideContext",
+             "bit_count": 8, "raw_bits": b"\x00"},
+            {**common, "field_name": None, "bit_count": 3, "raw_bits": b"\x05"},
+        ]
+        payload = {
+            "DamageKilledTarget": False,
+            "AliveAfterDamage": False,
+            "LifeChangeEvents": {"BitCount": 16, "Data": "AgE=",
+                                 "TypeName": "LifeChangeEvents"},
+            "DeathMontageEffectOverrideContext": {
+                "BitCount": 8, "Data": "AA==",
+                "TypeName": "DeathMontageEffectOverrideContext"},
+        }
+        self.check_call(rows, damage, payload)
+
+    def test_bracketed_and_shot_multi_row_groups_keep_order_and_counts(self):
+        bracket = {"time_ms": 30, "packet_id": 3, "actor": 2, "object": 22,
+                   "group_path": RPC_GROUP, "handle": 8}
+        shot = {**bracket, "group_path": SHOT_RPC, "handle": 9, "channel_index": 1}
+
+        def shot_row(name, **values):
+            return {**shot, "field_name": "ReplayPlayContinuousEffectAtLocation." + name, **values}
+
+        rows = [
+            {**bracket, "field_name": "Notify.Items[0].Id",
+             "bit_count": 16, "value_i64": 700},
+            {**bracket, "field_name": "Notify.Items",
+             "bit_count": 16, "raw_bits": b"\x02\xbc"},
+            shot_row("FloatValues", bit_count=8, raw_bits=b"\x00"),
+            shot_row("EffectID", bit_count=8, value_i64=0),
+            shot_row("bLocalEffect", bit_count=1, value_bool=False),
+            shot_row("248", bit_count=0, value_str="(1,2,3)"),
+            shot_row("249", bit_count=0, value_str="rot(0,0,0)"),
+        ]
+        manifest = {"net_field_export_groups": [{
+            "path": "NetworkGameplayTagNodeIndex",
+            "fields": [{"handle": 1, "name": "FiringState.AmmoRemaining"}],
+        }]}
+        result = run(rows, manifest=manifest)
+        events = result.events()
+        self.assertEqual(
+            [(e["type"], e.get("function_name")) for e in events],
+            [("rpc_received", "Notify"),
+             ("valorant_shot_received", None),
+             ("rpc_received", "ReplayPlayContinuousEffectAtLocation")],
+        )
+        self.assertEqual(events[0]["payload"],
+                         {"Items": {"BitCount": 16, "Data": "Arw="}})
+        self.assertEqual(events[2]["payload"], {
+            "FloatValues": {"BitCount": 8, "Data": "AA=="},
+            "EffectID": 0, "bLocalEffect": False,
+            "248": "(1,2,3)", "249": "rot(0,0,0)",
+        })
+        self.assertEqual((events[1]["shot"]["effect_id"],
+                          events[1]["shot"]["is_local_effect"],
+                          events[1]["shot"]["location"]),
+                         (0, False, {"x": 1, "y": 2, "z": 3}))
+        for counter in ("raw_blobs_unavailable", "fabricated_shot_locations",
+                        "fabricated_shot_rotations", "empty_gameplay_tag_table",
+                        "rpc_param_collisions", "multi_typed_rows"):
+            self.assertEqual(result.tally[counter], 0, counter)
+
+
 class PropertyKeyCollisionTallyTests(unittest.TestCase):
     """Same-named rows in one property event (struct members or array
     elements only `handle` tells apart, like the crosshair profile's
@@ -1597,6 +2140,49 @@ class TypedColumnTallyTests(unittest.TestCase):
     """More than one typed column set is counted as `multi_typed_rows`;
     raw_bits beside one typed value is not."""
 
+    def test_selected_blobs_and_numeric_flags_across_sliced_batches(self):
+        names = ["skip", "Health", None, "RoundInfos", "Damage.Amount", "Health"]
+        table = make_table(MINIMAL_FIELD_ROWS * len(names), SPECS["fields"],
+                           field_name=pa.array(names), raw_bits=pa.array([bytes([i]) for i in range(6)]),
+                           value_i64=pa.array([1, 0, None, 4, 5, 2**61 + 1]))
+        for sample in (table, dictionary_columns(table, "field_name", "group_path")):
+            batch = sample.to_batches()[0]
+            for parts in ([batch.slice(1)], [batch.slice(1, 1), batch.slice(2, 2), batch.slice(4)]):
+                result = bundle._load_field_columns(parts, {})
+                self.assertEqual(result.raw_bits, [None, b"\2", b"\3", None, None])
+                self.assertEqual(result.flat_number, b"\1\0\0\0\1")
+                self.assertEqual(result.typed, [0, None, 4, 5, 2**61 + 1])
+                self.assertEqual(result.field_name, names[1:])
+
+    def test_group_path_validity_follows_referenced_dictionary_entries(self):
+        column = pa.DictionaryArray.from_arrays(pa.array([0, 1, 0, None], pa.int8()),
+                                                 pa.array(["A_ClassNetCache", None]))
+        for sample in (column.slice(1, 1), column.slice(3, 1)):
+            with self.assertRaisesRegex(ValueError, "group_path.*null"):
+                bundle._group_path_ids(sample, {}, bytearray())
+        index, flags = {}, bytearray()
+        ids = bundle._group_path_ids(column.slice(2, 1), index, flags)
+        self.assertEqual((index, flags, ids), ({"A_ClassNetCache": 0}, b"\1", bytes(8)))
+
+    def test_group_paths_resolve_local_dictionaries_before_combining_chunks(self):
+        def words(values, ids):
+            return pa.DictionaryArray.from_arrays(pa.array(ids, pa.int8()), pa.array(values))
+
+        first = words(["A_ClassNetCache", None], [0])
+        second = words(["B", "A_ClassNetCache"], [0, 1])
+        index, flags = {}, bytearray()
+        ids = bundle._group_path_ids(pa.chunked_array([first, second]), index, flags)
+        self.assertEqual((index, flags), ({"A_ClassNetCache": 0, "B": 1}, b"\1\0\1"))
+        self.assertEqual(numpy.frombuffer(ids, dtype="<i8").tolist(), [0, 1, 0])
+        with self.assertRaisesRegex(ValueError, "group_path.*null"):
+            bundle._group_path_ids(pa.chunked_array([second, words([None, "B"], [0])]), {}, bytearray())
+
+        # Two local int8 dictionaries need more than 128 ids together.
+        groups = pa.chunked_array([words([str(start + i) for i in range(80)], range(80))
+                                   for start in (0, 80)])
+        ids = bundle._group_path_ids(groups, {}, bytearray())
+        self.assertEqual(numpy.frombuffer(ids, dtype="<i8").tolist(), list(range(160)))
+
     @staticmethod
     def _value(i64, f64, boolean, text, raw, bits, tally):
         row = pa.record_batch([pa.array([v]) for v in (i64, f64, boolean, text)],
@@ -1661,6 +2247,57 @@ class TypedColumnTallyTests(unittest.TestCase):
         self.assertEqual(tally["multi_typed_rows"], 0)
 
 
+class FieldIntegerContractTests(unittest.TestCase):
+    def test_non_integer_or_out_of_range_values_cannot_become_ids_or_widths(self):
+        for name in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
+                     "channel_index", "handle", "bit_count"):
+            for bad in (1.0, "1", True, -1, 2**32):
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                    run(make_table(MINIMAL_FIELD_ROWS, SPECS["fields"], **{name: pa.array([bad])}),
+                        timeline=[{"group": "roundStarted", "time1": 10}])
+        for name in ("object_net_guid", "bit_count"):
+            for bad in ("8", True, 1.5):
+                with self.subTest(name=name, nullable=bad), self.assertRaisesRegex(ValueError, name):
+                    run(make_table(MINIMAL_FIELD_ROWS * 2, SPECS["fields"], **{name: pa.array([bad, None])}))
+
+    def test_integer_dictionaries_preserve_nulls_and_large_unsigned_values(self):
+        def columns(**arrays):
+            table = make_table(MINIMAL_FIELD_ROWS * 2, SPECS["fields"], **arrays)
+            return bundle._load_field_columns(table.to_batches(), {})
+
+        for kind in (pa.uint32(), pa.int64()):
+            ids = pa.array([2**32 - 1, 1], kind).dictionary_encode()
+            for values, indices in (([5, None], [0, 1]), ([5], [0, None])):
+                guids = pa.DictionaryArray.from_arrays(pa.array(indices, pa.int8()), pa.array(values, kind))
+                with self.subTest(kind=kind, indices=indices):
+                    with self.subTest(required=True), self.assertRaisesRegex(ValueError, "actor_net_guid"):
+                        columns(actor_net_guid=guids)
+                    got = columns(actor_net_guid=ids, object_net_guid=guids, bit_count=guids)
+                    self.assertEqual(list(got.actor), [2**32 - 1, 1])
+                    self.assertEqual(list(got.obj), [5, -1])
+                    self.assertEqual(list(got.bit_count), [5, None])
+
+    def test_alternate_integer_widths_and_typed_missing_bit_count_are_valid(self):
+        row = {**MINIMAL_FIELD_ROWS[0], "field_name": "Blob", "raw_bits": b"\x01", "value_i64": None}
+        for kind in (pa.int32(), pa.int64(), pa.uint64()):
+            fields = make_table([row], SPECS["fields"], actor_net_guid=pa.array([101], kind),
+                                object_net_guid=pa.array([7], kind), bit_count=pa.array([8], kind))
+            event, = run(fields).events("export_group_received")
+            self.assertEqual((event["actor_net_guid"], event["object_net_guid"], event["payload"]),
+                             (101, 7, {"Blob": {"BitCount": 8, "Data": "AQ=="}}))
+        result = run([{**MINIMAL_FIELD_ROWS[0], "bit_count": None}])
+        self.assertEqual(result.events("export_group_received")[0]["payload"], {"Health": 100})
+        with self.assertRaisesRegex(ValueError, "bit_count"):
+            run([{**row, "bit_count": None}])
+
+    def test_movement_requires_unsigned_integer_clocks(self):
+        for name in ("time_ms", "packet_id", "character_net_guid"):
+            for bad in (-1, 2**32, 1.0, "1", True):
+                table = make_table([{}], SPECS["movement"], **{name: pa.array([bad])})
+                with self.subTest(column=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                    run(movement=table)
+
+
 class FabricatedShotGeometryTests(unittest.TestCase):
     """A shot with no readable location or rotation gets zeros, counted; a
     parsed (0,0,0) is real and not counted."""
@@ -1675,10 +2312,33 @@ class FabricatedShotGeometryTests(unittest.TestCase):
         for key, value, published, fabricated in (
             ("248", None, origin, 1),
             ("248", "(1,2)", origin, 1),
+            ("248", "(1,2,3", origin, 1),
+            ("248", "1,2,3)", origin, 1),
+            ("248", "1,2,3", origin, 1),
+            ("248", "((1,2,3))", origin, 1),
+            ("248", "(1,NaN,3)", origin, 1),
+            ("248", "(1,2,1e400)", origin, 1),
+            ("248", {"BitCount": 192}, origin, 1),
+            ("248", {"BitCount": 192, "Data": "abc"}, origin, 1),
+            ("248", {"BitCount": 192, "Data": 5}, origin, 1),
+            ("248", {"BitCount": 192, "Data": base64.b64encode(
+                struct.pack("<3d", -math.inf, 2, 3)).decode("ascii")}, origin, 1),
             ("248", "(1,2,3)", {"x": 1, "y": 2, "z": 3}, 0),
             ("248", "(0,0,0)", origin, 0),
             ("249", {"BitCount": 35, "Data": self.ROTATION}, pitch_yaw, 0),
+            ("249", {"BitCount": 3, "Data": "+A=="}, zero, 0),
             ("249", {"BitCount": 17, "Data": self.ROTATION}, zero, 1),
+            ("249", {"Data": self.ROTATION}, zero, 1),
+            ("249", {"BitCount": 35, "Data": self.ROTATION + "!"}, zero, 1),
+            ("249", "rot(1,2,-Infinity)", zero, 1),
+            ("249", "rot(1,2,3)", {"pitch": 1., "yaw": 2., "roll": 3.}, 0),
+            ("249", "(1,2,3)", {"pitch": 1., "yaw": 2., "roll": 3.}, 0),
+            ("249", "((1,2,3))", zero, 1),
+            ("249", "1,2,3", zero, 1),
+            ("249", "(1,2,3", zero, 1),
+            ("249", "1,2,3)", zero, 1),
+            ("249", "rot(1e300,2,3)", zero, 1),
+            ("249", {"pitch": 0.0, "yaw": math.nan, "roll": 0.0}, zero, 1),
         ):
             with self.subTest(key=key, value=value):
                 tally = bundle._Tally()
@@ -1690,6 +2350,50 @@ class FabricatedShotGeometryTests(unittest.TestCase):
                                   else ("rotation", "fabricated_shot_rotations"))
                 self.assertEqual(shot[field], published)
                 self.assertEqual(tally[counter], fabricated)
+
+    def test_shot_geometry_consumes_exact_windows_and_keeps_rpc_bytes(self):
+        xyz = struct.pack("<3d", 1, 2, 3)
+        rot = base64.b64decode(self.ROTATION)
+        cases = (
+            ("248", "location", {"x": 1, "y": 2, "z": 3},
+             ((192, xyz), (200, xyz), (184, xyz), (200, xyz + b"X"),
+              (192, xyz + b"X"), (192, xyz[:-1]))),
+            ("249", "rotation", {"pitch": 356.1932373046875, "yaw": 141.4324951171875, "roll": 0},
+             ((35, rot[:-1] + b"\xf9"), (200, rot), (40, rot), (35, rot + b"X"), (17, rot[:3]))),
+        )
+        for handle, field, expected, windows in cases:
+            result = run([
+                {"time_ms": 30 + i, "packet_id": 3 + i, "actor": 2, "object": 22,
+                 "channel_index": 1, "group_path": SHOT_RPC, "handle": 9,
+                 "field_name": "ReplayPlayContinuousEffectAtLocation." + handle,
+                 "bit_count": bits, "raw_bits": raw}
+                for i, (bits, raw) in enumerate(windows)])
+            shots = result.events("valorant_shot_received")
+            rpcs = result.events("rpc_received")
+            for i, (bits, raw) in enumerate(windows):
+                with self.subTest(handle=handle, bits=bits, size=len(raw)):
+                    self.assertEqual(shots[i]["shot"][field],
+                                     expected if i == 0 else dict.fromkeys(expected, 0))
+                    self.assertEqual(rpcs[i]["payload"][handle], {
+                        "BitCount": bits, "Data": base64.b64encode(raw).decode("ascii")})
+            with self.subTest(counter=field):
+                self.assertEqual(result.tally[f"fabricated_shot_{field}s"], len(windows) - 1)
+
+
+class RawSourcedRetentionTests(unittest.TestCase):
+    def test_only_raw_sourced_parameters_and_untyped_rows_retain_bytes(self):
+        sourced = [f"{name}.{param}" for name, params in bundle._RAW_SOURCED_RPC_PARAMS.items()
+                   for param in sorted(params)]
+        names = ["MulticastNotifyDamage_Point.RegionalDamage",
+                 "ReplayPlayContinuousEffectAtLocation.EffectID",
+                 "MulticastNotifyDamage_Point.LifeChangeEvents[0].LifeResult",
+                 *sourced, "MulticastNotifyDamage_Point.DamagedBone"]
+        raw = [bytes([i]) for i in range(len(names))]
+        table = make_table(MINIMAL_FIELD_ROWS * len(names), SPECS["fields"],
+                           field_name=pa.array(names), raw_bits=pa.array(raw),
+                           value_i64=pa.array([5] * (len(names) - 1) + [None]))
+        result = bundle._load_field_columns(table.to_batches(), {})
+        self.assertEqual(result.raw_bits, [None, None, None, *raw[3:]])
 
 
 class RawSourcedFieldTests(unittest.TestCase):
@@ -1980,6 +2684,8 @@ class AdapterMappingTests(unittest.TestCase):
                          ("alternate", "firing-state:ZoomedFiringState"))
         self.assertEqual(mode("FiringState", "Gun_AltFire_1"),
                          ("alternate", "source:Gun_AltFire_1"))
+        self.assertEqual(mode("FiringState", {"BitCount": 48, "Data": "altfireA"}),
+                         ("primary", "firing-state:FiringState"))
         self.assertEqual(mode(None), ("unknown", None))
 
     def test_package_path_drops_only_the_class_suffix(self):
@@ -2617,8 +3323,23 @@ class EventOrderingContractTests(unittest.TestCase):
         expected = "".join(json.dumps({
             "type": "rpc_received", "time_ms": row["time_ms"], "function_name": name,
             "actor_net_guid": 12, "object_net_guid": row.get("object"), "payload": payload,
-        }, separators=(",", ":")) + os.linesep for row, payload in zip(rows, payloads, strict=True))
+        }, separators=(",", ":")) + "\n" for row, payload in zip(rows, payloads, strict=True))
         self.assertEqual(run(rows).files["events.ndjson"], expected.encode())
+
+    def test_flat_numeric_payloads_match_json_encoder_bytes(self):
+        numbers = (-0.0, 2**62 + 1, 1e-12, float("nan"), float("inf"), -float("inf"), 5e-324)
+        fields, expected = [], []
+        for size in (1, 2, 6, 7):
+            payload = {}
+            for index, value in enumerate(numbers[:size]):
+                key = f'Key"{index}\n\\\u00e9'
+                field = "value_i64" if type(value) is int else "value_f64"
+                fields.append({"time_ms": size, "packet_id": size, "actor": 12,
+                               "group_path": "State", "field_name": key, "bit_count": 64, field: value})
+                payload[key] = value
+            expected.append(json.dumps(payload, separators=(",", ":")).encode())
+        lines = run(fields).files["events.ndjson"].splitlines()
+        self.assertEqual([line.split(b'"payload":', 1)[1][:-1] for line in lines], expected)
 
     def test_flat_numbers_preserve_key_order_collision_count_and_group_fallback(self):
         base = dict(time_ms=12, packet_id=1, actor=7, group_path="State", bit_count=64)
@@ -2669,7 +3390,7 @@ class EventOrderingContractTests(unittest.TestCase):
         expected = "".join(json.dumps({
             "type": "export_group_received", "time_ms": 12, "export_group_path": group,
             "actor_net_guid": actor, "object_net_guid": obj, "payload": values,
-        }, separators=(",", ":")) + os.linesep for obj, values in [(0, payload), (actor, {})])
+        }, separators=(",", ":")) + "\n" for obj, values in [(0, payload), (actor, {})])
         result = run(fields)
         self.assertEqual(result.files["events.ndjson"], expected.encode())
         self.assertEqual(result.tally["unparsable_path_segments"], 1)
@@ -2721,3 +3442,64 @@ class EventOrderingContractTests(unittest.TestCase):
             [e["time_ms"] for e in result.events("export_group_received")],
             [10, 0],
         )
+
+
+class WireInputContractTests(unittest.TestCase):
+    """Malformed public-wire inputs fail by column name where consumed."""
+
+    def timeline(self, rows, **overrides):
+        return run(timeline=make_table(rows, SPECS["events"], **overrides)).events(
+            "server_timeline_event")
+
+    def test_invalid_event_columns_and_used_words_are_named(self):
+        row = {"group": "roundStarted", "time1": 100, "time2": 100}
+        cases = [(row, column, bad) for column in ("time1", "time2")
+                 for bad in ("100", 100.5, True, -1, 2**32, None)]
+        cases += [(row, "group", bad) for bad in (999, None, b"x", ["x"])]
+        cases += [({"group": g, "time1": 100, "time2": 100}, column, bad)
+                  for g, column in (("roundStarted", "word0"), ("characterDeath", "word1"))
+                  for bad in ("4", 4.5, True, -1, 2**32)]
+        for row, column, bad in cases:
+            with self.subTest(column=column, bad=bad), \
+                    self.assertRaisesRegex(ValueError, column):
+                self.timeline([row], **{column: pa.array([bad])})
+
+    def test_invalid_optional_payload_values_drop_the_whole_tuple(self):
+        row = {"group": "roundStarted", "time1": 1000, "time2": 1000, "payload_tag": 2,
+               "payload_name": "EReplayEventGroup::RoundStart", "payload_seconds": 1.0}
+        for column, bad in (("payload_tag", 2.0), ("payload_seconds", True), ("payload_seconds", 1),
+                            ("payload_seconds", "1")):
+            with self.subTest(column=column, bad=bad):
+                event, = self.timeline([row], **{column: pa.array([bad])})
+                for key in ("payload_tag", "payload_name", "payload_seconds"):
+                    self.assertNotIn(key, event)
+
+    def test_extra_words_are_dropped_and_unknown_groups_still_cross(self):
+        event, = self.timeline([{"group": "roundStarted", "time1": 100, "time2": 100,
+                                 "word0": 4}], word1=pa.array(["bad"]))
+        self.assertEqual((event.get("word0"), "word1" in event), (4, False))
+        for group in ("spikePlanted", "futureUnknown"):
+            with self.subTest(group=group):
+                event, = self.timeline([{"group": group, "time1": 100, "time2": 100}],
+                                       word0=pa.array(["bad"]))
+                self.assertEqual((event["event_group"], "word0" in event), (group, False))
+
+    BASE = {**MINIMAL_FIELD_ROWS[0], "field_name": "Blob", "bit_count": 8,
+            "value_i64": None}
+    SHOT = {**BASE, "group_path": SHOT_RPC, "object": 22, "channel_index": 1,
+            "field_name": "ReplayPlayContinuousEffectAtLocation.FloatValues"}
+
+    def test_non_binary_raw_bits_is_named_when_a_blob_is_built(self):
+        cases = ([self.BASE], [{**self.BASE, "field_name": "RoundInfos", "value_str": "[]"}],
+                 [self.SHOT], [{**self.SHOT, "value_str": "[]"}])
+        for rows in cases:
+            for bad in ("bad", [1], 7, True, 1.5):
+                with self.subTest(rows=rows, bad=bad), \
+                        self.assertRaisesRegex(ValueError, "raw_bits"):
+                    run(make_table(rows, SPECS["fields"], raw_bits=pa.array([bad])))
+
+    def test_invalid_raw_bits_beside_ordinary_typed_value_is_ignored(self):
+        row = {**self.BASE, "field_name": "Health", "value_i64": 100}
+        fields = make_table([row], SPECS["fields"], raw_bits=pa.array(["bad"]))
+        event, = run(fields).events("export_group_received")
+        self.assertEqual(event["payload"], {"Health": 100})

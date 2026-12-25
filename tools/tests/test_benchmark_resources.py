@@ -4,12 +4,13 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import signal
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase
+from support import TempDirTestCase, denied_lstat, denied_stat
 import benchmark_resources as bench
 import summary_counters as sc
 
@@ -33,18 +34,21 @@ def valid_manifest(checkpoints=False):
         return {"net": net, "sink": sink}
 
     quality = {**dict.fromkeys(bench.QUALITY_ZERO, 0), **scope(),
-               "checkpoints_enabled": checkpoints, "checkpoints": None}
+               "overlay_errors_unattributed": 0, "checkpoints_enabled": checkpoints, "checkpoints": None}
     if checkpoints:
         quality["checkpoints"] = {**scope(), "checkpoint_chunks": 1,
+                                  "checkpoint_actor_rows_dropped": 0,
                                   "checkpoint_trailing_bytes": 0, "checkpoint_frame_non_finite_times": 0}
+        quality["checkpoints"]["sink"]["rpc_suffix_bits_dropped"] = 0
     return {"source_file": "/private/example.vrf", "elapsed_ms": 1,
             "source_size_bytes": 6, "quality": quality,
             "players": [{"subject": "private-player-marker"}], "replay_build": "synthetic"}
 
 
-def valid_log(checkpoints=False, decoded=1):
+def valid_log(checkpoints=False, decoded=1, **overrides):
     counters = dict.fromkeys(sc.WHERE, 0)
     counters["overlay_decoded_ok"] = counters["overlay_rows_offered"] = decoded
+    counters.update(overrides)
     return "\n".join(sc.render(line, counters) for line in sc.SPEC
                      if checkpoints or not line.keys[0].startswith("cp_"))
 
@@ -78,9 +82,10 @@ class MeasurementTests(TempDirTestCase):
         self.assertIsNone(bench.resource_metrics(usage, 4.0, "Windows")["peak_rss_bytes"])
 
     def test_worker_measures_positive_cpu_and_peak_rss(self):
+        # Count time on CPU even when other test workers preempt this child.
         code = ("x=bytearray(b'x')*(48*1024*1024)\n"
-                "import time\nend=time.perf_counter()+0.3\n"
-                "while time.perf_counter()<end: sum(range(1000))\n")
+                "import time\nend=time.process_time()+0.2\n"
+                "while time.process_time()<end: sum(range(1000))\n")
         result = bench.run_worker([MEASURED_PYTHON, "-c", code], self.tmp(), 30)
         values = result["measurements"]
         self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
@@ -108,6 +113,152 @@ class MeasurementTests(TempDirTestCase):
             self.assertTrue(all(values[key] is None for key in bench.resource_metrics(None, 1.0, "Windows")))
             bench.validate_measurements(values)
 
+    @contextlib.contextmanager
+    def mock_measurement(self, wait, *, nt=False, fire=False):
+        popen = mock.MagicMock()
+        process = popen.return_value
+        process.__enter__.return_value = process
+        process.pid, process.returncode, process.poll.return_value = 4321, None, None
+        process.wait.side_effect = wait
+        # Keep pathlib on its host platform while exercising both group APIs.
+        system = SimpleNamespace(name="nt" if nt else "posix", killpg=mock.Mock())
+        with mock.patch.object(bench.subprocess, "Popen", popen), \
+                mock.patch.object(bench.threading, "Timer") as timer, \
+                mock.patch.object(signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(bench.subprocess, "run") as taskkill, \
+                mock.patch.object(sc, "os", system), \
+                mock.patch.object(bench.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True), \
+                mock.patch.object(bench.sys, "platform", "win32" if nt else "linux"), \
+                mock.patch.object(bench.platform, "system", return_value="Windows" if nt else "Linux"), \
+                mock.patch.object(bench, "windows_usage") as windows_usage:
+            windows_usage.return_value = None
+            if fire:
+                timer.return_value.start.side_effect = lambda: timer.call_args.args[1]()
+            yield popen, process, timer, system.killpg, taskkill, windows_usage
+
+    def _assert_killed(self, popen, process, killpg, taskkill, nt):
+        options = popen.call_args.kwargs
+        if nt:
+            self.assertEqual(options.get("creationflags"), 0x200)
+            self.assertNotIn("start_new_session", options)
+            taskkill.assert_called_once()
+            self.assertEqual(taskkill.call_args.args[0],
+                             ["taskkill", "/T", "/F", "/PID", str(process.pid)])
+            self.assertGreater(taskkill.call_args.kwargs["timeout"], 0)
+        else:
+            self.assertIs(options.get("start_new_session"), True)
+            killpg.assert_any_call(process.pid, signal.SIGKILL)
+        process.kill.assert_called()
+
+    def test_cleanup_on_timeout_and_interrupt(self):
+        for nt in (False, True):
+            for outcome in ("timeout", "interrupt"):
+                with self.subTest(windows=nt, outcome=outcome):
+                    log = self.tmp() / "m.log"
+                    wait = (mock.Mock(return_value=9) if outcome == "timeout"
+                            else mock.Mock(side_effect=[KeyboardInterrupt, 0]))
+                    with self.mock_measurement(wait, nt=nt, fire=outcome == "timeout") as mocks:
+                        popen, process, timer, killpg, taskkill, _ = mocks
+                        if outcome == "timeout":
+                            result = bench.measure(["measured"], log, 30)
+                            self.assertEqual((result["status"], result["exit_code"]), ("timeout", 9))
+                            self.assertEqual(timer.call_args.args[0], 30)
+                            process.wait.assert_called_once_with()
+                        else:
+                            with self.assertRaises(KeyboardInterrupt):
+                                bench.measure(["measured"], log, 30)
+                            self.assertEqual(process.wait.call_count, 2)
+                            self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
+                        self._assert_killed(popen, process, killpg, taskkill, nt)
+
+    def test_measure_timer_setup_interrupt_kills_group(self):
+        with self.mock_measurement(mock.Mock(return_value=0)) as mocks:
+            popen, process, timer, killpg, taskkill, _ = mocks
+            timer.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                bench.measure(["measured"], self.tmp() / "m.log", 30)
+            self._assert_killed(popen, process, killpg, taskkill, False)
+
+    def test_signal_during_popen_stops_the_worker_or_its_measured_group(self):
+        for nt in (False, True):
+            for worker in (False, True):
+                handlers = {signal.SIGINT: signal.default_int_handler}
+                with (self.subTest(windows=nt, worker=worker),
+                      self.mock_measurement(mock.Mock(return_value=0), nt=nt) as mocks,
+                      mock.patch.multiple(signal, signal=handlers.__setitem__, getsignal=handlers.get,
+                                          SIGHUP=1, SIGBREAK=21, create=True),
+                      sc.termination_signals()):
+                    popen, process, _, killpg, taskkill, _ = mocks
+
+                    def start(*args, **kwargs):
+                        handlers[signal.SIGINT](signal.SIGINT, None)
+                        return process
+
+                    popen.side_effect = start
+                    with self.assertRaises(KeyboardInterrupt):
+                        if worker:
+                            bench.run_worker(["measured"], self.tmp(), 30)
+                        else:
+                            bench.measure(["measured"], self.tmp() / "m.log", 30)
+                    if worker:
+                        self.assertFalse(taskkill.called or killpg.called or process.kill.called)
+                        self.assertEqual(process.terminate.call_count, int(not nt))
+                    else:
+                        self._assert_killed(popen, process, killpg, taskkill, nt)
+                    self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
+
+    def test_windows_measure_reads_usage_before_exit_and_does_not_kill(self):
+        log = self.tmp() / "m.log"
+        usage = SimpleNamespace(ru_utime=1.5, ru_stime=0.5, ru_maxrss=2048,
+                                ru_inblock=None, ru_oublock=None)
+        with self.mock_measurement(mock.Mock(return_value=0), nt=True) as mocks:
+            popen, process, timer, killpg, taskkill, windows_usage = mocks
+
+            def read_usage(proc):
+                self.assertIs(proc, process)
+                self.assertFalse(popen.return_value.__exit__.called)
+                return usage
+
+            windows_usage.side_effect = read_usage
+            result = bench.measure(["measured"], log, 30)
+        self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
+        self.assertEqual(popen.call_args.kwargs.get("creationflags"), 0x200)
+        self.assertNotIn("start_new_session", popen.call_args.kwargs)
+        self.assertEqual(result["measurements"]["peak_rss_bytes"], 2048)
+        self.assertEqual(result["measurements"]["cpu_total_seconds"], 2.0)
+        self.assertFalse(taskkill.called or killpg.called or process.kill.called)
+
+    def test_run_worker_parent_interruption_stops_only_worker_with_bounded_grace(self):
+        for nt in (False, True):
+            for failure in (None, bench.subprocess.TimeoutExpired("worker", 1), OSError("wait")):
+                with self.subTest(windows=nt, failure=failure):
+                    directory = self.tmp()
+                    popen = mock.MagicMock()
+                    worker = popen.return_value
+                    worker.__enter__.return_value = worker
+                    worker.pid, worker.returncode, worker.poll.return_value = 4321, None, None
+                    waits = [KeyboardInterrupt()]
+                    if failure:
+                        waits.append(failure)
+                    worker.wait.side_effect = waits + [0]
+                    with (mock.patch.object(bench.subprocess, "Popen", popen),
+                          mock.patch.object(bench.subprocess, "run") as run,
+                          mock.patch.object(bench.os, "killpg", create=True) as killpg,
+                          mock.patch.object(bench.sys, "platform", "win32" if nt else "linux")):
+                        with self.assertRaises(KeyboardInterrupt):
+                            bench.run_worker(["measured"], directory, 30)
+                    run.assert_not_called()
+                    killpg.assert_not_called()
+                    worker.__exit__.assert_called_once()
+                    if nt:
+                        worker.terminate.assert_not_called()
+                    else:
+                        worker.terminate.assert_called_once_with()
+                    self.assertGreater(worker.wait.call_args_list[1].kwargs["timeout"], 0)
+                    self.assertEqual(worker.kill.call_count, int(failure is not None))
+                    if failure:
+                        self.assertGreater(worker.wait.call_args_list[2].kwargs["timeout"], 0)
+
     def test_worker_captures_private_output_and_process_failure(self):
         directory = self.tmp()
         result = bench.run_worker([sys.executable, "-c", "print('PRIVATE'); raise SystemExit(7)"], directory, 10)
@@ -117,7 +268,7 @@ class MeasurementTests(TempDirTestCase):
         self.assertGreater(result["measurements"]["wall_seconds"], 0)
 
     def test_worker_timeout_fails_and_reaps_the_process(self):
-        result = bench.run_worker([sys.executable, "-c", "import time; time.sleep(10)"], self.tmp(), 0.1)
+        result = bench.run_worker([MEASURED_PYTHON, "-c", "import time; time.sleep(10)"], self.tmp(), 0.1)
         self.assertEqual(result["status"], "timeout")
         self.assertNotEqual(result["exit_code"], 0)
         self.assertLess(result["measurements"]["wall_seconds"], 5)
@@ -159,9 +310,14 @@ class MeasurementTests(TempDirTestCase):
     def test_invalid_measurement_and_partial_cpu_values_are_rejected(self):
         values = {"wall_seconds": 1.0, **bench.resource_metrics(None, 1.0, "Windows")}
         bench.validate_measurements(values)
-        for key, value in (("wall_seconds", float("nan")), ("wall_seconds", 0),
-                           ("peak_rss_bytes", -1), ("cpu_total_seconds", 1.0),
-                           ("io_input_blocks", True)):
+        cases = [("wall_seconds", float("nan")), ("wall_seconds", 0),
+                 ("peak_rss_bytes", -1), ("cpu_total_seconds", 1.0),
+                 ("io_input_blocks", True)]
+        cases.extend((key, 10**500) for key in
+                     ("wall_seconds", "cpu_user_seconds", "cpu_system_seconds",
+                      "cpu_total_seconds", "cpu_utilization_percent",
+                      "peak_rss_bytes", "io_input_blocks", "io_output_blocks"))
+        for key, value in cases:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 bench.validate_measurements({**values, key: value})
 
@@ -223,6 +379,36 @@ class EquivalenceTests(TempDirTestCase):
                 with self.assertRaises(ValueError):
                     bench.fingerprint(directory, log, False, 6)
 
+    def test_manifest_count_is_a_u64_and_not_a_bool(self):
+        self.assertEqual(bench.count({"x": sc.U64_MAX}, "x"), sc.U64_MAX)
+        for value in (sc.U64_MAX + 1, True, False, -1, 1.0, "0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                bench.count({"x": value}, "x")
+
+    def test_manifest_u64_overflow_is_rejected(self):
+        for value, accepted in ((sc.U64_MAX, True), (sc.U64_MAX + 1, False)):
+            with self.subTest(value=value):
+                directory, log = self.make_export()
+                manifest = valid_manifest()
+                net, sink = manifest["quality"]["net"], manifest["quality"]["sink"]
+                net["content_blocks"] = sink["sink_content_blocks"] = value
+                (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                if accepted:
+                    bench.fingerprint(directory, log, False, 6)
+                else:
+                    with self.assertRaises(ValueError):
+                        bench.fingerprint(directory, log, False, 6)
+
+    def test_raw_manifest_is_strictly_parsed_before_count_checks(self):
+        directory, log = self.make_export()
+        manifest = (directory / "manifest.json").read_text(encoding="utf-8")
+        for raw in (manifest.replace('"source_size_bytes": 6',
+                                     '"source_size_bytes": 6, "source_size_bytes": 6'),
+                    manifest.replace('"elapsed_ms": 1', '"elapsed_ms": NaN')):
+            (directory / "manifest.json").write_text(raw, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bench.fingerprint(directory, log, False, 6)
+
     def test_missing_invalid_and_error_counters_are_rejected(self):
         for mutation in ("missing", "negative", "boolean", "error", "lost_rpc", "no_work", "unused_bits", "tally"):
             with self.subTest(mutation=mutation):
@@ -278,6 +464,37 @@ class EquivalenceTests(TempDirTestCase):
             with self.assertRaises(ValueError):
                 bench.fingerprint(directory, log, False, 6)
 
+    def test_printed_network_errors_invalidate_an_otherwise_clean_sample(self):
+        directory, log = self.make_export()
+        for key in (*sc.NET_ZERO, "rpc_payloads_lost"):
+            if key in sc.WHERE:
+                with self.subTest(key=key):
+                    log.write_text(valid_log(**{key: 1}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "summary error counter"):
+                        bench.fingerprint(directory, log, False, 6)
+        log.write_text(valid_log(unresolved_rpc_payloads_preserved=2, rpc_suffix_bits_dropped=3,
+                                 skipped_bits=4), encoding="utf-8")
+        bench.fingerprint(directory, log, False, 6)
+
+    def test_quality_and_checkpoint_loss_counters_are_required_and_zero(self):
+        manifest = valid_manifest(True)
+        quality = manifest["quality"]
+        cp = quality["checkpoints"]
+        quality["net"].update(rpc_stream_failures=3, unresolved_rpc_payloads_preserved=3)
+        quality["sink"]["rpc_suffix_bits_dropped"] = 4
+        cp["checkpoint_movement_rows_dropped"] = 7
+        bench.quality_check(manifest, True)
+        for scope, key in ((quality, "overlay_errors_unattributed"), (cp, "checkpoint_actor_rows_dropped"),
+                           (cp["sink"], "rpc_suffix_bits_dropped")):
+            for value in (1, True, -1, "0", None):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    scope[key] = value
+                    bench.quality_check(manifest, True)
+            del scope[key]
+            with self.subTest(key=key, missing=True), self.assertRaisesRegex(KeyError, key):
+                bench.quality_check(manifest, True)
+            scope[key] = 0
+
     def test_nonfinite_and_duplicate_json_are_rejected(self):
         for text in ('{"x":NaN}', '{"x":Infinity}', '{"x":1,"x":2}'):
             with self.subTest(text=text), self.assertRaises(ValueError):
@@ -293,30 +510,31 @@ class MainTests(TempDirTestCase):
     def executable(self, name, mutation="", *, checkpoints=False):
         script = self.root / (name + ".py")
         tables = bench.MAIN_TABLES + (bench.CHECKPOINT_TABLES if checkpoints else ())
+        manifest = json.dumps(valid_manifest(checkpoints))
         script.write_text(
-            "import json, pathlib, sys\n"
-            "out=pathlib.Path(sys.argv[sys.argv.index('--out')+1]); out.mkdir()\n"
-            f"manifest={valid_manifest(checkpoints)!r}\n"
+            "import os, sys\n"
+            "out=sys.argv[sys.argv.index('--out')+1]; os.mkdir(out)\n"
             f"tables={tables!r}\n"
-            "for table in tables: (out/(table+'.parquet')).write_bytes(b'PAR1syntheticPAR1')\n"
+            "for table in tables:\n"
+            "    with open(os.path.join(out,table+'.parquet'),'wb') as f: f.write(b'PAR1syntheticPAR1')\n"
             f"text={valid_log(checkpoints)!r}\n" + mutation + "\n"
-            "(out/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')\n"
+            f"with open(os.path.join(out,'manifest.json'),'w',encoding='utf-8') as f: f.write({manifest!r})\n"
             "print(text)\n", encoding="utf-8")
         return script
 
-    def run_benchmark(self, baseline, candidate, **kwargs):
+    def run_benchmark(self, baseline, candidate, *, warmups=1, repeats=2, extra=()):
         output = self.root / "report.json"
         work = self.root / "private-work"
         real_worker = bench.run_worker
 
         def python_script(command, directory, timeout):
-            return real_worker([sys.executable, *command], directory, timeout)
+            return real_worker([MEASURED_PYTHON, *command], directory, timeout)
 
         argv = ["--baseline-exe", str(baseline), "--candidate-exe", str(candidate),
                 "--replay", str(self.replay), "--work-dir", str(work), "--output", str(output),
-                "--warmups", "1", "--repeats", "2"]
+                "--warmups", str(warmups), "--repeats", str(repeats)]
         with mock.patch.object(bench, "run_worker", side_effect=python_script), contextlib.redirect_stdout(io.StringIO()) as stdout:
-            result = bench.main([*argv, *kwargs.get("extra", [])])
+            result = bench.main([*argv, *extra])
         return result, json.loads(output.read_text(encoding="utf-8")), stdout.getvalue()
 
     def test_complete_run_is_paired_private_and_preserves_input(self):
@@ -332,7 +550,8 @@ class MainTests(TempDirTestCase):
         self.assertEqual(report["provenance_before"], report["provenance_after"])
         self.assertEqual(self.replay.read_bytes(), b"replay")
         combined = json.dumps(report) + stdout
-        for marker in (str(self.root), "private-replay-marker", "private-player-marker"):
+        for marker in (str(self.root), json.dumps(str(self.root))[1:-1],
+                       "private-replay-marker", "private-player-marker"):
             self.assertNotIn(marker, combined)
         work = self.root / "private-work"
         self.assertFalse(list(work.glob("*/export")))
@@ -348,18 +567,24 @@ class MainTests(TempDirTestCase):
         result, report, stdout = self.run_benchmark(
             self.executable("baseline", check, checkpoints=True),
             self.executable("candidate", check, checkpoints=True),
-            extra=["--low-resource", "--checkpoints"])
+            repeats=1, extra=["--low-resource", "--checkpoints"])
         self.assertEqual(result, 0, stdout)
         self.assertTrue(report["configuration"]["low_resource"])
         self.assertTrue(report["configuration"]["checkpoints"])
+        self.assertEqual([(sample["phase"], sample["variant"]) for sample in report["samples"]],
+                         [("warmup", "baseline"), ("warmup", "candidate"),
+                          ("measured", "baseline"), ("measured", "candidate")])
         self.assertEqual(len(report["reference_output"]["tables"]), 13)
 
     def test_changed_raw_output_invalidates_even_equal_counters(self):
-        mutation = "(out/'fields.parquet').write_bytes(b'PAR1MUTATION!PAR1')"
+        mutation = "with open(os.path.join(out,'fields.parquet'),'wb') as f: f.write(b'PAR1MUTATION!PAR1')"
         result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation))
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertIsNone(report["comparison"])
+        self.assertEqual(report["samples"][-1]["exit_code"], 0)
+        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
+                         .read_text(encoding="utf-8"), "export outputs or counters differ")
         self.assertNotIn("reference_output", report)
 
     def test_real_failed_export_does_not_become_a_fast_sample(self):
@@ -374,10 +599,15 @@ class MainTests(TempDirTestCase):
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertIsNone(report["comparison"])
+        self.assertEqual(report["samples"][-1]["exit_code"], 0)
+        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
+                         .read_text(encoding="utf-8"),
+                         "summary counter is missing, duplicated or out of range")
 
     def test_input_mutation_is_detected_after_measurements(self):
-        mutation = "pathlib.Path(sys.argv[2]).write_bytes(b'CHANGED')"
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation))
+        mutation = "with open(sys.argv[2],'wb') as f: f.write(b'CHANGED')"
+        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation),
+                                               warmups=0, repeats=1)
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertNotEqual(report["provenance_before"]["input"], report["provenance_after"]["input"])
@@ -385,12 +615,24 @@ class MainTests(TempDirTestCase):
 
     def test_invalid_arguments_never_start_an_export(self):
         exe = self.executable("baseline")
+        saved = self.root / "saved.json"
+        saved.write_bytes(b"previous")
+        blocker = self.root / "blocker"
+        blocker.write_bytes(b"not a directory")
+        disguised = self.root / "missing" / ".."
         common = ["--baseline-exe", str(exe), "--candidate-exe", str(exe),
                   "--replay", str(self.replay), "--output", str(self.root / "report.json"),
                   "--work-dir", str(self.root / "private-work")]
         for extra in (["--repeats", "0"], ["--warmups", "-1"], ["--timeout", "nan"],
+                      ["--output", str(disguised / saved.name)],
+                      ["--work-dir", str(disguised / saved.name)],
                       ["--timeout", "0"], ["--output", str(self.replay)],
                       ["--output", str(self.root / "private-work" / "report.json")],
+                      ["--output", str(blocker / "report.json"),
+                       "--work-dir", str(self.root / "blocked-direct")],
+                      ["--output", str(blocker / "sub" / "report.json"),
+                       "--work-dir", str(self.root / "blocked-ancestor")],
+                      ["--work-dir", str(blocker / "work")],
                       ["--output", str(self.root / "new-root"), "--work-dir", str(self.root / "new-root" / "private")],
                       ["--output", str(self.root / "private-work" / "warmup-000-base" / "request.json")]):
             with self.subTest(extra=extra), mock.patch.object(bench, "run_worker") as run, contextlib.redirect_stderr(io.StringIO()):
@@ -398,6 +640,33 @@ class MainTests(TempDirTestCase):
                     bench.main([*common, *extra])
                 self.assertEqual(exc.exception.code, 2)
                 run.assert_not_called()
+        self.assertEqual(saved.read_bytes(), b"previous")
+        self.assertEqual(blocker.read_bytes(), b"not a directory")
+        self.assertFalse((self.root / "missing").exists())
+        self.assertFalse((self.root / "private-work").exists())
+        self.assertFalse((self.root / "blocked-direct").exists())
+        self.assertFalse((self.root / "blocked-ancestor").exists())
+
+    def test_denied_existing_output_is_refused_without_overwrite(self):
+        exe = self.executable("baseline")
+        output = self.root / "report.json"
+        output.write_bytes(b"previous")
+        work = self.root / "private-work"
+        argv = ["--baseline-exe", str(exe), "--candidate-exe", str(exe),
+                "--replay", str(self.replay), "--output", str(output),
+                "--work-dir", str(work), "--warmups", "0", "--repeats", "1"]
+        fake = {"status": "failed", "exit_code": 1, "measurements": {}}
+        with (denied_stat(output), denied_lstat(output),
+              mock.patch.object(bench, "run_worker", return_value=fake) as run,
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = bench.main(argv)
+        self.assertEqual(output.read_bytes(), b"previous")
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED:", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+        run.assert_not_called()
+        self.assertFalse(work.exists())
 
 
 if __name__ == "__main__":

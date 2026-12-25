@@ -9,6 +9,11 @@ python tools/extract_healing_observations.py --export out/replay --out out/heali
 python tools/section_timeline.py --export out/replay --out out/timeline.json
 ```
 
+Default exports set `quality.checkpoints_enabled` to false and omit
+`checkpoint_fields.parquet`. The readers then report zero checkpoint
+rows and hash only the inputs present. An export made with
+`--checkpoints` must include the table, even when it has no rows.
+
 | Route | Array | Serialized amount |
 |---|---|---|
 | MulticastNotifyDamage_Point | LifeChangeEvents | DamageTaken |
@@ -47,11 +52,20 @@ healing credit. Checkpoint rows stay separate state evidence, never appended
 to main observations or counted as actions.
 
 Every tool hashes its input tables before and after reading and fails if one
-changed; `provenance.implementation_sha256` records its own sources once.
-Raw/typed integrity conflicts fail before any output; other malformed or
-unsupported observations stay labelled with their source rows. The JSON write
-is atomic, and `--out` is refused when it names an export table, the manifest
-or one of the tool's sources.
+changed. `provenance.implementation_sha256` hashes each file in the tool's
+fixed source list once. All three lists include the command itself,
+`wire_bits.py` and `atomic_io.py`. Healing and timeline also include
+`extract_section_observations.py`, and healing includes `player_identity.py`.
+The shared declaration reader in `export_scan.py` falls outside these lists.
+Keep the repository revision with the report to identify that dependency.
+The section reader stops before publication if an f32 or packed reference
+disagrees with its typed value, an array parent has a typed value, or a raw
+window to be preserved contains non-binary data. A boolean mismatch makes
+the section state invalid and keeps the source rows for inspection.
+
+Each JSON write is atomic. The tools refuse an `--out` path that resolves
+to the export's `manifest.json`, an existing case variant, any existing
+Parquet table in the export or any existing `.py` file directly in `tools/`.
 
 ## Sections
 

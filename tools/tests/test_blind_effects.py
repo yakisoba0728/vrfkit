@@ -4,11 +4,9 @@ from __future__ import annotations
 import math
 import struct
 import unittest
+from unittest import mock
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase
+from support import TempDirTestCase, write_rows
 from blind_assets import DECOY, GUIDE
 from blind_effect_fixtures import LOCATION, PLAY, REG, STOP, at, change, command, entry, fx, roster
 import blind_effects as be
@@ -89,6 +87,16 @@ class CallTests(unittest.TestCase):
             self.assertEqual(result["play_row"], 20)
             self.assertIsNone(result["stop_row"])
             self.assertIsNone(result["stop_tick"])
+
+    def test_numbers_keeps_typed_and_bytes_ids_but_ignores_nonbinary_raw(self):
+        row = field_row(field_name=PLAY + ".EffectID", value_i64=9,
+                        raw_bits=struct.pack("<q", 11), bit_count=64)
+        self.assertEqual(be._numbers([(0, row)]), {9, 11})
+        for bits in (0, 63, 64.0):
+            self.assertEqual(be._numbers([(0, {**row, "bit_count": bits})]), {9, 11}, bits)
+        for raw in (list(row["raw_bits"]), tuple(row["raw_bits"]), "12345678"):
+            with self.subTest(raw=type(raw).__name__):
+                self.assertEqual(be._numbers([(0, {**row, "raw_bits": raw})]), {9})
 
     def test_repeated_and_conflicting_ids_never_pick_a_winner(self):
         first = entry()
@@ -177,11 +185,23 @@ class CallTests(unittest.TestCase):
 
 
 class SelectionTests(TempDirTestCase):
+    def test_failed_split_closes_the_packet_reader(self):
+        def fail(rows, build):
+            next(rows)
+            raise ValueError("split failed")
+
+        with mock.patch.object(be.fx, "grouped", fail), self.assert_parquet_error(ValueError, "split failed"):
+            self.select([command()])
+
+    def test_failed_decode_closes_the_packet_reader(self):
+        with mock.patch.object(be, "_decode", side_effect=ValueError("decode failed")):
+            with self.assert_parquet_error(ValueError, "decode failed"):
+                self.select([command(), command(STOP)])
+
     def select(self, batches, *, entries=None, reg=REG, build=fx.BUILD, group_size=4):
         out = self.tmp()
         rows = [row for group in batches for _, row in group]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), out / "fields.parquet",
-                       row_group_size=group_size)
+        write_rows(out / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=group_size)
         return be.Effects.read(out, roster(build, reg), [entry(build)] if entries is None else entries)
 
     def test_both_orders_and_two_back_to_back_calls_across_row_groups(self):
@@ -226,6 +246,20 @@ class SelectionTests(TempDirTestCase):
             rows = change(command(STOP if key == "EffectID" else PLAY), key, value_i64=None)
             rec, = self.select([rows], entries=[] if key == "EffectContainer" else [entry()]).calls
             self.assertEqual(rec["status"], "report_columns")
+
+    def test_dictionary_encoded_strings_select_same_calls(self):
+        rows = [field_row(), *[row for group in (command(), command(STOP)) for _, row in group],
+                field_row(field_name=PLAY + ".EffectID", compatible_checksum=0, value_i64=9,
+                          raw_bits=struct.pack("<q", 9), packet_id=23)]
+        results = []
+        for encoded in (False, True):
+            out = self.tmp()
+            write_rows(out / "fields.parquet", rows, FIELD_SCHEMA,
+                       dictionary=("group_path", "field_name") if encoded else (), row_group_size=4)
+            effects = be.Effects.read(out, roster(), [entry()])
+            results.append((effects.calls, effects.connect(entry(), GUIDE)))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([r["status"] == "decoded" for r in results[0][0]], [True, True, False])
 
     def test_corrupt_duplicate_still_competes_by_function_slot(self):
         duplicate = change(command(STOP), "EffectID", field_name="Other.EffectID")

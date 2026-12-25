@@ -8,10 +8,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
-from atomic_io import atomic_write_json, export_inputs, sha256_file
+from atomic_io import (atomic_write_json, best_effort_stderr, console, export_inputs, is_file,
+                       is_link, path_lexists, sha256_file, staging_directory)
 from corpus_scan import find_replays
 
 
@@ -24,9 +24,20 @@ def run_child(command, cancel):
         try:
             return child.wait()
         except KeyboardInterrupt:
-            cancel.touch()
-            print("Cancelling after the current chunk...", file=sys.stderr)
-            child.wait()
+            try:
+                cancel.touch()
+            except OSError as exc:
+                best_effort_stderr(f"Cannot signal cancellation: {exc}")
+                try:
+                    child.terminate()
+                except OSError as error:
+                    best_effort_stderr(f"Cannot terminate export: {error}")
+            else:
+                best_effort_stderr("Cancelling after the current chunk...")
+            try:
+                child.wait()
+            except OSError as exc:
+                best_effort_stderr(f"Cannot wait for export: {exc}")
             raise
 
 
@@ -35,19 +46,19 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
     receipt = dict(replay=digest, executable=binary_hash, checkpoints=checkpoints)
     key = f"{digest}-{binary_hash[:16]}-{'full' if checkpoints else 'main'}"
     target = root / key
-    if target.exists() or target.is_symlink():
+    if path_lexists(target):
         saved = target / "receipt.json"
-        if target.is_symlink() or not saved.is_file():
+        if is_link(target) or not is_file(saved):
             raise ValueError(f"unrecognized output: {target}")
         record = json.loads(saved.read_text(encoding="utf-8"))
         if (not isinstance(record, dict) or record.get("inputs") != receipt
                 or record.get("tables") != table_hashes(target / "export", checkpoints)):
             raise ValueError(f"output changed, use a fresh directory: {target}")
         return "unchanged"
-    with tempfile.TemporaryDirectory(dir=root, prefix=".working-") as tmp:
-        stage = Path(tmp) / "result"
+    with staging_directory(root, prefix=".working-") as tmp:
+        stage = tmp / "result"
         stage.mkdir()
-        cancel = Path(tmp) / "cancel"
+        cancel = tmp / "cancel"
         directory = stage / "export"
         command = [str(exe), "export", str(source), "--out", str(directory),
                    "--progress", "--cancel-file", str(cancel)]
@@ -61,6 +72,8 @@ def export_one(source, root, exe, binary_hash, checkpoints, serial):
             raise ValueError("replay or executable changed during export")
         data = dict(inputs=receipt, tables=table_hashes(directory, checkpoints))
         atomic_write_json(stage / "receipt.json", data, indent=2, ensure_ascii=True)
+        if path_lexists(target):
+            raise ValueError("output appeared during export")
         stage.rename(target)
     return "exported"
 
@@ -81,17 +94,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.exe.is_file() or not args.corpus.is_dir() or (args.watch is not None and args.watch < 5):
         parser.error("provide an executable, a replay directory and a valid polling interval")
-    root, exe = args.out.resolve(), args.exe.resolve()
-    if root.is_relative_to(args.corpus.resolve()):
-        parser.error("choose an output outside the replay folder")
-    root.mkdir(parents=True, exist_ok=True)
-    previous, done = {}, {}
     try:
+        root, exe = args.out.resolve(), args.exe.resolve()
+        if root.is_relative_to(args.corpus.resolve()):
+            parser.error("choose an output outside the replay folder")
+        root.mkdir(parents=True, exist_ok=True)
+        previous, done = {}, {}
         while True:
             failures = 0
             binary_hash = sha256_file(exe)
             seen = {}
-            for source in sorted(find_replays(args.corpus, False)):
+            for source in find_replays(args.corpus, False):
                 try:
                     stat = source.stat()
                     stamp = (stat.st_size, stat.st_mtime_ns, binary_hash)
@@ -101,10 +114,10 @@ def main(argv=None):
                         continue
                     result = export_one(source, root, exe, binary_hash, args.checkpoints, args.low_resource)
                     done[source] = stamp
-                    print(f"{result} {source.name}", flush=True)
+                    console(f"{result} {source.name}", flush=True)
                 except (OSError, ValueError) as exc:
                     failures += 1
-                    print(f"FAILED {source.name}: {exc}", file=sys.stderr)
+                    console(f"FAILED {source.name}: {exc}", file=sys.stderr)
             if not args.watch:
                 return int(bool(failures))
             previous = seen
@@ -112,6 +125,9 @@ def main(argv=None):
             time.sleep(args.watch)
     except KeyboardInterrupt:
         return 130
+    except OSError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

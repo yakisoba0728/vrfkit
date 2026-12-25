@@ -11,7 +11,7 @@ import continuous_values as values
 from inventory_slots import BUILDS, reference
 from movement_cue_routes import RULES, SHOT, SLIDE
 from movement_timeline import CHECKSUM
-from wire_bits import WireError, iter_selected, packed_guid, text
+from wire_bits import WireError, iter_selected, packed_guid, text_mask
 
 COLUMNS = [*effects.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
            "value_bool", "value_i64", "value_f64", "value_str"]
@@ -20,11 +20,6 @@ SHOT_ARGS = {k: effects.BEFORE[k] for k in (0, 1, 2, 10, 22, 23, 24)}
 SHOT_ARGS.update({k - 4: v for k, v in effects.AFTER.items()})
 REQUIRED = {"EffectContainer", "WaitOnReplicationActor", "249", "Translation", "Scale3D",
             "StartMovementTime", "AllianceFilter"}
-
-
-def _manager(batch):
-    slots = pc.is_in(batch.column("handle"), pa.array([0, 1]))
-    return pc.and_(pc.equal(text(batch, "group_path"), effects.CNC), slots)
 
 
 def selected(export, registry):
@@ -36,15 +31,23 @@ def selected(export, registry):
     ids = [a for a, (leaf, _) in registry.items() if leaf in RULES]
     refs = pa.array(ids, pa.int64())
     packed = pa.array([packed_guid(a) for a in ids], pa.binary())
+    write_names = pa.array(list(CHECKSUM))
+    write_crcs = pa.array(list(CHECKSUM.values()), pa.uint32())
+    head_names = pa.array(HEADS)
+    slots = pa.array([0, 1])
+
+    def manager(batch):
+        return pc.and_(text_mask(batch, "group_path", pc.equal, effects.CNC),
+                       pc.is_in(batch.column("handle"), slots))
 
     def mask(batch):
-        names, crc = text(batch, "field_name"), batch.column("compatible_checksum")
-        writes = pc.or_kleene(pc.is_in(names, pa.array(list(CHECKSUM))),
-                              pc.is_in(crc, pa.array(list(CHECKSUM.values()), pa.uint32())))
+        crc = batch.column("compatible_checksum")
+        writes = pc.or_kleene(text_mask(batch, "field_name", pc.is_in, write_names),
+                              pc.is_in(crc, write_crcs))
         if not ids:
             return writes
-        slot = pc.and_(_manager(batch), pc.equal(crc, effects.BEFORE[0][1]))
-        header = pc.or_kleene(pc.is_in(names, pa.array(HEADS)), slot)
+        slot = pc.and_(manager(batch), pc.equal(crc, effects.BEFORE[0][1]))
+        header = pc.or_kleene(text_mask(batch, "field_name", pc.is_in, head_names), slot)
         asset = pc.or_kleene(pc.is_in(batch.column("raw_bits"), packed),
                              pc.is_in(batch.column("value_i64"), refs))
         return pc.or_kleene(writes, pc.and_(header, asset))
@@ -60,10 +63,12 @@ def selected(export, registry):
         return
     packets = pa.array(sorted(set(heads.values())), pa.uint32())
 
+    def cue_name(names):
+        return pc.or_kleene(pc.starts_with(names, SHOT + "."), pc.starts_with(names, effects.PLAY + "."))
+
     def in_packets(batch):
-        name = text(batch, "field_name")
-        fn = pc.or_kleene(pc.starts_with(name, SHOT + "."), pc.starts_with(name, effects.PLAY + "."))
-        return pc.and_(pc.is_in(batch.column("packet_id"), packets), pc.or_kleene(fn, _manager(batch)))
+        fn = text_mask(batch, "field_name", cue_name)
+        return pc.and_(pc.is_in(batch.column("packet_id"), packets), pc.or_kleene(fn, manager(batch)))
 
     current, found = [], set()
     for i, row in iter_selected(path, COLUMNS, in_packets):

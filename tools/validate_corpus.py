@@ -27,25 +27,42 @@ from pathlib import Path
 
 import corpus_scan
 import summary_counters as sc
+from atomic_io import console
 
-PATTERNS = {
-    "branch": re.compile(r"Branch:\s+(\S+)"),
-    "blocks": re.compile(r"Total content blocks:\s+(\d+)"),
-    "malformed": re.compile(r"Malformed framing:\s+(\d+)"),
-    "skipped": re.compile(r"Skipped bits:\s+(\d+)"),
-    "rate": re.compile(r"ORACLE PASS RATE:\s+([\d.]+)%"),
-    "fields": re.compile(r"Fields emitted:\s+(\d+)"),
-    "rpcs": re.compile(r"RPCs emitted:\s+(\d+)"),
-}
+# Only complete, individual summary lines are evidence. Do not let a
+# missing value consume the next line. Rust's integer counters fit in u64.
+def _line(label, value=r"([0-9]{1,20})"):
+    return re.compile(rf"^[ \t]*{re.escape(label)}:[ \t]+{value}[ \t]*\r?$", re.MULTILINE)
+
+
+LABELS = {"branch": "Branch", "blocks": "Total content blocks", "malformed": "Malformed framing",
+          "skipped": "Skipped bits", "rate": "ORACLE PASS RATE", "fields": "Fields emitted",
+          "rpcs": "RPCs emitted"}
+COUNTERS = ("blocks", "fields", "rpcs", "malformed", "skipped")
+PATTERNS = {key: _line(label) for key, label in LABELS.items()}
+PATTERNS["branch"] = _line(LABELS["branch"], r"(\S+)")
+PATTERNS["rate"] = _line(LABELS["rate"], r"([0-9]+(?:\.[0-9]+)?)%"
+                         r"(?:[ \t]+\(([0-9]{1,20}) / ([0-9]{1,20}) blocks passed\))?")
+_CLAIM = re.compile(r"^[ \t]*(" + "|".join(map(re.escape, LABELS.values())) + r"):", re.MULTILINE)
 
 
 def parse_oracle_output(output: str):
     """Parse one oracle summary, requiring identity and pass-rate lines."""
+    for label, count in collections.Counter(_CLAIM.findall(output)).items():
+        if count > 1:
+            return None, f"the oracle printed multiple {label} lines"
     matches = {key: pattern.search(output) for key, pattern in PATTERNS.items()}
     if matches["branch"] is None:
         return None, "the oracle did not print Branch"
     if matches["rate"] is None:
         return None, "the oracle did not print ORACLE PASS RATE"
+    if not 0.0 <= float(matches["rate"].group(1)) <= 100.0:
+        return None, "the oracle printed an out-of-range ORACLE PASS RATE"
+    if any(token and int(token) > sc.U64_MAX for token in matches["rate"].group(2, 3)):
+        return None, "the oracle printed out-of-range ORACLE PASS RATE counters"
+    for key, match in matches.items():
+        if key not in ("branch", "rate") and match and int(match[1]) > sc.U64_MAX:
+            matches[key] = None
     return matches, None
 
 
@@ -73,6 +90,20 @@ def _run_one(exe: Path, path: Path) -> tuple[str | None, str]:
     return None, out
 
 
+def oracle_entry(exe: Path, replay: Path, *, include_tail=False) -> dict:
+    """Finish parsing in the worker. Regex matches retain the entire child output."""
+    error, out = _run_one(exe, replay)
+    if error is not None:
+        return {"error": error}
+    matches, error = parse_oracle_output(out)
+    if error is not None:
+        return {"error": f"{error}: {sc.tail(out, 3, 160)}" if include_tail else error}
+    entry = {"branch": matches["branch"][1], "rate": matches["rate"][1]}
+    for key in COUNTERS:
+        entry[key] = int(matches[key][1]) if matches[key] else None
+    return entry
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("exe", type=Path)
@@ -85,17 +116,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--redact-identifiers", action="store_true",
                     help="replace corpus paths and replay filenames in output "
                          "with private, run-local labels")
-    return ap.parse_args(argv[1:])
+    args = ap.parse_args(argv[1:])
+    if args.limit is not None and args.limit < 0:
+        ap.error("limit must be non-negative")
+    try:
+        jobs = int(os.environ.get("VRFKIT_JOBS", "").strip() or "0")
+    except ValueError:
+        ap.error("VRFKIT_JOBS must be a non-negative integer")
+    if jobs < 0:
+        ap.error("VRFKIT_JOBS must be a non-negative integer")
+    # Leave two cores for the OS. Each worker runs a whole vrfkit process.
+    args.jobs = max(1, min(jobs or (os.cpu_count() or 2) - 2, 16))
+    return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    exe, root = args.exe, args.corpus
-    # Leave two cores for the OS; each worker is a whole vrfkit process.
-    jobs = max(1, min(int(os.environ.get("VRFKIT_JOBS", "0")) or (os.cpu_count() or 2) - 2, 16))
+    exe, root, jobs = args.exe, args.corpus, args.jobs
 
-    scan = corpus_scan.discover(root, args.recursive)
-    print(corpus_scan.scope_line(scan, args.redact_identifiers))
+    scan = corpus_scan.discover_for_cli(root, args.recursive, args.redact_identifiers)
+    if scan is None:
+        return 1
+    console(corpus_scan.scope_line(scan, args.redact_identifiers))
     files = scan.files
     if args.limit is not None:
         files = files[: args.limit]
@@ -105,7 +147,7 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"no .vrf under {where}")
 
     executable = "<vrfkit>" if args.redact_identifiers else str(exe)
-    print(f"\nvalidating {len(files)} replays with {executable} ({jobs} workers)\n")
+    console(f"\nvalidating {len(files)} replays with {executable} ({jobs} workers)\n")
     ok = 0
     failures: list[tuple[str, str]] = []
     branches: collections.Counter[str] = collections.Counter()
@@ -116,33 +158,25 @@ def main(argv: list[str]) -> int:
     started = time.time()
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = pool.map(lambda f: (f, _run_one(exe, f)), files)
-
-        for i, (f, outcome) in enumerate(results, 1):
+        results = pool.map(lambda f: oracle_entry(exe, f, include_tail=True), files)
+        for i, (f, entry) in enumerate(zip(files, results, strict=True), 1):
             label = corpus_scan.replay_label(f, i, args.redact_identifiers)
-            err, out = outcome
-            if err is not None:
+            if "error" in entry:
                 failures.append((label, corpus_scan.diagnostic(
-                    err, args.redact_identifiers)))
-                continue
-            got, parse_error = parse_oracle_output(out)
-            if parse_error is not None:
-                failures.append((label, corpus_scan.diagnostic(
-                    f"{parse_error}: {sc.tail(out, 3, 160)}", args.redact_identifiers)))
+                    entry["error"], args.redact_identifiers)))
                 continue
             ok += 1
-            branches[got["branch"].group(1)] += 1
-            rate = float(got["rate"].group(1))
+            branches[entry["branch"]] += 1
+            rate = float(entry["rate"])
             rates.append((rate, label))
-            values = {}
             for key in ("blocks", "malformed", "skipped", "fields", "rpcs"):
-                if got[key]:
-                    values[key] = int(got[key].group(1))
-                    totals[key] += values[key]
+                if entry[key] is not None:
+                    totals[key] += entry[key]
                 else:
-                    missing[key] += 1  # never 0: `problems` fails the run on it
-            if values.get("skipped"):
-                skipping.append((values["skipped"], values.get("malformed", "?"), rate, label))
+                    missing[key] += 1  # Fail the run instead of silently summing zero.
+            if entry["skipped"]:
+                malformed = entry["malformed"]
+                skipping.append((entry["skipped"], "?" if malformed is None else malformed, rate, label))
             if i % 25 == 0 or i == len(files):
                 print(f"  [{i}/{len(files)}] ok={ok} failed={len(failures)}")
 
@@ -151,7 +185,7 @@ def main(argv: list[str]) -> int:
     print(f"succeeded: {ok}/{len(files)}")
     print(f"failed   : {len(failures)}")
     for name, why in failures[:15]:
-        print(f"    {name}: {why}")
+        console(f"    {name}: {why}")
 
     if missing:
         print("\nWARNING: counters the oracle did not print (NOT counted as 0):")
@@ -160,32 +194,32 @@ def main(argv: list[str]) -> int:
 
     print("\nbranches seen:")
     for b, c in branches.most_common():
-        print(f"  {c:>4}  {b}")
+        console(f"  {c:>4}  {b}")
 
     if rates:
         rates.sort()
         print("\noracle pass rate:")
-        print(f"  min    {rates[0][0]:.6f}%  ({rates[0][1]})")
+        console(f"  min    {rates[0][0]:.6f}%  ({rates[0][1]})")
         print(f"  median {rates[len(rates) // 2][0]:.6f}%")
         print(f"  max    {rates[-1][0]:.6f}%")
         below = [(r, n) for r, n in rates if r < 99.99]
         print(f"  below 99.99%: {len(below)}")
         for r, n in below[:10]:
-            print(f"    {r:.6f}%  {n}")
+            console(f"    {r:.6f}%  {n}")
 
     print("\ncorpus totals:")
-    for key in ("blocks", "fields", "rpcs", "malformed", "skipped"):
+    for key in COUNTERS:
         print(f"  {key:<10} {totals[key]:>14,}")
     print(f"\nreplays that skip bits: {len(skipping)}")
     for skipped, malformed, rate, label in sorted(skipping, key=lambda item: -item[0]):
-        print(f"  {skipped:>12,} bits  malformed={malformed}  rate={rate:.6f}%  {label}")
+        console(f"  {skipped:>12,} bits  malformed={malformed}  rate={rate:.6f}%  {label}")
 
     found = problems(failures, missing)
     if found:
         print(f"\nFAILED: {len(found)} problem(s) across {len(files)} replays",
               file=sys.stderr)
         for line in found[:20]:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
         return 1
     print(f"\nOK: {ok}/{len(files)} replays validated, every counter printed on "
           f"every one. Pass rates are reported above, not gated -- "

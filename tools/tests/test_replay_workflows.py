@@ -2,13 +2,14 @@
 import contextlib
 import io
 import json
+import shutil
 from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_lstat, run_cli
 from atomic_io import export_inputs, sha256_file
 import export_replays as batch
 import replay_timeline as timeline
@@ -39,6 +40,36 @@ class TimelineTests(TempDirTestCase):
         self.assertEqual(run_cli(timeline.main, "--export", root, "--out", source)[0], 1)
         self.assertEqual(source.read_bytes(), b"unchanged")
 
+    def test_bad_movement_keeps_the_previous_report(self):
+        root = self.tmp()
+        pq.write_table(pa.table({"time1": [0], "word0": [1], "word1": [0], "group": ["roundStarted"]}),
+                       root / "events.parquet")
+        out = root / "report"
+        out.write_bytes(b"previous")
+        for bad, reason in (({"character_net_guid": "1"}, "FAILED:"),
+                            ({"pos_z": float("inf")}, "movement row 0")):
+            with self.subTest(bad=bad):
+                row = dict.fromkeys(timeline.MOVEMENT, 1)
+                pq.write_table(pa.Table.from_pylist([row | bad]), root / "movement.parquet")
+                code, _, err = run_cli(timeline.main, "--export", root, "--out", out, "--pawn", 1)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, err)
+                self.assertEqual(out.read_bytes(), b"previous")
+
+    def test_missing_input_diagnostic_escapes_paths_on_a_restricted_console(self):
+        root = self.tmp()
+        code, _, err = run_cli(timeline.main, "--export", root / "\uacb0\uacfc",
+                               "--out", root / "out", encoding="cp1252")
+        self.assertEqual(code, 1)
+        self.assertIn(r"\uacb0\uacfc", err)
+
+
+def child_process(waits):
+    child = mock.MagicMock()
+    child.__enter__.return_value = child
+    child.wait.side_effect = waits
+    return child
+
 
 class BatchTests(TempDirTestCase):
     def setUp(self):
@@ -63,6 +94,15 @@ class BatchTests(TempDirTestCase):
             path.write_bytes(b"table")
         return 0
 
+    def test_scan_or_setup_failure_stops_before_export(self):
+        for operation in ("find_replays", "sha256_file"):
+            with (self.subTest(operation=operation), mock.patch.object(batch, "run_child") as child,
+                  mock.patch.object(batch, operation, side_effect=PermissionError("inaccessible"))):
+                code, out, err = run_cli(batch.main, *self.args)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED", err)
+                child.assert_not_called()
+
     def test_incremental_refresh_keeps_distinct_replays_and_detects_changed_outputs(self):
         with mock.patch.object(batch, "run_child", side_effect=self.child) as child:
             for _ in range(2):
@@ -80,6 +120,12 @@ class BatchTests(TempDirTestCase):
             self.assertEqual(run_cli(batch.main, *self.args)[0], 1)
             self.assertEqual(modified.read_bytes(), b"manual")
             self.assertEqual(child.call_count, 2)
+
+    def test_an_unencodable_replay_name_is_escaped_on_a_strict_console(self):
+        self.replay = self.replay.rename(self.corpus / "match-\uacb0\uacfc.vrf")
+        with mock.patch.object(batch, "export_one", return_value="exported"):
+            code, out, err = run_cli(batch.main, *self.args, encoding="cp1252")
+        self.assertEqual((code, out, err), (0, "exported match-\\uacb0\\uacfc.vrf\n", ""))
 
     def test_interrupted_or_changed_input_never_publishes(self):
         def change(command, cancel):
@@ -164,6 +210,20 @@ class BatchTests(TempDirTestCase):
         self.assertEqual(out.splitlines(), ["exported match.vrf"])
         self.assertEqual(len(calls), 2)
 
+    def test_watch_cancellation_with_a_failed_marker_stops_instead_of_polling(self):
+        child = child_process([KeyboardInterrupt, 0])
+        with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                mock.patch.object(batch.Path, "touch", side_effect=OSError("disk full")), \
+                mock.patch.object(batch.time, "sleep", side_effect=[None, AssertionError("still polling")]) as sleep:
+            code, out, err = run_cli(batch.main, *self.args, "--watch", "5")
+        self.assertEqual((code, out), (130, ""))
+        sleep.assert_called_once_with(5)
+        self.assertIn("disk full", err)
+        child.terminate.assert_called_once_with()
+        self.assertEqual(child.wait.call_count, 2)
+        child.__exit__.assert_called_once()
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_a_replaced_executable_restarts_the_two_poll_wait(self):
         def on_sleep(n):
             if n == 2:
@@ -244,6 +304,63 @@ class ExportOneTests(TempDirTestCase):
                 self.export(checkpoints=True)
         self.assertTrue(all(not p.name.startswith(".working-") for p in self.out.iterdir()))
 
+    def test_an_empty_target_created_during_export_is_refused_and_left_untouched(self):
+        digest = sha256_file(self.source)
+        target = self.out / f"{digest}-{self.binary[:16]}-main"
+
+        def child(command, cancel):
+            result = self.child(command, cancel)
+            target.mkdir()
+            return result
+
+        with mock.patch.object(batch, "run_child", side_effect=child), \
+                self.assertRaisesRegex(ValueError, "output appeared during export"):
+            self.export()
+        self.assertTrue(target.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue(all(not p.name.startswith(".working-") for p in self.out.iterdir()))
+
+    def test_working_directory_cleanup_failure_preserves_the_export_outcome(self):
+        for failed in (True, False):
+            child = (lambda *args: 1) if failed else self.child
+            with (self.subTest(failed=failed),
+                  mock.patch.object(shutil, "rmtree", side_effect=OSError("denied")) as remove,
+                  mock.patch.object(batch, "run_child", side_effect=child),
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                if failed:
+                    with self.assertRaisesRegex(ValueError, "^export failed$"):
+                        self.export()
+                else:
+                    self.assertEqual(self.export(), "exported")
+                leftover = Path(remove.call_args.args[0])
+                self.assertTrue(leftover.is_dir() and leftover.name.startswith(".working-"))
+                self.assertIn(leftover.name, errors.getvalue())
+                self.assertNotIn(str(self.root), errors.getvalue())
+                self.assertEqual(len(list(self.out.glob("*/receipt.json"))), int(not failed))
+
+    def test_denied_lstat_never_publishes_and_fails_cleanly(self):
+        corpus = self.root / "corpus"
+        corpus.mkdir()
+        self.source = self.source.rename(corpus / self.source.name)
+        target = self.out / f"{sha256_file(self.source)}-{self.binary[:16]}-main"
+
+        def child(command, cancel):
+            result = self.child(command, cancel)
+            denial.enter_context(denied_lstat(target))
+            return result
+
+        with (contextlib.ExitStack() as denial,
+              mock.patch.object(batch, "run_child", side_effect=child) as run):
+            code, out, err = run_cli(batch.main, "--corpus", corpus,
+                                     "--exe", self.exe, "--out", self.out)
+        run.assert_called_once()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("FAILED match.vrf:", err)
+        self.assertIn("Permission denied", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_an_existing_directory_without_a_receipt_or_a_symlink_is_not_trusted(self):
         digest = sha256_file(self.source)
         target = self.out / f"{digest}-{self.binary[:16]}-main"
@@ -275,14 +392,8 @@ class ExportOneTests(TempDirTestCase):
 
 
 class RunChildTests(TempDirTestCase):
-    def popen(self, wait):
-        child = mock.MagicMock()
-        child.__enter__.return_value = child
-        child.wait.side_effect = wait
-        return child
-
     def test_the_child_gets_its_own_process_group_so_ctrl_c_reaches_only_the_parent(self):
-        child = self.popen([7])
+        child = child_process([7])
         with mock.patch.object(batch.subprocess, "Popen", return_value=child) as popen:
             self.assertEqual(batch.run_child(["vrfkit", "export"], self.tmp() / "cancel"), 7)
         options = popen.call_args.kwargs
@@ -294,7 +405,7 @@ class RunChildTests(TempDirTestCase):
 
     def test_an_interrupt_touches_the_cancel_marker_waits_and_reraises(self):
         cancel = self.tmp() / "cancel"
-        child = self.popen([KeyboardInterrupt, 0])
+        child = child_process([KeyboardInterrupt, 0])
         stderr = io.StringIO()
         with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
                 contextlib.redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
@@ -303,6 +414,35 @@ class RunChildTests(TempDirTestCase):
         self.assertEqual(child.wait.call_count, 2)
         self.assertIn("Cancelling after the current chunk", stderr.getvalue())
 
+    def test_wait_and_termination_errors_preserve_the_interrupt(self):
+        for failure in (None, OSError("disk full")):
+            cancel = self.tmp() / "cancel"
+            child = child_process([KeyboardInterrupt, OSError("wait failed")])
+            child.terminate.side_effect = OSError("terminate failed")
+            stderr = io.StringIO()
+            with self.subTest(failure=failure):
+                with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                        mock.patch.object(batch.Path, "touch", side_effect=failure or cancel.touch), \
+                        contextlib.redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
+                    batch.run_child(["vrfkit"], cancel)
+                self.assertEqual(child.wait.call_count, 2)
+                child.__exit__.assert_called_once()
+                self.assertEqual(cancel.exists(), failure is None)
+                self.assertIn("wait failed", stderr.getvalue())
+                if failure:
+                    self.assertIn("terminate failed", stderr.getvalue())
+
+    def test_a_broken_diagnostic_still_waits_and_reraises(self):
+        cancel = self.tmp() / "cancel"
+        child = child_process([KeyboardInterrupt, 0])
+        broken = mock.Mock(encoding="utf-8")
+        broken.write.side_effect = OSError("stderr closed")
+        with mock.patch.object(batch.subprocess, "Popen", return_value=child), \
+                contextlib.redirect_stderr(broken), self.assertRaises(KeyboardInterrupt):
+            batch.run_child(["vrfkit"], cancel)
+        self.assertEqual(child.wait.call_count, 2)
+        child.__exit__.assert_called_once()
+        self.assertTrue(cancel.exists())
 
 
 class TimelineBookmarkAndWindowTests(TempDirTestCase):
@@ -342,3 +482,156 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         self.assertEqual([m["time_ms"] for m in windowed["movement"]], list(range(22, 31)))
         open_ended = timeline.build(root, 35, None, pawn=1)
         self.assertEqual([m["source_index"] for m in open_ended["movement"]], list(range(35, 40)))
+
+    def test_event_window_preserves_ordinals_order_and_nulls_across_other_rows(self):
+        root = self.tmp()
+        events = pa.table({"time1": [10, 20, 20, 15, 20, 20, 20, 25], "word0": [4, 5, 1, 9, 9, 9, 2, 6],
+                           "word1": [None, None, None, None, None, None, 7, None],
+                           "group": ["roundStarted", "roundStarted", "spikePlanted", "somethingElse",
+                                     "somethingElse", None, "switchTeams", "spikePlanted"]})
+        pq.write_table(events, root / "events.parquet")
+        doc = timeline.build(root, 20, 25)
+        self.assertEqual([(e["kind"], e["round_number"], e["source_index"], e["word1"]) for e in doc["timeline"]],
+                         [("roundStarted", 5, 1, None), ("spikePlanted", 5, 2, None), ("switchTeams", 5, 6, 7)])
+
+    def test_empty_or_binary_event_groups_do_not_create_bookmarks(self):
+        root = self.tmp()
+        for groups in ([], [b"roundStarted"]):
+            values = {"group": groups, "time1": [10] * len(groups),
+                      "word0": [1] * len(groups), "word1": [0] * len(groups)}
+            pq.write_table(pa.table(values), root / "events.parquet")
+            self.assertEqual(timeline.build(root)["timeline"], [])
+
+    def test_movement_nonfinite_check_skips_unselected_and_keeps_signed_zero(self):
+        root = self.export(["roundStarted"])
+        rows = [
+            {"time_ms": 20, "character_net_guid": 2, "pos_x": float("nan")},
+            {"time_ms": 20, "character_net_guid": 1, "pos_x": -0.0},
+            {"time_ms": 25, "character_net_guid": 1, "pos_x": float("inf")},
+            {"time_ms": 21, "character_net_guid": 1, "pos_z": float("inf")},
+        ]
+        table = pa.Table.from_pylist([dict.fromkeys(timeline.MOVEMENT, 0) | r for r in rows])
+        pq.write_table(table, root / "movement.parquet", row_group_size=2)
+        doc = timeline.build(root, 20, 21, pawn=1)
+        self.assertEqual([(m["source_index"], json.dumps(m["pos_x"])) for m in doc["movement"]], [(1, "-0.0")])
+        with self.assertRaisesRegex(ValueError, "^movement row 3 has nonfinite pos_z$"):
+            timeline.build(root, 20, 25, pawn=1)
+
+    def test_movement_nonfinite_reports_first_physical_row_and_column(self):
+        root = self.export(["roundStarted"])
+        rows = [
+            {"time_ms": 20, "character_net_guid": 2, "pos_x": float("nan")},
+            {"time_ms": 25, "character_net_guid": 1, "pos_x": float("nan"), "pos_z": float("inf")},
+            {"time_ms": 24, "character_net_guid": 1, "pos_y": float("nan")},
+            {"time_ms": 22, "character_net_guid": 1, "pos_z": float("inf")},
+        ]
+        table = pa.Table.from_pylist([dict.fromkeys(timeline.MOVEMENT, 0) | r for r in rows])
+        pq.write_table(table, root / "movement.parquet", row_group_size=2)
+        with self.assertRaisesRegex(ValueError, "^movement row 1 has nonfinite pos_x$"):
+            timeline.build(root, 20, 35, pawn=1)
+
+    def test_movement_preserves_float_types_nulls_signed_zero_and_tie_order(self):
+        root = self.export(["roundStarted"])
+        columns = [
+            pa.array([20, 20, 20], pa.int64()), pa.array([7, 7, 7], pa.int32()),
+            pa.array([1, 1, 1], pa.int64()), pa.array([-0.0, None, 1.5], pa.float32()),
+            pa.array([None, -0.0, 2.5], pa.float64()), pa.array([0.0, 0.0, 0.0], pa.float32()),
+            pa.array([None, None, None], pa.float64()), pa.array([None, None, None], pa.float32()),
+            pa.array([2, 1, 3], pa.uint8())]
+        pq.write_table(pa.Table.from_arrays(columns, names=timeline.MOVEMENT), root / "movement.parquet")
+        doc = json.loads(json.dumps(timeline.build(root, 20, 21, pawn=1), allow_nan=False))
+        movement = doc["movement"]
+        self.assertEqual([m["source_index"] for m in movement], [0, 1, 2])
+        self.assertEqual(json.dumps([movement[0]["pos_x"], movement[1]["pos_x"]]), "[-0.0, null]")
+        self.assertEqual(json.dumps([movement[0]["pos_y"], movement[1]["pos_y"]]), "[null, -0.0]")
+        self.assertIs(type(movement[0]["time_ms"]), int)
+        self.assertIs(type(movement[0]["packet_id"]), int)
+        self.assertIs(type(movement[0]["movement_state"]), int)
+
+    def test_movement_mask_error_precedes_nonfinite_check(self):
+        root = self.export(["roundStarted"])
+        row = dict.fromkeys(timeline.MOVEMENT, 0) | {
+            "time_ms": 20, "character_net_guid": "1", "pos_x": float("inf")}
+        pq.write_table(pa.Table.from_pylist([row]), root / "movement.parquet")
+        with self.assertRaises(pa.ArrowException) as raised:
+            timeline.build(root, 20, 21, pawn=1)
+        self.assertNotIn("movement row", str(raised.exception))
+
+    def test_movement_missing_column_is_omitted_without_error(self):
+        root = self.export(["roundStarted"])
+        columns = [c for c in timeline.MOVEMENT if c != "pos_x"]
+        values = {"time_ms": [20], "packet_id": [1], "character_net_guid": [1], "movement_state": [1]}
+        pq.write_table(pa.table({c: values.get(c, [0.0]) for c in columns}),
+                       root / "movement.parquet")
+        doc = timeline.build(root, 20, 21, pawn=1)
+        self.assertEqual(len(doc["movement"]), 1)
+        self.assertNotIn("pos_x", doc["movement"][0])
+
+    def test_movement_requires_mask_column_and_keeps_packet_id_late(self):
+        root = self.export(["roundStarted"])
+        out = root / "report"
+        out.write_bytes(b"previous")
+        i64 = pa.array([], pa.int64())
+        for table in (pa.table({"time_ms": i64, "packet_id": i64}),
+                      pa.table({"time_ms": [100], "packet_id": [1]})):
+            with self.subTest(table=table.num_rows):
+                pq.write_table(table, root / "movement.parquet")
+                with self.assertRaisesRegex(KeyError, "character_net_guid"):
+                    timeline.build(root, 20, 21, pawn=1)
+                code, _, err = run_cli(timeline.main, "--export", root, "--out", out,
+                                       "--from-ms", "20", "--to-ms", "21", "--pawn", "1")
+                self.assertEqual((code, out.read_bytes()), (1, b"previous"))
+                self.assertIn("character_net_guid", err)
+        pq.write_table(pa.table({"time_ms": i64, "character_net_guid": i64}), root / "movement.parquet")
+        self.assertEqual(timeline.build(root, 20, 21, pawn=1)["movement"], [])
+
+    def test_movement_joins_reject_malformed_integer_columns(self):
+        cases = [("time_ms", 20.5, 20, 21), ("time_ms", 20.0, 20, 21),
+                 ("time_ms", 2**32 + 20, 20, None), ("character_net_guid", 1.0, 20, 21),
+                 ("packet_id", 1.5, 20, 21), ("packet_id", -1, 20, 21)]
+        for column, value, start, end in cases:
+            root = self.export(["roundStarted"])
+            row = dict.fromkeys(timeline.MOVEMENT, 0) | {"time_ms": 20, "character_net_guid": 1}
+            row[column] = value
+            pq.write_table(pa.Table.from_pylist([row]), root / "movement.parquet")
+            with self.subTest(column=column, value=value), self.assertRaises(ValueError):
+                timeline.build(root, start, end, pawn=1)
+
+    def cli_json(self, root, start, end, pawn):
+        doc = timeline.build(root, start, end, pawn=pawn)
+        self.assertEqual((type(doc["timeline"]), type(doc["movement"])), (list, list))
+        out = root / "out.json"
+        code, stdout, stderr = run_cli(timeline.main, "--export", root, "--out", out,
+                                       "--from-ms", start, "--to-ms", end, "--pawn", pawn)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(out.read_bytes(), (json.dumps(doc, ensure_ascii=True, allow_nan=False) + "\n").encode())
+        self.assertEqual(stdout, f"wrote {len(doc['timeline'])} markers and "
+                                 f"{len(doc['movement'])} movement samples\n")
+        return doc
+
+    def test_main_matches_build_json_for_tied_multigroup_movement_and_empty_window(self):
+        root = self.export(["roundStarted"])
+        rng = range(1200)
+        columns = [c for c in timeline.MOVEMENT if c != "pitch"]
+        values = {"time_ms": [20 + i // 4 for i in rng], "packet_id": [i % 3 for i in rng],
+                  "character_net_guid": [1 if i % 10 else 2 for i in rng],
+                  "pos_x": [-0.0 if i % 3 == 0 else (None if i % 3 == 1 else 1.5) for i in rng]}
+        pq.write_table(pa.table({c: values.get(c, [0.0] * 1200) for c in columns}),
+                       root / "movement.parquet", row_group_size=256)
+        doc = self.cli_json(root, 0, 400, 1)
+        self.assertTrue(len(doc["movement"]) > 1024 and "pitch" not in doc["movement"][0])
+        keys = [(m["time_ms"], m["packet_id"], m["source_index"]) for m in doc["movement"]]
+        self.assertTrue(keys == sorted(keys) and len({(t, p) for t, p, _ in keys}) < len(keys))
+        self.assertEqual({m["round_number"] for m in doc["movement"]}, {1})
+        self.assertEqual({json.dumps(m["pos_x"]) for m in doc["movement"]}, {"-0.0", "1.5", "null"})
+        empty = self.cli_json(root, 10000, 10001, 1)
+        self.assertEqual((empty["timeline"], empty["movement"]), ([], []))
+
+    def test_missing_packet_id_keeps_the_previous_report(self):
+        root = self.export(["roundStarted"])
+        rows = {k: [20 if k == "time_ms" else 1] for k in timeline.MOVEMENT if k != "packet_id"}
+        pq.write_table(pa.table(rows), root / "movement.parquet")
+        out = root / "report"
+        out.write_bytes(b"previous")
+        code, _, err = run_cli(timeline.main, "--export", root, "--out", out, "--pawn", 1)
+        self.assertEqual((code, err, out.read_bytes()), (1, "FAILED: 'packet_id'\n", b"previous"))

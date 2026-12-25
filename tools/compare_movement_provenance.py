@@ -21,7 +21,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from atomic_io import atomic_write_json, refuse_input_path, sha256_file, strict_json_loads
+from atomic_io import atomic_write_json, console, refuse_input_path, sha256_file, strict_json_loads
 
 
 KEY = ("packet", "actor", "object", "channel", "update_index")
@@ -155,72 +155,72 @@ def load_reference(connection, path, receipt, max_rows, max_line_bytes):
 
 
 def load_rust(connection, path, receipt, max_rows, max_line_bytes):
-    iterator = records(path, receipt, max_line_bytes)
-    header = next(iterator, None)
-    if (header != {"type": "movement_provenance_header", "schema_version": 1,
-                   "float_precision": "f32"}
-            or type(header.get("schema_version")) is not int):
-        raise ComparisonError("missing or unsupported movement provenance header")
-    count = groups = fragmented = 0
-    current = latest = previous_group = None
-    moves = 0
-    character = None
-    trailer = None
+    with closing(records(path, receipt, max_line_bytes)) as iterator:
+        header = next(iterator, None)
+        if (header != {"type": "movement_provenance_header", "schema_version": 1,
+                       "float_precision": "f32"}
+                or type(header.get("schema_version")) is not int):
+            raise ComparisonError("missing or unsupported movement provenance header")
+        count = groups = fragmented = 0
+        current = latest = previous_group = None
+        moves = 0
+        character = None
+        trailer = None
 
-    def flush():
-        nonlocal groups
-        if latest is not None:
-            _insert(connection, "rust", (*latest[:10], moves, latest[10], *latest[11:]))
-            groups += 1
+        def flush():
+            nonlocal groups
+            if latest is not None:
+                _insert(connection, "rust", (*latest[:10], moves, latest[10], *latest[11:]))
+                groups += 1
 
-    for row in iterator:
-        if trailer is not None:
-            raise ComparisonError("data follows the terminal Reader summary")
-        if row.get("type") == "movement_provenance_summary":
-            trailer = row
-            continue
-        if row.get("type") != "move":
-            raise ComparisonError("unexpected movement provenance record")
-        count += 1
-        if count > max_rows:
-            raise ComparisonError("Rust row limit exceeded")
-        for name in SOURCE:
-            if name not in row:
-                raise ComparisonError(f"missing provenance member {name}")
-            if name != "object_net_guid":
-                uint(row.get(name), name, 63 if name == "bunch_index" else 32)
-        object_guid = row.get("object_net_guid")
-        if object_guid is not None:
-            uint(object_guid, "object_net_guid")
-        group = tuple(row[name] for name in GROUP)
-        source = tuple(row.get(name) for name in SOURCE)
-        if current is None or group != current[0]:
-            flush()
-            if previous_group is not None and group <= previous_group:
-                raise ComparisonError("component provenance is repeated or out of emission order")
-            previous_group = group
-            current = (group, source)
-            moves = 0
-            character = None
-        elif source != current[1]:
-            raise ComparisonError("source identity changes inside a movement component")
-        scalars, values, bits = _values(row, reference=False)
-        if character is None:
-            character = scalars[0]
-        elif character != scalars[0]:
-            raise ComparisonError("character identity changes inside a movement component")
-        if scalars[-1] != moves:
-            raise ComparisonError("component move indices must start at zero and be contiguous")
-        moves += 1
-        if moves > MAX_REFERENCE_MOVES:
-            raise ComparisonError("Rust component exceeds the reference's 16-move contract")
-        initial, completion = row["initial_packet_id"], row["completion_packet_id"]
-        if initial > completion:
-            raise ComparisonError("initial packet follows its completion packet")
-        fragmented += initial != completion
-        key = (initial, row["actor_net_guid"], row["actor_net_guid"] if object_guid is None
-               else object_guid, row["channel_index"], row["update_index"])
-        latest = (*key, *scalars, completion, *values, *bits)
+        for row in iterator:
+            if trailer is not None:
+                raise ComparisonError("data follows the terminal Reader summary")
+            if row.get("type") == "movement_provenance_summary":
+                trailer = row
+                continue
+            if row.get("type") != "move":
+                raise ComparisonError("unexpected movement provenance record")
+            count += 1
+            if count > max_rows:
+                raise ComparisonError("Rust row limit exceeded")
+            for name in SOURCE:
+                if name not in row:
+                    raise ComparisonError(f"missing provenance member {name}")
+                if name != "object_net_guid":
+                    uint(row.get(name), name, 63 if name == "bunch_index" else 32)
+            object_guid = row.get("object_net_guid")
+            if object_guid is not None:
+                uint(object_guid, "object_net_guid")
+            group = tuple(row[name] for name in GROUP)
+            source = tuple(row.get(name) for name in SOURCE)
+            if current is None or group != current[0]:
+                flush()
+                if previous_group is not None and group <= previous_group:
+                    raise ComparisonError("component provenance is repeated or out of emission order")
+                previous_group = group
+                current = (group, source)
+                moves = 0
+                character = None
+            elif source != current[1]:
+                raise ComparisonError("source identity changes inside a movement component")
+            scalars, values, bits = _values(row, reference=False)
+            if character is None:
+                character = scalars[0]
+            elif character != scalars[0]:
+                raise ComparisonError("character identity changes inside a movement component")
+            if scalars[-1] != moves:
+                raise ComparisonError("component move indices must start at zero and be contiguous")
+            moves += 1
+            if moves > MAX_REFERENCE_MOVES:
+                raise ComparisonError("Rust component exceeds the reference's 16-move contract")
+            initial, completion = row["initial_packet_id"], row["completion_packet_id"]
+            if initial > completion:
+                raise ComparisonError("initial packet follows its completion packet")
+            fragmented += initial != completion
+            key = (initial, row["actor_net_guid"], row["actor_net_guid"] if object_guid is None
+                   else object_guid, row["channel_index"], row["update_index"])
+            latest = (*key, *scalars, completion, *values, *bits)
     flush()
     if trailer is None:
         raise ComparisonError("missing successful terminal Reader summary")
@@ -340,7 +340,7 @@ def main(argv=None):
         refuse_input_path(args.out, (args.reference, args.rust, Path(__file__),
                                     Path(__file__).with_name("atomic_io.py")))
     except (OSError, ValueError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     # Replace any earlier report before reading input: an exception this
     # handler does not name must leave `error` behind, never a previous `pass`.

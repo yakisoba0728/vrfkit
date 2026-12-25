@@ -6,8 +6,8 @@ See docs/GROUND_VOLUMES.md for the scope of the comparisons.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -15,17 +15,18 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import witness, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from effect_links import witness
 import extract_ground_volumes as ground
 from extract_patch_effects import volumes
 import patch_components as components
 from patch_effects import actors
 from patch_profile import profile
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import PendingTuples, WireError, column_records, iter_selected, read_parquet, text_mask
 
 INPUTS = ground.INPUTS
+PENDING_LIMIT = 32 << 20  # Per stream. Either stream can fall back independently.
 OUTPUTS = ("components", "prefix", "fragments")
 SOURCES = (
     "extract_patch_geometry.py", "patch_components.py", "patch_fragments.py", "patch_geometry.py",
@@ -44,20 +45,32 @@ ACTOR_COLUMNS = ["actor_net_guid", "class_path", "event", "time_ms", "packet_id"
                  "spawn_x", "spawn_y", "spawn_z", "spawn_yaw"]
 
 
-def prefixes(export):
+def _prefix_mask():
     groups = pa.array(list(ground.ROUTE_BY_GROUP))
     names = pa.array(list(ground.WINDOW_KINDS))
 
     def mask(batch):
-        return pc.and_(pc.is_in(text(batch, "group_path"), value_set=groups),
-                       pc.invert(pc.is_in(text(batch, "field_name"), value_set=names)))
+        return pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
+                       pc.invert(text_mask(batch, "field_name", pc.is_in, names)))
 
+    return mask
+
+
+def _prefix_columns(stream):
+    columns = [*ground.COLUMNS, "value_bool", "value_i64", "value_f64", "value_str"]
+    if stream != "fields":
+        columns.append("checkpoint_index")
+    return columns
+
+
+def prefixes(export, *, pending=None):
     for stream in ground.STREAMS:
-        columns = [*ground.COLUMNS, "value_bool", "value_i64", "value_f64", "value_str"]
-        if stream != "fields":
-            columns.append("checkpoint_index")
-        for i, row in iter_selected(export / (stream + ".parquet"), columns, mask):
-            yield stream, i, row
+        path = export / f"{stream}.parquet"
+        rows = (iter_selected(path, _prefix_columns(stream), _prefix_mask()) if pending is None
+                else pending[stream].dict_rows(path))
+        with closing(rows):
+            for i, row in rows:
+                yield stream, i, row
 
 
 def _write_prefix(build, stream, row, i, patches, opened, declared, guids, conflict):
@@ -131,20 +144,26 @@ def _component(build, patch, start, windows, guids, bad, counts, reasons, output
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
-    source = ground.extract(export, stage / "ground")
+    # Finish ground validation before interpreting any prefix rows.
+    mask = _prefix_mask()
+    pending = {s: PendingTuples(mask, _prefix_columns(s), limit_bytes=PENDING_LIMIT)
+               for s in ground.STREAMS}
+    source = ground._extract(export, stage / "ground", pending)
     conflict = source["declarations"]["schema_error"] == "declaration_conflict"
     declared = main_declarations(manifest).get(ground.CLASS_GROUP, {})
     guids = registries(export, False)[0][None]
-    events = read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS).to_pylist()
+    events = list(column_records(read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)))
     patches = actors(events)
     opened = {r["actor_net_guid"]: r for r in events
               if r["event"] == "open" and r["actor_net_guid"] in patches}
+    del events
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     reasons, bad = Counter(), set()
-    with (stage / "prefix.ndjson").open("w", encoding="utf-8", newline="\n") as sink:
-        for stream, i, row in prefixes(export):
+    with (stage / "prefix.ndjson").open("w", encoding="utf-8", newline="\n") as sink, \
+            closing(prefixes(export, pending=pending)) as rows:
+        for stream, i, row in rows:
             counts["prefix_rows"] += 1
             try:
                 record = _write_prefix(build, stream, row, i, patches, opened, declared, guids, conflict)
@@ -157,13 +176,14 @@ def write(export, stage):
             write_line(sink, dict(record, population=stream, checkpoint_index=row.get("checkpoint_index")))
     groups = defaultdict(list)
     unassigned = []
-    for i, _, identity, data in volumes(stage / "ground"):
-        actor = identity["actor_net_guid"]
-        if actor in patches:
-            groups[actor].append(data)
-        elif data[0]["status"] == "decoded_exact":
-            reasons["unassigned_window"] += 1
-            unassigned.append(i)
+    with closing(volumes(stage / "ground")) as records:
+        for i, _, identity, data in records:
+            actor = identity["actor_net_guid"]
+            if actor in patches:
+                groups[actor].append(data)
+            elif data[0]["status"] == "decoded_exact":
+                reasons["unassigned_window"] += 1
+                unassigned.append(i)
     with (stage / "components.ndjson").open("w", encoding="utf-8", newline="\n") as summaries, \
             (stage / "fragments.ndjson").open("w", encoding="utf-8", newline="\n") as output:
         for actor, patch in patches.items():
@@ -186,21 +206,15 @@ def extract(export: Path, out: Path):
     return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-geometry-")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
-        print(f"patch-geometry: {exc}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
+def report_failures(receipt):
     if receipt["counts"]["rejected"]:
         print(json.dumps([receipt["rejection_reasons"], receipt["ground_rejection_reasons"]]), file=sys.stderr)
-        return 1
-    return 0
+    return receipt["counts"]["rejected"]
+
+
+def main():
+    return run_report_cli(__doc__, extract, "patch-geometry", summaries=("counts",),
+                          error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

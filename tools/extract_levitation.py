@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 import math
 from pathlib import Path
@@ -18,15 +19,16 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import witness, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from effect_links import witness
 import extract_gameplay_effects as gas
 import levitation as wire
 import levitation_force
 import levitation_items
 from levitation_tracks import Scene, attach_motion
 from replication_schema import read_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import (WireError, column_records, iter_selected, load_net_guids, movement_key, read_parquet,
+                       require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           "actors.parquet", "checkpoint_actors.parquet", "fields.parquet", "checkpoint_fields.parquet",
@@ -47,7 +49,7 @@ def _events(export, checkpoint):
     source = read_parquet(export / (prefix + "actors.parquet"),
                           columns=[*columns, "actor_net_guid", "channel_index", "class_path", "event",
                                    "packet_id", "time_ms", "spawn_x", "spawn_y", "spawn_z"])
-    for ordinal, row in enumerate(source.to_pylist()):
+    for ordinal, row in enumerate(column_records(source)):
         if row["event"] in ("open", "close"):
             row["position"] = [row.pop("spawn_" + axis) for axis in "xyz"]
             row["actor_row_ordinal"] = ordinal
@@ -63,7 +65,8 @@ def _windows(export, stream, build, declarations, include_pickups):
     names = pa.array(sorted({n for fields in wire.MEMBERS.values() for n in fields}))
 
     def mask(batch):
-        return pc.and_(pc.is_in(text(batch, "group_path"), groups), pc.is_in(text(batch, "field_name"), names))
+        return pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
+                       text_mask(batch, "field_name", pc.is_in, names))
 
     for ordinal, row in iter_selected(export / (stream + ".parquet"), columns, mask,
                                       probe_columns=["group_path", "field_name"]):
@@ -92,9 +95,14 @@ def add_movement(export, zones, scene, counts):
     times = pa.array(sorted(queries), pa.uint32())
     columns = ["character_net_guid", "time_ms", "packet_id", "pos_x", "pos_y", "pos_z"]
     samples = defaultdict(list)
-    for ordinal, row in iter_selected(export / "movement.parquet", columns,
-                                      lambda b: pc.is_in(b.column("time_ms"), times)):
-        samples[row["character_net_guid"], row["time_ms"]].append((ordinal, row))
+
+    def mask(batch):
+        return pc.is_in(movement_key(batch, "time_ms"), times)
+
+    with closing(iter_selected(export / "movement.parquet", columns, mask)) as rows:
+        for ordinal, row in rows:
+            require_u32_keys(ordinal, row, "movement", "character_net_guid")
+            samples[row["character_net_guid"], row["time_ms"]].append((ordinal, row))
     for zone in zones:
         if not zone["players"]:
             continue
@@ -105,8 +113,11 @@ def add_movement(export, zones, scene, counts):
             if len(rows) != 1:
                 continue
             ordinal, row = rows[0]
+            if row["packet_id"] is None:
+                continue
+            require_u32_keys(ordinal, row, "movement", "packet_id")
             point = [row["pos_" + axis] for axis in "xyz"]
-            if (row["packet_id"] is None or row["packet_id"] >= array["packet_id"]
+            if (row["packet_id"] >= array["packet_id"]
                     or any(x is None or not math.isfinite(x) for x in point)):
                 continue
             distance = math.dist(point, player["player_start"])
@@ -170,7 +181,7 @@ def add_effects(zones, directory):
 
 
 def write(export, stage, with_effects):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared = read_declarations(export, manifest, set(wire.MEMBERS) | {wire.SIGNATURE} | levitation_force.PATHS)
     counts = Counter(dict.fromkeys(COUNTS, 0))

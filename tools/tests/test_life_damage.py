@@ -153,7 +153,10 @@ def mutate_life_leaf_raw(temp, fn, leaf_index, payload):
 
 class LifeDamageTests(support.TempDirTestCase):
     def read(self, r, temp, rows, index=None):
-        source = write_export(self.tmp(), rows)
+        return self.read_export(r, temp, write_export(self.tmp(), rows), index)
+
+    @staticmethod
+    def read_export(r, temp, source, index=None):
         return list(life_damage.read(source, r, index or make_index(), temp))
 
     def test_modern_point_match_and_life_comparison(self):
@@ -209,6 +212,7 @@ class LifeDamageTests(support.TempDirTestCase):
 
     def test_swapped_target_dealer_and_wrong_time_or_packet_do_not_link(self):
         r, temp, rows = modern_fixture()
+        source = write_export(self.tmp(), rows)
         variants = []
         for key, value in (("target", dict(temp[0]["target"], character_net_guid=301)),
                            ("target", dict(temp[0]["target"], player_state_net_guid=141)),
@@ -222,39 +226,43 @@ class LifeDamageTests(support.TempDirTestCase):
         swapped[0]["target"], swapped[0]["dealer"] = swapped[0]["dealer"], swapped[0]["target"]
         variants.append(swapped)
         for changed in variants:
-            record, = self.read(r, changed, rows)
+            record, = self.read_export(r, changed, source)
             self.assertEqual(record["temporary_rows"], [])
 
     def test_nonmatching_values_sections_and_raw_windows_do_not_link(self):
         r, temp, rows = modern_fixture()
+        source = write_export(self.tmp(), rows)
         cases = []
         changed = copy.deepcopy(temp)
         changed[0]["damage"]["DamageTaken"] = 31.0
-        cases.append((r, changed, rows))
+        cases.append(changed)
         changed = copy.deepcopy(temp)
         changed[0]["damage"]["LifeChangeEvents"][1]["DeltaLife"] = -11.0
-        cases.append((r, changed, rows))
+        cases.append(changed)
         changed = copy.deepcopy(temp)
         changed[0]["damage"]["LifeChangeEvents"][0], changed[0]["damage"]["LifeChangeEvents"][1] = (
             changed[0]["damage"]["LifeChangeEvents"][1], changed[0]["damage"]["LifeChangeEvents"][0])
-        cases.append((r, changed, rows))
+        cases.append(changed)
         changed = copy.deepcopy(temp)
         window = next(w for w in changed[0]["windows"] if w["field_name"] == TEMP_POINT + ".DamageTaken")
         window["raw_bits_hex"] = struct.pack("<f", 31.0).hex()
-        cases.append((r, changed, rows))
+        cases.append(changed)
         changed = copy.deepcopy(temp)
         mutate_life_leaf_raw(changed[0], TEMP_POINT, 1, struct.pack("<f", -0.0))
-        cases.append((r, changed, rows))
+        cases.append(changed)
+        for candidate in cases:
+            record, = self.read_export(r, candidate, source)
+            self.assertEqual(record["temporary_rows"], [])
+
         changed_rows = [dict(row) for row in rows]
         row = next(row for row in changed_rows if row["field_name"] == d.POINT + ".DamageTaken")
         row["raw_bits"] = struct.pack("<f", 31.0)
-        cases.append((r, temp, changed_rows))
-        for fixture_r, fixture_temp, fixture_rows in cases:
-            record, = self.read(fixture_r, fixture_temp, fixture_rows)
-            self.assertEqual(record["temporary_rows"], [])
+        record, = self.read(r, temp, changed_rows)
+        self.assertEqual(record["temporary_rows"], [])
 
     def test_repeated_equippable_uses_inner_checksum(self):
         r, temp, rows = modern_fixture()
+        source = write_export(self.tmp(), rows)
         changed = copy.deepcopy(temp)
         outer = next(w for w in changed[0]["windows"]
                      if w["field_name"] == TEMP_POINT + ".EquippableUsed"
@@ -262,24 +270,26 @@ class LifeDamageTests(support.TempDirTestCase):
         outer["raw_bits_hex"] = "ff"
         outer["bit_count"] = 8
         changed[0]["windows"].reverse()
-        record, = self.read(r, changed, rows)
+        record, = self.read_export(r, changed, source)
         self.assertEqual(record["temporary_rows"], [25])
         changed = copy.deepcopy(temp)
         inner = next(w for w in changed[0]["windows"]
                      if w["field_name"] == TEMP_POINT + ".EquippableUsed"
                      and w["compatible_checksum"] == _temp_crcs(TEMP_POINT)["EquippableUsed"])
         inner["raw_bits_hex"] = packed(881).hex()
-        record, = self.read(r, changed, rows)
+        record, = self.read_export(r, changed, source)
         self.assertEqual(record["temporary_rows"], [])
 
     def test_later_or_overlapping_temporary_rows_are_never_prior(self):
         r, temp, rows = modern_fixture()
+        source = write_export(self.tmp(), rows)
         for top in (START, START+1):
-            record, = self.read(r, [dict(temp[0], last_row_ordinal=top)], rows)
+            record, = self.read_export(r, [dict(temp[0], last_row_ordinal=top)], source)
             self.assertEqual(record["temporary_rows"], [])
 
     def test_bad_section_windows_and_missing_values_disable_full_match(self):
         r, temp, rows = modern_fixture()
+        source = write_export(self.tmp(), rows)
         for change in ("truncated", "missing", "checksum", "padding", "scalar"):
             changed = copy.deepcopy(temp)
             windows = changed[0]["windows"]
@@ -298,7 +308,7 @@ class LifeDamageTests(support.TempDirTestCase):
             else:
                 del changed[0]["damage"]["DamageTaken"]
             with self.subTest(change=change):
-                record, = self.read(r, changed, rows)
+                record, = self.read_export(r, changed, source)
                 self.assertEqual(record["temporary_rows"], [])
 
     def test_ambiguous_temporaries_are_all_reported_in_ordinal_order(self):

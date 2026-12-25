@@ -116,6 +116,22 @@ class SummaryTests(unittest.TestCase):
                 self.assertEqual(result["base_recent"], recent)
                 self.assertEqual(result["base_earlier"], earlier)
 
+    def test_unsorted_duplicate_flag_times_keep_inclusive_windows_and_order(self):
+        flags = {"owner": [(100400, 2), (40000, 2), (100000, 2),
+                           (70000, 2), (100000, 2)],
+                 "base": [(100400, 2)]}
+        original = {"owner": list(flags["owner"]), "base": list(flags["base"])}
+        cases = [(39999, 0, 0, 0), (40000, 1, 0, 0), (70000, 1, 1, 0),
+                 (100000, 1, 1, 0), (100400, 1, 1, 1), (130000, 1, 1, 1),
+                 (140000, 0, 1, 0)]
+        for time_ms, owner_recent, owner_earlier, base_recent in cases:
+            with self.subTest(time_ms=time_ms):
+                result = call(clears=[(time_ms, 2)], flags=flags)
+                self.assertEqual((result["owner_recent"], result["owner_earlier"],
+                                  result["base_recent"]),
+                                 (owner_recent, owner_earlier, base_recent))
+        self.assertEqual(flags, original)
+
     def test_flag_matching_is_per_player_and_requires_both_for_both_recent(self):
         clear = [(100000, 2)]
         both = {"owner": [(90000, 2)], "base": [(95000, 2)]}

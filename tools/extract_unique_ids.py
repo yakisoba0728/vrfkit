@@ -14,8 +14,8 @@ zeros printed.
 
 When the exporter typed the row, its compact JSON object
 `{"prefix":248,"type":"Riot","id":"<uuid>"}` is parsed and compared with the
-decoded value; malformed JSON is counted, never fatal. The decoded id is
-compared with `manifest.players.subject`: matched rows, unmatched rows, distinct
+decoded value. Malformed JSON, including duplicate keys and non-finite
+numbers, is counted. The decoded id is compared with `manifest.players.subject`: matched rows, unmatched rows, distinct
 ids and duplicate counts are reported. No player name or team is inferred; the
 decoded ids are identity evidence only.
 
@@ -27,21 +27,19 @@ an unusable input fails with InputError and exits 1.
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
-from wire_bits import InputError, iter_selected, text
+from atomic_io import is_file, path_exists, run_json_cli, strict_json_loads
+from wire_bits import InputError, iter_selected, text_mask
 
 SCHEMA_VERSION = 1
 WINDOW_BITS = 408
 UNIQUE_ID_FIELD = "UniqueId"
 SUBJECT_SUFFIX = "SubjectUniqueId"
-_COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name",
-            "bit_count", "raw_bits", "value_str"]
+_COLUMNS = ["group_path", "field_name", "bit_count", "raw_bits", "value_str"]
 COUNT_KEYS = (
     "rows",
     "main rows",
@@ -181,11 +179,11 @@ def _sorted_counts(counter: Counter, *, int_key: bool = False) -> dict:
 
 
 def _mask(batch):
-    field = text(batch, "field_name")
-    return pc.or_(
-        pc.fill_null(pc.equal(field, UNIQUE_ID_FIELD), False),
-        pc.fill_null(pc.ends_with(field, SUBJECT_SUFFIX), False),
-    )
+    def unique_id(field):
+        matches = pc.or_(pc.equal(field, UNIQUE_ID_FIELD), pc.ends_with(field, SUBJECT_SUFFIX))
+        return pc.fill_null(matches, False)
+
+    return text_mask(batch, "field_name", unique_id)
 
 
 def _load_manifest(export: Path) -> dict:
@@ -198,8 +196,8 @@ def _load_manifest(export: Path) -> dict:
     if not fields_path.is_file():
         raise InputError(f"export has no fields.parquet: {export}")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        manifest = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise InputError(f"cannot read manifest.json: {exc}") from exc
     if not isinstance(manifest, dict):
         raise InputError("manifest.json is not a JSON object")
@@ -208,6 +206,9 @@ def _load_manifest(export: Path) -> dict:
 
 def build(export: Path) -> dict:
     manifest = _load_manifest(export)
+    build_name = manifest.get("replay_build")
+    if build_name is not None and not isinstance(build_name, str):
+        raise InputError("manifest replay_build is not a string")
     players = manifest.get("players", [])
     if not isinstance(players, list):
         raise InputError("manifest players is not a list")
@@ -218,6 +219,8 @@ def build(export: Path) -> dict:
             raise InputError("manifest player entry is not an object")
         counts["manifest players"] += 1
         subject = player.get("subject")
+        if subject is not None and not isinstance(subject, str):
+            raise InputError("manifest player subject is not a string")
         if not subject:
             counts["manifest players without a subject"] += 1
             continue
@@ -247,8 +250,8 @@ def build(export: Path) -> dict:
         return entry
 
     def process_table(path: Path, scope: str) -> None:
+        rows = iter_selected(path, _COLUMNS, _mask, probe_columns=["field_name"])
         try:
-            rows = iter_selected(path, _COLUMNS, _mask)
             for _, row in rows:
                 counts["rows"] += 1
                 counts[f"{scope} rows"] += 1
@@ -293,9 +296,9 @@ def build(export: Path) -> dict:
                     malformed = False
                     parsed = None
                     try:
-                        parsed = json.loads(typed)
+                        parsed = strict_json_loads(typed)
                         malformed = not isinstance(parsed, dict)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         malformed = True
                     if malformed:
                         counts["rows with malformed typed JSON"] += 1
@@ -323,11 +326,13 @@ def build(export: Path) -> dict:
             raise
         except (OSError, ValueError) as exc:
             raise InputError(f"cannot read {path.name}: {exc}") from exc
+        finally:
+            rows.close()
 
     process_table(export / "fields.parquet", "main")
     checkpoint_path = export / "checkpoint_fields.parquet"
-    if checkpoint_path.exists():
-        if not checkpoint_path.is_file():
+    if path_exists(checkpoint_path):
+        if not is_file(checkpoint_path):
             raise InputError(f"checkpoint_fields.parquet is not a file: {export}")
         process_table(checkpoint_path, "checkpoint")
 
@@ -384,7 +389,7 @@ def build(export: Path) -> dict:
     }
     return {
         "schema_version": SCHEMA_VERSION,
-        "build": manifest.get("replay_build"),
+        "build": build_name,
         "identities": identity_rows,
         "summary": summary,
         "counts": {key: counts[key] for key in COUNT_KEYS},

@@ -8,7 +8,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, rewrite_parquet, run_cli
 import test_combat_actors as a
 from test_combat_kills import DECL, GROUP, REGISTRY, killdata
 import test_combat_reports as r
@@ -85,6 +85,20 @@ class ExportTests(TempDirTestCase):
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), doc["output_sha256"][path.name])
                 self.assertEqual(len(raw.splitlines()), doc["counts"][path.stem])
         return out, doc["counts"]
+
+    def test_dictionary_columns_match_plain_strings(self):
+        fields = records() + [field_row()]
+        plain_root, encoded_root = self.tmp(), self.tmp()
+        plain, encoded = fixture(plain_root, fields), fixture(encoded_root, fields)
+        for table, names in (("fields", ("group_path", "field_name", "value_str")), ("events", ("group",))):
+            rewrite_parquet(encoded / f"{table}.parquet", *names)
+        left = tool.extract(plain, plain_root / "out")
+        right = tool.extract(encoded, encoded_root / "out")
+        self.assertEqual((left["counts"], left["rejection_reasons"]),
+                         (right["counts"], right["rejection_reasons"]))
+        for name in tool.OUTPUTS:
+            self.assertEqual((plain_root / "out" / f"{name}.ndjson").read_bytes(),
+                             (encoded_root / "out" / f"{name}.ndjson").read_bytes())
 
     def test_physical_records_and_both_report_views(self):
         out, c = self.export()
@@ -275,6 +289,11 @@ class ExportTests(TempDirTestCase):
             tool.extract(src, root / "absent")
         self.assertFalse((root / "absent").exists())
         self.assertFalse(list(root.glob(".combat-*")))
+
+    def test_failed_history_write_closes_the_reader(self):
+        src = fixture(self.tmp())
+        with self.assert_failed_write_closes_readers(tool, "history.ndjson") as out:
+            tool.extract(src, out)
 
 
 if __name__ == "__main__":

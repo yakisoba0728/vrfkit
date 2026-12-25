@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import struct
@@ -9,12 +10,13 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-
-from support import TOOLS, TempDirTestCase
+from support import (TOOLS, TempDirTestCase, denied_listing, denied_stat, link_denied,
+                     refused_symlink, run_cli)
+from atomic_io import strict_json_loads
 from wire_fixtures import pack_bits
 from validate_type_evidence import (
-    check_specifications, decode_exact, exported_matches, exported_value,
-    load_specifications, main, spec_rows, validate, values_match)
+    InputError, check_specifications, decode_exact, exported_matches, exported_value,
+    is_own_report, load_specifications, main, spec_rows, validate, values_match)
 import validate_type_evidence
 
 
@@ -251,6 +253,12 @@ class BitLevelTypeTests(TempDirTestCase):
         decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
         self.assertEqual(rep_movement_matches("{not json", decoded), (False, None))
 
+    def test_a_huge_finite_exported_rotation_is_a_mismatch_not_a_crash(self):
+        hex_bits, bits, text = DIVEBOMB_BYTE
+        decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
+        huge = text.replace('"pitch":16.875', '"pitch":1e300')
+        self.assertEqual(rep_movement_matches(huge, decoded), (False, None))
+
     def test_compare_typed_checks_every_bit_level_type(self):
         rows = [
             row("g", "e", bytes.fromhex("05"), 3, value_i64=5),
@@ -346,8 +354,107 @@ class ExportDiscoveryTests(TempDirTestCase):
             self.assertEqual(report["fields"]["g::f"]["rows"], 1)
             self.assertEqual(report["skipped_generated_dirs"], [])
 
+    def test_discovery_errors_leave_an_error_report_even_with_a_good_peer(self):
+        root = self.tmp()
+        write_int_export(root / "good")
+        export = root / "blocked"
+        write_int_export(export)
+        main_table, checkpoint = export / "fields.parquet", export / "checkpoint_fields.parquet"
+        checkpoint.write_bytes(main_table.read_bytes())
+        spec, report = root / "spec.json", root / "report.json"
+        spec.write_text(json.dumps(self.SPEC), encoding="utf-8")
+        for path in (main_table, checkpoint, export / "manifest.json", export):
+            args = ["--export-id", "blocked"] if path.suffix == ".parquet" else []
+            deny = denied_listing if path == export else denied_stat
+            with self.subTest(path=path.name), deny(path):
+                report.write_text(json.dumps({"report": "validate_type_evidence", "status": "pass"}),
+                                  encoding="utf-8")
+                code, stdout, stderr = run_cli(main, root, spec, *args, "--output", report)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("Permission denied", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "error")
+
+    def test_nested_table_order_matches_fields_then_checkpoint_globs(self):
+        root = self.tmp()
+        for label in ("b", "first/child", "first", "a", "a/child"):
+            export = root / label
+            export.mkdir(parents=True, exist_ok=True)
+            for name in ("fields.parquet", "checkpoint_fields.parquet", "manifest.json"):
+                (export / name).touch()
+        expected = [*root.rglob("fields.parquet"), *root.rglob("checkpoint_fields.parquet")]
+        self.assertEqual(list(validate_type_evidence.parquet_files(root)), expected)
+
+    def test_a_dangling_checkpoint_table_is_still_optional(self):
+        root = self.tmp()
+        export = root / "id"
+        write_int_export(export)
+        try:
+            (export / "checkpoint_fields.parquet").symlink_to(root / "absent")
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        expected = [*root.rglob("fields.parquet"), *root.rglob("checkpoint_fields.parquet")]
+        self.assertEqual(list(validate_type_evidence.parquet_files(root)), expected)
+        spec = root / "spec.json"
+        spec.write_text(json.dumps(self.SPEC), encoding="utf-8")
+        code, stdout, stderr = run_cli(main, str(root), str(spec), "--export-id", "id")
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        self.assertEqual((report["status"], report["provenance"]["parquet_files"]), ("pass", 1))
+
+
+class FieldTableInputTests(TempDirTestCase):
+    SPEC = [{"group": "g", "field": "f", "type": "Int32"}]
+
+    def test_a_corrupt_field_table_is_refused(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        (root / "fields.parquet").write_bytes(b"PAR1 no footer")
+        with self.assertRaisesRegex(InputError, "fields.parquet"):
+            validate(root, self.SPEC)
+
+    def test_unusable_field_columns_are_reported(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        columns = dict(group_path=["g"], field_name=["f"], handle=[1], compatible_checksum=[7],
+                       bit_count=[32], raw_bits=[VALID[0]])
+        for key, value in (("bit_count", ["32"]), ("bit_count", [None]), ("bit_count", [-1]),
+                           ("raw_bits", ["oops"]), ("raw_bits", None)):
+            with self.subTest(key=key, value=value):
+                trial = columns.copy()
+                if value is None:
+                    del trial[key]
+                else:
+                    trial[key] = value
+                pq.write_table(pa.table(trial), root / "fields.parquet")
+                with self.assertRaisesRegex(InputError, key):
+                    validate(root, self.SPEC)
+
+    def test_integer_widths_and_unrelated_nulls_do_not_change_evidence_scope(self):
+        root = write_rows(self.tmp(), [row("g", "f", *VALID)])
+        table = pa.table(dict(group_path=["g", "other"], field_name=["f", "f"], handle=[1, 1],
+                              compatible_checksum=[7, 7], bit_count=[32, None],
+                              raw_bits=[VALID[0], None]))
+        pq.write_table(table, root / "fields.parquet")
+        self.assertEqual(validate(root, self.SPEC)["failure_count"], 0)
+        kept = validate_type_evidence.spec_rows(table, pa.array(["g"]), pa.array(["f"]))
+        self.assertEqual(kept["group_path"].to_pylist(), ["g"])
+
 
 class SpecificationFileTests(TempDirTestCase):
+    def fixture(self, *, manifest=True):
+        root = self.tmp()
+        write_int_export(root / "a", manifest=manifest)
+        spec = root / "spec.json"
+        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        return root, spec
+
+    @staticmethod
+    def main_code(argv):
+        try:
+            return main(argv)
+        except SystemExit as exc:
+            return exc.code
+
     def test_every_committed_specification_is_well_formed(self):
         for name in ("type_evidence.json", "type_evidence_aliases.json", "type_evidence_rejected.json",
                      "public_fixture_type_evidence.json", "scoped_type_evidence.json"):
@@ -376,11 +483,25 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual(output.getvalue().count('"g::absent"'), 2)
         self.assertEqual(errors.getvalue(), "no specified identity was observed\n")
 
+    def test_provenance_hashes_the_exact_specification_that_was_validated(self):
+        root, spec = self.fixture()
+        original = spec.read_bytes() + b"\r\n"
+        spec.write_bytes(original)
+
+        def change_specification(*args):
+            result = validate(*args)
+            spec.write_bytes(original.replace(b"Int32", b"Bool"))
+            return result
+
+        with mock.patch.object(validate_type_evidence, "validate", change_specification):
+            code, out, err = run_cli(main, root, spec)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["provenance"]["specification_sha256"],
+                         hashlib.sha256(original).hexdigest())
+
     def test_a_failed_run_never_leaves_an_earlier_report_at_output(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec, report = root / "spec.json", root / "report.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
+        report = root / "report.json"
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(report)]), 0)
         passed = json.loads(report.read_text(encoding="utf-8"))
@@ -395,10 +516,8 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertNotIn("fields", failed)
 
     def test_an_unforeseen_exception_still_leaves_a_non_pass_report(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec, report = root / "spec.json", root / "report.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
+        report = root / "report.json"
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(report)]), 0)
         seen = []
@@ -416,18 +535,19 @@ class SpecificationFileTests(TempDirTestCase):
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "incomplete")
 
     def test_output_never_replaces_a_file_that_is_not_its_own_report(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec = root / "spec.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
         legacy = root / "legacy.json"
-        legacy.write_text(json.dumps({"fields": {}, "missing": [], "failure_count": 0,
-                                      "provenance": {}}), encoding="utf-8")
+        old = {"fields": {}, "missing": [], "failure_count": 0, "provenance": {}}
+        legacy.write_text(json.dumps(old), encoding="utf-8")
         unrelated = {root / "match.vrf": b"\xdd\xef\xf4\x43replay",
                      root / "notes.json": b'{"fields": {}}', root / "empty.json": b""}
+        for key, value in (("report", "other"), ("report", None), ("fields", []), ("missing", {}),
+                           ("failure_count", True), ("failure_count", -1), ("failure_count", 0.0),
+                           ("provenance", [])):
+            unrelated[root / f"{key}-{len(unrelated)}.json"] = json.dumps({**old, key: value}).encode()
         for path, data in unrelated.items():
             path.write_bytes(data)
-        for path in unrelated:
+        for path in (*unrelated, root / "missing" / ".." / "notes.json"):
             for export_root in (root, root / "absent"):
                 with self.subTest(output=path.name, root=export_root.name), \
                         contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -436,16 +556,14 @@ class SpecificationFileTests(TempDirTestCase):
                     self.assertEqual(exc.exception.code, 2)
                     self.assertIn("is not a validate_type_evidence report", errors.getvalue())
         self.assertEqual({path: path.read_bytes() for path in unrelated}, unrelated)
+        self.assertFalse((root / "missing").exists())
         # A report from before the status marker is still this tool's own.
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main([str(root), str(spec), "--output", str(legacy)]), 0)
         self.assertEqual(json.loads(legacy.read_text(encoding="utf-8"))["status"], "pass")
 
     def test_output_cannot_replace_the_specification_or_an_export_file(self):
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec = root / "spec.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
         before = {path: path.read_bytes() for path in (spec, root / "a" / "fields.parquet")}
         for output in before:
             with self.subTest(output=output.name), contextlib.redirect_stderr(io.StringIO()):
@@ -458,10 +576,7 @@ class SpecificationFileTests(TempDirTestCase):
         """A missing export root, an unreadable or malformed specification:
         one `error:` line, exit 2, nothing on stdout, and `--output` left at
         `error`, never a traceback."""
-        root = self.tmp()
-        write_int_export(root / "a")
-        spec = root / "spec.json"
-        spec.write_text(json.dumps([{"group": "g", "field": "f", "type": "Int32"}]), encoding="utf-8")
+        root, spec = self.fixture()
         malformed, no_entries, wrong_shape = root / "malformed.json", root / "object.json", root / "shape.json"
         malformed.write_text("{not json", encoding="utf-8")
         no_entries.write_text('{"version": 1}', encoding="utf-8")
@@ -486,6 +601,77 @@ class SpecificationFileTests(TempDirTestCase):
             self.assertEqual(written["status"], "error")
             self.assertIn(message, written["error"])
 
+    def test_unusable_paths_escape_on_restricted_console(self):
+        root = self.tmp()
+        spec = TOOLS / "fixtures" / "public_fixture_type_evidence.json"
+        cafe = root / "caf\u00e9-spec.json"
+        cafe.write_text("[]", encoding="utf-8")
+
+        for argv, encoding, token in (
+                ([str(root / "\uacb0\uacfc"), str(spec)], "cp1252", r"\uacb0\uacfc"),
+                ([str(root / "caf\u00e9"), str(spec)], "cp949", r"caf\xe9"),
+                ([str(root / "a"), str(spec), "--output", str(cafe)], "cp949", r"caf\xe9"),
+                ([str(root / "a"), str(cafe), "--output", str(cafe)], "cp949", r"caf\xe9")):
+            with self.subTest(encoding=encoding, token=token):
+                got, out, err = run_cli(self.main_code, *argv, encoding=encoding)
+                self.assertEqual((got, out, err.count("error:"), "Traceback" in err), (2, "", 1, False))
+                self.assertIn(token, err)
+
+    def test_duplicate_and_nonfinite_evidence_json_is_rejected(self):
+        root = self.tmp()
+        cases = {
+            "duplicate entry key": '[{"group":"g","group":"g","field":"f","type":"Int32"}]',
+            "duplicate object key": '{"entries":[],"entries":[]}',
+            "NaN": '[{"group":"g","field":"f","type":"Int32","checksum":NaN}]',
+            "Infinity": '[{"group":"g","field":"f","type":"Int32","checksum":Infinity}]',
+            "overflow": '[{"group":"g","field":"f","type":"Int32","checksum":1e309}]',
+        }
+        for name, text in cases.items():
+            path = root / (name.replace(" ", "-") + ".json")
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(name), self.assertRaisesRegex(InputError, "is not valid JSON"):
+                load_specifications(path)
+
+    def test_typed_mismatch_examples_keep_the_report_strict_json(self):
+        root = self.tmp()
+        export = root / "a"
+        write_rows(export, [
+            row("g", "f", struct.pack("<f", 1.0), 32, value_f64=float("nan")),
+            row("g", "d", struct.pack("<d", 2.0), 64, value_f64=float("inf")),
+        ])
+        spec, report = root / "spec.json", root / "report.json"
+        spec.write_text(json.dumps([
+            {"group": "g", "field": "f", "type": "Float"},
+            {"group": "g", "field": "d", "type": "Double"}]), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main([str(export), str(spec), "--compare-typed",
+                                   "--output", str(report)]), 1)
+        written = strict_json_loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(strict_json_loads(out.getvalue()), written)
+        examples = {entry["field"]: entry for entry in written["typed_mismatch_examples"]}
+        self.assertEqual(examples["g::f"]["exported"], "NaN")
+        self.assertEqual(examples["g::d"]["exported"], "Infinity")
+        self.assertEqual(examples["g::f"]["decoded"], 1.0)
+
+    def test_invalid_json_with_our_marker_is_not_our_report(self):
+        root = self.tmp()
+        cases = {
+            "duplicate marker": '{"report":"other","report":"validate_type_evidence"}',
+            "duplicate legacy": '{"fields":{},"missing":[],"failure_count":0,'
+                                '"provenance":{},"provenance":{}}',
+            "NaN": '{"report":"validate_type_evidence","x":NaN}',
+            "Infinity": '{"report":"validate_type_evidence","x":Infinity}',
+        }
+        for name, text in cases.items():
+            path = root / (name.replace(" ", "-") + ".json")
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(name):
+                self.assertFalse(is_own_report(path))
+        valid = root / "valid.json"
+        valid.write_text(json.dumps({"report": "validate_type_evidence", "status": "pass"}),
+                         encoding="utf-8")
+        self.assertTrue(is_own_report(valid))
+
     def test_empty_specification_and_missing_root_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "empty"):
             validate(Path("."), [])
@@ -493,6 +679,52 @@ class SpecificationFileTests(TempDirTestCase):
             validate(Path("definitely-not-a-real-evidence-root"), [
                 {"group": "g", "field": "f", "type": "Bool"}
             ])
+
+    def assert_output_error(self, root, spec, output):
+        code, out, err = run_cli(self.main_code, root, spec, "--output", output)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_output_refuses_non_report_paths_when_stat_is_denied(self):
+        root, spec = self.fixture()
+        notes, directory = root / "notes.json", root / "taken"
+        notes.write_bytes(b'{"keep": "this user data"}\n')
+        directory.mkdir()
+        kept = directory / "keep.txt"
+        kept.write_bytes(b"keep")
+        for path in (notes, directory):
+            with self.subTest(path.name), denied_stat(path):
+                self.assert_output_error(root, spec, path)
+        self.assertEqual(notes.read_bytes(), b'{"keep": "this user data"}\n')
+        self.assertEqual(kept.read_bytes(), b"keep")
+
+    def test_output_refuses_a_dangling_link_to_an_unfinished_exports_manifest(self):
+        root, spec = self.fixture(manifest=False)
+        output, manifest = root / "report.json", root / "a" / "manifest.json"
+        with refused_symlink(output, manifest, "lstat"):
+            self.assert_output_error(root / "a", spec, output)
+            self.assertFalse(manifest.exists())
+
+    def test_output_io_errors_exit_2_without_a_traceback(self):
+        root, spec = self.fixture()
+        blocker, report = root / "blocker", root / "report.json"
+        blocker.write_bytes(b"keep")
+        real_write = validate_type_evidence.atomic_write_text
+
+        def fail_final(path, text):
+            if json.loads(text).get("status") != "incomplete":
+                raise OSError("disk full")
+            real_write(path, text)
+
+        with self.subTest("parent is a file"):
+            self.assert_output_error(root, spec, blocker / "report.json")
+            self.assertEqual(blocker.read_bytes(), b"keep")
+        with self.subTest("final publication fails"), mock.patch.object(
+                validate_type_evidence, "atomic_write_text", fail_final):
+            self.assert_output_error(root, spec, report)
+            self.assertIn(json.loads(report.read_text(encoding="utf-8"))["status"],
+                          ("incomplete", "error"))
 
 
 class DecodeExactTests(TempDirTestCase):
@@ -510,6 +742,19 @@ class DecodeExactTests(TempDirTestCase):
             validate(directory, [spec, {"group": "g", "field": "B", "type": "Byte"}])
         unscoped = validate(directory, [{"group": "g", "field": "B", "type": "Byte"}])
         self.assertEqual(unscoped["failure_count"], 1)
+
+    def test_non_buffer_raw_bits_are_value_errors_and_buffers_still_decode(self):
+        raw = struct.pack("<i", 5)
+        for bad, bits, type_name in (
+                ("a" * len(raw), 32, "Int32"), ([5], 8, "EnumByte"),
+                ([5, 0, 0, 0], 32, "Int32"), ((5,), 8, "EnumByte"), (5, 8, "EnumByte")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_exact(bad, bits, type_name)
+        for good in (raw, bytearray(raw), memoryview(raw)):
+            self.assertEqual(decode_exact(good, 32, "Int32"), 5)
+        for width in (None, 32.0, "32"):
+            with self.subTest(width=width), self.assertRaises(ValueError):
+                decode_exact(raw, width, "Int32")
 
     def test_primitive_widths_and_values(self):
         self.assertIs(decode_exact(b"\x01", 1, "Bool"), True)
@@ -680,6 +925,33 @@ class DecodeExactTests(TempDirTestCase):
             with self.subTest(wrong=wrong):
                 self.assertFalse(exported_matches("UniqueNetIdRepl", wrong, decoded))
 
+    def test_duplicate_and_nonfinite_typed_json_never_matches(self):
+        hex_bits, bits, text = DIVEBOMB_BYTE
+        decoded = decode_exact(bytes.fromhex(hex_bits), bits, "RepMovementByte")
+        for bad in (
+            text.replace('"location":{"x":25.25', '"location":{"x":0,"x":25.25'),
+            text.replace('"pitch":16.875', '"pitch":NaN'),
+            text.replace('"pitch":16.875', '"pitch":Infinity'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(rep_movement_matches(bad, decoded), (False, None))
+        ft = decode_exact(bytes.fromhex(self.TIMER_NUMBER[0]), self.TIMER_NUMBER[1], "FTextTree")
+        for bad in (
+            self.TIMER_NUMBER_JSON.replace('"culture":""', '"culture":"x","culture":""'),
+            self.TIMER_NUMBER_JSON.replace("15.614009857177734", "NaN"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(exported_matches("FTextTree", bad, ft))
+        raw, bits = self.unique_payload()
+        uid = decode_exact(raw, bits, "UniqueNetIdRepl")
+        encoded = json.dumps(uid, separators=(",", ":"))
+        for bad in (
+            encoded.replace(f'"id":"{self.UNIQUE_ID}"', f'"id":"wrong","id":"{self.UNIQUE_ID}"'),
+            encoded.replace('"prefix":248', '"prefix":NaN'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(exported_matches("UniqueNetIdRepl", bad, uid))
+
     def test_non_finite_float_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "non-finite"):
             decode_exact(struct.pack("<f", float("nan")), 32, "Float")
@@ -769,6 +1041,10 @@ class ShapedTypeTests(TempDirTestCase):
         self.assertEqual(decode_exact(*pack_bits((6, 3)), "EnumRemainingBits"), 6)
         with self.assertRaisesRegex(ValueError, "wider than 32"):
             decode_exact(b"\0" * 5, 33, "EnumRemainingBits")
+
+    def test_a_huge_finite_exported_rotation_string_is_a_mismatch(self):
+        rotation = (90.0, 284.0350341796875, 359.989013671875)
+        self.assertFalse(exported_matches("RotationShort", "rot(90,1e300,359.989)", rotation))
 
     def test_compare_typed_parses_geometry_strings(self):
         self.assertTrue(exported_matches("VectorNetQuantize100", "(1,1,-1)", (1.0, 1.0, -1.0)))

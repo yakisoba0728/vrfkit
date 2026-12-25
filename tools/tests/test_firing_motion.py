@@ -86,6 +86,16 @@ class MovementTests(unittest.TestCase):
         self.assertIsNone(index.point(damage(seconds=-1.))["target"]["previous"]["damage_minus_sample_ticks"])
         self.assertEqual(index.point(damage(seconds=0.))["shooter"]["previous"]["damage_minus_sample_ticks"], -770.)
 
+    def test_integer_coordinate_contract_and_exact_widths_are_inherited(self):
+        with self.assertRaisesRegex(ValueError, "time_ms"):
+            read([sample(ms=98.5)])
+        table = pa.Table.from_pylist(records())
+        for name, kind in (("character_net_guid", pa.uint32()), ("packet_id", pa.uint8()),
+                           ("time_ms", pa.int16()), ("timestamp", pa.uint64())):
+            index = table.schema.get_field_index(name)
+            table = table.set_column(index, name, table[name].cast(kind))
+        self.assertEqual(Motion(table).shot(play()), read().shot(play()))
+
     def test_nonconsecutive_ticks_and_pooled_packets_do_not_bracket(self):
         for key, value in (("timestamp", 772), ("packet_id", 10), ("time_ms", 127), ("pitch", math.nan)):
             src = records()

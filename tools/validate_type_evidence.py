@@ -35,9 +35,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 import pyarrow as pa
@@ -45,7 +47,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import wire_bits
-from atomic_io import atomic_write_text, refuse_input_path
+from atomic_io import (atomic_write_text, console, display_text, is_file, output_entry, path_exists,
+                       path_lexists, refuse_input_path, strict_json_loads, walk_directories)
 from export_scan import generated_ancestor, leftover_note, skipped_report
 
 
@@ -69,11 +72,17 @@ class Bits(wire_bits.Bits):
     PACKED_UNTERMINATED = "runaway IntPacked"
 
     def __init__(self, raw: bytes, bit_count: int):
+        if not isinstance(raw, bytes):
+            if not isinstance(raw, (bytearray, memoryview)):
+                raise ValueError("expected binary raw_bits")
+            raw = bytes(raw)
+        if type(bit_count) is not int or bit_count < 0:
+            raise ValueError("expected a non-negative integer bit_count")
         if len(raw) != (bit_count + 7) // 8:
             raise ValueError(f"raw_bits holds {len(raw)} bytes, bit_count {bit_count} needs {(bit_count + 7) // 8}")
         if int.from_bytes(raw, "little") >> bit_count:
             raise ValueError("nonzero padding above bit_count")
-        super().__init__(bytes(raw), bit_count)
+        super().__init__(raw, bit_count)
 
     def bits(self, count: int) -> int:
         """`read` without its 64-bit cap: a member of any width is read whole."""
@@ -84,17 +93,7 @@ class Bits(wire_bits.Bits):
     def int_packed(self) -> int:
         """``SerializeIntPacked``, at most 32 bits. Unlike `packed`, a fifth
         byte that still continues is `runaway` even when it also overflows."""
-        value = 0
-        for index in range(5):
-            byte = self.read(8)
-            if index == 4 and byte & 1:
-                raise wire_bits.WireError(self.PACKED_UNTERMINATED)
-            if index == 4 and byte >> 1 > 15:
-                raise wire_bits.WireError(self.PACKED_OVERFLOW)
-            value |= (byte >> 1) << (index * 7)
-            if not byte & 1:
-                return value
-        raise AssertionError("unreachable IntPacked loop end")
+        return self.packed(runaway_first=True)
 
     def bit(self) -> bool:
         return bool(self.read(1))
@@ -292,7 +291,7 @@ def _f32(value: float) -> float:
 
 def _exported_rep_movement(text: str) -> dict:
     """The exporter's ``value_str`` JSON in the shape ``_rep_movement`` returns."""
-    obj = json.loads(text)
+    obj = strict_json_loads(text)
 
     def vector(v):
         return None if v is None else (v["x"], v["y"], v["z"])
@@ -356,13 +355,13 @@ TYPED_COLUMNS = {name: spec[-1] for table in (FIXED, BIT_LEVEL_TYPES) for name, 
 
 def decode_exact(raw: bytes | None, bit_count: int, type_name: str):
     """Decode one value while requiring the declared payload width."""
-    raw = raw or b""  # a zero-bit payload is exported as null
-    reader = Bits(raw, bit_count)
+    # A zero-bit payload is exported as null.
+    reader = Bits(b"" if raw is None else raw, bit_count)
     if type_name in FIXED:
         width, fmt, _column = FIXED[type_name]
         if bit_count != width:
             raise ValueError(f"{type_name} is not {width} bits")
-        value = struct.unpack(fmt, raw)
+        value = struct.unpack(fmt, reader.raw)
         if not all(map(math.isfinite, value)):
             raise ValueError(f"{type_name} is non-finite")
         return value if len(value) > 1 else value[0]
@@ -420,14 +419,27 @@ def exported_matches(type_name: str, exported, decoded) -> bool:
         return _parse_triple(exported, "(") == decoded
     if type_name in {"FTextTree", "UniqueNetIdRepl"}:
         try:
-            return json.loads(exported) == decoded
+            return strict_json_loads(exported) == decoded
         except (TypeError, ValueError):
             return False
     if type_name == "RotationShort":
         parsed = _parse_triple(exported, "rot(")
-        return parsed is not None and all(
-            _f32(a) == _f32(b) for a, b in zip(parsed, decoded))
+        if parsed is None:
+            return False
+        try:
+            return all(_f32(a) == _f32(b) for a, b in zip(parsed, decoded))
+        except OverflowError:
+            return False
     return exported == decoded
+
+
+def _example_value(value):
+    """Keep evidence of a nonfinite typed scalar in valid JSON diagnostics."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
 
 
 def _summary(type_name: str, value):
@@ -458,7 +470,7 @@ def exported_value(row: dict, type_name: str):
     if type_name.startswith("RepMovement") and value is not None:
         try:
             return _exported_rep_movement(value)
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OverflowError):
             return {"unparseable value_str": value}
     return value
 
@@ -473,25 +485,40 @@ def parquet_files(root: Path, export_ids=None, skipped=None):
     """Yield the field tables to read below `root`, filtering only a recursive
     search (see the module docstring); skipped directories go into `skipped`
     when one is given."""
-    if root.is_file():
+    if is_file(root):
         yield root
         return
+    names = ("fields.parquet", "checkpoint_fields.parquet")
     if export_ids:
         for export_id in export_ids:
-            tables = [root / export_id / name for name in ("fields.parquet", "checkpoint_fields.parquet")
-                      if (root / export_id / name).exists()]
+            tables = [root / export_id / name for name in names
+                      if path_exists(root / export_id / name)]
             if not tables:
                 raise InputError(f"--export-id {export_id}: no field table in {root / export_id}")
             yield from tables
         return
-    for name in ("fields.parquet", "checkpoint_fields.parquet"):
-        for path in root.rglob(name):
+    # Preserve the order of the two rglobs, including their failure examples.
+    # From Python 3.12, rglob matches every direct child before descending.
+    discovered = {}
+    for directory, entries, children in walk_directories(root):
+        discovered[directory] = {name: path for path in entries
+                                 if (name := os.path.normcase(path.name)) in names}
+        if sys.version_info >= (3, 12):
+            discovered.update(dict.fromkeys(children))
+    for name in names:
+        for files in discovered.values():
+            if name not in files:
+                continue
+            path = files[name]
+            # Python 3.11 matched literal names with a target existence check.
+            if sys.version_info < (3, 12) and not path_exists(path):
+                continue
             leftover = generated_ancestor(path, root)
             if leftover is not None:
                 if skipped is not None:
                     skipped.add(leftover)
                 continue
-            if not (path.parent / "manifest.json").is_file():
+            if not is_file(path.parent / "manifest.json"):
                 raise InputError(
                     f"{path} has no manifest.json beside it; vrfkit writes the manifest last, "
                     "so this is not a finished export (an interrupted export or a partial copy)")
@@ -534,8 +561,22 @@ def check_specifications(specifications: list[dict]) -> dict:
     return expected
 
 
+@contextmanager
+def _field_table(path, columns):
+    """Keep the reader owned even if a matching row makes the input unusable."""
+    try:
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            names = source.schema_arrow.names
+            missing = [name for name in columns if name not in names]
+            if missing:
+                raise InputError(f"{path}: missing required columns {missing}")
+            yield source
+    except (pa.ArrowException, OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"cannot read field table {path}: {exc}") from exc
+
+
 def validate(export_root: Path, specifications: list[dict], export_ids=None, compare_typed=False) -> dict:
-    if not export_root.exists():
+    if not path_exists(export_root):
         raise InputError(f"export root does not exist: {export_root}")
     expected = check_specifications(specifications)
 
@@ -563,7 +604,7 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
     if compare_typed:
         columns += ["value_str", "value_i64", "value_f64", "value_bool"]
     for path in paths:
-        with pq.ParquetFile(path, pre_buffer=False) as source:
+        with _field_table(path, columns) as source:
             for batch in source.iter_batches(batch_size=131072, columns=columns, use_threads=False):
                 table = spec_rows(pa.Table.from_batches([batch]), wanted_groups, wanted_fields)
                 for row in table.to_pylist():
@@ -573,6 +614,10 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
                     type_name = expected.get(key)
                     if type_name is None:
                         continue
+                    if type(row["bit_count"]) is not int or row["bit_count"] < 0:
+                        raise InputError(f"{path}: expected a non-negative integer bit_count")
+                    if row["raw_bits"] is not None and not isinstance(row["raw_bits"], bytes):
+                        raise InputError(f"{path}: expected binary raw_bits")
                     label = label_for(key)
                     counts[label] += 1
                     widths[label][row["bit_count"]] += 1
@@ -596,7 +641,7 @@ def validate(export_root: Path, specifications: list[dict], export_ids=None, com
                                     typed_mismatch_examples.append({
                                         "file": str(path), "field": label,
                                         "decoded": value,
-                                        "exported": row[TYPED_COLUMNS[type_name]],
+                                        "exported": _example_value(row[TYPED_COLUMNS[type_name]]),
                                         "unexpected_columns": extra,
                                     })
                         summary = _summary(type_name, value)
@@ -641,14 +686,21 @@ def load_specifications(path: Path) -> list[dict]:
     """A specification list, or `scoped_type_evidence.json` (`{"entries":
     [...]}`), whose RPC parameter group `Class:Function` is exported as group
     `Class_ClassNetCache`, field `Function.field`."""
+    return _load_with_digest(path)[0]
+
+
+def _load_with_digest(path: Path) -> tuple[list[dict], str]:
+    """Parse and fingerprint the same snapshot, including its original line endings."""
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        document = strict_json_loads(raw.decode("utf-8"))
     except OSError as exc:
         raise InputError(f"cannot read evidence specification {path}: {exc.strerror or exc}") from exc
     except ValueError as exc:  # JSONDecodeError, or bytes that are not UTF-8
         raise InputError(f"evidence specification {path} is not valid JSON: {exc}") from exc
+    digest = hashlib.sha256(raw).hexdigest()
     if not isinstance(document, dict):
-        return document
+        return document, digest
     entries = document.get("entries")
     if not isinstance(entries, list):
         raise InputError(f'evidence specification {path} is an object without an "entries" list')
@@ -663,29 +715,35 @@ def load_specifications(path: Path) -> list[dict]:
                                    "checksum": entry["checksum"], "type": entry["type"]})
         except (KeyError, TypeError) as exc:
             raise InputError(f"invalid scoped evidence entry in {path}: {entry!r}") from exc
-    return specifications
+    return specifications, digest
 
 
 REPORT_NAME = "validate_type_evidence"
-# Every report written before the ``report`` marker carried these keys.
-LEGACY_REPORT_KEYS = frozenset({"fields", "missing", "failure_count", "provenance"})
 
 
 def is_own_report(path: Path) -> bool:
     """Whether `path` holds a report this tool wrote, so replacing it loses
     nothing a rerun cannot regenerate."""
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(document, dict) and (document.get("report") == REPORT_NAME
-                                           or LEGACY_REPORT_KEYS <= document.keys())
+    if not isinstance(document, dict):
+        return False
+    if "report" in document:
+        return document["report"] == REPORT_NAME
+    # Reports written before the marker always had these four members.
+    failures = document.get("failure_count")
+    return (type(failures) is int and failures >= 0
+            and isinstance(document.get("fields"), dict)
+            and isinstance(document.get("missing"), list)
+            and isinstance(document.get("provenance"), dict))
 
 
 def unfinished_report(status: str, error: str) -> str:
     """A report with no counts, so a consumer reading `failure_count` fails."""
     return json.dumps({"report": REPORT_NAME, "status": status, "error": error},
-                      indent=2, ensure_ascii=True) + "\n"
+                      indent=2, ensure_ascii=True, allow_nan=False) + "\n"
 
 
 def main(argv=None):
@@ -699,26 +757,36 @@ def main(argv=None):
                         help="list specified identities with no row under `missing` without failing; "
                              "observing none still fails")
     args = parser.parse_args(argv)
+    try:
+        return _run(args, parser)
+    except OSError as exc:
+        console(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(args, parser):
     if args.output:
-        if args.output.suffix.lower() == ".parquet" or args.output.name == "manifest.json":
+        args.output = output_entry(args.output)
+        if args.output.suffix.lower() == ".parquet" or args.output.match("manifest.json"):
             parser.error("--output must not name an export table or manifest")
         try:
             refuse_input_path(args.output, (args.evidence, Path(__file__)))
         except ValueError as exc:
-            parser.error(str(exc))
-        if args.output.exists() and not is_own_report(args.output):
-            parser.error(f"--output {args.output} exists and is not a {REPORT_NAME} report; "
+            parser.error(display_text(exc, sys.stderr))
+        if path_lexists(args.output) and not is_own_report(args.output):
+            shown = display_text(args.output, sys.stderr)
+            parser.error(f"--output {shown} exists and is not a {REPORT_NAME} report; "
                          "refusing to replace it")
         # Before reading any input: a run that raises must leave this behind,
         # never an earlier pass.
         atomic_write_text(args.output, unfinished_report("incomplete", "validation did not finish"))
     try:
-        specifications = load_specifications(args.evidence)
+        specifications, digest = _load_with_digest(args.evidence)
         report = validate(args.export_root, specifications, args.export_ids, args.compare_typed)
-    except InputError as exc:
+    except (InputError, OSError) as exc:
         if args.output:
             atomic_write_text(args.output, unfinished_report("error", f"{type(exc).__name__}: {exc}"))
-        print(f"error: {exc}", file=sys.stderr)
+        console(f"error: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
         if args.output:
@@ -732,9 +800,9 @@ def main(argv=None):
         "parquet_files": report.pop("parquet_files"),
         "export_ids": sorted(args.export_ids) if args.export_ids else None,
         "specification": str(args.evidence.resolve()),
-        "specification_sha256": hashlib.sha256(args.evidence.read_bytes()).hexdigest(),
+        "specification_sha256": digest,
     }
-    rendered = json.dumps(report, indent=2, ensure_ascii=True) + "\n"
+    rendered = json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
     if args.output:
         atomic_write_text(args.output, rendered)
     print(rendered, end="")

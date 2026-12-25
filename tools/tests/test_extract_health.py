@@ -7,7 +7,7 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, rewrite_parquet, run_cli
 import test_combat_actors as players
 import test_damage_calls as hits
 from test_extract_combat import call as hit, load
@@ -107,6 +107,19 @@ class HealthTests(TempDirTestCase):
                     self.assertEqual(part[key], row[key])
                 self.assertEqual(part["raw_bits_hex"], row["raw_bits"].hex() if row["raw_bits"] is not None else None)
         return dst, doc
+
+    def test_dictionary_columns_match_plain_strings(self):
+        rows = sequence() + [field_row()]
+        plain_root, encoded_root = self.tmp(), self.tmp()
+        plain, encoded = fixture(plain_root, rows), fixture(encoded_root, rows)
+        rewrite_parquet(encoded / "fields.parquet", "group_path", "field_name", row_group_size=3)
+        left = tool.extract(plain, plain_root / "out")
+        right = tool.extract(encoded, encoded_root / "out")
+        self.assertEqual((left["counts"], left["rejection_reasons"]),
+                         (right["counts"], right["rejection_reasons"]))
+        for name in tool.OUTPUTS:
+            self.assertEqual((plain_root / "out" / f"{name}.ndjson").read_bytes(),
+                             (encoded_root / "out" / f"{name}.ndjson").read_bytes())
 
     def test_damage_heal_decay_section_cycles_and_all_raw_windows(self):
         rows = sequence()

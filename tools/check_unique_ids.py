@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -20,9 +21,10 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import load_manifest
 from player_identity import PLAYER_STATE_GROUPS
 from replication_schema import read_declarations
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 BUILDS = frozenset(f"++Ares-Core+release-{suffix}" for suffix in (
     "11.06", "11.07", "11.08", "11.09", "11.10", "11.11", "12.00", "12.01",
@@ -114,24 +116,25 @@ def _check_stream(path, checkpoint, declarations, players, build):
     groups, names = pa.array(GROUPS), pa.array(list(FIELDS))
 
     def mask(batch):
-        match = pc.is_in(text(batch, "group_path"), value_set=groups)
-        return pc.and_(match, pc.is_in(text(batch, "field_name"), value_set=names))
+        match = text_mask(batch, "group_path", pc.is_in, groups)
+        return pc.and_(match, text_mask(batch, "field_name", pc.is_in, names))
 
     subjects, by_id = defaultdict(list), defaultdict(set)
     ids = []
     selected = iter_selected(path, columns, mask, probe_columns=["group_path", "field_name"])
-    for _, row in selected:
-        index, actor = row.get("checkpoint_index"), row["actor_net_guid"]
-        key = (index, actor, row["group_path"])
-        if row["field_name"] == "UniqueId":
-            ids.append((key, row))
-        else:
-            try:
-                value = _subject(row, declarations)
-                by_id[index, value].add(actor)
-            except WireError:
-                value = None
-            subjects[key].append(value)
+    with closing(selected):
+        for _, row in selected:
+            index, actor = row.get("checkpoint_index"), row["actor_net_guid"]
+            key = (index, actor, row["group_path"])
+            if row["field_name"] == "UniqueId":
+                ids.append((key, row))
+            else:
+                try:
+                    value = _subject(row, declarations)
+                    by_id[index, value].add(actor)
+                except WireError:
+                    value = None
+                subjects[key].append(value)
     reasons = Counter()
     decoded = other = observer_checked = observer_verified = 0
     listed = {value for subjects_ in players.values() for value in subjects_}
@@ -169,7 +172,7 @@ def _check_stream(path, checkpoint, declarations, players, build):
 
 
 def check(export):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     declared = read_declarations(export, manifest, GROUPS)
     players = defaultdict(list)
     for row in manifest["players"]:

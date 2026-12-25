@@ -6,7 +6,6 @@ a bounded corroboration; ambiguous matches are never resolved by greedy order.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-import json
 import math
 from pathlib import Path
 import struct
@@ -15,7 +14,7 @@ import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import run_json_cli, sha256_file as file_sha
-from wire_bits import InputError, exact_ref, iter_selected, read_parquet, text
+from wire_bits import InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet, text, text_mask
 
 #: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
@@ -115,8 +114,9 @@ class ActorIdentityIndex:
         for row in latest_rows:
             if any(row[k] is not None for k in ('value_f64', 'value_bool', 'value_str')):
                 raise InputError('PlayerState has conflicting typed columns')
-            raw, bits = row['raw_bits'], row['bit_count']
-            if raw is None or len(raw) != (bits+7)//8 or exact_ref(raw, bits) != value:
+            raw, bits = row.get('raw_bits'), row.get('bit_count')
+            if (type(bits) is not int or bits < 0 or not isinstance(raw, bytes)
+                    or len(raw) != (bits+7)//8 or exact_ref(raw, bits) != value):
                 raise InputError('PlayerState typed value disagrees with raw reference')
         if value == 0:
             return unresolved('null_player_state')
@@ -126,8 +126,11 @@ class ActorIdentityIndex:
 def validate_event_payload(row, word_count, expected_tag, expected_name):
     """Check the whole measured event payload, independently of its columns."""
     raw = row['raw_payload']
+    if raw is not None and not isinstance(raw, (bytes, bytearray)):
+        raise InputError('expected a binary event payload')
     string_offset = 8 + 4*word_count
-    if raw is None or len(raw) != row['payload_size'] or len(raw) < string_offset+4:
+    if (raw is None or type(row['payload_size']) is not int
+            or len(raw) != row['payload_size'] or len(raw) < string_offset+4):
         return 'payload_size'
     tag = struct.unpack_from('<I', raw)[0]
     length = struct.unpack_from('<i', raw, string_offset-4)[0]
@@ -159,7 +162,8 @@ def validate_event_payload(row, word_count, expected_tag, expected_name):
     if (type(row['payload_seconds']) is not float
         or struct.pack('<d', row['payload_seconds']) != struct.pack('<d', float(seconds))):
         return 'payload_seconds_column'
-    if type(row['time1']) is not int or row['time1'] < 0 or abs(seconds*1000-row['time1']) > 1.001:
+    time_ms = row['time1']
+    if type(time_ms) is not int or not 0 <= time_ms <= 0xFFFFFFFF or abs(seconds*1000-time_ms) > 1.001:
         return 'payload_time'
     return None
 
@@ -224,7 +228,7 @@ def player_state_rows(path):
     columns = ['actor_net_guid','object_net_guid','group_path','field_name','time_ms','packet_id',
                'value_i64','value_f64','value_bool','value_str','raw_bits','bit_count']
     return list(iter_selected(path, columns, lambda b: pc.and_(
-        pc.equal(text(b, 'field_name'), 'PlayerState'), pc.is_null(b['object_net_guid']))))
+        text_mask(b, 'field_name', pc.equal, 'PlayerState'), pc.is_null(b['object_net_guid']))))
 
 
 def extract(export):
@@ -235,22 +239,21 @@ def extract(export):
                      'checkpoint_net_guids','checkpoint_export_groups','checkpoint_export_fields','events')
     inputs = {name+'.parquet':file_sha(export/(name+'.parquet')) for name in parquet_names}
     manifest_hash = file_sha(export/'manifest.json')
-    manifest = json.loads((export/'manifest.json').read_text(encoding='utf-8'))
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
-    actor_rows = read_parquet(export/'actors.parquet',use_threads=False).to_pylist()
-    identity = ActorIdentityIndex(actor_rows,player_state_rows(export/'fields.parquet'))
+    actor_rows = list(column_records(read_parquet(export / 'actors.parquet', use_threads=False)))
+    identity = ActorIdentityIndex(actor_rows, player_state_rows(export / 'fields.parquet'))
+    del actor_rows
     deaths = []
     identity_counts = Counter({side+':'+status: 0 for side in ('killer', 'victim')
                                for status in IDENTITY_STATUSES})
-    event_rows = read_parquet(export/'events.parquet',use_threads=False).to_pylist()
+    event_rows = list(column_records(read_parquet(export / 'events.parquet', use_threads=False)))
     rounds = []
     for ordinal, row in enumerate(event_rows):
         if row['group'] == 'roundStarted':
             record = dict(row, event_row_ordinal=ordinal,
                           payload_issue=validate_event_payload(row, 1, 2, 'EReplayEventGroup::RoundStart'))
-            raw = record.pop('raw_payload')
-            record['raw_payload_hex'] = raw.hex() if raw is not None else None
+            record['raw_payload_hex'] = raw_hex(record.pop('raw_payload'))
             if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
                 record['payload_seconds'] = None
             rounds.append(record)
@@ -265,14 +268,14 @@ def extract(export):
         same = killer['player_state_ref'] == victim['player_state_ref']
         relation = ('same_player_state' if same else 'distinct_player_states') if killer['status'] == victim['status'] == 'resolved' else 'unresolved'
         record = dict(row)
-        raw_payload = record.pop('raw_payload')
-        record['raw_payload_hex'] = raw_payload.hex() if raw_payload is not None else None
+        record['raw_payload_hex'] = raw_hex(record.pop('raw_payload'))
         if type(record.get('payload_seconds')) is float and not math.isfinite(record['payload_seconds']):
             record['payload_seconds'] = None
         record.update(event_row_ordinal=ordinal,payload_issue=issue,killer_identity=killer,
                       victim_identity=victim,identity_relation=relation,
                       round_identity=resolve_round(rounds,row['time1']))
         deaths.append(record)
+    del event_rows
     complete_indices = [i for i,x in enumerate(observations['observations'])
                         if x['source_table']=='fields' and x['members_complete']]
     complete = [observations['observations'][i] for i in complete_indices]
@@ -319,7 +322,7 @@ def extract(export):
         raise InputError('source export changed during ledger extraction')
     return {
         'schema_version':1,'kind':'vrfkit_character_death_ledger',
-        'provenance':{'export_id':export.name,'replay_build':manifest['replay_build'],
+        'provenance':{'export_id':export.name,'replay_build':observations['provenance']['replay_build'],
                       'input_sha256':inputs,'manifest_sha256':manifest_hash,'source_sha256':sources},
         'join_contract':{'identity':'active character PlayerState at prior time',
                          'round':'matching KillData round_number and strictly prior validated roundStarted word0',

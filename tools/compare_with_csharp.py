@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import itertools
-import json
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -28,12 +27,15 @@ from pathlib import Path
 from typing import Iterator
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from atomic_io import atomic_write_text, refuse_input_path  # noqa: E402
-from wire_bits import read_parquet  # noqa: E402
+from atomic_io import (atomic_write_text, console, iter_json_objects, load_manifest,  # noqa: E402
+                       path_exists, refuse_input_path)
+from summary_counters import is_u64_count  # noqa: E402
+from wire_bits import column_rows, column_values, read_parquet  # noqa: E402
 from to_valplay_bundle import (  # noqa: E402
     CLASS_NET_CACHE_SUFFIX,
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
@@ -46,13 +48,9 @@ MOVEMENT_SAMPLE = 50000
 def iter_ndjson(path: Path, kind: str | None = None) -> Iterator[dict]:
     """Stream an NDJSON file; with `kind`, only records of that `type`, and a
     line not containing the word is skipped unparsed."""
-    needle = kind.encode() if kind else b""
-    with path.open("rb") as f:
-        for line in f:
-            if needle in line and line.strip():
-                obj = json.loads(line)
-                if kind is None or obj.get("type") == kind:
-                    yield obj
+    for obj in iter_json_objects(path, kind or ""):
+        if kind is None or obj.get("type") == kind:
+            yield obj
 
 
 def listing(title: str, items: list, limit: int | None = None) -> list[str]:
@@ -61,6 +59,21 @@ def listing(title: str, items: list, limit: int | None = None) -> list[str]:
     if limit is not None and len(items) > limit:
         lines.append(f"  ... and {len(items) - limit} more")
     return lines
+
+
+def _manifest(root):
+    data = load_manifest(root)
+    for section in ("stats", "counts", "quality"):
+        if section in data and not isinstance(data[section], dict):
+            raise ValueError(f"manifest {section} must be an object")
+    groups = data.get("net_field_export_groups", [])
+    if not isinstance(groups, list):
+        raise ValueError("manifest net_field_export_groups must be a list")
+    for group in groups:
+        path = group.get("path") if isinstance(group, dict) else None
+        if not isinstance(path, str) or not path:
+            raise ValueError("manifest group has no path")
+    return data
 
 
 def compare_totals(cs_manifest: dict, vk_manifest: dict) -> str:
@@ -76,6 +89,8 @@ def compare_totals(cs_manifest: dict, vk_manifest: dict) -> str:
 
     def row(label, cs_val, vk_val):
         # A key absent from a manifest is "?", never a matched 0.
+        if any(v is not None and not is_u64_count(v) for v in (cs_val, vk_val)):
+            raise ValueError(f"invalid manifest count for {label}")
         cs_disp, vk_disp = (f"{'?':>12}" if v is None else f"{v:>12,}"
                             for v in (cs_val, vk_val))
         match = "?" if None in (cs_val, vk_val) else "✓" if cs_val == vk_val else "✗"
@@ -88,8 +103,9 @@ def compare_totals(cs_manifest: dict, vk_manifest: dict) -> str:
                          vk_stats.get("bunch_count", vk_counts.get("bunch_count")))
     row("Actor opens",   cs_counts.get("actor_spawned"),      vk_counts.get("actor_opens"))
     row("Actor closes",  cs_counts.get("actor_closed"),       vk_counts.get("actor_closes"))
-    row("Export groups", len(cs_manifest.get("net_field_export_groups", [])),
-                         len(vk_manifest.get("net_field_export_groups", [])))
+    key = "net_field_export_groups"
+    row("Export groups", len(cs_manifest[key]) if key in cs_manifest else None,
+                         len(vk_manifest[key]) if key in vk_manifest else None)
     # vrfkit keeps its movement row count under "quality", not "counts".
     row("Movement rows", cs_counts.get("movement"),
         vk_manifest.get("quality", {}).get("movement_rows"))
@@ -107,18 +123,24 @@ def compare_group_paths(cs_manifest: dict, vk_manifest: dict,
     cs_paths = {g["path"] for g in cs_manifest.get("net_field_export_groups", [])}
     vk_paths = {g["path"] for g in vk_manifest.get("net_field_export_groups", [])}
 
-    if vk_parquet_path.exists():
+    if path_exists(vk_parquet_path):
         with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-            tbl = source.read(columns=["group_path"])
-        distinct = len(set(tbl.column("group_path").to_pylist()))
+            source.schema_arrow.field("group_path")  # required even on an empty table
+            groups = set()
+            for batch in source.iter_batches(columns=["group_path"], use_threads=False):
+                groups.update(column_values(pc.unique(batch.column("group_path"))))
+        distinct = len(groups)
         lines.append(f"vrfkit parquet distinct group_path: {distinct}")
     else:
         lines.append("(fields.parquet not found — using manifest only)")
 
+    key = "net_field_export_groups"
+    lines += [f"\nC# manifest groups: {len(cs_paths) if key in cs_manifest else '?'}",
+              f"vrfkit manifest groups: {len(vk_paths) if key in vk_manifest else '?'}"]
+    if key not in cs_manifest or key not in vk_manifest:
+        return "\n".join([*lines, "Both: ?", "C# only: ?", "vrfkit only: ?", ""])
     cs_only, vk_only = sorted(cs_paths - vk_paths), sorted(vk_paths - cs_paths)
-    lines += [f"\nC# manifest groups: {len(cs_paths)}",
-              f"vrfkit manifest groups: {len(vk_paths)}",
-              f"Both: {len(cs_paths & vk_paths)}",
+    lines += [f"Both: {len(cs_paths & vk_paths)}",
               f"C# only: {len(cs_only)}",
               f"vrfkit only: {len(vk_only)}"]
     for title, paths in (("C# only", cs_only), ("vrfkit only", vk_only)):
@@ -172,6 +194,16 @@ def coverage_lines(cs_pairs: set, vk_pairs: set) -> list[str]:
     return lines + listing("vrfkit only, sample", pairs(vk_only), 30)
 
 
+def _field_pairs(path):
+    # Keep local dictionaries and row pairing intact. Python lists live for
+    # at most one batch even when the replay has millions of fields.
+    columns = ["group_path", "field_name"]
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        table = source.read(columns=columns, use_threads=False).select(columns)
+    for batch in table.to_batches(max_chunksize=65536):
+        yield from column_rows(batch)
+
+
 def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
     """Compare (group_path, field_name) pairs between C# events and vrfkit
     parquet: `(report text, problems)`."""
@@ -195,16 +227,13 @@ def compare_group_field_coverage(cs_events_path: Path, vk_parquet_path: Path):
     lines.append(f"  Distinct (group, field) pairs from C#: {len(cs_pairs):,}")
     lines.append(f"  C# payload fields without a group/name: {cs_unnamed:,} (excluded)")
 
-    if not vk_parquet_path.exists():
+    if not path_exists(vk_parquet_path):
         lines.append("  fields.parquet not found — cannot compare.")
         return "\n".join(lines), [f"fields.parquet not found at {vk_parquet_path}"]
 
-    with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-        tbl = source.read(columns=["group_path", "field_name"])
     vk_pairs: set[tuple[str, str]] = set()
     vk_unnamed = 0
-    for gp, fn in zip(tbl.column("group_path").to_pylist(),
-                      tbl.column("field_name").to_pylist()):
+    for gp, fn in _field_pairs(vk_parquet_path):
         # Neither a preserved whole-block payload nor an unnamed row is field
         # coverage vrfkit has.
         if fn == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME:
@@ -233,11 +262,8 @@ def vrfkit_rpc_names(vk_parquet_path: Path) -> Counter:
     (`ActiveGameplayEffects` on 02d4d478) counts among the functions, as the
     bundle publishes it.
     """
-    with pq.ParquetFile(vk_parquet_path, pre_buffer=False) as source:
-        tbl = source.read(columns=["group_path", "field_name"])
     names: Counter = Counter()
-    for gp, fn in zip(tbl.column("group_path").to_pylist(),
-                      tbl.column("field_name").to_pylist()):
+    for gp, fn in _field_pairs(vk_parquet_path):
         if (gp and CLASS_NET_CACHE_SUFFIX in gp and fn
                 and fn != UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME):
             names[fn.split(".", 1)[0]] += 1
@@ -269,7 +295,7 @@ def compare_rpc_names(cs_events_path: Path, vk_parquet_path: Path) -> str:
     lines.append(f"  C# RPC distinct names: {len(cs_rpc_names)}")
     lines.append(f"  C# RPC total records: {sum(cs_rpc_names.values()):,}")
 
-    if vk_parquet_path.exists():
+    if path_exists(vk_parquet_path):
         vk_rpc_names = vrfkit_rpc_names(vk_parquet_path)
         lines.append(f"  vrfkit RPC distinct names: {len(vk_rpc_names)} (field_name "
                      f"prefixes of {sum(vk_rpc_names.values()):,} ClassNetCache rows)")
@@ -297,10 +323,10 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
     """
     lines = ["## 5. Movement value comparison\n"]
 
-    if not cs_movement_path.exists():
+    if not path_exists(cs_movement_path):
         lines.append("C# movement.ndjson not found.")
         return "\n".join(lines)
-    if not vk_movement_path.exists():
+    if not path_exists(vk_movement_path):
         lines.append("vrfkit movement.parquet not found.")
         return "\n".join(lines)
 
@@ -346,7 +372,7 @@ def compare_movement(cs_movement_path: Path, vk_movement_path: Path) -> str:
                 pa.array(sorted(strong_packet_ids), type=pa.uint64()))
     vk_tbl = read_parquet(
         vk_movement_path, columns=columns, filters=candidate_filter)
-    vk = {name: vk_tbl.column(name).to_pylist() for name in columns}
+    vk = {name: column_values(vk_tbl.column(name)) for name in columns}
     vk_rows: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
     vk_identity: defaultdict[tuple, list[int]] = defaultdict(list)
     for i, key in enumerate(zip(vk["time_ms"], vk["character_net_guid"])):
@@ -470,24 +496,10 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-def main(argv=None):
-    args = parse_args(sys.argv[1:] if argv is None else argv)
-    cs_dir, vk_dir = args.csharp_dir, args.vrfkit_dir
-    out_path = args.out if args.out is not None else vk_dir / "comparison_report.txt"
-    try:
-        # An --out naming an input would replace the data being compared.
-        refuse_input_path(out_path, [
-            Path(__file__),
-            *(cs_dir / name for name in ("manifest.json", "events.ndjson", "movement.ndjson")),
-            *(vk_dir / name for name in ("manifest.json", "fields.parquet", "movement.parquet")),
-        ])
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
-        return 2
+def _report(cs_dir, vk_dir):
     cs_events = cs_dir / "events.ndjson"
     vk_fields = vk_dir / "fields.parquet"
-    cs_manifest = json.loads((cs_dir / "manifest.json").read_text(encoding="utf-8"))
-    vk_manifest = json.loads((vk_dir / "manifest.json").read_text(encoding="utf-8"))
+    cs_manifest, vk_manifest = _manifest(cs_dir), _manifest(vk_dir)
 
     report_parts = [
         "# vrfkit vs C# Parser Comparison Report\n",
@@ -505,21 +517,42 @@ def main(argv=None):
         compare_raw_blobs(cs_events),
     ]
 
-    full_report = "\n".join(report_parts)
-    print(full_report)
+    return "\n".join(report_parts), problems
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    cs_dir, vk_dir = args.csharp_dir, args.vrfkit_dir
+    out_path = args.out if args.out is not None else vk_dir / "comparison_report.txt"
+    try:
+        # An --out naming an input would replace the data being compared.
+        refuse_input_path(out_path, [
+            Path(__file__),
+            *(cs_dir / name for name in ("manifest.json", "events.ndjson", "movement.ndjson")),
+            *(vk_dir / name for name in ("manifest.json", "fields.parquet", "movement.parquet")),
+        ])
+        full_report, problems = _report(cs_dir, vk_dir)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
+    console(full_report)
     atomic_write_text(out_path, full_report)
-    print(f"\n[Report written to {out_path}]")
+    console(f"\n[Report written to {out_path}]")
 
     # A report, but not one that finishes quietly after comparing nothing.
     if problems:
         print(f"\nFAILED: {len(problems)} reason(s) this comparison measured "
               f"nothing", file=sys.stderr)
         for line in problems:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except OSError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

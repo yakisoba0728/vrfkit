@@ -24,8 +24,6 @@ differs from its parent window's leaf fails the run.
 from __future__ import annotations
 
 import bisect
-import json
-import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -33,17 +31,17 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import parquet_cli
-from player_identity import PLAYER_STATE_GROUPS
+from atomic_io import load_manifest, parquet_cli
+from export_scan import declaration_groups
+from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
-from wire_bits import InputError, iter_selected, parse_array, text
+from wire_bits import PROPERTY_SUFFIX, InputError, iter_selected, parse_array, property_names, text_mask
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
 ARRAY = "TrackedRewards"
 EORB = "EndOfRoundBeforeRewardsMoney"
 PLAYERS = "AllPlayersObfuscatedPlayerInformation"
-FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
 REWARDS_LEN = 9
 CREDITS_INDEX = 1
 #: The credit cap: every capped round end in the 60-export sample lands on it.
@@ -134,33 +132,49 @@ def subject_unique_id(raw: bytes, bit_count: int) -> str:
 
 
 def _mask(batch):
-    group = text(batch, "group_path")
-    name = pc.replace_substring_regex(text(batch, "field_name"), FIELD_SUFFIX, "")
-    ours = pc.and_(pc.equal(group, OEPI), pc.or_(
+    info = text_mask(batch, "group_path", pc.equal, OEPI)
+    name = property_names(batch.column("field_name"))
+    ours = pc.and_(info, pc.or_(
         pc.or_(pc.starts_with(name, ARRAY), pc.is_in(name, value_set=pa.array([EORB, "Owner"]))),
         pc.starts_with(name, PLAYERS)))
-    state_owner = pc.and_(pc.is_in(group, value_set=pa.array(PLAYER_STATE_GROUPS)), pc.equal(name, "Owner"))
-    money = pc.and_(pc.equal(group, MONEY_GROUP), pc.equal(name, "Money"))
+    state = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
+    state_owner = pc.and_(state, pc.equal(name, "Owner"))
+    money = pc.and_(text_mask(batch, "group_path", pc.equal, MONEY_GROUP), pc.equal(name, "Money"))
     return pc.or_(pc.or_(ours, state_owner), money)
 
 
-def _declarations(manifest: dict) -> dict[int, str]:
-    for group in manifest.get("net_field_export_groups", []):
-        if group["path"] == OEPI:
-            return {f["handle"]: re.sub(FIELD_SUFFIX, "", f["name"]) for f in group["fields"]}
-    return {}
+def _declarations(manifest: dict, problems: list[str]) -> dict[int, str]:
+    if "net_field_export_groups" not in manifest:
+        return {}
+    declared = None
+    for path, fields in declaration_groups(manifest):
+        if path != OEPI:
+            continue
+        if declared is not None:
+            raise ValueError("repeated OwnerExclusivePlayerInfo declaration")
+        declared = {}
+        for field in fields:
+            handle, name = field.get("handle"), field.get("name")
+            if (type(handle) is not int or not 0 <= handle <= 0xFFFFFFFF
+                    or not isinstance(name, str) or not name):
+                raise ValueError("invalid OwnerExclusivePlayerInfo field")
+            if handle in declared:
+                problems.append(f"repeated OwnerExclusivePlayerInfo handle {handle}")
+            declared[handle] = PROPERTY_SUFFIX.sub("", name)
+    return declared or {}
 
 
 def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     """`(rows, counts, problems)`; any problem means the rows are not trusted."""
     counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
-    declared = _declarations(manifest)
+    manifest = load_manifest(export)
+    declared = _declarations(manifest, problems)
     rewards = sorted(h for h, n in declared.items() if n == "Rewards")
     if declared and rewards != list(range(rewards[0], rewards[0] + REWARDS_LEN) if rewards else []):
-        problems.append(f"Rewards is declared at handles {rewards}, not {REWARDS_LEN} consecutive ones")
+        problems.insert(0, f"Rewards is declared at handles {rewards}, not {REWARDS_LEN} consecutive ones")
+    if problems:
         return [], counts, problems
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", [])}
+    subjects = manifest_subjects(manifest)
 
     windows, children = defaultdict(list), {}
     eorb, owners, state_owners, money = defaultdict(list), defaultdict(set), defaultdict(set), defaultdict(list)
@@ -169,7 +183,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                "bit_count", "raw_bits", "value_i64", "value_bool"]
     for ordinal, row in iter_selected(export / "fields.parquet", columns, _mask):
         group, raw_name, actor, t = row["group_path"], row["field_name"], row["actor_net_guid"], row["time_ms"]
-        name = re.sub(FIELD_SUFFIX, "", raw_name) if raw_name is not None else None
+        name = PROPERTY_SUFFIX.sub("", raw_name) if raw_name is not None else None
         if group == MONEY_GROUP:
             if row["value_i64"] is not None:
                 money[actor].append((t, row["packet_id"], ordinal, row["value_i64"]))
@@ -247,6 +261,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             counts["TrackedRewards windows"] += 1
             (length, _, leaves), trailer = array_window(raw, bit_count)
             counts["windows with a zero trailer"] += trailer
+            if not rewards and length:
+                problems.append("TrackedRewards window observed without declared Rewards handles")
+                return [], counts, problems
             while len(slots) > length:
                 element = slots.pop()
                 if element is None:

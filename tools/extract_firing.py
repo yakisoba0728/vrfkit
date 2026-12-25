@@ -6,22 +6,18 @@ made to turn a press into a shot, or a stop into an inferred end time.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import closing
 from itertools import groupby
-import json
-from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
+                       strict_json_loads, write_line)
 import combat_actors as actors
 import combat_stream as stream
 import damage_calls as damage
-from effect_links import write_line
 import extract_input_actions as inputs
 from extract_section_observations import FIELDS
 import firing_context as context
@@ -30,7 +26,7 @@ from firing_motion import Motion
 from input_releases import annotate
 import location_effects as location
 import reload_evidence as gear
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "movement.parquet")
 SOURCES = (*stream.SOURCES, "extract_firing.py", "location_effects.py", "firing_geometry.py", "firing_motion.py",
@@ -52,20 +48,25 @@ COUNTS = (
 STATE = ("PlayerState", "PlayerId", actors.SPAWN)
 
 
-def _source(export):
+def _source(export, *, collect=()):
     names = pa.array([*STATE, gear.EQUIP, "Owner"])
     slots = pa.array([0, 2])
 
-    def mask(batch):
-        group, name = text(batch, "group_path"), text(batch, "field_name")
-        route = pc.and_(pc.equal(group, location.CNC), pc.is_in(batch.column("handle"), slots))
+    def field(name):
         command = pc.match_substring_regex(name, r"^Replay(?:Play|Stop)ContinuousEffectAtLocation\.")
-        keep = pc.or_kleene(pc.or_kleene(route, command), pc.is_in(name, names))
+        return pc.or_kleene(command, pc.is_in(name, names))
+
+    def mask(batch):
+        group = text_mask(batch, "group_path", pc.equal, location.CNC)
+        route = pc.and_(group, pc.is_in(batch.column("handle"), slots))
+        keep = pc.or_kleene(route, text_mask(batch, "field_name", field))
         for g, n in ((gear.AMMO, gear.AMOUNT), (gear.MACHINE, gear.CURRENT)):
-            keep = pc.or_kleene(keep, pc.and_(pc.equal(group, g), pc.equal(name, n)))
+            matches = text_mask(batch, "group_path", pc.equal, g)
+            named = text_mask(batch, "field_name", pc.equal, n)
+            keep = pc.or_kleene(keep, pc.and_(matches, named))
         return pc.or_kleene(keep, stream.damage_mask(batch))
 
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
         name = row["field_name"] or ""
         if row["group_path"] == location.CNC or name.partition(".")[0] in location.ROUTES:
             yield "commands", i, row
@@ -128,32 +129,35 @@ class Firing:
             self.points.append(hit)
 
     def read(self, export):
-        for key, block in groupby(_source(export), key=lambda item: item[0]):
-            source = ((i, row) for _, i, row in block)
-            if key == "commands":
-                for rows in location.grouped(source, self.roster.build):
-                    self._command(rows)
-            elif key == "damage":
-                for rows in damage.grouped(source):
-                    self._damage(rows)
-            else:
-                ledger = self.roster if key == "roster" else self.equipment
-                for i, row in source:
-                    record = ledger.observe(i, row)
-                    if record:
-                        self.emit("history", record)
+        pending = inputs.pending_rows()
+        with closing(_source(export, collect=(pending,))) as selected:
+            for key, block in groupby(selected, key=lambda item: item[0]):
+                source = ((i, row) for _, i, row in block)
+                if key == "commands":
+                    for rows in location.grouped(source, self.roster.build):
+                        self._command(rows)
+                elif key == "damage":
+                    for rows in damage.grouped(source):
+                        self._damage(rows)
+                else:
+                    ledger = self.roster if key == "roster" else self.equipment
+                    for i, row in source:
+                        record = ledger.observe(i, row)
+                        if record:
+                            self.emit("history", record)
         # Reuse the complete input pair and release batch readers. Retain
         # rejected calls as well as every primary and secondary button edge.
         manifest = strict_json_loads((export / "manifest.json").read_bytes())
         errors = Counter()
-        source = inputs.observations(export, manifest, Counter(), errors)
-        for _, record in annotate(source, self.roster.build):
-            self.counts["input_calls"] += 1
-            edge = self.buttons.add(record, self.roster)
-            if edge:
-                self.emit("buttons", edge)
-                self.counts["button_edges"] += edge["status"] == "decoded"
-                self.counts["body_edges"] += bool(edge.get("body"))
+        source = inputs.observations(export, manifest, Counter(), errors, collected=pending)
+        with closing(source):
+            for _, record in annotate(source, self.roster.build):
+                self.counts["input_calls"] += 1
+                edge = self.buttons.add(record, self.roster)
+                if edge:
+                    self.emit("buttons", edge)
+                    self.counts["button_edges"] += edge["status"] == "decoded"
+                    self.counts["body_edges"] += bool(edge.get("body"))
         self.counts["input_state_errors"] += sum(errors.values())
         self.reasons.update({"input_state_" + key: value for key, value in errors.items()})
 
@@ -225,16 +229,13 @@ class Firing:
 
 def write(export, stage):
     roster = stream.roster(export)
-    with ExitStack() as stack:
-        files = {name: stack.enter_context((stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         data = Firing(roster, files)
         data.read(export)
         data.compare(Motion.read(export))
     return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
             "rejection_reasons": data.reasons,
-            "output_sha256": {path.name: sha(path) for path in stage.glob("*.ndjson")},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out):
@@ -242,18 +243,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir)
-    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
-        print(f"firing input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "firing", argv)
 
 
 if __name__ == "__main__":

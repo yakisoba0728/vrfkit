@@ -18,13 +18,13 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import witness, write_line
+from atomic_io import load_manifest, sha256_file as sha, staged_output, write_line
+from effect_links import witness
 import extract_gameplay_effects as effects
 import extract_input_actions as actions
 import hold_interactions as wire
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text, text_mask
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet")
 COLUMNS = [*actions.COLUMNS, "value_f64"]
@@ -39,7 +39,7 @@ def _packet_key(pair):
     return tuple(row[k] for k in wire.ID)
 
 
-def _fields(export):
+def _fields(export, *, collect=()):
     state_paths = pa.array(sorted(actions.STATES))
     state_fields = pa.array([wire.SPAWN, *wire.POINTS])
 
@@ -51,7 +51,7 @@ def _fields(export):
         state = pc.and_(pc.is_in(group, value_set=state_paths), pc.is_in(name, value_set=state_fields))
         return pc.or_kleene(user, pc.or_kleene(state, target))
 
-    return iter_selected(export / "fields.parquet", COLUMNS, mask)
+    return iter_selected(export / "fields.parquet", COLUMNS, mask, collect=collect)
 
 
 def _clocks(export, queries):
@@ -59,7 +59,7 @@ def _clocks(export, queries):
     ticks = pa.array(sorted({t for _, t in queries}), type=pa.uint32())
 
     def mask(batch):
-        return pc.and_(pc.equal(text(batch, "field_name"), wire.TIME),
+        return pc.and_(text_mask(batch, "field_name", pc.equal, wire.TIME),
                        pc.is_in(batch.column("time_ms"), value_set=ticks))
 
     if queries:
@@ -258,7 +258,7 @@ def _interaction_effects(holds, directory, counts):
 
 
 def write(export, stage, *, with_effects=False):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared = main_declarations(manifest)
     registry, classes = registries(export, False)
@@ -273,7 +273,8 @@ def write(export, stage, *, with_effects=False):
         reasons[reason] += 1
         rejections.append({"reason": reason, "windows": [witness(r, i, None) for i, r in rows]})
 
-    for key, fields in groupby(_fields(export), _packet_key):
+    pending = actions.pending_rows()
+    for key, fields in groupby(_fields(export, collect=(pending,)), _packet_key):
         rows = list(fields)
         _, _, _, a, o, group = key
         if group == wire.USER:
@@ -322,7 +323,7 @@ def write(export, stage, *, with_effects=False):
             value = None
         clocks[key].append(witness(row, ordinal, value))
 
-    for record in actions.observations(export, manifest, input_counts, association_errors):
+    for record in actions.observations(export, manifest, input_counts, association_errors, collected=pending):
         counts["input_calls"] += 1
         if record["input"] is None:
             reason = "input_" + record["status"]

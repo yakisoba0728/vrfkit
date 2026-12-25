@@ -213,6 +213,17 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(cct.canonical_type(multi),
                          "RepMovement { rotation: ByteComponents, location: RoundWholeNumber }")
 
+    def test_field_type_fast_path_keeps_ascii_and_unicode_semantics(self):
+        self.assertEqual(cct.parse_field_type("  FieldType::Float \n"), ("Float", {}))
+        self.assertEqual(cct.parse_field_type("Float"), ("Float", {}))
+        self.assertEqual(cct.parse_field_type("FieldType::Café"), ("Café", {}))
+        for text in ("FieldType::\u1885", "FieldType::\u1886", "FieldType::\u2118",
+                     "FieldType::\u212e", "FieldType::Float}", "FieldType:: Float",
+                     "float_type()", ""):
+            with self.subTest(text=text), self.assertRaisesRegex(
+                    ValueError, "unparsable FieldType"):
+                cct.parse_field_type(text)
+
     def test_every_field_type_variant_is_classified(self):
         """A new FieldType must be given a C++ spelling (or a reason) before
         this check can be trusted with it; main() refuses to run otherwise."""
@@ -592,6 +603,12 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertIsNone(cct.deviation(3, "int32", "uint32"))
         self.assertIsNone(cct.deviation(3, "FVector", "fvector"))
 
+    def test_unicode_lowercase_length_change_keeps_deviation_semantics(self):
+        """Lowercasing U+0130 expands it, while deviation compares original lengths."""
+        s = cct.SiblingSeeds(("j",))
+        self.assertEqual(s.ambiguous(("A", "\u0130"), ("B", "i")),
+                         "an alternative pair deviates identically")
+
 
 def write_export(root: Path, name: str, groups, build="++Ares-Core+release-13.06"):
     d = root / name
@@ -608,6 +625,12 @@ def run_main(*argv):
     return run_cli(cct.main, *argv)
 
 
+def repo_resolver():
+    """Parse the same repository tables once for repeated CLI calls within one test."""
+    resolver = cct.Resolver.from_repo()
+    return mock.patch.object(cct.Resolver, "from_repo", return_value=resolver)
+
+
 # Identities typed by the committed tables in ways no pending change touches:
 # `AresInventory.CorrectionIndex` (Int32, by name) and the engine reference
 # `Owner` (ObjectNetGuid).
@@ -616,18 +639,23 @@ CORRECTION_INDEX = 3198546915
 OWNER = cct.compatible_checksum("Owner", "AActor*")
 
 
-def write_checkpoint(d: Path, groups=((0, INVENTORY),), **fields):
+def write_checkpoint(d: Path, groups=((0, INVENTORY),), *, row_group_size=None, **fields):
     """Checkpoint 0's declaration tables: `groups` are (ordinal, path), and
-    `fields` the field table's other columns."""
+    `fields` the field table's other columns; `group_checkpoint_index`,
+    `field_checkpoint_index` and `group_path` replace their defaults, and
+    `row_group_size` splits the files into row groups."""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    pq.write_table(pa.table({"checkpoint_index": pa.array([0] * len(groups), pa.uint32()),
+    group_indices = fields.pop("group_checkpoint_index", [0] * len(groups))
+    group_path = fields.pop("group_path", [path for _, path in groups])
+    pq.write_table(pa.table({"checkpoint_index": pa.array(group_indices, pa.uint32()),
                              "ordinal": pa.array([o for o, _ in groups], pa.uint32()),
-                             "group_path": [path for _, path in groups]}),
-                   d / "checkpoint_export_groups.parquet")
+                             "group_path": group_path}),
+                   d / "checkpoint_export_groups.parquet", row_group_size=row_group_size)
     rows = len(fields["handle"])
-    pq.write_table(pa.table({"checkpoint_index": pa.array([0] * rows, pa.uint32()), **fields}),
-                   d / "checkpoint_export_fields.parquet")
+    field_indices = fields.pop("field_checkpoint_index", [0] * rows)
+    pq.write_table(pa.table({"checkpoint_index": pa.array(field_indices, pa.uint32()), **fields}),
+                   d / "checkpoint_export_fields.parquet", row_group_size=row_group_size)
 
 
 class MainTests(TempDirTestCase):
@@ -635,6 +663,7 @@ class MainTests(TempDirTestCase):
         self.root = self.tmp()
 
     def test_a_clean_export_exits_0_and_prints_its_zeros(self):
+        self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX),
                                                       (2, "Owner", OWNER)]})
         code, out, _ = run_main("--export", str(d))
@@ -684,12 +713,38 @@ class MainTests(TempDirTestCase):
         self.assertIn("nothing checked", err)
 
     def test_unreadable_input_exits_2(self):
+        self.enterContext(repo_resolver())
         empty = self.root / "empty"
         empty.mkdir()
         self.assertEqual(run_main("--export", str(empty))[0], 2)
         self.assertEqual(run_main()[0], 2)
 
-    def assert_unreadable(self, d: Path):
+    def test_dynamic_labels_and_paths_escape_on_restricted_console(self):
+        root = self.tmp()
+        d = write_export(root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+        bad = root / "\uacb0\uacfc"
+        bad.mkdir()
+        (bad / "manifest.json").write_text("{not json", encoding="utf-8")
+        expected = bad / "valid.json"
+        expected.write_text('{"expected": []}', encoding="utf-8")
+        labelled = write_export(root, "l", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]},
+                                build="++Ares-Core+release-\uacb0\uacfc")
+        with repo_resolver():
+            for argv, want, stream in (
+                    (("--corpus", root / "\uacb0\uacfc-missing"), 2, "err"),
+                    (("--export", root / "\uacb0\uacfc-missing"), 2, "err"),
+                    (("--export", bad), 2, "err"),
+                    (("--export", labelled), 0, "out"),
+                    (("--export", d, "--expected", expected), 0, "out")):
+                with self.subTest(argv=argv):
+                    code, out, err = run_cli(cct.main, *argv, encoding="cp1252")
+                    text = out if stream == "out" else err
+                    self.assertEqual(code, want, out + err)
+                    self.assertIn(r"\uacb0\uacfc", text)
+                    self.assertNotIn("Traceback", out + err)
+                    self.assertEqual("FAILED:" in text, want == 2)
+
+    def assert_unreadable(self, d: Path, expected=None):
         """Exit 2 with a FAILED line: the code the docstring gives an input
         that cannot be read, never a traceback with a mismatch's 1."""
         try:
@@ -698,14 +753,19 @@ class MainTests(TempDirTestCase):
             self.fail(f"escaped as a traceback: {exc!r}")
         self.assertEqual(code, 2, out + err)
         self.assertIn("FAILED:", err)
+        if expected is not None:
+            self.assertIn(expected, err)
 
     def test_a_malformed_manifest_exits_2(self):
+        self.enterContext(repo_resolver())
         good = {"handle": 30, "name": "CorrectionIndex", "compatible_checksum": CORRECTION_INDEX}
 
-        def manifest(*fields):
+        def groups(value):
             return json.dumps({"replay_build": "++Ares-Core+release-13.06",
-                               "net_field_export_groups": [
-                                   {"path": INVENTORY, "fields": list(fields)}]})
+                               "net_field_export_groups": value})
+
+        def manifest(*fields):
+            return groups([{"path": INVENTORY, "fields": list(fields)}])
 
         cases = {
             "not json": "{not json",
@@ -716,6 +776,25 @@ class MainTests(TempDirTestCase):
             "a checksum as text": manifest(dict(good, compatible_checksum=str(CORRECTION_INDEX))),
             "a handle past u32": manifest(dict(good, handle=1 << 32)),
         }
+
+        good_group = {"path": INVENTORY, "fields": [good]}
+        for label, token in (("duplicate", '1, "x": 2'), ("nonfinite", "NaN"), ("overflow", "1e309")):
+            cases[label] = manifest(good)[:-1] + ', "x": ' + token + "}"
+        cases["groups as an empty object"] = groups({})
+        cases["groups as zero"] = groups(0)
+        cases["groups as null"] = groups(None)
+        cases["groups missing"] = "{}"
+        cases["non-string build"] = json.dumps({"replay_build": [13],
+                                                "net_field_export_groups": [good_group]})
+        for label, bad in {
+            "a group with no path": {"fields": []},
+            "a group with a null path": {"path": None, "fields": []},
+            "a group with a numeric path": {"path": 123, "fields": []},
+            "a group with missing fields": {"path": INVENTORY},
+            "a group with null fields": {"path": INVENTORY, "fields": None},
+            "a group with empty-object fields": {"path": INVENTORY, "fields": {}},
+        }.items():
+            cases[label] = groups([bad, good_group])
         for label, text in cases.items():
             with self.subTest(label):
                 d = self.root / label.replace(" ", "_")
@@ -733,6 +812,7 @@ class MainTests(TempDirTestCase):
         """The checkpoint tables are held to the manifest's shape: each case
         differs from the control in one column, on a row that joins its
         group (an orphan never reaches the check)."""
+        self.enterContext(repo_resolver())
         import pyarrow as pa
 
         def export(name, handle=pa.array([30], pa.uint32()),
@@ -755,6 +835,43 @@ class MainTests(TempDirTestCase):
             with self.subTest(label):
                 self.assert_unreadable(export(label.replace(" ", "_"), **column))
 
+    def test_duplicate_manifest_declaration_counts_once_and_keeps_first_order(self):
+        d = write_export(self.root, "e", {INVENTORY: [
+            (30, "CorrectionIndex", CORRECTION_INDEX),
+            (30, "CorrectionIndex", CORRECTION_INDEX),
+            (31, "LastSeenClientCorrectionIndex", 1076231069)]})
+        ids, counts = cct.load_declarations([d])
+        self.assertEqual(counts["main declarations"], 3)
+        self.assertEqual(list(ids), [(INVENTORY, "CorrectionIndex", 30, CORRECTION_INDEX),
+                                     (INVENTORY, "LastSeenClientCorrectionIndex", 31, 1076231069)])
+        self.assertEqual([identity.builds for identity in ids.values()],
+                         [{"13.06"}, {"13.06"}])
+
+    def test_checkpoint_identity_validation_rejects_null_and_non_u32_columns(self):
+        import pyarrow as pa
+        base = {"group_ordinal": pa.array([0], pa.uint32()),
+                "handle": pa.array([30], pa.uint32()),
+                "compatible_checksum": pa.array([CORRECTION_INDEX], pa.uint32()),
+                "rendered_name": pa.array(["CorrectionIndex"])}
+        cases = {
+            "null handle": dict(handle=pa.array([None], pa.uint32())),
+            "null checksum": dict(compatible_checksum=pa.array([None], pa.uint32())),
+            "bool handle": dict(handle=pa.array([True], pa.bool_())),
+            "float checksum": dict(compatible_checksum=pa.array([float(CORRECTION_INDEX)], pa.float64())),
+            "dictionary text handle": dict(handle=pa.DictionaryArray.from_arrays(
+                pa.array([0], pa.int8()), pa.array(["30"]))),
+            "dictionary null handle": dict(handle=pa.DictionaryArray.from_arrays(
+                pa.array([None], pa.int8()), pa.array([30], pa.uint32()))),
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                d = write_export(self.root, label.replace(" ", "_"), {})
+                write_checkpoint(d, **{**base, **change})
+                with self.assertRaisesRegex(
+                        cct.TableError, r"is not \(path, name, u32 handle, u32 checksum\)"):
+                    cct.checkpoint_declarations(d / "checkpoint_export_groups.parquet",
+                                                d / "checkpoint_export_fields.parquet")
+
     def test_corpus_children_and_generated_siblings(self):
         write_export(self.root, "a", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
         write_export(self.root, ".a.vrfkit-staging-1-2", {INVENTORY: [(30, "CorrectionIndex", 5)]})
@@ -764,6 +881,7 @@ class MainTests(TempDirTestCase):
         self.assertIn("1 generated sibling dir(s) skipped", out)
 
     def test_checkpoint_declarations_are_read_and_a_duplicate_group_key_refused(self):
+        self.enterContext(repo_resolver())
         import pyarrow as pa
         d = write_export(self.root, "e", {})
         fields = {"group_ordinal": pa.array([0, 1], pa.uint32()), "handle": pa.array([30, 31], pa.uint32()),
@@ -778,6 +896,83 @@ class MainTests(TempDirTestCase):
         self.assertIn("      1  match", out)
         write_checkpoint(d, ((0, INVENTORY), (0, INVENTORY)), **fields)
         self.assertEqual(run_main("--export", str(d))[0], 2)
+
+    def test_unreferenced_duplicate_or_null_checkpoint_keys_are_refused(self):
+        """The join-row guard missed duplicate group keys no field referenced
+        and null checkpoint_index, so empty or unreferenced tables passed."""
+        self.enterContext(repo_resolver())
+        import pyarrow as pa
+        empty = {"group_ordinal": pa.array([], pa.uint32()),
+                 "handle": pa.array([], pa.uint32()),
+                 "compatible_checksum": pa.array([], pa.uint32()),
+                 "rendered_name": pa.array([], pa.string())}
+
+        def field(ordinal):
+            return {"group_ordinal": pa.array([ordinal], pa.uint32()),
+                    "handle": pa.array([30], pa.uint32()),
+                    "compatible_checksum": pa.array([CORRECTION_INDEX], pa.uint32()),
+                    "rendered_name": ["CorrectionIndex"]}
+        duplicate = ((0, INVENTORY), (0, "/Game/Y.Y_C"), (1, INVENTORY))
+        cases = {
+            "duplicate key, empty fields": (
+                dict(groups=duplicate), empty, "names more than one group"),
+            "duplicate key, unreferenced": (
+                dict(groups=duplicate), field(1), "names more than one group"),
+            "null group index, empty fields": (
+                dict(group_checkpoint_index=[None]), empty, "non-null u32"),
+            "null group index, fields": (
+                dict(group_checkpoint_index=[None]), field(0), "non-null u32"),
+            "null field index": (
+                dict(field_checkpoint_index=[None]), field(0), "non-null u32"),
+        }
+        for label, (group_kwargs, fields, expected) in cases.items():
+            with self.subTest(label):
+                d = write_export(self.root, label.replace(" ", "_"),
+                                 {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
+                write_checkpoint(d, **group_kwargs, **fields)
+                self.assert_unreadable(d, expected)
+
+    def test_chunked_dictionary_checkpoint_columns_are_read_across_row_groups(self):
+        """Dictionary columns read across row groups carry chunk-local
+        dictionaries; join and group_by must not refuse them."""
+        import pyarrow as pa
+        d = write_export(self.root, "e", {})
+        paths = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array([INVENTORY])),
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array(["/G.Other"]))])
+        names = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array(["CorrectionIndex"])),
+            pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), pa.array(["Owner"]))])
+        write_checkpoint(d, groups=((0, INVENTORY), (1, "/G.Other")), group_path=paths,
+                         row_group_size=1,
+                         group_ordinal=pa.array([0, 1], pa.uint32()),
+                         handle=pa.array([30, 2], pa.uint32()),
+                         compatible_checksum=pa.array([CORRECTION_INDEX, OWNER], pa.uint32()),
+                         rendered_name=names)
+        code, out, err = run_main("--export", str(d))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("2 checkpoint declarations (1 exports carry them, 0 without a group)", out)
+        self.assertIn("      2  match", out)
+
+    def test_dictionary_null_words_in_group_path_count_as_orphans(self):
+        """A referenced null dictionary word is a null path, not a valid group."""
+        import pyarrow as pa
+        groups = pa.table({
+            "checkpoint_index": pa.array([0, 0], pa.uint32()),
+            "group_ordinal": pa.array([0, 1], pa.uint32()),
+            "group_path": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], pa.int8()), pa.array([INVENTORY, None]))})
+        fields = pa.table({
+            "checkpoint_index": pa.array([0, 0, 0], pa.uint32()),
+            "group_ordinal": pa.array([0, 1, 2], pa.uint32()),
+            "handle": pa.array([30, 31, 32], pa.uint32()),
+            "compatible_checksum": pa.array([CORRECTION_INDEX] * 3, pa.uint32()),
+            "rendered_name": pa.array(["CorrectionIndex"] * 3)})
+        with mock.patch("wire_bits.read_parquet", side_effect=(groups, fields)):
+            declared, orphans, unique = cct.checkpoint_declarations(
+                self.root / "g.parquet", self.root / "f.parquet")
+        self.assertEqual((declared, orphans), (3, 2))
+        self.assertEqual(unique, [(INVENTORY, "CorrectionIndex", 30, CORRECTION_INDEX)])
 
     def test_json_lists_every_classified_identity(self):
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
@@ -1014,6 +1209,7 @@ class ExpectedMainTests(TempDirTestCase):
     def test_a_mismatch_the_list_does_not_name_still_fails(self):
         """Beside a listed mismatch, one the list lacks fails the run -- with
         the list given explicitly, and with the committed list."""
+        self.enterContext(repo_resolver())
         d = self.rotations()
         code, out, err = run_main("--export", str(d), "--expected", str(self.write_list(listed())))
         self.assertEqual(code, 1)
@@ -1050,6 +1246,7 @@ class ExpectedMainTests(TempDirTestCase):
         """`Foo` carries 747197698: the checksum table types it VectorDouble,
         nothing reproduces it, so it is untestable -- no mismatch. The item
         applies (the checksum is declared) and covers nothing: STALE."""
+        self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {"/Game/X/Foo.Foo_C": [(1, "Foo", ROTATION)]})
         code, out, err = run_main("--export", str(d))
         self.assertEqual(code, 1, out)
@@ -1064,6 +1261,7 @@ class ExpectedMainTests(TempDirTestCase):
         self.assertEqual(run_main("--export", str(d), "--expected", str(empty))[0], 0)
 
     def test_an_unreadable_list_exits_2(self):
+        self.enterContext(repo_resolver())
         d = self.rotations()
         no_reason = listed()
         del no_reason["reason"]

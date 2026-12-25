@@ -8,6 +8,7 @@ import support
 from life_fixtures import RAISE, roster
 import life_reports as rep
 from test_combat_reports import actor, round_start
+from wire_bits import InputError
 from wire_fixtures import FIELD_SCHEMA, field_row
 
 
@@ -27,12 +28,23 @@ def call(t=250, who=10, victim=140):
 
 
 class ReportTests(support.TempDirTestCase):
-    def read(self, r, rows):
+    def read(self, r, rows, times=None):
         out = self.tmp()
         blank = field_row(group_path="other", field_name="unrelated", packet_id=17, time_ms=240)
         pq.write_table(pa.Table.from_pylist([blank]*20+rows, schema=FIELD_SCHEMA), out/"fields.parquet",
                        row_group_size=7)
-        return list(rep.read(out, r, {250}))
+        return list(rep.read(out, r, {250} if times is None else times))
+
+    def test_null_report_clock_is_input_error(self):
+        r, rows = setup()
+        route = field_row(group_path=rep.reports.GROUP, handle=98, field_name="unrelated", packet_id=17)
+        for name, base, times in (
+            ("mixed", rows + [route], None),
+            ("single", [route], set()),
+            ("parent_packet", [dict(rows[-1], packet_id=None)], None),
+        ):
+            with self.subTest(name), self.assert_parquet_error(InputError):
+                self.read(r, base, times)
 
     def test_round_number_and_resolution_both_matter(self):
         r, rows = setup(index=1, number=2, report=2)
@@ -80,3 +92,13 @@ class ReportTests(support.TempDirTestCase):
             self.assertNotIn("private", str(record))
             self.assertNotIn("raw_bits_hex", str(record))
             self.assertEqual(rep.matches([record], call(), 2), [])
+
+    def test_multiple_matches_keep_physical_order_and_strict_bounds(self):
+        r, rows = setup()
+        record, = self.read(r, rows)
+        candidates = [dict(record, resurrector_row_ordinal=o, packet_id=p, first_row_ordinal=f)
+                      for o, p, f in ((40, 19, 30), (35, 18, 17), (30, 18, 16), (25, 17, 16), (20, 18, 20))]
+        candidates.insert(1, dict(record, status="event_fields", resurrector_row_ordinal=99))
+        candidates.append(dict(record, resurrector_row_ordinal=98, time_ms=None))
+        self.assertEqual(rep.matches(candidates, call(), 2), [40, 35, 20])
+        self.assertEqual(rep.matches([dict(record, resurrector_row_ordinal=7)], call(), 2), [7])

@@ -11,10 +11,11 @@ from collections import defaultdict
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import write_line
 from continuous_values import scalar, small
-from effect_links import witness, write_line
+from effect_links import witness
 from inventory_slots import BUILDS, reference
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 BASE = "/Script/ShooterGame.DamageableComponent"
 CNC = BASE + "_ClassNetCache"
@@ -108,7 +109,7 @@ def _calls(export, queries):
     def mask(batch):
         ids = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
         time = pc.add(ids, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(time, keys), pc.is_in(text(batch, "field_name"), names))
+        return pc.and_(pc.is_in(time, keys), text_mask(batch, "field_name", pc.is_in, names))
 
     pending = []
     columns = [*ID, "field_name", "compatible_checksum", "raw_bits", "bit_count", "value_i64", "value_f64", "value_bool"]

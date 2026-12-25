@@ -4,7 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -13,6 +15,7 @@ import movement_input_fixtures as f
 import movement_pipe_fixtures as pipe
 import movement_timeline as mt
 from wire_bits import WireError
+from wire_fixtures import malformed_windows
 
 
 class MovementTimelineTests(unittest.TestCase):
@@ -51,6 +54,25 @@ class MovementTimelineTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 mt.field(f.write() | change, f.BUILD, known, f.roster())
 
+    def test_write_requires_an_exact_binary_window(self):
+        for row in malformed_windows(f.write()):
+            with self.subTest(row=row), self.assertRaisesRegex(WireError, "^movement_write_width$"):
+                self.field(row)
+
+    def test_write_overlay_requires_exact_parquet_type(self):
+        reason = "^movement_write_overlay$"
+        self.assertIs(self.field(f.write() | {"value_bool": None}), True)
+        self.assertEqual(self.field(f.write(mt.MODE, 3) | {"value_i64": None}), 3)
+        for flag in (0, 1):
+            held = f.write() | {"raw_bits": bytes([flag])}
+            mode = f.write(mt.MODE, flag)
+            for change in ({"value_bool": flag}, {"value_bool": float(flag)}, {"value_i64": flag}):
+                with self.subTest(flag=flag, change=change), self.assertRaisesRegex(WireError, reason):
+                    self.field(held | change)
+            for value in (bool(flag), float(flag)):
+                with self.subTest(mode=flag, value=value), self.assertRaisesRegex(WireError, reason):
+                    self.field(mode | {"value_i64": value})
+
     def test_track_identity_same_packet_and_neighbors(self):
         t = f.tracks()
         seen = t.bracket(f.write(), True)
@@ -72,6 +94,18 @@ class MovementTimelineTests(unittest.TestCase):
             self.assertEqual(track.bracket(f.write(), True)["comparison"], status)
         missed = f.tracks(timestamp=[38, 39, 40, 40, 40])
         self.assertEqual(missed.bracket(f.write(), True)["comparison"], "gap")
+
+    def test_search_retains_packet_range_and_byte_order(self):
+        high = f.tracks(packet_id=range(2**32 - 5, 2**32))
+        self.assertEqual(high.bracket(f.write() | {"packet_id": 2**32 - 3}, True)["comparison"], "same_packet")
+        for packet in (-1, 2**31, 2**32, 2**40):
+            self.assertEqual(high.bracket(f.write() | {"packet_id": packet}, True)["comparison"], "unbracketed")
+        for dtype in (np.uint32, np.int32, np.uint64, np.int64, np.dtype(">u4")):
+            columns = {k: (v.astype(dtype) if k in ("character_net_guid", "packet_id", "time_ms", "timestamp") else v)
+                       for k, v in f.tracks().data.items()}
+            track = mt.Timeline(columns)
+            self.assertEqual(track.bracket(f.write(), True)["comparison"], "edge")
+            self.assertEqual(track.align(200, 85, 40, 0)["motion"]["current"]["movement_row_ordinal"], 2)
 
     def test_marker_even_when_zero_motion_or_no_neighbor(self):
         a, b = list(f.tracks().markers())
@@ -103,6 +137,8 @@ class MovementTimelineTests(unittest.TestCase):
             self.assertEqual(t.align(a, time, tick, 0), {"status": "absent", "motion": None})
         dup = f.tracks(time_ms=[71, 75, 85, 86, 90])
         self.assertEqual(dup.align(200, 80, 40, 0), {"status": "ambiguous", "motion": None})
+        for time in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(t.align(200, time, 40, 0), {"status": "absent", "motion": None})
 
     def test_invalid_samples_are_visible_and_never_fill_a_gap(self):
         for i in (0, 2):
@@ -135,3 +171,70 @@ class MovementTimelineTests(unittest.TestCase):
             t = mt.Timeline.read(path / "extra", path)
             self.assertEqual(list(t.markers()), [])
             self.assertEqual(t.align(200, 80, 40, 0)["status"], "absent")
+            self.assertEqual(t.bracket(f.write(), True),
+                             {"previous": None, "next": None, "comparison": "unbracketed"})
+
+    def test_batched_read_preserves_nullable_types_and_order(self):
+        companion = pa.table({
+            "character_net_guid": [202, 200, 200, 202, 200],
+            "time_ms": pa.array([75, 71, 85, 86, None], pa.uint32()),
+            "packet_id": [9, 8, 11, 11, 40],
+            "timestamp": [39, 39, 40, 40, 40],
+            "rotation_yaw_multiplier": [0, 16, 2, 0, 0],
+            "unused_byte": [1, 1, 3, 1, 5],
+            "optional_byte": [20, None, 20, 40, None],
+            "variant1_flag": [False, False, True, True, None],
+            "movement_mode": [1, None, 3, 5, 0],
+        })
+        x = pa.array([1., 0., 3., 1., None], pa.float32())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            pq.write_table(companion, path / "extra", row_group_size=3)
+            pipe.table(path, moves=[pipe.MOVE] * len(x), swap={"pos_x": x}, group_size=2)
+            small = mt.Timeline.read(path / "extra", path)
+            with mock.patch.object(mt, "_BATCH_ROWS", 2):
+                track = mt.Timeline.read(path / "extra", path)
+            self.assertEqual(track.order.dtype, np.int32)
+            self.assertEqual(track.order.tolist(), [1, 2, 4, 0, 3])
+            for key, values in small.data.items():
+                self.assertEqual(track.data[key].flags.writeable, values.flags.writeable, key)
+            for key in mt.TRACK[:6]:
+                expected = companion[key].to_numpy()
+                self.assertEqual(track.data[key].dtype, expected.dtype, key)
+                np.testing.assert_array_equal(track.data[key], expected, key)
+            self.assertEqual(track.data["pos_x"].dtype, np.float32)
+            np.testing.assert_array_equal(track.data["pos_x"], x.to_numpy(zero_copy_only=False))
+            self.assertEqual(track.data["valid"].tolist(), [True, False, True, True, True])
+            self.assertEqual(track.data["posture"].tolist(), [20, -1, 20, 40, -1])
+            self.assertEqual(track.data["marker"].tolist(), [0, 0, 1, 1, -1])
+            self.assertEqual([actor for actor, _ in track.markers()], [200, 202])
+
+    def test_arrow_companion_integers_are_uint32_but_keep_dtypes(self):
+        fields = dict(zip(pipe.NAMES, pipe.MOVE))
+        fields.update(rotation_yaw_multiplier=16, unused_byte=1, optional_byte=0, variant1_flag=None, movement_mode=None)
+        base = {k: [fields[k]] for k in mt.TRACK}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            pipe.table(path)
+            for column, value in (("character_net_guid", 200.0), ("time_ms", 80.5), ("packet_id", 10.5),
+                                  ("timestamp", 40.0), ("character_net_guid", -1), ("time_ms", 2**32),
+                                  ("packet_id", -1), ("timestamp", 2**32)):
+                with self.subTest(column=column, value=value):
+                    pq.write_table(pa.table(base | {column: [value]}), path / "extra")
+                    with self.assertRaises(ValueError):
+                        mt.Timeline.read(path / "extra", path)
+            pq.write_table(pa.table(base | {"time_ms": pa.array([None], pa.int64())}), path / "extra")
+            self.assertEqual(mt.Timeline.read(path / "extra", path).data["time_ms"].dtype, np.float64)
+
+    def test_missing_fields_are_rejected_before_length_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            companion = pa.table({k: [0] for k in mt.TRACK})
+            pipe.table(path, moves=())
+            pq.write_table(companion.drop(["time_ms"]), path / "extra")
+            with self.assertRaisesRegex(pa.ArrowInvalid, "time_ms"):
+                mt.Timeline.read(path / "extra", path)
+            pq.write_table(companion, path / "extra")
+            pq.write_table(pa.table({"pos_x": [1.0, 2.0]}), path / "movement.parquet")
+            with self.assertRaisesRegex(pa.ArrowInvalid, "pos_y"):
+                mt.Timeline.read(path / "extra", path)

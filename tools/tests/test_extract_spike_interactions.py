@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import ExportTestCase
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_interactions as spike
 
@@ -87,12 +86,7 @@ def flat(*parts):
     return out
 
 
-class SpikeFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class SpikeFixture(ExportTestCase):
     def base_rows(self):
         return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
                 for p in (A, B)]
@@ -267,6 +261,33 @@ class PlantTests(SpikeFixture):
                   raw_bits=struct.pack("<3d", 9.0, 9.0, 9.0), value_str="(1.0,2.0,3.0)")
         document = self.build(start(2000, 10, A["pawn"]), bad)
         self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 1)
+
+    def test_disputed_plant_coordinates_are_unusable(self):
+        for label, fields in (
+            ("one coordinate", dict(vector(LOCATION), value_str="(1273.5,4114.25,98.126)")),
+            ("signed zero", dict(vector((0., 0., 0.)), value_str="(-0,0,0)")),
+            ("bit count", dict(vector(LOCATION), bit_count=64)),
+            ("truncated", dict(vector(LOCATION), raw_bits=struct.pack("<d", LOCATION[0]))),
+            ("malformed text", dict(vector(LOCATION), value_str="(1,2)")),
+        ):
+            with self.subTest(label):
+                bad = rpc(6000, 31, "BombPlantedRPC.PlantLocation", **fields)
+                document = self.build(start(2000, 10, A["pawn"]), bad)
+                plant = document["plant_attempts"][0]
+                self.assertEqual(tuple(plant["plant_" + k] for k in "xyz"), (None,) * 3)
+                c = document["counts"]
+                self.assertEqual((c["vector rows where typed and raw disagree"],
+                                  c["vector rows with a non-finite value"],
+                                  c["vector rows read from raw bits"]), (1, 0, 0))
+
+    def test_matching_signed_zero_and_short_decimals_keep_their_bits(self):
+        raw = struct.pack("<3d", -0., -7836.03076171875, 0.1)
+        point = rpc(6000, 31, "BombPlantedRPC.PlantLocation", bit_count=192,
+                    raw_bits=raw, value_str="(-0,-7836.03076171875,0.1)")
+        document = self.build(start(2000, 10, A["pawn"]), point)
+        plant = document["plant_attempts"][0]
+        self.assertEqual(struct.pack("<3d", plant["plant_x"], plant["plant_y"], plant["plant_z"]), raw)
+        self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 0)
 
     def test_a_non_finite_vector_is_counted_and_not_used(self):
         nan = float("nan")
@@ -526,6 +547,36 @@ class DefuseRpcTests(SpikeFixture):
         self.assertEqual((c["defuse starts also sent as an RPC"], c["defuse starts without an RPC"],
                           c["defuse start RPCs without an attempt"]), (0, 1, 1))
 
+    def test_rpcs_with_no_defuser_do_not_match_an_attempt_with_no_defuser(self):
+        for label, rows in (
+            ("missing", [rpc(6000, 49, "BombDefuseStartRPC", bit_count=0),
+                         rpc(7000, 52, "BombDefusedRPC", bit_count=0)]),
+            ("zero", [ref(6000, 49, "BombDefuseStartRPC.Defuser", 0),
+                      ref(7000, 52, "BombDefusedRPC.DefusingCharacter", 0)]),
+        ):
+            with self.subTest(label=label):
+                document = self.build(defuse_state(6000, 50, 1), defuse_state(7000, 54, 2), rows)
+                c = document["counts"]
+                self.assertEqual((c["defuse starts also sent as an RPC"],
+                                  c["defuse completions also sent as an RPC"],
+                                  c["defuse starts without an RPC"],
+                                  c["defuse completions without an RPC"],
+                                  c["defuse start RPCs without an attempt"],
+                                  c["defused RPCs without a completion"]),
+                                 (0, 0, 1, 1, 1, 1))
+                self.assertIsNone(document["defuse_attempts"][0]["defuser_net_guid"])
+
+    def test_an_orphan_completion_with_no_defuser_is_kept_and_not_matched_to_an_rpc(self):
+        document = self.build(defuse_state(7000, 60, 2),
+                              rpc(7000, 52, "BombDefusedRPC", bit_count=0))
+        attempt, = document["defuse_attempts"]
+        self.assertEqual((attempt["outcome"], attempt["start_time_ms"], attempt["defuser_net_guid"]),
+                         ("completed", None, None))
+        c = document["counts"]
+        self.assertEqual((c["defuse completions also sent as an RPC"],
+                          c["defuse completions without an RPC"],
+                          c["defused RPCs without a completion"]), (0, 1, 1))
+
     def checkpoint(self, t, defuser=A["pawn"], number=1):
         return [ref(t, 60, "BombDefuseCheckpointReachedRPC.Defuser", defuser),
                 rpc(t, 60, "BombDefuseCheckpointReachedRPC.CheckpointNumber", bit_count=32,
@@ -586,6 +637,12 @@ class SummaryTests(SpikeFixture):
         self.assertIsNone(document["plant_attempts"][0]["round_number"])
         self.assertEqual(document["counts"]["attempts before the first round"], 1)
 
+    def test_a_null_word0_round_boundary_ends_the_previous_round(self):
+        self.write([*self.base_rows(), *flat(start(1500, 10, A["pawn"]), start(2500, 11, A["pawn"]),
+                                            start(3500, 12, A["pawn"]))], rounds=[(1000, 1), (2000, None), (3000, 2)])
+        document = spike.build(self.export)
+        self.assertEqual([r["round_number"] for r in document["plant_attempts"]], [1, None, 2])
+
     def test_an_export_with_no_bomb_rows_reports_zeros_not_an_absence(self):
         document = self.build()
         self.assertEqual((document["plant_attempts"], document["defuse_attempts"]), ([], []))
@@ -603,25 +660,16 @@ class CliTests(SpikeFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write([*self.base_rows(), *flat(start(2000, 10, A["pawn"]), cancel(2450, 20))])
         out = self.root / "spike_interactions.json"
-        code, stdout, _ = run_cli(spike.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], spike.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(spike.COUNT_KEYS))
-        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
-        for key in spike.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("1 plant attempt(s), 0 defuse attempt(s)", stdout)
-        first = out.read_bytes()
-        run_cli(spike.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            spike, out,
+            "1 plant attempt(s), 0 defuse attempt(s)")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(spike.__file__), self.export / "fields.parquet", self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(spike.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(spike, "fields.parquet", "manifest.json")
+
+    def test_float_selected_guids_and_spawn_clocks_are_refused(self):
+        self.write([*self.base_rows(), *flat(start(2000, 10, A["pawn"]), effect(6000, 30),
+                                               planted(6000, 31, A["pawn"]))])
+        self.assert_rejects_float_keys(spike, ("actors", "actor_net_guid"), ("actors", "time_ms"),
+                                       ("net_guids", "net_guid"))

@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
-from wire_fixtures import FIELD_SCHEMA, array, field_row
+from support import ExportTestCase, denied_stat, run_cli
+from wire_fixtures import FIELD_SCHEMA, array, field_row, write_checkpoint_declarations
 import extract_economy as economy
 
 PS_GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -52,12 +51,7 @@ def info_rows(player, t, packet, index, children=True, raw=True, **members):
     return out
 
 
-class EconomyFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class EconomyFixture(ExportTestCase):
     def base_rows(self):
         rows = []
         for player in (A, B):
@@ -267,10 +261,14 @@ class RoundSnapshotTests(EconomyFixture):
         self.assertEqual((by_number[0]["money_low"], by_number[0]["round_number"]), (100, 0))
         self.assertEqual(by_number[2]["money_low"], 50)
 
-    def test_a_round_start_without_a_time_fails_loudly(self):
-        self.write(self.rows(), events=[(None, 0)])
-        with self.assertRaisesRegex(ValueError, "roundStarted event has no usable time"):
-            economy.build(self.export)
+    def test_round_start_requires_a_u32_time_and_an_optional_u32_number(self):
+        self.write(self.rows())
+        for time, number, key in ((None, 0, "time"), (-1, 0, "time"), (1000, 1 << 32, "round number")):
+            with self.subTest(time=time, number=number):
+                events = pa.table({"group": ["roundStarted"], "time1": [time], "word0": [number]})
+                pq.write_table(events, self.export / "events.parquet")
+                with self.assertRaisesRegex(ValueError, "roundStarted event has no usable " + key):
+                    economy.build(self.export)
 
     def test_same_time_component_writes_are_ordered_by_packet_not_by_value(self):
         rows = [*self.base_rows(),
@@ -322,6 +320,82 @@ class RoundSnapshotTests(EconomyFixture):
         with self.assertRaisesRegex(ValueError, "must exist together"):
             economy.build(export)
 
+    def test_denied_checkpoint_declaration_tables_fail_instead_of_publishing(self):
+        export = self.write(self.rows())
+        write_checkpoint_declarations(export, [self.GROUP], [self.FIELD])
+        out = self.root / "economy.json"
+        with denied_stat(export / "checkpoint_export_groups.parquet"), denied_stat(
+                export / "checkpoint_export_fields.parquet"):
+            self.assert_export_refused(economy.main, export, out)
+
+    GROUP = {"checkpoint_index": 0, "ordinal": 4, "path_name_index": 5,
+             "group_path": economy.OEPI_GROUP}
+    FIELD = {"checkpoint_index": 0, "group_ordinal": 4, "path_name_index": 5,
+             "handle": 40, "rendered_name": "RoundNumber"}
+
+    def declarations(self, groups, fields):
+        export = self.tmp()
+        write_checkpoint_declarations(export, groups, fields)
+        return economy.declared_members(export, {}, "OwnerExclusivePlayerInfo",
+                                        names=set(economy.ROUND_INFO_MEMBERS))
+
+    def test_duplicate_checkpoint_group_key_with_an_unrelated_path_fails_in_either_order(self):
+        other = {**self.GROUP, "path_name_index": 9, "group_path": "/Game/Unrelated.Other_C"}
+        for groups in ([self.GROUP, other], [other, self.GROUP]):
+            with self.subTest(groups=groups), self.assertRaisesRegex(
+                    ValueError, "checkpoint declarations conflict"):
+                self.declarations(groups, [self.FIELD])
+
+    def test_mismatched_path_name_index_between_group_and_field_fails(self):
+        with self.assertRaisesRegex(ValueError, "checkpoint declarations conflict"):
+            self.declarations([self.GROUP], [{**self.FIELD, "path_name_index": 6}])
+
+    def test_null_group_declaration_coordinates_fail(self):
+        for group, reason in (({**self.GROUP, "checkpoint_index": None}, "null checkpoint_index"),
+                              ({**self.GROUP, "group_path": None}, "null group_path")):
+            with self.subTest(group=group), self.assertRaisesRegex(ValueError, reason):
+                self.declarations([group], [{**self.FIELD, "checkpoint_index": group["checkpoint_index"]}])
+
+    def test_null_field_identity_fails(self):
+        for field, reason in (({**self.FIELD, "handle": None}, "null handle"),
+                              ({**self.FIELD, "rendered_name": None}, "null rendered_name")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
+                self.declarations([self.GROUP], [field])
+
+    def test_valid_path_name_index_and_ordinal_in_multiple_checkpoints(self):
+        groups = [self.GROUP, {**self.GROUP, "checkpoint_index": 1, "path_name_index": 6}]
+        fields = [self.FIELD, {**self.FIELD, "checkpoint_index": 1, "path_name_index": 6,
+                               "handle": 41, "rendered_name": "StartOfRoundMoney"}]
+        self.assertEqual(self.declarations(groups, fields),
+                         {40: "RoundNumber", 41: "StartOfRoundMoney"})
+
+    def test_non_string_declaration_path_fails_controlled(self):
+        export = self.write(self.rows())
+        (export / "manifest.json").write_text(
+            json.dumps({"net_field_export_groups": [{"path": 5, "fields": []}]}),
+            encoding="utf-8")
+        out = self.root / "economy.json"
+        self.assert_export_refused(economy.main, export, out)
+
+    def test_declared_members_rejects_aliased_handles(self):
+        export = self.tmp()
+        def declared(*fields):
+            manifest = {"net_field_export_groups": [{"path": economy.OEPI_GROUP, "fields": list(fields)}]}
+            return economy.declared_members(export, manifest, "OwnerExclusivePlayerInfo",
+                                            names=set(economy.ROUND_INFO_MEMBERS))
+
+        for handle in (True, 1.0, 40.0, 40.5, "40", -1, 2**32):
+            with self.subTest(handle=handle), self.assertRaises(ValueError):
+                declared({"handle": handle, "name": "RoundNumber"})
+        with self.assertRaises(ValueError):
+            declared({"handle": 41, "name": 5})
+        got = declared({"handle": 40, "name": "RoundNumber_12_" + "A" * 32},
+                       {"handle": 41, "name": "NotWanted"})
+        self.assertEqual(got, {40: "RoundNumber"})
+
+    def test_declared_members_preserves_absent_key(self):
+        self.assertEqual(economy.declared_members(self.tmp(), {}, "OwnerExclusivePlayerInfo"), {})
+
 
 class PurchaseTests(EconomyFixture):
     def purchase(self, t, actor, *, buyer=A, owner=A, source=None, item=7001, session=True):
@@ -355,6 +429,13 @@ class PurchaseTests(EconomyFixture):
         document = self.purchases([*self.purchase(1999, 500), *self.purchase(2000, 501)])
         by_actor = {p["equippable_net_guid"]: p["round_number"] for p in document["purchases"]}
         self.assertEqual(by_actor, {500: 0, 501: 1})
+
+    def test_purchase_log_breaks_time_ties_by_actor_guid(self):
+        rows = [*self.purchase(1100, 501), *self.purchase(1100, 500)]
+        for row in rows:
+            row["packet_id"] = 10 if row["actor_net_guid"] == 501 else 20
+        purchases = self.purchases(rows)["purchases"]
+        self.assertEqual([p["equippable_net_guid"] for p in purchases], [500, 501])
 
     def test_a_purchase_for_a_teammate_is_flagged_and_checked_against_its_source(self):
         rows = self.purchase(2100, 500, buyer=A, owner=B, source=2) + self.purchase(2200, 501, source=12)
@@ -412,6 +493,10 @@ class PurchaseTests(EconomyFixture):
         self.assertIsNone(p["purchaseable"])
         self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
 
+    def test_float_registry_keys_are_refused_before_publishing(self):
+        self.write([*self.base_rows(), *self.purchase(1100, 500)])
+        self.assert_rejects_float_keys(economy, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
+
 
 class CliTests(EconomyFixture):
     def test_the_cli_writes_sorted_json_and_prints_every_count(self):
@@ -420,25 +505,13 @@ class CliTests(EconomyFixture):
                                               EndOfRoundLoadoutValue=1)]
         self.write(rows)
         out = self.root / "economy.json"
-        code, stdout, _ = run_cli(economy.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], economy.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(economy.COUNT_KEYS))
-        for key in economy.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("1 round snapshot(s) for 1 player(s), 0 purchase(s)", stdout)
-        first = out.read_bytes()
-        run_cli(economy.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            economy, out,
+            "1 round snapshot(s) for 1 player(s), 0 purchase(s)")
+
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(economy.main, self.write(self.base_rows()))
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(economy.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(economy.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(economy, "fields.parquet", "manifest.json")

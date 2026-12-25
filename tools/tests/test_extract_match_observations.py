@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, read_parquet, replace_column_value, run_cli
 import extract_match_observations as observations
 
 
@@ -135,6 +135,18 @@ class MatchObservationTests(TempDirTestCase):
         })
         self.assertEqual(result["attribution_coverage"]["round_balance_player"]["joined"], 3)
 
+    def test_familiar_scalar_names_still_require_the_right_group(self):
+        root = self.tmp()
+        write_export(root)
+        expected = observations.build(root)
+        append_field_rows(root, [
+            (110, 5, 601, 500, "OwnerExclusivePlayerInfo", "Money", 1, None),
+            (111, 5, 601, 100, "AresInventory", "AuthResourceAmount", 2, None),
+            (112, 6, 900, 0, "PurchasedItemComponent", "LoadoutValue", 3, None),
+            (10, 1, 0, 300, "MoneyManagementComponent", "CurrentState", 401, None),
+        ])
+        self.assertEqual(observations.build(root), expected)
+
     def test_weapon_scoped_rpcs_are_counted_per_ammo_decrease(self):
         """Magazine 100's weapon is its outer 200, a dynamic actor with no
         net_guids row; the decrease 30 -> 28 is at t=20."""
@@ -169,6 +181,18 @@ class MatchObservationTests(TempDirTestCase):
         ])
         self.assertEqual(changes, [])
         self.assertEqual(ambiguous, 1)
+
+    def test_equal_samples_keep_the_first_physical_value(self):
+        nan = float("nan")
+        compact, conflicts = observations._collapse([
+            (1, 1, 2, 0.0), (1, 1, 1, -0.0),
+            (2, 2, 3, nan), (2, 2, 4, nan),
+            (3, 3, 5, nan), (3, 3, 6, float("nan")),
+        ])
+        self.assertEqual(conflicts, 1)
+        self.assertEqual(repr(compact[0][2]), "-0.0")
+        self.assertIs(compact[1][2], nan)
+        self.assertIsNone(compact[2][2])
 
     def test_reload_conflict_closes_at_an_unknown_boundary(self):
         root = self.tmp()
@@ -271,6 +295,102 @@ class MatchObservationTests(TempDirTestCase):
         ])
         rows = observations.build(root)["reload_intervals"]
         self.assertTrue(rows[-1]["left_censored"])
+
+    def test_empty_fields_still_requires_the_observation_columns(self):
+        root = self.tmp()
+        write_export(root)
+        fields, out = root / "fields.parquet", root / "report.json"
+        empty = read_parquet(fields).slice(0, 0)
+        pq.write_table(empty, fields)
+        self.assertEqual(run_cli(observations.main, "--export", root, "--out", out)[0], 0)
+        pq.write_table(empty.drop(["packet_id"]), fields)
+        error = self.assert_export_refused(observations.main, root, out, prior=b"previous")
+        self.assertIn("packet_id", error)
+
+    def test_malformed_integer_clocks_and_guids_are_refused(self):
+        root = self.tmp()
+        for table, column, values in (
+            ("fields", "time_ms", (10.0, 20.5, -1, 2**32, None)),
+            ("fields", "packet_id", (1.0, 1.5, -1, 2**32, None)),
+            ("fields", "actor_net_guid", (701.0, -1, 2**32, None)),
+            ("fields", "object_net_guid", (100.0, -1, 2**32)),
+            ("net_guids", "net_guid", (100.0, -1, 2**32, None)),
+            ("net_guids", "outer_net_guid", (600.0, -1, 2**32)),
+            ("events", "time1", (55.0, 55.5, -1, 2**32, None)),
+        ):
+            write_export(root)
+            path = root / f"{table}.parquet"
+            if column == "net_guid":  # Avoid hitting the duplicate guard first.
+                pq.write_table(read_parquet(path).slice(0, 1), path)
+            for value in values:
+                with self.subTest(table=table, column=column, value=value):
+                    replace_column_value(path, column, value)
+                    error = self.assert_export_refused(
+                        observations.main, root, root / "report.json", prior=b"previous")
+                    self.assertIn(column, error)
+
+    def test_optional_integer_key_nulls_remain_valid(self):
+        root = self.tmp()
+        write_export(root)
+        replace_column_value(root / "fields.parquet", "object_net_guid", None)
+        replace_column_value(root / "net_guids.parquet", "outer_net_guid", None)
+        observations.build(root)
+
+    def test_nontext_labels_and_wrong_numeric_types_never_publish(self):
+        root = self.tmp()
+        for table, name, values in (
+            ("fields", "field_name", (1, b"Money")),
+            ("fields", "group_path", (1,)),
+            ("net_guids", "path", (1,)),
+            ("events", "group", (1,)),
+            ("fields", "value_i64", (1.5, 1.0, "1", True)),
+            ("fields", "value_f64", (1, True)),
+        ):
+            write_export(root)
+            path = root / f"{table}.parquet"
+            if name.startswith("value_"):
+                fields = read_parquet(path)
+                keep = [v is not None for v in fields[name].to_pylist()]
+                pq.write_table(fields.filter(pa.array(keep)), path)
+            for value in values:
+                with self.subTest(table=table, name=name, value=value):
+                    replace_column_value(path, name, value)
+                    error = self.assert_export_refused(
+                        observations.main, root, root / "report.json", prior=b"saved")
+                    self.assertIn(name, error)
+
+    def test_invalid_reference_values_and_misplaced_defuse_progress_are_refused(self):
+        root = self.tmp()
+        for group, name, value in (
+            ("AresInventory", "CurrentEquippable", -1),
+            ("AresInventory", "NewCurrentEquippable", 2**32),
+            ("EquippableStateMachineComponent", "CurrentState", -1),
+            ("OwnerExclusivePlayerInfo", "Owner", 2**32),
+            ("PurchasedItemComponent", "Purchaseable", -1),
+            ("PurchasedItemComponent", "PurchasingPlayerState", 2**32),
+            ("TimedBomb_C", "DefuseProgress", 1),
+        ):
+            with self.subTest(name=name):
+                write_export(root)
+                append_field_rows(root, [(100, 7, 600, 300, group, name, value, None)])
+                self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
+    def test_overlapping_numeric_projections_cannot_choose_a_value(self):
+        root = self.tmp()
+        for group, name in (("TimedBomb_C", "DefuseProgress"), ("MoneyManagementComponent", "Money")):
+            with self.subTest(name=name):
+                write_export(root)
+                append_field_rows(root, [(100, 7, 600, 300, group, name, 1, 1.0)])
+                self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
+
+    def test_noncanonical_slots_cannot_alias_an_observed_slot(self):
+        root = self.tmp()
+        for template in ("RoundInfos[{}].StartOfRoundMoney", "TeamEconomy[{}].LoadoutValue"):
+            for slot in ("03", "4294967296"):
+                with self.subTest(template=template, slot=slot):
+                    write_export(root)
+                    append_field_rows(root, [(70, 1, 601, 0, "group", template.format(slot), 20, None)])
+                    self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
 
     def test_a_repeated_net_guid_fails_loudly(self):
         root = self.tmp(); write_export(root)
@@ -493,6 +613,44 @@ class MatchObservationTests(TempDirTestCase):
 
         self.assertEqual(result["money_decreases_in_team_switch_window"], [])
         self.assertIn(199, [row["time_ms"] for row in result["money_decreases"]])
+
+    def _transactions(self, root, money, snapshots):
+        write_export(root)
+        m, p = "/Script/ShooterGame.MoneyManagementComponent", "/Script/ShooterGame.PurchasedItemComponent"
+        rows = [(t, i, 0, c, m, "Money", v, None) for t, i, c, v in money]
+        for i, (t, buyer, item) in enumerate(snapshots):
+            rows += [(t, i + 1, 910, 911, p, "PurchasingPlayerState", buyer, None),
+                     (t, i + 1, 910, 911, p, "Purchaseable", item, None)]
+        append_field_rows(root, rows)
+        return observations.build(root)
+
+    def test_transaction_snapshot_duplicate_times_and_tie_keep_insertion_order(self):
+        root = self.tmp()
+        result = self._transactions(root, [
+            (0, 1, 100, 1100), (0, 1, 300, 1200),
+            (10, 2, 100, 1000), (10, 2, 300, 1000),
+            (4900, 3, 100, 1600), (4900, 3, 300, 1600),
+            (5200, 4, 100, 1100), (5000, 4, 300, 1000),
+        ], [(15, 200, 200), (10, 200, 201), (5100, 200, 202)])
+        rows = [(r["time_ms"], r["nearby_money_decrease_count_2s"],
+                 r["nearest_money_decrease_ms"], r["nearest_money_decrease_amount"])
+                for r in result["transaction_snapshots"]
+                if r["purchasing_player_state_guid"] == 200]
+        self.assertEqual(rows, [(10, 2, 10, 100), (15, 2, 10, 100), (5100, 2, 5200, 500)])
+
+    def test_transaction_snapshot_window_boundaries_and_empty_buyer(self):
+        root = self.tmp()
+        result = self._transactions(root, [
+            (0, 1, 100, 1100), (0, 2, 100, 1000), (3999, 3, 100, 2000), (4000, 4, 100, 1000),
+            (0, 1, 300, 1200), (0, 2, 300, 1000), (3999, 3, 300, 2100), (4001, 4, 300, 1000),
+            (0, 1, 400, 1100), (0, 2, 400, 1000),
+        ], [(2000, 200, 200), (2000, 999, 201), (9000, 200, 202), (100, 400, 203)])
+        rows = {(r["purchasing_player_state_guid"], r["time_ms"]):
+                (r["nearby_money_decrease_count_2s"], r["nearest_money_decrease_ms"],
+                 r["nearest_money_decrease_amount"]) for r in result["transaction_snapshots"]}
+        self.assertEqual(rows[(200, 2000)], (3, 0, 100))
+        self.assertEqual([rows[(999, 2000)], rows[(200, 9000)], rows[(400, 100)]],
+                         [(0, None, None)] * 3)
 
     def test_a_non_finite_defuse_progress_is_an_unknown_boundary_and_counted(self):
         root = self.tmp()

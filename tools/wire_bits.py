@@ -1,7 +1,12 @@
 """Bit and Parquet row readers shared by the research extractors."""
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass, field
 from io import BytesIO
+import math
+import re
+import struct
 
 import numpy as np
 import pyarrow as pa
@@ -10,6 +15,9 @@ import pyarrow.parquet as pq
 
 MAX_ELEMENTS = 4096
 MAX_FIELDS = 128
+PROPERTY_SUFFIX = re.compile(r"_\d+_[0-9A-F]{32}$")
+_VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
+VALUE_COLUMNS = tuple(_VALUE_TYPES)
 
 
 def read_parquet(path, **options):
@@ -19,6 +27,15 @@ def read_parquet(path, **options):
     default pool decodes row groups in parallel, and holding several at once
     was 255-635 MB over a serial read on a 61 MB replay's export."""
     options.setdefault("use_threads", False)
+    # A single flat projection needs neither dataset discovery nor the
+    # dataset scanner's read-ahead. Unlike read_table, ParquetFile silently
+    # drops unknown names, so defer nontrivial projections to read_table.
+    columns = options.get("columns")
+    if options.keys() <= {"columns", "use_threads"} and (
+            columns is None or isinstance(columns, list) and len(set(columns)) == len(columns)):
+        with pq.ParquetFile(path, pre_buffer=False) as source:
+            if columns is None or set(columns).issubset(source.schema_arrow.names):
+                return source.read(**options)
     with pa.OSFile(str(path), "rb") as source:
         return pq.read_table(source, pre_buffer=False, **options)
 
@@ -29,6 +46,32 @@ class InputError(ValueError):
 
 class WireError(InputError):
     """A window that cannot be decoded exactly; the message is the reason."""
+
+
+def check_typed_column(row, column, reason, *, expected=None):
+    """Allow only the named optional projection, with its exact exported type.
+
+    Pass column=None for a raw-only field. Structured or floating-point
+    decoders can omit expected and apply their own comparison rules.
+    """
+    for name, kind in _VALUE_TYPES.items():
+        value = row[name]
+        if value is not None and (name != column or type(value) is not kind
+                                  or expected is not None and value != expected):
+            raise WireError(reason)
+
+
+def require_u32_keys(ordinal, row, source, *keys):
+    """Validate join keys on a selected row, after any sparse probe."""
+    for key in keys:
+        value = row[key]
+        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+            raise InputError(f"{source} row {ordinal} has invalid {key}")
+
+
+def require_field_clock(ordinal, row):
+    """A selected field must have both clocks before entering a history."""
+    require_u32_keys(ordinal, row, "fields", "time_ms", "packet_id")
 
 
 def packed_guid(value: int) -> bytes:
@@ -43,6 +86,102 @@ def packed_guid(value: int) -> bytes:
     return bytes(data)
 
 
+def raw_hex(raw):
+    """Keep absent bytes distinct from an empty buffer in JSON evidence."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        # Floats also have a hex() method, but it describes a numeric value.
+        raise InputError("expected a binary payload")
+    return raw.hex()
+
+
+def valid_window(raw, bit_count, width=None):
+    """An exact byte buffer for the declared bit count and optional fixed width."""
+    return (isinstance(raw, bytes) and type(bit_count) is int and bit_count >= 0
+            and (width is None or bit_count == width)
+            and len(raw) == (bit_count + 7) // 8)
+
+
+def vector_text(text):
+    """Parse the exporter's (x,y,z) representation, including nonfinite values."""
+    if not isinstance(text, str) or not text.startswith("(") or not text.endswith(")"):
+        return None
+    try:
+        x, y, z = map(float, text[1:-1].split(","))
+    except ValueError:
+        return None
+    return x, y, z
+
+
+def finite_vector_text(text):
+    """Return an exported vector only if all three coordinates are finite."""
+    point = vector_text(text)
+    return point if point is not None and all(map(math.isfinite, point)) else None
+
+
+def same_number(left, right):
+    """Compare decoded numbers exactly, including the sign of zero."""
+    return left == right and (left != 0 or math.copysign(1., left) == math.copysign(1., right))
+
+
+def vector_text_matches(text, xyz):
+    shown = vector_text(text)
+    return shown is not None and struct.pack("<3d", *shown) == struct.pack("<3d", *xyz)
+
+
+def check_effect_pairs(typed, pairs):
+    """Check ordered JSON effect tags and their GUID, float32 or VectorDouble values."""
+    if not isinstance(typed, list) or len(typed) != len(pairs):
+        raise ValueError("effect array length")
+    for item, (tag, value) in zip(typed, pairs):
+        if (not isinstance(item, dict) or item.keys() != {"tag", "value"}
+                or type(item["tag"]) is not int or item["tag"] != tag):
+            raise ValueError("effect tag")
+        shown = item["value"]
+        if isinstance(value, tuple):
+            matches = (isinstance(shown, dict) and shown.keys() == {"x", "y", "z"}
+                       and all(type(shown[k]) in (float, int) and same_number(shown[k], v)
+                               for k, v in zip("xyz", value)))
+        elif isinstance(value, float):
+            matches = (type(shown) in (float, int)
+                       and struct.pack("<f", shown) == struct.pack("<f", value))
+        else:
+            matches = type(shown) is int and shown == value
+        if not matches:
+            raise ValueError("effect value")
+
+
+def vector_double(text, raw, bit_count):
+    """Return a finite VectorDouble and its source, or a rejection reason.
+
+    The exporter prints round-trippable doubles. Compare the bytes so opposite
+    signs of zero cannot pass as identical. A missing source can be omitted,
+    but conflicting evidence cannot establish a coordinate.
+    """
+    typed = vector_text(text) if text is not None else None
+    decoded = struct.unpack("<3d", raw) if valid_window(raw, bit_count, 192) else None
+    if ((typed and not all(map(math.isfinite, typed)))
+            or (decoded and not all(map(math.isfinite, decoded)))):
+        return None, "nonfinite"
+    if text is not None and raw is not None:
+        if typed is None or decoded is None or struct.pack("<3d", *typed) != raw:
+            return None, "disagree"
+    if typed is not None:
+        return typed, "typed"
+    if decoded is not None:
+        return decoded, "raw"
+    return None, "missing"
+
+
+def require_vector_double(raw, bit_count, width_error, value_error):
+    """Require three finite doubles from a complete window, preserving the caller's reasons."""
+    point, source = vector_double(None, raw, bit_count)
+    if point is None:
+        raise WireError(value_error if source == "nonfinite" else width_error)
+    return point
+
+
 class Bits:
     """LSB-first reader over a window, bounded to [pos, end). The class
     attributes are the rejection reasons a tool records; subclasses rename them."""
@@ -52,10 +191,10 @@ class Bits:
     OVERRUN = "payload_overrun"
     PACKED_OVERFLOW = "packed_overflow"
     PACKED_UNTERMINATED = "packed_unterminated"
+    REQUIRE_MINIMAL = False
 
     def __init__(self, raw: bytes, bit_count: int):
-        if (not isinstance(raw, bytes) or type(bit_count) is not int or bit_count < 0
-                or len(raw) != (bit_count + 7) // 8):
+        if not valid_window(raw, bit_count):
             raise WireError("invalid_window")
         self.raw, self.pos, self.end = raw, 0, bit_count
 
@@ -63,24 +202,19 @@ class Bits:
         return self.end - self.pos
 
     def _next(self, width: int) -> int:
-        start, shift = divmod(self.pos, 8)
-        value = int.from_bytes(self.raw[start:(self.pos + width + 7) // 8], "little")
-        self.pos += width
+        if not width:
+            return 0
+        pos = self.pos
+        start, shift = pos >> 3, pos & 7
+        self.pos = pos + width
+        if width + shift <= 8:
+            value = self.raw[start]
+        else:
+            value = int.from_bytes(self.raw[start:(self.pos + 7) >> 3], "little")
         return (value >> shift) & ((1 << width) - 1)
 
-    def _next_byte(self) -> int:
-        """One byte after the caller checked its own bit limit."""
-        pos = self.pos
-        index = pos >> 3
-        shift = pos & 7
-        byte = self.raw[index]
-        if shift:
-            byte = ((byte | self.raw[index + 1] << 8) >> shift) & 0xff
-        self.pos = pos + 8
-        return byte
-
     def read(self, width: int) -> int:
-        if width < 0 or width > 64 or width > self.remaining():
+        if width < 0 or width > 64 or self.pos + width > self.end:
             raise WireError(self.TRUNCATED)
         return self._next(width)
 
@@ -123,17 +257,44 @@ class Bits:
         value = self.read(32)
         return value - (1 << 32) if value >= 1 << 31 else value
 
-    def packed(self) -> int:
-        """Unreal SerializeIntPacked: 7 value bits and a continue bit per byte."""
-        value = 0
-        for index in range(5):
-            if self.pos + 8 > self.end:
+    def packed(self, *, runaway_first=False) -> int:
+        """Unreal SerializeIntPacked, seven value bits and one continue bit.
+
+        Evidence validation calls a fifth continuing byte a runaway even
+        when its payload also overflows. Other readers report overflow first.
+        """
+        # Most handles and widths occupy a single byte. Any continuation
+        # starts at the same bit offset in the next byte.
+        raw, pos, end = self.raw, self.pos, self.end
+        if pos + 8 > end:
+            raise WireError(self.TRUNCATED)
+        index, shift = pos >> 3, pos & 7
+        byte = raw[index]
+        if shift:
+            byte = ((byte | raw[index + 1] << 8) >> shift) & 0xff
+        pos += 8
+        self.pos = pos
+        value = byte >> 1
+        if not byte & 1:
+            return value
+        for offset in (7, 14, 21, 28):
+            if pos + 8 > end:
                 raise WireError(self.TRUNCATED)
-            byte = self._next_byte()
-            if index == 4 and byte >> 1 > 15:
-                raise WireError(self.PACKED_OVERFLOW)
-            value |= (byte >> 1) << (7 * index)
+            index += 1
+            byte = raw[index]
+            if shift:
+                byte = ((byte | raw[index + 1] << 8) >> shift) & 0xff
+            pos += 8
+            self.pos = pos
+            if offset == 28:
+                if runaway_first and byte & 1:
+                    raise WireError(self.PACKED_UNTERMINATED)
+                if byte > 31:
+                    raise WireError(self.PACKED_OVERFLOW)
+            value |= (byte >> 1) << offset
             if not byte & 1:
+                if not byte and self.REQUIRE_MINIMAL:
+                    raise WireError("nonminimal_packed")
                 return value
         raise WireError(self.PACKED_UNTERMINATED)
 
@@ -142,23 +303,23 @@ class Bits:
         value + mask < value_max, so the width depends on the bits read."""
         if value_max < 2:
             raise WireError("serialize_int_max")
-        value, mask = 0, 1
-        while value + mask < value_max:
-            if self.read(1):
-                value |= mask
-            mask <<= 1
+        # Before the highest set bit of value_max, even an all-ones
+        # prefix plus the next mask is strictly below value_max.
+        width = int(value_max).bit_length() - 1
+        if self.pos + width > self.end:
+            self.pos = self.end  # preserve the bitwise reader's short-read position
+            raise WireError(self.TRUNCATED)
+        value = self._next(width)
+        mask = 1 << width
+        if value + mask < value_max and self.read(1):
+            value |= mask
         return value
 
 
 class ExactBits(Bits):
     """Require minimal IntPacked widths and let callers assert full consumption."""
 
-    def packed(self):
-        start = self.pos
-        value = super().packed()
-        if self.pos - start != max(1, (value.bit_length() + 6) // 7) * 8:
-            raise WireError("nonminimal_packed")
-        return value
+    REQUIRE_MINIMAL = True
 
     def finish(self):
         if self.remaining():
@@ -194,9 +355,12 @@ def parse_array(raw, bit_count, allowed=None, *, canonical=False):
     """A replicated array window as (capacity, elements, [(index, handle,
     width, payload)]). Every bit must be consumed. Canonical mode also
     requires minimal packed integers and zero high padding bits."""
-    if raw is None or type(bit_count) is not int or bit_count <= 0 or len(raw) != (bit_count + 7) // 8:
+    try:
+        bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
+    except WireError as exc:
+        raise InputError("invalid raw array window") from exc
+    if not bit_count:
         raise InputError("invalid raw array window")
-    bits = ExactBits(raw, bit_count) if canonical else ArrayBits(raw, bit_count)
     if canonical and bit_count % 8 and raw[-1] >> (bit_count % 8):
         raise WireError("array_padding")
     capacity = bits.packed()
@@ -254,23 +418,20 @@ def weapon_theme(raw, width):
     if length < 0:
         if payload[-2:] != b"\0\0":
             raise InputError("WeaponTheme lacks UTF-16 terminator")
-        return payload[:-2].decode("utf-16-le")
-    if payload[-1:] != b"\0":
-        raise InputError("WeaponTheme lacks byte terminator")
-    return payload[:-1].decode("utf-8")
-
-
-def _flat_array(column):
-    return column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+        encoding, payload = "utf-16-le", payload[:-2]
+    else:
+        if payload[-1:] != b"\0":
+            raise InputError("WeaponTheme lacks byte terminator")
+        encoding, payload = "utf-8", payload[:-1]
+    try:
+        return payload.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise InputError("WeaponTheme encoding") from exc
 
 
 def dictionary_column_to_pylist(column):
     """A column as a Python list, sharing a dictionary column's string objects."""
-    if not pa.types.is_dictionary(column.type):
-        return column.to_pylist()
-    arr = _flat_array(column)
-    values = arr.dictionary.to_pylist()
-    return [values[i] if i is not None else None for i in arr.indices.to_pylist()]
+    return column_values(column, intern={})
 
 
 def string_flags(column, predicate):
@@ -279,31 +440,22 @@ def string_flags(column, predicate):
     A dictionary-encoded column evaluates the predicate once per dictionary
     entry and maps rows through the indices, avoiding a full string decode;
     null rows pass None to the predicate."""
-    if not pa.types.is_dictionary(column.type):
-        return pa.array([bool(predicate(v)) for v in column.to_pylist()],
-                        type=pa.bool_())
-    arr = _flat_array(column)
-    values = arr.dictionary.to_pylist()
-    if not values:
-        return pa.array([bool(predicate(None))] * len(arr), type=pa.bool_())
-    flags = pa.array([bool(predicate(v)) for v in values], type=pa.bool_())
-    taken = pc.take(flags, arr.indices)
-    return pc.fill_null(taken, bool(predicate(None)))
+    return string_codes(column, lambda value: bool(predicate(value)), pa.bool_())
 
 
 def string_codes(column, encode, code_type=pa.int32()):
     """An integer code per row: `encode(value)` on a dictionary once per entry
     and mapped through its indices; null rows use `encode(None)`."""
-    null_code = encode(None)
     if not pa.types.is_dictionary(column.type):
         return pa.array([encode(v) for v in column.to_pylist()], type=code_type)
-    arr = _flat_array(column)
-    values = arr.dictionary.to_pylist()
-    if not values:
-        return pa.array([null_code] * len(arr), type=code_type)
-    codes = pa.array([encode(v) for v in values], type=code_type)
-    taken = pc.take(codes, arr.indices)
-    return pc.fill_null(taken, null_code)
+    if isinstance(column, pa.ChunkedArray):
+        # Local dictionaries may contain nulls or have more distinct values
+        # between them than fit the index type. Combine only the mapped codes.
+        chunks = [string_codes(chunk, encode, code_type) for chunk in column.chunks]
+        return pa.concat_arrays(chunks) if chunks else pa.array([], type=code_type)
+    codes = pa.array([encode(v) for v in column.dictionary.to_pylist()], type=code_type)
+    mapped = codes.take(column.indices)
+    return pc.fill_null(mapped, encode(None)) if column.indices.null_count else mapped
 
 
 def read_net_guids(export, *columns):
@@ -311,7 +463,18 @@ def read_net_guids(export, *columns):
     physical row and nothing deduplicated: the callers differ on what a repeated
     GUID means."""
     table = read_parquet(export / "net_guids.parquet", columns=["net_guid", *columns])
-    return column_values(table.column("net_guid")), [column_values(table.column(c)) for c in columns]
+    keys = uint32_column(table.column("net_guid"), "net_guid", "net_guids")
+    if keys.null_count:
+        raise InputError("net_guids.parquet has a null net_guid")
+    values = []
+    for name in columns:
+        column = table.column(name)
+        if name == "outer_net_guid":
+            column = uint32_column(column, name, "net_guids")
+        elif name == "path":
+            require_text_columns(table.schema, name)
+        values.append(column_values(column))
+    return column_values(keys), values
 
 
 def load_net_guids(export, *columns):
@@ -324,9 +487,72 @@ def load_net_guids(export, *columns):
     return out
 
 
+def character_deaths(export):
+    """Yield physical ordinal, clock and victim for each characterDeath event.
+
+    Callers account for missing evidence separately. A populated key must
+    have the exported integer type and range before any match or subtraction.
+    """
+    columns = ["group", "time1", "word1"]
+    table = read_parquet(export / "events.parquet", columns=columns)
+    for ordinal, row in enumerate(column_records(table.select(columns))):
+        if row["group"] == "characterDeath":
+            for key in ("time1", "word1"):
+                if row[key] is not None:
+                    require_u32_keys(ordinal, row, "events", key)
+            yield ordinal, row["time1"], row["word1"]
+
+
+def present(column):
+    """Validity of a batch column, including nulls in dictionary values."""
+    if pa.types.is_dictionary(column.type):
+        if isinstance(column, pa.ChunkedArray):
+            return pa.chunked_array([present(c) for c in column.chunks], type=pa.bool_())
+        if column.dictionary.null_count:
+            return pc.fill_null(pc.is_valid(column.dictionary).take(column.indices), False)
+    return pc.is_valid(column)
+
+
+def value_masks(batch, *, with_overlap=False):
+    """Rows with any populated typed value and, optionally, more than one.
+
+    Accumulate Boolean bitmaps so no integer count array is needed per row.
+    A typed false, zero or empty string is evidence just like any other value.
+    """
+    populated = present(batch.column(VALUE_COLUMNS[0]))
+    overlap = None
+    for name in VALUE_COLUMNS[1:]:
+        valid = present(batch.column(name))
+        if with_overlap:
+            both = pc.and_(populated, valid)
+            overlap = both if overlap is None else pc.or_(overlap, both)
+        populated = pc.or_(populated, valid)
+    return populated, overlap
+
+
+def require_text_columns(schema, *names):
+    """Reject non-text labels before casting them to strings for a mask or join."""
+    for name in names:
+        kind = schema.field(name).type
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        if not (pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_null(kind)):
+            raise InputError(f"expected a string column for {name}")
+
+
 def text(batch, name):
     """A batch column as strings, for Arrow-side masks."""
     return pc.cast(batch.column(name), pa.string())
+
+
+def property_names(column):
+    """Strip the GUID suffix once per distinct name, including in plain exports."""
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array([property_names(chunk) for chunk in column.chunks], type=pa.string())
+    if not pa.types.is_dictionary(column.type) or not pa.types.is_string(column.type.value_type):
+        column = pc.dictionary_encode(pc.cast(column, pa.string()))
+    names = pc.replace_substring_regex(column.dictionary, PROPERTY_SUFFIX.pattern, "")
+    return names.take(column.indices)
 
 
 def _string_dictionary(column):
@@ -335,8 +561,8 @@ def _string_dictionary(column):
                  or pa.types.is_large_string(column.type.value_type)))
 
 
-def text_mask(batch, name, predicate):
-    """Evaluate a string predicate once per dictionary entry, then gather.
+def text_mask(batch, name, predicate, *args):
+    """Evaluate predicate(strings, *args) once per dictionary entry, then gather.
 
     A null index never visits the dictionary. Apply the same predicate to
     null explicitly, since equality, membership and Kleene combinations can
@@ -344,14 +570,27 @@ def text_mask(batch, name, predicate):
     """
     column = batch.column(name)
     if not _string_dictionary(column):
-        return predicate(text(batch, name))
-    matches = predicate(pc.cast(column.dictionary, pa.string()))
+        return predicate(text(batch, name), *args)
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array([_dictionary_mask(chunk, predicate, args) for chunk in column.chunks],
+                                type=pa.bool_())
+    return _dictionary_mask(column, predicate, args)
+
+
+def _dictionary_mask(column, predicate, args):
+    matches = predicate(pc.cast(column.dictionary, pa.string()), *args)
     mask = matches.take(column.indices)
     if column.indices.null_count:
-        missing = predicate(pa.nulls(1, type=pa.string()))[0]
+        missing = predicate(pa.nulls(1, type=pa.string()), *args)[0]
         if missing.is_valid:
             mask = pc.if_else(column.indices.is_null(), missing, mask)
     return mask
+
+
+def _selected_dictionary(column):
+    """Limit sparse selections to the dictionary entries they reference."""
+    used = column.indices.dictionary_encode()
+    return used.indices, column.dictionary.take(used.dictionary)
 
 
 def column_values(column, intern=None):
@@ -372,24 +611,30 @@ def column_values(column, intern=None):
         return result
     if _string_dictionary(column):
         indices, values = column.indices, column.dictionary
-        # A few hits can point into a large dictionary from the whole row
-        # group. Only materialize the selected strings, sharing repetitions.
         if len(indices) < len(values):
-            used = indices.dictionary_encode()
-            values, indices = values.take(used.dictionary), used.indices
-        words = values.to_pylist()
+            indices, values = _selected_dictionary(column)
+        try:
+            words = values.to_pylist()
+        except UnicodeDecodeError:
+            # An unused word can be invalid even when every row decodes.
+            indices, values = _selected_dictionary(column)
+            words = values.to_pylist()
         if intern is not None:
             words = [intern.setdefault(word, word) for word in words]
+        # Keep dictionary decoding and interning even if no index is valid.
+        if indices.null_count == len(indices):
+            return [None] * len(indices)
         # The signed index leaves -1 free even for a full int8 dictionary.
         lookup = np.asarray(words + [None], dtype=object)
-        ids = pc.fill_null(pc.cast(indices, pa.int64()), -1).to_numpy()
-        return lookup[ids].tolist()
+        if indices.null_count:
+            indices = pc.fill_null(pc.cast(indices, pa.int64()), -1)
+        return lookup[indices.to_numpy()].tolist()
+    if column.null_count == len(column):
+        return [None] * len(column)
     if (pa.types.is_integer(column.type) or pa.types.is_boolean(column.type)
             or column.type in (pa.float32(), pa.float64())):
         if not column.null_count:
             return column.to_numpy(zero_copy_only=False).tolist()
-        if column.null_count == len(column):
-            return [None] * len(column)
         # Fill before conversion to preserve 64-bit integers exactly, then
         # restore the validity mask in the Python object array.
         fill = False if pa.types.is_boolean(column.type) else 0
@@ -403,17 +648,185 @@ def column_values(column, intern=None):
     return column.to_pylist()
 
 
-def read_selected(path, columns, mask):
+def column_rows(table):
+    """Tuples in projection order, sharing repeated dictionary strings."""
+    return zip(*(column_values(column) for column in table.columns), strict=True)
+
+
+def column_records(table, names=None):
+    """Like table.to_pylist(), yielding one record at a time after projection."""
+    if names is None:
+        names = table.column_names
+    for row in column_rows(table):
+        yield dict(zip(names, row, strict=True))
+
+
+def uint32_column(column, name, source):
+    """Accept alternate integer widths only when every value fits the export type."""
+    if column.type == pa.uint32():
+        return column
+    if pa.types.is_dictionary(column.type):
+        column = pc.dictionary_decode(column)
+    if pa.types.is_integer(column.type) or pa.types.is_null(column.type):
+        try:
+            return pc.cast(column, pa.uint32())
+        except pa.ArrowInvalid:
+            pass
+    raise ValueError(f"{source}.parquet column {name!r} must contain uint32 values")
+
+
+def movement_key(batch, name):
+    """Check a movement coordinate before arithmetic or key comparisons."""
+    column = uint32_column(batch[name], name, "movement")
+    if column.null_count:
+        raise InputError(f"missing movement coordinates in {name!r}")
+    return column
+
+
+def require_checkpoint_keys(table, *columns):
+    for column in columns:
+        if table[column].null_count:
+            raise InputError(f"null {column} in a checkpoint table")
+
+
+def _checkpoint_coordinate(table, name):
+    """A checkpoint join coordinate is a u32 even in a wider Parquet column."""
+    values = table[name]
+    if values.type == pa.uint32():
+        return values
+    if len(values) and not pa.types.is_integer(values.type):
+        raise InputError(f"expected integer {name} in a checkpoint table")
+    try:
+        return pc.cast(values, pa.uint32())
+    except pa.ArrowInvalid as exc:
+        raise InputError(f"out of range {name} in a checkpoint table") from exc
+
+
+@dataclass
+class CheckpointGroup:
+    scope: int
+    path: str
+    path_index: int | None
+    slots: int | None
+    fields: list = field(default_factory=list)
+
+
+def pack_u32_keys(scope, ordinal):
+    """Pair two u32 Arrow columns in one u64 key. A null part gives a null key."""
+    return pc.add(pc.multiply(scope, pa.scalar(1 << 32, pa.uint64())), ordinal)
+
+
+def _checkpoint_join_keys(table, keys):
+    """Pack the two checked u32s, keeping the path index as an independent witness."""
+    scope = _checkpoint_coordinate(table, keys[0])
+    ordinal = _checkpoint_coordinate(table, keys[1])
+    if len(keys) == 3:
+        _checkpoint_coordinate(table, keys[2])
+    return pack_u32_keys(scope, ordinal)
+
+
+def _selected_checkpoint_groups(groups, keys, select, slots):
+    require_checkpoint_keys(groups, *keys, "group_path")
+    packed = _checkpoint_join_keys(groups, keys)
+    # A duplicate in another path can still invalidate a selected group.
+    counts = pc.value_counts(packed)
+    repeated = counts.field("values").filter(pc.greater(counts.field("counts"), 1))
+    conflicts = {value >> 32 for value in repeated.to_pylist()}
+    mask = string_codes(groups["group_path"], select, pa.bool_())
+    selected = {}
+    for key, row in zip(column_values(packed.filter(mask)), column_rows(groups.filter(mask)), strict=True):
+        selected[key] = CheckpointGroup(row[0], row[len(keys)], row[2] if len(keys) == 3 else None,
+                                        row[-1] if slots else None)
+    return selected, conflicts
+
+
+def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_key=None):
+    """Return selected groups and the checkpoint indices with conflicting joins.
+
+    Match by ordinal, cross-checking the path index. Some readers accept a
+    reduced pair of tables with one coordinate omitted on *both* sides. A
+    one-sided omission or a null key can never establish a declaration.
+    Each reader decides how to handle conflicting scopes and repeated handles.
+    """
+    with (pq.ParquetFile(export / "checkpoint_export_groups.parquet", pre_buffer=False) as g,
+          pq.ParquetFile(export / "checkpoint_export_fields.parquet", pre_buffer=False) as f):
+        group_keys, field_keys = ["checkpoint_index"], ["checkpoint_index"]
+        for left, right in (("ordinal", "group_ordinal"), ("path_name_index", "path_name_index")):
+            if left in g.schema_arrow.names and right in f.schema_arrow.names:
+                group_keys.append(left)
+                field_keys.append(right)
+            elif left != optional_key or left in g.schema_arrow.names or right in f.schema_arrow.names:
+                raise InputError(f"missing checkpoint declaration key {left} or {right}")
+        group_columns = [*group_keys, "group_path"]
+        field_columns = [*field_keys, "handle", "rendered_name"]
+        if checksum:
+            field_columns.append("compatible_checksum")
+        if slots:
+            group_columns.append("declared_slots")
+        for source, names in ((g, group_columns), (f, field_columns)):
+            if missing := set(names).difference(source.schema_arrow.names):
+                raise InputError(f"missing checkpoint declaration columns: {sorted(missing)}")
+        selected, conflicts = _selected_checkpoint_groups(
+            g.read(columns=group_columns, use_threads=False), group_keys, select, slots
+        )
+        wanted = pa.array(list(selected), pa.uint64())
+        by_index = list(selected.values())
+        for batch in f.iter_batches(columns=field_columns, use_threads=False):
+            require_checkpoint_keys(batch, *field_columns)
+            keys = _checkpoint_join_keys(batch, field_keys)
+            if not selected:
+                continue
+            indices = pc.index_in(keys, value_set=wanted)
+            if indices.null_count == len(indices):
+                continue
+            mask = indices.is_valid()
+            members = batch.select(field_columns[2:]).filter(mask)
+            for index, row in zip(column_values(indices.filter(mask)), column_rows(members), strict=True):
+                group = by_index[index]
+                if len(field_keys) == 3:
+                    if group.path_index != row[0]:
+                        conflicts.add(group.scope)
+                        continue
+                    row = row[1:]
+                group.fields.append(row)
+    return selected.values(), conflicts
+
+
+def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_columns=()):
     """{column: values} of the rows of a Parquet file where `mask(batch)`
     holds, in physical order; the filter runs in Arrow, batch by batch, so only
-    selected rows are ever Python objects."""
+    selected rows are ever Python objects. Check label types before filtering
+    and integer keys on selected rows. Only nullable_u32 allows a missing key."""
     out = {name: [] for name in columns}
+    columns = list(out)  # A repeated projection still has one list per name.
     with pq.ParquetFile(path, pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=65536, columns=columns, use_threads=False):
-            hits = batch.filter(pc.fill_null(mask(batch), False))
+        require_projection(source, columns)
+        if text_columns:
+            require_text_columns(source.schema_arrow, *text_columns)
+        for _, batch, selected in selected_batches(source, columns, mask):
+            hits = batch.filter(selected)
+            if not hits.num_rows:
+                continue
             for name in columns:
-                out[name] += column_values(hits.column(name))
+                column = hits.column(name)
+                if name in u32_keys or name in nullable_u32:
+                    column = uint32_column(column, name, path.stem)
+                    if name in u32_keys and column.null_count:
+                        raise InputError(f"{path.name} has a null {name}")
+                out[name].extend(column_values(column))
     return out
+
+
+def selected_guid_names(export, guids, *, actors=False):
+    """Selected registry paths or actor classes, preserving repeats and null names."""
+    if actors:
+        path, key, name = export / "actors.parquet", "actor_net_guid", "class_path"
+    else:
+        path, key, name = export / "net_guids.parquet", "net_guid", "path"
+    wanted = pa.array(sorted(guids), pa.uint32())
+    table = read_selected(path, [key, name], lambda b: pc.is_in(b[key], value_set=wanted),
+                          u32_keys=(key,))
+    return zip(table[key], table[name], strict=True)
 
 
 def _row_group_outside(group, index, low, high):
@@ -438,15 +851,213 @@ def rows_at(batch, positions, ordinal, *, tuple_columns=None):
     names = hits.schema.names
     if tuple_columns is not None and names != tuple_columns:
         hits = hits.select(tuple_columns)
-    rows = zip(*(column_values(column) for column in hits.columns), strict=True)
-    for at, row in zip(positions.to_numpy().tolist(), rows, strict=True):
-        if tuple_columns is None:
+    yield from _numbered_rows(hits, positions, ordinal, names if tuple_columns is None else None)
+
+
+def _numbered_rows(hits, positions, ordinal, names=None):
+    for at, row in zip(positions.to_numpy().tolist(), column_rows(hits), strict=True):
+        if names is not None:
             row = dict(zip(names, row, strict=True))
         yield ordinal + at, row
 
 
+class _PendingSelection:
+    """Defer errors in columns used only by a later filter until that stream is read."""
+    def __init__(self, mask):
+        self._mask = mask
+        self._error = None
+        self._rows = deque()
+
+    def _select(self, batch):
+        if self._error is None:
+            try:
+                return self._mask(batch)
+            except (KeyError, pa.ArrowException) as exc:
+                self._error = exc.with_traceback(None)
+        return pa.repeat(False, batch.num_rows)
+
+
+class PendingRows(_PendingSelection):
+    """A sparse filter to collect during a wider scan, then drain once.
+
+    A missing mask selects no rows. Rows matching multiple filters share
+    a dict and must be treated as read-only.
+    """
+    def __iter__(self):
+        while self._rows:
+            yield self._rows.popleft()
+        if self._error is not None:
+            raise self._error
+
+
+def _compact_batch(batch):
+    """Avoid retaining whole row-group dictionaries for a handful of hits."""
+    columns = batch.columns
+    changed = False
+    for i, column in enumerate(columns):
+        if _string_dictionary(column) and len(column) < len(column.dictionary):
+            indices, values = _selected_dictionary(column)
+            columns[i] = pa.DictionaryArray.from_arrays(indices, values, ordered=column.type.ordered)
+            changed = True
+    return pa.RecordBatch.from_arrays(columns, names=batch.schema.names) if changed else batch
+
+
+def _with_presence(batch, columns, presence, *, allow_missing=False):
+    """Project selected columns plus a bit for any populated optional input."""
+    label, optional = presence
+    flags = None
+    names = batch.schema.names
+    for name in optional:
+        if name in names:
+            valid = present(batch.column(name))
+            flags = valid if flags is None else pc.or_(flags, valid)
+    if flags is None:
+        flags = pa.repeat(False, batch.num_rows)
+    if allow_missing:
+        columns = [name for name in columns if name in names]
+    return pa.RecordBatch.from_arrays(
+        [*batch.select(columns).columns, flags], names=[*columns, label])
+
+
+class PendingTuples(_PendingSelection):
+    """Retain a dense secondary selection in Arrow until the primary scan ends.
+
+    The reader adds these columns to its projection. If the projected buffers
+    exceed the budget, discard them and let the caller repeat the scan.
+    """
+    def __init__(self, mask, columns, *, limit_bytes, presence=None):
+        super().__init__(mask)
+        self.columns = tuple(columns)
+        self.presence = presence
+        self.read_columns = self.columns if presence is None else (*self.columns, *presence[1])
+        if not self.columns:
+            raise ValueError("columns required")
+        self._remaining = limit_bytes
+        self.overflow = False
+
+    def _append(self, batch, ordinal, mask):
+        positions = pc.indices_nonzero(mask)
+        if not len(positions):
+            return
+        try:
+            # Select before take so unrelated values never enter the buffer.
+            positions = pc.cast(positions, pa.uint32())
+            selected = (batch.select(self.columns) if self.presence is None else
+                        _with_presence(batch, self.columns, self.presence))
+            hits = _compact_batch(selected.take(positions))
+        except (KeyError, pa.ArrowException) as exc:
+            self._error = exc.with_traceback(None)
+            return
+        self._remaining -= hits.get_total_buffer_size() + positions.nbytes
+        if self._remaining < 0:
+            self._rows.clear()
+            self.overflow = True
+        else:
+            self._rows.append(_numbered_rows(hits, positions, ordinal))
+
+    def dict_rows(self, path):
+        """Drain the selected columns as dicts, with a fresh scan as fallback.
+
+        A secondary projection can fail on an optional column. Repeating
+        the original scan lets its consumer decide which keys are required.
+        """
+        if self.overflow or self._error is not None:
+            self._rows.clear()
+            yield from iter_selected(path, list(self.columns), self._mask, presence=self.presence)
+        else:
+            names = self.columns if self.presence is None else (*self.columns, self.presence[0])
+            for ordinal, values in self:
+                yield ordinal, dict(zip(names, values, strict=True))
+
+    def __iter__(self):
+        if self.overflow:
+            raise RuntimeError("pending tuples exceeded the buffer limit, repeat the scan")
+        while self._rows:
+            # A consumer may stop and resume partway through a batch.
+            row = next(self._rows[0], None)
+            if row is None:
+                self._rows.popleft()
+            else:
+                yield row
+        if self._error is not None:
+            raise self._error
+
+
+def _collect_rows(batch, ordinal, primary, collect, primary_columns):
+    def checked(mask):
+        if (not isinstance(mask, (pa.Array, pa.ChunkedArray)) or mask.type != pa.bool_()
+                or len(mask) != batch.num_rows):
+            raise ValueError("expected one boolean per input row")
+        return mask
+
+    masks, sparse = [checked(primary)], []
+    for pending in collect:
+        if isinstance(pending, PendingTuples):
+            if not pending.overflow:
+                pending._append(batch, ordinal, checked(pending._select(batch)))
+        else:
+            sparse.append(pending)
+            masks.append(checked(pending._select(batch)))
+    if primary_columns is not None:
+        # A legacy export may omit optional columns from either projection.
+        batch = batch.select([i for i, name in enumerate(batch.schema.names) if name in primary_columns])
+    if not sparse:
+        yield from rows_at(batch, pc.indices_nonzero(primary), ordinal)
+        return
+    union = primary
+    for mask in masks[1:]:
+        union = pc.or_kleene(union, mask)
+    positions = pc.indices_nonzero(union)
+    if not len(positions):
+        return
+    # Null misses just this filter, even when another filter selects the row.
+    hits = (pc.take(m, positions) for m in masks)
+    flags = [column_values(pc.fill_null(m, False) if m.null_count else m) for m in hits]
+    for item, selected in zip(rows_at(batch, positions, ordinal), zip(*flags, strict=True), strict=True):
+        for n, pending in enumerate(sparse, 1):
+            if selected[n]:
+                pending._rows.append(item)
+        if selected[0]:
+            yield item
+
+
+def iter_text_matches(path, columns, **labels):
+    """Probe sparse row groups by label before reading the payload columns.
+
+    Each label is one string or an iterable of accepted strings. Yield the
+    physical ordinal and a row containing both payload and label columns.
+    Require the complete projection even when the file has no matching rows.
+    """
+    if not labels:
+        raise ValueError("expected at least one text filter")
+    predicates = [(name, pc.equal, value) if isinstance(value, str)
+                  else (name, pc.is_in, pa.array(list(value), type=pa.string()))
+                  for name, value in labels.items()]
+
+    def selected(batch):
+        matches = text_mask(batch, *predicates[0])
+        for predicate in predicates[1:]:
+            matches = pc.and_(matches, text_mask(batch, *predicate))
+        return matches
+
+    projection = list(dict.fromkeys([*columns, *labels]))
+    return iter_selected(path, projection, selected, probe_columns=list(labels), require_columns=True)
+
+
+def require_projection(source, columns):
+    """Check required columns even if a Parquet reader yields no batches."""
+    schema = source.schema_arrow
+    required = set(columns)
+    missing = required.difference(schema.names)
+    if missing:
+        raise KeyError(f"missing Parquet columns: {', '.join(sorted(missing))}")
+    ambiguous = [name for name in required if schema.get_field_index(name) < 0]
+    if ambiguous:
+        raise KeyError(f"ambiguous Parquet columns: {', '.join(sorted(ambiguous))}")
+
+
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
-                  as_tuple=False):
+                  as_tuple=False, require_columns=False, collect=(), presence=None):
     """(physical row ordinal, row) for each row of a Parquet file where
     `mask(batch)` holds; the filter runs in Arrow, before any row dict.
 
@@ -455,45 +1066,93 @@ def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch
     caller's `mask` must already reject rows outside the window: the skip only
     saves reading them, and ordinals still count the skipped rows.
 
-    `probe_columns` first reads only those columns per row group and skips a
+    `probe_columns` first reads only those required columns per row group and skips a
     group whose `mask` matches no row there; `mask` must only read those
     columns in that pass. It halves work for a selective predicate on a large
     table with one column dictionary. Smaller `batch_size` limits the live
     projected columns for wide rows. `as_tuple` yields each row as a tuple in
     the requested column order. A missing column on a selected batch is an
-    error in this mode because it would shift every following value."""
-    ordinal = 0
+    error in this mode because it would shift every following value.
+    Set `require_columns` to check the projection even for an empty result.
+    Other readers may deliberately request optional fields for old exports.
+
+    For presence=(label, names), append one Boolean indicating whether any
+    of those optional columns has a non-null value. The mask sees the input
+    columns and the result retains only this flag alongside the projection.
+    For a full scan, pass PendingRows or PendingTuples filters in collect.
+    PendingTuples columns widen the scan without adding keys to primary
+    row dicts. Drain the pending selections after consuming this iterator.
+    """
+    if collect:
+        collect = tuple(pending for pending in collect if pending._mask is not None)
+    if presence is not None and (columns is None or collect):
+        raise ValueError("presence requires explicit columns and no primary collection")
+    if collect and (window is not None or probe_columns is not None or as_tuple):
+        raise ValueError("collect requires a full scan yielding dicts")
     with pq.ParquetFile(path, pre_buffer=False) as source:
+        if require_columns and columns is not None:
+            require_projection(source, columns)
+        primary_columns = None
+        if collect and columns is not None:
+            extra = dict.fromkeys(name for pending in collect if isinstance(pending, PendingTuples)
+                                  for name in pending.read_columns if name not in columns)
+            if extra:
+                primary_columns = set(columns)
+                columns = [*columns, *extra]
         order = None
         if as_tuple:
             order = list(columns) if columns is not None else source.schema_arrow.names
-        if window is None and probe_columns is None:
-            plan = [None]  # one stream over every row group
-        else:
-            index = (source.schema_arrow.names.index(window[0])
-                     if window is not None else None)
-            plan = range(source.num_row_groups)
-        for group in plan:
-            options = {}
-            if group is not None:
-                meta = source.metadata.row_group(group)
-                if index is not None and _row_group_outside(meta, index, window[1], window[2]):
+        read_columns = columns
+        if presence is not None:
+            read_columns = [*columns, *presence[1]]
+            if as_tuple:
+                order.append(presence[0])
+        for ordinal, batch, selected in selected_batches(
+                source, read_columns, mask, window, probe_columns, batch_size=batch_size):
+            if collect:
+                yield from _collect_rows(batch, ordinal, selected, collect, primary_columns)
+            else:
+                # indices_nonzero ignores nulls, like filter's default drop.
+                positions = pc.indices_nonzero(selected)
+                if presence is not None and len(positions):
+                    batch = _with_presence(batch, columns, presence, allow_missing=not as_tuple)
+                yield from rows_at(batch, positions, ordinal, tuple_columns=order)
+                del positions
+            # Both sides of the generator must release a row group before reading the next.
+            del batch, selected
+
+
+def selected_batches(source, columns, mask, window=None, probe_columns=None, *, batch_size=65536):
+    """Yield physical base ordinal, projected batch and mask from an open ParquetFile.
+
+    As in iter_selected, time windows and probes can skip whole row groups.
+    The caller owns the reader and applies the final selection.
+    """
+    ordinal = 0
+    if window is None and probe_columns is None:
+        plan = [None]  # one stream over every row group
+    else:
+        index = (source.schema_arrow.names.index(window[0])
+                 if window is not None else None)
+        if probe_columns is not None:
+            require_projection(source, probe_columns)
+        plan = range(source.num_row_groups)
+    for group in plan:
+        options = {}
+        if group is not None:
+            meta = source.metadata.row_group(group)
+            if index is not None and _row_group_outside(meta, index, window[1], window[2]):
+                ordinal += meta.num_rows
+                continue
+            if probe_columns is not None:
+                if not any(pc.any(mask(probe)).as_py() for probe in source.iter_batches(
+                        batch_size=65536, columns=probe_columns, use_threads=False,
+                        row_groups=[group])):
                     ordinal += meta.num_rows
                     continue
-                if probe_columns is not None:
-                    hit = False
-                    for probe in source.iter_batches(
-                            batch_size=65536, columns=probe_columns, use_threads=False,
-                            row_groups=[group]):
-                        if pc.any(pc.fill_null(mask(probe), False)).as_py():
-                            hit = True
-                            break
-                    if not hit:
-                        ordinal += meta.num_rows
-                        continue
-                options["row_groups"] = [group]
-            for batch in source.iter_batches(batch_size=batch_size, columns=columns,
-                                             use_threads=False, **options):
-                positions = pc.indices_nonzero(pc.fill_null(mask(batch), False))
-                yield from rows_at(batch, positions, ordinal, tuple_columns=order)
-                ordinal += batch.num_rows
+            options["row_groups"] = [group]
+        for batch in source.iter_batches(batch_size=batch_size, columns=columns,
+                                         use_threads=False, **options):
+            yield ordinal, batch, mask(batch)
+            ordinal += batch.num_rows
+            del batch

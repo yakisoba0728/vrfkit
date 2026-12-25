@@ -1,6 +1,7 @@
 import copy
 import json
 import struct
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -73,12 +74,29 @@ def fixture(route="MulticastNotifyHeal", sections=None, *, build=None, shifted=F
 def parse_fixture(data, paths=None, segments=1):
     route, rows, manifest = data
     r = rows[0][1]
-    key = tuple(r[k] for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path", "handle"))
+    key = (r[:len(tool.COORDINATE_COLUMNS)] if isinstance(r, tuple)
+           else tuple(r[k] for k in tool.COORDINATE_COLUMNS))
     return tool.parse_group(route, key, rows, {1: "HealthDamageSection"} if paths is None else paths,
                             segments, tool.declarations(manifest))
 
 
+def as_tuples(rows):
+    return [(ordinal, tuple(row[name] for name in tool.FIELDS)) for ordinal, row in rows]
+
+
+def write_actors(export):
+    pq.write_table(pa.table({
+        "actor_net_guid": [4], "channel_index": [3], "packet_id": [0],
+        "time_ms": [1], "event": ["open"], "class_path": ["Declared"],
+    }), export / "actors.parquet")
+
+
 class SectionObservationTests(support.TempDirTestCase):
+    def respawn_fixture(self):
+        route, rows, manifest = fixture()
+        manifest["net_field_export_groups"][1]["fields"].append({"handle": 10, "name": "RespawnNumber", "compatible_checksum": 44})
+        return route, rows, manifest, row(route + ".RespawnNumber", b"\x01", 1, compatible_checksum=44)
+
     def export(self, rows, manifest, checkpoint=()):
         export = self.tmp()
         (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -102,10 +120,7 @@ class SectionObservationTests(support.TempDirTestCase):
         checkpoints = [(i, {**item, "checkpoint_index": 2, "checkpoint_id": "snapshot"})
                        for i, item in items]
         export = self.export(rows, manifest, checkpoints)
-        pq.write_table(pa.table({
-            "actor_net_guid": [4], "channel_index": [3], "packet_id": [0],
-            "time_ms": [1], "event": ["open"], "class_path": ["Declared"],
-        }), export / "actors.parquet")
+        write_actors(export)
         for module in (tool, section_timeline):
             with self.subTest(module=module.__name__):
                 output = export / "document.json"
@@ -121,6 +136,39 @@ class SectionObservationTests(support.TempDirTestCase):
                 self.assertEqual((code, error), (0, ""))
                 self.assertEqual(output.read_bytes(),
                                  (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode())
+
+    def test_default_export_without_checkpoint_table_matches_empty_table(self):
+        _, rows, manifest = fixture()
+        manifest["quality"] = {"checkpoints_enabled": False, "checkpoints": None}
+        export = self.export(rows, manifest)
+        write_actors(export)
+        expected = {module: module.extract(export) for module in (tool, section_timeline)}
+        with support.denied_stat(export / "checkpoint_fields.parquet"), self.assertRaises(PermissionError):
+            tool.extract(export, hash_inputs=False)
+        (export / "checkpoint_fields.parquet").unlink()
+        for module, baseline in expected.items():
+            with self.subTest(module=module.__name__):
+                for key in ("input_sha256_before", "input_sha256_after"):
+                    del baseline["provenance"][key]["checkpoint_fields.parquet"]
+                document = module.extract(export)
+                self.assertEqual(document, baseline)
+                if module is tool:
+                    self.assertEqual(document["checkpoint_observations"], [])
+                    self.assertEqual(document["counts"]["checkpoint_selected_rows"], 0)
+                else:
+                    counts = document["provenance"]["raw_observation_counts"]
+                    self.assertEqual(counts["checkpoint_selected_rows"], 0)
+
+    def test_explicit_checkpoints_enabled_without_checkpoint_table_still_fails(self):
+        _, rows, manifest = fixture()
+        manifest["quality"] = {"checkpoints_enabled": True, "checkpoints": None}
+        export = self.export(rows, manifest)
+        write_actors(export)
+        (export / "checkpoint_fields.parquet").unlink()
+        for module in (tool, section_timeline):
+            with self.subTest(module=module.__name__):
+                with self.assertRaisesRegex(FileNotFoundError, r"checkpoint_fields\.parquet"):
+                    module.extract(export)
 
     def test_a_late_packet_revisit_or_null_cannot_split_a_coordinate(self):
         _, items, manifest = fixture()
@@ -292,9 +340,11 @@ class SectionObservationTests(support.TempDirTestCase):
         self.assertEqual(result["section_state"]["error"], "orphan section children without parent")
 
     def test_strict_bool_raw_typed_mismatch(self):
-        data = fixture()
-        data[1][4][1]["value_bool"] = 1
-        self.assertEqual(parse_fixture(data)["section_state"]["error"], "bool typed/raw mismatch")
+        for key, value in (("value_bool", 1), ("bit_count", True), ("bit_count", 1.0)):
+            with self.subTest(key=key, value=value):
+                data = fixture()
+                data[1][4][1][key] = value
+                self.assertEqual(parse_fixture(data)["section_state"]["error"], "bool typed/raw mismatch")
 
     def test_reordering_children_changes_wire_order(self):
         route, rows, manifest = fixture()
@@ -307,6 +357,54 @@ class SectionObservationTests(support.TempDirTestCase):
         rows = [(o + (1 if o >= 3 else 0), r) for o, r in rows]
         result = parse_fixture((route, rows, manifest))
         self.assertEqual(result["section_state"]["error"], "children are not contiguous immediately before parent")
+
+    def test_duplicate_ordinals_order_by_ordinal_not_payload(self):
+        route, rows, manifest, token = self.respawn_fixture()
+        for label, extra in (
+            ("child", [(1, token)]),
+            ("payload", [(20, token), (20, {**token, "value_i64": 0})]),
+        ):
+            for tuples in (False, True):
+                with self.subTest(kind=label, tuples=tuples):
+                    changed = [*rows, *extra]
+                    if tuples:
+                        changed = as_tuples(changed)
+                    result = parse_fixture((route, changed, manifest))
+                    self.assertEqual(result["section_state"]["status"], "validated_array")
+                    self.assertIn("invalid_physical_row_order", result["ambiguity_reasons"])
+                    self.assertFalse(result["section_state"]["eligible_for_state_comparison"])
+
+    def test_noncomparable_ordinals_are_invalid_not_type_errors(self):
+        route, rows, manifest = fixture()
+        for label, changed in (
+            ("mixed", [(("x" if i == 1 else o), r) for i, (o, r) in enumerate(rows)]),
+            ("none", [(None, r) for _, r in rows]),
+            ("str", [(chr(97 + i), r) for i, (_, r) in enumerate(rows)]),
+        ):
+            for tuples in (False, True):
+                with self.subTest(kind=label, tuples=tuples):
+                    group = as_tuples(changed) if tuples else changed
+                    result = parse_fixture((route, group, manifest))
+                    self.assertEqual(result["section_state"]["status"], "invalid")
+                    self.assertEqual(result["section_state"]["error"], "invalid physical row order")
+                    self.assertIn("invalid_physical_row_order", result["ambiguity_reasons"])
+
+    def test_extract_rejects_unsortable_ordinals_without_type_errors(self):
+        _, rows, manifest, token = self.respawn_fixture()
+        export = self.export(rows, manifest)
+        for label, changed in (
+            ("duplicate", [*rows, (20, token), (20, {**token, "value_i64": 0})]),
+            ("mixed", [(("x" if i == 1 else o), r) for i, (o, r) in enumerate(rows)]),
+            ("none", [(None, r) for _, r in rows]),
+        ):
+            with self.subTest(kind=label):
+                def altered(path, columns, *, as_tuple=False):
+                    yield from ((o, tuple(r[name] for name in tool.FIELDS)) for o, r in changed)
+                with mock.patch.object(tool, "selected_rows", altered):
+                    result = tool.extract(export, hash_inputs=False, timeline_only=True)
+                observation = result["observations"][0]
+                self.assertIn("invalid_physical_row_order", observation["ambiguity_reasons"])
+                self.assertFalse(observation["section_state"]["eligible_for_state_comparison"])
 
     def test_changed_coordinates_do_not_authorize_state(self):
         for name in tool.COORDINATE_COLUMNS:
@@ -338,6 +436,50 @@ class SectionObservationTests(support.TempDirTestCase):
         fields.append(copy.deepcopy(fields[0]))
         with self.assertRaisesRegex(tool.InputError, "duplicate outer declaration handle"):
             tool.declarations(data[2])
+
+    def test_malformed_declaration_objects_fail_controlled(self):
+        for label, mutate in (
+            ("group", lambda m: m.update(net_field_export_groups=[1])),
+            ("outer field", lambda m: m["net_field_export_groups"][0]["fields"].__setitem__(0, 1)),
+            ("route field", lambda m: m["net_field_export_groups"][1]["fields"].__setitem__(0, 1)),
+        ):
+            with self.subTest(label=label):
+                _, rows, manifest = fixture()
+                mutate(manifest)
+                export = self.export(rows, manifest)
+                out = export / "sections.json"
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_aliased_declarations_fail_before_receipt(self):
+        cases = (
+            ("outer float handle", lambda g: g[0]["fields"][0].update(handle=6.0)),
+            ("missing parameter handle", lambda g: g[1]["fields"][0].pop("handle")),
+            ("parameter bool handle", lambda g: g[1]["fields"][0].update(handle=True)),
+            ("parameter float handle", lambda g: g[1]["fields"][5].update(handle=0.0)),
+            ("parameter float checksum", lambda g: g[1]["fields"][0].update(compatible_checksum=163390906.0)),
+            ("parameter bool checksum", lambda g: g[1]["fields"][5].update(compatible_checksum=True)),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                _, rows, manifest = fixture()
+                mutate(manifest["net_field_export_groups"])
+                with self.assertRaises(ValueError):
+                    tool.declarations(manifest)
+                export = self.export(rows, manifest)
+                out = export / "sections.json"
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_omitted_declaration_fields_keep_legacy_behavior(self):
+        _, _, manifest = fixture()
+        groups = manifest["net_field_export_groups"]
+        groups[0]["fields"].append({"handle": 100})
+        groups[1].pop("fields")
+        self.assertEqual(tool.declarations(manifest)["MulticastNotifyHeal"]["parameters"], [])
+        _, _, manifest = fixture()
+        groups = manifest["net_field_export_groups"]
+        groups[1]["fields"][5].pop("compatible_checksum")
+        parameters = tool.declarations(manifest)["MulticastNotifyHeal"]["parameters"]
+        self.assertEqual((parameters[0]["handle"], parameters[0]["compatible_checksum"]), (0, None))
 
     def test_f32_rejects_conflicting_typed_column_and_preserves_signed_zero(self):
         wire = struct.pack("<f", -0.0)
@@ -381,3 +523,73 @@ class SectionObservationTests(support.TempDirTestCase):
         payload = packed(60)
         with self.assertRaises(tool.IntegrityError):
             tool.reference(row("x", payload, 8, value_i64=61))
+
+    def test_invalid_scalar_and_reference_buffers_are_input_errors(self):
+        for bad in (1, 1.5, "xxxx"):
+            for parse in (tool.f32, tool.reference):
+                with self.subTest(bad=bad, parse=parse.__name__), self.assertRaises(tool.InputError):
+                    parse(row("x", bad, 32, value_f64=0.0))
+
+    def test_tuple_rows_match_dict_parse_for_all_routes_and_errors(self):
+        for route in RULES:
+            with self.subTest(route=route):
+                route, rows, manifest = fixture(route)
+                declared = tool.declarations(manifest)
+                key = tuple(rows[0][1][name] for name in tool.COORDINATE_COLUMNS)
+                paths = {1: tool.HEALTH_SECTION_PATH}
+                self.assertEqual(
+                    tool.parse_group(route, key, rows, paths, 1, declared),
+                    tool.parse_group(route, key, as_tuples(rows), paths, 1, declared))
+        route, rows, manifest = fixture()
+        declared = tool.declarations(manifest)
+        key = tuple(rows[0][1][name] for name in tool.COORDINATE_COLUMNS)
+        paths = {1: tool.HEALTH_SECTION_PATH}
+        def outcome(group_rows):
+            try:
+                return ("ok", tool.parse_group(route, key, group_rows, paths, 1, declared))
+            except tool.InputError as error:
+                return ("error", type(error), str(error))
+        for name, change in (
+            ("bool", lambda rs: rs[4][1].update(value_bool=1)),
+            ("f32", lambda rs: rs[0][1].update(value_f64=-1.0)),
+            ("reference", lambda rs: rs[1][1].update(value_i64=61)),
+            ("null", lambda rs: rs[2][1].update(value_f64=None)),
+        ):
+            with self.subTest(error=name):
+                changed = copy.deepcopy(rows)
+                change(changed)
+                self.assertEqual(outcome(changed),
+                                 outcome(as_tuples(changed)))
+
+    def test_tuple_extraction_matches_dictionary_encoding_and_nulls(self):
+        route, items, manifest = fixture()
+        rows = [(o, {**item, "packet_id": 1}) for o, item in items]
+        rows.append((len(rows), {**rows[0][1], "object_net_guid": None,
+                                 "value_f64": None, "value_str": None, "packet_id": 2}))
+        export = self.export(rows, manifest)
+        plain = tool.extract(export, hash_inputs=False)
+        table = support.dictionary_columns(support.read_parquet(export / "fields.parquet"),
+                                           "field_name", "group_path")
+        pq.write_table(table, export / "fields.parquet")
+        self.assertEqual(plain, tool.extract(export, hash_inputs=False))
+
+    def test_malformed_selected_raw_bits_fail_controlled(self):
+        _, _, manifest, token = self.respawn_fixture()
+        for bad in ("not-bytes", 1.5):
+            with self.subTest(raw_bits=bad):
+                export = self.export([(0, token)], manifest)
+                support.replace_column_value(export / "fields.parquet", "raw_bits", bad)
+                with self.assertRaises(ValueError):
+                    tool.extract(export, hash_inputs=False)
+        export = self.export([(0, {**token, "raw_bits": None})], manifest)
+        result = tool.extract(export, hash_inputs=False)
+        self.assertIsNone(result["observations"][0]["raw_lifecycle_tokens"]["RespawnNumber"][0]["raw_bits_hex"])
+
+    def test_missing_optional_column_falls_back_to_dict_rows(self):
+        route, items, manifest = fixture()
+        export = self.export([(o, r) for o, r in items], manifest)
+        table = support.read_parquet(export / "fields.parquet").drop(["value_str"])
+        pq.write_table(table, export / "fields.parquet")
+        result = tool.extract(export, hash_inputs=False)
+        self.assertEqual(result["counts"]["main_coordinate_groups"], 1)
+        self.assertIsNone(result["observations"][0]["source_rows"][0]["value_str"])

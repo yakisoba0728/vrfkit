@@ -21,50 +21,49 @@ import re
 import subprocess
 import time
 
-
-from atomic_io import atomic_write_text, sha256_file
+from atomic_io import atomic_write_text, is_dir, is_link, path_exists, sha256_file, strict_json_loads
 import check_decode_errors_corpus as overlay
 import check_export_baseline as baseline
 from corpus_scan import find_replays
+from package_release import crate_sources
 import summary_counters
+from validate_corpus import parse_oracle_output
 import validate_type_evidence as evidence
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_EVIDENCE = REPO / "tools/fixtures/public_fixture_type_evidence.json"
 NET_ZERO, SINK_ZERO = summary_counters.NET_ZERO, summary_counters.SINK_ZERO
-#: Zero in the checkpoint pass only: main-pass suffix bits are the measured
-#: ActiveGameplayEffects delta, but no checkpoint RPC has carried one.
-CHECKPOINT_SINK_ZERO = ("rpc_suffix_bits_dropped",)
-#: Each sink event tally and the NetStats counter it must equal: vrf-net calls
-#: the sink beside its own increment, so a difference is broken bookkeeping.
-#: `fields_emitted` pairs with fields.parquet's rows instead (`check_export`).
-SINK_NET_EQUAL = (
-    ("sink_rpcs_emitted", "rpcs"),
-    ("sink_actor_opens", "actor_opens"),
-    ("sink_actor_closes", "actor_closes"),
-    ("sink_content_blocks", "content_blocks"),
-)
+CHECKPOINT_SINK_ZERO = summary_counters.CHECKPOINT_SINK_ZERO
+SINK_NET_EQUAL = summary_counters.SINK_NET_EQUAL
+
+
 def require_count(obj, key):
     value = obj[key]
-    if type(value) is not int or value < 0:
+    if not summary_counters.is_u64_count(value):
         raise ValueError(f"invalid counter: {key}")
     return value
 
 
 def manifest_counts(manifest):
     """Measure both passes, preserving raw RPC and suffix counts as limitations."""
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
     quality = manifest["quality"]
+    if not isinstance(quality, dict):
+        raise ValueError("manifest quality must be a JSON object")
     if quality["checkpoints_enabled"] is not True:
         raise ValueError("checkpoint decoding was not enabled")
+    checkpoints = quality["checkpoints"]
+    if not isinstance(checkpoints, dict):
+        raise ValueError("manifest checkpoint quality must be a JSON object")
     counts, failures = {}, []
-    for key in ("content_blocks_lost", "event_trailing_bytes",
-                "replay_data_trailing_bytes", "event_layout_mismatches",
-                "overlay_error_buckets", "overlay_errors_reported",
-                "overlay_errors_unattributed", "unknown_chunks"):
+    for key in summary_counters.QUALITY_ZERO:
         counts[key] = require_count(quality, key)
         if counts[key]:
             failures.append(f"{key}={counts[key]}")
-    for prefix, scope in (("main", quality), ("checkpoint", quality["checkpoints"])):
+    for prefix, scope in (("main", quality), ("checkpoint", checkpoints)):
+        if not isinstance(scope["net"], dict) or not isinstance(scope["sink"], dict):
+            raise ValueError(f"manifest {prefix} net and sink must be JSON objects")
         failures.extend(f"{prefix}: {error}" for error in summary_counters.movement_contract_errors(
             scope["sink"], require_work=prefix == "main"))
         if summary_counters.obsolete_movement_contract(scope["sink"]):
@@ -108,10 +107,9 @@ def manifest_counts(manifest):
             counts[f"{prefix}_{key}"] for key in
             ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
              "overlay_not_in_table", "overlay_no_field_name"))
-    cp = quality["checkpoints"]
-    counts["checkpoint_chunks"] = require_count(cp, "checkpoint_chunks")
+    counts["checkpoint_chunks"] = require_count(checkpoints, "checkpoint_chunks")
     # The checkpoint twin of replay_data_trailing_bytes; 0 in every measured archive.
-    counts["checkpoint_trailing_bytes"] = require_count(cp, "checkpoint_trailing_bytes")
+    counts["checkpoint_trailing_bytes"] = require_count(checkpoints, "checkpoint_trailing_bytes")
     if counts["checkpoint_trailing_bytes"]:
         failures.append(f"checkpoint_trailing_bytes={counts['checkpoint_trailing_bytes']}")
     if not counts["main_content_blocks"]:
@@ -122,14 +120,16 @@ def manifest_counts(manifest):
 def validation_counts(text, returncode):
     if returncode:
         raise ValueError(f"validate exit {returncode}")
-    branch = re.search(r"Branch:\s+(\+\+Ares-Core\+release-(?:china-)?[\d.]+)", text)
-    match = re.search(r"ORACLE PASS RATE:\s+[\d.]+% \((\d+) / (\d+) blocks passed\)", text)
-    if not branch or not match:
+    matches, error = parse_oracle_output(text)
+    if (error or matches["rate"][2] is None
+            or not re.fullmatch(r"\+\+Ares-Core\+release-(?:china-)?[0-9]+\.[0-9]+", matches["branch"][1])):
         raise ValueError("validation omits branch or oracle counters")
-    passed, total = map(int, match.groups())
+    passed, total = map(int, matches["rate"].group(2, 3))
     if total == 0 or passed != total:
         raise ValueError(f"oracle passed {passed}/{total}")
-    return branch[1], {"oracle_passed_blocks": passed, "oracle_scored_blocks": total}
+    if float(matches["rate"][1]) != 100:
+        raise ValueError("oracle rate disagrees with its block counts")
+    return matches["branch"][1], {"oracle_passed_blocks": passed, "oracle_scored_blocks": total}
 
 
 class ExportMismatch(ValueError):
@@ -162,17 +162,33 @@ def checkout_commit():
         return subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=REPO, text=True, encoding="utf-8",
             errors="strict", stderr=subprocess.DEVNULL, timeout=60).strip()
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
 
 
 def audit_one(entry, exe, work, specifications, strict_guid_case=False):
     digest, replay = entry
     directory = work / digest
-    directory.mkdir()
-    result = {"sha256": digest, "bytes": replay.stat().st_size,
+    result = {"sha256": digest, "bytes": None,
               "branch": None, "failures": [], "counts": {}}
+
     try:
+        directory.mkdir()
+    except OSError as exc:
+        result["failures"].append(f"{type(exc).__name__}: cannot create private directory")
+        return result
+
+    def fail(exc):
+        try:
+            with (directory / "error.txt").open("a", encoding="utf-8") as stream:
+                stream.write(str(exc) + "\n")
+            detail = "see private error.txt"
+        except (OSError, UnicodeError):
+            detail = "private error.txt unavailable"
+        result["failures"].append(f"{type(exc).__name__}: {detail}")
+
+    try:
+        result["bytes"] = replay.stat().st_size
         code, text = summary_counters.vrfkit(exe, "validate", replay, timeout=1800)
         (directory / "validate.log").write_text(text, encoding="utf-8")
         branch, counts = validation_counts(text, code)
@@ -182,7 +198,9 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         (directory / "export.log").write_text(text, encoding="utf-8")
         if code:
             raise ValueError(f"export exit {code}")
-        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        manifest = strict_json_loads((export / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must be a JSON object")
         if manifest["replay_build"] != branch:
             raise ValueError("validate/export branches disagree")
         counts, failures = manifest_counts(manifest)
@@ -200,7 +218,7 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         if strict_guid_case and guid_counts["indexed_case_alias"]:
             result["failures"].append(f"indexed GUID case aliases={guid_counts['indexed_case_alias']}")
         checked = evidence.validate(export, specifications, compare_typed=True)
-        (directory / "type-evidence.json").write_text(json.dumps(checked, indent=2), encoding="utf-8")
+        atomic_write_text(directory / "type-evidence.json", json.dumps(checked, indent=2, allow_nan=False))
         result["evidence_fields"] = {name: value["rows"] for name, value in checked["fields"].items()}
         result["counts"]["typed_values_compared"] = sum(result["evidence_fields"].values())
         result["counts"]["type_width_failures"] = checked["failure_count"]
@@ -217,9 +235,11 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         # error (a malformed manifest shape, an unforeseen decode error) must not
         # abort a multi-hour audit before --output is written. Details and paths
         # remain private. Public reports identify this input by digest.
-        (directory / "error.txt").write_text(str(exc), encoding="utf-8")
-        result["failures"].append(f"{type(exc).__name__}: see private error.txt")
-    atomic_write_text(directory / "result.json", json.dumps(result, indent=2) + "\n")
+        fail(exc)
+    try:
+        atomic_write_text(directory / "result.json", json.dumps(result, indent=2) + "\n")
+    except (OSError, ValueError) as exc:
+        fail(exc)
     return result
 
 
@@ -278,8 +298,8 @@ def _new_path(parser, path):
     # Check the canonical name too: missing/../existing can fail exists()
     # until the parent is created, then alias a replay or the executable.
     resolved = path.resolve()
-    if (path.is_symlink() or resolved.exists() or resolved.is_symlink()
-            or any(parent.exists() and not parent.is_dir() for parent in resolved.parents)):
+    if (is_link(path) or path_exists(resolved) or is_link(resolved)
+            or any(path_exists(parent) and not is_dir(parent) for parent in resolved.parents)):
         parser.error("work directory and report must be new paths")
     return resolved
 
@@ -313,31 +333,48 @@ def main(argv=None):
         parser.error("positive jobs, an executable and existing corpus directories are required")
     if not args.evidence.is_file():
         parser.error("an existing evidence file is required")
+    try:
+        return _verify(args, parser)
+    except OSError:
+        parser.error("cannot read verification inputs or write audit files")
+
+
+def _verify(args, parser):
     args.work_dir = _new_path(parser, args.work_dir)
     args.output = _new_path(parser, args.output)
     _check_report_location(parser, args.work_dir, args.output)
     files = sorted({p.resolve() for root in args.corpus for p in find_replays(root, True)})
     if not files:
         parser.error("no replay files found")
-    specifications = json.loads(args.evidence.read_text(encoding="utf-8"))
-    args.work_dir.mkdir(parents=True)
+    try:
+        evidence_bytes = args.evidence.read_bytes()
+        specifications = strict_json_loads(evidence_bytes.decode("utf-8"))
+        evidence.check_specifications(specifications)
+    except OSError:
+        parser.error("cannot read evidence file")
+    except ValueError:
+        parser.error("invalid evidence file")
     unique = {}
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for path, digest in zip(files, pool.map(sha256_file, files)):
-            unique.setdefault(digest, path)
+    try:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for path, digest in zip(files, pool.map(sha256_file, files)):
+                unique.setdefault(digest, path)
+    except OSError:
+        parser.error("cannot read replay file")
     print(f"{len(files)} paths; {len(unique)} unique replays; {len(files)-len(unique)} duplicates", flush=True)
-    atomic_write_text(args.work_dir / "inputs.json", json.dumps(
-        {digest: str(path) for digest, path in unique.items()}, indent=2) + "\n")
-    tracked_sources = sorted((REPO / "crates").rglob("*.rs")) + sorted((REPO / "crates").rglob("Cargo.toml")) + [REPO / "Cargo.lock", REPO / "Cargo.toml"]
+    tracked_sources = crate_sources(REPO) + [REPO / "Cargo.lock", REPO / "Cargo.toml"]
     source_digest = hashlib.sha256("\n".join(
         f"{p.relative_to(REPO).as_posix()} {sha256_file(p)}" for p in tracked_sources).encode()).hexdigest()
+    args.work_dir.mkdir(parents=True, mode=0o700)
+    atomic_write_text(args.work_dir / "inputs.json", json.dumps(
+        {digest: str(path) for digest, path in unique.items()}, indent=2) + "\n")
     exe_hash = sha256_file(args.exe)
     provenance = {"date_utc": datetime.now(timezone.utc).isoformat(),
                   "parser_commit": args.parser_commit,
                   "checkout_commit": checkout_commit(),
                   "checkout_sources_sha256": source_digest, "exe_sha256": exe_hash,
                   "runner_sha256": sha256_file(Path(__file__)),
-                  "evidence_sha256": sha256_file(args.evidence),
+                  "evidence_sha256": hashlib.sha256(evidence_bytes).hexdigest(),
                   "discovered_paths": len(files), "unique_replays": len(unique),
                   "duplicates": len(files)-len(unique),
                   "corpus_sha256": hashlib.sha256("\n".join(sorted(unique)).encode()).hexdigest()}
@@ -363,6 +400,7 @@ def main(argv=None):
         if rows and progress.written != len(rows):
             atomic_write_text(progress_path, json.dumps(summarize(rows), indent=2) + "\n")
     changed = sha256_file(args.exe) != exe_hash
+    rows.sort(key=lambda row: row["sha256"])
     builds = summarize(rows)
     build_errors = [f"{branch}: no observed checkpoint decoding"
                     for branch, build in builds.items()

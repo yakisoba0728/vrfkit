@@ -29,7 +29,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -38,11 +37,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import summary_counters as sc
-from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, sha256_file
-from wire_bits import read_parquet
+from atomic_io import (CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, path_exists, sha256_file,
+                       strict_json_loads)
+from wire_bits import column_rows, read_parquet, require_projection
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
+DEFAULT_EXE = sc.DEFAULT_EXE
 
 #: The summary counters the baselines pin, main pass and `--checkpoints` pass.
 COUNTERS = sc.keys("P", checkpoint=False)
@@ -140,7 +140,7 @@ def unpinnable(current: dict) -> list[str]:
 def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> list[str]:
     """Checkpoint actor rows must be written, never silently dropped."""
     try:
-        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest = strict_json_loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
         checkpoints = manifest["quality"]["checkpoints"]
         dropped = checkpoints["checkpoint_actor_rows_dropped"]
         mode = checkpoints["checkpoint_path_resolution_mode"]
@@ -148,15 +148,15 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> l
         indices = checkpoints["checkpoint_indexed_paths"]
         resolved = checkpoints["checkpoint_resolved_path_indices"]
         guid_entries = checkpoints["checkpoint_guid_entries"]
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"checkpoint manifest omits required checkpoint quality data: {exc}"]
-    if dropped != 0:
+    if type(dropped) is not int or dropped != 0:
         return [f"checkpoint manifest says checkpoint_actor_rows_dropped={dropped}, expected 0"]
     errors = []
     values = {"cp_literal_paths": literals, "cp_indexed_paths": indices,
               "cp_resolved_path_indices": resolved, "cp_guid_entries": guid_entries}
-    if any(type(value) is not int or value < 0 for value in values.values()):
-        return ["checkpoint manifest GUID path counts must be nonnegative integers"]
+    if not all(map(sc.is_u64_count, values.values())):
+        return ["checkpoint manifest GUID path counts must be nonnegative integers within u64"]
     if mode != "preceding_literal_zero_based":
         errors.append(f"checkpoint manifest path resolution mode is {mode!r}")
     if literals + indices != guid_entries:
@@ -170,10 +170,49 @@ def checkpoint_manifest_errors(out_dir: Path, counters: dict | None = None) -> l
     return errors
 
 
+def _check_guid_schema(schema, columns):
+    """Validate the join columns even when the file has no rows."""
+    for name in columns:
+        field = schema.field(name)
+        kind = field.type
+        if pa.types.is_null(kind):
+            continue  # Missing values are counted on the individual records.
+        if field.name in ("path", "literal_path"):
+            if pa.types.is_dictionary(kind):
+                kind = kind.value_type
+            valid = pa.types.is_string(kind) or pa.types.is_large_string(kind)
+        elif field.name == "path_is_string":
+            valid = pa.types.is_boolean(kind)
+        else:
+            valid = pa.types.is_integer(kind)
+        if not valid:
+            raise ValueError(f"{field.name} has unexpected Parquet type {field.type}")
+
+
 #: The columns `checkpoint_guid_crosscheck` reads from each table.
 GUID_ENTRY_COLUMNS = ("checkpoint_index", "ordinal", "net_guid", "outer_net_guid",
                       "path_is_string", "literal_path", "name_index")
 MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
+
+
+def _main_guids(path):
+    rows, duplicates = {}, 0
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        require_projection(source, MAIN_GUID_COLUMNS)
+        _check_guid_schema(source.schema_arrow, MAIN_GUID_COLUMNS)
+        for batch in source.iter_batches(columns=list(MAIN_GUID_COLUMNS), use_threads=False):
+            for guid, name, outer in column_rows(batch):
+                if guid in rows:
+                    duplicates += 1
+                rows[guid] = (name, outer)
+    return rows, duplicates
+
+
+def _entry_rows(entries):
+    # Keep the sorted table in Arrow across the validation and comparison passes.
+    for batch in entries.to_batches(max_chunksize=65536):
+        yield from column_rows(batch)
+
 
 #: Every count `checkpoint_guid_crosscheck` returns, in print order, zeros
 #: included. Per kind, joined = path_equal + indexed_case_alias (indexed
@@ -252,34 +291,29 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
     duplicate main GUIDs, malformed rows or ordinal gaps, and when no
     indexed entry joined at all.
     """
-    counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
     try:
         entries = read_parquet(out_dir / "checkpoint_guid_entries.parquet",
-                                columns=list(GUID_ENTRY_COLUMNS)).to_pydict()
-        main = read_parquet(out_dir / "net_guids.parquet",
-                             columns=list(MAIN_GUID_COLUMNS)).to_pydict()
-    except (OSError, ValueError, pa.ArrowException) as exc:
+                               columns=list(GUID_ENTRY_COLUMNS))
+        _check_guid_schema(entries.schema, GUID_ENTRY_COLUMNS)
+        entries = entries.sort_by([("checkpoint_index", "ascending"), ("ordinal", "ascending")])
+        main_rows, duplicates = _main_guids(out_dir / "net_guids.parquet")
+        return _compare_guids(entries, main_rows, duplicates)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
         return counts, [f"checkpoint GUID cross-check cannot read its tables: {exc}"]
 
-    main_rows: dict[int, tuple] = {}
-    for guid, path, outer in zip(main["net_guid"], main["path"], main["outer_net_guid"]):
-        if guid in main_rows:
-            counts["main_duplicate_guids"] += 1
-        main_rows[guid] = (path, outer)
 
-    rows = list(zip(*(entries[name] for name in GUID_ENTRY_COLUMNS)))
-    well_formed = []
-    for row in rows:
+def _compare_guids(entries, main_rows, duplicates):
+    counts = dict.fromkeys(GUID_CROSSCHECK_KEYS, 0)
+    counts["main_duplicate_guids"] = duplicates
+    previous = None
+    for row in _entry_rows(entries):
         checkpoint, ordinal, guid, outer, is_literal, literal, index = row
         if (None in (checkpoint, ordinal, guid, outer, is_literal)
                 or (is_literal and (literal is None or index is not None))
                 or (not is_literal and (index is None or literal is not None))):
             counts["malformed_entries"] += 1
-        else:
-            well_formed.append(row)
-    well_formed.sort(key=lambda row: (row[0], row[1]))
-    previous = None
-    for checkpoint, ordinal, *_ in well_formed:
+            continue
         expected = previous[1] + 1 if previous and previous[0] == checkpoint else 0
         if ordinal != expected:
             counts["ordinal_errors"] += 1
@@ -300,7 +334,7 @@ def checkpoint_guid_crosscheck(out_dir: Path) -> tuple[dict, list[str]]:
 
     literals: list[tuple[str, int, int]] = []
     current = None
-    for row in well_formed:
+    for row in _entry_rows(entries):
         checkpoint, _, guid, outer, is_literal, literal, index = row
         if checkpoint != current:
             current, literals = checkpoint, []
@@ -380,13 +414,15 @@ def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool) -> list[st
     """Each MANIFEST_CHECKS count must be a nonnegative integer equal to the
     summary's; `what` names it in every message."""
     try:
-        quality = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))["quality"]
+        quality = strict_json_loads(
+            (out_dir / "manifest.json").read_text(encoding="utf-8"))["quality"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return [f"manifest omits its quality data: {exc}"]
     errors = []
     scopes = [("main", quality)]
     if checkpoints:
-        scopes.append(("checkpoint", quality.get("checkpoints")))
+        scopes.append(("checkpoint", quality.get("checkpoints")
+                       if isinstance(quality, dict) else None))
     for name, scope in scopes:
         if not isinstance(scope, dict) or not isinstance(scope.get("sink"), dict):
             errors.append(f"manifest omits {name} sink quality data")
@@ -399,8 +435,8 @@ def manifest_errors(out_dir: Path, counters: dict, checkpoints: bool) -> list[st
         except (KeyError, TypeError) as exc:
             errors.append(f"manifest omits {what} quality data: {exc}")
             continue
-        if any(type(value) is not int or value < 0 for value in values.values()):
-            errors.append(f"{what} counts must be nonnegative integers")
+        if not all(map(sc.is_u64_count, values.values())):
+            errors.append(f"{what} counts must be nonnegative integers within u64")
             continue
         errors += [f"manifest {key}={value} disagrees with summary {counters.get(key)}"
                    for key, value in values.items() if counters.get(key) != value]
@@ -436,7 +472,7 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     """Export one replay; its summary counters and Parquet shape. The exporter
     replaces `out_dir` transactionally, so a failed export leaves the previous
     complete one."""
-    code, text = sc.vrfkit(exe, "export", replay, out_dir, checkpoints, timeout=1800)
+    code, text = sc.export_or_exit(exe, replay, out_dir, checkpoints, timeout=1800)
     if code != 0:
         raise SystemExit(f"export failed (exit {code}): {sc.tail(text, 5, 400)}")
     pinned = COUNTERS + (CHECKPOINT_COUNTERS if checkpoints else ())
@@ -444,7 +480,7 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     try:
         parquet = parquet_shape(
             out_dir, PARQUET_FILES + (CHECKPOINT_PARQUET_FILES if checkpoints else ()), sha=True)
-    except OSError as exc:
+    except (OSError, pa.ArrowException) as exc:
         raise SystemExit(f"export wrote no readable Parquet file: {exc}")
     errors, guid_counts = export_errors(out_dir, counters, checkpoints)
     if checkpoints:
@@ -456,21 +492,23 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     return {"counters": {key: counters[key] for key in pinned}, "parquet": parquet}
 
 
+BASELINE_SECTIONS = ("counters", "parquet")
+
+
 def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the pinned numbers and the current ones disagree."""
     if sc.obsolete_baseline(baseline["counters"]):
         return [sc.OBSOLETE_MOVEMENT_CONTRACT]
     out = []
-    for key in sorted(set(baseline["counters"]) | set(current["counters"])):
-        want = baseline["counters"].get(key)
-        got = current["counters"].get(key)
-        if want != got:
-            out.append(f"counter {key}: {got} (baseline {want})")
+    want, got = baseline["counters"], current["counters"]
+    for key in sorted(want.keys() | got.keys()):
+        if sc.field_changed(want, got, key):
+            out.append(f"counter {key}: {got.get(key)} (baseline {want.get(key)})")
     for name in sorted(set(baseline["parquet"]) | set(current["parquet"])):
         want = baseline["parquet"].get(name, {})
         got = current["parquet"].get(name, {})
         for field in ("rows", "bytes", "sha256"):
-            if want.get(field) != got.get(field):
+            if sc.field_changed(want, got, field):
                 out.append(
                     f"{name}.parquet {field}: {got.get(field)} "
                     f"(baseline {want.get(field)})"
@@ -482,7 +520,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--baseline", type=Path, required=True)
     ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
-    ap.add_argument("--replay", type=Path, default=None,
+    ap.add_argument("--replay", type=sc.input_path, default=None,
                     help="overrides the replay path stored in the baseline")
     ap.add_argument("--out", type=Path, default=None,
                     help="transactionally replaced export directory "
@@ -501,7 +539,12 @@ def main() -> int:
 
     if sc.no_exe(args.exe):
         return 2
-    stored = sc.load_baseline(args.baseline)
+    try:
+        stored = sc.load_baseline(args.baseline, label="replay",
+                                  sections=BASELINE_SECTIONS, records="parquet")
+    except ValueError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     obsolete = sc.obsolete_baseline(stored.get("counters", {}))
     if not args.update and obsolete:
         print(sc.OBSOLETE_MOVEMENT_CONTRACT, file=sys.stderr)
@@ -509,13 +552,15 @@ def main() -> int:
     refusal = args.update and sc.machine_path(args.replay, stored.get("replay"), "replay",
                                               args.baseline)
     if refusal:
-        print(refusal, file=sys.stderr)
+        console(refusal, file=sys.stderr)
         return 2
     replay = sc.baseline_input(args.replay, stored.get("replay", ""))
-    if replay is None or not replay.exists():
+    if replay is None or not path_exists(replay):
         return sc.missing_input("no replay named (pass --replay or store one in the baseline)"
                                 if replay is None else f"replay not present ({replay})",
                                 args.require_input or obsolete)
+    if not args.update and sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
+        return 2
 
     current = measure(args.exe, replay, args.out or REPO / "out" / "export_check",
                       checkpoints=args.checkpoints)
@@ -536,15 +581,15 @@ def main() -> int:
         return verdict
     c = current["counters"]
     n_identities = len(cross_check_identities(c, current["parquet"]))
-    print(f"OK: {replay.name} matches the baseline "
-          f"(NetGUID rows {c['net_guid_rows']}, "
-          f"blocks {c['content_blocks']}, fields {c['fields']}, "
-          f"rpcs {c['rpcs']}, movement {c['movement_rows']}, "
-          f"events {c['event_rows']}, "
-          f"decode errors {c['overlay_decode_errors']}); "
-          f"{n_identities} printed counters cross-check against their Parquet files")
+    console(f"OK: {replay.name} matches the baseline "
+            f"(NetGUID rows {c['net_guid_rows']}, "
+            f"blocks {c['content_blocks']}, fields {c['fields']}, "
+            f"rpcs {c['rpcs']}, movement {c['movement_rows']}, "
+            f"events {c['event_rows']}, "
+            f"decode errors {c['overlay_decode_errors']}); "
+            f"{n_identities} printed counters cross-check against their Parquet files")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(sc.run_baseline_cli(main))

@@ -10,15 +10,16 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import json
 import math
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
+from atomic_io import console, load_manifest
+from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
+from wire_bits import iter_selected, text_mask
 
 BLINDS = ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3853965310)
 PATH = ("/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache",
@@ -140,16 +141,12 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
 
 
 def check_declarations(export: Path, rows: Counter) -> None:
-    groups = {
-        group["path"]: group["fields"]
-        for group in json.loads((export / "manifest.json").read_text(encoding="utf-8"))[
-            "net_field_export_groups"
-        ]
-    }
+    paths = {group for route, (_, group, _) in DECLARATIONS.items() if rows[route]}
+    groups = main_declarations(load_manifest(export), paths=paths)
     for route, (label, group, wanted) in DECLARATIONS.items():
         if not rows[route]:
             continue
-        observed = {field["handle"]: (field["name"], field["compatible_checksum"]) for field in groups[group]}
+        observed = groups[group]
         for handle, declaration in wanted.items():
             if observed.get(handle) != declaration:
                 raise ValueError(f"{label} handle {handle}: {observed.get(handle)} != {declaration}")
@@ -194,14 +191,20 @@ def relevant_rows(export: Path, compare_typed: bool):
             "handle", "value_i64", "value_f64", "value_bool", "value_str",
         ]
     parents = [key[1] for key in ROUTES]
-    with pq.ParquetFile(export / "fields.parquet", pre_buffer=False) as source:
-        for batch in source.iter_batches(batch_size=65536, columns=columns):
-            names = pc.cast(batch["field_name"], pa.string())
-            mask = pc.is_in(names, value_set=pa.array(parents))
-            if compare_typed:
-                for parent in parents:
-                    mask = pc.or_(mask, pc.starts_with(names, parent + "["))
-            yield from batch.filter(pc.fill_null(mask, False)).to_pylist()
+    parent_names = pa.array(parents)
+
+    def selected_names(names):
+        mask = pc.is_in(names, value_set=parent_names)
+        if compare_typed:
+            for parent in parents:
+                mask = pc.or_(mask, pc.starts_with(names, parent + "["))
+        return mask
+
+    def select(batch):
+        return text_mask(batch, "field_name", selected_names)
+
+    for _, row in iter_selected(export / "fields.parquet", columns, select):
+        yield row
 
 
 def main(argv=None) -> int:
@@ -239,7 +242,7 @@ def main(argv=None) -> int:
                     typed[key[1]] += len(expected_children)
             except ValueError as exc:
                 failed = True
-                print(f"{export}: {key[1]} {row['bit_count']} bits: {exc}")
+                console(f"{export}: {key[1]} {row['bit_count']} bits: {exc}")
                 pending[key[1]].clear()
                 continue
             pending[key[1]].clear()
@@ -248,14 +251,15 @@ def main(argv=None) -> int:
             members.update({(key[1], handle, width): count for (handle, width), count in observed.items()})
         if args.compare_typed and any(pending.values()):
             failed = True
-            print(f"{export}: orphan children: { {name: len(children) for name, children in pending.items()} }")
+            console(f"{export}: orphan children: { {name: len(children) for name, children in pending.items()} }")
         try:
             check_declarations(export, rows)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, OSError, TypeError, ValueError) as exc:
             failed = True
-            print(f"{export}: declaration mismatch: {exc}")
+            console(f"{export}: declaration mismatch: {exc}")
         total_rows.update(rows)
-        print(f"{export}: rows={dict(rows)} elements={dict(elements)} typed_children={dict(typed)} members={dict(members)}")
+        console(f"{export}: rows={dict(rows)} elements={dict(elements)} "
+                f"typed_children={dict(typed)} members={dict(members)}")
     if args.require_routes and any(total_rows[key[1]] == 0 for key in ROUTES):
         failed = True
         print(f"missing observed route: {dict(total_rows)}")

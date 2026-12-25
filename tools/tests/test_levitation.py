@@ -3,10 +3,7 @@ import json
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, array, field_row, packed
 from wire_bits import WireError
 import test_gameplay_effects as gas
@@ -172,31 +169,24 @@ def export(root, actors, rows, *, declarations=DECLARED, snapshots=(), movement=
            bindings=(), deaths=()):
     # Reuse the GAS fixture's declarations, independently built item and
     # two snapshots with repeated names. All application IDs are synthetic.
-    src = gas.generate(root, rows, build=build)
-    manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
+    manifest, tables = gas.fixture(rows, build=build)
     manifest["net_field_export_groups"].extend([
         {"path": path, "fields": [{"handle": h, "name": n, "compatible_checksum": c}
                                   for h, (n, c) in fields.items()]}
         for path, fields in declarations.items()])
-    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    def put(name, values, schema=None):
-        pq.write_table(pa.Table.from_pylist(values, schema=schema), src / f"{name}.parquet")
-
-    def get(name):
-        return read_parquet(src / f"{name}.parquet").to_pylist()
-
-    put("actors", actors)
-    guids = get("net_guids")
+    tables["actors"] = (actors, None)
+    guids, _ = tables["net_guids"]
     for row in guids:
         if row["net_guid"] == 321:
             row["path"] = "Default__Buff_Paprika_X_BigLevitate_C"
-    put("net_guids", [*guids, dict(net_guid=701, path="Sphere", outer_net_guid=parent),
-                      *(dict(net_guid=i, path=n, outer_net_guid=p) for i, n, p in bindings)])
-    put("movement", [sample()] if movement is None else movement)
-    put("events", [dict(group="roundStarted", time1=0, word1=None),
-                   *(dict(group="characterDeath", time1=t, word1=i) for t, i in deaths)])
-    groups, fields = get("checkpoint_export_groups"), get("checkpoint_export_fields")
+    tables["net_guids"] = ([*guids, dict(net_guid=701, path="Sphere", outer_net_guid=parent),
+                            *(dict(net_guid=i, path=n, outer_net_guid=p) for i, n, p in bindings)], None)
+    tables["movement"] = ([sample()] if movement is None else movement, None)
+    tables["events"] = ([dict(group="roundStarted", time1=0, word1=None),
+                         *(dict(group="characterDeath", time1=t, word1=i) for t, i in deaths)], None)
+    groups, _ = tables["checkpoint_export_groups"]
+    fields, _ = tables["checkpoint_export_fields"]
     cp_actors, cp_rows = [], []
     for i, (opens, windows) in enumerate(snapshots):
         cp_actors.extend(dict(a, checkpoint_index=i) for a in opens)
@@ -207,11 +197,11 @@ def export(root, actors, rows, *, declarations=DECLARED, snapshots=(), movement=
             for h, (n, c) in declarations[path].items():
                 fields.append(dict(checkpoint_index=i, group_ordinal=k, path_name_index=k,
                                    handle=h, rendered_name=n, compatible_checksum=c))
-    put("checkpoint_export_groups", groups)
-    put("checkpoint_export_fields", fields)
-    put("checkpoint_actors", cp_actors or [dict(actor(2, "Example", 0, 0), checkpoint_index=0)])
-    put("checkpoint_fields", cp_rows, CHECKPOINT_FIELD_SCHEMA)
-    return src
+    tables["checkpoint_export_groups"] = (groups, None)
+    tables["checkpoint_export_fields"] = (fields, None)
+    tables["checkpoint_actors"] = (cp_actors or [dict(actor(2, "Example", 0, 0), checkpoint_index=0)], None)
+    tables["checkpoint_fields"] = (cp_rows, CHECKPOINT_FIELD_SCHEMA)
+    return gas.write_fixture(root, manifest, tables)
 
 
 class ReaderTests(TempDirTestCase):
@@ -295,7 +285,8 @@ class ReaderTests(TempDirTestCase):
         self.assertIsNone(out["pickups"][0]["closed_after_zone_ms"])
 
     def test_movement_cannot_come_from_another_character_time_or_a_later_packet(self):
-        for candidates in ([sample(guid=80), sample(time=251), sample(packet=64)], [sample(), sample()]):
+        for candidates in ([sample(guid=80), sample(time=251), sample(packet=64)],
+                           [sample(), sample()], [sample(packet=None)]):
             code, _, out = self.read(*source(), movement=candidates)
             self.assertEqual(code, 0)
             player, = out["zones"][0]["players"]
@@ -520,3 +511,17 @@ class ReaderTests(TempDirTestCase):
             self.assertEqual(code, 1)
             self.assertIsNone(result["zones"][0]["cast"])
             self.assertGreater(rec["counts"]["rejected"], 0)
+
+    def test_movement_integers_require_exact_uint32(self):
+        for change in ({"packet_id": 58.5}, {"packet_id": -1},
+                       {"time_ms": 250.0}, {"character_net_guid": 20.0}):
+            root = self.tmp()
+            src = export(root, *source(), movement=[{**sample(), **change}])
+            out = root / "out"
+            with self.subTest(change=change):
+                code, _, err = run_cli(tool.main, "--export-dir", src, "--out-dir", out)
+                self.assertEqual(code, 1, (change, err))
+                self.assertFalse(out.exists())
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, export(self.tmp(), *source()))

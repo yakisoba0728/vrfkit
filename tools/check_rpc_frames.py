@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -18,6 +19,8 @@ import sys
 import pyarrow as pa
 
 import extract_recovered_rpcs as rpc
+from atomic_io import console, load_manifest
+from export_scan import is_u32
 from replication_schema import main_declarations, registries
 import rpc_signatures as sig
 from wire_bits import ExactBits, WireError
@@ -79,7 +82,7 @@ class Trace:
             raise ValueError("incomplete main stream")
         members = main_declarations(manifest)
         paths = {g["path_name_index"]: g["path"] for g in manifest["net_field_export_groups"]}
-        if len(paths) != len(members) or len(paths) != quality["export_groups"]:
+        if not all(map(is_u32, paths)) or len(paths) != len(members) or len(paths) != quality["export_groups"]:
             raise ValueError("ambiguous group index or inconsistent group count")
         if stream.readline().rstrip("\r\n") != "vrfkit-field-exports\t1":
             raise ValueError("expected field_exports version 1")
@@ -182,13 +185,14 @@ def check_calls(trace, records):
 
 
 def check(export, path):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     with path.open(encoding="ascii") as stream:
         trace = Trace.read(stream, manifest)
     schema = rpc.schema_for(export)
     registry, actors = registries(export, False)
     calls = rpc.observations(export, schema, registry[None], actors[None])
-    counts = check_calls(trace, calls)
+    with closing(calls):
+        counts = check_calls(trace, calls)
     return {"frames": trace.frames, "packets": trace.packets, "commands": trace.commands,
             "fields": len(trace.fields), **counts}
 
@@ -201,7 +205,7 @@ def main():
     try:
         print(json.dumps(check(args.export_dir, args.trace), sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        print(f"check-rpc-frames: {error}", file=sys.stderr)
+        console(f"check-rpc-frames: {error}", file=sys.stderr)
         return 1
     return 0
 

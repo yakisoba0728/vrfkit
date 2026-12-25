@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
@@ -15,14 +16,14 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import sha256_file as sha, staged_output, strict_json_loads, write_line
 import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, Equipment
 from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
 EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
@@ -35,7 +36,7 @@ SOURCES = (
 )
 
 
-def _writes(export, build):
+def _writes(export, build, *, collect=()):
     handle = 22 if build in SHIFTED else 21
     extra = ["value_f64", "value_bool", "value_str"]
 
@@ -59,7 +60,7 @@ def _writes(export, build):
         scoped = pc.and_kleene(pc.equal(group, INVENTORY), pc.equal(index, handle))
         return pc.or_kleene(named, scoped)
 
-    return iter_selected(export / "fields.parquet", actions.COLUMNS + extra, mask)
+    return iter_selected(export / "fields.parquet", actions.COLUMNS + extra, mask, collect=collect)
 
 
 def write(export, stage):
@@ -72,15 +73,18 @@ def write(export, stage):
         raise WireError("item_declaration")
     actors = Actors.read(export)
     registry = load_net_guids(export, "path", "outer_net_guid")
-    gear = Equipment(build, declared, actors, registry, _writes(export, build))
+    pending = actions.pending_rows()
+    with closing(_writes(export, build, collect=(pending,))) as rows:
+        gear = Equipment(build, declared, actors, registry, rows)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = Evidence(gear, events.to_pylist())
+    evidence = Evidence(gear, list(column_records(events)))
+    del events
     selected, errors = Counter(), Counter()
-    records = actions.observations(export, manifest, selected, errors)
+    records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
+    with closing(records), path.open("w", encoding="utf-8", newline="\n") as handle:
         for run in evidence.sequences(records):
-            handle.write(json.dumps(run, separators=(",", ":"), allow_nan=False) + "\n")
+            write_line(handle, run)
     if errors or selected["parameter_rows"] != 2 * evidence.counts["calls"]:
         raise WireError("item_association")
     if evidence.counts["trailer1"] != sum(v["calls"] for v in evidence.runs.values()):

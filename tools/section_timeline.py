@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 
 import extract_section_observations
 from atomic_io import run_json_cli, sha256_file as sha
-from wire_bits import iter_selected, text
+from wire_bits import iter_selected, text_mask
 
 RESET = "MulticastSectionLifeChange"
 SIGNS = {"MulticastNotifyDamage_Base": 1, "MulticastNotifyDamage_Point": 1,
@@ -35,22 +35,18 @@ class _History(list):
     replay computed once; active_at / active_at_packet bisect over the
     precomputed states."""
 
+    __slots__ = ("_states_cache", "_clock_cache", "_packet_cache")
+
     def __init__(self, *args):
         super().__init__(*args)
-        self._cache = {}
-
-    def _index(self, kind, build):
-        cached = self._cache.get(kind)
-        if cached is None or cached[0] != len(self):
-            cached = self._cache[kind] = (len(self), build(self))
-        return cached[1]
+        self._states_cache = self._clock_cache = self._packet_cache = None
 
 
 def _opened(row, ordinal):
     return {**row, "physical_row_ordinal": ordinal}
 
 
-def _replay(history, stop=None):
+def _replay(history):
     """(states, error_at, error): states[i] is the open record after i rows;
     error is the first lifetime defect and error_at its row index (or None).
 
@@ -61,10 +57,6 @@ def _replay(history, stop=None):
     occupancy. A second open without a dormant in between is still a defect."""
     states, active, dormant = [None], None, False
     for i, (ordinal, row) in enumerate(history):
-        if stop is not None:
-            reason = stop(i, row)
-            if reason:
-                return states, i, reason
         if row["event"] == "open":
             if active is not None:
                 if not dormant:
@@ -79,7 +71,8 @@ def _replay(history, stop=None):
         elif row["event"] == "close":
             if active is None:
                 return states, i, "close_without_open"
-            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
+            if (active["actor_net_guid"] != row["actor_net_guid"]
+                    or active["channel_index"] != row["channel_index"]):
                 return states, i, "close_identity_mismatch"
             active = None
             dormant = False
@@ -90,49 +83,56 @@ def _replay(history, stop=None):
     return states, None, None
 
 
-def _clock_index(history):
-    clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
-    if any(t is None or p is None for t, p in clocks):
-        return "missing_lifecycle_clock", None, None, None
-    if any(b <= a for a, b in zip(clocks, clocks[1:])):
-        return "lifecycle_clock_duplicate_or_regression", None, None, None
-    times = [t for t, _ in clocks]
-    states, error_at, error = _replay(history)
-    return None, times, set(times), (states, error_at, error)
+def _states(history):
+    cached = history._states_cache
+    if cached is None or cached[0] != len(history):
+        cached = history._states_cache = (len(history), _replay(history))
+    return cached[1]
 
 
-def _packet_index(history):
-    last = [None]
+def _clock_times(history):
+    times, last, regressed = [], None, False
+    for _, row in history:
+        t, p = row.get("time_ms"), row.get("packet_id")
+        if t is None or p is None:
+            return "missing_lifecycle_clock", None
+        if last is not None and (t, p) <= last:
+            regressed = True
+        last = (t, p)
+        times.append(t)
+    if regressed:
+        return "lifecycle_clock_duplicate_or_regression", None
+    return None, times
 
-    def stop(i, row):
+
+def _packet_list(history):
+    packets, last = [], None
+    for i, (_, row) in enumerate(history):
         packet = row.get("packet_id")
         if packet is None:
-            return "missing_packet_clock"
-        if last[0] is not None and packet <= last[0]:
-            return "packet_clock_duplicate_or_regression"
-        last[0] = packet
-        return None
-
-    states, error_at, error = _replay(history, stop)
-    if error:
-        return error, None, None, None
-    packets = [r["packet_id"] for _, r in history]
-    return None, packets, set(packets), states
+            return "missing_packet_clock", i, None
+        if last is not None and packet <= last:
+            return "packet_clock_duplicate_or_regression", i, None
+        last = packet
+        packets.append(packet)
+    return None, None, packets
 
 
 def _traces(rows):
     actors, channels = collections.defaultdict(_History), collections.defaultdict(_History)
     for ordinal, row in rows:
         if row.get("event") in ("open", "close", "dormant"):
-            actors[row["actor_net_guid"]].append((ordinal, row))
-            channels[row["channel_index"]].append((ordinal, row))
+            pair = (ordinal, row)
+            actors[row["actor_net_guid"]].append(pair)
+            channels[row["channel_index"]].append(pair)
     return actors, channels
 
 
 def _checked(active, coordinate):
     if active is None:
         return None, "no_active_actor"
-    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
+    if (active["actor_net_guid"] != coordinate["actor_net_guid"]
+            or active["channel_index"] != coordinate["channel_index"]):
         return None, "active_identity_mismatch"
     return dict(active), "active"
 
@@ -142,14 +142,20 @@ def active_at(history, coordinate):
     ordered first: sorting would hide damaged lifetime evidence, and the order
     of two tables' rows within one ms is unknown."""
     if not isinstance(history, _History):
+        if not history:
+            return None, "no_active_actor"
         history = _History(history)
-    error, times, time_set, replay = history._index("clock", _clock_index)
+    cached = history._clock_cache
+    if cached is None or cached[0] != len(history):
+        cached = history._clock_cache = (len(history), _clock_times(history))
+    error, times = cached[1]
     if error:
         return None, error
-    if coordinate["time_ms"] in time_set:
+    time_ms = coordinate["time_ms"]
+    count = bisect.bisect_left(times, time_ms)
+    if count < len(times) and times[count] == time_ms:
         return None, "lifecycle_boundary_same_time"
-    states, error_at, reason = replay
-    count = bisect.bisect_left(times, coordinate["time_ms"])
+    states, error_at, reason = _states(history)
     if error_at is not None and error_at < count:
         return None, reason
     return _checked(states[count], coordinate)
@@ -159,21 +165,31 @@ def active_at_packet(history, coordinate):
     """As active_at, by main packet id; events in the coordinate's own packet
     are unordered. The whole trace is validated, then only its prefix read."""
     if not isinstance(history, _History):
+        if not history:
+            return None, "no_active_actor"
         history = _History(history)
-    error, packets, packet_set, states = history._index("packet", _packet_index)
-    if error:
-        return None, error
-    if coordinate["packet_id"] in packet_set:
+    cached = history._packet_cache
+    if cached is None or cached[0] != len(history):
+        cached = history._packet_cache = (len(history), _packet_list(history))
+    packet_error, packet_error_at, packets = cached[1]
+    states, replay_at, replay_error = _states(history)
+    if replay_at is not None and (packet_error_at is None or replay_at < packet_error_at):
+        return None, replay_error
+    if packet_error:
+        return None, packet_error
+    packet_id = coordinate["packet_id"]
+    index = bisect.bisect_left(packets, packet_id)
+    if index < len(packets) and packets[index] == packet_id:
         return None, "same_packet_boundary"
-    return _checked(states[bisect.bisect_left(packets, coordinate["packet_id"])], coordinate)
+    return _checked(states[index], coordinate)
 
 
 def _lifetime(actors, channels, ident, active=active_at):
-    actor, a_status = active(actors.get(ident["actor_net_guid"], []), ident)
-    channel, c_status = active(channels.get(ident["channel_index"], []), ident)
+    actor, a_status = active(actors.get(ident["actor_net_guid"], ()), ident)
+    channel, c_status = active(channels.get(ident["channel_index"], ()), ident)
     matched = actor is not None and channel is not None and actor == channel
     return {"status": "active" if matched else "unresolved", "actor_status": a_status,
-            "channel_status": c_status, "actor_open": actor, "channel_open": channel}
+            "channel_status": c_status, "actor_open": actor, "channel_open": actor if matched else channel}
 
 
 def _token_comparison(prior, current, previous_route, current_route):
@@ -269,15 +285,20 @@ def _packet_view(node, prior, life, packet_count, packets):
 def build(raw, actor_rows, *, array=list):
     """Build each strict node and its packet view together. With the CLI's
     append-only arrays, only the last node of each state key must stay live."""
-    actors, channels = _traces(actor_rows)
+    return _build(_traces(actor_rows), raw["observations"], array)
+
+
+def _build(traces, source, array):
+    actors, channels = traces
     # Accept both the standalone raw document and the private projection.
     observations = []
-    for obs in raw["observations"]:
+    for obs in source:
         if "source_rows" in obs:
             ordinals = [r["physical_row_ordinal"] for r in obs["source_rows"]]
         else:
             ordinals = obs["physical_row_ordinals"]
         observations.append((ordinals, obs))
+    del source
     observations.sort(key=lambda item: min(item[0]))
     scope_epochs, actor_epochs = collections.Counter(), collections.Counter()
     last_objects, last_clocks, previous = {}, {}, {}
@@ -298,7 +319,11 @@ def build(raw, actor_rows, *, array=list):
     strict_counts = _view_counts("continuity")
     packet_counts = _view_counts("packet_view")
     packet_counts["resolved_from_strict_ineligible"] = 0
-    for ordinals, obs in observations:
+    # Consume the private list in stable order. Release each group once its
+    # nodes have been written instead of retaining all the input to the end.
+    observations.reverse()
+    while observations:
+        ordinals, obs = observations.pop()
         ident, state = obs["identity"], obs["section_state"]
         actor_id, object_id = ident["actor_net_guid"], ident["object_net_guid"]
         scope = actor_id, object_id
@@ -415,19 +440,19 @@ def build(raw, actor_rows, *, array=list):
 def actor_rows(path):
     """(physical row ordinal, row) for each open/close/dormant row of actors.parquet."""
     columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"]
-    with closing(iter_selected(path, columns, lambda b: pc.is_in(
-            text(b, "event"), value_set=pa.array(["open", "close", "dormant"])))) as selected:
+    events = pa.array(["open", "close", "dormant"])
+    with closing(iter_selected(path, columns, lambda b: text_mask(b, "event", pc.is_in, events))) as selected:
         for ordinal, row in selected:
             row["_ordinal"] = ordinal
             yield ordinal, row
 
 
 def extract(export, *, array=list):
-    inputs = [export / n for n in INPUT_NAMES]
-    before = {p.name: sha(p) for p in inputs}
+    before = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     raw = extract_section_observations.extract(export, hash_inputs=False, timeline_only=True)
-    timeline = build(raw, list(actor_rows(export / "actors.parquet")), array=array)
-    after = {p.name: sha(p) for p in inputs}
+    traces = _traces(list(actor_rows(export / "actors.parquet")))
+    timeline = _build(traces, raw.pop("observations"), array)
+    after = extract_section_observations.input_hashes(export, INPUT_NAMES, sha)
     if before != after:
         raise ValueError("input changed during extraction")
     return {"schema_version": 2, "kind": "vrfkit_section_packet_timeline",

@@ -17,7 +17,7 @@ from effect_links import REFERENCES, actor_ref, witness
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from reload_evidence import ORDER, _prior
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 SOURCES = {**CAUSERS, HAWK: GUIDE}
 CLASSES = SOURCES | ITEMS
@@ -111,11 +111,11 @@ class Sources:
                 self.items[path].append(a)
         _pair(self.tracks)
 
-    @classmethod
-    def read(cls, export, roster, slots):
+    @staticmethod
+    def mask(roster):
         ids = [a for a, r in roster.actors.opens.items() if r["class_path"] in CLASSES]
         if not ids:
-            return cls(roster, slots, ())
+            return None
         actors = pa.array(ids, pa.uint32())
         paths = pa.array(list(CLASSES))
         names = pa.array(list(REFERENCES))
@@ -123,11 +123,18 @@ class Sources:
 
         def mask(batch):
             actor = pc.is_in(batch.column("actor_net_guid"), actors)
-            path = pc.is_in(text(batch, "group_path"), paths)
-            name = pc.is_in(text(batch, "field_name"), names)
+            path = text_mask(batch, "group_path", pc.is_in, paths)
+            name = text_mask(batch, "field_name", pc.is_in, names)
             slot = pc.is_in(batch.column("handle"), handles)
             return pc.and_kleene(actor, pc.or_kleene(name, pc.and_kleene(path, slot)))
 
+        return mask
+
+    @classmethod
+    def read(cls, export, roster, slots):
+        mask = cls.mask(roster)
+        if mask is None:
+            return cls(roster, slots, ())
         probe = ["actor_net_guid", "group_path", "field_name", "handle"]
         return cls(roster, slots, iter_selected(export / "fields.parquet", FIELDS, mask, probe_columns=probe))
 

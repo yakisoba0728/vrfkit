@@ -6,7 +6,7 @@ import support  # Puts tools/ on sys.path.
 import patch_components as pc
 from patch_effects import Patch
 from wire_bits import WireError
-from wire_fixtures import field_row, packed
+from wire_fixtures import field_row, malformed_windows, packed
 
 GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
 DEADEYE = "/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C"
@@ -37,6 +37,13 @@ def read(r, version="13.05", owner=DEADEYE, decl=MEMBERS, guids=GUIDS):
 
 
 class ComponentTests(unittest.TestCase):
+    def test_vector_and_attach_require_binary_windows_and_integer_widths(self):
+        for valid, reason in ((row(9, struct.pack("<ddd", 565, 565, 565)), "component_vector_width"),
+                              (row(14, b"\x01", bit_count=1), "component_attach_bit")):
+            for bad in malformed_windows(valid):
+                with self.subTest(row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    read(bad)
+
     def test_prefix_rows_keep_original_identity_and_exact_wire(self):
         for h, raw, bits, value in (
                 (1, b"\x01", 1, True), (14, b"\x01", 1, True), (2, packed(204), 16, 204),
@@ -52,6 +59,17 @@ class ComponentTests(unittest.TestCase):
                 self.assertEqual(got["value"], value)
                 self.assertIs(type(got["value"]), type(value))
                 self.assertEqual(got.get("element_declaration"), MEMBERS[5] if h == 4 else None)
+
+    def test_prefix_overlay_requires_exact_parquet_type(self):
+        for r in (row(14, b"\x01", bit_count=1, value_bool=1),
+                  row(14, b"\x00", bit_count=1, value_bool=0.0),
+                  row(1, b"\x01", bit_count=1, value_bool=1.0),
+                  row(21, struct.pack("<i", 40), value_i64=40.0),
+                  row(21, bytes(4), value_i64=False),
+                  row(2, packed(204), value_i64=204.0),
+                  row(14, b"\x01", bit_count=1, value_bool=True, value_i64=1)):
+            with self.subTest(row=r), self.assertRaisesRegex(WireError, "^component_overlay$"):
+                read(r)
 
     def test_final_handle_reuses_early_vector_handles(self):
         for h, xyz in [(20, [-1.25, -2.5, 3.75]), (21, [160.0] * 3)]:

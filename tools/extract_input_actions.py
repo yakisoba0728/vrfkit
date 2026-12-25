@@ -8,21 +8,20 @@ credit. See docs/INPUT_EVENTS.md for the measured scope.
 """
 from __future__ import annotations
 
-import argparse
-from collections import Counter, defaultdict
-import json
+from collections import Counter, defaultdict, namedtuple
+from contextlib import closing
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from extract_input_events import EVENT_DATA, PLAYER_ID, RPC
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from extract_input_events import EVENT_DATA, OTHER_TYPED, PLAYER_ID, RPC
 from input_event import BUILDS, decode
 from input_releases import annotate
 from inventory_slots import InventoryState, SLOT_FIELDS, reference
-from wire_bits import Bits, WireError, iter_selected, read_parquet, text
+from wire_bits import (PendingTuples, WireError, column_records, iter_selected, raw_hex,
+                       read_parquet, text_mask, valid_window)
 
 CONTROLLER = "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache"
 ARGUMENTS = f"/Script/ShooterGame.ReplayPlayerController:{RPC}"
@@ -40,6 +39,13 @@ STATES = {
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet")
 COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")
 COLUMNS = [*COORDINATES, "field_name", "handle", "compatible_checksum", "raw_bits", "bit_count", "value_i64"]
+PENDING_LIMIT = 64 << 20  # Retained Arrow buffers when sharing another reader's scan.
+COORDINATE_COUNT = len(COORDINATES)
+_ActionRow = namedtuple("_ActionRow", [*COLUMNS, "other_typed"])
+PARAMETER_FIELDS = frozenset((PLAYER_ID, EVENT_DATA))
+STATE_FIELDS = frozenset(("PlayerId", "SpawnedCharacter"))
+MASK_NAMES = pa.array([PLAYER_ID, EVENT_DATA, *sorted(STATE_FIELDS),
+                       *sorted(name for _, name in SLOT_FIELDS)])
 COUNTERS = ("parameter_rows", "calls", "decoded", "rejected", "state_rows", "invalid_state_rows",
             "inventory_rows", "invalid_inventory_rows", "resolved_characters", "unresolved_characters",
             "item_references", "unresolved_item_classes", "negative_one_times", "slot_lookups")
@@ -62,7 +68,7 @@ def _declared(manifest):
 def _classes(export):
     classes = {}
     actors = read_parquet(export / "actors.parquet", columns=["event", "actor_net_guid", "class_path"])
-    for row in actors.to_pylist():
+    for row in column_records(actors):
         if row["event"] == "open":
             guid, path = row["actor_net_guid"], row["class_path"]
             if classes.setdefault(guid, path) != path:
@@ -71,11 +77,13 @@ def _classes(export):
 
 
 def _id(row):
-    bits = Bits(row["raw_bits"], row["bit_count"])
-    if bits.remaining() != 32 or row["compatible_checksum"] != ID_CHECKSUM:
+    if not valid_window(row.raw_bits, row.bit_count):
+        raise WireError("invalid_window")
+    if row.bit_count != 32 or row.compatible_checksum != ID_CHECKSUM:
         raise WireError("player_id_identity")
-    value = bits.i32()
-    if row["value_i64"] is not None and value != row["value_i64"]:
+    value = int.from_bytes(row.raw_bits, "little", signed=True)
+    typed = row.value_i64
+    if row.other_typed or (typed is not None and (type(typed) is not int or value != typed)):
         raise WireError("player_id_disagreement")
     return value
 
@@ -90,20 +98,22 @@ class Characters:
         self.characters = {}
 
     def observe(self, ordinal, row):
-        actor = row["actor_net_guid"]
-        if row["field_name"] == "PlayerId":
+        actor = row.actor_net_guid
+        if row.field_name == "PlayerId":
             if actor in self.ids:
                 del self.states[self.ids.pop(actor)][actor]
-            if row["handle"] != 14:
+            if row.handle != 14:
                 raise WireError("state_id_handle")
             pid = _id(row)
             self.ids[actor] = pid
             self.states[pid][actor] = ordinal
         else:
             self.characters.pop(actor, None)
-            if row["handle"] != 198 or row["compatible_checksum"] != 1413303948:
+            if row.handle != 198 or row.compatible_checksum != 1413303948:
                 raise WireError("spawn_identity")
-            pawn = reference(row["raw_bits"], row["bit_count"], row["value_i64"])
+            if row.other_typed:
+                raise WireError("reference_disagreement")
+            pawn = reference(row.raw_bits, row.bit_count, row.value_i64)
             self.characters[actor] = (ordinal, pawn)
 
     def lookup(self, pid):
@@ -112,29 +122,29 @@ class Characters:
             return {"status": "unknown_player_id"}
         if len(states) != 1:
             return {"status": "ambiguous_player_id"}
-        (actor, ordinal), = states.items()
-        entry = {"state_net_guid": actor, "state_id_row_ordinal": ordinal}
+        (actor, state_ordinal), = states.items()
         spawn = self.characters.get(actor)
         if spawn is None:
-            return {**entry, "status": "no_character_observed"}
+            return {"state_net_guid": actor, "state_id_row_ordinal": state_ordinal,
+                    "status": "no_character_observed"}
         ordinal, pawn = spawn
-        return {**entry, "status": "mapped" if pawn else "cleared", "character_net_guid": pawn,
-                "spawn_row_ordinal": ordinal}
+        return {"state_net_guid": actor, "state_id_row_ordinal": state_ordinal,
+                "status": "mapped" if pawn else "cleared",
+                "character_net_guid": pawn, "spawn_row_ordinal": ordinal}
 
 
 def _window(pair):
     if pair is None:
         return None
     ordinal, row = pair
-    raw = row["raw_bits"]
-    return {"physical_row_ordinal": ordinal, "handle": row["handle"],
-            "compatible_checksum": row["compatible_checksum"], "bit_count": row["bit_count"],
-            "raw_bits_hex": raw.hex() if raw is not None else None}
+    return {"physical_row_ordinal": ordinal, "handle": row.handle,
+            "compatible_checksum": row.compatible_checksum, "bit_count": row.bit_count,
+            "raw_bits_hex": raw_hex(row.raw_bits)}
 
 
 def _record(player, data, build, declared, characters, inventory, classes):
     first = (player or data)[1]
-    event = {"identity": {key: first[key] for key in COORDINATES},
+    event = {"identity": dict(zip(COORDINATES, first)),
              "player_parameter": _window(player), "data_parameter": _window(data),
              "player_id": None, "association": None, "input": None, "slot_observation": None}
     try:
@@ -145,11 +155,13 @@ def _record(player, data, build, declared, characters, inventory, classes):
         if not declared:
             raise WireError("rpc_declaration")
         p, d = player[1], data[1]
-        if (p["group_path"] != CONTROLLER or p["handle"] != 0 or d["handle"] != 0
-                or d["compatible_checksum"] != DATA_CHECKSUM):
+        if (p.group_path != CONTROLLER or p.handle != 0 or d.handle != 0
+                or d.compatible_checksum != DATA_CHECKSUM):
             raise WireError("route_identity")
         pid = _id(p)
-        value = decode(d["raw_bits"], d["bit_count"], build)
+        if d.value_i64 is not None or d.other_typed:
+            raise WireError("input_data_overlay")
+        value = decode(d.raw_bits, d.bit_count, build)
         association = characters.lookup(pid)
         if value["tag"] in (4, 8):
             ref = value["item_net_guid"]
@@ -164,40 +176,57 @@ def _record(player, data, build, declared, characters, inventory, classes):
     return event
 
 
-def _observations(export, build, declared, counts, reasons):
-    names = pa.array([PLAYER_ID, EVENT_DATA, "PlayerId", "SpawnedCharacter", *sorted(n for _, n in SLOT_FIELDS)])
+def _mask(batch):
+    return text_mask(batch, "field_name",
+                     pc.is_in, MASK_NAMES)
 
-    def mask(batch):
-        return pc.is_in(text(batch, "field_name"), value_set=names)
 
+def pending_rows():
+    """Collect input rows during a wider fields scan without decoding them yet."""
+    return PendingTuples(_mask, COLUMNS, limit_bytes=PENDING_LIMIT, presence=OTHER_TYPED)
+
+
+def _observations(export, build, declared, counts, reasons, collected):
+    if collected is None or collected.overflow:
+        rows = iter_selected(export / "fields.parquet", COLUMNS, _mask, as_tuple=True,
+                             presence=OTHER_TYPED)
+    else:
+        rows = iter(collected)
+    with closing(rows):
+        yield from _records(export, build, declared, counts, reasons, rows)
+
+
+def _records(export, build, declared, counts, reasons, rows):
     characters = Characters()
     inventory = InventoryState()
     classes = _classes(export)
+    valid_build = build in BUILDS
 
     def record(player, data):
         return _record(player, data, build, declared, characters, inventory, classes)
 
     pending = None
-    for ordinal, row in iter_selected(export / "fields.parquet", COLUMNS, mask):
-        group, name = row["group_path"], row["field_name"]
+    for ordinal, values in rows:
+        row = _ActionRow._make(values)
+        group, name = row.group_path, row.field_name
         if pending is not None:
             number, previous = pending
             if (name == EVENT_DATA and number + 1 == ordinal
-                    and all(previous[k] == row[k] for k in COORDINATES)):
+                    and previous[:COORDINATE_COUNT] == row[:COORDINATE_COUNT]):
                 counts["parameter_rows"] += 1
                 yield record(pending, (ordinal, row))
                 pending = None
                 continue
             yield record(pending, None)
             pending = None
-        if name in (PLAYER_ID, EVENT_DATA):
+        if name in PARAMETER_FIELDS:
             counts["parameter_rows"] += 1
             if name == PLAYER_ID:
                 pending = (ordinal, row)
             else:
                 yield record(None, (ordinal, row))
-        elif build in BUILDS:
-            if group in STATES and name in ("PlayerId", "SpawnedCharacter"):
+        elif valid_build:
+            if group in STATES and name in STATE_FIELDS:
                 target, kind = characters, "state"
             elif (group, name) in SLOT_FIELDS:
                 target, kind = inventory, "inventory"
@@ -208,7 +237,7 @@ def _observations(export, build, declared, counts, reasons):
                 if kind == "state":
                     target.observe(ordinal, row)
                 else:
-                    target.observe(ordinal, row, build)
+                    target.observe(ordinal, row._asdict(), build)
             except WireError as error:
                 counts[f"invalid_{kind}_rows"] += 1
                 reasons[str(error)] += 1
@@ -216,13 +245,13 @@ def _observations(export, build, declared, counts, reasons):
         yield record(pending, None)
 
 
-def observations(export, manifest, counts, reasons):
+def observations(export, manifest, counts, reasons, *, collected=None):
     """The same ordered observations used by the full action report."""
-    return _observations(export, manifest["replay_build"], _declared(manifest), counts, reasons)
+    return _observations(export, manifest["replay_build"], _declared(manifest), counts, reasons, collected)
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build, declared = manifest["replay_build"], _declared(manifest)
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     tags = Counter(dict.fromkeys(("0", "1", "3", "4", "8", "10"), 0))
@@ -232,11 +261,11 @@ def write(export, stage):
     releases = Counter(dict.fromkeys(("batches", "compact", "extended", "calls", "timed", "slots",
                                       "trailing_slot_zero", "jump", "interaction"), 0))
     stream = observations(export, manifest, counts, state_errors)
-    with out.open("w", encoding="utf-8", newline="\n") as handle, \
+    with closing(stream), out.open("w", encoding="utf-8", newline="\n") as handle, \
             batches.open("w", encoding="utf-8", newline="\n") as grouped:
         for batch, record in annotate(stream, build):
             if batch is not None:
-                grouped.write(json.dumps(batch, separators=(",", ":"), allow_nan=False) + "\n")
+                write_line(grouped, batch)
                 releases["batches"] += 1
                 releases[batch["family"]] += 1
                 releases["calls"] += batch["action_count"]
@@ -246,7 +275,7 @@ def write(export, stage):
                 releases["jump"] += batch["jump_release"]
                 releases["interaction"] += batch["interaction_release"]
             counts["calls"] += 1
-            handle.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            write_line(handle, record)
             value = record["input"]
             if value is None:
                 counts["rejected"] += 1
@@ -284,18 +313,10 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"input-actions: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "tags", "release_counts", "rejection_reasons", "association_errors"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"] or receipt["association_errors"]))
+    return run_report_cli(
+        __doc__, extract, "input-actions",
+        summaries=("counts", "tags", "release_counts", "rejection_reasons", "association_errors"),
+        error_detail=True, failure=lambda r: r["rejection_reasons"] or r["association_errors"])
 
 
 if __name__ == "__main__":

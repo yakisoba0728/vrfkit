@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_death_payload
+from wire_bits import raw_hex
 
 BOMB = "DmgType_ObjectiveBombPlantExplosion"
 PACKAGES = {"/Game/" + BOMB, "/Game/GameModes/Bomb/" + BOMB}
@@ -21,9 +22,8 @@ class Deaths:
         issue = validate_death_payload(row) if row["group"] == "characterDeath" else "group"
         if issue is None:
             self.events[row["word1"]].append((i, row["time1"], row["word0"]))
-        raw = row["raw_payload"]
         return {"event_row_ordinal": i, "status": issue or "decoded",
-                "raw_payload_hex": raw.hex() if raw is not None else None,
+                "raw_payload_hex": raw_hex(row["raw_payload"]),
                 **{key: row[key] for key in ("time1", "word0", "word1")}}
 
     def for_hit(self, hit):

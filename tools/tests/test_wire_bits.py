@@ -3,8 +3,10 @@
 Windows are built by wire_fixtures.py from the format, never by the module under
 test, so a reader that is wrong in the same way as its writer would still fail.
 """
+import struct
 import unittest
 import unittest.mock
+import weakref
 
 import numpy as np
 import pyarrow as pa
@@ -198,6 +200,20 @@ class PackedTests(unittest.TestCase):
             wire.Bits(bytes([0x01]), 8).packed()
         self.assertEqual(str(raised.exception), wire.Bits.TRUNCATED)
 
+    def test_nonminimal_termination_and_fifth_byte_error_precedence(self):
+        for n in range(1, 5):
+            raw = b"\x03" * n + b"\x00"
+            exact = wire.ExactBits(raw, len(raw) * 8)
+            with self.subTest(length=n + 1), self.assertRaisesRegex(wire.WireError, "nonminimal_packed"):
+                exact.packed()
+            self.assertEqual(exact.remaining(), 0)
+            self.assertEqual(wire.Bits(raw, len(raw) * 8).packed(), sum(1 << (i * 7) for i in range(n)))
+        for runaway, reason in ((False, "packed_overflow"), (True, "packed_unterminated")):
+            bits = wire.Bits(b"\xff" * 5 + b"\0", 48)
+            with self.assertRaisesRegex(wire.WireError, reason):
+                bits.packed(runaway_first=runaway)
+            self.assertEqual(bits.remaining(), 8)
+
     def test_array_bits_name_the_array_reasons(self):
         for reason, build in (
                 (wire.ArrayBits.TRUNCATED, lambda: wire.ArrayBits(b"\x01", 8)),
@@ -210,6 +226,16 @@ class PackedTests(unittest.TestCase):
 
 
 class SerializeIntTests(unittest.TestCase):
+    def test_short_read_consumes_only_the_child_window(self):
+        for n in range(8):
+            parent = bits_of((3, 2), (0, n), (1, 1))
+            parent.read(2)
+            child = parent.take(n)
+            with self.subTest(length=n), self.assertRaisesRegex(wire.WireError, "truncated"):
+                child.serialize_int(129)
+            self.assertEqual(child.remaining(), 0)
+            self.assertEqual(parent.read(1), 1)
+
     def test_width_depends_on_the_bits_read(self):
         # max 5: bit 1, bit 2, then value+mask(4) < 5 only when value is 0.
         self.assertEqual(bits_of((0b0, 1), (0b0, 1), (0b0, 1)).serialize_int(5), 0)
@@ -288,7 +314,8 @@ class ParseArrayTests(unittest.TestCase):
 
     def test_a_window_that_disagrees_with_its_bit_count_is_refused(self):
         raw, count = array([])
-        for args in ((None, 8), (raw, 0), (raw, count + 8), (raw, str(count))):
+        for args in ((None, 8), (raw, 0), (raw, count + 8), (raw, str(count)), (1, 8),
+                     (bytearray(raw), count), (memoryview(raw), count), ("x", 8)):
             with self.subTest(args=args), self.assertRaisesRegex(wire.InputError, "invalid raw array window"):
                 wire.parse_array(*args)
 
@@ -332,6 +359,22 @@ class ParseArrayTests(unittest.TestCase):
 
 
 class LeafDecoderTests(unittest.TestCase):
+    def test_required_and_optional_vectors_preserve_zero_sign_and_failure_reasons(self):
+        raw = struct.pack("<3d", -0., 2., 3.)
+        point = wire.require_vector_double(raw, 192, "width", "value")
+        self.assertEqual(struct.pack("<3d", *point), raw)
+        self.assertEqual(wire.vector_double(None, raw, 192), (point, "raw"))
+        self.assertEqual(wire.vector_double("(0,2,3)", raw, 192), (None, "disagree"))
+        self.assertEqual(wire.vector_double("(-0,2,3)", None, None), (point, "typed"))
+        for data, width in ((raw, 191), (raw, 192.), (raw[:-1], 192), (None, 192)):
+            with self.subTest(width=width, data=data), self.assertRaisesRegex(wire.WireError, "^width$"):
+                wire.require_vector_double(data, width, "width", "value")
+        for x in (float("nan"), float("inf"), float("-inf")):
+            data = struct.pack("<3d", 1., x, 0.)
+            self.assertEqual(wire.vector_double(None, data, 192), (None, "nonfinite"))
+            with self.assertRaisesRegex(wire.WireError, "^value$"):
+                wire.require_vector_double(data, 192, "width", "value")
+
     def test_exact_ref_must_fill_its_leaf(self):
         raw = packed(300)
         self.assertEqual(wire.exact_ref(raw, len(raw) * 8), 300)
@@ -355,6 +398,13 @@ class LeafDecoderTests(unittest.TestCase):
         self.assertEqual(wire.weapon_theme(*self.weapon("\uac00\ub098", utf16=True)), "\uac00\ub098")
         self.assertEqual(wire.weapon_theme(*self.weapon("")), "")
 
+    def test_weapon_theme_reports_bad_unicode_as_an_input_error(self):
+        # Invalid UTF-8 lead byte and an unpaired high surrogate.
+        for length, payload in ((2, b"\xff\0"), (-2, b"\0\xd8\0\0")):
+            window = BitWriter().write(1, 1).write(length & 0xFFFFFFFF, 32).raw(payload, 8 * len(payload))
+            with self.subTest(length=length), self.assertRaisesRegex(wire.InputError, "WeaponTheme encoding"):
+                wire.weapon_theme(*window.to_bytes())
+
     def test_weapon_theme_rejects_each_framing_difference(self):
         cases = {
             "leading bit": self.weapon("Prime", lead=0),
@@ -372,6 +422,191 @@ class LeafDecoderTests(unittest.TestCase):
 
 
 class ParquetHelperTests(TempDirTestCase):
+    def test_shared_filters_keep_overlap_nulls_and_original_ordinals(self):
+        path = self.tmp() / "rows.parquet"
+        table = pa.table({"a": [False, None, True, None, True, False],
+                          "b": [False, False, None, True, True, False],
+                          "name": pa.array(["z", "a", None, "b", "c", "c"]).dictionary_encode()})
+        pq.write_table(table, path, row_group_size=3)
+        second = wire.PendingRows(lambda batch: batch.column("b"))
+        disabled = wire.PendingRows(None)
+        named = wire.PendingRows(lambda batch: wire.text_mask(batch, "name", pa.compute.equal, "c"))
+        tuples = wire.PendingTuples(
+            lambda batch: wire.text_mask(batch, "name", pa.compute.equal, "c"), ["name", "a"],
+            limit_bytes=1 << 20)
+        with retained_parquet_readers() as readers:
+            rows = list(wire.iter_selected(path, table.column_names, lambda batch: batch.column("a"),
+                                           batch_size=2, collect=(second, disabled, named, tuples)))
+            self.assertEqual(len(readers), 1)
+            self.assertTrue(readers[0].closed)
+        other, labels = list(second), list(named)
+        self.assertEqual([[(i, r["name"]) for i, r in group] for group in (rows, other, labels)],
+                         [[(2, None), (4, "c")], [(3, "b"), (4, "c")], [(4, "c"), (5, "c")]])
+        self.assertIs(rows[-1][1], other[-1][1])
+        self.assertIs(rows[-1][1], labels[0][1])
+        self.assertEqual(list(tuples), [(4, ("c", True)), (5, ("c", False))])
+        self.assertEqual(list(disabled), [])
+        self.assertEqual(list(second), [])
+
+    def test_pending_tuples_projects_ordered_rows_across_batches_nulls_and_unlinked_file(self):
+        path = self.tmp() / "tuples.parquet"
+        pq.write_table(pa.table({
+            "i": [0, 1, 2, 3, 4, 5, 6],
+            # A large unselected dictionary entry must not force a rescan.
+            "v": pa.array(["a", "b" * 8192, None, "c", None, "d", "e"]).dictionary_encode(),
+            "flag": [True, None, False, True, True, None, True],
+            "extra": list("ABCDEFG"),
+        }), path, row_group_size=4)
+        pending = wire.PendingTuples(lambda batch: batch.column("flag"), ["v", "i"],
+                                     limit_bytes=512)
+        with retained_parquet_readers() as readers:
+            rows = list(wire.iter_selected(path, ["extra", "i", "flag", "v"],
+                                           lambda batch: wire.pc.equal(batch["i"], -1),
+                                           batch_size=4, collect=[pending]))
+            self.assertTrue(readers and all(reader.closed for reader in readers))
+        path.unlink()
+        self.assertEqual(rows, [])
+        self.assertFalse(pending.overflow)
+        rows = iter(pending)
+        self.assertEqual(next(rows), (0, ("a", 0)))
+        rows.close()
+        self.assertEqual(list(pending), [(3, ("c", 3)), (4, (None, 4)), (6, ("e", 6))])
+        self.assertEqual(list(pending), [])
+
+    def test_presence_keeps_false_zero_and_empty_strings_across_pending_and_fallback(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [True, False, True, True, True],
+                                 "n": [None, None, 0., None, None],
+                                 "b": [False, True, None, None, None],
+                                 "s": pa.array([None, None, None, "", None]).dictionary_encode()}),
+                       path, row_group_size=3)
+        mask = lambda batch: batch["keep"]
+        check = ("extra", ("missing", "s", "n", "b"))
+        expected = [(0, True), (2, True), (3, True), (4, False)]
+        rows = wire.iter_selected(path, ["keep"], mask, presence=check, as_tuple=True)
+        self.assertEqual(list(rows), [(i, (True, flag)) for i, flag in expected])
+        for budget in (512, 0):
+            with self.subTest(budget=budget):
+                pending = wire.PendingTuples(mask, ["keep"], limit_bytes=budget, presence=check)
+                rows = wire.iter_selected(path, ["keep"], mask, collect=[pending], batch_size=2)
+                self.assertEqual(list(rows), [(i, {"keep": True}) for i, _ in expected])
+                self.assertEqual(pending.overflow, budget == 0)
+                self.assertEqual(list(pending.dict_rows(path)),
+                                 [(i, {"keep": True, "extra": flag}) for i, flag in expected])
+
+    def test_presence_omits_missing_dict_keys_and_needs_no_schema_prescan(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [True]}), path)
+        mask = lambda batch: batch["keep"]
+        check = ("extra", ("absent",))
+        columns = ["keep", "legacy"]
+        pending = wire.PendingTuples(mask, columns, limit_bytes=512, presence=check)
+        expected = [(0, {"keep": True, "extra": False})]
+        with retained_parquet_readers() as readers:
+            primary = wire.iter_selected(path, ["keep"], mask, collect=[pending])
+            self.assertEqual(list(primary), [(0, {"keep": True})])
+            self.assertEqual(len(readers), 1)
+            self.assertEqual(list(pending.dict_rows(path)), expected)
+            self.assertEqual(len(readers), 2)
+            self.assertTrue(all(reader.closed for reader in readers))
+        with self.assertRaises(KeyError):
+            list(wire.iter_selected(path, columns, mask, as_tuple=True, presence=check))
+
+    def test_pending_dicts_replay_only_incomplete_selections(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"keep": [False, True], "value": ["x", "y"]}), path)
+        mask = lambda batch: batch["keep"]
+        columns = ["value", "keep"]
+        good, full, legacy = (wire.PendingTuples(mask, names, limit_bytes=limit) for names, limit in (
+            (columns, 1024), (columns, 1), ([*columns, "optional"], 1024)))
+        primary = wire.iter_selected(path, ["keep"], mask, require_columns=True,
+                                     collect=(good, full, legacy))
+        self.assertEqual(list(primary), [(1, {"keep": True})])
+        with retained_parquet_readers() as readers:
+            for pending, count in ((good, 0), (full, 1), (legacy, 2)):
+                self.assertEqual(list(pending.dict_rows(path)), [(1, {"value": "y", "keep": True})])
+                self.assertEqual(len(readers), count)
+                self.assertTrue(all(reader.closed for reader in readers))
+
+    def test_pending_tuples_defers_secondary_errors_and_keeps_primary_first(self):
+        path = self.tmp() / "errors.parquet"
+        pq.write_table(pa.table({"a": [True, False, True], "v": ["x", "y", "z"]}), path)
+        primary = lambda batch: batch.column("a")
+        missing_mask = wire.PendingTuples(lambda batch: batch.column("absent"), ["v"],
+                                          limit_bytes=1 << 20)
+        rows = list(wire.iter_selected(path, ["a", "v"], primary, batch_size=1, collect=[missing_mask]))
+        self.assertEqual([(i, r["a"], r["v"]) for i, r in rows], [(0, True, "x"), (2, True, "z")])
+        with self.assertRaisesRegex(KeyError, "absent"):
+            list(missing_mask)
+        missing_column = wire.PendingTuples(lambda batch: batch.column("a"), ["v", "missing"],
+                                            limit_bytes=1 << 20)
+        rows = list(wire.iter_selected(path, ["a", "v", "missing"], primary,
+                                       batch_size=1, collect=[missing_column]))
+        self.assertEqual([i for i, _ in rows], [0, 2])
+        with self.assertRaisesRegex(KeyError, "missing"):
+            next(iter(missing_column))
+        deferred = wire.PendingTuples(lambda batch: batch.column("secondary_absent"), ["v"],
+                                      limit_bytes=1 << 20)
+        with self.assertRaisesRegex(KeyError, "primary_absent"):
+            list(wire.iter_selected(path, ["a", "v"], lambda batch: batch.column("primary_absent"),
+                                    collect=[deferred]))
+        with self.assertRaisesRegex(ValueError, "one boolean per input row"):
+            list(wire.iter_selected(path, ["a", "v"], lambda batch: pa.array([True]),
+                                    collect=[wire.PendingTuples(lambda batch: batch.column("absent"), ["v"],
+                                                                limit_bytes=1 << 20)]))
+
+    def test_pending_tuples_overflow_flag_and_bounded_fallback(self):
+        path = self.tmp() / "bounded.parquet"
+        table = pa.table({"i": list(range(6)), "v": pa.array(list("abcdef")).dictionary_encode()})
+        pq.write_table(table, path, row_group_size=2)
+        mask = lambda batch: wire.pc.equal(wire.pc.bit_wise_and(batch["i"], 1), 1)
+        expected = [(1, ("b", 1)), (3, ("d", 3)), (5, ("f", 5))]
+        for limit, overflows in ((1 << 20, False), (0, True), (1, True)):
+            with self.subTest(limit=limit):
+                pending = wire.PendingTuples(mask, ["v", "i"], limit_bytes=limit)
+                rows = list(wire.iter_selected(path, ["i", "v"], mask, batch_size=2, collect=[pending]))
+                self.assertEqual([(i, r["v"]) for i, r in rows], [(1, "b"), (3, "d"), (5, "f")])
+                self.assertEqual(pending.overflow, overflows)
+                if overflows:
+                    with self.assertRaises(RuntimeError):
+                        list(pending)
+                    self.assertEqual(list(wire.iter_selected(path, ["v", "i"], mask, as_tuple=True)),
+                                     expected)
+                else:
+                    self.assertEqual(list(pending), expected)
+
+    def test_secondary_filter_errors_are_raised_when_drained(self):
+        path = self.tmp() / "rows.parquet"
+        pq.write_table(pa.table({"a": [True, False, True]}), path)
+        primary = lambda batch: batch.column("a")
+        missing = wire.PendingRows(lambda batch: batch.column("absent"))
+        rows = list(wire.iter_selected(path, ["a"], primary, batch_size=1, collect=(missing,)))
+        self.assertEqual([i for i, _ in rows], [0, 2])
+        with self.assertRaisesRegex(KeyError, "absent"):
+            list(missing)
+        for malformed in (pa.scalar(True), pa.array([False]), pa.array([1, 2, 3])):
+            with self.assertRaisesRegex(ValueError, "one boolean per input row"):
+                bad = wire.PendingRows(lambda batch: malformed)
+                list(wire.iter_selected(path, ["a"], primary, collect=(bad,)))
+        with self.assertRaisesRegex(ValueError, "full scan"):
+            list(wire.iter_selected(path, ["a"], primary, collect=(missing,), probe_columns=["a"]))
+
+    def test_sparse_labels_probe_without_renumbering_or_losing_projection(self):
+        path = self.tmp() / "rows.parquet"
+        table = pa.table({"label": pa.array(["skip", "skip", "x", None, "y", "x"]).dictionary_encode(),
+                          "event": ["open", "open", "open", "open", "open", "close"],
+                          "value": [0, 1, 2, 3, 4, 5], "other": [True] * 6})
+        pq.write_table(table, path, row_group_size=2)
+        matches = wire.iter_text_matches(path, ["value", "label"], event="open", label=("x", "y"))
+        self.assertEqual(list(matches), [
+            (2, {"value": 2, "label": "x", "event": "open"}),
+            (4, {"value": 4, "label": "y", "event": "open"})])
+        self.assertEqual(list(wire.iter_text_matches(path, [], label=[])), [])
+        with self.assertRaisesRegex(KeyError, "missing"):
+            list(wire.iter_text_matches(path, ["missing"], event="never"))
+        with self.assertRaisesRegex(ValueError, "text filter"):
+            list(wire.iter_text_matches(path, ["value"]))
+
     def export(self):
         root = self.tmp()
         pq.write_table(pa.table({"net_guid": pa.array([1, 2, 3], pa.uint32()),
@@ -401,10 +636,50 @@ class ParquetHelperTests(TempDirTestCase):
         with self.assertRaisesRegex(wire.InputError, "repeats a NetGUID"):
             wire.load_net_guids(root, "path")
 
+    def test_registry_keys_cannot_be_coerced_to_integers(self):
+        root = self.tmp()
+        path = root / "net_guids.parquet"
+        for name in ("net_guid", "outer_net_guid"):
+            for value in (True, "1", 1.0, -1, 2**32, None):
+                with self.subTest(name=name, value=value):
+                    data = {"net_guid": [1], "outer_net_guid": [None]}
+                    data[name] = [value]
+                    pq.write_table(pa.table(data), path)
+                    if name == "outer_net_guid" and value is None:
+                        self.assertEqual(wire.load_net_guids(root, name), {1: None})
+                    else:
+                        with self.assertRaisesRegex(ValueError, name):
+                            wire.read_net_guids(root, "outer_net_guid")
+
+    def test_registry_accepts_alternate_integer_widths_without_losing_nulls(self):
+        root = self.tmp()
+        table = pa.table({"net_guid": pa.array([1, 2**32 - 1], pa.uint64()),
+                          "outer_net_guid": pa.array([None, 0], pa.int16())})
+        for size in (0, 2):
+            with self.subTest(size=size):
+                pq.write_table(table.slice(0, size), root / "net_guids.parquet")
+                self.assertEqual(wire.read_net_guids(root, "outer_net_guid"),
+                                 ([1, 2**32 - 1][:size], [[None, 0][:size]]))
+
+    def test_registry_paths_must_be_text_only_when_requested(self):
+        root = self.tmp()
+        for paths in (pa.nulls(2), pa.array(["/a", None], pa.large_string()).dictionary_encode(),
+                      pa.array([1, None]), pa.array([None, None], pa.int32())):
+            with self.subTest(kind=paths.type):
+                pq.write_table(pa.table({"net_guid": [1, 2], "path": paths}), root / "net_guids.parquet")
+                self.assertEqual(wire.read_net_guids(root), ([1, 2], []))
+                if pa.types.is_integer(paths.type):
+                    with self.assertRaisesRegex(ValueError, "path"):
+                        wire.read_net_guids(root, "path")
+                else:
+                    self.assertEqual(wire.read_net_guids(root, "path"), ([1, 2], [paths.to_pylist()]))
+
     def test_read_parquet_closes_its_input_before_returning(self):
         root = self.export()
-        with retained_parquet_readers():
+        with retained_parquet_readers() as readers:
             table = wire.read_parquet(root / "net_guids.parquet", columns=["net_guid"])
+            self.assertTrue(readers)
+            self.assertTrue(all(reader.closed for reader in readers))
         self.assertEqual(table.column("net_guid").to_pylist(), [1, 2, 3])
         # The file is free to be replaced at once (the Windows failure this prevents).
         (root / "net_guids.parquet").unlink()
@@ -442,11 +717,17 @@ class ParquetHelperTests(TempDirTestCase):
         expected = list(wire.iter_selected(path, ["t", "v"], mask))
         calls = []
         original = pq.ParquetFile.iter_batches
+        previous = None
 
         def spy(self_, *args, **kwargs):
+            nonlocal previous
+            if previous is not None:
+                self.assertIsNone(previous(), "previous scan still holds a batch")
             calls.append((tuple(kwargs.get("columns") or ()),
                           tuple(kwargs.get("row_groups") or ())))
-            return original(self_, *args, **kwargs)
+            for batch in original(self_, *args, **kwargs):
+                previous = weakref.ref(batch)
+                yield batch
 
         with unittest.mock.patch.object(pq.ParquetFile, "iter_batches", spy):
             got = list(wire.iter_selected(path, ["t", "v"], mask, probe_columns=["t"]))
@@ -459,6 +740,22 @@ class ParquetHelperTests(TempDirTestCase):
         pq.write_table(pa.table({"t": pa.array(range(50), pa.int64()), "v": pa.array(range(50), pa.int64())}),
                        root / "w.parquet", row_group_size=10, write_statistics=statistics)
         return root / "w.parquet"
+
+    def test_probe_columns_are_required_even_when_no_row_group_is_read(self):
+        root = self.tmp()
+        empty = root / "empty.parquet"
+        pq.write_table(pa.table({"t": pa.array([], pa.int64())}), empty)
+        path = self.window_file(root)
+        mask = lambda b: wire.pc.equal(b["t"], 0)
+        cases = ((empty, ["t"], {}), (empty, None, {"require_columns": True}),
+                 (path, ["t"], {"window": ("t", 100, 200)}))
+        for source, columns, options in cases:
+            with self.subTest(source=source.name, options=options), \
+                    self.assertRaisesRegex(KeyError, "absent"):
+                list(wire.iter_selected(source, columns, mask,
+                                        probe_columns=["t", "absent"], **options))
+        self.assertEqual(list(wire.iter_selected(path, ["t", "absent"], mask)),
+                         [(0, {"t": 0})])
 
     def test_iter_selected_window_skips_row_groups_but_keeps_ordinals(self):
         path = self.window_file(self.tmp())
@@ -502,22 +799,92 @@ class ParquetHelperTests(TempDirTestCase):
 
     def test_read_selected_returns_columns_of_selected_rows_in_order(self):
         path = self.window_file(self.tmp())
-        got = wire.read_selected(path, ["t", "v"], lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3))
-        self.assertEqual(got, {"t": [3, 19, 35], "v": [3, 19, 35]})
+        mask = lambda b: wire.pc.equal(wire.pc.bit_wise_and(b["t"], 15), 3)
+        for columns in (["t", "v"], ["t", "v", "t"]):
+            with self.subTest(columns=columns):
+                self.assertEqual(wire.read_selected(path, columns, mask),
+                                 {"t": [3, 19, 35], "v": [3, 19, 35]})
+
+    def test_empty_selection_still_requires_projected_columns(self):
+        path = self.window_file(self.tmp())
+        mask = lambda batch: wire.pc.less(batch["t"], 0)
+        self.assertEqual(wire.read_selected(path, ["t", "v"], mask), {"t": [], "v": []})
+        with self.assertRaisesRegex(KeyError, "missing"):
+            wire.read_selected(path, ["t", "missing"], mask)
+
+    def test_selected_keys_are_checked_only_on_hits_and_keep_nullable_values(self):
+        path = self.tmp() / "fields.parquet"
+        pq.write_table(pa.table({"id": [2**32 - 1, -1, None, 0],
+                                 "outer": [None, 0, 1, 2**32]}), path, row_group_size=2)
+
+        def select(mask):
+            return wire.read_selected(path, ["id", "outer"], mask,
+                                      u32_keys=("id",), nullable_u32=("outer",))
+
+        self.assertEqual(select(lambda b: wire.pc.is_null(b["outer"])),
+                         {"id": [2**32 - 1], "outer": [None]})
+        for i, key in enumerate(("id", "id", "outer")):
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, key):
+                select(lambda b: wire.pc.equal(b["outer"], [0, 1, 2**32][i]))
+
+    def test_required_columns_must_be_unambiguous_even_without_rows(self):
+        path = self.tmp() / "empty.parquet"
+        empty = pa.array([], pa.int32())
+        pq.write_table(pa.Table.from_arrays([empty] * 3, names=["t", "v", "v"]), path)
+        mask = lambda batch: wire.pc.less(batch["t"], 0)
+        self.assertEqual(wire.read_selected(path, ["t"], mask), {"t": []})
+        with self.subTest("column lists"), self.assertRaisesRegex(KeyError, "v"):
+            wire.read_selected(path, ["t", "v"], mask)
+        with self.subTest("row iterator"), self.assertRaisesRegex(KeyError, "v"):
+            list(wire.iter_selected(path, ["t", "v"], mask, require_columns=True))
 
     def test_read_parquet_does_not_use_threads_unless_asked(self):
         path = self.window_file(self.tmp())
         seen = []
-        original = pq.read_table
 
-        def spy(*args, **kwargs):
-            seen.append(kwargs.get("use_threads"))
-            return original(*args, **kwargs)
+        def spy(original):
+            def tracked(*args, **kwargs):
+                seen.append(kwargs.get("use_threads"))
+                return original(*args, **kwargs)
+            return tracked
 
-        with unittest.mock.patch.object(pq, "read_table", spy):
-            wire.read_parquet(path)
-            wire.read_parquet(path, use_threads=True)
-        self.assertEqual(seen, [False, True])
+        with unittest.mock.patch.object(pq, "read_table", spy(pq.read_table)), \
+                unittest.mock.patch.object(pq.ParquetFile, "read", spy(pq.ParquetFile.read)):
+            for options in ({}, {"filters": [("t", ">=", 4)]}):
+                wire.read_parquet(path, **options)
+                wire.read_parquet(path, use_threads=True, **options)
+        self.assertEqual(seen, [False, True, False, True])
+
+    def test_single_file_projection_preserves_order_missing_names_and_filter_semantics(self):
+        path = self.window_file(self.tmp())
+        self.assertEqual(wire.read_parquet(path, columns=["v", "t"]).column_names, ["v", "t"])
+        with self.assertRaises(pa.ArrowInvalid):
+            wire.read_parquet(path, columns=["t", "missing"])
+        rows = wire.read_parquet(path, columns=["v"], filters=[("t", "<", 3)])
+        self.assertEqual(len(rows), 3)
+
+    def test_null_predicate_rows_drop_from_probes_and_selected_batches(self):
+        path = self.tmp() / "nulls.parquet"
+        pq.write_table(pa.table({"flag": [None, None, True, None, False, True]}), path,
+                       row_group_size=2)
+        mask = lambda b: b.column("flag")
+        self.assertEqual(wire.read_selected(path, ["flag"], mask), {"flag": [True, True]})
+        self.assertEqual(list(wire.iter_selected(path, ["flag"], mask, probe_columns=["flag"])),
+                         [(2, {"flag": True}), (5, {"flag": True})])
+
+    def test_value_masks_handle_both_kinds_of_dictionary_null(self):
+        strings = pa.DictionaryArray.from_arrays(
+            pa.array([1, 0, None, 1, 0], pa.int8()), pa.array(["", None]))
+        batch = pa.RecordBatch.from_pydict({
+            "value_str": strings,
+            "value_bool": [None, False, True, None, None],
+            "value_f64": pa.nulls(5, pa.float64()),
+            "value_i64": [None, None, 0, None, None],
+        })
+        any_value, multiple = wire.value_masks(batch, with_overlap=True)
+        self.assertEqual(any_value.to_pylist(), [False, True, True, False, True])
+        self.assertEqual(multiple.to_pylist(), [False, True, True, False, False])
+        self.assertEqual(wire.value_masks(batch), (any_value, None))
 
     def test_text_casts_a_dictionary_column_to_strings(self):
         batch = pa.record_batch([pa.array(["a", "b", "a"]).dictionary_encode()], names=["n"])
@@ -565,6 +932,11 @@ class ParquetHelperTests(TempDirTestCase):
                 actual = wire.text_mask(batch, "n", observed)
                 self.assertEqual(actual.to_pylist(), predicate(wire.text(batch, "n")).to_pylist())
                 self.assertEqual(calls, [3, 1] if column is names else [80])
+            for source in (batch, pa.Table.from_batches([batch.slice(0, 7), batch.slice(7)])):
+                for predicate, arg in ((wire.pc.equal, "beta"), (wire.pc.starts_with, "a"),
+                                       (wire.pc.is_in, pa.array(["alpha", None]))):
+                    actual = wire.text_mask(source, "n", predicate, arg)
+                    self.assertEqual(actual.to_pylist(), predicate(wire.text(source, "n"), arg).to_pylist())
 
     def test_selected_strings_use_local_dictionary_indices_even_after_slicing(self):
         for kind in (pa.string(), pa.large_string()):
@@ -578,6 +950,42 @@ class ParquetHelperTests(TempDirTestCase):
             self.assertIs(result[0], result[-2])
             self.assertIs(result[2], result[-1])
 
+    def test_string_helpers_do_not_unify_narrow_dictionaries_across_chunks(self):
+        # Each dictionary fits int8, but the combined dictionary needs int16.
+        chunks = [pa.DictionaryArray.from_arrays(
+            pa.array([0, 1, 99, None, 2, 1], pa.int8()),
+            pa.array(["s99", *(f"{prefix}{n}" for n in range(99))])).slice(1, 4)
+                  for prefix in ("a", "b")]
+        values = pa.chunked_array(chunks)
+        expected = ["a0", "a98", None, "a1", "b0", "b98", None, "b1"]
+        with self.subTest(helper="values"):
+            self.assertEqual(wire.dictionary_column_to_pylist(values), expected)
+        with self.subTest(helper="flags"):
+            flags = wire.string_flags(values, lambda s: s is None or s.startswith("b"))
+            self.assertEqual(flags.to_pylist(), [False, False, True, False, True, True, True, True])
+        with self.subTest(helper="codes"):
+            codes = wire.string_codes(values, lambda s: int(s[1:]) if s else -1, pa.int16())
+            self.assertEqual(codes.to_pylist(), [0, 98, -1, 1] * 2)
+            self.assertEqual(codes.type, pa.int16())
+        with self.subTest(helper="predicate"):
+            mask = wire.text_mask(pa.table({"n": values}), "n", lambda s: wire.pc.starts_with(s, "a"))
+            self.assertEqual(mask.to_pylist(), [True, True, None, True, False, False, None, False])
+
+    def test_null_dictionary_values_and_empty_chunks_have_the_same_codes_as_plain_text(self):
+        words = [pa.array([None, "x"]), pa.array(["x", None])]
+        chunks = [pa.DictionaryArray.from_arrays(pa.array([0, None, 1], pa.int8()), d) for d in words]
+        column = pa.chunked_array(chunks)
+        for part in (column, column.slice(1, 4), pa.chunked_array([], type=column.type)):
+            with self.subTest(values=part.to_pylist()):
+                expected = [v is None for v in part.to_pylist()]
+                self.assertEqual(wire.present(part).to_pylist(), [not v for v in expected])
+                mask = wire.text_mask(pa.table({"n": part}), "n", lambda s: wire.pc.starts_with(s, "x"))
+                self.assertEqual(mask.to_pylist(), [None if v else True for v in expected])
+                self.assertEqual(wire.dictionary_column_to_pylist(part), part.to_pylist())
+                self.assertEqual(wire.string_flags(part, lambda v: v is None).to_pylist(), expected)
+                self.assertEqual(wire.string_codes(part, lambda v: int(v is None)).to_pylist(),
+                                 list(map(int, expected)))
+
     def test_selected_nullable_numbers_keep_width_sign_and_validity(self):
         for kind, values in (
             (pa.int64(), [-(2**63), None, 2**63 - 1]),
@@ -590,6 +998,25 @@ class ParquetHelperTests(TempDirTestCase):
                 result = wire.column_values(column)
                 self.assertEqual(repr(result), repr(column.to_pylist()))
                 self.assertEqual(wire.column_values(pa.nulls(3, kind)), [None] * 3)
+
+    def test_all_null_columns_preserve_dictionary_scope(self):
+        for kind in (pa.binary(), pa.large_string(), pa.list_(pa.int32())):
+            self.assertEqual(wire.column_values(pa.nulls(4, kind).slice(1)), [None] * 3)
+        values = pa.DictionaryArray.from_arrays(pa.nulls(4, pa.int8()), pa.array(["seen"]))
+        memo = {}
+        self.assertEqual(wire.column_values(pa.chunked_array([values, values]), memo), [None] * 8)
+        self.assertEqual(memo, {"seen": "seen"})
+
+    def test_only_referenced_dictionary_strings_have_to_decode(self):
+        words = pa.array([b"used word", b"\xff"]).view(pa.string())
+        column = pa.DictionaryArray.from_arrays(pa.array([1, 0, None, 0], pa.int8()), words)
+        selected = column.slice(1)
+        chunks = pa.chunked_array([selected, selected])
+        result = wire.column_values(chunks, intern={})
+        self.assertEqual(result, chunks.to_pylist())
+        self.assertIs(result[0], result[-1])
+        with self.assertRaises(UnicodeDecodeError):
+            wire.column_values(column)
 
     def test_nullable_signaling_nan_is_a_value_even_with_strict_numpy(self):
         column = pa.array([0x7F800001, None, 0xFF800001], pa.uint32()).view(pa.float32())

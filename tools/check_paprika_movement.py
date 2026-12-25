@@ -17,10 +17,11 @@ import sys
 
 import pyarrow as pa
 
+from atomic_io import console
 from export_scan import discover_exports
 from replication_schema import registries
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import ExactBits, read_parquet
+from wire_bits import ExactBits, iter_text_matches
 
 ROOT = "/Game/Characters/Paprika/S0/Ability_"
 PROXY = ROOT + "X/Actor_Paprika_X_ForceModuleProxy.Actor_Paprika_X_ForceModuleProxy_C"
@@ -64,8 +65,10 @@ def impact_fit(p, velocity, indicator, scale, gap_ms):
             limit = sign * (target - x / scale) + 0.5 / scale
             if coefficient > 0:
                 high = min(high, limit / coefficient)
-            else:  # v is an integer, so the coefficient cannot be zero.
+            elif coefficient < 0:
                 low = max(low, limit / coefficient)
+            elif limit < 0:  # v = +-0.5 leaves a constant inequality.
+                return False
     return low <= high
 
 
@@ -192,18 +195,16 @@ def inspect(export, counts, compare):
     guids, classes = registries(export, False)
     actors, registry = classes[None], guids[None]
     opens = defaultdict(list)
-    for row in read_parquet(export / "actors.parquet",
-                            columns=["actor_net_guid", "time_ms", "channel_index", "spawn_x", "spawn_y", "spawn_z"],
-                            filters=[("event", "==", "open"), ("class_path", "==", PICKUP)]).to_pylist():
+    columns = ["actor_net_guid", "time_ms", "channel_index", "spawn_x", "spawn_y", "spawn_z"]
+    for _, row in iter_text_matches(export / "actors.parquet", columns, event="open", class_path=PICKUP):
         key = row["actor_net_guid"], row["channel_index"]
         opens[key].append((row["time_ms"], tuple(row["spawn_" + axis] for axis in "xyz")))
     groups = [*CLASSES, PICKUP, INDICATOR, PULL + CNC, FLASH + CNC]
-    rows = read_parquet(export / "fields.parquet", columns=COLUMNS,
-                        filters=[("group_path", "in", groups), ("field_name", "in", list(FIELDS))])
+    rows = iter_text_matches(export / "fields.parquet", COLUMNS, group_path=groups, field_name=FIELDS)
     tracks = defaultdict(lambda: defaultdict(list))
     moves, attachments = defaultdict(list), defaultdict(list)
     rejected = 0
-    for row in rows.to_pylist():
+    for _, row in rows:
         actor, channel = row["actor_net_guid"], row["channel_index"]
         group, name = row["group_path"], row["field_name"]
         time, packet = row["time_ms"], row["packet_id"]
@@ -248,14 +249,14 @@ def inspect_checkpoints(export, counts, compare):
     """A snapshot can open a proxy away from the main-stream origin."""
     keys = ["checkpoint_index", "actor_net_guid", "channel_index", "time_ms"]
     opens = defaultdict(list)
-    actors = read_parquet(export / "checkpoint_actors.parquet", columns=[*keys, "spawn_x", "spawn_y", "spawn_z"],
-                          filters=[("event", "==", "open"), ("class_path", "==", PROXY)])
-    for row in actors.to_pylist():
+    actors = iter_text_matches(export / "checkpoint_actors.parquet", [*keys, "spawn_x", "spawn_y", "spawn_z"],
+                               event="open", class_path=PROXY)
+    for _, row in actors:
         opens[tuple(row[k] for k in keys)].append(tuple(row["spawn_" + axis] for axis in "xyz"))
-    fields = read_parquet(export / "checkpoint_fields.parquet", columns=["checkpoint_index", *COLUMNS],
-                          filters=[("group_path", "==", PROXY), ("field_name", "==", MOVEMENT)])
+    fields = iter_text_matches(export / "checkpoint_fields.parquet", ["checkpoint_index", *COLUMNS],
+                               group_path=PROXY, field_name=MOVEMENT)
     rejected = 0
-    for row in fields.to_pylist():
+    for _, row in fields:
         key = tuple(row[k] for k in keys)
         if None in key or row["object_net_guid"] is not None or len(opens[key]) != 1:
             rejected += 1
@@ -285,8 +286,8 @@ def main(argv=None):
         rejected = sum(inspect(export, counts, args.compare_typed) for export in exports)
         if args.checkpoints:
             rejected += sum(inspect_checkpoints(export, snapshot, args.compare_typed) for export in exports)
-    except (OSError, ValueError, pa.ArrowException) as error:
-        print(f"paprika-movement: {error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
+        console(f"paprika-movement: {error}", file=sys.stderr)
         return 2
     report = {"exports": len(exports), "classes": counts, "rejected": rejected}
     if args.checkpoints:

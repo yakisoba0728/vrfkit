@@ -43,6 +43,17 @@ def write_table(root, name, rows, layout=None):
 
 
 class CheckTests(TempDirTestCase):
+    def test_filtering_unrelated_actors_keeps_their_place_in_physical_order(self):
+        root = self.tmp()
+        opening = actors()[0]
+        unrelated = dict(opening, actor_net_guid=700, class_path="Other")
+        closing = dict(opening, event="close", class_path=None)
+        write_table(root, "actors", [unrelated, opening, unrelated, closing])
+        roster = checker._actors(root, False)[None]
+        self.assertEqual(roster.opens[8]["physical_row_ordinal"], 1)
+        self.assertEqual(roster.closes[8]["physical_row_ordinal"], 3)
+        self.assertNotIn(700, roster.opens)
+
     def fixture(self, *, main=None, saved=None, build=BUILD, events=None, players=PLAYERS, invalid_decl=False):
         root = self.tmp()
         declared = {**schema(), TEAM: {2: ("241", 965928656)}}
@@ -77,6 +88,19 @@ class CheckTests(TempDirTestCase):
         write_table(root, "checkpoint_export_groups", rows)
         write_table(root, "checkpoint_export_fields", fields)
         return root
+
+    def test_dictionary_probes_select_the_same_physical_rows_in_both_streams(self):
+        root = self.fixture(main=[field_row(), *main_rows(), field_row(field_name=ARRAY)])
+        for saved, name in ((False, "fields"), (True, "checkpoint_fields")):
+            path = root / f"{name}.parquet"
+            expected = list(checker._rows(root, BUILD, saved))
+            with pq.ParquetFile(path) as source:
+                table = source.read(use_threads=False)
+            for column in ("field_name", "group_path"):
+                table = table.set_column(table.schema.get_field_index(column), column,
+                                         table[column].dictionary_encode())
+            pq.write_table(table, path, row_group_size=3)
+            self.assertEqual(list(checker._rows(root, BUILD, saved)), expected)
 
     def test_full_export_and_repeated_checkpoint_id(self):
         export = self.fixture()
@@ -124,7 +148,7 @@ class CheckTests(TempDirTestCase):
             checker.check(self.fixture(invalid_decl=True))
         root = self.fixture()
         write_table(root, "checkpoint_actors", [dict(r, checkpoint_index=1) for r in actors()])
-        with self.assertRaises(WireError):
+        with self.assert_parquet_error(WireError, "connection_checkpoint"):
             checker.check(root)
         root = self.fixture()
         partial = [dict(r, checkpoint_index=1, checkpoint_id="shared") for r in identities() + arrays()]

@@ -9,7 +9,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import run_cli
+from support import malformed_manifests, run_cli
 import validate_ability_array_evidence as evidence
 from wire_fixtures import array
 
@@ -152,27 +152,57 @@ def export_rows(parent):
     return rows + [{**parent, "handle": 1, "compatible_checksum": PATH_KEY[2]}]
 
 
-def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None):
+def manifest_text(declaration=None, declared=True, groups=None):
+    fields = declaration or [
+        {"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
+    if groups is None:
+        groups = [{"path": evidence.PATH_GROUP, "fields": fields}] if declared else []
+    return json.dumps({"net_field_export_groups": groups})
+
+
+def write_export(export, rows, manifest):
+    if manifest is not None:
+        (export / "manifest.json").write_text(manifest, encoding="utf-8")
+    types = {"compatible_checksum": pa.uint32(), "bit_count": pa.uint32(), "raw_bits": pa.binary(),
+             "handle": pa.uint32(), "field_name": pa.string(), "value_i64": pa.int64(),
+             "value_f64": pa.float64(), "value_bool": pa.bool_(), "value_str": pa.string()}
+    pq.write_table(pa.table({
+        "group_path": [PATH_KEY[0]] * len(rows),
+        **{name: [value] * len(rows) for name, value in CONTEXT.items()},
+        **{name: pa.array([row.get(name) for row in rows], kind) for name, kind in types.items()},
+    }), export / "fields.parquet")
+
+
+def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None, groups=None):
     """main() over one synthetic export: `(exit code, stdout)`."""
     with tempfile.TemporaryDirectory() as directory:
         export = Path(directory)
-        fields = declaration or [
-            {"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
-        groups = [{"path": evidence.PATH_GROUP, "fields": fields}]
-        (export / "manifest.json").write_text(
-            json.dumps({"net_field_export_groups": groups if declared else []}), encoding="utf-8")
-        types = {"compatible_checksum": pa.uint32(), "bit_count": pa.uint32(), "raw_bits": pa.binary(),
-                 "handle": pa.uint32(), "field_name": pa.string(), "value_i64": pa.int64(),
-                 "value_f64": pa.float64(), "value_bool": pa.bool_(), "value_str": pa.string()}
-        pq.write_table(pa.table({
-            "group_path": [PATH_KEY[0]] * len(rows),
-            **{name: [value] * len(rows) for name, value in CONTEXT.items()},
-            **{name: pa.array([row.get(name) for row in rows], kind) for name, kind in types.items()},
-        }), export / "fields.parquet")
+        write_export(export, rows, manifest_text(declaration, declared, groups))
         return run_cli(evidence.main, export, *flags)[:2]
 
 
 class MainTests(unittest.TestCase):
+    def test_relevant_rows_reads_dictionary_columns_in_physical_order(self):
+        parent = path_point()
+        child = PATH_KEY[1] + "[0].ElapsedSeconds"
+        with tempfile.TemporaryDirectory() as directory:
+            export = Path(directory)
+            pq.write_table(pa.table({
+                "group_path": pa.array([PATH_KEY[0]] * 4, pa.string()).dictionary_encode(),
+                "field_name": pa.array([child, None, "Other", parent["field_name"]], pa.string()).dictionary_encode(),
+                "compatible_checksum": pa.array([None, None, None, PATH_KEY[2]], pa.uint32()),
+                "bit_count": pa.array([parent["bit_count"]] * 4, pa.uint32()),
+                "raw_bits": pa.array([parent["raw_bits"]] * 4, pa.binary()),
+                "handle": pa.array([1] * 4, pa.uint32()),
+            }), export / "fields.parquet")
+            base = ["group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits"]
+            plain = list(evidence.relevant_rows(export, False))
+            self.assertEqual([row["field_name"] for row in plain], [parent["field_name"]])
+            self.assertEqual(list(plain[0]), base)
+            typed = list(evidence.relevant_rows(export, True))
+            self.assertEqual([row["field_name"] for row in typed], [child, parent["field_name"]])
+            self.assertEqual(list(typed[0]), base + ["handle"])
+
     def test_children_pair_with_the_parent_after_them(self):
         rows = export_rows(path_point())
         code, out = run_main(rows)
@@ -191,6 +221,45 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("orphan children: {'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 1}", out)
         self.assertIn(f"declaration mismatch: '{evidence.PATH_GROUP}'", out)
+
+    def test_malformed_manifests_fail_without_a_traceback(self):
+        cases = (
+            *malformed_manifests({"net_field_export_groups": []}),
+            ("non-list groups", '{"net_field_export_groups": 5}'),
+            ("non-dict group", '{"net_field_export_groups": [1]}'),
+            ("non-string path", json.dumps({"net_field_export_groups": [{"path": 5, "fields": []}]})),
+            ("non-dict field", json.dumps({"net_field_export_groups": [
+                {"path": evidence.PATH_GROUP, "fields": [1]}]})),
+            ("missing manifest", None),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            export = Path(directory)
+            write_export(export, [], None)
+            for label, manifest in cases:
+                with self.subTest(label=label):
+                    path = export / "manifest.json"
+                    if manifest is None:
+                        path.unlink()
+                    else:
+                        path.write_text(manifest, encoding="utf-8")
+                    code, out, err = run_cli(evidence.main, export)
+                    self.assertEqual(code, 1)
+                    self.assertIn("declaration mismatch", out)
+                    self.assertNotIn("Traceback", out + err)
+
+    def test_a_malformed_manifest_does_not_stop_later_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bad, good = Path(directory) / "bad", Path(directory) / "\u754c"
+            bad.mkdir()
+            good.mkdir()
+            write_export(bad, [], "[]")
+            write_export(good, export_rows(path_point()), manifest_text())
+            code, out, err = run_cli(evidence.main, bad, good, "--compare-typed", encoding="cp1252")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", out + err)
+        self.assertIn(f"{bad}: rows=", out)
+        self.assertIn(r"\u754c: rows=", out)
+        self.assertIn("'MulticastSetPath.NetworkedProjectilePath': 1", out)
 
     def test_the_pinned_path_declarations_match_the_literal_manifest(self):
         self.assertEqual(
@@ -215,3 +284,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("child path", out)
         self.assertIn("typed_children={'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 0}", out)
+
+    def test_ambiguous_or_coerced_path_declarations_fail(self):
+        rows = export_rows(path_point())
+        good = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
+        base = {"path": evidence.PATH_GROUP}
+        def edit(match, **changes):
+            return [{**f, **changes} if f["handle"] == match else f for f in good]
+        cases = (
+            ("duplicate group", [{**base, "fields": edit(1, name="Other")}, {**base, "fields": good}]),
+            ("duplicate handle", [{**base, "fields": edit(1, name="Other") + good[1:2]}]),
+            ("bool handle", [{**base, "fields": edit(1, handle=True)}]),
+            ("float handle", [{**base, "fields": edit(1, handle=1.0)}]),
+            ("integral float checksum", [{**base, "fields": edit(1, compatible_checksum=float(good[1]["compatible_checksum"]))}]),
+        )
+        for label, groups in cases:
+            with self.subTest(label=label):
+                code, out = run_main(rows, flags=["--compare-typed"], groups=groups)
+                self.assertEqual(code, 1, out)
+                self.assertIn("declaration mismatch", out)

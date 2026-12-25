@@ -8,6 +8,7 @@ import support
 from life_fixtures import PS, edit, reset, revive, roster
 import life_stream as stream
 from temporary_fixtures import DIRECT, fixture, make
+from wire_bits import InputError
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 
 
@@ -35,6 +36,20 @@ def body_calls():
 
 
 class LifeStream(support.TempDirTestCase):
+    def test_missing_clock_cannot_enter_history_or_pending_calls(self):
+        for key in ("time_ms", "packet_id"):
+            for call in (False, True):
+                with self.subTest(key=key, call=call):
+                    r, rows = body_calls()
+                    root = self.tmp()
+                    bad = dict(reset()[0][1] if call else rows[0], **{key: None})
+                    write(root, [field_row(field_name="other"), bad])
+                    log = stream.Stream(r)
+                    with self.assertRaisesRegex(InputError, key):
+                        list(log.references(root))
+                    self.assertFalse(log.rows)
+                    self.assertFalse(r.history)
+
     def test_adjacent_resets_raises_and_hidden_physical_gap(self):
         r, rows = body_calls()
         root = self.tmp()

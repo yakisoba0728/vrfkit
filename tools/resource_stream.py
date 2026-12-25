@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -13,7 +14,7 @@ from extract_section_observations import CP_FIELDS, FIELDS
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import WireError, iter_selected, read_parquet, text_mask
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -31,32 +32,53 @@ def _mask(objects, items=None):
     groups = pa.array(sorted(COMPONENTS))
 
     def select(batch):
-        path, obj = text(batch, "group_path"), batch.column("object_net_guid")
-        route = pc.or_kleene(pc.is_in(path, groups), pc.is_in(obj, guids))
+        route = pc.or_kleene(
+            text_mask(batch, "group_path", pc.is_in, groups),
+            pc.is_in(batch.column("object_net_guid"), guids))
         if items is None:
             return route
-        name, handle = text(batch, "field_name"), batch.column("handle")
+        handle = batch.column("handle")
         actor = pc.is_in(batch.column("actor_net_guid"), actors)
-        owner = pc.or_kleene(pc.equal(name, "Owner"), pc.equal(handle, REFERENCES["Owner"][0]))
-        score = pc.and_kleene(pc.equal(path, SCORES), pc.equal(handle, COUNTERS[KILLS][0]))
-        counters = pc.or_kleene(pc.equal(name, KILLS), score)
+        owner = pc.or_kleene(
+            text_mask(batch, "field_name", pc.equal, "Owner"),
+            pc.equal(handle, REFERENCES["Owner"][0]))
+        score = pc.and_kleene(
+            text_mask(batch, "group_path", pc.equal, SCORES),
+            pc.equal(handle, COUNTERS[KILLS][0]))
+        counters = pc.or_kleene(
+            text_mask(batch, "field_name", pc.equal, KILLS), score)
         return pc.or_kleene(route, pc.or_kleene(counters, pc.and_kleene(actor, owner)))
 
     return select
 
 
+class Resources:
+    """The component and item sets used by both selection and decoding."""
+    def __init__(self, roster):
+        self.roster = roster
+        self.objects = _components(roster.registry)
+        self.items = {a for a in self.objects.values() if a}
+        self.mask = _mask(self.objects, self.items)
+
+    def records(self, rows, context, emit):
+        roster = self.roster
+        decoder = Decoder(roster.build, roster.declared, roster.registry, roster.actors)
+        for i, row in rows:
+            a, g = row["actor_net_guid"], row["group_path"]
+            if g in COMPONENTS or row["object_net_guid"] in self.objects:
+                yield decoder.observe(i, row)
+            elif row["field_name"] == KILLS or g == SCORES:
+                emit("scores", context.score(i, row))
+            elif a in self.items and (row["field_name"] == "Owner"
+                                      or g == roster.actors.opens.get(a, {}).get("class_path")):
+                emit("owners", context.owner(i, row))
+
+
 def main(export, roster, context, emit):
-    objects = _components(roster.registry)
-    items = {a for a in objects.values() if a}
-    decoder = Decoder(roster.build, roster.declared, roster.registry, roster.actors)
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(objects, items), probe_columns=PROBE):
-        a, g = row["actor_net_guid"], row["group_path"]
-        if g in COMPONENTS or row["object_net_guid"] in objects:
-            yield decoder.observe(i, row)
-        elif row["field_name"] == KILLS or g == SCORES:
-            emit("scores", context.score(i, row))
-        elif a in items and (row["field_name"] == "Owner" or g == roster.actors.opens.get(a, {}).get("class_path")):
-            emit("owners", context.owner(i, row))
+    resources = Resources(roster)
+    rows = iter_selected(export / "fields.parquet", FIELDS, resources.mask, probe_columns=PROBE)
+    with closing(rows):
+        yield from resources.records(rows, context, emit)
 
 
 def _scopes(export):
@@ -66,11 +88,14 @@ def _scopes(export):
     keys = ["checkpoint_index", "checkpoint_id"]
     for table in CHECKPOINTS:
         source = read_parquet(export / table, columns=keys)
-        source = source.set_column(1, keys[1], pc.cast(source[keys[1]], pa.string()))
-        for row in source.group_by(keys, use_threads=False).aggregate([]).to_pylist():
-            i, identity = row["checkpoint_index"], row["checkpoint_id"]
-            if i is None or identity is None or names.setdefault(i, identity) != identity:
-                raise WireError("resource_checkpoint_identity")
+        # Dictionaries differ between row groups, and Arrow refuses to group a
+        # chunked dictionary across them; group each chunk on its own values.
+        for batch in source.to_batches():
+            groups = pa.Table.from_batches([batch]).group_by(keys, use_threads=False)
+            for row in groups.aggregate([]).to_pylist():
+                i, identity = row["checkpoint_index"], row["checkpoint_id"]
+                if i is None or identity is None or names.setdefault(i, identity) != identity:
+                    raise WireError("resource_checkpoint_identity")
     return set(names)
 
 

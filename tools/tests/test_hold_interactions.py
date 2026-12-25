@@ -1,4 +1,5 @@
 """Independent synthetic two-sided holds with timed state and controller inputs."""
+import hashlib
 import json
 import struct
 import unittest
@@ -228,6 +229,9 @@ class Reports(TempDirTestCase):
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         return receipt, dest
 
+    def test_one_fields_scan_and_cap_fallback_match(self):
+        self.assert_fields_passes_and_fallback(tool.extract, emit(self.tmp(), scenario()), 2, 3)
+
     def test_reciprocal_orb_with_progress_and_same_time_points(self):
         doc, dest = self.analyze(scenario())
         self.assertEqual(doc["counts"]["rejected"], 0)
@@ -357,6 +361,31 @@ class Reports(TempDirTestCase):
         self.assertFalse(doc["counts"]["reciprocal_starts"])
         self.assertIsNone(read(dest, "holds")[0]["target_confirmation"])
 
+    def test_local_and_clock_rejections_precede_input_rejections(self):
+        local = [(15, "raw_bits", b"\x01"), (15, "bit_count", 8)]
+        clock = [(12, "raw_bits", f32(float("nan")))]
+        input_row = [(5, "raw_bits", b"\x00"), (5, "bit_count", 8)]
+        cases = (
+            (local, ["scalar_width"]),
+            (clock, ["nonfinite_clock"]),
+            (input_row, ["input_input_width"]),
+            (local + clock + input_row, ["scalar_width", "nonfinite_clock", "input_input_width"]),
+        )
+        for edits, expected in cases:
+            rows = scenario()
+            for index, key, value in edits:
+                rows[index][key] = value
+            root = self.tmp()
+            export, dest = emit(root, rows), root / "out"
+            with self.subTest(expected=expected):
+                doc = tool.extract(export, dest)
+                self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
+                self.assertEqual((doc["counts"]["rejected"],
+                                  [record["reason"] for record in read(dest, "rejections")]),
+                                 (len(expected), expected))
+                self.assertTrue((dest / "receipt.json").is_file())
+                self.assertEqual(sorted(path.name for path in root.iterdir()), ["export", "out"])
+
     def test_malformed_target_and_unvalidated_build_stay_raw(self):
         rows = scenario()
         rows[13]["value_i64"] = 204
@@ -381,6 +410,9 @@ class Reports(TempDirTestCase):
         before = (dest / "receipt.json").read_bytes()
         self.assertNotEqual(run_cli(tool.main, "--export-dir", source, "--out-dir", dest)[0], 0)
         self.assertEqual((dest / "receipt.json").read_bytes(), before)
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, emit(self.tmp(), []))
 
 
 class InteractionEffectTests(TempDirTestCase):
@@ -411,7 +443,9 @@ class InteractionEffectTests(TempDirTestCase):
     def test_effect_history_stays_distinct_from_the_hold(self):
         source, out = self.source()
         result = tool.extract(source, out, with_effects=True)
-        self.assertIn("effects/receipt.json", result["artifacts_sha256"])
+        child = (out / "effects" / "receipt.json").read_bytes()
+        self.assertEqual(result["artifacts_sha256"]["effects/receipt.json"],
+                         hashlib.sha256(child).hexdigest())
         self.assertIn("checkpoint_fields.parquet", result["input_sha256_before"])
         self.assertEqual(result["effect_counts"]["holds_with_observations"], 1)
         hold, = read(out, "holds")
@@ -421,7 +455,9 @@ class InteractionEffectTests(TempDirTestCase):
                           entry["delete_minus_end_ms"]), (2100, 2084, -16))
         self.assertEqual(read(out / "effects", "histories"), [entry["history"]])
         plain = out.parent / "plain"
-        tool.extract(source, plain)
+        plain_result = tool.extract(source, plain)
+        self.assertNotIn("effects/receipt.json", plain_result["artifacts_sha256"])
+        self.assertFalse((plain / "effects").exists())
         self.assertNotIn("interaction_effects", read(plain, "holds")[0])
 
     def test_no_cross_actor_nearest_time_or_similarly_named_effect(self):

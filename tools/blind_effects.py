@@ -7,6 +7,7 @@ an omitted play clock, are observations and never decide a tie.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 import math
 import struct
 
@@ -18,7 +19,7 @@ from blind_manager import UNOBSERVED
 from blind_populations import COLUMNS, _window
 from combat_reports import _typed
 import continuous_effects as fx
-from wire_bits import WireError, iter_selected, packed_guid, text
+from wire_bits import WireError, iter_selected, packed_guid, text_mask
 
 LOCATION = "FXC.FinalLocation"
 CONTAINER = fx.PLAY + ".EffectContainer"
@@ -38,7 +39,7 @@ def _selector(names, checksum, numbers, encode):
     raw = pa.array([encode(n) for n in numbers], pa.binary())
 
     def matches(batch):
-        field = pc.or_kleene(pc.is_in(text(batch, "field_name"), labels),
+        field = pc.or_kleene(text_mask(batch, "field_name", pc.is_in, labels),
                              pc.equal(batch.column("compatible_checksum"), checksum))
         value = pc.or_kleene(pc.is_in(batch.column("value_i64"), typed), pc.is_in(batch.column("raw_bits"), raw))
         return pc.and_kleene(field, value)
@@ -65,7 +66,7 @@ def _packets(export, mask, split):
     """Resolve selector hits to whole RPC windows without reading unrelated packets."""
     path = export / "fields.parquet"
     columns = ["field_name", "compatible_checksum", "value_i64", "raw_bits", "packet_id"]
-    markers = {i: r["packet_id"] for i, r in iter_selected(path, columns, mask)}
+    markers = {i: row[-1] for i, row in iter_selected(path, columns, mask, as_tuple=True)}
     if not markers:
         return
     packets = pa.array(sorted(set(markers.values())), pa.uint32())
@@ -73,13 +74,13 @@ def _packets(export, mask, split):
     def packet(batch):
         return pc.is_in(batch.column("packet_id"), packets)
 
-    rows = iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])
-    for group in split(rows):
-        found = [i for i, _ in group if i in markers]
-        if found:
-            for i in found:
-                del markers[i]
-            yield group
+    with closing(iter_selected(path, COLUMNS, packet, probe_columns=["packet_id"])) as rows:
+        for group in split(rows):
+            found = [i for i, _ in group if i in markers]
+            if found:
+                for i in found:
+                    del markers[i]
+                yield group
     if markers:
         raise WireError("blind_effect_boundary")
 
@@ -124,7 +125,7 @@ def _numbers(rows):
         if row["field_name"] in IDS or row["compatible_checksum"] == fx.ID[0][1]:
             numbers.add(row["value_i64"])
             raw = row["raw_bits"]
-            if raw is not None and len(raw) == 8:
+            if isinstance(raw, (bytes, bytearray, memoryview)) and len(raw) == 8:
                 numbers.add(int.from_bytes(raw, "little", signed=True))
     return numbers
 
@@ -180,7 +181,8 @@ class Effects:
 
     @classmethod
     def read(cls, export, roster, entries):
-        return cls(roster, entries, selected(export, roster, entries))
+        with closing(selected(export, roster, entries)) as groups:
+            return cls(roster, entries, groups)
 
     def connect(self, entry, rule):
         index, values = entry["entry_index"], entry["values"]

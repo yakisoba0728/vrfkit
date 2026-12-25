@@ -11,8 +11,9 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 from wire_bits import WireError
-from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, packed
+from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed
 import continuous_effects as wire
+import continuous_values
 import extract_continuous_effects as tool
 
 BASE = "/Script/ShooterGame.EffectManagerComponent"
@@ -121,6 +122,23 @@ def decode(source=None, build=BUILD, *, registry=REG, events=None, decl=None):
 
 
 class CommandTests(unittest.TestCase):
+    def test_scalar_requires_a_binary_window(self):
+        for raw in (1, 1.5, "xxxx"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(WireError, "effect_scalar_width"):
+                continuous_values.scalar({"bit_count": 32, "raw_bits": raw}, "<f", "value_f64")
+
+    def test_vector_transform_and_source_require_exact_binary_windows(self):
+        vector = field_row(raw_bits=struct.pack("<3d", 1, 2, 3), bit_count=192, value_str="(1,2,3)")
+        self.assertEqual(continuous_values.transform(vector), (1., 2., 3.))
+        for bad in malformed_windows(vector):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^effect_vector_width$"):
+                continuous_values.transform(bad)
+        source = field_row(raw_bits=bytes((1, 0)), bit_count=9, value_str="0")
+        self.assertEqual(continuous_values.source(source, True), "0")
+        for bad in malformed_windows(source):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^effect_source_index$"):
+                continuous_values.source(bad, True)
+
     def test_id_order_and_source_encoding_change_at_different_builds(self):
         for build in (FIRST, MIDDLE, PREFIX + "13.00", BUILD):
             for fn in (PLAY, CLIENT, STOP):
@@ -222,6 +240,39 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(WireError):
             reader.decode(source)
 
+    def test_parameters_reason_and_short_circuit_order(self):
+        for fn in (PLAY, CLIENT, STOP):
+            for key in wire.COORDINATES:
+                for index in (1, -1):
+                    source = rows(fn)
+                    source[index][key] = "changed"
+                    with self.subTest(fn=fn, key=key, index=index):
+                        with self.assertRaisesRegex(WireError, "^effect_parameter$"):
+                            decode(source)
+        late = rows()
+        late[1]["time_ms"] += 1
+        del late[1]["handle"]
+        first = rows()
+        first[0]["time_ms"] = float("nan")
+        del first[0]["object_net_guid"]
+        for source in (late, first):
+            with self.assertRaisesRegex(WireError, "^effect_parameter$"):
+                decode(source)
+
+    def test_split_calls_boundaries_and_missing_names(self):
+        head = PLAY + ".EffectContainer"
+        source = [
+            (0, {"field_name": PLAY + ".a"}), (1, {"field_name": PLAY + ".b"}),
+            (2, {"field_name": head}), (3, {"field_name": PLAY + ".b"}),
+            (4, {"field_name": STOP + ".a"}), (6, {"field_name": STOP + ".b"}),
+            (7, {"field_name": None}), (8, {"field_name": ""}),
+            (9, {"field_name": PLAY + ".c"}),
+        ]
+        self.assertEqual(list(wire.split_calls(source, {head})),
+                         [source[:2], source[2:4], source[4:5], source[5:6], source[6:8], source[8:9]])
+        heads = [(0, {"field_name": head}), (1, {"field_name": head}), (2, {"field_name": PLAY + ".x"})]
+        self.assertEqual(list(wire.split_calls(heads, {head})), [heads[:1], heads[1:]])
+
     def test_nonminimal_wrong_tag_nonfinite_and_typed_array_disagreement(self):
         for key, change in (
             ("ObjectValues", dict(raw_bits=b"\3\0" + rows()[4]["raw_bits"][1:], bit_count=104)),
@@ -311,6 +362,55 @@ class CommandTests(unittest.TestCase):
             decode(rows(CLIENT), events=[*actors(), dict(actors()[2], event="close", packet_id=9)])
 
 
+class SignedZeroTests(unittest.TestCase):
+    @staticmethod
+    def float_play(raw, token):
+        source = rows()
+        bits, count = packed_pair(3, 203, struct.pack("<f", raw))
+        item(source, "FloatValues").update(
+            raw_bits=bits, bit_count=count, value_str='[{"tag":203,"value":%s}]' % token)
+        return source
+
+    @staticmethod
+    def vector_play(x, token):
+        source = rows()
+        bits, count = packed_pair(7, 207, struct.pack("<ddd", x, -9., 11.5))
+        item(source, "VectorValues").update(
+            raw_bits=bits, bit_count=count,
+            value_str='[{"tag":207,"value":{"x":%s,"y":-9,"z":11.5}}]' % token)
+        return source
+
+    def test_json_negative_zero_keeps_the_raw_sign(self):
+        for play in (self.float_play, self.vector_play):
+            for raw, token in ((0., "-0"), (-0., "0")):
+                with self.subTest(kind=play.__name__, raw=raw, token=token):
+                    with self.assertRaisesRegex(WireError, "effect_values_text"):
+                        decode(play(raw, token))
+        scalar = decode(self.float_play(-0., "-0"))["floats"]["FXC.TimedStateDuration"]
+        vector = decode(self.vector_play(-0., "-0"))["vectors"]["FXC.FinalLocation"]
+        self.assertEqual(struct.pack("<2d", scalar, vector[0]), struct.pack("<2d", -0., -0.))
+
+    def test_scalar_and_transform_text_reject_signed_zero_mismatch(self):
+        for raw, typed in ((-0.0, 0.0), (0.0, -0.0)):
+            with self.subTest(raw=raw, typed=typed), self.assertRaises(WireError):
+                row = field_row(raw_bits=struct.pack("<f", raw), bit_count=32, value_f64=typed)
+                continuous_values.scalar(row, "<f", "value_f64")
+        for raw, typed in ((-0.0, -0.0), (-0.0, None)):
+            with self.subTest(raw=raw, typed=typed):
+                row = field_row(raw_bits=struct.pack("<f", raw), bit_count=32, value_f64=typed)
+                self.assertEqual(struct.pack("<d", continuous_values.scalar(row, "<f", "value_f64")),
+                                 struct.pack("<d", -0.0))
+        with self.subTest("vector mismatch"), self.assertRaises(WireError):
+            continuous_values.checked_vector(field_row(value_str="(-0,0,0)"), (0.0, 0.0, 0.0))
+        row = field_row(value_str="(-0,0,0)")
+        self.assertEqual(struct.pack("<d", continuous_values.checked_vector(row, (-0.0, 0.0, 0.0))[0]),
+                         struct.pack("<d", -0.0))
+        with self.subTest("vector arity"), self.assertRaises(WireError):
+            continuous_values.checked_vector(field_row(value_str="(0,0)"), (0.0, 0.0, 0.0))
+        self.assertEqual(continuous_values.checked_vector(field_row(), (0.0, 0.0, 0.0)),
+                         (0.0, 0.0, 0.0))
+
+
 INVENTORY = "/Script/ShooterGame.AresInventory"
 MACHINE = "/Script/ShooterGame.EquippableStateMachineComponent"
 AMMO = "/Script/ShooterGame.AmmoComponent"
@@ -379,6 +479,9 @@ def load(path, key):
 
 
 class ReportTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(tool.extract, fixture(self.tmp(), rows()))
+
     def report(self, fields, **kwargs):
         root = self.tmp()
         out = root / "report"
@@ -594,6 +697,21 @@ class ReportTests(TempDirTestCase):
             else:
                 self.assertEqual(event["transfers"], [])
 
+    def test_failed_command_write_closes_the_reader(self):
+        src = fixture(self.tmp(), rows() + stop())
+        with self.assert_failed_write_closes_readers(tool, "commands.ndjson") as out:
+            tool.extract(src, out)
+
+    def test_only_differing_coordinates_are_repeated_in_parameter_windows(self):
+        invalid = stop()
+        invalid[1]["packet_id"] += 1
+        _, (play, ending), *_ = self.report([*rows(), *invalid])
+        self.assertEqual([play["status"], ending["status"]], ["decoded", "effect_parameter"])
+        self.assertFalse(any(play["identity"].keys() & p.keys() for p in play["parameters"]))
+        change = ending["parameters"][1]
+        self.assertEqual(ending["identity"].keys() & change.keys(), {"packet_id"})
+        self.assertEqual(change["packet_id"], invalid[1]["packet_id"])
+
     def test_bad_call_is_recorded_and_fails_the_cli(self):
         root = self.tmp()
         invalid = stop()
@@ -608,3 +726,6 @@ class ReportTests(TempDirTestCase):
         self.assertEqual(ending["parameters"][4]["raw_bits_hex"], "02")
         self.assertEqual(load(out, "links")[0]["status"], "unmatched_play")
         self.assertFalse(any(root.glob(".continuous-*")))
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), rows() + stop()))

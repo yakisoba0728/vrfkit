@@ -6,28 +6,27 @@ main-stream observations. Neither player IDs nor cast credit are assigned.
 """
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 from pathlib import Path
-import re
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from effect_casts import CLICK_MS, SPAWN_MS, SMOKES, CastIndex, Timeline, associate
-from effect_links import actor_ref, witness, write_line
+from effect_links import actor_ref, witness
 import extract_ability_stats as stats
 import extract_gameplay_effects as gas
 import extract_map_targeting as maps
 from inventory_slots import BUILDS, INVENTORY, MULTI, SLOT_FIELDS, InventoryState
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import PROPERTY_SUFFIX, WireError, column_records, iter_selected, read_parquet, text
 
 INPUTS = (*gas.INPUTS, "events.parquet")
+PENDING_LIMIT = 64 << 20  # Combined budget for three secondary field selections.
 COUNTERS = ("main_updates", "candidate_updates", "contexts", "linked_contexts", "linked_updates",
             "casts", "casts_with_contexts", "map_points", "linked_map_points",
             "linked_contexts_with_map_points", "word_agrees", "word_differs", "order_or_word_unknown",
@@ -41,9 +40,9 @@ BAD_STATS = ("array windows that did not parse", "EffectLocations windows that d
              "elements without an identity", "player ids not in the manifest")
 
 
-def checked_statistics(export, declared, build):
+def checked_statistics(export, declared, build, *, collect=()):
     if stats.GROUP in declared:
-        actual = {h: (re.sub(r"_\d+_[0-9A-F]{32}$", "", name), checksum)
+        actual = {h: (PROPERTY_SUFFIX.sub("", name), checksum)
                   for h, (name, checksum) in declared[stats.GROUP].items()}
         partial = stats.CAST_SIGNATURE | stats.EFFECT_SIGNATURE
         if build in EARLY_STATISTIC:
@@ -51,7 +50,7 @@ def checked_statistics(export, declared, build):
         if actual != partial | TARGET_SIGNATURE and not (
                 build == "++Ares-Core+release-13.01" and actual in (stats.CAST_SIGNATURE, partial)):
             raise WireError("cast_declaration")
-    result = stats.build(export)
+    result = stats._build(export, collect=collect)
     if result["casts"] and stats.GROUP not in declared:
         raise WireError("cast_missing_declaration")
     if any(result["counts"][key] for key in BAD_STATS):
@@ -205,25 +204,30 @@ def word_summary(groups):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     declared = main_declarations(manifest)
-    result = checked_statistics(export, declared, build)
-    clicks = maps.build(export, recover_unresolved=True, include_ordinals=True)
+    # Share the stats scan but consume results in the original order, so
+    # failures in later reports cannot hide an invalid stats declaration.
+    cap = max(1, PENDING_LIMIT // 3)
+    targeting = maps._cast_pending(cap)
+    effects = gas._cast_pending(cap)
+    result = checked_statistics(export, declared, build, collect=(*targeting, effects))
+    clicks = maps._build(export, recover_unresolved=True, include_ordinals=True, pending=targeting)
     if clicks["counts"]["vector rows where typed and raw disagree"]:
         raise WireError("map_source_disagreement")
-    upstream = gas.extract(export, stage / "effects")
+    upstream = gas._extract(export, stage / "effects", effects)
     index = CastIndex(result["casts"])
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     groups = context_groups(stage / "effects", counts)
     actors = read_parquet(export / "actors.parquet", columns=[
         "event", "actor_net_guid", "class_path", "time_ms", "packet_id", "spawn_x", "spawn_y", "spawn_z"])
     events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    timeline = Timeline(actors.to_pylist(), events.to_pylist())
+    timeline = Timeline(column_records(actors), column_records(events))
     rows = state_rows(export, groups, clicks["clicks"])
-    with (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
+    with closing(rows), (stage / "state.ndjson").open("w", encoding="utf-8", newline="\n") as out:
         evidence = Evidence(rows, declared, build, timeline, out)
         for i, call in enumerate(clicks["clicks"]):
             if call["ability"] not in SMOKES:
@@ -266,18 +270,10 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"cast-effects: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"]))
+    return run_report_cli(
+        __doc__, extract, "cast-effects",
+        summaries=("counts", "word_checks", "context_statuses", "point_statuses", "state_rejections"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

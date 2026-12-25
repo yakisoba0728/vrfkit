@@ -1,14 +1,17 @@
 """Compare control writes and effect clocks with per-actor movement tracks."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import math
 
 import numpy as np
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
-from wire_bits import WireError, read_parquet
+from movement_evidence import sorted_index
+from wire_bits import WireError, check_typed_column, read_parquet, uint32_column, valid_window
 
 MODE = "ReplicatedMovementMode"
 HELD = "bCrouchHeld"
@@ -37,20 +40,76 @@ def field(row, build, declared, actors):
             or declared.get(group, {}).get(slot) != (key, CHECKSUM[key])):
         raise WireError("movement_write_declaration")
     raw = row["raw_bits"]
-    if row["bit_count"] != width or raw is None or len(raw) != 1 or raw[0] >= 1 << width:
+    if not valid_window(raw, row["bit_count"], width) or raw[0] >= 1 << width:
         raise WireError("movement_write_width")
     if key == MODE and raw[0] not in (0, 1, 3, 5):
         raise WireError("movement_write_mode")
-    if (row[column] is not None and row[column] != raw[0]
-            or any(row.get(k) is not None for k in ("value_bool", "value_i64", "value_f64", "value_str") if k != column)):
-        raise WireError("movement_write_overlay")
+    check_typed_column(row, column, "movement_write_overlay", expected=raw[0])
     return bool(raw[0]) if key == HELD else raw[0]
 
 
-TRACK = ("character_net_guid", "time_ms", "packet_id", "timestamp", "rotation_yaw_multiplier",
-         "unused_byte", "optional_byte", "variant1_flag", "movement_mode")
+COORDINATES = ("character_net_guid", "time_ms", "packet_id", "timestamp")
+TRACK = (*COORDINATES, "rotation_yaw_multiplier", "unused_byte", "optional_byte", "variant1_flag", "movement_mode")
 XYZ = ("pos_x", "pos_y", "pos_z")
 VELOCITY = ("vel_x", "vel_y", "vel_z")
+_BATCH_ROWS = 65536
+
+
+def _arrays(batch, names):
+    columns = {k: batch.column(k) for k in names}
+    if names == TRACK:
+        # Check the range without changing the original dtype or nullable promotion.
+        for k in COORDINATES:
+            uint32_column(columns[k], k, "movement_inputs")
+        columns["valid"] = pc.is_valid(columns.pop("movement_mode"))
+        columns["posture"] = pc.fill_null(pc.cast(columns.pop("optional_byte"), "int16"), -1)
+        columns["marker"] = pc.fill_null(pc.cast(columns.pop("variant1_flag"), "int8"), -1)
+    return {k: v.to_numpy(zero_copy_only=False) for k, v in columns.items()}
+
+
+def _read_columns(path, names):
+    """Keep the track in NumPy without retaining both full Arrow tables."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        size = source.metadata.num_rows
+        if not set(names).issubset(source.schema_arrow.names):
+            # ParquetFile silently omits missing columns. Preserve read_table's error.
+            return _arrays(read_parquet(path, columns=list(names)), names)
+        if size <= _BATCH_ROWS:
+            return _arrays(source.read(columns=list(names), use_threads=False), names)
+        out = {}
+        # Mirror Arrow's read-only views and its writable copies for nullable columns.
+        writable = set()
+        start = 0
+        for batch in source.iter_batches(batch_size=_BATCH_ROWS, columns=list(names), use_threads=False):
+            end = start + batch.num_rows
+            for key, values in _arrays(batch, names).items():
+                if values.flags.writeable:
+                    writable.add(key)
+                if not start:
+                    out[key] = np.empty(size, dtype=values.dtype)
+                elif out[key].dtype != values.dtype:
+                    # Arrow promotes an integer column when its first null appears.
+                    dtype = np.promote_types(out[key].dtype, values.dtype)
+                    if dtype != out[key].dtype:
+                        wider = np.empty(size, dtype=dtype)
+                        wider[:start] = out[key][:start]
+                        out[key] = wider
+                out[key][start:end] = values
+            start = end
+        if start != size:
+            raise WireError("movement_timeline_length")
+        for key in out.keys() - writable:
+            out[key].flags.writeable = False
+        return out
+
+
+def _search(values, target, lo, hi, *, right=False):
+    # np.searchsorted can promote the entire uint32 track to match a
+    # Python int or fractional time. Bisect only compares log(n) values.
+    # Keep NumPy's ordering of NaN after all integer keys.
+    if target != target:
+        return hi
+    return (bisect_right if right else bisect_left)(values, target, lo, hi)
 
 
 class Timeline:
@@ -58,23 +117,21 @@ class Timeline:
 
     @classmethod
     def read(cls, companion, export):
-        inputs = read_parquet(companion, columns=list(TRACK))
-        movement = read_parquet(export / "movement.parquet", columns=list(XYZ + VELOCITY))
-        if len(inputs) != len(movement):
+        columns = _read_columns(companion, TRACK)
+        movement = _read_columns(export / "movement.parquet", XYZ + VELOCITY)
+        if len(columns["time_ms"]) != len(movement["pos_x"]):
             raise WireError("movement_timeline_length")
-        columns = {k: inputs[k].to_numpy() for k in TRACK[:6]}
-        columns["valid"] = pc.is_valid(inputs["movement_mode"]).to_numpy(zero_copy_only=False)
-        columns["posture"] = pc.fill_null(pc.cast(inputs["optional_byte"], "int16"), -1).to_numpy()
-        columns["marker"] = pc.fill_null(pc.cast(inputs["variant1_flag"], "int8"), -1).to_numpy()
-        return cls({**columns, **{k: movement[k].to_numpy() for k in XYZ + VELOCITY}})
+        return cls({**columns, **movement})
 
     def __init__(self, columns):
         self.data = columns
-        actor = columns["character_net_guid"]
-        self.order = np.argsort(actor, kind="stable")
-        ids = actor[self.order]
+        self.order, ids = sorted_index(columns["character_net_guid"])
         self.times = columns["time_ms"][self.order]
         self.packets = columns["packet_id"][self.order]
+        # Native integer buffers expose Python ints without NumPy scalar
+        # promotion. Non-native arrays require NumPy's byte-order handling.
+        self._times = self.times.data if self.times.dtype.isnative else self.times
+        self._packets = self.packets.data if self.packets.dtype.isnative else self.packets
         if np.any((ids[1:] == ids[:-1]) & ((self.times[1:] < self.times[:-1])
                                           | (self.packets[1:] < self.packets[:-1]))):
             raise WireError("movement_track_order")
@@ -98,7 +155,7 @@ class Timeline:
         """Keep both witnesses. Never infer packet order for co-packet rows."""
         lo, hi = self.bounds.get(row["actor_net_guid"], (0, 0))
         p, t = row["packet_id"], row["time_ms"]
-        k = lo + int(np.searchsorted(self.packets[lo:hi], p))
+        k = _search(self._packets, p, lo, hi)
         before = self.sample(k - 1) if k > lo else None
         after = self.sample(k) if k < hi else None
         status = "unbracketed"
@@ -140,9 +197,8 @@ class Timeline:
         """An exact tick in a local time window, never a nearest-tick fallback."""
         center = time_ms + offset * TICK_MS
         lo, hi = self.bounds.get(actor, (0, 0))
-        times = self.times[lo:hi]
-        left = lo + int(np.searchsorted(times, center - 100))
-        right = lo + int(np.searchsorted(times, center + 100, side="right"))
+        left = _search(self._times, center - 100, lo, hi)
+        right = _search(self._times, center + 100, lo, hi, right=True)
         ids = self.order[left:right]
         matches = np.flatnonzero(self.data["timestamp"][ids] == tick + offset)
         if len(matches) != 1:

@@ -16,14 +16,18 @@ import json
 import math
 import re
 from collections import defaultdict
+from functools import cache
+from operator import itemgetter
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import run_json_cli
+from export_scan import is_i64, is_u32
 from player_identity import PLAYER_STATE_GROUPS
-from wire_bits import column_values, load_net_guids, read_parquet, read_selected, text_mask
+from wire_bits import (InputError, column_rows, load_net_guids, read_parquet, read_selected,
+                       require_text_columns, text_mask)
 
 
 MAGAZINE_PATH = "MagazineAmmo"
@@ -53,16 +57,21 @@ def _collapse(samples):
     result = []
     ambiguous = 0
     previous = object()
-    ordered = sorted(samples, key=lambda row: row[:3])
+    ordered = sorted(samples, key=itemgetter(0, 1, 2))
+    size = len(ordered)
     index = 0
-    while index < len(ordered):
+    while index < size:
         time_ms, packet_id, _, value = ordered[index]
         end = index + 1
-        values = {value}
-        while end < len(ordered) and ordered[end][:2] == (time_ms, packet_id):
-            values.add(ordered[end][3])
+        conflict = False
+        while end < size:
+            other_time, other_packet, _, other = ordered[end]
+            if other_time != time_ms or other_packet != packet_id:
+                break
+            if other is not value and other != value:
+                conflict = True
             end += 1
-        if len(values) != 1:
+        if conflict:
             result.append((time_ms, packet_id, None))
             previous = object()
             ambiguous += 1
@@ -78,7 +87,7 @@ def _changes(samples):
     values, ambiguous = _collapse(samples)
     return [
         (time_ms, before, after, after - before)
-        for (_, _, before), (time_ms, _, after) in zip(values, values[1:])
+        for (_, _, before), (time_ms, _, after) in itertools.pairwise(values)
         if before is not None and after is not None
     ], ambiguous
 
@@ -129,10 +138,22 @@ def _value_at(timeline, time_ms: int, packet_id: int):
     return values[index] if index >= 0 else None
 
 
-def _read_columns(path: Path, columns: list[str], *, observation_fields=False) -> dict[str, list]:
-    if not observation_fields:
-        table = read_parquet(path, columns=columns)
-        return {name: column_values(table.column(name)) for name in table.column_names}
+def _event_times(path):
+    times = {"roundStarted": [], "spikeDefused": [], "switchTeams": []}
+    columns = ["group", "time1"]
+    events = read_parquet(path, columns=columns)
+    require_text_columns(events.schema, "group")
+    for ordinal, (group, time) in enumerate(column_rows(events.select(columns))):
+        if group in times:
+            if not is_u32(time):
+                raise InputError(f"events row {ordinal} has invalid time1")
+            times[group].append(time)
+    for values in times.values():
+        values.sort()
+    return times
+
+
+def _observation_fields(path):
     # Keep selected rows in physical order without retaining all field columns.
     scalar_names = pa.array(sorted(PURCHASE_FIELDS | {
         "AuthResourceAmount", "CurrentEquippable", "NewCurrentEquippable",
@@ -145,13 +166,51 @@ def _read_columns(path: Path, columns: list[str], *, observation_fields=False) -
         return pc.or_kleene(pc.is_in(names, value_set=scalar_names),
                             pc.match_substring_regex(names, pattern))
 
-    return read_selected(path, columns, lambda batch: text_mask(batch, "field_name", observed))
+    keys = ("time_ms", "packet_id", "actor_net_guid")
+    columns = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
+    return read_selected(path, columns, lambda batch: text_mask(batch, "field_name", observed),
+                         u32_keys=keys, nullable_u32=("object_net_guid",),
+                         text_columns=("group_path", "field_name"))
+
+
+def _reference(name, value):
+    if value is not None and not is_u32(value):
+        raise InputError(f"invalid value_i64 NetGUID for {name}")
+    return value
+
+
+def _slot(text):
+    # The writer formats an unsigned index in decimal without leading zeros.
+    if len(text) <= 10:
+        index = int(text)
+        if is_u32(index) and str(index) == text:
+            return index
+    raise InputError("invalid slot in field_name")
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
     """How many of `sorted_times` lie within +/-window_ms of time_ms."""
     return (bisect.bisect_right(sorted_times, time_ms + window_ms)
             - bisect.bisect_left(sorted_times, time_ms - window_ms))
+
+
+def _nearby_money(events, time_ms):
+    """Count decreases within two seconds and keep the first observed tie."""
+    if not events:
+        return 0, None
+    low = bisect.bisect_left(events, (time_ms - 2000,))
+    high = bisect.bisect_left(events, (time_ms + 2000, len(events)), low)
+    if low == high:
+        return 0, None
+    at = bisect.bisect_left(events, (time_ms,), low, high)
+    if at == low:
+        return high - low, events[at][2]
+    # The last earlier time may repeat. Its first observation wins that tie.
+    before = bisect.bisect_left(events, (events[at - 1][0],), low, at)
+    nearest = events[before]
+    if at < high and (events[at][0] - time_ms, events[at][1]) < (time_ms - nearest[0], nearest[1]):
+        nearest = events[at]
+    return high - low, nearest[2]
 
 
 def _stable_rows(rows: list[dict]) -> list[dict]:
@@ -181,22 +240,11 @@ def build(export_dir: Path) -> dict:
     path_of = {guid: path for guid, (path, _) in net.items() if path}
     outer_of = {guid: outer for guid, (_, outer) in net.items() if outer is not None}
 
-    events = _read_columns(export_dir / "events.parquet", ["group", "time1"])
-    round_starts = sorted(time for group, time in zip(events["group"], events["time1"])
-                          if group == "roundStarted")
-    defuse_events = sorted(time for group, time in zip(events["group"], events["time1"])
-                           if group == "spikeDefused")
-    switch_windows = _team_switch_windows(
-        sorted(time for group, time in zip(events["group"], events["time1"])
-               if group == "switchTeams"),
-        round_starts)
+    events = _event_times(export_dir / "events.parquet")
+    round_starts, defuse_events = events["roundStarted"], events["spikeDefused"]
+    switch_windows = _team_switch_windows(events["switchTeams"], round_starts)
 
-    fields = _read_columns(
-        export_dir / "fields.parquet",
-        ["time_ms", "packet_id", "actor_net_guid", "object_net_guid",
-         "group_path", "field_name", "value_i64", "value_f64"],
-        observation_fields=True,
-    )
+    fields = _observation_fields(export_dir / "fields.parquet")
 
     magazine = defaultdict(list)
     inventory = defaultdict(list)
@@ -219,56 +267,66 @@ def build(export_dir: Path) -> dict:
         fields["value_i64"], fields["value_f64"], strict=True,
     )):
         group = group or ""
+        if integer is not None and not is_i64(integer):
+            raise InputError(f"invalid value_i64 for {name}")
+        if floating is not None and type(floating) is not float:
+            raise InputError(f"invalid value_f64 for {name}")
+        if integer is not None and floating is not None:
+            raise InputError(f"both value_i64 and value_f64 populated for {name}")
 
-        if group.endswith("AmmoComponent") and name == "AuthResourceAmount" and integer is not None:
-            if path_of.get(obj) == MAGAZINE_PATH:
-                magazine[obj].append((time_ms, packet_id, row, integer))
-        elif group.endswith("AresInventory") and name in ("CurrentEquippable", "NewCurrentEquippable"):
-            if integer is not None:
+        if name == "CurrentState":
+            if group.endswith("EquippableStateMachineComponent") and integer is not None:
+                # By component: an equippable actor can own several.
+                state_machine[obj].append((time_ms, packet_id, row, _reference(name, integer)))
+        elif name in ("CurrentEquippable", "NewCurrentEquippable"):
+            if group.endswith("AresInventory") and integer is not None:
                 # Current and New have no documented order inside a packet.
                 # Keyed by component AND actor: the actor alone joins wrong.
-                inventory[(obj, actor, name)].append((time_ms, packet_id, row, integer))
-        elif group.endswith("EquippableStateMachineComponent") and name == "CurrentState":
-            if integer is not None:
-                # By component: an equippable actor can own several.
-                state_machine[obj].append((time_ms, packet_id, row, integer))
-        elif group.endswith("MoneyManagementComponent") and name == "Money" and integer is not None:
+                inventory[(obj, actor, name)].append((time_ms, packet_id, row, _reference(name, integer)))
+        elif name == "AuthResourceAmount":
+            if group.endswith("AmmoComponent") and integer is not None and path_of.get(obj) == MAGAZINE_PATH:
+                magazine[obj].append((time_ms, packet_id, row, integer))
+        elif name == "Money" and group.endswith("MoneyManagementComponent") and integer is not None:
             money[obj].append((time_ms, packet_id, row, integer))
-        elif group.endswith("TimedBomb_C") and name == "DefuseProgress":
-            value = floating if floating is not None else integer
-            if value is not None:
-                if isinstance(value, float) and not math.isfinite(value):
-                    nonfinite_defuse += 1
-                    value = None
-                defuse_progress[actor].append((time_ms, packet_id, row, value))
-        elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
-            slot, value_kind = match.groups()
-            balances[(actor, int(slot), value_kind)].append((time_ms, packet_id, row, integer))
-        elif group.endswith("OwnerExclusivePlayerInfo") and name == "Owner" and integer is not None:
-            # The owning controller; 0 (cleared) is kept so it ends the join.
-            owner_info_controllers[actor].append((time_ms, packet_id, row, integer))
-        elif group in PLAYER_STATE_GROUPS and name == "Owner" and integer is not None:
-            # The inverse controller -> player state link.
-            player_controllers[actor].append((time_ms, packet_id, row, integer))
-            state_groups[actor] = group
-        elif group.endswith("BaseTeamState") and name in ("LoadoutValue", "AverageLoadoutValue"):
+        elif name == "DefuseProgress" and group.endswith("TimedBomb_C"):
             if integer is not None:
+                raise InputError("DefuseProgress requires value_f64")
+            if floating is not None:
+                if not math.isfinite(floating):
+                    nonfinite_defuse += 1
+                    floating = None
+                defuse_progress[actor].append((time_ms, packet_id, row, floating))
+        elif name == "Owner" and integer is not None:
+            if group.endswith("OwnerExclusivePlayerInfo"):
+                # A cleared controller (zero) ends the join.
+                owner_info_controllers[actor].append((time_ms, packet_id, row, _reference(name, integer)))
+            elif group in PLAYER_STATE_GROUPS:
+                # The inverse controller -> player state link.
+                player_controllers[actor].append((time_ms, packet_id, row, _reference(name, integer)))
+                state_groups[actor] = group
+        elif name in ("LoadoutValue", "AverageLoadoutValue"):
+            if group.endswith("BaseTeamState") and integer is not None:
                 team_samples[(
                     actor, "BaseTeamState", None, time_ms, packet_id, name
                 )].append(integer)
-        elif integer is not None and (match := TEAM_ECONOMY_RE.fullmatch(name or "")):
-            slot, value_kind = match.groups()
-            team_samples[(
-                actor, "BombGameState.TeamEconomy", int(slot), time_ms, packet_id, value_kind
-            )].append(integer)
-        elif group.endswith("PurchasedItemComponent") and name in PURCHASE_FIELDS:
+        elif name in PURCHASE_FIELDS and group.endswith("PurchasedItemComponent"):
+            if name != "PurchasableTransactionSource":
+                _reference(name, integer)
             purchase_updates[(actor, obj)].append((time_ms, packet_id, row, name, integer))
-        elif (group.endswith("ReplayEffectComponent_ClassNetCache")
-              and name == SHOT_EFFECT_ID):
+        elif name == SHOT_EFFECT_ID and group.endswith("ReplayEffectComponent_ClassNetCache"):
             shot_times.append(time_ms)
         elif (name == WEAPON_RPC and group.startswith("/Game/Equippables/Guns/")
               and group.endswith("_ClassNetCache")):
             weapon_rpc_times[actor].append(time_ms)
+        elif integer is not None and (match := ROUND_MONEY_RE.fullmatch(name or "")):
+            slot, value_kind = match.groups()
+            balances[(actor, _slot(slot), value_kind)].append((time_ms, packet_id, row, integer))
+        elif integer is not None and (match := TEAM_ECONOMY_RE.fullmatch(name or "")):
+            slot, value_kind = match.groups()
+            team_samples[(
+                actor, "BombGameState.TeamEconomy", _slot(slot), time_ms, packet_id, value_kind
+            )].append(integer)
+    del fields
 
     shot_times.sort()
     for times in weapon_rpc_times.values():
@@ -300,7 +358,7 @@ def build(export_dir: Path) -> dict:
         weapon = outer_of.get(component)
         compact, ambiguous = _collapse(samples)
         ambiguous_ammo_packets += ambiguous
-        for (before_ms, before_packet, before), (time_ms, packet_id, after) in zip(compact, compact[1:]):
+        for (before_ms, before_packet, before), (time_ms, packet_id, after) in itertools.pairwise(compact):
             if before is None or after is None or before == after:
                 continue
             delta = after - before
@@ -552,6 +610,12 @@ def build(export_dir: Path) -> dict:
     for event in money_decreases:
         if event["player_state_guid"] is not None:
             money_by_player[event["player_state_guid"]].append(event)
+
+    @cache
+    def buyer_index(player):
+        return sorted((event["time_ms"], i, event)
+                      for i, event in enumerate(money_by_player.get(player, ())))
+
     transaction_snapshots = []
     ambiguous_purchase_packets = 0
     for (actor, component), updates in purchase_updates.items():
@@ -582,9 +646,7 @@ def build(export_dir: Path) -> dict:
                 previous_pair = object()
             elif pair != previous_pair:
                 previous_pair = pair
-                nearby = [event for event in money_by_player.get(buyer, [])
-                          if abs(event["time_ms"] - time_ms) <= 2000]
-                nearest = min(nearby, key=lambda event: abs(event["time_ms"] - time_ms), default=None)
+                nearby, nearest = _nearby_money(buyer_index(buyer), time_ms)
                 transaction_snapshots.append({
                     "time_ms": time_ms,
                     "source_packet_id": packet_id,
@@ -594,7 +656,7 @@ def build(export_dir: Path) -> dict:
                     "purchasing_player_state_guid": buyer,
                     "purchaseable_guid": item,
                     "transaction_source": state.get("PurchasableTransactionSource"),
-                    "nearby_money_decrease_count_2s": len(nearby),
+                    "nearby_money_decrease_count_2s": nearby,
                     "nearest_money_decrease_ms": nearest["time_ms"] if nearest else None,
                     "nearest_money_decrease_amount": nearest["amount"] if nearest else None,
                     "evidence": "PurchasedItemComponent state transition; not a purchase ledger",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing, nullcontext
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -13,7 +14,7 @@ from extract_kill_ledger import MAX_REPLICATION_LAG_MS, validate_event_payload
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, require_field_clock, text_mask
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 FORM = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
@@ -61,6 +62,7 @@ class BodySignals:
         return value
 
     def observe(self, i, row):
+        require_field_clock(i, row)
         a = row["actor_net_guid"]
         before = self.last.get(a)
         try:
@@ -103,25 +105,36 @@ class BodySignals:
                     shifted_respawn_rows=list(map(ORDER, self.by_time.get((actor, t+2000), ()))),
                     ultimate_rows=ult(t), shifted_ultimate_rows=ult(t+2000))
 
-    def records(self, export, events):
+    def life_mask(self):
         if not self.bodies:
-            return
-        for i, row in enumerate(events):
-            if item := self.event(i, row):
-                yield "ultimates", item
+            return None
         actors = pa.array(sorted(self.bodies), pa.uint32())
 
         def select(batch):
-            group = pc.equal(text(batch, "group_path"), INVENTORY)
-            identity = pc.or_kleene(pc.equal(text(batch, "field_name"), LIFE[0]),
+            group = text_mask(batch, "group_path", pc.equal, INVENTORY)
+            identity = pc.or_kleene(text_mask(batch, "field_name", pc.equal, LIFE[0]),
                                     pc.equal(batch.column("handle"), self.handle))
             checksum = pc.equal(batch.column("compatible_checksum"), LIFE[1])
             return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), actors),
                                  pc.or_kleene(checksum, pc.and_kleene(group, identity)))
 
-        probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, select, probe_columns=probe):
-            yield "respawns", self.observe(i, row)
+        return select
+
+    def records(self, export, events, *, rows=None):
+        if not self.bodies:
+            return
+        for i, row in enumerate(events):
+            if item := self.event(i, row):
+                yield "ultimates", item
+        if rows is None:
+            probe = ["actor_net_guid", "group_path", "field_name", "handle", "compatible_checksum"]
+            source = closing(iter_selected(export / "fields.parquet", FIELDS, self.life_mask(),
+                                           probe_columns=probe))
+        else:
+            source = nullcontext(rows)
+        with source as selected:
+            for i, row in selected:
+                yield "respawns", self.observe(i, row)
 
 
 class Signals(BodySignals):

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from support import TempDirTestCase
+from support import DEEP_JSON, TempDirTestCase, run_cli
 import package_release as release
 
 
@@ -30,6 +30,15 @@ def write_cargo(root, version):
     (root / "Cargo.toml").write_text(
         f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n',
         encoding="utf-8")
+
+
+def run_release(*argv, encoding=None):
+    def main(args):
+        try:
+            return release.main(args)
+        except SystemExit as error:
+            return error.code
+    return run_cli(main, *argv, encoding=encoding)
 
 
 class WorkspaceVersionTests(TempDirTestCase):
@@ -51,11 +60,19 @@ class WorkspaceVersionTests(TempDirTestCase):
                 with self.assertRaisesRegex(ValueError, "does not name the Cargo workspace version"):
                     self.check(tag, version)
 
-    def test_missing_version_is_an_error_not_a_match(self):
-        root = self.tmp()
-        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, r"no \[workspace.package\] version"):
-            release.require_workspace_version("v0.6.0", root)
+    def test_missing_version_or_wrong_shaped_workspace_is_an_error(self):
+        workspace_version = release.workspace_version
+        for text in ("[workspace]\nmembers = []\n", 'workspace = "x"\n',
+                     '[workspace]\npackage = "x"\n', '[[workspace]]\n'):
+            with self.subTest(text=text):
+                root = self.tmp()
+                (root / "Cargo.toml").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, r"no \[workspace.package\] version"):
+                    release.require_workspace_version("v0.6.0", root)
+                with patch.object(release, "workspace_version", lambda: workspace_version(root)):
+                    code, _, err = run_release("version")
+                self.assertEqual(code, 1)
+                self.assertIn("release package:", err)
 
     def test_version_command_prints_this_repository_version(self):
         # Read independently of the tool: a regex, not tomllib.
@@ -137,6 +154,9 @@ class ReleasePackageTests(TempDirTestCase):
         with zipfile.ZipFile(archive, "w") as bundle:
             for name, data in entries.items():
                 bundle.writestr(name, data)
+        self.recompute_checksum(archive)
+
+    def recompute_checksum(self, archive):
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="ascii")
 
@@ -228,6 +248,33 @@ class ReleasePackageTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "entries"):
             self.verify(self.TAG, self.COMMIT)
 
+    def test_unreadable_zip_entries_are_cli_errors(self):
+        self.TAG = "v" + release.workspace_version()
+        write_cargo(self.root, self.TAG[1:])
+        archive = self.create()
+        original = archive.read_bytes()
+        # First central directory record, and start of the first deflated member.
+        directory = original.index(b"PK\x01\x02")
+        member = 30 + sum(struct.unpack_from("<HH", original, 26))
+        for label, offset, value in (("method", directory + 10, 99), ("encrypted", directory + 8, 1),
+                                     ("broken deflate", member, 7)):
+            with self.subTest(label=label):
+                archive.write_bytes(original[:offset] + bytes([value]) + original[offset + 1:])
+                self.recompute_checksum(archive)
+                code, _, err = run_release("verify", "--tag", self.TAG, "--commit", self.COMMIT,
+                                           "--directory", self.output)
+                self.assertEqual(code, 1)
+                self.assertIn("release package:", err)
+
+    def test_malformed_or_ambiguous_build_info_is_rejected(self):
+        with zipfile.ZipFile(self.create()) as archive:
+            original = archive.read("build-info.json")
+        for prefix in (b'{"tag": "wrong",', b'{"extra":' + DEEP_JSON.encode() + b","):
+            with self.subTest(prefix=prefix[:12]):
+                self.rewrite(lambda entries: entries.update({"build-info.json": prefix + original[1:]}))
+                with self.assertRaises(ValueError):
+                    self.verify(self.TAG, self.COMMIT)
+
     def test_empty_notice_is_rejected(self):
         self.create()
         self.rewrite(lambda entries: entries.update({"NOTICE.md": b" \n"}))
@@ -256,6 +303,15 @@ class ReleasePackageTests(TempDirTestCase):
                           "--directory", str(self.output)])
         self.assertEqual(raised.exception.code, 1)
         self.assertNotIn("workspace version", err.getvalue())
+
+    def test_missing_directory_with_unencodable_path_reports_under_cp1252(self):
+        tag = "v" + release.workspace_version()
+        code, _, err = run_release("verify", "--tag", tag, "--commit", self.COMMIT,
+                                   "--directory", self.root / "missing\ufffd", encoding="cp1252")
+        self.assertEqual(code, 1)
+        self.assertIn("release package:", err)
+        self.assertIn(r"\ufffd", err)
+        self.assertNotIn("Traceback", err)
 
     def test_mismatched_tag_is_refused_before_creating_output(self):
         write_cargo(self.root, "1.2.4")

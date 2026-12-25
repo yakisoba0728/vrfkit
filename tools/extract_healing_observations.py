@@ -13,7 +13,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import extract_section_observations as sections
-from atomic_io import run_json_cli, sha256_file as sha
+from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from export_scan import declaration_members, grouped_declarations
 from player_identity import load_player_bodies
 from wire_bits import InputError, iter_selected, load_net_guids, text_mask
 IntegrityError = sections.IntegrityError
@@ -71,12 +72,12 @@ SOURCES = [Path(__file__).resolve(), *(Path(__file__).with_name(n) for n in (
 
 def iter_selected_fields(path, include_references, columns=FIELD_COLS):
     def mask(batch):
-        heal = text_mask(batch, "field_name", lambda names: pc.starts_with(names, ROUTE + "."))
+        heal = text_mask(batch, "field_name", pc.starts_with, ROUTE + ".")
         if not include_references:
             return heal
         refs = pc.and_(
             text_mask(batch, "field_name",
-                      lambda names: pc.is_in(names, value_set=pa.array(["Owner", "Instigator"]))),
+                      pc.is_in, pa.array(["Owner", "Instigator"])),
             pc.is_null(batch.column("object_net_guid")),
         )
         return pc.or_(heal, refs)
@@ -92,15 +93,11 @@ def typed_ref(r):
 
 
 def declarations(manifest):
-    groups = collections.defaultdict(list)
-    for g in manifest.get("net_field_export_groups", []):
-        groups[g.get("path")].append(g)
+    groups = grouped_declarations(manifest)
     if len(groups[OUTER_GROUP]) > 1 or len(groups[PARAM_GROUP]) > 1:
         raise InputError("heal declaration group missing or duplicate")
-    outer = [
-        (x.get("handle"), x.get("name"), x.get("compatible_checksum"))
-        for x in (groups[OUTER_GROUP][0].get("fields", []) if groups[OUTER_GROUP] else [])
-    ]
+    fields = groups[OUTER_GROUP][0] if groups[OUTER_GROUP] else []
+    outer = list(declaration_members(fields, partial=True))
     matches = [h for h, name, crc in outer if (name, crc) == OUTER[1:]]
     near = [h for h, name, crc in outer if name == OUTER[1] or crc == OUTER[2]]
     if near and len(matches) != 1:
@@ -113,11 +110,10 @@ def declarations(manifest):
         raise InputError("outer heal declaration differs")
     outer_handle = matches[0]
     got = {}
-    for x in groups[PARAM_GROUP][0].get("fields", []):
-        h = x.get("handle")
+    for h, name, crc in declaration_members(groups[PARAM_GROUP][0], partial=True):
         if h in got:
             raise InputError("duplicate heal parameter declaration")
-        got[h] = (x.get("name"), x.get("compatible_checksum"))
+        got[h] = (name, crc)
     for h, identity in DECL.items():
         if h <= 5 and got.get(h) != identity:
             raise InputError("required heal parameter declarations differ")
@@ -140,7 +136,8 @@ def validate_row_schema(r, outer_handle):
 
 class _Lifecycle(list):
     """One actor's open/close rows, validated and replayed once, not per
-    observation."""
+    observation. Rows are appended during ingest and read-only afterwards, so
+    the length-keyed cache assumes no same-length edits."""
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -148,12 +145,26 @@ class _Lifecycle(list):
 
     def _index(self):
         if self._built is None or self._built[0] != len(self):
-            clocks = [(x["time_ms"], x["packet_id"]) for x in self]
-            if any(t is None or p is None for t, p in clocks):
+            clocks = []
+            missing = regression = duplicate = False
+            previous = None
+            for row in self:
+                clock = (row["time_ms"], row["packet_id"])
+                clocks.append(clock)
+                if clock[0] is None or clock[1] is None:
+                    missing = True
+                elif not missing and previous is not None:
+                    # In a monotone sequence, duplicate clocks are adjacent.
+                    if clock < previous:
+                        regression = True
+                    elif clock == previous:
+                        duplicate = True
+                previous = clock
+            if missing:
                 error = "missing_lifecycle_clock"
-            elif any(b < a for a, b in zip(clocks, clocks[1:])):
+            elif regression:
                 error = "lifecycle_time_regression"
-            elif len(set(clocks)) != len(clocks):
+            elif duplicate:
                 error = "ambiguous_actor_lifecycle"
             else:
                 error = None
@@ -185,8 +196,7 @@ class _Lifecycle(list):
                         if active is not None:
                             dormant = True
                     states.append(active)
-            self._built = (len(self), error, clocks, {c[0] for c in clocks},
-                           states, replay_at, replay_error)
+            self._built = (len(self), error, clocks, states, replay_at, replay_error)
         return self._built
 
     def upto(self, event):
@@ -196,6 +206,7 @@ class _Lifecycle(list):
         _, error, clocks = self._index()[:3]
         if error == "missing_lifecycle_clock":
             return []
+        event = tuple(event)
         if error is not None and error != "ambiguous_actor_lifecycle":
             return [x for x in self if (x["time_ms"], x["packet_id"]) <= event]
         # Non-decreasing clocks: the rows at or before an event are a prefix.
@@ -205,15 +216,19 @@ class _Lifecycle(list):
 def active_instance(rows, guid, event):
     if event[0] is None or event[1] is None:
         return None, "missing_lifecycle_clock"
-    seq = rows.get(guid, [])
+    seq = rows.get(guid)
+    if not seq:
+        return None, "no_prior_actor_open"
     if not isinstance(seq, _Lifecycle):
         seq = _Lifecycle(seq)
-    _, error, clocks, times, states, replay_at, replay_error = seq._index()
+    _, error, clocks, states, replay_at, replay_error = seq._index()
     if error is not None:
         return None, error
-    if event[0] in times:
+    prior = bisect.bisect_left(clocks, tuple(event))
+    # A boundary at this millisecond can fall on either side of the packet.
+    if ((prior and clocks[prior - 1][0] == event[0])
+            or (prior < len(clocks) and clocks[prior][0] == event[0])):
         return None, "lifecycle_boundary_same_time"
-    prior = bisect.bisect_left(clocks, event)
     if not prior:
         return None, "no_prior_actor_open"
     if replay_at is not None and replay_at < prior:
@@ -223,7 +238,9 @@ def active_instance(rows, guid, event):
 
 
 def _evidence(rows, guid, event):
-    seq = rows.get(guid, [])
+    seq = rows.get(guid)
+    if not seq:
+        return []
     if not isinstance(seq, _Lifecycle):
         seq = _Lifecycle(seq)
     return seq.upto(event)
@@ -421,9 +438,8 @@ def parse_observation(key, items, guid_paths, actors, refs, players, segments, d
 
 
 def extract(export, *, array=list):
-    inputs = [export / n for n in INPUT_NAMES]
-    before = {p.name: sha(p) for p in inputs}
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    before = sections.input_hashes(export, INPUT_NAMES, sha)
+    manifest = load_manifest(export)
     declared, outer_handle = declarations(manifest)
     bodies = load_player_bodies(export, manifest)
     players = bodies.subjects
@@ -433,7 +449,7 @@ def extract(export, *, array=list):
     with closing(iter_selected(
         export / "actors.parquet",
         ["time_ms", "packet_id", "channel_index", "actor_net_guid", "event", "class_path"],
-        lambda b: text_mask(b, "event", lambda e: pc.is_in(e, value_set=events)),
+        lambda b: text_mask(b, "event", pc.is_in, events),
         batch_size=16384,
     )) as lifecycle_rows:
         for o, r in lifecycle_rows:
@@ -475,19 +491,18 @@ def extract(export, *, array=list):
             last_key = None
             last_selected_ordinal = o
     cp = array()
-    for o, r in iter_selected_fields(
-        export / "checkpoint_fields.parquet", False, CHECKPOINT_FIELD_COLS
-    ):
-        if outer_handle is None:
-            raise IntegrityError("observed heal row lacks its declaration")
-        record = sections.raw(r, o, "checkpoint")
-        try:
-            validate_row_schema(r, outer_handle)
-            record["schema_status"] = "matches_main_route"
-        except InputError as e:
-            record["schema_status"] = "foreign_or_invalid"
-            record["schema_error"] = str(e)
-        cp.append(record)
+    with sections.checkpoint_rows(export, manifest, iter_selected_fields, False, CHECKPOINT_FIELD_COLS) as rows:
+        for o, r in rows:
+            if outer_handle is None:
+                raise IntegrityError("observed heal row lacks its declaration")
+            record = sections.raw(r, o, "checkpoint")
+            try:
+                validate_row_schema(r, outer_handle)
+                record["schema_status"] = "matches_main_route"
+            except InputError as e:
+                record["schema_status"] = "foreign_or_invalid"
+                record["schema_error"] = str(e)
+            cp.append(record)
     section_declarations = sections.declarations(manifest, (ROUTE,)) if groups else None
     # Each ordinal identifies one main-stream row. Many heals repeat
     # the same evidence in their histories and current reference edges.
@@ -527,7 +542,7 @@ def extract(export, *, array=list):
         for s in x["amount"]["sections"]:
             by_section[s["changed_component_path"] or "<unresolved>"] += s["delta_life"]
             by_recipient[str(x["identity"]["actor_net_guid"])] += s["delta_life"]
-    after = {p.name: sha(p) for p in inputs}
+    after = sections.input_hashes(export, INPUT_NAMES, sha)
     if before != after:
         raise IntegrityError("input changed during extraction")
     return {

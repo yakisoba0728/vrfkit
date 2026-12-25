@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
-from wire_fixtures import FIELD_SCHEMA, BitWriter, field_row
+from support import ExportTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
+from wire_fixtures import FIELD_SCHEMA, BitWriter, conflicting_integer_overlays, field_row
 import extract_input_events as events
 
 CONTROLLER = 7
@@ -45,12 +44,7 @@ def seq_event(value, flag=0, n=41):
     return window(n, 0, flag, value)
 
 
-class EventsFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class EventsFixture(ExportTestCase):
     def write(self, rows, build="++Ares-Core+release-test"):
         pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
                                             schema=FIELD_SCHEMA), self.export / "fields.parquet")
@@ -123,6 +117,33 @@ class FramingTests(EventsFixture):
                 self.assertEqual(events.decode_window(raw, 40),
                                  "framing: length prefix is not one byte")
 
+    def test_tiny_byte_fixtures_frame_exact_values_and_reason_order(self):
+        self.assertEqual(events.decode_window(b"\x0a\xba\xaa", 24), (5, 10, 1, 11, 0x555))
+        self.assertEqual(events.decode_window(b"\x52" + b"\x00" * 7, 64), (41, 0, 0, 51, 0))
+        self.assertEqual(events.decode_window(b"\x08", 8),
+                         "framing: bit length below the tag and flag bits")
+        self.assertEqual(events.decode_window(b"\x0a", 8),
+                         "framing: remaining bits differ from ceil((n + 8) / 8) * 8")
+
+    def test_malformed_widths_and_types_return_the_short_or_prefix_reason(self):
+        short = "framing: window too short for the length prefix"
+        prefix = "framing: length prefix is not one byte"
+        for raw, count in (
+                (b"", 0), (b"\x00", 7), (b"\x01", 8), (b"\x01\x00", 15),
+                (b"\x01\x01\x01\x01", 32), (b"\x01" * 5, 39),
+                (b"\x00", 16), (b"\x01", 16), (None, 8), (True, 8),
+                (bytearray(b"\x00\x00"), 16), (memoryview(b"\x00\x00"), 16),
+                (b"\x00", True), (b"\x00", False), (b"\x00", -8), (b"\x00", 8.0),
+                (b"\x00", None)):
+            with self.subTest(raw=raw, count=count):
+                self.assertEqual(events.decode_window(raw, count), short)
+        for raw, count in (
+                (b"\x01\x00", 16), (b"\x01\x01\x00", 24), (b"\x01\x01\x01\x00", 32),
+                (b"\x01" * 4 + b"\x00", 40), (b"\x01" * 4 + b"\x1f", 40),
+                (b"\x01" * 4 + b"\xff", 40), (b"\x01" * 5, 40)):
+            with self.subTest(raw=raw, count=count):
+                self.assertEqual(events.decode_window(raw, count), prefix)
+
     def test_an_unframed_event_is_kept_with_null_framing_fields(self):
         document = self.build(call(1000, 1, 256, window(41, 1, 0, 0, remaining=48)), include_events=True)
         event = document["events"][0]
@@ -190,6 +211,21 @@ class SequenceTests(EventsFixture):
 
 
 class PairingTests(EventsFixture):
+    def test_legacy_probe_reads_a_late_match_and_closes_both_readers(self):
+        pair = call(1000, 1, 256, seq_event(1))
+        unrelated = dict(pair[0], field_name="Other")
+        export = self.write([unrelated], build="++Ares-Core+release-11.06")
+        with retained_parquet_readers() as readers:
+            self.assertEqual(events.build(export)["summary"]["events"], 0)
+            self.assertEqual(len(readers), 1)
+            self.assertTrue(readers[0].closed)
+        table = pa.Table.from_pylist([unrelated, *pair], schema=FIELD_SCHEMA)
+        pq.write_table(table, export / "fields.parquet", row_group_size=1)
+        with retained_parquet_readers() as readers:
+            self.assertEqual(events.build(export)["summary"]["events"], 1)
+            self.assertEqual(len(readers), 2)
+            self.assertTrue(all(reader.closed for reader in readers))
+
     def test_a_player_id_and_its_data_pair_in_either_order(self):
         win = window(41, 1, 0, 3)
         data_first = [data_row(1000, 1, win), pid_row(1000, 1, 258)]
@@ -271,6 +307,64 @@ class PairingTests(EventsFixture):
     def test_a_negative_player_id_is_read_as_signed(self):
         document = self.build(pid_row(1000, 1, -3, typed=False), data_row(1000, 1, window(41, 1, 0, 1)))
         self.assertEqual(document["players"][0]["player_id"], -3)
+
+    def test_a_typed_player_id_must_agree_with_its_signed_raw_bits(self):
+        win = window(41, 1, 0, 1)
+        rows = []
+        for i, (typed, raw) in enumerate(((256, struct.pack("<i", 256)),
+                                          (256, struct.pack("<i", 257)),
+                                          (-3, struct.pack("<i", -3)),
+                                          (-3, struct.pack("<i", 3)))):
+            row = pid_row(1000 + i, i + 1, typed)
+            row.update(raw_bits=raw, bit_count=32)
+            rows += [row, data_row(1000 + i, i + 1, win)]
+        document = self.build(rows, include_events=True)
+        self.assertEqual([e["player_id"] for e in document["events"]], [256, None, -3, None])
+        c = document["counts"]
+        self.assertEqual((c["PlayerID rows without a usable value"],
+                          c["PlayerID rows read from raw bits"]), (2, 0))
+
+    def test_invalid_player_id_width_range_or_raw_length_leaves_a_null_identity(self):
+        cases = [(256, b"\x00\x01", 16), (256, None, 16), (256, b"\x01", 32),
+                 (2**31, None, 32), (-(2**31) - 1, None, 32)]
+        for value, raw, width in cases:
+            with self.subTest(value=value, raw=raw, width=width):
+                row = dict(pid_row(1000, 1, value), raw_bits=raw, bit_count=width)
+                document = self.build(row, data_row(1000, 1, window(41, 1, 0, 1)), include_events=True)
+                self.assertIsNone(document["events"][0]["player_id"])
+                self.assertEqual(self.player(document, None)["events"], 1)
+                c = document["counts"]
+                self.assertEqual((c["PlayerID rows without a usable value"],
+                                  c["PlayerID rows read from raw bits"],
+                                  c["input events without a PlayerID"]), (1, 0, 0))
+
+    def test_typed_only_player_id_requires_an_integer_bit_count(self):
+        player, data = call(1000, 1, 256, window(41, 1, 0, 1))
+        export = self.write([player, data])
+        replace_column_value(export / "fields.parquet", "bit_count", 32.)
+        self.assertIsNone(events.build(export)["players"][0]["player_id"])
+
+    def test_overlapping_typed_columns_make_player_id_unusable(self):
+        player, data = call(1000, 1, 256, window(41, 1, 0, 1))
+        player["raw_bits"] = struct.pack("<i", 256)
+        pairs = [[row, data] for row in conflicting_integer_overlays(player)]
+        document = self.build(*pairs, include_events=True)
+        self.assertEqual([e["player_id"] for e in document["events"]], [None] * len(pairs))
+        c = document["counts"]
+        self.assertEqual((c["PlayerID rows without a usable value"],
+                          c["PlayerID rows read from raw bits"]), (len(pairs), 0))
+
+    def test_legacy_exports_still_check_each_present_value_column(self):
+        player, data = call(1000, 1, 256, window(41, 1, 0, 1))
+        player.update(raw_bits=struct.pack("<i", 256), value_str="256")
+        path = self.write([player, data]) / "fields.parquet"
+        partial = read_parquet(path).drop(["value_bool", "value_f64"])
+        for table, expected in ((partial, None), (partial.drop(["value_str"]), 256)):
+            with self.subTest(expected=expected):
+                pq.write_table(table, path)
+                result = events.build(self.export)
+                self.assertEqual(result["players"][0]["player_id"], expected)
+                self.assertEqual(result["counts"]["PlayerID rows without a usable value"], int(expected is None))
 
     def test_an_unusable_player_id_is_null_and_counted_not_zero(self):
         broken = pid_row(1000, 1, 0)
@@ -395,20 +489,11 @@ class CliTests(EventsFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write(self.rows())
         out = self.root / "input_events.json"
-        code, stdout, _ = run_cli(events.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], events.SCHEMA_VERSION)
+        document = self.assert_json_counts(
+            events, out,
+            "3 input event(s) from 2 PlayerID value(s)",
+            "tag 0 sequence per player: 2 event(s), 1 step(s) of one")
         self.assertNotIn("events", document)
-        self.assertEqual(list(document["counts"]), list(events.COUNT_KEYS))
-        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
-        for key in events.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("3 input event(s) from 2 PlayerID value(s)", stdout)
-        self.assertIn("tag 0 sequence per player: 2 event(s), 1 step(s) of one", stdout)
-        first = out.read_bytes()
-        run_cli(events.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
 
     def test_the_include_events_flag_adds_the_event_list_through_the_cli(self):
         self.write(self.rows())
@@ -436,12 +521,20 @@ class CliTests(EventsFixture):
         self.assertNotEqual(code, 0)
         self.assertFalse(out.exists())
 
+    def test_a_malformed_manifest_fails_without_publishing(self):
+        self.write(self.rows())
+        out = self.root / "input_events.json"
+        for name, raw in (
+                ("duplicate top-level key", b'{"replay_build": "a", "replay_build": "b"}'),
+                ("duplicate nested key", b'{"replay_build": "a", "extra": {"k": 1, "k": 2}}'),
+                ("ignored NaN", b'{"replay_build": "a", "extra": NaN}'),
+                ("ignored 1e309", b'{"replay_build": "a", "extra": 1e309}'),
+                ("top-level array", b"[]"),
+                ("invalid UTF-8", b'{"replay_build": "\xff"}')):
+            with self.subTest(name):
+                (self.export / "manifest.json").write_bytes(raw)
+                self.assert_export_refused(events.main, self.export, out, prior=b"existing\n")
+
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.rows())
-        for target in (Path(events.__file__), self.export / "fields.parquet", self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(events.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(events, "fields.parquet", "manifest.json")

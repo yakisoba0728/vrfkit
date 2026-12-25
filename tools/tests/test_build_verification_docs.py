@@ -50,6 +50,10 @@ class BuildVerificationDocsTests(unittest.TestCase):
         report = deepcopy(self.REPORT)
         del report["executable_changed"]
         self.assertTrue(self.check(report=report))
+        self.assertEqual(self.check(report={"executable_changed": False, "builds": []}),
+                         ["build audit expected an object for builds",
+                          "build audit does not cover exactly the supported registry"])
+        self.assertEqual(self.check(report=[]), ["build audit report is malformed"])
 
     def test_empty_or_unreadable_registry_and_inconsistent_report_cannot_pass(self):
         self.assertTrue(self.check(registry="transforms! {\n}\n"))
@@ -72,6 +76,37 @@ class BuildVerificationDocsTests(unittest.TestCase):
         report = deepcopy(self.REPORT)
         report["build_errors"] = ["checkpoint work absent"]
         self.assertTrue(self.check(report=report))
+
+    def test_failure_lists_must_be_list_shaped_and_empty(self):
+        cases = [(key, bad, [f"build audit {key} must be a list"])
+                 for key in ("build_errors", "failures") for bad in ("", {}, 0, "x")]
+        cases.append(("failures", ["replay x failed"],
+                      ["build audit has unresolved replay failures"]))
+        cases.append(("supplements", [{"failures": ["replay x failed"]}], []))
+        for key, value, expected in cases:
+            with self.subTest(key=key, value=value):
+                report = deepcopy(self.REPORT)
+                report[key] = value
+                self.assertEqual(self.check(report=report), expected)
+
+    def test_a_one_cell_supported_build_row_is_reported_not_an_index_error(self):
+        problems = self.check(readme="| 11.06 |")
+        self.assertTrue(problems)
+        self.assertTrue(any("11.06" in p for p in problems), problems)
+
+    def test_a_malformed_audit_row_is_reported_not_a_crash(self):
+        base = self.REPORT["builds"]["++Ares-Core+release-11.06"]
+        cases = (
+            (None, "malformed build row"),
+            (dict(base, passed=None), "invalid replay accounting"),
+            (dict(base, counts=None), "no positive checkpoint decoding evidence"),
+            (dict(base, input_sha256=None), "input hashes do not match replay count"),
+        )
+        for row, reason in cases:
+            with self.subTest(row=row):
+                report = {"executable_changed": False,
+                          "builds": {"++Ares-Core+release-11.06": row}}
+                self.assertEqual(self.check(report=report), [f"build audit 11.06: {reason}"])
 
 
 class TransformEvidenceTests(unittest.TestCase):
@@ -139,7 +174,8 @@ class TransformEvidenceTests(unittest.TestCase):
             return (text.replace("cover all 29", "cover all 28")
                     if path.name == "BUILD_VERIFICATION.md" else text)
 
-        with patch.object(guard, "read", side_effect=miscounted):
+        with patch.object(guard, "read", side_effect=miscounted), \
+                patch.object(guard, "anchor_problems", return_value=[]):
             code, output, err = run_cli(guard.main, "--fast", prog="check_docs.py",
                                         merged=True)
         self.assertEqual(code, 1, output)

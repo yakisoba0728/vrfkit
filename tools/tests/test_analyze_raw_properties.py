@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase
+from support import TempDirTestCase, malformed_manifests, run_cli, write_rows
 import analyze_raw_properties as raw_inventory
 
 
@@ -41,7 +41,7 @@ SCHEMA = pa.schema(
 def row(
     *,
     packet: int,
-    group: str,
+    group: str | None,
     handle: int,
     name: str | None,
     bits: int,
@@ -67,12 +67,27 @@ def row(
 
 
 class AnalyzeExportTests(TempDirTestCase):
-    def _write_export(self, root: Path, rows: list[dict]) -> None:
+    def _write_export(self, root: Path, rows: list[dict], *, schema=SCHEMA, dictionary=False) -> None:
         (root / "manifest.json").write_text(
             json.dumps({"replay_build": "++Ares-Core+release-13.04"}),
             encoding="utf-8",
         )
-        pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), root / "fields.parquet")
+        write_rows(root / "fields.parquet", rows, schema,
+                   dictionary=("group_path", "field_name", "value_str", "value_i64", "handle", "bit_count")
+                   if dictionary else ())
+
+    def test_malformed_manifest_is_rejected(self):
+        root = self.tmp()
+        self._write_export(root, [])
+        manifest = root / "manifest.json"
+        self.assertEqual(raw_inventory.analyze_export(root, raw_inventory.Inventory(), 1), "13.04")
+        valid = json.loads(manifest.read_bytes())
+        cases = (*malformed_manifests(valid), ("nested build", json.dumps({"replay_build": [valid]})))
+        for label, text in cases:
+            with self.subTest(label=label):
+                manifest.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    raw_inventory.analyze_export(root, raw_inventory.Inventory(), 1)
 
     def test_counts_only_unnamed_replicated_properties(self):
         rows = [
@@ -110,6 +125,66 @@ class AnalyzeExportTests(TempDirTestCase):
         self.assertEqual(recurrence.rows, 2)
         self.assertEqual(recurrence.rows_by_build, Counter({"13.04": 2}))
         self.assertTrue(recurrence.payload_varied)
+
+    def test_dictionary_columns_and_multiple_batches_keep_nulls_and_totals(self):
+        group, rpc = "/private/group", "/private/Rpc_ClassNetCache"
+        rows = [
+            row(packet=1, group=group, handle=1, name="Named", bits=8,
+                raw=b"\x00", value_i64=5),
+            row(packet=2, group=group, handle=2**32 - 1, name=None, bits=3,
+                raw=b"\x00"),
+            row(packet=3, group=group, handle=2, name=None, bits=8, raw=b"\x05"),
+            row(packet=4, group=rpc, handle=3, name=None, bits=8, raw=b"\xff"),
+            row(packet=5, group=group, handle=3, name=None, bits=9, raw=b"\x01"),
+            row(packet=6, group=group, handle=4, name=None, bits=8, raw=None),
+        ]
+        rows[1]["compatible_checksum"] = 77
+        root = self.tmp()
+        self._write_export(root, rows, dictionary=True)
+
+        batches = []
+        original = pq.ParquetFile.iter_batches
+
+        def small_batches(self, *args, **kwargs):
+            kwargs["batch_size"] = 2
+            for batch in original(self, *args, **kwargs):
+                batches.append(batch.num_rows)
+                yield batch
+
+        inventory = raw_inventory.Inventory()
+        with mock.patch.object(pq.ParquetFile, "iter_batches", small_batches):
+            build = raw_inventory.analyze_export(root, inventory, replay_ordinal=1)
+
+        self.assertEqual(batches, [2, 2, 2])
+        self.assertEqual(inventory.field_rows[build], 6)
+        self.assertEqual(inventory.property_rows[build], 5)
+        self.assertEqual(inventory.property_raw_only_rows[build], 3)
+        self.assertEqual(inventory.named_raw_only_rows[build], 0)
+        self.assertEqual(inventory.unnamed_rows[build], 4)
+        self.assertEqual(inventory.unnamed_typed_rows[build], 0)
+        self.assertEqual(inventory.unnamed_without_raw_rows[build], 1)
+        self.assertEqual(inventory.unnamed_raw_rows[build], 3)
+        self.assertEqual(inventory.unnamed_wrong_length_rows[build], 1)
+        self.assertEqual(inventory.unnamed_zero_rows[build], 1)
+        self.assertEqual(inventory.unnamed_byte_aligned_rows[build], 1)
+        self.assertEqual(inventory.unnamed_checksum_rows[build], 1)
+        self.assertEqual(inventory.unnamed_sentinel_handle_rows[build], 1)
+        self.assertEqual(inventory.unnamed_widths[build], Counter({3: 1, 8: 1, 9: 1}))
+        self.assertEqual(inventory.integrity_failures, 2)
+        self.assertEqual(len(inventory.signatures), 3)
+        self.assertEqual(len(inventory.block_shapes), 3)
+
+    def test_null_group_path_is_rejected_before_counting(self):
+        rows = [row(packet=1, group=None, handle=1, name=None, bits=8, raw=b"\x00")]
+        schema = SCHEMA.set(SCHEMA.get_field_index("group_path"), pa.field("group_path", pa.string()))
+        for dictionary in (False, True):
+            with self.subTest(dictionary=dictionary):
+                root = self.tmp()
+                self._write_export(root, rows, schema=schema, dictionary=dictionary)
+                inventory = raw_inventory.Inventory()
+                with self.assertRaisesRegex(ValueError, "null group_path"):
+                    raw_inventory.analyze_export(root, inventory, 1)
+                self.assertEqual(inventory.field_rows["13.04"], 0)
 
     def test_missing_raw_bits_is_a_visible_integrity_failure(self):
         rows = [
@@ -436,3 +511,80 @@ class SubprocessTimeoutTests(TempDirTestCase):
         self.assertEqual(code, 1)
         self.assertIn("TimeoutExpired", error.getvalue())
         self.assertNotIn("private-name", error.getvalue())
+
+
+class CorpusDiscoveryTests(TempDirTestCase):
+    def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
+        script = self.tmp() / "vrfkit.exe"
+        script.write_bytes(b"")
+        corpus = self.tmp()
+        (corpus / "private-A-IDENTIFIER.vrf").write_bytes(b"x")
+        with mock.patch.object(raw_inventory.corpus_scan, "discover",
+                               side_effect=PermissionError("private-A-IDENTIFIER")):
+            code, out, err = run_cli(raw_inventory.main, script, corpus)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("PermissionError", err)
+            self.assertIn("redacted", err)
+            self.assertNotIn("private-A-IDENTIFIER", err)
+            self.assertNotIn("Traceback", err)
+
+
+class InspectFailureCliTests(TempDirTestCase):
+    def _cli(self, failure):
+        script = self.tmp() / "vrfkit.exe"
+        script.write_bytes(b"")
+        corpus = self.tmp()
+        (corpus / "private-name.vrf").write_bytes(b"x")
+        with mock.patch.object(raw_inventory.subprocess, "run", side_effect=failure):
+            return run_cli(raw_inventory.main, script, corpus)
+
+    def test_inspect_spawn_failure_is_counted_unreadable_without_the_path(self):
+        private = "/private/corpus/private-name.vrf"
+        for failure in (
+            FileNotFoundError(2, "No such file or directory", private),
+            PermissionError(13, "Permission denied", private),
+        ):
+            with self.subTest(type(failure).__name__):
+                code, out, err = self._cli(failure)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    "ERROR: 1 replay header(s) unreadable; identifiers redacted\n",
+                )
+                self.assertNotIn("private", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_a_replay_vanishing_after_inspect_is_redacted(self):
+        def inspect_then_remove(cmd, **_kwargs):
+            Path(cmd[2]).unlink()
+            return subprocess.CompletedProcess(cmd, 0, stdout="Branch: release-13.04", stderr="")
+        code, out, err = self._cli(inspect_then_remove)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("source identifier redacted", err)
+        self.assertNotRegex(err, "private-name|Traceback")
+
+    def test_invalid_utf8_inspect_output_is_loud_without_a_traceback_or_path(self):
+        failure = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        code, out, err = self._cli(failure)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("UnicodeDecodeError", err)
+        self.assertIn("UTF-8", err)
+        self.assertIn("redacted", err)
+        self.assertNotIn("private", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_inspect_oserror_is_unreadable_and_invalid_utf8_stays_loud(self):
+        with mock.patch.object(
+            raw_inventory.subprocess,
+            "run",
+            side_effect=PermissionError(13, "Permission denied", "/private/private.vrf"),
+        ):
+            self.assertIsNone(
+                raw_inventory.inspect_build(Path("vrfkit"), Path("private.vrf"))
+            )
+        failure = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        with mock.patch.object(raw_inventory.subprocess, "run", side_effect=failure):
+            with self.assertRaises(UnicodeDecodeError):
+                raw_inventory.inspect_build(Path("vrfkit"), Path("private.vrf"))

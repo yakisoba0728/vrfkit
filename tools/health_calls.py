@@ -12,7 +12,7 @@ from continuous_effects import PREFIX, split_calls
 import damage_arrays as arrays
 from damage_calls import check_column, read_value
 import extract_section_observations as sections
-from force_damage import BASE, CNC, ID
+from force_damage import BASE, CNC
 from inventory_slots import BUILDS
 from wire_bits import WireError
 
@@ -149,9 +149,10 @@ class Decoder:
             raise WireError("health_empty")
         start, first = rows[0]
         slot = first["handle"]
+        group_path = first["group_path"]
         actor, obj = first["actor_net_guid"], first["object_net_guid"]
         placed = bool(actor and actor & 1)
-        if first["group_path"] != CNC or slot not in self.routes:
+        if group_path != CNC or slot not in self.routes:
             raise WireError("health_scope")
         fn = self.routes[slot][0]
         opened = self.actors.at(actor, first)
@@ -176,18 +177,26 @@ class Decoder:
         name, members, layout = signature
         expected = iter(layout)
         children, out = [], {}
+        time_ms, packet_id, channel_index = first["time_ms"], first["packet_id"], first["channel_index"]
+        array_prefix = fn + "." + name + "["
+        parameter_prefix = fn + "."
         for offset, (i, row) in enumerate(rows):
-            if i != start + offset or any(row[k] != first[k] for k in ID):
+            if (i != start + offset or row["time_ms"] != time_ms or row["packet_id"] != packet_id
+                    or row["channel_index"] != channel_index or row["actor_net_guid"] != actor
+                    or row["object_net_guid"] != obj or row["group_path"] != group_path
+                    or row["handle"] != slot):
                 raise WireError("health_coordinates")
             path = row["field_name"] or ""
-            if path.startswith(fn + "." + name + "["):
+            if path.startswith(array_prefix):
                 children.append(row)
                 continue
             arg = next(expected, None)
-            if (not arg or path != fn + "." + arg[0] or row["compatible_checksum"] != arg[1]
-                    or (children and arg[0] != name)):
+            if not arg:
                 raise WireError("health_parameter")
             key = arg[0]
+            if (path != parameter_prefix + key or row["compatible_checksum"] != arg[1]
+                    or (children and key != name)):
+                raise WireError("health_parameter")
             if key == name:
                 check_column(row, None)
                 out[key] = arrays.life(row, fn, sections.ROUTES[fn][3], members, children, member=name)

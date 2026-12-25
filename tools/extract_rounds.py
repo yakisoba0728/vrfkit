@@ -35,8 +35,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import parquet_cli  # also imported from here by the other Parquet views
-from wire_bits import iter_selected, read_selected, text, text_mask
+from atomic_io import parquet_cli, path_exists  # parquet_cli is re-exported for the other views
+from export_scan import is_i64, is_u32
+from wire_bits import (InputError, column_rows, finite_vector_text, iter_selected,
+                       read_selected, require_u32_keys, text, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -118,24 +120,15 @@ def _mask(batch):
     return text_mask(batch, "field_name", selected)
 
 
-def _vector(value):
-    """`(x,y,z)` as floats, or None for anything else."""
-    try:
-        x, y, z = map(float, value.strip("()").split(","))
-    except (AttributeError, ValueError):
-        return None
-    return (x, y, z)
-
-
 def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str):
     """{actor/net GUID: the one value of `column`} over the rows `mask` keeps in
     `file`, or {} when the export has no such table (a hand-made fixture). A
     GUID named two ways maps to None and is counted under `key`."""
     path = export / f"{file}.parquet"
-    if not path.exists():
+    if not path_exists(path):
         return {}
     guid = "net_guid" if file == "net_guids" else "actor_net_guid"
-    rows = read_selected(path, [guid, column], mask)
+    rows = read_selected(path, [guid, column], mask, u32_keys=(guid,))
     out = {}
     conflicted = set()
     for g, value in zip(rows[guid], rows[column]):
@@ -157,7 +150,7 @@ def _named(export: Path, file: str, column: str, mask, counts: Counter, key: str
 def _site_actors(export: Path, counts: Counter) -> dict:
     """{net GUID: site number} of every `BombDestination_<letter>` in net_guids.parquet."""
     names = _named(export, "net_guids", "path",
-                   lambda batch: text_mask(batch, "path", lambda p: pc.starts_with(p, "BombDestination_")),
+                   lambda batch: text_mask(batch, "path", pc.starts_with, "BombDestination_"),
                    counts, "BombDestination GUIDs named two sites")
     out = {}
     for guid, path in names.items():
@@ -171,7 +164,7 @@ def _site_actors(export: Path, counts: Counter) -> dict:
 def _ceremony_classes(export: Path, counts: Counter) -> dict:
     """{actor GUID: class name} of the ceremony actors in actors.parquet."""
     paths = _named(export, "actors", "class_path",
-                   lambda batch: text_mask(batch, "class_path", lambda p: pc.ends_with(p, "Ceremony_C")),
+                   lambda batch: text_mask(batch, "class_path", pc.ends_with, "Ceremony_C"),
                    counts, "ceremony GUIDs named two classes")
     return {g: path.rsplit(".", 1)[-1] for g, path in paths.items() if path}
 
@@ -189,48 +182,56 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     with pq.ParquetFile(fields, pre_buffer=False) as source:
         have = set(source.schema_arrow.names)
     columns = [c for c in _FIELD_COLUMNS if c in have]
-    for _, row in iter_selected(fields, columns, _mask):
-        name, t, phase = row["field_name"], row["time_ms"], row["value_i64"]
+    for ordinal, row in iter_selected(fields, columns, _mask):
+        require_u32_keys(ordinal, row, "fields", "time_ms")
+        for key in ("packet_id", "actor_net_guid"):
+            if row.get(key) is not None:
+                require_u32_keys(ordinal, row, "fields", key)
+        name, t, value = row["field_name"], row["time_ms"], row["value_i64"]
+        if value is not None and not is_i64(value):
+            raise InputError(f"fields row {ordinal} has invalid value_i64")
+        if name in (PLANTER, DEFUSER, CEREMONY) and value is not None and not is_u32(value):
+            raise InputError(f"fields row {ordinal} has invalid {name} NetGUID")
         if name == SET_PHASE:
-            column = PHASE_COLUMNS.get(phase)
-            counts[f"phase {phase}" if column else "phase other"] += 1
+            column = PHASE_COLUMNS.get(value)
+            counts[f"phase {value}" if column else "phase other"] += 1
             if column is None:
                 continue
-            if phase == 2 or not rounds:
+            if value == 2 or not rounds:
                 rounds.append(dict.fromkeys(SCHEMA.names))
             if rounds[-1][column] is None:
                 rounds[-1][column] = t
             else:  # a second phase 3 inside one round on 11.08 and 12.03
                 counts["phase repeated in a round (first kept)"] += 1
         elif name == PLANTED_AT_SITE:
-            observed.append(("plant_site", t, row["value_i64"]))
+            observed.append(("plant_site", t, value))
         elif name == SITE_EFFECTS:
             site = site_of.get(row.get("actor_net_guid"))
             if site is None:
                 counts["BombLocation rows on an unnamed actor"] += 1
             else:
                 observed.append(("site_effects", t, site))
-            observed.append(("effects_location", t, _vector(row["value_str"])))
+            observed.append(("effects_location", t, finite_vector_text(row["value_str"])))
         elif name == RPC_PLANT_SITE:
-            observed.append(("rpc_site", t, row["value_i64"]))
+            observed.append(("rpc_site", t, value))
         elif name == PLANT_LOCATION:
-            observed.append(("rpc_location", t, _vector(row["value_str"])))
+            observed.append(("rpc_location", t, finite_vector_text(row["value_str"])))
         elif name == PLANTER:
-            observed.append(("planter", t, row["value_i64"]))
+            observed.append(("planter", t, value))
         elif name == CEREMONY:
-            if row["value_i64"]:  # 0 clears it when the next round resets
-                observed.append(("ceremony", t, row["value_i64"]))
+            if value:  # 0 clears it when the next round resets
+                observed.append(("ceremony", t, value))
         elif name == DEFUSE_STATE:
             fields_seen.add(DEFUSE_STATE)
-            if row["value_i64"] == DEFUSING:
+            if value == DEFUSING:
                 counts["BombDefuseState defusing writes"] += 1
                 taps.append(t)
         elif name == DEFUSER:
-            defusers.append((t, row["value_i64"]))
+            defusers.append((t, value))
         elif name == DEFUSE_SECTION:
             fields_seen.add(DEFUSE_SECTION)
             counts["CurrentDefuseSection rows"] += 1
-            sections.append((t, row["value_i64"]))
+            sections.append((t, value))
         elif name.startswith(PLANT_START):
             attempts.add((row.get("packet_id"), t))
         elif name in rpc_times:
@@ -239,7 +240,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             index, _, member = name[len("RoundResults["):].partition("].")
             if member:  # the last write of each member wins
                 numeric = member == "RoundNumber" or member.endswith((".TeamNumber", ".TeamOutcome"))
-                results.setdefault(int(index), {})[member] = row["value_i64" if numeric else "value_str"]
+                results.setdefault(int(index), {})[member] = value if numeric else row["value_str"]
     counts["BombPlantStartRPC invocations"] = len(attempts)
 
     for phase, rpc in PHASE_RPCS.items():
@@ -252,23 +253,41 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
             problems.append(f"phase {phase} at {kept[:3]}... ({len(kept)}) disagrees with "
                             f"{rpc} at {sent[:3]}... ({len(sent)})")
 
-    opens = [min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None) for r in rounds]
+    opens = [r["reset_ms"] if r["reset_ms"] is not None
+             else min(r[c] for c in PHASE_COLUMNS.values() if r[c] is not None)
+             for r in rounds]
+    if any(later <= earlier for earlier, later in zip(opens, opens[1:])):
+        problems.append(f"round openings are not strictly increasing: {opens}")
+        return [], counts, problems  # bisect requires sorted opening times
     placed: dict[tuple[int, str], list] = {}
+    columns = ["group", "time1", "word0"]
     with pq.ParquetFile(export / "events.parquet", pre_buffer=False) as source:
-        events = source.read(columns=["group", "time1", "word0"], use_threads=False)
-    groups = events.column("group").to_pylist()
-    times = events.column("time1").to_pylist()
-    words = events.column("word0").to_pylist()
-    ultimates = [t for g, t in zip(groups, times) if g == "characterUltimateUsed"]
-    switch_words = [w for g, w in zip(groups, words) if g == "switchTeams"]
-    counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switch_words)
-    round_started = [("round_number", t, w) for g, t, w in zip(groups, times, words)
-                     if g == "roundStarted"]
-    spike_events = [(SPIKE_COLUMNS[g], t, t) for g, t in zip(groups, times)
-                    if g in SPIKE_COLUMNS]
+        events = source.read(columns=columns, use_threads=False)
+    ultimates, switches, round_started, spike_events = [], [], [], []
+    for ordinal, (group, t, word) in enumerate(column_rows(events.select(columns))):
+        if group == "roundStarted":
+            if word is not None and not is_u32(word):
+                raise InputError(f"events row {ordinal} has invalid word0")
+            round_started.append(("round_number", t, word))
+        elif group in SPIKE_COLUMNS:
+            spike_events.append((SPIKE_COLUMNS[group], t, t))
+        elif group == "characterUltimateUsed":
+            ultimates.append(t)
+        elif group == "switchTeams":
+            switches.append(t)
+        else:
+            continue
+        if not is_u32(t):
+            raise InputError(f"events row {ordinal} has invalid time1")
+    counts["characterUltimateUsed events"], counts["switchTeams events"] = len(ultimates), len(switches)
     for items in (round_started, spike_events, observed):
         for what, t, value in items:
             index = bisect.bisect_right(opens, t) - 1
+            # A recording can begin at phase 3 with no preceding reset.
+            # The corresponding event clock can precede the field by 1 ms.
+            if (index < 0 and what == "round_number" and rounds
+                    and rounds[0]["reset_ms"] is None and rounds[0]["start_ms"] == t + 1):
+                index = 0
             if index < 0:
                 counts[f"{what} before the first round"] += 1
             else:
@@ -324,7 +343,9 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     if rounds and rounds[-1]["start_ms"] is None:  # the last side switch resets into no round
         rounds.pop()
         counts["unstarted final round (dropped)"] += 1
-    switch_rounds = set(switch_words)
+    # Only roundStarted declares a round number in word0. Place a switch
+    # by its event time, like the other round observations.
+    switch_rounds = per_round(switches)
     for ordinal, r in enumerate(rounds):
         r["round_ordinal"] = ordinal
         _finish_plant(r, counts, problems)
@@ -345,7 +366,7 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if guid is not None:
             r["ceremony"] = ceremonies.get(guid)
             counts["ceremony GUIDs without a class"] += r["ceremony"] is None
-        if r["side_switch_ms"] is not None and r["round_number"] in switch_rounds:
+        if r["side_switch_ms"] is not None and switch_rounds[ordinal]:
             counts["switchTeams events on a side-switch round"] += 1
         entry = by_number.pop(r["round_number"], None) if r["round_number"] is not None else None
         if entry is None:

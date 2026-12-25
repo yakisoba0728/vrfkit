@@ -7,7 +7,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
+from support import ExportTestCase, TempDirTestCase, denied_stat, read_parquet, retained_parquet_readers, run_cli
 import extract_rounds as rounds
 
 
@@ -90,12 +90,7 @@ class ParquetCliGuardTests(TempDirTestCase):
         self.assertEqual((code, "FAILED: bad column" in stderr), (1, True))
 
 
-class ExtractRoundsTests(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class ExtractRoundsTests(ExportTestCase):
     def write(self, fields, events):
         pq.write_table(pa.table({
             "time_ms": pa.array([r[0] for r in fields], pa.uint32()),
@@ -117,6 +112,52 @@ class ExtractRoundsTests(TempDirTestCase):
 
     def run_main(self, out):
         return run_cli(rounds.main, "--export", self.export, "--out", out)
+
+    def test_bad_input_columns_never_replace_the_previous_table(self):
+        fields = [*phase_rows(1000), (1200, rounds.PLANTED_AT_SITE, 0, None)]
+        invalid = {
+            "field_name": pa.array([[1]] * len(fields)),
+            "time_ms": pa.array([str(row[0]) for row in fields]),
+            "value_i64": pa.array([r[2] for r in fields[:-1]] + [2**63], pa.uint64()),
+        }
+        path = self.write(fields, [("roundStarted", 1010, 0)]) / "fields.parquet"
+        table = read_parquet(path)
+        out = self.root / "rounds.parquet"
+        for key, values in invalid.items():
+            with self.subTest(column=key):
+                pq.write_table(table.set_column(table.schema.get_field_index(key), key, values), path)
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+
+    def test_non_integer_numeric_keys_fail_cleanly_without_publication(self):
+        fields = [*phase_rows(1000, post=False), (1300, rounds.PLANTED_AT_SITE, 1, None),
+                  (1500, rounds.SET_PHASE, 5, None)]
+        self.write(fields, [("roundStarted", 1011, 0), ("spikePlanted", 2200, None)])
+        out = self.root / "rounds.parquet"
+        fields_path, events_path = self.export / "fields.parquet", self.export / "events.parquet"
+        ft, et = read_parquet(fields_path), read_parquet(events_path)
+        ftimes, fvalues = ft["time_ms"].to_pylist(), ft["value_i64"].to_pylist()
+        etimes, ewords = et["time1"].to_pylist(), et["word0"].to_pylist()
+        cases = (
+            (fields_path, ft, "time_ms", [float(t) for t in ftimes]),
+            (fields_path, ft, "time_ms", [1000.5, 1000.5, *ftimes[2:]]),
+            (fields_path, ft, "time_ms", [-1000, -1000, *ftimes[2:]]),
+            (fields_path, ft, "time_ms", [*ftimes[:-1], 2**32 + 1500]),
+            (fields_path, ft, "time_ms", [*ftimes[:-1], None]),
+            (fields_path, ft, "value_i64", [float(v) if v is not None else None for v in fvalues]),
+            (fields_path, ft, "value_i64", [*fvalues[:-2], 1.5, fvalues[-1]]),
+            (events_path, et, "time1", [float(t) for t in etimes]),
+            (events_path, et, "time1", [1011.5, etimes[1]]),
+            (events_path, et, "time1", [etimes[0], 2200.5]),
+            (events_path, et, "time1", [etimes[0], 2**32 + 2200]),
+            (events_path, et, "word0", [0.0, None]),
+            (events_path, et, "word0", [0.5, None]),
+        )
+        for path, table, column, values in cases:
+            with self.subTest(path=path.name, column=column, values=values):
+                pq.write_table(table.set_column(table.schema.get_field_index(column), column,
+                                                pa.array(values)), path)
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+            pq.write_table(table, path)
 
     def test_a_round_is_its_phases_joined_to_its_events_and_result(self):
         rows, counts, problems = rounds.build(self.two_rounds())
@@ -177,6 +218,81 @@ class ExtractRoundsTests(TempDirTestCase):
         self.assertEqual((len(rows), rows[0]["start_ms"], problems), (2, 1010, []))
         self.assertEqual((counts["phase repeated in a round (first kept)"], counts["phase other"]), (1, 1))
 
+    def test_a_regressed_non_reset_phase_does_not_move_events_to_the_next_round(self):
+        fields = [
+            *phase_rows(1000),
+            (2000, rounds.SET_PHASE, 2, None), (2000, "ClientResetRound", None, None),
+            (2010, rounds.SET_PHASE, 3, None), (2010, "ClientRoundStart", None, None),
+            (900, rounds.SET_PHASE, 4, None), (900, "ClientBuyPhaseEnd", None, None),
+            (2500, rounds.SET_PHASE, 5, None),
+        ]
+        events = [("roundStarted", 1010, 0), ("spikePlanted", 1200, None),
+                  ("roundStarted", 2010, 1), ("spikePlanted", 2200, None)]
+        rows, counts, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["round_number"], r["plant_ms"], r["buy_end_ms"]) for r in rows],
+                         [(0, 1200, 1100), (1, 2200, 900)])
+        self.assertEqual(counts["max |roundStarted - start_ms| ms"], 0)
+
+    def test_a_phase_before_its_reset_does_not_steal_the_previous_round_events(self):
+        fields = [
+            *phase_rows(1000),
+            (2000, rounds.SET_PHASE, 2, None), (2000, "ClientResetRound", None, None),
+            (2010, rounds.SET_PHASE, 3, None), (2010, "ClientRoundStart", None, None),
+            (1950, rounds.SET_PHASE, 4, None), (1950, "ClientBuyPhaseEnd", None, None),
+            (2500, rounds.SET_PHASE, 5, None),
+        ]
+        events = [("roundStarted", 1010, 0), ("spikeExploded", 1970, None),
+                  ("roundStarted", 2010, 1)]
+        rows, _, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["round_number"], r["explode_ms"], r["buy_end_ms"]) for r in rows],
+                         [(0, 1970, 1100), (1, None, 1950)])
+
+    def test_reset_clocks_that_regress_refuse_the_run_instead_of_misjoining(self):
+        _, _, problems = rounds.build(self.write([*phase_rows(1000), *phase_rows(400)], []))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("round openings are not strictly increasing", problems[0])
+        code, _, stderr = self.run_main(self.root / "rounds.parquet")
+        self.assertEqual(code, 1)
+        self.assertIn("round openings are not strictly increasing", stderr)
+        self.assertFalse((self.root / "rounds.parquet").exists())
+
+    def test_a_round_without_a_reset_still_opens_at_its_earliest_phase(self):
+        fields = [(1010, rounds.SET_PHASE, 3, None), (1010, "ClientRoundStart", None, None),
+                  (1100, rounds.SET_PHASE, 4, None), (1100, "ClientBuyPhaseEnd", None, None),
+                  (1500, rounds.SET_PHASE, 5, None), *phase_rows(2000)]
+        events = [("roundStarted", 1010, 0), ("spikePlanted", 1200, None),
+                  ("roundStarted", 2010, 1)]
+        rows, _, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["reset_ms"], r["round_number"], r["plant_ms"]) for r in rows],
+                         [(None, 0, 1200), (2000, 1, None)])
+
+    def test_a_round_without_a_reset_takes_a_round_start_one_ms_before_its_start(self):
+        fields = [(1010, rounds.SET_PHASE, 3, None), (1010, "ClientRoundStart", None, None),
+                  (1100, rounds.SET_PHASE, 4, None), (1100, "ClientBuyPhaseEnd", None, None),
+                  (1500, rounds.SET_PHASE, 5, None), *phase_rows(2000)]
+        events = [("roundStarted", 1009, 0), ("roundStarted", 2010, 1)]
+        rows, counts, problems = rounds.build(self.write(fields, events))
+        self.assertEqual(problems, [])
+        self.assertEqual([(r["round_number"], r["start_ms"]) for r in rows],
+                         [(0, 1010), (1, 2010)])
+        self.assertEqual((counts["round_number before the first round"],
+                          counts["max |roundStarted - start_ms| ms"]), (0, 1))
+
+    def test_switch_teams_word0_is_not_a_round_number(self):
+        fields = [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
+                  (1600, "Multicast Side Switch Event", None, None), *phase_rows(2000)]
+        for word0 in (0, None):
+            with self.subTest(word0=word0):
+                rows, counts, problems = rounds.build(self.write(
+                    fields, [("roundStarted", 1010, 5), ("roundStarted", 2010, 6),
+                             ("switchTeams", 1600, word0)]))
+                self.assertEqual(problems, [])
+                self.assertEqual([r["round_number"] for r in rows], [5, 6])
+                self.assertEqual(counts["switchTeams events on a side-switch round"], 1)
+
     def test_a_missing_phase_stays_null_and_a_side_switch_joins_the_round_before(self):
         def fields(rpc_ms):
             return [*phase_rows(1000), (1600, rounds.SET_PHASE, 6, None),
@@ -213,14 +329,10 @@ class ExtractRoundsTests(TempDirTestCase):
         self.assertEqual(self.run_main(self.export / "fields.parquet")[0], 1)
 
 
-class BombColumnsTests(TempDirTestCase):
+class BombColumnsTests(ExportTestCase):
     """The plant, defuse and ceremony columns, from a hand-made full export."""
 
     SITE_A, SITE_B, CEREMONY_ACTOR = 1573, 1591, 54
-
-    def setUp(self):
-        self.export = self.tmp() / "export"
-        self.export.mkdir()
 
     def write(self, fields, events=(), *, net_guids=None, actors=None):
         """`fields` are (time, packet, actor, name, value_i64, value_str)."""
@@ -318,9 +430,51 @@ class BombColumnsTests(TempDirTestCase):
         rows = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0))
         rows[1] = (1300, 105, 46, "BombPlantedRPC.PlantLocation", None, "(1.0,2.0,3.5)")
         self.write(rows, self.EVENTS[:2])
-        _, counts, problems = rounds.build(self.export)
+        built, counts, problems = rounds.build(self.export)
+        self.assertIsNone(built[0]["plant_x"])
         self.assertEqual(counts["plant location sources disagree"], 1)
         self.assertEqual(len(problems), 1)
+
+    def test_nonfinite_plant_locations_are_absent_and_do_not_disagree(self):
+        for text in ("(inf,0,0)", "(-inf,0,0)", "(nan,0,0)", "(1e400,0,0)"):
+            with self.subTest(location=text):
+                self.write(self.plant(1300, self.SITE_A, tuple(text.strip("()").split(","))),
+                           self.EVENTS[:2])
+                rows, counts, problems = rounds.build(self.export)
+                self.assertEqual([rows[0][axis] for axis in ("plant_x", "plant_y", "plant_z")],
+                                 [None, None, None])
+                self.assertEqual(problems, [])
+                self.assertEqual(counts["plant location sources disagree"], 0)
+        rows = [row for row in self.plant(1300, self.SITE_A, ("nan", "0", "0"))
+                if row[3] != rounds.PLANT_LOCATION]
+        self.write(rows, self.EVENTS[:2])
+        built, counts, problems = rounds.build(self.export)
+        self.assertEqual((built[0]["plant_x"], problems, counts["plant location sources disagree"]),
+                         (None, [], 0))
+        out = self.export.parent / "rounds.parquet"
+        code, _, stderr = run_cli(rounds.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual([row["plant_x"] for row in read_parquet(out).to_pylist()], [None, None])
+
+    def test_a_malformed_location_does_not_hide_or_override_a_valid_one(self):
+        for index, bad in ((0, "(nan,0,0)"), (1, "(inf,0,0)"), (0, "(4,5,6"), (1, "4,5,6)"),
+                           (0, "((4,5,6))"), (1, "4,5,6")):
+            with self.subTest(bad_source=index):
+                rows = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0))
+                rows[index] = (*rows[index][:5], bad)
+                self.write(rows, self.EVENTS[:2])
+                built, counts, problems = rounds.build(self.export)
+                self.assertEqual([built[0][axis] for axis in ("plant_x", "plant_y", "plant_z")],
+                                 [1.0, 2.0, 3.0])
+                self.assertEqual((problems, counts["plant location sources disagree"]), ([], 0))
+
+    def test_finite_plant_locations_preserve_signed_zero(self):
+        for value in ("0", "-0"):
+            with self.subTest(value=value):
+                self.write(self.plant(1300, self.SITE_A, (value, 0, 0)), self.EVENTS[:2])
+                rows, _, problems = rounds.build(self.export)
+                self.assertEqual(problems, [])
+                self.assertEqual(str(rows[0]["plant_x"]), value + ".0")
 
     def test_a_second_plant_in_a_round_leaves_its_site_default_and_location_null(self):
         self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
@@ -444,6 +598,48 @@ class BombColumnsTests(TempDirTestCase):
         self.write([(1500, 50, 46, "ChosenCeremonyForRound", 4242, None)], self.EVENTS[:1], actors={})
         rows, counts, _ = rounds.build(self.export)
         self.assertEqual((rows[0]["ceremony"], counts["ceremony GUIDs without a class"]), (None, 1))
+
+    def test_denied_lookup_tables_fail_without_replacing_the_output(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.5, -2.5, 3.0)),
+                    (1500, 50, 46, rounds.CEREMONY, self.CEREMONY_ACTOR, None)], self.EVENTS[:2])
+        out = self.export.parent / "rounds.parquet"
+        for name in ("net_guids.parquet", "actors.parquet"):
+            with self.subTest(table=name), denied_stat(self.export / name):
+                self.assert_export_refused(rounds.main, self.export, out, prior=b"previous")
+
+    def test_float_optional_field_keys_fail_cleanly_when_present(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1200, 20, 46, "BombPlantStartRPC.Planter", None, None)], self.EVENTS[:2])
+        self.assert_rejects_float_keys(rounds, ("fields", "packet_id"), ("fields", "actor_net_guid"))
+
+    def test_site_and_ceremony_lookup_keys_must_be_integers(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1500, 50, 46, rounds.CEREMONY, self.CEREMONY_ACTOR, None)], self.EVENTS[:2])
+        self.assert_rejects_float_keys(rounds, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
+
+    def test_out_of_range_ceremony_planter_and_defuser_references_are_refused(self):
+        for name in (rounds.CEREMONY, rounds.PLANTER, rounds.DEFUSER):
+            for value in (-1, 2**32):
+                with self.subTest(name=name, value=value):
+                    plant = self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0),
+                                       planter=value if name == rounds.PLANTER else 1220)
+                    if name != rounds.PLANTER:
+                        plant.append((1500, 31, 88, name, value, None))
+                    self.write(plant, self.EVENTS[:3])
+                    self.assert_export_refused(rounds.main, self.export, self.export.parent / "out.parquet",
+                                               prior=b"previous")
+
+    def test_missing_optional_columns_and_null_word0_are_preserved(self):
+        self.write([*self.plant(1300, self.SITE_A, (1.0, 2.0, 3.0)),
+                    (1200, 20, 46, "BombPlantStartRPC.Planter", None, None)],
+                   [("roundStarted", 1010, None), ("spikePlanted", 1300, None)])
+        path, out = self.export / "fields.parquet", self.export.parent / "rounds.parquet"
+        pq.write_table(read_parquet(path).drop(["packet_id", "actor_net_guid"]), path)
+        code, _, stderr = run_cli(rounds.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stderr), (0, ""))
+        rows = read_parquet(out).to_pylist()
+        self.assertEqual([(r["round_number"], r["plant_x"], r["plant_site"], r["plant_attempts"])
+                          for r in rows], [(None, 1.0, 0, 1), (None, None, None, 0)])
 
     def test_team_results_must_repeat_the_winner(self):
         winner = result_rows(1500, 0, "Blue", "defender", "defuse")

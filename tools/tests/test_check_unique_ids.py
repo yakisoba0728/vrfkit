@@ -6,7 +6,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
 from check_checksum_types import compatible_checksum
 import check_unique_ids as checker
 from wire_bits import WireError
@@ -156,6 +156,13 @@ class CheckTests(TempDirTestCase):
                     self.assertEqual(report[stream]["verified"], 0)
                     self.assertEqual(sum(report[stream]["reasons"].values()), 1)
 
+    def test_missing_actor_net_guid_closes_the_input(self):
+        src = self.fixture(pair(), [])
+        path = src / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["actor_net_guid"]), path)
+        with self.assert_parquet_error(KeyError, "actor_net_guid"):
+            checker.check(src)
+
     def test_other_typed_columns_on_identity_rows_remain_fail_closed(self):
         for key, value in (("value_i64", 1), ("value_bool", True), ("value_f64", 1.0)):
             for target in ("UniqueId", "Subject"):
@@ -206,6 +213,20 @@ class CheckTests(TempDirTestCase):
         for extra in (subject, dict(subject, value_str=TWO, raw_bits=string(TWO))):
             src = self.fixture([uid, subject, extra], [])
             self.assertEqual(checker.check(src)["fields"]["verified"], 0)
+
+    def test_malformed_manifest_is_rejected_without_leaking_identity(self):
+        src = self.fixture(pair(), [])
+        path = src / "manifest.json"
+        for label, text in malformed_manifests(json.loads(path.read_bytes())):
+            with self.subTest(label=label):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    checker.check(src)
+                status, out, err = run_cli(checker.main, "--export-dir", src)
+                self.assertEqual(status, 1)
+                self.assertTrue(err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertNotIn(ONE, out + err)
 
     def test_wrong_manifest_and_unknown_build_cannot_confirm_a_valid_pair(self):
         src = self.fixture(pair(), [])

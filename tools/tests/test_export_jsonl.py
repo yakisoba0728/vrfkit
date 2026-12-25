@@ -5,14 +5,14 @@ from __future__ import annotations
 import io
 import json
 import math
-import os
 import sys
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import (TempDirTestCase, denied_listing, denied_stat, linked_output,
+                     malformed_manifests, refused_symlink, run_cli)
 import atomic_io
 import export_jsonl
 
@@ -163,7 +163,7 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual(out, "")
                 self.assertEqual(err, "FAILED: non-finite number at row 2, column private\n")
                 self.assertEqual(output.read_text(encoding="utf-8"), "previous complete file\n")
-                self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+                self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_midstream_read_failure_keeps_old_output_and_closes_reader(self):
         _, export, output = self.fixture()
@@ -181,7 +181,22 @@ class ExportJsonlTests(TempDirTestCase):
                 export_jsonl.export_jsonl(export, output, batch_size=1)
         self.assertEqual(output.read_bytes(), b"old")
         self.assertTrue(all(reader.closed for reader in readers))
-        self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+        self.assertEqual(list(output.parent.glob("*.tmp")), [])
+
+    def test_cli_reports_arrow_read_and_write_failures_atomically(self):
+        _, export, output = self.fixture()
+        targets = [(pq.ParquetFile, "iter_batches"), (export_jsonl, "write_block")]
+        for target, attribute in targets:
+            with self.subTest(attribute=attribute):
+                output.write_bytes(b"old")
+                error = pa.ArrowNotImplementedError("unsupported Arrow operation")
+                with mock.patch.object(target, attribute, side_effect=error):
+                    code, out, err = run_cli(export_jsonl.main, "--export", export,
+                                             "--out", output)
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(err, "FAILED: unsupported Arrow operation\n")
+                self.assertEqual(output.read_bytes(), b"old")
+                self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_incomplete_batch_iterator_cannot_publish_a_truncated_success(self):
         _, export, output = self.fixture()
@@ -221,7 +236,7 @@ class ExportJsonlTests(TempDirTestCase):
             with self.assertRaisesRegex(OSError, "replace failed"):
                 export_jsonl.export_jsonl(export, output)
         self.assertEqual(output.read_bytes(), b"old")
-        self.assertEqual(list(output.parent.glob(".rows.jsonl.*.tmp")), [])
+        self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
     def test_invalid_selections_types_and_batch_sizes_do_not_publish(self):
         _, export, output = self.fixture(pa.table({"ok": [1], "nested": [[1, 2]]}))
@@ -262,11 +277,15 @@ class ExportJsonlTests(TempDirTestCase):
         root, export, output = self.fixture()
         other_table = export / "movement.parquet"
         other_table.write_bytes(b"other table")
+        upper_table = export / "actors.PARQUET"
+        upper_table.write_bytes(b"upper table")
+        upper_manifest = export / "MANIFEST.JSON"
+        upper_manifest.write_text("{}", encoding="utf-8")
         replay = root / "original.data"
         replay.write_bytes(b"original replay")
         manifest = export / "manifest.json"
         manifest.write_text(json.dumps({"source_file": str(replay)}), encoding="utf-8")
-        for target in (export / "fields.parquet", other_table, manifest, replay,
+        for target in (export / "fields.parquet", other_table, upper_table, manifest, upper_manifest, replay,
                        root / "match.vrf", root / "match.REPLAY"):
             with self.subTest(target=target.name):
                 before = target.read_bytes() if target.exists() else None
@@ -275,6 +294,40 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual(target.read_bytes() if target.exists() else None, before)
         export_jsonl.export_jsonl(export, output)
         self.assertTrue(output.exists())
+
+    def test_denied_manifest_still_protects_its_replay_path(self):
+        root, export, output = self.fixture()
+        replay = root / "replay.bin"
+        original = b"original-replay"
+        replay.write_bytes(original)
+        manifest = export / "manifest.json"
+        manifest.write_text(json.dumps({"source_file": str(replay)}), encoding="utf-8")
+        with denied_stat(manifest):
+            code, stdout, stderr = run_cli(export_jsonl.main, "--export", export,
+                                           "--out", replay)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("FAILED:", stderr)
+        self.assertEqual(replay.read_bytes(), original)
+        manifest.unlink()
+        code, stdout, stderr = run_cli(export_jsonl.main, "--export", export, "--out", output)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertTrue(output.is_file())
+
+    def test_unreadable_directory_or_output_cannot_disable_input_protection(self):
+        root, export, _ = self.fixture()
+        header = root / "unregistered.data"
+        table = export / "derived.parquet"
+        for target, refusal in ((header, denied_stat(header.resolve())),
+                                (table, denied_listing(export))):
+            with self.subTest(target=target.name):
+                original = export_jsonl.REPLAY_MAGIC if target == header else b"derived"
+                target.write_bytes(original)
+                with refusal:
+                    code, stdout, stderr = run_cli(export_jsonl.main, "--export", export,
+                                                   "--out", target)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("FAILED:", stderr)
+                self.assertEqual(target.read_bytes(), original)
 
     def test_replay_header_is_protected_even_with_an_unrelated_file_extension(self):
         root, export, _ = self.fixture()
@@ -306,32 +359,59 @@ class ExportJsonlTests(TempDirTestCase):
         self.assertNotIn(replay.name, err)
         self.assertEqual(replay.read_bytes(), b"original replay")
 
+    def test_cli_diagnostics_escape_unencodable_paths(self):
+        root, export, output = self.fixture()
+        bad_out = root / "\uacb0\uacfc"
+        bad_out.mkdir()
+        bad_source = root / "\uacb0\uacfc-source"
+        (bad_source / "manifest.json").mkdir(parents=True)
+        (bad_source / "fields.parquet").write_bytes((export / "fields.parquet").read_bytes())
+        for source, out, name in ((export, bad_out, "out"), (bad_source, output, "source")):
+            with self.subTest(name=name):
+                code, stdout, stderr = run_cli(export_jsonl.main, "--export", source,
+                                               "--out", out, encoding="cp1252")
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertRegex(stderr, r"^FAILED: .*\\uacb0\\uacfc")
+
     def test_symlink_aliases_are_refused_and_hardlinks_preserve_input_bytes(self):
         root, export, output = self.fixture()
         original = export / "fields.parquet"
         before = original.read_bytes()
-        try:
-            output.symlink_to(original)
-        except OSError:
-            self.skipTest("symlink creation unavailable on this platform")
-        with self.assertRaises(ValueError):
+        with refused_symlink(output, original, "resolve"):
+            with self.assertRaisesRegex(ValueError, "aliases a protected input"):
+                export_jsonl.export_jsonl(export, output)
+            self.assertEqual(original.read_bytes(), before)
+        with linked_output(original, output):
             export_jsonl.export_jsonl(export, output)
-        self.assertEqual(original.read_bytes(), before)
-        output.unlink()
-        os.link(original, output)
-        export_jsonl.export_jsonl(export, output)
-        self.assertEqual(original.read_bytes(), before)
-        self.assertEqual(self.read_lines(output)[0]["rows"], 5)
+            self.assertEqual(original.read_bytes(), before)
+            self.assertEqual(self.read_lines(output)[0]["rows"], 5)
 
     def test_manifest_errors_fail_before_publication(self):
-        _, export, output = self.fixture()
-        output.write_bytes(b"old")
-        for document in ("{", "[]", '{"source_file": 123}', '{"source_file": ""}'):
-            with self.subTest(document=document):
-                (export / "manifest.json").write_text(document, encoding="utf-8")
+        root, export, output = self.fixture()
+        manifest = export / "manifest.json"
+        export_jsonl.export_jsonl(export, output)
+        manifest.write_text('{"source_file": "ok"}', encoding="utf-8")
+        export_jsonl.export_jsonl(export, output)
+        cases = (*malformed_manifests({"source_file": "ok"}),
+                 ("numeric source", '{"source_file": 123}'), ("empty source", '{"source_file": ""}'))
+        for label, document in cases:
+            with self.subTest(label=label):
+                manifest.write_text(document, encoding="utf-8")
+                output.write_bytes(b"old")
                 with self.assertRaises(ValueError):
                     export_jsonl.export_jsonl(export, output)
                 self.assertEqual(output.read_bytes(), b"old")
+
+    def test_duplicate_source_file_cannot_hide_an_output_alias(self):
+        root, export, _ = self.fixture()
+        manifest = export / "manifest.json"
+        replay = root / "original.data"
+        replay.write_bytes(b"replay")
+        manifest.write_text(
+            f'{{"source_file": {json.dumps(str(replay))}, "source_file": "ok"}}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            export_jsonl.export_jsonl(export, replay)
+        self.assertEqual(replay.read_bytes(), b"replay")
 
 
 class FastPathTests(TempDirTestCase):
@@ -402,6 +482,15 @@ class FastPathTests(TempDirTestCase):
                                       separators=(",", ":"), allow_nan=False) + "\n"
                            for row in table.to_pylist())
         self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode("utf-8"))
+
+    def test_compact_offsets_require_a_bound_for_the_whole_utf8_block(self):
+        choose = export_jsonl._block_text_type
+        for variable in ("hex", "json_string"):
+            self.assertEqual(choose(["", "", ""], ["json_integer", variable]), pa.large_string())
+        with mock.patch.object(export_jsonl, "WRITE_BLOCK_ROWS", 1 << 25):
+            # A 64-byte row would put the final offset exactly at 2**31.
+            self.assertEqual(choose(["a" * 31, ""], ["json_integer"]), pa.string())
+            self.assertEqual(choose(["\u00e9" * 16, ""], ["json_integer"]), pa.large_string())
 
     def test_float_dictionary_groups_keep_nullable_slices_and_projection_order(self):
         rows = export_jsonl.WRITE_BLOCK_ROWS + 13

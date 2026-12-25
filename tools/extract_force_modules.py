@@ -6,18 +6,16 @@ measurements from the stated duration of each module.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
-import json
+from contextlib import closing
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from continuous_effects import Decoder
-from effect_links import witness, write_line
+from effect_links import witness
 from extract_continuous_effects import COLUMNS
 from extract_gameplay_effects import INPUTS as GAS_INPUTS
 import force_damage as damage
@@ -27,7 +25,7 @@ from force_tracks import History
 from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations
 from rope_evidence import Evidence
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import WireError, character_deaths, iter_selected, load_net_guids, text_mask
 
 INPUTS = (*GAS_INPUTS, "events.parquet", "movement.parquet")
 OUTPUTS = ("observations.ndjson", "handles.ndjson", "ropes.ndjson", "damage.ndjson", "rope_evidence.ndjson")
@@ -44,7 +42,7 @@ def _source(export, stream):
     groups = pa.array([force.BASE, force.CNC])
 
     def mask(batch):
-        return pc.is_in(text(batch, "group_path"), groups)
+        return text_mask(batch, "group_path", pc.is_in, groups)
 
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
     return iter_selected(export / (stream + ".parquet"), columns, mask, probe_columns=["group_path"])
@@ -53,50 +51,50 @@ def _source(export, stream):
 def _read(export, build, declared, guids, actors, history, motion, file, counts, reasons):
     for stream in ("fields", "checkpoint_fields"):
         source = _source(export, stream)
-        checkpoint = stream == "checkpoint_fields"
-        if checkpoint:
-            source = list(source)
-            guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
-        for rows in force.grouped(source):
-            index, first = rows[0]
-            scope = first.get("checkpoint_index")
-            counts["observations"] += 1
-            counts["parameter_rows"] += len(rows)
-            counts["snapshot_rows"] += len(rows) if checkpoint else 0
-            measured = None
-            try:
-                event = force.decode(rows, build, declared.get(scope), guids[scope], actors[scope])
-                status = "decoded"
-            except WireError as error:
-                status, event = str(error), None
-                counts["rejected"] += 1
-                reasons[status] += 1
-            history.observe(rows, event)
-            if event is not None:
-                counts["decoded"] += 1
-                if not checkpoint:
-                    counts[event["kind"]] += 1
-                    if event["kind"] == "cleanup":
-                        counts["cleanup_handles"] += len(event["records"])
-                    else:
-                        measured = motion.observation(first, event)
-                        counts["motion_pairs"] += measured is not None
-                        counts["clock_crossings"] += bool(measured and measured.get("clock_crossing"))
-                        if event["kind"] == "predicted":
-                            history.points[index]["motion"] = measured
-            write_line(file, {"population": stream, "checkpoint_index": scope,
-                              "checkpoint_id": first.get("checkpoint_id"), "status": status,
-                              "identity": {k: first[k] for k in force.IDENTITY},
-                              "parameters": [witness(row, i, None) for i, row in rows], "event": event,
-                              "motion": measured})
+        with closing(source):
+            checkpoint = stream == "checkpoint_fields"
+            if checkpoint:
+                source = list(source)
+                guids, actors = checkpoint_registries(export, {r["checkpoint_index"] for _, r in source})
+            for rows in force.grouped(source):
+                index, first = rows[0]
+                scope = first.get("checkpoint_index")
+                counts["observations"] += 1
+                counts["parameter_rows"] += len(rows)
+                counts["snapshot_rows"] += len(rows) if checkpoint else 0
+                measured = None
+                try:
+                    event = force.decode(rows, build, declared.get(scope), guids[scope], actors[scope])
+                    status = "decoded"
+                except WireError as error:
+                    status, event = str(error), None
+                    counts["rejected"] += 1
+                    reasons[status] += 1
+                history.observe(rows, event)
+                if event is not None:
+                    counts["decoded"] += 1
+                    if not checkpoint:
+                        counts[event["kind"]] += 1
+                        if event["kind"] == "cleanup":
+                            counts["cleanup_handles"] += len(event["records"])
+                        else:
+                            measured = motion.observation(first, event)
+                            counts["motion_pairs"] += measured is not None
+                            counts["clock_crossings"] += bool(measured and measured.get("clock_crossing"))
+                            if event["kind"] == "predicted":
+                                history.points[index]["motion"] = measured
+                write_line(file, {"population": stream, "checkpoint_index": scope,
+                                  "checkpoint_id": first.get("checkpoint_id"), "status": status,
+                                  "identity": {k: first[k] for k in force.IDENTITY},
+                                  "parameters": [witness(row, i, None) for i, row in rows], "event": event,
+                                  "motion": measured})
 
 
 def _handles(export, history, matches, counts):
     deaths = defaultdict(list)
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
-    for i, event in enumerate(events.to_pylist()):
-        if event["group"] == "characterDeath" and event["time1"] is not None:
-            deaths[event["word1"]].append((event["time1"], i))
+    for i, time_ms, victim in character_deaths(export):
+        if time_ms is not None:
+            deaths[victim].append((time_ms, i))
     for handle in history.handles(counts):
         hits, nearby = [], []
         point = history.points.get(handle["apply_row_ordinal"])
@@ -110,7 +108,7 @@ def _handles(export, history, matches, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     history, evidence = History(), Evidence()
@@ -151,18 +149,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        result = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"force modules: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(result[key], sort_keys=True))
-    return int(bool(result["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "force modules", argv, error_detail=True)
 
 
 if __name__ == "__main__":

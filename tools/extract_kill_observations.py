@@ -5,14 +5,15 @@ members remain null and all three serialized clocks remain independent.
 """
 
 from __future__ import annotations
-import hashlib, json, math, struct
+import hashlib, math, struct
+from contextlib import closing
 from pathlib import Path
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli, sha256_file as sha
-from wire_bits import (InputError, column_values, exact_ref, iter_selected, parse_array,
-                       read_parquet, text_mask, weapon_theme)
+from atomic_io import load_manifest, run_json_cli, sha256_file as sha
+from export_scan import declaration_members, grouped_declarations
+from wire_bits import (InputError, checkpoint_groups, column_values, exact_ref, iter_selected,
+                       parse_array, read_parquet, text_mask, weapon_theme)
 
 SCHEMA_VERSION = 1
 GROUP = "/Script/ShooterGame.PlayerMatchStatsComponent"
@@ -80,65 +81,39 @@ REQUIRED = {DECL[handle][0] for handle in MEMBERS}
 
 
 def declarations(export):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     out = {}
     if manifest.get("replay_build") not in MEASURED_BUILDS:
         raise InputError(
             f"replay build is outside the measured KillData set: {manifest.get('replay_build')!r}"
         )
-    groups = [
-        g for g in manifest.get("net_field_export_groups", []) if g.get("path") == GROUP
-    ]
+    groups = grouped_declarations(manifest)[GROUP]
     if len(groups) != 1:
         raise InputError("expected exactly one main KillData declaration group")
     main = {}
-    for f in groups[0].get("fields", []):
-        if f["handle"] in main:
+    for handle, name, checksum in declaration_members(groups[0], partial=True):
+        if handle is None:
+            raise InputError("missing main declaration handle")
+        if handle in main:
             raise InputError("duplicate main declaration handle")
-        main[f["handle"]] = (f.get("name"), f.get("compatible_checksum"))
+        main[handle] = (name, checksum)
     if PARENT not in main.values() or any(
         main.get(h) != identity for h, identity in DECL.items()
     ):
         raise InputError("main KillData declarations differ from measured identities")
     out[None] = main
-    groups = read_parquet(
-        export / "checkpoint_export_groups.parquet",
-        columns=["checkpoint_index", "ordinal", "group_path"],
-        filters=[("group_path", "=", GROUP)],
-        use_threads=False,
-    ).to_pylist()
-    owners = {}
-    for g in groups:
-        key = (g["checkpoint_index"], g["ordinal"])
-        if key in owners or (g["checkpoint_index"] in out):
+    groups, conflicts = checkpoint_groups(export, lambda path: path == GROUP,
+                                           optional_key="path_name_index")
+    if conflicts:
+        raise InputError("conflicting checkpoint declaration groups")
+    for group in groups:
+        if group.scope in out:
             raise InputError("duplicate checkpoint declaration group")
-        owners[key] = g["checkpoint_index"]
-        out.setdefault(g["checkpoint_index"], {})
-
-    def declared_here(batch):
-        # Arrow-side prefilter: only rows of the KillData declaration groups
-        # reach Python; the exact (checkpoint, ordinal) key is rechecked below.
-        mask = None
-        for column, wanted in (("checkpoint_index", {k[0] for k in owners}),
-                               ("group_ordinal", {k[1] for k in owners})):
-            kind = batch.schema.field(column).type
-            hit = pc.is_in(batch[column], value_set=pa.array(sorted(wanted), type=kind))
-            mask = hit if mask is None else pc.and_(mask, hit)
-        return mask
-
-    for _, f in iter_selected(
-        export / "checkpoint_export_fields.parquet",
-        ["checkpoint_index", "group_ordinal", "handle", "rendered_name", "compatible_checksum"],
-        declared_here,
-    ):
-        key = (f["checkpoint_index"], f["group_ordinal"])
-        if key not in owners:
-            continue
-        scope = owners[key]
-        target = out[scope]
-        if f["handle"] in target:
-            raise InputError("duplicate checkpoint declaration handle")
-        target[f["handle"]] = (f["rendered_name"], f["compatible_checksum"])
+        target = out[group.scope] = {}
+        for handle, name, checksum in group.fields:
+            if handle in target:
+                raise InputError("duplicate checkpoint declaration handle")
+            target[handle] = (name, checksum)
     return manifest, out
 
 
@@ -169,9 +144,8 @@ def scoped_refs(export, table):
 
 def selected(path):
     def mask(batch):
-        group = text_mask(batch, "group_path", lambda g: pc.equal(g, GROUP))
-        field = text_mask(batch, "field_name", lambda f: pc.match_substring_regex(
-            f, r"^KillData(?:\[[0-9]+\](?:\..*)?)?$"))
+        group = text_mask(batch, "group_path", pc.equal, GROUP)
+        field = text_mask(batch, "field_name", pc.match_substring_regex, r"^KillData(?:\[[0-9]+\](?:\..*)?)?$")
         return pc.and_(group, field)
     return iter_selected(path, None, mask, probe_columns=["group_path", "field_name"],
                          batch_size=16384)
@@ -235,7 +209,8 @@ def validate_direct(row, handle, raw, width):
 
 
 def extract_table(export, table, declared, refs):
-    return extract_rows(selected(export / f"{table}.parquet"), table, declared, refs)
+    with closing(selected(export / f"{table}.parquet")) as rows:
+        return extract_rows(rows, table, declared, refs)
 
 
 def extract_rows(rows, table, declared, refs):

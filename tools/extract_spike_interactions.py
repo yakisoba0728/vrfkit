@@ -39,7 +39,6 @@ counted (a build that gives every round a new pawn names only the first one:
 from __future__ import annotations
 
 import bisect
-import json
 import math
 import re
 import struct
@@ -49,9 +48,11 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
+from export_scan import read_round_starts
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, string_codes, string_flags
+from wire_bits import (Bits, InputError, iter_selected, read_selected, string_codes,
+                       string_flags, vector_double)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -115,17 +116,6 @@ COUNT_KEYS = (
     "plant attempts without a player body", "defuse attempts without a player body",
     "attempts before the first round", "rows out of packet order",
 )
-
-
-def _round_starts(export: Path):
-    """([start times], [round numbers]) from the roundStarted events, by time."""
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    selected = table.filter(pc.and_(
-        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
-        pc.is_valid(table.column("word0"))))
-    rows = sorted(zip(selected.column("time1").to_pylist(),
-                      selected.column("word0").to_pylist()))
-    return [t for t, _ in rows], [n for _, n in rows]
 
 
 def _field_code(value):
@@ -195,26 +185,14 @@ def _scalar(row, kind, counts, prefix):
 
 
 def _vector(row, counts):
-    """(x, y, z) of a 192-bit vector: the exporter's typed string, else three
-    little-endian doubles from the raw bits; both, when present, must agree."""
-    typed = raw = None
-    if row["value_str"] is not None:
-        try:
-            parts = row["value_str"].strip("()").split(",")
-            if len(parts) == 3:
-                typed = tuple(float(v) for v in parts)
-        except ValueError:
-            typed = None
-    if row["bit_count"] == 192 and row["raw_bits"] is not None and len(row["raw_bits"]) == 24:
-        raw = struct.unpack("<3d", row["raw_bits"])
-    if any(not math.isfinite(v) for v in (typed or ()) + (raw or ())):
+    point, status = vector_double(row["value_str"], row["raw_bits"], row["bit_count"])
+    if status == "nonfinite":
         counts["vector rows with a non-finite value"] += 1
-        return None
-    if typed is not None and raw is not None and typed != raw:
+    elif status == "disagree":
         counts["vector rows where typed and raw disagree"] += 1
-    if typed is None and raw is not None:
+    elif status == "raw":
         counts["vector rows read from raw bits"] += 1
-    return typed or raw
+    return point
 
 
 def _site_letters(export: Path, counts) -> dict:
@@ -222,7 +200,8 @@ def _site_letters(export: Path, counts) -> dict:
     table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
                           lambda b: string_flags(
                               b.column("path"),
-                              lambda path: path is not None and path.startswith("BombDestination_")))
+                              lambda path: path is not None and path.startswith("BombDestination_")),
+                          u32_keys=("net_guid",))
     out = {}
     for guid, path in zip(table["net_guid"], table["path"]):
         if guid in out and out[guid][1] != path:
@@ -245,7 +224,8 @@ def _bomb_spawns(export: Path) -> dict:
                               string_flags(b.column("event"), lambda event: event == "open"),
                               string_flags(b.column("class_path"),
                                            lambda path: path is not None
-                                           and path.endswith(TIMED_BOMB_SUFFIX))))
+                                           and path.endswith(TIMED_BOMB_SUFFIX))),
+                          u32_keys=("actor_net_guid", "time_ms"))
     spawns = {}
     for guid, time_ms in zip(table["actor_net_guid"], table["time_ms"]):
         spawns[guid] = min(time_ms, spawns.get(guid, time_ms))
@@ -268,11 +248,11 @@ def _close_defuse(attempt, bomb, time_ms, packet, outcome):
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
-    starts, round_numbers = _round_starts(export)
+    starts, round_numbers = read_round_starts(export)
 
     calls, open_calls, effects = [], {}, []
     bombs = {}
@@ -574,7 +554,8 @@ def _plants(calls, effects, sites, spawns, planted_at_site, counts):
 
 def _match_defuse_rpcs(calls, defuses, counts):
     """Match the `Comp_BombEvents` defuse RPCs to the attempts the TimedBomb
-    writes built, on time and defuser; every miss on either side is counted."""
+    writes built, on time and a shared non-null defuser; every miss on either
+    side is counted."""
     rpc = defaultdict(list)
     for call in calls:
         rpc[call["rpc"]].append(call)
@@ -588,7 +569,7 @@ def _match_defuse_rpcs(calls, defuses, counts):
         if attempt["start_time_ms"] is None:
             continue
         key = (attempt["start_time_ms"], attempt["defuser_net_guid"])
-        if starts[key] > 0:
+        if attempt["defuser_net_guid"] and starts[key] > 0:
             starts[key] -= 1
             counts["defuse starts also sent as an RPC"] += 1
         else:
@@ -600,7 +581,7 @@ def _match_defuse_rpcs(calls, defuses, counts):
         if attempt["outcome"] != "completed":
             continue
         key = (attempt["end_time_ms"], attempt["defuser_net_guid"])
-        if defused[key] > 0:
+        if attempt["defuser_net_guid"] and defused[key] > 0:
             defused[key] -= 1
             counts["defuse completions also sent as an RPC"] += 1
         else:

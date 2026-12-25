@@ -176,6 +176,29 @@ class DecoderTests(unittest.TestCase):
             with self.subTest(suffix=h), self.assertRaises(WireError):
                 read(body(changes=[(1, bad.items())]))
 
+    def test_residual_bits_are_deferred_within_items_but_not_within_arrays(self):
+        outer = fields()
+        outer[26].write(0, 1)
+        outer[33] = number(float("inf"))
+        with self.assertRaisesRegex(WireError, "nonfinite_float"):
+            read(body(changes=[(1, outer.items())]))
+
+        nested = fields()
+        nested[27] = BitWriter().packed(1).packed(1).extend(members([
+            (28, BitWriter().extend(string("Example")).write(0, 1)),
+            (29, BitWriter().write(1, 32).write(0, 1).extend(string("Example"))
+             .write(0, 32).packed(333)),
+            (30, BitWriter().packed(333)), (31, number(-0.25))])).packed(0)
+        nested[51] = number(float("inf"))
+        with self.assertRaisesRegex(WireError, "residual_bits"):
+            read(body(changes=[(1, nested.items())]))
+
+        array = fields()
+        array[27].write(0, 1)
+        array[33] = number(float("inf"))
+        with self.assertRaisesRegex(WireError, "nonfinite_float"):
+            read(body(changes=[(1, array.items())]))
+
     def test_conflicting_replication_ids_do_not_create_ambiguous_histories(self):
         change = (7, fields().items())
         for data in (body(changes=[], deleted=(2, 2)), body(deleted=(7,)),
@@ -217,22 +240,15 @@ def chained(bits, time=10):
     return row(GROUP, "__vrfkit_chained_cnc_h1__", 1, bits, 30, time)
 
 
-def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpoint=False,
-             target="ExampleCharacter"):
-    src = root / "source"
-    src.mkdir()
+def fixture(main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpoint=False,
+            target="ExampleCharacter"):
     declared = [
         {"path": path, "fields": [{"handle": h, "name": n, "compatible_checksum": c}
                                   for h, (n, c) in entries.items()]}
         for path, entries in ((GROUP, DECLARED), (CNC, {1: SCHEMA.active}))]
-    (src / "manifest.json").write_text(json.dumps({"replay_build": build, "net_field_export_groups": declared}),
-                                      encoding="utf-8")
-
-    def table(name, rows, schema=None):
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), src / f"{name}.parquet")
-
-    table("fields", main, FIELD_SCHEMA)
-    table("checkpoint_fields", snapshots, CHECKPOINT_FIELD_SCHEMA)
+    manifest = {"replay_build": build, "net_field_export_groups": declared}
+    tables = {"fields": (main, FIELD_SCHEMA),
+              "checkpoint_fields": (snapshots, CHECKPOINT_FIELD_SCHEMA)}
     groups, exported = [], []
     for i in (0, 1):
         for o, group in enumerate(declared):
@@ -243,8 +259,8 @@ def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_
                                      handle=f["handle"], rendered_name=f["name"],
                                      compatible_checksum=f["compatible_checksum"] ^
                                      int(wrong_checkpoint and not i and f["handle"] == 26)))
-    table("checkpoint_export_groups", groups)
-    table("checkpoint_export_fields", exported)
+    tables["checkpoint_export_groups"] = (groups, None)
+    tables["checkpoint_export_fields"] = (exported, None)
     for cp in (False, True):
         guids, actors = [], []
         for i in ((0, 1) if cp else (None,)):
@@ -257,9 +273,24 @@ def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_
             actors.append(dict(**scope, event="open", actor_net_guid=80, class_path=f"Source{i}"))
             actors.append(dict(**scope, event="open", actor_net_guid=20, class_path=target))
         prefix = "checkpoint_" if cp else ""
-        table(prefix + "net_guids", guids)
-        table(prefix + "actors", actors)
+        tables[prefix + "net_guids"] = (guids, None)
+        tables[prefix + "actors"] = (actors, None)
+    return manifest, tables
+
+
+def write_fixture(root, manifest, tables):
+    src = root / "source"
+    src.mkdir()
+    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for name, (rows, schema) in tables.items():
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), src / f"{name}.parquet")
     return src
+
+
+def generate(root, main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpoint=False,
+             target="ExampleCharacter"):
+    return write_fixture(root, *fixture(main, snapshots, build=build, wrong_outer=wrong_outer,
+                                        wrong_checkpoint=wrong_checkpoint, target=target))
 
 
 def records(out, name):
@@ -267,6 +298,9 @@ def records(out, name):
 
 
 class ExportTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(extract.extract, generate(self.tmp(), [native(body())]))
+
     def test_wall_trap_whole_cnc_and_tail_require_the_specific_actor_and_envelope(self):
         cls = "/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C"
         for target in (cls, "Unrelated"):
@@ -372,3 +406,6 @@ class ExportTests(TempDirTestCase):
             extract.extract(src, root / "out")
         with self.assertRaisesRegex(ValueError, "outside"):
             extract.extract(src, src / "inside")
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(extract.extract, generate(self.tmp(), []))

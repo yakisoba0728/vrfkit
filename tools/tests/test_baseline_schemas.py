@@ -1,9 +1,10 @@
 import json
 import re
+import sys
 from pathlib import Path
 
 
-from support import TempDirTestCase
+from support import DEEP_JSON, TempDirTestCase
 import check_baseline_schemas as schemas
 
 
@@ -99,17 +100,13 @@ class BaselineSchemaTests(TempDirTestCase):
             self.assertTrue((schemas.BASELINES / schemas.CORPUS_BASELINES[build]).is_file(), build)
 
     def test_a_regional_baseline_for_the_wrong_branch_fails(self):
-        root = self.tmp()
-        for path in schemas.BASELINES.glob("*.json"):
-            (root / path.name).write_bytes(path.read_bytes())
+        root = self._copy_baselines()
         (root / "build_china_1311.json").write_bytes((root / "build_1311.json").read_bytes())
         problems = schemas.validate_repository(root)
         self.assertIn("build_china_1311.json: branch does not identify build china-13.11", problems)
 
     def test_a_missing_or_wrong_build_corpus_baseline_fails(self):
-        root = self.tmp()
-        for path in schemas.BASELINES.glob("*.json"):
-            (root / path.name).write_bytes(path.read_bytes())
+        root = self._copy_baselines()
         (root / "build_1106.json").unlink()
         problems = schemas.validate_repository(root)
         self.assertIn("missing committed baselines: build_1106.json", problems)
@@ -161,3 +158,134 @@ class BaselineSchemaTests(TempDirTestCase):
         for expected in ("replays.12.10", "kills", "players", "damage_dealt",
                          "team_score.Red"):
             self.assertIn(expected, joined)
+
+    def test_replay_extensions_match_case_insensitive_discovery(self):
+        for filename, validate, section in (
+                ("bench.json", schemas.validate_bench_baseline, "replay"),
+                ("export_02d4d478.json", schemas.validate_export_baseline, "replay"),
+                ("metrics_builds.json", schemas.validate_metrics_baseline, "replays"),
+                ("build_1311.json", schemas.validate_corpus_baseline, "per_file")):
+            path = schemas.BASELINES / filename
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if section == "replay":
+                data["replay"] = "sample.VrF"
+            elif section == "replays":
+                data[section][next(iter(data[section]))] = "sample.VrF"
+            else:
+                data[section]["sample.VrF"] = data[section].pop(next(iter(data[section])))
+            with self.subTest(file=filename):
+                self.assertEqual(validate(path, data), [])
+
+    def _corpus_baseline(self):
+        entry = dict.fromkeys(schemas.CORPUS_TOTALS, 1)
+        return {"corpus": "sample", "branches": {"release": 1}, "totals": entry,
+                "per_file": {"sample.vrf": dict(entry, branch="release", rate="100.000000")}}
+
+    def test_export_counters_and_parquet_sizes_are_u64_counts(self):
+        path = schemas.BASELINES / "export_02d4d478.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for record, key in ((data["counters"], "chunks"), (data["parquet"]["fields"], "rows"),
+                            (data["parquet"]["fields"], "bytes")):
+            for n in (2**64, -1, True, False, 1.0, 0, 2**64 - 1):
+                with self.subTest(key=key, n=n):
+                    record[key] = n
+                    problems = schemas.validate_export_baseline(path, data)
+                    self.assertEqual(bool(problems), type(n) is not int or not 0 <= n < 2**64, problems)
+
+    def test_corpus_per_file_counts_are_u64_and_totals_stay_unbounded(self):
+        path = Path("build_sample.json")
+        for key in schemas.CORPUS_TOTALS:
+            data = self._corpus_baseline()
+            entry = data["per_file"]["sample.vrf"]
+            entry[key] = data["totals"][key] = 2**64
+            problems = schemas.validate_corpus_baseline(path, data)
+            self.assertIn(f"sample.vrf.{key}", " ".join(problems))
+            entry[key] -= 1
+            data["per_file"]["second.vrf"] = dict(entry)
+            data["branches"]["release"] = 2
+            data["totals"] = {k: 2 * entry[k] for k in schemas.CORPUS_TOTALS}
+            self.assertEqual(schemas.validate_corpus_baseline(path, data), [])
+
+    def test_corpus_rate_must_be_a_percentage_string(self):
+        data = self._corpus_baseline()
+        for rate in (True, False, 100, 100.0, None, "not-a-rate"):
+            with self.subTest(rate=rate):
+                data["per_file"]["sample.vrf"]["rate"] = rate
+                problems = schemas.validate_corpus_baseline(Path("build_sample.json"), data)
+                self.assertIn("rate is not a percentage", " ".join(problems))
+
+    def test_corpus_totals_and_branches_are_nonnegative_integers(self):
+        for section, key in (("totals", "blocks"), ("branches", "release")):
+            for value in (True, False, 1.0, -1):
+                data = self._corpus_baseline()
+                data[section][key] = value
+                problems = schemas.validate_corpus_baseline(Path("build_sample.json"), data)
+                self.assertIn(f"{section}.{key}", " ".join(problems))
+
+    def test_corpus_rejects_incomplete_or_malformed_aggregate_maps(self):
+        path = Path("build_sample.json")
+        for section in ("totals", "branches"):
+            for invalid in (None, [], {}):
+                with self.subTest(section=section, invalid=invalid):
+                    data = self._corpus_baseline()
+                    if invalid is None:
+                        del data[section]
+                    else:
+                        data[section] = invalid
+                    problems = "\n".join(schemas.validate_corpus_baseline(path, data))
+                    if invalid is None or invalid == []:
+                        expected = f"{section} must be an object"
+                    elif section == "totals":
+                        expected = "keys are []"
+                    else:
+                        expected = "branches do not count per_file entries"
+                    self.assertIn(expected, problems)
+
+    def _copy_baselines(self) -> Path:
+        root = self.tmp()
+        for path in schemas.BASELINES.glob("*.json"):
+            (root / path.name).write_bytes(path.read_bytes())
+        return root
+
+    def test_invalid_objects_do_not_hide_other_cross_file_problems(self):
+        root = self._copy_baselines()
+        cases = {
+            "export_02d4d478.json": dict(counters=[], parquet=None),
+            "checkpoint_02d4d478.json": dict(counters=[1], parquet=[]),
+            "metrics_builds.json": dict(replays={"12.10": 12, "13.01": None}, metrics=[]),
+            "build_1311.json": dict(per_file=[{}], branches=[], totals=[]),
+            "build_1106.json": dict(branches={}),
+            "bench.json": dict(replay="other.vrf"),
+        }
+        for name, changes in cases.items():
+            path = root / name
+            data = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps(data | changes), encoding="utf-8", newline="\n")
+        problems = "\n".join(schemas.validate_repository(root))
+        for expected in ("export_02d4d478.json: counters", "checkpoint_02d4d478.json: counters",
+                         "export_02d4d478.json: parquet", "checkpoint_02d4d478.json: parquet",
+                         "metrics must be an object", "replays.12.10 must name", "replays.13.01 must name",
+                         "per_file must be an object", "totals must be an object", "branches must be an object",
+                         "build_1106.json: branch does not identify build 11.06",
+                         "bench/export baselines name different replays"):
+            self.assertIn(expected, problems)
+
+    def test_overflowing_corpus_rate_is_not_a_percentage(self):
+        path = schemas.BASELINES / "build_1311.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        next(iter(data["per_file"].values()))["rate"] = 10**400
+        self.assertIn("rate is not a percentage", "\n".join(schemas.validate_corpus_baseline(path, data)))
+
+    def test_bad_json_is_reported_alongside_other_problems(self):
+        root = self.tmp()
+        cases = {"nested": DEEP_JSON,
+                 "duplicate": '{"export":1,"export":2}', "overflow": '{"export":1e999}'}
+        limit = sys.get_int_max_str_digits()
+        if 0 < limit <= 100000:
+            cases["huge"] = "9" * (limit + 1)
+        for name, payload in cases.items():
+            (root / (name + ".json")).write_text(payload, encoding="utf-8", newline="\n")
+        problems = "\n".join(schemas.validate_repository(root))
+        for name in cases:
+            self.assertIn(f"{name}.json: invalid JSON:", problems)
+        self.assertIn("missing committed baselines", problems)

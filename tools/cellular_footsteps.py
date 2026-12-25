@@ -12,7 +12,7 @@ import cellular_neighbors as cn
 import continuous_effects as effects
 import continuous_values as values
 from inventory_slots import BUILDS, reference
-from wire_bits import WireError
+from wire_bits import WireError, check_typed_column
 
 PULSE = "CallPlayerMovingInSlowField"
 ARG = ("PlayerMovingInSlowField", 2424469202)
@@ -22,7 +22,11 @@ FOOT = "FXC_Thorne_4_SlowFieldFootsteps_Production_C"
 PACKAGE = "/Game/Characters/Thorne/S0/Ability_4/FXC_Thorne_4_SlowFieldFootsteps_Production"
 SLOTS = {k: effects.BEFORE[k] for k in (0, 1, 10, 22, 23, 24)}
 SLOTS.update({27: effects.AFTER[31], 28: effects.AFTER[32]})
-NEEDED = frozenset(k for k, _ in SLOTS.values())
+PROJECTIONS = {
+    "EffectContainer": "value_i64", "WaitOnReplicationActor": "value_i64",
+    "AllianceFilter": "value_i64", "StartMovementTime": "value_f64",
+    "ObjectValues": "value_str", "249": "value_str", "Translation": "value_str", "Scale3D": "value_str",
+}
 # These pawns also carry the exact footstep container and patch reference.
 # movement.parquet can contain their own NetGUID as character_net_guid.
 PAWNS = frozenset(
@@ -51,6 +55,8 @@ def pulse(row, build, declared, actors):
             or any(row[k] is not None for k in ("value_i64", "value_f64", "value_str"))):
         raise WireError("cellular_pulse_overlay")
     name, ck = row["field_name"], row["compatible_checksum"]
+    if type(row["bit_count"]) is not int:
+        raise WireError("cellular_pulse_body")
     pair = row["bit_count"], row["raw_bits"]
     if name == PULSE and ck is None and pair == (9, b"\0\0") and args in (None, {0: ARG}):
         if typed:
@@ -77,7 +83,9 @@ def footstep(rows, build, declared, actors, registry):
             or not obj or obj & 1 or registry.get(obj) != ("EffectManager", actor)):
         raise WireError("cellular_footstep_actor")
     sig = effects.signature(SHOT, SLOTS, declared.get(effects.BASE + ":" + SHOT, {}))
-    fields = effects.parameters(rows, sig, NEEDED)
+    fields = effects.parameters(rows, sig, PROJECTIONS.keys())
+    for name, column in PROJECTIONS.items():
+        check_typed_column(fields[name], column, "cellular_footstep_overlay")
     container = effects.container(registry, fields["EffectContainer"])
     if container["container_path"] != FOOT or container["container_package"] != PACKAGE:
         raise WireError("cellular_footstep_container")

@@ -147,13 +147,15 @@ peak-memory improvement over Parquet is claimed.
 
 Output is written to a temporary sibling, flushed and atomically replaced only
 after every row succeeds. A non-finite value, unsupported type, read failure,
-row-count mismatch or write failure preserves an existing complete destination
-and removes the incomplete temporary file. There is no stdout streaming mode,
-because stdout cannot provide this publication guarantee. A successful return
-means the whole selected table was published.
+row-count mismatch or write failure preserves an existing complete destination.
+The writer tries to remove the temporary file and warns on stderr if cleanup
+fails. There is no stdout streaming mode because stdout cannot provide this
+publication guarantee. A successful return means the whole selected table
+was published.
 
-The existing atomic-I/O helpers reject destinations aliasing the source table,
-any other Parquet table in the export, the manifest or tool implementation.
+The writer refuses a destination that resolves to the source table, any
+existing Parquet table in the export, the export's `manifest.json` or an
+existing case variant, or any existing `.py` file directly in `tools/`.
 Replay extensions, detected replay file headers and replay paths named in an
 available manifest are also protected. Relative manifest paths are checked
 against the current working directory and the export directory; the original

@@ -5,13 +5,12 @@ import hashlib
 import io
 import json
 import sqlite3
-import sys
 import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from support import run_cli
 import compare_movement_provenance as comparator
 
 
@@ -145,6 +144,19 @@ class MovementProvenanceComparisonTests(unittest.TestCase):
         self.write(rust=[row])
         with self.assertRaisesRegex(comparator.ComparisonError, "missing provenance member"):
             self.compare()
+
+    def test_malformed_rust_header_closes_input_while_traceback_is_retained(self):
+        self.write(header={"type": "move"})
+        with self.rust.open("rb") as handle, mock.patch.object(
+                comparator, "open", create=True, return_value=handle):
+            try:
+                comparator.load_rust(None, self.rust, {}, 10, 1024)
+            except comparator.ComparisonError as exc:
+                # assertRaises clears the traceback and could conceal a leaked generator.
+                self.assertIn("header", str(exc))
+                self.assertTrue(handle.closed)
+            else:
+                self.fail("accepted a move as a header")
 
     def test_schema_version_requires_an_integer(self):
         for version in (True, 1.0, 2):
@@ -310,6 +322,15 @@ class MovementProvenanceComparisonTests(unittest.TestCase):
         before = self.reference.read_bytes()
         self.assertEqual(comparator.main([str(self.reference), str(self.rust), "--out", str(self.reference)]), 2)
         self.assertEqual(self.reference.read_bytes(), before)
+
+    def test_cli_alias_diagnostic_escapes_path_on_strict_stderr(self):
+        self.reference = self.root / "\uacb0\uacfc.ndjson"
+        self.write()
+        before = self.reference.read_bytes()
+        code, stdout, stderr = run_cli(comparator.main, self.reference, self.rust,
+                                       "--out", self.reference, encoding="cp1252")
+        self.assertEqual((code, stdout, self.reference.read_bytes()), (2, "", before))
+        self.assertRegex(stderr, r"FAILED: output aliases.*\\uacb0\\uacfc\.ndjson")
 
     def test_cli_reports_failure_with_nonzero_exit_and_no_identifiers(self):
         self.write(reference=[reference_move(timestamp=999)])

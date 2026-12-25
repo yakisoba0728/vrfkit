@@ -34,7 +34,6 @@ output lists undeclared_arrays, and a write to an absent array is an error.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import struct
@@ -43,9 +42,10 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from extract_economy import declared_members
-from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text
+from player_identity import manifest_subjects
+from wire_bits import Bits, InputError, MAX_ELEMENTS, iter_selected, parse_array, text_mask, vector_double
 
 SCHEMA_VERSION = 1
 GROUP = ("/Game/Characters/_Core/Comp_AbilityStatisticsReplicator."
@@ -88,13 +88,9 @@ COUNT_KEYS = (
 )
 
 
-def _vector(value):
-    """`(x,y,z)` of a CastLocation string, or None."""
-    try:
-        x, y, z = map(float, value.strip("()").split(","))
-    except (AttributeError, ValueError):
-        return None
-    return x, y, z
+def _finite(value):
+    """A numeric value, or None when it is non-finite like an untyped row."""
+    return value if value is None or math.isfinite(value) else None
 
 
 class ActorState:
@@ -229,24 +225,37 @@ def _apply_locations(state: ActorState, index: int, raw: bytes, bit_count: int, 
     del locations[capacity:]
     while len(locations) < capacity:
         locations.append(None)
-    for element, _, width, payload in leaves:
-        if width != VECTOR_WIDTH:
-            raise InputError(f"EffectLocations element is {width} bits wide")
-        locations[element] = struct.unpack("<ddd", payload)
+    # The parsed capacity and changed indices are known. On a malformed
+    # delta, expose every changed position as missing, including positions
+    # that used to have a value. Never apply a prefix of the new points.
+    try:
+        decoded = []
+        for element, _, width, payload in leaves:
+            if width != VECTOR_WIDTH:
+                raise InputError(f"EffectLocations element is {width} bits wide")
+            point = struct.unpack("<ddd", payload)
+            if not all(map(math.isfinite, point)):
+                raise InputError("EffectLocations element is non-finite")
+            decoded.append((element, point))
+    except InputError:
+        for element, _, _, _ in leaves:
+            locations[element] = None
+        raise
+    for element, point in decoded:
+        locations[element] = point
 
 
 def _element_agrees(state: ActorState, cast: int, element: int, row: dict) -> bool:
     """Whether a typed `EffectLocations[element]` row is the window's element: the
     same 192 bits, and a `value_str` that reads as those three doubles."""
     locations = state.casts[cast]["locations"] if cast < len(state.casts) else []
-    try:
-        expected = struct.unpack("<ddd", row["raw_bits"]) if row["bit_count"] == VECTOR_WIDTH else None
-    except (struct.error, TypeError):
-        expected = None
-    shown = _vector(row["value_str"])
-    return (expected is not None and shown is not None and element < len(locations)
-            and locations[element] == expected
-            and all(math.isclose(a, b, rel_tol=1e-12) for a, b in zip(shown, expected)))
+    if element >= len(locations) or locations[element] is None or row["value_str"] is None:
+        return False
+    raw = row["raw_bits"]
+    if raw != struct.pack("<3d", *locations[element]):
+        return False
+    _, status = vector_double(row["value_str"], raw, row["bit_count"])
+    return status == "typed"
 
 
 def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
@@ -257,9 +266,15 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
         if key is None:
             counts["unrecognised member rows"] += 1
             return
-        value = row["value_str"] if key in ("player", "cast_location") else (
-            row["value_f64"] if key == "cast_time" else row["value_i64"])
-        cast[key] = _vector(value) if key == "cast_location" else value
+        if key == "cast_location":
+            # Keep the typed-only identity rule. A contradictory window
+            # cannot corroborate the reported cast position.
+            text = row["value_str"]
+            cast[key] = None if text is None else vector_double(text, row["raw_bits"], row["bit_count"])[0]
+        elif key == "player":
+            cast[key] = row["value_str"]
+        else:
+            cast[key] = _finite(row["value_f64"]) if key == "cast_time" else row["value_i64"]
         return
     effect = ActorState.element(cast["effects"], int(effect_i), lambda: {"targets": []})
     if target_i is None:
@@ -267,15 +282,17 @@ def _write(state: ActorState, match, row: dict, counts: Counter) -> None:
         if key is None:
             counts["unrecognised member rows"] += 1
             return
-        effect[key] = {"statistic": row["value_i64"], "localized_stat": row["value_str"],
-                       "value": row["value_f64"], "time": row["value_f64"]}[key]
+        if key in ("value", "time"):
+            effect[key] = _finite(row["value_f64"])
+        else:
+            effect[key] = row["value_i64"] if key == "statistic" else row["value_str"]
         return
     key = TARGET_MEMBERS.get(member)
     if key is None:
         counts["unrecognised member rows"] += 1
         return
     target = ActorState.element(effect["targets"], int(target_i), dict)
-    target[key] = row["value_i64"] if key == "affected_player" else row["value_f64"]
+    target[key] = row["value_i64"] if key == "affected_player" else _finite(row["value_f64"])
 
 
 def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> None:
@@ -306,17 +323,20 @@ def _snapshot(actor: int, state: ActorState, seen: dict, counts: Counter) -> Non
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    return _build(export)
+
+
+def _build(export: Path, *, collect=()) -> dict:
+    manifest = load_manifest(export)
     handles = _handles(export, manifest)  # None when the build has no component
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
-                if p.get("actor_net_guid") is not None}
-    manifest_subjects = set(subjects.values())
+    subjects = manifest_subjects(manifest)
+    known_subjects = set(subjects.values())
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     counts["exports whose build declares no ability statistics component"] = int(handles is None)
 
     def mask(batch):
-        return pc.and_(pc.equal(text(batch, "group_path"), GROUP),
-                       pc.starts_with(text(batch, "field_name"), ARRAY))
+        return pc.and_(text_mask(batch, "group_path", pc.equal, GROUP),
+                       text_mask(batch, "field_name", pc.starts_with, ARRAY))
 
     states, seen, current, children = defaultdict(ActorState), {}, None, 0
     columns = [*_COLUMNS, "group_path"]
@@ -325,7 +345,7 @@ def build(export: Path) -> dict:
         if key is not None:
             _snapshot(key[0], states[key[0]], seen, counts)
 
-    for _, row in iter_selected(export / "fields.parquet", columns, mask):
+    for _, row in iter_selected(export / "fields.parquet", columns, mask, collect=collect):
         if handles is None:
             raise ValueError("the export has AbilityCastsThisRound rows but declares no "
                              "Comp_AbilityStatisticsReplicator_C group")
@@ -385,7 +405,7 @@ def build(export: Path) -> dict:
     for key in sorted(seen, key=lambda k: (str(k[1]), k[2], k[4], k[3], k[0], k[6])):
         entry = seen[key]
         cast = entry["cast"]
-        if cast["player"] not in manifest_subjects:
+        if cast["player"] not in known_subjects:
             counts["player ids not in the manifest"] += 1
         effects = []
         for effect in cast["effects"]:
@@ -440,7 +460,7 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)], allow_nan=False)
 
 
 if __name__ == "__main__":

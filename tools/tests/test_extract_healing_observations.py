@@ -140,6 +140,31 @@ class Tests(TempDirTestCase):
         )
         return p
 
+    def set_quality(self, p, enabled):
+        data = manifest()
+        data["quality"] = {"checkpoints_enabled": enabled, "checkpoints": None}
+        (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_default_export_without_checkpoint_table_matches_empty_table(self):
+        p = self.make()
+        self.set_quality(p, False)
+        expected = tool.extract(p)
+        (p / "checkpoint_fields.parquet").unlink()
+        document = tool.extract(p)
+        for key in ("input_sha256_before", "input_sha256_after"):
+            del expected["provenance"][key]["checkpoint_fields.parquet"]
+        expected["source_hashes"].pop("checkpoint_fields.parquet", None)
+        self.assertEqual(document, expected)
+        self.assertEqual(document["checkpoint_observations"], [])
+        self.assertEqual(document["counts"]["checkpoint_selected_rows"], 0)
+
+    def test_explicit_checkpoints_enabled_without_checkpoint_table_still_fails(self):
+        p = self.make()
+        self.set_quality(p, True)
+        (p / "checkpoint_fields.parquet").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, r"checkpoint_fields\.parquet"):
+            tool.extract(p)
+
     def test_cli_orders_and_counts_main_and_checkpoint_rows_across_batches(self):
         rows = [dict(row, packet_id=packet) for packet in range(40, 0, -1) for row in fixture(1.5)]
         p = self.make(rows, checkpoint=rows[:27])
@@ -308,6 +333,48 @@ class Tests(TempDirTestCase):
             "fields": [field, field]})
         (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(tool.extract(p)["counts"]["amount_validated"], 1)
+
+    def test_malformed_declaration_objects_fail_controlled(self):
+        for label, mutate in (
+            ("non-object group", lambda d: d.update(net_field_export_groups=[1])),
+            ("non-object outer field", lambda d: d["net_field_export_groups"][0].update(fields=[1])),
+            ("non-object param field", lambda d: d["net_field_export_groups"][1].update(fields=[1])),
+        ):
+            with self.subTest(label=label):
+                p = self.make()
+                data = manifest()
+                mutate(data)
+                (p / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                out = p / "out.json"
+                self.assert_export_refused(tool.main, p, out)
+
+    def test_declaration_rejects_aliases_preserves_legacy(self):
+        def param(data, name):
+            return next(x for x in data["net_field_export_groups"][1]["fields"]
+                        if x["name"] == name)
+
+        for label, edit in (
+            ("required handle bool", lambda d: param(d, "LifeChangeBySection").update(handle=True)),
+            ("required handle float", lambda d: param(d, "LifeChangeBySection").update(handle=1.0)),
+            ("outer handle float", lambda d: d["net_field_export_groups"][0]["fields"][0].update(handle=6.0)),
+            ("required checksum float",
+             lambda d: param(d, "HealTaken").update(compatible_checksum=1894010429.0)),
+        ):
+            data = manifest()
+            edit(data)
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                tool.declarations(data)
+        self.assertEqual(tool.declarations({}), (None, None))
+        data = manifest()
+        del data["net_field_export_groups"][0]["fields"][0]["handle"]
+        got, outer = tool.declarations(data)
+        self.assertIsNone(outer)
+        self.assertEqual(got[0], tool.DECL[0])
+        data = manifest()
+        del next(x for x in data["net_field_export_groups"][1]["fields"]
+                 if x["handle"] == 0)["handle"]
+        with self.assertRaisesRegex(tool.InputError, "required heal parameter declarations differ"):
+            tool.declarations(data)
 
     def test_a_replay_with_no_heal_declaration_and_no_rows_has_zero_observations(self):
         p = self.make(rows=[])
@@ -582,9 +649,17 @@ class Tests(TempDirTestCase):
     def test_selected_batch_ordinals_include_filtered_rows_and_boundary(self):
         path = self.tmp() / "fields.parquet"
         filler = row("Unrelated", raw=b"\0", bits=1)
-        rows = [filler] * 65534 + [fixture()[0], filler, fixture()[1]]
+        first, second = fixture()[:2]
+        columns = [
+            pa.array(
+                [filler[field.name]] * 65534
+                + [first[field.name], filler[field.name], second[field.name]],
+                type=field.type,
+            )
+            for field in SCHEMA
+        ]
         pq.write_table(
-            pa.Table.from_pylist(rows, schema=SCHEMA), path, row_group_size=65536
+            pa.Table.from_arrays(columns, schema=SCHEMA), path, row_group_size=65536
         )
         got = list(tool.iter_selected_fields(path, False))
         self.assertEqual([ordinal for ordinal, _ in got], [65534, 65536])
@@ -705,19 +780,43 @@ class IndexedLifecycleTests(unittest.TestCase):
                 seq.append(row)
             plain, indexed = {7: seq}, collections.defaultdict(tool._Lifecycle, {7: tool._Lifecycle(seq)})
             missing_clock = any(x["time_ms"] is None or x["packet_id"] is None for x in seq)
-            for t in range(-1, 9):
-                for p in range(-1, 9):
-                    expected = linear_active_instance(plain, 7, (t, p))
-                    with self.subTest(seq=seq, event=(t, p)):
-                        self.assertEqual(tool.active_instance(indexed, 7, (t, p)), expected)
-                        self.assertEqual(tool.active_instance(plain, 7, (t, p)), expected)
+            with self.subTest(seq=seq):
+                for t in range(-1, 9):
+                    for p in range(-1, 9):
+                        event = (t, p)
+                        expected = linear_active_instance(plain, 7, event)
                         evidence = [] if missing_clock else [
-                            x for x in seq if (x["time_ms"], x["packet_id"]) <= (t, p)]
-                        self.assertEqual(tool._evidence(indexed, 7, (t, p)), evidence)
-                        self.assertEqual(tool._evidence(plain, 7, (t, p)), evidence)
-                    seen.add(expected[1])
+                            x for x in seq if (x["time_ms"], x["packet_id"]) <= event]
+                        self.assertEqual(
+                            (tool.active_instance(indexed, 7, event),
+                             tool._evidence(indexed, 7, event)),
+                            (expected, evidence), event)
+                        self.assertEqual(
+                            (tool.active_instance(plain, 7, event),
+                             tool._evidence(plain, 7, event)),
+                            (expected, evidence), ("plain-list", event))
+                        seen.add(expected[1])
         self.assertEqual(seen, set(tool.LIFECYCLE_STATUSES))
         self.assertEqual(tool.active_instance({}, 1, (0, 0)), (None, "no_prior_actor_open"))
+
+    def test_list_events_match_tuple_events_including_same_time_ties(self):
+        opened = {"time_ms": 1000, "packet_id": 1, "channel_index": 9,
+                  "actor_net_guid": 70, "event": "open",
+                  "class_path": "/Game/X.X_C", "_ordinal": 0}
+        tied = {**opened, "_ordinal": 1}
+        for seq in ([opened], [opened, tied]):
+            for history in (list(seq), tool._Lifecycle(seq)):
+                rows = {70: history}
+                for event in ([1000, 0], [1000, 1], [1000, 2], [999, 1], [1001, 0]):
+                    with self.subTest(seq=len(seq), event=event, history=type(history)):
+                        for lookup in (tool.active_instance, tool._evidence):
+                            self.assertEqual(lookup(rows, 70, event), lookup(rows, 70, tuple(event)))
+                self.assertEqual(history, seq)
+        self.assertEqual(tool.active_instance({70: [opened]}, 70, [1000, 0]),
+                         (None, "lifecycle_boundary_same_time"))
+        self.assertEqual(tool._evidence({70: [opened]}, 70, [1000, 2]), [opened])
+        self.assertEqual(tool.active_instance({70: [opened, tied]}, 70, [1000, 1]),
+                         (None, "ambiguous_actor_lifecycle"))
 
     def test_a_wake_after_dormancy_is_active_and_keeps_the_lifetime(self):
         opened = {"time_ms": 10, "packet_id": 1, "channel_index": 9, "actor_net_guid": 70,

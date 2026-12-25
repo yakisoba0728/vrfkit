@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import closing
 from itertools import groupby
 import json
 from pathlib import Path
@@ -24,7 +25,7 @@ from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, string_flags
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, read_parquet, rows_at, text_mask
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -40,19 +41,25 @@ def _rows(export, build, saved):
     path = export / ("checkpoint_fields.parquet" if saved else "fields.parquet")
     columns = COLUMNS + (["checkpoint_index", "checkpoint_id"] if saved else [])
     handles = routes(build)
+    groups = pa.array(GROUPS)
+    references = pa.array(sorted(REFERENCES))
 
     def mask(batch):
-        group, name = batch.column("group_path"), batch.column("field_name")
-        use = string_flags(name, lambda s: s is not None and s.startswith(ARRAY))
+        parent = text_mask(batch, "field_name", pc.starts_with, ARRAY)
+        use = pc.fill_null(parent, False)
         use = pc.or_kleene(use, pc.equal(batch.column("compatible_checksum"), MEMBERS[0][1]))
         for path, handle in handles.items():
-            use = pc.or_kleene(use, pc.and_kleene(pc.equal(group, path), pc.equal(batch.column("handle"), handle)))
+            group = text_mask(batch, "group_path", pc.equal, path)
+            use = pc.or_kleene(use, pc.and_kleene(group, pc.equal(batch.column("handle"), handle)))
         if not saved:
-            use = pc.or_kleene(use, pc.equal(group, team_state.TEAM))
-        refs = pc.and_(string_flags(group, GROUPS.__contains__), string_flags(name, REFERENCES.__contains__))
+            team = text_mask(batch, "group_path", pc.equal, team_state.TEAM)
+            use = pc.or_kleene(use, team)
+        refs = pc.and_(text_mask(batch, "group_path", pc.is_in, groups),
+                       text_mask(batch, "field_name", pc.is_in, references))
         return pc.or_kleene(use, refs)
 
-    return iter_selected(path, columns, mask, probe_columns=PROBE)
+    # Team and identity updates are sparse. Every snapshot repeats the roster.
+    return iter_selected(path, columns, mask, probe_columns=None if saved else PROBE)
 
 
 def _actors(export, saved):
@@ -62,11 +69,11 @@ def _actors(export, saved):
     # Restrict materialization to actors with a relevant open. Include
     # their closes and any conflicting opens, regardless of class.
     selected = table.filter(pc.is_in(table["class_path"], pa.array(GROUPS)))
-    table = table.filter(pc.is_in(table["actor_net_guid"], pc.unique(selected["actor_net_guid"])))
-    buckets = defaultdict(list)
-    for row in table.to_pylist():
-        buckets[row.get("checkpoint_index")].append(row)
-    return {k: Actors(rows) for k, rows in buckets.items()}
+    positions = pc.indices_nonzero(pc.is_in(table["actor_net_guid"], pc.unique(selected["actor_net_guid"])))
+    buckets = defaultdict(Actors)
+    for ordinal, row in rows_at(table, positions, 0):
+        buckets[row.get("checkpoint_index")].add(ordinal, row)
+    return dict(buckets)
 
 
 def _teams(export, scope, rows):
@@ -103,18 +110,20 @@ def check(export):
     declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM))
     scope, history, counts = main_history(export, build, players, declared)
     events = read_parquet(export / "events.parquet", columns=EVENTS)
-    evidence = connection_events.summarize(events.to_pylist(), tuple(players), history.first_full_ms,
+    evidence = connection_events.summarize(list(column_records(events)), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
+    del events
     saved = counters(True)
     seen = set()
     actors = _actors(export, True)
-    for index, records in groupby(_rows(export, build, True), key=lambda pair: pair[1]["checkpoint_index"]):
-        if index is None or index in seen or index not in actors:
-            raise WireError("connection_checkpoint")
-        seen.add(index)
-        rows = list(records)
-        snapshot = Scope(build, index, declared, actors[index], players, (r for _, r in rows))
-        saved.update(history.read(snapshot, rows))
+    with closing(_rows(export, build, True)) as source:
+        for index, records in groupby(source, key=lambda pair: pair[1]["checkpoint_index"]):
+            if index is None or index in seen or index not in actors:
+                raise WireError("connection_checkpoint")
+            seen.add(index)
+            rows = list(records)
+            snapshot = Scope(build, index, declared, actors[index], players, (r for _, r in rows))
+            saved.update(history.read(snapshot, rows))
     if seen != actors.keys() or seen != declared.keys() - {None}:
         raise WireError("connection_missing_checkpoint")
     return {"fields": counts, "checkpoint_fields": saved, "events": evidence}

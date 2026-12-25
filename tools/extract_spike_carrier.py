@@ -30,6 +30,7 @@ import bisect
 import json
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from operator import itemgetter
 from pathlib import Path
 
@@ -37,9 +38,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, export_inputs, refuse_input_path
-from player_identity import EARLIER_PROVENANCE, load_player_bodies
-from wire_bits import read_parquet, read_selected, text
+from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
+                       refuse_input_path, run_file_cli)
+from player_identity import EARLIER_PROVENANCE, player_bodies
+from wire_bits import column_values, iter_selected, text_mask
 
 BOMB_CLASS = "BombEquippable.BombEquippable_C"
 
@@ -55,6 +57,11 @@ LOOSE_CLASSES = ("EquippableGroundPickup_C", "EquippablePickupProjectile_C")
 FIELD_NAMES = ("Instigator", "Owner", "CurrentEquippable", "NewCurrentEquippable")
 FIELD_COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
                  "group_path", "field_name", "value_i64")
+#: `player_identity` needs its rows from the same projected field scan.
+PLAYER_FIELD = "SpawnedCharacter"
+SELECTED_FIELD_NAMES = (*FIELD_NAMES, PLAYER_FIELD)
+ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
+EVENT_COLUMNS = ("group", "time1", "metadata")
 
 
 def leaf(class_path: str | None) -> str:
@@ -112,31 +119,55 @@ def unresolved(rows, events) -> list[str]:
     return problems
 
 
+def _read_actors(path: Path):
+    """Projected actors columns; `packet_id` is optional in older exports."""
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        columns = list(ACTOR_COLUMNS)
+        if "packet_id" in source.schema_arrow.names:
+            columns.append("packet_id")
+        table = source.read(columns=columns, use_threads=False)
+    actors = {name: column_values(table[name]) for name in columns}
+    if "packet_id" not in actors:
+        actors["packet_id"] = [None] * len(table)
+    return actors
+
+
+def _read_events(path: Path):
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        columns = [*EVENT_COLUMNS, "word0"]
+        table = source.read(columns=columns, use_threads=False)
+    events = {c: column_values(table[c]) for c in table.column_names}
+    if "word0" not in events and "metadata" not in events:
+        raise ValueError("events require word0 or legacy metadata")
+    for group, tick in zip(events["group"], events["time1"]):
+        if group in ("roundStarted", "spikePlanted") and type(tick) is not int:
+            raise ValueError(f"missing or invalid {group} time")
+    return events
+
+
 def load(out_dir: Path):
     for name in ("fields.parquet", "actors.parquet", "manifest.json"):
-        if not (out_dir / name).exists():
+        if not path_exists(out_dir / name):
             raise SystemExit(f"no {name} in {out_dir} -- run `vrfkit export` first")
 
     # Batches are filtered in order, which keeps physical order within a
-    # timestamp/packet tie, and only the selected rows are ever Python objects.
-    wanted = pa.array(FIELD_NAMES)
-    f = read_selected(out_dir / "fields.parquet", list(FIELD_COLUMNS),
-                      lambda batch: pc.is_in(text(batch, "field_name"), value_set=wanted))
+    # timestamp/packet tie. Probe on the one dictionary column and stream so
+    # the selected rows are never all held as Python objects.
+    wanted = pa.array(SELECTED_FIELD_NAMES)
+    fields = iter_selected(
+        out_dir / "fields.parquet", list(FIELD_COLUMNS),
+        lambda batch: text_mask(batch, "field_name",
+                                pc.is_in, wanted),
+        probe_columns=["field_name"], as_tuple=True, require_columns=True)
 
-    actors = read_parquet(out_dir / "actors.parquet")
-    a = {c: actors.column(c).to_pylist() for c in
-         ("time_ms", "actor_net_guid", "event", "class_path")}
-    a["packet_id"] = (actors.column("packet_id").to_pylist()
-                      if "packet_id" in actors.column_names else [None] * actors.num_rows)
-
-    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    a = _read_actors(out_dir / "actors.parquet")
+    manifest = load_manifest(out_dir)
 
     events = {}
     ev_path = out_dir / "events.parquet"
-    if ev_path.exists():
-        et = read_parquet(ev_path)
-        events = {c: et.column(c).to_pylist() for c in ("group", "time1", "metadata")}
-    return f, a, manifest, events
+    if path_exists(ev_path):
+        events = _read_events(ev_path)
+    return fields, a, manifest, events
 
 
 def _custody_changes(log, histories, close, classes, players):
@@ -167,7 +198,7 @@ def _custody_changes(log, histories, close, classes, players):
 
 
 def build(out_dir: Path):
-    f, a, manifest, events = load(out_dir)
+    fields, a, manifest, events = load(out_dir)
 
     # Dynamic actors (the spike, pawns) appear only in actors.parquet. A flat
     # map: a GUID recycled for another class would need time scoping.
@@ -180,20 +211,22 @@ def build(out_dir: Path):
     bomb_close = {}
     bombs = {g for g, cp in guid_class.items() if BOMB_CLASS in cp}
 
-    bodies = load_player_bodies(out_dir, manifest)
-    pawn_subject = bodies.subjects
-
-    # Non-integer roundStarted metadata gives a null round_number.
+    # Older exports lack word0. A present but unusable word must not turn
+    # free-form metadata into a round number or carry the prior round forward.
     round_starts: list[tuple[int, int | None]] = []
     malformed_round_meta = 0
-    for grp, t1, meta in zip(events.get("group", []), events.get("time1", []),
-                             events.get("metadata", [])):
+    numbers = events["word0"] if "word0" in events else events.get("metadata", [])
+    for grp, t1, number in zip(events.get("group", []), events.get("time1", []), numbers):
         if grp == "roundStarted":
-            try:
-                round_starts.append((t1, int(meta)))
-            except (TypeError, ValueError):
+            if "word0" not in events:
+                try:
+                    number = int(number)
+                except (TypeError, ValueError, OverflowError):
+                    number = None
+            if type(number) is not int or not 0 <= number < 2**31:
                 malformed_round_meta += 1
-                round_starts.append((t1, None))
+                number = None
+            round_starts.append((t1, number))
     round_starts.sort(key=lambda r: r[0])
     round_ts = [t for t, _ in round_starts]
 
@@ -207,21 +240,40 @@ def build(out_dir: Path):
     owner_log = defaultdict(list)
     histories = defaultdict(list)
     in_hand: dict[tuple[int, int], list[int]] = {}
-    for ordinal, (t, packet, actor, obj, grp, name, value) in enumerate(
-            zip(*(f[c] for c in FIELD_COLUMNS))):
-        if name == "Instigator":
-            if obj is None:
-                if value is None:
-                    raise ValueError(f"Instigator row at {t} ms has no typed value; re-export")
-                histories[actor].append(((t, packet, ordinal), value))
-        elif name == "Owner":
-            if obj is None and BOMB_CLASS in grp:
-                if value is None:
-                    raise ValueError(
-                        f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export")
-                owner_log[actor].append(((t, packet, ordinal), value))
-        elif grp.endswith("AresInventory") and value in bombs:
-            in_hand.setdefault((actor, value), []).append(t)
+    spawned_rows = []
+    field_error = None
+    after_fields = 0
+    with closing(fields):
+        for ordinal, row in fields:
+            t, packet, actor, obj, grp, name, value = row
+            after_fields = ordinal + 1
+            if name == PLAYER_FIELD:
+                spawned_rows.append(dict(zip(FIELD_COLUMNS, row, strict=True)))
+            elif field_error is not None:
+                continue
+            elif name == "Instigator":
+                if obj is None:
+                    if value is None:
+                        field_error = f"Instigator row at {t} ms has no typed value; re-export"
+                    else:
+                        histories[actor].append(((t, packet, ordinal), value))
+            elif not isinstance(grp, str):
+                field_error = f"{name} at row {ordinal} has no group_path"
+            elif name == "Owner":
+                if obj is None and BOMB_CLASS in grp:
+                    if value is None:
+                        field_error = f"BombEquippable_C.Owner row at {t} ms has no typed value; re-export"
+                    else:
+                        owner_log[actor].append(((t, packet, ordinal), value))
+            elif grp.endswith("AresInventory") and value in bombs:
+                in_hand.setdefault((actor, value), []).append(t)
+
+    # A SpawnedCharacter error still wins over a custody-row error, as it did
+    # when player bodies were loaded before the custody rows were read.
+    bodies = player_bodies(manifest, spawned_rows)
+    if field_error is not None:
+        raise ValueError(field_error)
+    pawn_subject = bodies.subjects
 
     proxies = {owner for log in owner_log.values() for _, owner in log
                if owner in histories and owner not in pawn_subject}
@@ -233,8 +285,8 @@ def build(out_dir: Path):
         if g in proxies and ev in ("open", "close"):
             # Actor events have no shared row ordinal with fields. Bound a
             # lifetime by the start of its open packet and end of its close packet.
-            ordinal = -1 if ev == "open" else len(f["time_ms"])
-            histories[g].append(((t, packet, ordinal), None))
+            position = -1 if ev == "open" else after_fields
+            histories[g].append(((t, packet, position), None))
     for owner in proxies:
         histories[owner].sort(key=itemgetter(0))
 
@@ -299,8 +351,8 @@ def main() -> int:
     try:
         refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
         rows, events, malformed_round_meta, identity = build(args.export)
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
     cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
@@ -308,7 +360,7 @@ def main() -> int:
     atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
 
     by_kind = Counter(r["holder_kind"] for r in rows)
-    print(f"wrote {args.out} ({len(rows)} custody intervals)")
+    console(f"wrote {args.out} ({len(rows)} custody intervals)")
     for k in sorted(HOLDER_KINDS):
         print(f"  {k:8s} {by_kind.get(k, 0)}")
     print(f"  malformed roundStarted metadata: {malformed_round_meta} "
@@ -331,12 +383,12 @@ def main() -> int:
             f"{(who['carrier_subject'] or '?')[:8]} pawn={who['carrier_pawn_guid']}"
             + (f" via {who['via_proxy_class']}" if who["via_proxy_class"] else ""))
         round_disp = who["round_number"] if who and who["round_number"] is not None else "?"
-        print(f"  plant t={t1:>8}  round {round_disp}  {tag}")
+        console(f"  plant t={t1:>8}  round {round_disp}  {tag}")
 
     if args.show:
         print()
         for r in held:
-            print("  r%-3s %8d-%-8s %-6s %-8s pawn=%-5s %s%s" % (
+            console("  r%-3s %8d-%-8s %-6s %-8s pawn=%-5s %s%s" % (
                 r["round_number"], r["from_ms"], r["to_ms"], r["holder_kind"],
                 (r["carrier_subject"] or "?")[:8], r["carrier_pawn_guid"],
                 "in-hand " if r["in_hand"] else "",
@@ -348,10 +400,10 @@ def main() -> int:
         print(f"\nFAILED: {len(problems)} thing(s) this export could not "
               f"resolve", file=sys.stderr)
         for line in problems:
-            print(f"    {line}", file=sys.stderr)
+            console(f"    {line}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_file_cli(main))

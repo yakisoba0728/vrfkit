@@ -4,8 +4,8 @@ from dataclasses import replace
 import io
 import unittest
 
-from support import TempDirTestCase
-from check_rpc_frames import Trace, check_calls
+from support import CONSOLE_CASES, TempDirTestCase, malformed_manifests, run_cli
+from check_rpc_frames import Trace, check, check_calls, main
 import rpc_signatures as sig
 
 TIMER = sig.TIMER + sig.CNC
@@ -162,6 +162,13 @@ class FrameTraceTests(TempDirTestCase):
             with self.assertRaises(ValueError):
                 read(source=m)
 
+    def test_manifest_rejects_aliased_path_name_index(self):
+        for index, value, data in ((0, 21.0, DATA), (1, True, DATA.replace("\t1\t3\t2\t2", "\t1\t1\t2\t2"))):
+            m = manifest()
+            m["net_field_export_groups"][index]["path_name_index"] = value
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                read(data, m)
+
     def test_function_must_already_exist_at_exact_packet_and_time(self):
         for key, value in [("packet_id", 2), ("packet_id", 13), ("time_ms", 119),
                            ("time_ms", 121), ("time_ms", 332)]:
@@ -215,6 +222,25 @@ class FrameTraceTests(TempDirTestCase):
         trace.fields[arg, 1] = replace(trace.fields[arg, 1], first=11, end=13, time_ms=331)
         with self.assertRaises(ValueError):
             check_calls(trace, [record])
+
+    def test_malformed_manifest_is_rejected_before_reading_trace(self):
+        root = self.tmp()
+        path = root / "manifest.json"
+        for label, text in malformed_manifests(manifest()):
+            with self.subTest(label=label):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    check(root, root / "trace.tsv")
+
+    def test_missing_export_root_escapes_on_a_restricted_console(self):
+        root = self.tmp()
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                code, out, err = run_cli(main, "--export-dir", root / name,
+                                         "--trace", root / "missing.trace",
+                                         prog="check_rpc_frames", encoding=encoding)
+                self.assertEqual((code, out, "Traceback" in err), (1, "", False))
+                self.assertIn(escaped, err)
 
     def test_only_measured_envelope_can_match(self):
         for raw in ("0000", "0201"):

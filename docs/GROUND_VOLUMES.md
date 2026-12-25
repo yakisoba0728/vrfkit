@@ -20,7 +20,9 @@ update), `windows.ndjson` (every selected source window with its raw bits and
 a status) and `receipt.json` (counts including zeros, rejection reasons, the
 replay's resolved declarations and the [member names](#names) they resolve
 to, input hashes before/after, and the hashes of the tool and of
-`wire_bits.py`). The exit status is nonzero if any window is rejected.
+`wire_bits.py`). Rejected windows, including missing payloads, keep their
+status and cause a nonzero exit. A non-null `raw_bits` value of the wrong
+data type stops publication because it cannot be preserved as bytes.
 
 ## What was established
 

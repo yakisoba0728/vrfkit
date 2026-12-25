@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import REPO, TempDirTestCase, retained_parquet_readers
-from test_text_io_encoding import undecided_subprocess_text, unencoded_text_io
+from source_checks import undecided_subprocess_text, unencoded_text_io
 
 EXAMPLE = REPO / "docs" / "examples" / "summarize_fields.py"
 

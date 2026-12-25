@@ -1,9 +1,12 @@
 """Run the resource command on synthetic main and checkpoint populations."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import struct
+from types import SimpleNamespace
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,7 +20,8 @@ from test_extract_aim_targets import load, write
 import test_health_sources as actors
 import test_phase_samples as clocks
 from test_resource_links import death
-from test_resource_respawns import ultimate
+from test_resource_respawns import CRC, INVENTORY, actor as body_actor, respawn, ultimate
+from wire_bits import InputError, WireError
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_ability_resources as tool
 
@@ -41,13 +45,21 @@ def sequence():
     return sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
 
 
-def fixture(root, rows, *, events=None):
+def fixture(root, rows, *, events=None, extra=(), declared=None, registry=None):
     return views.fixture(root, rows, events=events or [views.inv.event(125), death(2092, who=20)],
-                         registry={**people.REGISTRY, **{n: (p, 210) for n, p in SLOTS.values()}},
-                         declared=fields.DECLARED)
+                         extra=extra,
+                         registry={**people.REGISTRY, **{n: (p, 210) for n, p in SLOTS.values()},
+                                   **(registry or {})},
+                         declared={**fields.DECLARED, **(declared or {})})
 
 
-def checkpoints(src, broken=None):
+def smonk_fixture(root, rows, *, events=None):
+    return fixture(root, rows, events=events, extra=(body_actor(300),),
+                   declared={INVENTORY: {24: ("RespawnNumber", CRC)}},
+                   registry={302: ("InventoryComponent", 300)})
+
+
+def checkpoint_tables(rows, broken=None):
     tables = {k: [] for k in ("fields", "net_guids", "actors", "export_groups", "export_fields")}
     gap = field_row(field_name="other", group_path="other")
     for k in (0, 1):
@@ -55,7 +67,7 @@ def checkpoints(src, broken=None):
         ms = 1750 if k == 0 else 21750
         tables["actors"].append(dict(actors.OPEN[210], **point, channel_index=8, packet_id=1, time_ms=ms))
         saved = {}
-        for r in sequence():
+        for r in rows:
             if r["time_ms"] <= ms and r["group_path"] in SLOTS:
                 saved[r["group_path"], r["handle"]] = r
         tables["fields"].append(dict(gap, **point))
@@ -78,17 +90,39 @@ def checkpoints(src, broken=None):
     elif broken:
         name, index, changes = broken
         tables[name][index].update(changes)
-    for name, vals in tables.items():
-        write(src, "checkpoint_"+name, vals, CHECKPOINT_FIELD_SCHEMA if name == "fields" else None)
+    return tables
+
+
+def checkpoints(src, rows):
+    for name, vals in checkpoint_tables(rows).items():
+        write(src, "checkpoint_" + name, vals, CHECKPOINT_FIELD_SCHEMA if name == "fields" else None)
+
+
+@contextmanager
+def changed_checkpoint(src, rows, mutation):
+    """Isolate each corruption while reusing the unaffected Parquet tables."""
+    key = mutation[0] if isinstance(mutation, tuple) else "fields"
+    name = "checkpoint_" + key
+    path = src / (name + ".parquet")
+    original = path.read_bytes()
+    try:
+        write(src, name, checkpoint_tables(rows, mutation)[key], CHECKPOINT_FIELD_SCHEMA if key == "fields" else None)
+        yield
+    finally:
+        path.write_bytes(original)
 
 
 class Extract(TempDirTestCase):
-    def report(self, rows, *, saved=False, broken=None, code=0):
+    def report(self, rows, *, saved=False, code=0):
         root = self.tmp()
-        src, out = fixture(root, rows), root / "results"
+        src = fixture(root, rows)
+        if saved:
+            checkpoints(src, rows)
+        return self.run_report(src, root / "results", saved=saved, code=code)
+
+    def run_report(self, src, out, *, saved, code):
         args = ["--export-dir", src, "--out-dir", out]
         if saved:
-            checkpoints(src, broken)
             args.append("--with-checkpoints")
         ret, stdout, stderr = run_cli(tool.main, *args)
         self.assertEqual((ret, stderr), (code, ""))
@@ -218,6 +252,57 @@ class Extract(TempDirTestCase):
         self.assertEqual(cool["end_amounts"][0]["difference"], 1)
         self.assertEqual(load(output, "snapshots"), [])
 
+    def test_active_signals_overlap_counts_and_row_identity(self):
+        rows = sequence()
+        rows.extend([
+            respawn(22000, 1, 60, actor_net_guid=300, object_net_guid=302, handle=24, channel_index=150),
+            respawn(22000, 1, 61, actor_net_guid=300, object_net_guid=402, handle=24, channel_index=150),
+        ])
+        root = self.tmp()
+        src = smonk_fixture(root, rows, events=[views.inv.event(125), death(2092, who=20),
+                                                ultimate(22000, 300)])
+        output, doc = self.run_report(src, root / "results", saved=False, code=1)
+        counts = doc["counts"]
+        self.assertEqual((counts["resources"], counts["respawns"], counts["ultimates"], counts["rejected"]),
+                         (9, 2, 1, 2))
+        resources, respawns = load(output, "resources"), load(output, "respawns")
+        self.assertEqual([r["physical_row_ordinal"] for r in resources],
+                         [30, 31, 32, 33, 34, 74, 88, 89, 91])
+        self.assertEqual([r["physical_row_ordinal"] for r in respawns], [90, 91])
+        self.assertEqual([r["event_row_ordinal"] for r in load(output, "ultimates")], [2])
+        self.assertEqual((respawns[0]["value"], respawns[0]["difference"]), (1, None))
+        self.assertEqual(resources[-1]["physical_row_ordinal"], respawns[-1]["physical_row_ordinal"])
+        self.assertNotEqual(resources[-1]["status"], "decoded")
+        self.assertNotEqual(respawns[-1]["status"], "decoded")
+
+    def test_handler_precedence_with_active_signals_and_shared_rows(self):
+        life = respawn(22000, 1, 60, actor_net_guid=300, object_net_guid=302, handle=24, channel_index=150)
+
+        for invalid, error, message in (
+            ({"signals"}, InputError, "fields row 90 has invalid time_ms"),
+            ({"resource"}, WireError, "resource_order"),
+            ({"clock"}, WireError, "game_clock_order"),
+            ({"resource", "signals"}, WireError, "resource_order"),
+            ({"resource", "clock"}, WireError, "game_clock_order"),
+            ({"signals", "late_clock"}, WireError, "game_clock_order"),
+        ):
+            with self.subTest(invalid=invalid):
+                rows = sequence()
+                if "resource" in invalid:
+                    next(r for r in rows if r["group_path"] == fields.EQUIP and r["time_ms"] == 1750)["time_ms"] = 500
+                if "signals" in invalid:
+                    rows.append(dict(life, time_ms=None))
+                clock = next(r for r in rows if r["field_name"] == "GamePhaseElapsedTime" and r["time_ms"] == 2000)
+                if "clock" in invalid:
+                    clock["time_ms"] = 1500
+                if "late_clock" in invalid:
+                    rows.append(dict(clock, time_ms=1000, packet_id=70))
+                root = self.tmp()
+                src, dst = smonk_fixture(root, rows), root / "results"
+                with self.assertRaisesRegex(error, f"^{message}$"):
+                    tool.extract(src, dst)
+                self.assertEqual(list(root.iterdir()), [src])
+
     def test_checkpoint_time_scope_identity_and_both_directions(self):
         output, doc = self.report(sequence(), saved=True)
         rows = load(output, "snapshots")
@@ -230,22 +315,27 @@ class Extract(TempDirTestCase):
         self.assertEqual(doc["counts"]["missing"], 0)
 
     def test_missing_duplicate_mutated_and_unregistered_snapshots_fail(self):
-        for mutation, reason, expected in (
-            ("missing", "resource_snapshot_missing", 1), ("missing_all", "resource_snapshot_missing", 9),
-            ("duplicate", "resource_snapshot_duplicate", 2), ("bits", "resource_snapshot_bits", 1),
-            (("net_guids", 0, dict(outer_net_guid=212)), "resource_component", 1),
-            (("actors", 0, dict(channel_index=99)), "resource_actor", 4),
-            (("export_fields", 1, dict(compatible_checksum=7)), "resource_declaration", 1),
-            (("fields", 1, dict(group_path="damaged")), "resource_scope", 1)):
-            with self.subTest(mutation=mutation):
-                out, doc = self.report(sequence(), saved=True, broken=mutation, code=1)
+        rows = sequence()
+        root = self.tmp()
+        src = fixture(root, rows)
+        checkpoints(src, rows)
+        for i, (mutation, reason, expected) in enumerate((
+                ("missing", "resource_snapshot_missing", 1), ("missing_all", "resource_snapshot_missing", 9),
+                ("duplicate", "resource_snapshot_duplicate", 2), ("bits", "resource_snapshot_bits", 1),
+                (("net_guids", 0, dict(outer_net_guid=212)), "resource_component", 1),
+                (("actors", 0, dict(channel_index=99)), "resource_actor", 4),
+                (("export_fields", 1, dict(compatible_checksum=7)), "resource_declaration", 1),
+                (("fields", 1, dict(group_path="damaged")), "resource_scope", 1))):
+            with self.subTest(mutation=mutation), changed_checkpoint(src, rows, mutation):
+                out, doc = self.run_report(src, root / f"results-{i}", saved=True, code=1)
                 self.assertEqual(doc["rejection_reasons"][reason], expected)
                 if reason == "resource_snapshot_missing":
                     self.assertEqual(len(load(out, "missing")), expected)
 
     def test_invalid_main_witness_and_owner_never_disappear(self):
+        base = sequence()
         for changes in (dict(value_i64=3), dict(group_path="wrong"), dict(object_net_guid=408)):
-            rows = sequence()
+            rows = [dict(r) for r in base]
             q = next(r for r in rows if r["group_path"] == fields.EQUIP)
             q.update(changes)
             out, doc = self.report(rows, code=1)
@@ -253,7 +343,7 @@ class Extract(TempDirTestCase):
             self.assertEqual(load(out, "resources")[0]["raw_bits_hex"], q["raw_bits"].hex())
             self.assertEqual(load(out, "spending"), [])
         for key, name in (("Owner", "owners"), ("AggregateKills", "scores")):
-            rows = sequence()
+            rows = [dict(r) for r in base]
             next(r for r in rows if r["field_name"] == key and r["actor_net_guid"] in (210, 30)
                  and (key != "Owner" or r["actor_net_guid"] == 210))["field_name"] = "wrong"
             out, doc = self.report(rows, code=1)
@@ -277,9 +367,10 @@ class Extract(TempDirTestCase):
             self.assertFalse(tool._gain(rows))
 
     def test_unused_death_name_or_bad_payload_still_reaches_validation(self):
+        rows = sequence()
         for damaged in (dict(group="other"), dict(payload_tag=1)):
             root = self.tmp()
-            src = fixture(root, sequence(), events=[views.inv.event(125), death(2092, who=20, **damaged)])
+            src = fixture(root, rows, events=[views.inv.event(125), death(2092, who=20, **damaged)])
             doc = tool.extract(src, root / "out")
             self.assertEqual(doc["counts"]["deaths"], 1)
             self.assertEqual(doc["counts"]["signature_with_death"], 0)
@@ -293,7 +384,8 @@ class Extract(TempDirTestCase):
         src = self.tmp()
         fields = pa.Table.from_pylist([r for _, r in s.lives], schema=FIELD_SCHEMA)
         pq.write_table(fields, src / "fields.parquet")
-        limits = report._forms(s.context, s.history, src, [ultimate(712)])
+        signals = tool.Signals(s.context.stream.roster)
+        limits = report._forms(s.context, s.history, signals, src, [ultimate(712)])
         self.assertEqual(len(limits.forms), 1)
         expected = dict(respawns=2, ultimates=1, post_death=1, smoke_limits=2, forms_with_limit=1,
                         forms_with_death=1, restorations=1, restorations_with_life=1, restorations_with_ultimate=1,
@@ -304,17 +396,87 @@ class Extract(TempDirTestCase):
         self.assertEqual(row["restore_signals"]["respawn_rows"], [1])
         self.assertEqual([json.loads(r)["value"] for r in files["smoke_limits"].getvalue().splitlines()], [1, 2])
 
+    def test_dictionary_masks_preserve_kleene_nulls_for_plain_and_dictionary_columns(self):
+        stream = tool.resource_stream
+        group = sorted(stream.COMPONENTS)[0]
+        rows = [
+            (group, None, None, None, None),
+            (None, None, 22, None, None),
+            (None, None, 99, 210, None),
+            (stream.SCORES, "other", 99, None, stream.COUNTERS[stream.KILLS][0]),
+            ("other", stream.KILLS, 99, None, None),
+            ("other", "Owner", 99, 210, None),
+            ("other", "Owner", 99, None, None),
+            ("other", None, 99, None, stream.REFERENCES["Owner"][0]),
+        ]
+        paths = [group, stream.SCORES, "other", None]
+        names = ["Owner", stream.KILLS, "other", None]
+
+        def encoded(values, dictionary):
+            indices = [None if value is None and i % 2 == 0 else dictionary.index(value)
+                       for i, value in enumerate(values)]
+            return pa.DictionaryArray.from_arrays(pa.array(indices, type=pa.int32()),
+                                                  pa.array(dictionary, type=pa.string()))
+
+        for dictionary in (False, True):
+            batch = pa.record_batch([
+                encoded([r[0] for r in rows], paths) if dictionary else pa.array([r[0] for r in rows], type=pa.string()),
+                encoded([r[1] for r in rows], names) if dictionary else pa.array([r[1] for r in rows], type=pa.string()),
+                pa.array([r[2] for r in rows], type=pa.uint32()),
+                pa.array([r[3] for r in rows], type=pa.uint32()),
+                pa.array([r[4] for r in rows], type=pa.uint32()),
+            ], names=["group_path", "field_name", "object_net_guid", "actor_net_guid", "handle"])
+            self.assertEqual(stream._mask({22}, {210})(batch).to_pylist(),
+                             [True, True, None, True, True, True, False, None])
+            self.assertEqual(stream._mask({22})(batch).to_pylist(),
+                             [True, True, False, False, False, False, False, False])
+
+    def test_dictionary_checkpoint_ids_compare_values_per_chunk_and_reject_null_values(self):
+        stream = tool.resource_stream
+
+        def scope(*chunks):
+            table = pa.table({"checkpoint_index": [0] * len(chunks),
+                              "checkpoint_id": pa.chunked_array(chunks)})
+            with mock.patch.object(stream, "read_parquet", return_value=table):
+                return stream._scopes(self.tmp())
+
+        first, other, missing, null_word = (
+            pa.DictionaryArray.from_arrays(pa.array([i], pa.int32()), pa.array(words, pa.string()))
+            for i, words in ((0, ["a"]), (0, ["b"]), (None, ["a"]), (0, [None])))
+        self.assertEqual(scope(first, first), {0})
+        for chunk in (other, missing, null_word):
+            with self.subTest(chunk=chunk), self.assertRaisesRegex(
+                    stream.WireError, "resource_checkpoint_identity"):
+                scope(first, chunk)
+
+    def test_resource_stream_closes_input_when_consumer_fails_with_exception_retained(self):
+        stream = tool.resource_stream
+        export = self.tmp()
+        row = field_row(group_path=stream.SCORES, field_name=stream.KILLS,
+                        handle=stream.COUNTERS[stream.KILLS][0], time_ms=100, packet_id=1)
+        pq.write_table(pa.Table.from_pylist([row], schema=FIELD_SCHEMA), export / "fields.parquet")
+
+        def fail(*args):
+            raise RuntimeError("consumer failed")
+
+        roster = SimpleNamespace(build="", declared={}, registry={}, actors=None)
+        context = SimpleNamespace(score=fail, owner=fail)
+        with self.assert_parquet_error(RuntimeError):
+            next(stream.main(export, roster, context, fail))
+
     def test_population_mismatch_and_input_failures_do_not_publish(self):
-        for key in ("actors", "fields", "net_guids", "export_groups", "export_fields"):
-            root = self.tmp()
-            src, out = fixture(root, sequence()), root / "results"
-            checkpoints(src, (key, 0, dict(checkpoint_id="wrong")))
-            ret, _, err = run_cli(tool.main, "--export-dir", src, "--out-dir", out, "--with-checkpoints")
-            self.assertEqual(ret, 1)
-            self.assertNotIn(str(root), err)
-            self.assertFalse(out.exists())
+        rows = sequence()
         root = self.tmp()
-        src, out = fixture(root, sequence()), root / "results"
+        src, out = fixture(root, rows), root / "results"
+        checkpoints(src, rows)
+        for key in ("actors", "fields", "net_guids", "export_groups", "export_fields"):
+            with self.subTest(table=key), changed_checkpoint(src, rows, (key, 0, dict(checkpoint_id="wrong"))):
+                ret, _, err = run_cli(tool.main, "--export-dir", src, "--out-dir", out, "--with-checkpoints")
+                self.assertEqual(ret, 1)
+                self.assertNotIn(str(root), err)
+                self.assertFalse(out.exists())
+        root = self.tmp()
+        src, out = fixture(root, rows), root / "results"
         with self.assertRaises(ValueError):
             tool.extract(src, src / "derived")
         (src / "events.parquet").unlink()

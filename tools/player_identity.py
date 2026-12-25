@@ -15,14 +15,15 @@ export. Not time-scoped: 347 effect rows on 24 pawns share the naming write's
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow.compute as pc
 
-from wire_bits import iter_selected, text
+from atomic_io import load_manifest
+from export_scan import is_u32
+from wire_bits import PendingTuples, iter_selected, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -72,14 +73,66 @@ class PlayerBodies:
     counts: dict
 
 
+def _mask(batch):
+    return text_mask(batch, "field_name", pc.equal, "SpawnedCharacter")
+
+
+def _spawned_pending(limit_bytes):
+    """The standalone SpawnedCharacter selection, for a wider shared scan."""
+    return PendingTuples(_mask, _COLUMNS, limit_bytes=limit_bytes)
+
+
 def spawned_character_rows(fields_path: Path) -> list[dict]:
     """Every `SpawnedCharacter` row of a main `fields.parquet`, any group."""
     # Streamed in batches: a filtered table read decodes whole row groups of
     # every column (146 MB for the 10 rows a 61 MB replay has).
     return [row for _, row in iter_selected(
-        fields_path, _COLUMNS,
-        lambda batch: pc.equal(text(batch, "field_name"), "SpawnedCharacter"),
-        probe_columns=["field_name"])]
+        fields_path, _COLUMNS, _mask, probe_columns=["field_name"])]
+
+
+def manifest_players(manifest: dict) -> list[dict]:
+    """Older exports can omit the roster. A present roster must be a list of objects."""
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must contain a JSON object")
+    players = manifest.get("players", [])
+    if not isinstance(players, list) or any(not isinstance(p, dict) for p in players):
+        raise ValueError("manifest players must be a list of objects")
+    return players
+
+
+def _state_subject(player):
+    state = player.get("actor_net_guid")
+    if state is not None and not is_u32(state):
+        raise ValueError("manifest player actor_net_guid must be a u32")
+    subject = player.get("subject")
+    if subject is not None and not isinstance(subject, str):
+        raise ValueError("manifest player subject must be a string or null")
+    return state, subject
+
+
+def manifest_subjects(manifest: dict) -> dict[int, str | None]:
+    """Index direct PlayerState joins. A null NetGUID cannot identify a player."""
+    subjects = {}
+    for player in manifest_players(manifest):
+        state, subject = _state_subject(player)
+        if not state:
+            continue
+        if state in subjects and subjects[state] != subject:
+            raise ValueError("conflicting manifest subjects for one PlayerState")
+        subjects[state] = subject
+    return subjects
+
+
+def _player_identity(player):
+    """Allow absent legacy identifiers, but never coerce them into another player's keys."""
+    state, subject = _state_subject(player)
+    character = player.get("character_net_guid")
+    if character is not None and not is_u32(character):
+        raise ValueError("manifest player character_net_guid must be a u32")
+    bodies = player.get("character_net_guids")
+    if "character_net_guids" in player and (not isinstance(bodies, list) or not all(map(is_u32, bodies))):
+        raise ValueError("manifest player character_net_guids must be a list of u32 values")
+    return state, character or None, subject, bodies
 
 
 def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
@@ -98,10 +151,12 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
         if value is None:
             counts["untyped_spawned_character_rows"] += 1
             continue
-        if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+        if not is_u32(value):
             raise ValueError(f"SpawnedCharacter is not a u32 NetGUID: {value!r}")
-        history[int(row["actor_net_guid"])].append(
-            (int(row["packet_id"]), ordinal, int(row["time_ms"]), value))
+        for key in ("actor_net_guid", "packet_id", "time_ms"):
+            if not is_u32(row[key]):
+                raise ValueError(f"SpawnedCharacter {key} must be a u32")
+        history[row["actor_net_guid"]].append((row["packet_id"], ordinal, row["time_ms"], value))
     # Packet order, not time: a non-finite frame exports time_ms 0.
     history = {state: tuple((t, p, v) for p, _, t, v in sorted(writes))
                for state, writes in history.items()}
@@ -112,19 +167,18 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
     states = defaultdict(set)
     subjects = defaultdict(set)
     finals = set()
-    for player in manifest.get("players", []):
-        state = player.get("actor_net_guid")
-        character = player.get("character_net_guid")
+    for player in manifest_players(manifest):
+        state, character, subject, listed = _player_identity(player)
         if state is not None:
-            subject_of[int(state)] = player.get("subject")
-            final_of[int(state)] = int(character) if character else None
-            bodies_of[int(state)] = player.get("character_net_guids")
+            subject_of[state] = subject
+            final_of[state] = character
+            bodies_of[state] = listed
         if character:
-            finals.add(int(character))
-            if player.get("subject") is not None:
-                subjects[int(character)].add(player.get("subject"))
+            finals.add(character)
+            if subject is not None:
+                subjects[character].add(subject)
             if state is not None:
-                states[int(character)].add(int(state))
+                states[character].add(state)
 
     for state, writes in history.items():
         named = [value for _, _, value in writes if value]
@@ -168,5 +222,5 @@ def player_bodies(manifest: dict, rows: list[dict]) -> PlayerBodies:
 def load_player_bodies(export_dir: Path, manifest: dict | None = None) -> PlayerBodies:
     """`player_bodies` for one export directory."""
     if manifest is None:
-        manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest = load_manifest(export_dir)
     return player_bodies(manifest, spawned_character_rows(export_dir / "fields.parquet"))

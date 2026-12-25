@@ -7,8 +7,9 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, replace_column_value, run_cli
 from check_checksum_types import chain_checksum, compatible_checksum, implied_parent
+import check_rpc_frames
 import extract_recovered_rpcs as extractor
 import recovered_rpcs as rpc
 import rpc_signatures as sig
@@ -315,6 +316,23 @@ class CallTests(unittest.TestCase):
             with self.assertRaisesRegex(WireError, "declaration_mismatch"):
                 announce(envelope)
 
+    def test_layout_function_maps_are_fresh_and_isolated(self):
+        for leaf, build in (("AttachedDamageSection", BUILD),
+                            ("MapTargetingState", EARLY), ("MapTargetingState", BUILD),
+                            ("ContractTimer", BUILD), ("DefenderAnnouncer", BUILD),
+                            ("MyButton_C_UAID_" + "A" * 18 + "_" + "1" * 10, BUILD),
+                            ("RespawningWallPlate2_2", BUILD),
+                            ("AirBendingState", BUILD)):
+            with self.subTest(leaf=leaf, build=build):
+                first = sig.layout(leaf, build)[2]
+                expected = first.copy()
+                self.assertTrue(expected)
+                try:
+                    first.clear()
+                    self.assertEqual(sig.layout(leaf, build)[2], expected)
+                finally:
+                    first.update(expected)
+
 
 STATE = SHOOTER + "EquippableStateMachineComponent"
 RESET = {STATE: {2: ("CurrentState", 4056670932)},
@@ -362,6 +380,38 @@ def calls(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(extractor.extract, fixture(self.tmp(), []))
+
+    def test_dictionary_routes_keep_physical_ordinals_and_state_joins(self):
+        root = self.tmp()
+        rows = [unresolved("UnsupportedGroup", command(0, 1)),
+                unresolved("ZoomStateMachine", command(0, 1)), current(),
+                unresolved("AttachedDamageSection", command(0, 2), 42)]
+        src = fixture(root, rows)
+        extractor.extract(src, root / "plain")
+        for table, columns in (("fields", ["field_name", "group_path"]),
+                               ("checkpoint_export_groups", ["group_path"])):
+            path = src / f"{table}.parquet"
+            pq.write_table(dictionary_columns(read_parquet(path), *columns), path, row_group_size=2)
+        extractor.extract(src, root / "dict")
+        self.assertEqual([r["physical_row_ordinal"] for r in calls(root / "dict")], [1, 3])
+        self.assertEqual(calls(root / "dict"), calls(root / "plain"))
+        self.assertEqual(list(calls(root / "dict")[0]["identity"]), [
+            "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+            "group_path", "field_name", "handle", "compatible_checksum", "bit_count"])
+        self.assertEqual((root / "dict" / "calls.ndjson").read_bytes(),
+                         (root / "plain" / "calls.ndjson").read_bytes())
+
+    def test_null_group_path_fails_before_a_receipt_is_published(self):
+        root = self.tmp()
+        src = fixture(root, [])
+        table = pa.table({"group_path": [ARMOR, None], "declared_slots": [3, 1]})
+        pq.write_table(table, src / "checkpoint_export_groups.parquet")
+        with self.assertRaisesRegex(ValueError, "checkpoint.*group_path"):
+            extractor.extract(src, root / "out")
+        self.assertFalse((root / "out").exists())
+
     def test_preserves_repeated_calls_and_attaches_the_later_observation_separately(self):
         root = self.tmp()
         reset = unresolved("ZoomStateMachine", command(0, 1))
@@ -378,6 +428,7 @@ class ExtractionTests(TempDirTestCase):
         self.assertEqual(records[0]["state_observation"], {
             "state_net_guid": 904, "state_path": "ZoomStateExample", "packet_id": 410, "physical_row_ordinal": 3})
         self.assertEqual(records[0]["call"]["parameters"], [])
+        self.assertIsNone(records[1]["state_observation"])
         self.assertEqual(records[1]["raw_bits_hex"], clear["raw_bits"].hex())
         with self.assertRaisesRegex(ValueError, "already exists"):
             extractor.extract(src, out)
@@ -396,6 +447,26 @@ class ExtractionTests(TempDirTestCase):
             self.assertIsNone(record["call"])
             self.assertIsNone(record["state_observation"])
 
+    def test_reset_after_same_tick_state_is_state_identity(self):
+        root = self.tmp()
+        rows = [current(), unresolved("ZoomStateMachine", command(0, 1))]
+        extractor.extract(fixture(root, rows), root / "out")
+        (record,) = calls(root / "out")
+        self.assertEqual((record["status"], record["state_observation"]),
+                         ("state_identity", None))
+
+    def test_non_consecutive_time_groups_do_not_share_states(self):
+        root = self.tmp()
+        rows = [unresolved("ZoomStateMachine", command(0, 1)),
+                current(),
+                unresolved("AttachedDamageSection", command(0, 2), 42, time_ms=941),
+                unresolved("ZoomStateMachine", command(0, 1))]
+        extractor.extract(fixture(root, rows), root / "out")
+        records = calls(root / "out")
+        self.assertEqual([r["physical_row_ordinal"] for r in records], [0, 2, 3])
+        self.assertIsNotNone(records[0]["state_observation"])
+        self.assertEqual(records[2]["status"], "missing_or_ambiguous_state")
+
     def test_rejected_window_keeps_raw_and_other_call_still_decodes(self):
         for changes, options, reason in [
                 ({"handle": 0}, {}, "route_identity"), ({"compatible_checksum": 1}, {}, "route_identity"),
@@ -413,6 +484,18 @@ class ExtractionTests(TempDirTestCase):
             self.assertIsNone(a["call"])
             self.assertEqual(a["raw_bits_hex"], invalid["raw_bits"].hex() if invalid["raw_bits"] else None)
 
+    def test_string_raw_bits_selected_fails_and_unselected_succeeds(self):
+        root = self.tmp()
+        src = fixture(root, [unresolved("UnsupportedGroup", command(0, 1)),
+                             current(field_name="NotCurrentState")])
+        replace_column_value(src / "fields.parquet", "raw_bits", "x")
+        receipt = extractor.extract(src, root / "ok")
+        self.assertEqual((receipt["counts"]["windows"], receipt["counts"]["rejected"]), (0, 0))
+        # Keep another time group queued so exhaustion cannot mask a reader leak.
+        src = fixture(self.tmp(), [unresolved("AttachedDamageSection", command(0, 2), 42),
+                                   unresolved("ZoomStateMachine", command(0, 1), time_ms=941)])
+        self.assert_rejects_nonbinary_window(extractor.extract, src)
+
     def test_no_guess_on_duplicate_main_declarations_or_bad_outer(self):
         root = self.tmp()
         rows = [unresolved("ZoomStateMachine", command(0, 1)), current(),
@@ -428,6 +511,22 @@ class ExtractionTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "repeated member"):
             extractor.extract(src, root / "conflict")
         self.assertFalse((root / "conflict").exists())
+
+    def test_rejected_call_closes_export_reader(self):
+        root = self.tmp()
+        rows = [unresolved("AttachedDamageSection", command(0, 2), 42, actor_net_guid=24, time_ms=t)
+                for t in (940, 941)]
+        export = fixture(root, rows)
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"] = []
+        manifest["quality"] = {"export_groups": 0, "net": {"packets": 0}, "unknown_chunks": 0,
+                               "replay_data_trailing_bytes": 0, "frame_non_finite_times": 0}
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        trace = root / "trace.tsv"
+        trace.write_text("vrfkit-field-exports\t1\nS\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n", encoding="ascii")
+        with self.assert_parquet_error(ValueError, "rejected call"):
+            check_rpc_frames.check(export, trace)
 
     def test_unknown_health_owner_cannot_borrow_the_armor_life_layout(self):
         leaf = "HealthDamageSection"

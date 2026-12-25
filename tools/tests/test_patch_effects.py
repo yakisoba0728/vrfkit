@@ -1,4 +1,5 @@
 """Independent polygons, movement rows and source windows for patch joins."""
+import hashlib
 import json
 import math
 import unittest
@@ -13,7 +14,7 @@ import patch_effects as patches
 import test_extract_ground_volumes as cells
 import test_gameplay_effects as effects
 from wire_bits import WireError
-from wire_fixtures import field_row, packed
+from wire_fixtures import field_row, malformed_windows, packed
 
 CLASS = "/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C"
 PARENT = 100
@@ -144,6 +145,9 @@ class SourcesTests(TempDirTestCase):
                         bit_count=1, raw_bits=bytes([1]))
         guids = {COMPONENT: ("PatchVolume", PARENT)}
         self.assertIs(patches.prefix_value(row, patches.COMPONENT_ACTIVE, guids), True)
+        for bad in malformed_windows(row):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^component_active_width$"):
+                patches.prefix_value(bad, patches.COMPONENT_ACTIVE, guids)
         for bad in (dict(row, raw_bits=bytes([3])), dict(row, bit_count=2), dict(row, field_name="bIsActive"),
                     dict(row, actor_net_guid=PARENT + 2)):
             with self.assertRaises(WireError):
@@ -154,6 +158,9 @@ class SourcesTests(TempDirTestCase):
                      compatible_checksum=2642881703, bit_count=32, raw_bits=(8).to_bytes(4, "little"))
         guids = {COMPONENT: ("GroundVolume", PARENT)}
         self.assertEqual(patches.prefix_value(final, patches.FINAL_COUNT, guids), 8)
+        for bad in malformed_windows(final):
+            with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^final_count_width$"):
+                patches.prefix_value(bad, patches.FINAL_COUNT, guids)
         for bad in (dict(final, compatible_checksum=1), dict(final, raw_bits=b"\xff" * 4),
                     dict(final, bit_count=31)):
             with self.assertRaises(WireError):
@@ -229,11 +236,29 @@ def synthetic_export(root, *, break_key=False, break_damage=False, break_owner=F
 
 
 class ReportTests(TempDirTestCase):
+    def test_movement_integers_require_exact_uint32(self):
+        for change in ({"packet_id": 9.5}, {"packet_id": -1},
+                       {"time_ms": 99.0}, {"character_net_guid": 20.0}):
+            root = self.tmp()
+            src = synthetic_export(root)
+            rows = read_parquet(src / "movement.parquet").to_pylist()
+            pq.write_table(pa.Table.from_pylist([{**row, **change} for row in rows]),
+                           src / "movement.parquet")
+            with self.subTest(change=change), self.assert_parquet_error(ValueError):
+                report.extract(src, root / "report")
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(report.extract, synthetic_export(self.tmp()))
+
     def test_observed_references_survive_missing_geometry_and_do_not_use_later_owner(self):
         root = self.tmp()
         src = synthetic_export(root)
         out = root / "report"
         receipt = report.extract(src, out)
+        for child in ("effects", "ground"):
+            raw = (out / child / "receipt.json").read_bytes()
+            self.assertEqual(receipt["artifacts_sha256"][f"{child}/receipt.json"],
+                             hashlib.sha256(raw).hexdigest())
         self.assertEqual(receipt["counts"]["rejected"], 0)
         self.assertEqual(receipt["counts"]["inside_xy"], 2)
         self.assertEqual(receipt["counts"]["source_equals_instigator"], 1)

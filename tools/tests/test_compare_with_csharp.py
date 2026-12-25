@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import DEEP_JSON, TempDirTestCase, denied_stat, retained_parquet_readers, run_cli
 import compare_with_csharp as guard
 
 
@@ -20,7 +20,7 @@ PAIR_A = ("/Script/ShooterGame.Thing", "Health")
 PAIR_B = ("/Script/ShooterGame.Thing", "Armor")
 
 
-class TotalCountTests(unittest.TestCase):
+class TotalCountTests(TempDirTestCase):
     def bunch_row(self, csharp_stats, vrfkit_count):
         report = guard.compare_totals({"stats": csharp_stats},
                                       {"stats": {"bunch_count": vrfkit_count}})
@@ -39,6 +39,17 @@ class TotalCountTests(unittest.TestCase):
     def test_zero_bunch_count_is_not_treated_as_missing(self):
         row = self.bunch_row({"packets_with_bunches": 0, "bunch_count": 0}, 0)
         self.assertRegex(row, r"Bunches\s+0\s+0\s+\u2713")
+
+    def test_distinguish_missing_export_groups_from_measured_empty_lists(self):
+        empty = {"net_field_export_groups": []}
+        for cs, vk, row, both in (({}, empty, r"\?\s+0\s+\?", "?"),
+                                  (empty, {}, r"0\s+\?\s+\?", "?"),
+                                  ({}, {}, r"\?\s+\?\s+\?", "?"),
+                                  (empty, empty, r"0\s+0\s+\u2713", "0")):
+            with self.subTest(cs=cs, vk=vk):
+                self.assertRegex(guard.compare_totals(cs, vk), r"Export groups\s+" + row)
+                paths = guard.compare_group_paths(cs, vk, self.tmp() / "absent")
+                self.assertIn("Both: " + both, paths)
 
 
 class CoverageProblemTests(unittest.TestCase):
@@ -86,6 +97,43 @@ class CoverageTextTests(TempDirTestCase):
         self.assertIn("vrfkit rows without a group/name: 2 (excluded)", report)
         self.assertIn("C# payload fields without a group/name: 1 (excluded)", report)
 
+    def test_chunked_sliced_dictionary_columns_keep_exact_row_pairs(self):
+        root = self.tmp()
+        events = root / "events.ndjson"
+        events.write_text("".join(json.dumps(row) + "\n" for row in [
+            {"type": "export_group_received", "export_group_path": PAIR_A[0],
+             "payload": {"G.P": 1}},
+            {"type": "export_group_received", "export_group_path": "H",
+             "payload": {"F": 1}},
+        ]), encoding="utf-8")
+        cnc = "/Script/ShooterGame.Thing_ClassNetCache"
+        group_path = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, 2, 0], pa.int8()), pa.array(["G", "H", "I"])
+            ).slice(1, 3),
+            pa.DictionaryArray.from_arrays(
+                pa.array([1, 0, 2, 1], pa.int8()), pa.array(["X", "G", cnc])
+            ).slice(0, 4),
+        ])
+        field_name = pa.chunked_array([
+            pa.DictionaryArray.from_arrays(
+                pa.array([1, 0, 2, 1], pa.int8()), pa.array(["F", "G.P", "Q.R"])
+            ).slice(1, 3),
+            pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, 2, 3], pa.int8()),
+                pa.array([guard.UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
+                          "F", "Rpc.Param", "Rpc._h0"]),
+            ),
+        ])
+        parquet = root / "fields.parquet"
+        pq.write_table(pa.table({"group_path": group_path, "field_name": field_name}),
+                       parquet)
+        report, problems = guard.compare_group_field_coverage(events, parquet)
+        self.assertEqual(problems, [])
+        self.assertIn("Distinct (group, field) pairs from vrfkit: 6", report)
+        self.assertIn("vrfkit rows without a group/name: 0 (excluded)", report)
+        self.assertEqual(guard.vrfkit_rpc_names(parquet), {"Rpc": 1})
+
     def test_full_coverage_is_only_claimed_when_something_was_compared(self):
         lines = guard.coverage_lines({PAIR_A}, {PAIR_A, PAIR_B})
         self.assertIn("covers everything", " ".join(lines))
@@ -101,18 +149,32 @@ class CoverageTextTests(TempDirTestCase):
         self.assertIn("Armor", joined)
 
 
+def write_matching_pair(events, parquet):
+    events.write_text(json.dumps({
+        "type": "export_group_received", "export_group_path": PAIR_A[0],
+        "payload": {PAIR_A[1]: 100},
+    }) + "\n", encoding="utf-8")
+    pq.write_table(pa.table({
+        "group_path": [PAIR_A[0]], "field_name": [PAIR_A[1]],
+    }), parquet)
+
+
 class InputLifetimeTests(TempDirTestCase):
     def inputs(self):
         root = self.tmp()
         events, parquet = root / "events.ndjson", root / "fields.parquet"
-        events.write_text(json.dumps({
-            "type": "export_group_received", "export_group_path": PAIR_A[0],
-            "payload": {PAIR_A[1]: 100},
-        }) + "\n", encoding="utf-8")
-        pq.write_table(pa.table({
-            "group_path": [PAIR_A[0]], "field_name": [PAIR_A[1]],
-        }), parquet)
+        write_matching_pair(events, parquet)
         return events, parquet
+
+    def test_empty_tables_must_still_declare_the_comparison_columns(self):
+        events, parquet = self.inputs()
+        pq.write_table(pa.table({"other": pa.array([], pa.string())}), parquet)
+        with self.assertRaises(KeyError):
+            guard.compare_group_paths({}, {}, parquet)
+        with self.assertRaises(KeyError):
+            guard.compare_group_field_coverage(events, parquet)
+        with self.assertRaises(KeyError):
+            guard.vrfkit_rpc_names(parquet)
 
     def test_field_inputs_are_closed_before_comparisons_return(self):
         events, parquet = self.inputs()
@@ -164,8 +226,7 @@ class InputLifetimeTests(TempDirTestCase):
 class CliTests(TempDirTestCase):
     """`--out` places the report; the default stays beside the vrfkit export."""
 
-    STUBS = {"compare_totals": "totals", "compare_group_paths": "groups",
-             "compare_group_field_coverage": ("coverage", []), "compare_rpc_names": "rpcs",
+    STUBS = {"compare_group_field_coverage": ("coverage", []), "compare_rpc_names": "rpcs",
              "compare_movement": "movement", "compare_raw_blobs": "raw"}
 
     def exports(self):
@@ -176,10 +237,42 @@ class CliTests(TempDirTestCase):
             (directory / "manifest.json").write_text("{}", encoding="utf-8")
         return root, cs, vk
 
-    def run_main(self, *argv):
+    def movement_exports(self):
+        root, cs, vk = self.exports()
+        write_matching_pair(cs / "events.ndjson", vk / "fields.parquet")
+        (cs / "movement.ndjson").touch()
+        pq.write_table(pa.table({"time_ms": pa.array([], pa.uint32())}), vk / "movement.parquet")
+        return root, cs, vk
+
+    def test_denied_inputs_fail_instead_of_reporting_not_found(self):
+        root, cs, vk = self.movement_exports()
+        report = root / "report.txt"
+        report.write_bytes(b"prior")
+        for target in (cs / "movement.ndjson", vk / "movement.parquet", vk / "fields.parquet"):
+            with self.subTest(name=target.name), denied_stat(target):
+                code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", report)
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("FAILED:", stderr)
+                self.assertNotIn("not found", stderr)
+                self.assertEqual(report.read_bytes(), b"prior")
+
+    def test_missing_movement_inputs_still_report_not_found(self):
+        for side, name, message in (
+            ("C#", "movement.ndjson", "C# movement.ndjson not found."),
+            ("vrfkit", "movement.parquet", "vrfkit movement.parquet not found."),
+        ):
+            with self.subTest(side=side):
+                root, cs, vk = self.movement_exports()
+                target = (cs if side == "C#" else vk) / name
+                target.unlink()
+                code, stdout, stderr = run_cli(guard.main, cs, vk, "--out", root / "report.txt")
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(message, stdout)
+
+    def run_main(self, *argv, encoding=None):
         with patch.multiple(guard, **{name: unittest.mock.Mock(return_value=value)
                                       for name, value in self.STUBS.items()}):
-            return run_cli(guard.main, *argv)
+            return run_cli(guard.main, *argv, encoding=encoding)
 
     def test_without_out_the_report_stays_in_the_vrfkit_export(self):
         _, cs, vk = self.exports()
@@ -196,6 +289,14 @@ class CliTests(TempDirTestCase):
         self.assertEqual(code, 0)
         self.assertIn("coverage", report.read_text(encoding="utf-8"))
         self.assertFalse((vk / "comparison_report.txt").exists())
+
+    def test_unencodable_out_path_is_escaped_after_publication(self):
+        root, cs, vk = self.exports()
+        report = root / "\uacb0\uacfc.txt"
+        code, stdout, stderr = self.run_main(cs, vk, "--out", report, encoding="cp1252")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("coverage", report.read_text(encoding="utf-8"))
+        self.assertIn(r"\uacb0\uacfc.txt", stdout)
 
     def test_out_cannot_replace_an_input(self):
         _, cs, vk = self.exports()
@@ -219,6 +320,40 @@ class CliTests(TempDirTestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as bad:
             guard.parse_args(["only-one-dir"])
         self.assertEqual(bad.exception.code, 2)
+
+    def test_bad_manifest_fails_before_replacing_report(self):
+        invalid = [None, b"\xff", b"{", b"\xef\xbb\xbf{}", b'{"a":1,"a":2}', b'{"x":NaN}',
+                   b'{"x":1e309}', DEEP_JSON.encode(), b"[]",
+                   b'{"stats":null}', b'{"counts":[]}', b'{"stats":{"packet_count":true}}',
+                   b'{"stats":{"bunch_count":0.0}}', b'{"stats":{"packet_count":18446744073709551616}}']
+        for groups in (None, {}, 0, [1], [{}], [{"path": None}], [{"path": 3}], [{"path": ""}]):
+            invalid.append(json.dumps({"net_field_export_groups": groups}).encode())
+        root, cs, vk = self.exports()
+        report = root / "prior.txt"
+        report.write_bytes(b"prior")
+        for path in (cs / "manifest.json", vk / "manifest.json"):
+            for data in invalid:
+                with self.subTest(side=path.parent.name, data=data and data[:50]):
+                    if data is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data)
+                    code, out, err = self.run_main(cs, vk, "--out", report)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("FAILED:", err)
+                    self.assertEqual(report.read_bytes(), b"prior")
+            path.write_bytes(b"{}")
+
+    def test_matching_reference_records_must_be_strict_json_objects(self):
+        root, cs, vk = self.exports()
+        events = cs / "events.ndjson"
+        for line in (b'{"type":"other","x":"\xff"}', '{"type":"rpc_received"}'.encode("utf-16"),
+                     b'["rpc_received"]', b'{"type":"rpc_received","x":1,"x":2}',
+                     b'{"type":"rpc_received","x":NaN}', b'{"type":"rpc_received","x":1e309}'):
+            with self.subTest(line=line):
+                events.write_bytes(line)
+                with self.assertRaises(ValueError):
+                    list(guard.iter_ndjson(events, "rpc_received"))
 
 
 class RpcNameTests(TempDirTestCase):

@@ -73,7 +73,8 @@ class Decoder:
                 raise WireError("phase_parameter")
         _typed(row, "value_i64")
         value = row["value_i64"]
-        if value not in NEXT or row["bit_count"] != 8 or row["raw_bits"] != bytes([value]):
+        if (value not in NEXT or type(row["bit_count"]) is not int
+                or row["bit_count"] != 8 or row["raw_bits"] != bytes([value])):
             raise WireError("phase_value")
         return value
 

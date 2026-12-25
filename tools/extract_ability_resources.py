@@ -6,22 +6,16 @@ nonzero. The measured mixed round boundary retains both comparison results.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
-import json
-from pathlib import Path
 import sys
 
-import pyarrow as pa
-
-from ability_bindings import Rounds
+from ability_bindings import Rounds, event_rows
 from ability_resources import AMOUNT
 from ability_stream import Stream
 from ability_views import Casts
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
+                       strict_json_loads, write_line)
 import combat_stream
-from effect_links import write_line
 import extract_ability_outcomes as outcomes
 from extract_kill_ledger import DEATH_NAME, MAX_REPLICATION_LAG_MS
 from inventory_slots import BUILDS
@@ -35,7 +29,7 @@ from resource_links import Context
 from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
-from wire_bits import WireError, read_parquet
+from wire_bits import PendingRows, WireError
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
@@ -142,9 +136,8 @@ class Report:
                     self.counts[p+"phase_cast"] += bool(item[p+"reported_phase"])
                     self.counts[p+"buy_end_cast"] += bool(item[p+"buy_end"])
 
-    def _forms(self, context, history, export, events):
-        signals = Signals(context.stream.roster)
-        for key, record in signals.records(export, events):
+    def _forms(self, context, history, signals, export, events, rows=None):
+        for key, record in signals.records(export, events, rows=rows):
             self.emit(key, record)
         limits = Limits(context, history, signals)
         for change in limits.changes:
@@ -163,7 +156,7 @@ class Report:
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
-        events = read_parquet(export / "events.parquet", columns=outcomes.EVENTS).to_pylist()
+        events = list(event_rows(export))
         stream = Stream(roster)
         context = Context(stream, Rounds(events))
         for start in context.rounds.starts:
@@ -171,13 +164,16 @@ class Report:
         for i, event in enumerate(events):
             if event["group"] == "characterDeath" or event["payload_name"] == DEATH_NAME:
                 self.emit("deaths", context.death(i, event))
-        for name, record in stream.records(export):
+        resources, signals = resource_stream.Resources(roster), Signals(roster)
+        fields = PendingRows(resources.mask)
+        respawns = PendingRows(signals.life_mask())
+        for name, record in stream.records(export, fields, respawns):
             self.emit(name, record)
         casts, game = self._casts(context)
-        history = History(resource_stream.main(export, roster, context, self.emit), roster.actors)
+        history = History(resources.records(fields, context, self.emit), roster.actors)
         for row in history.rows:
             self.emit("resources", row)
-        limits = self._forms(context, history, export, events)
+        limits = self._forms(context, history, signals, export, events, respawns)
         samples = stream.samples.by_field
         amounts = Amounts(history)
         self._links(context, history, amounts, Spending(casts, samples.get((game, ELAPSED), ())))
@@ -203,16 +199,13 @@ class Report:
 
 
 def write(export, stage, saved):
-    with ExitStack() as opened:
-        files = {k: opened.enter_context((stage / (k+".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for k in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved)
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
             "counts": report.counts, "rejection_reasons": report.reasons,
             "timing_window_ms": WINDOW_MS, "death_window_ms": MAX_REPLICATION_LAG_MS,
-            "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
-            "output_sha256": {p.name: sha(p) for p in stage.glob("*.ndjson")}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out, *, with_checkpoints=False):
@@ -221,19 +214,7 @@ def extract(export, out, *, with_checkpoints=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--with-checkpoints", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir, with_checkpoints=args.with_checkpoints)
-    except (OSError, TypeError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"ability resource input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "ability resource", argv, checkpoints=True)
 
 
 if __name__ == "__main__":

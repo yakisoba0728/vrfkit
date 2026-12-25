@@ -6,11 +6,8 @@ A different prediction is counted separately from a rejected decode.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
-from contextlib import ExitStack
-import json
-from pathlib import Path
+from contextlib import closing
 import sys
 
 import pyarrow as pa
@@ -18,13 +15,13 @@ import pyarrow.compute as pc
 
 from aim_history import Snapshots, allocation_ticks, allocations, records
 from aim_targets import COMPONENTS, Decoder, MEMBERS, SKELETAL, TARGET_NAMES, grouped
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
-from effect_links import write_line
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
+                       strict_json_loads, write_line)
 from extract_section_observations import FIELDS
 from inventory_slots import BUILDS
 from movement_evidence import Actors, checkpoint_registries
 from replication_schema import main_declarations, read_declarations
-from wire_bits import iter_selected, load_net_guids, read_parquet, text
+from wire_bits import iter_selected, load_net_guids, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -39,25 +36,29 @@ COUNTS = (*OUTPUTS, "main_rows", "checkpoint_rows", "rejected", "missing", "skel
           "matching_ticks", "permuted_ticks", "matching_tick_registrations", "different_ticks",
           "unresolved_ticks", "without_skips_ticks")
 PROBE = ("group_path", "field_name", "compatible_checksum")
+_COMPONENT_PATHS = pa.array(list(COMPONENTS))
 
 
 def _mask(batch):
-    paths = pc.is_in(text(batch, "group_path"), pa.array(list(COMPONENTS)))
-    field = pc.equal(text(batch, "field_name"), "TargetID")
+    paths = text_mask(batch, "group_path", pc.is_in, _COMPONENT_PATHS)
+    field = text_mask(batch, "field_name", pc.equal, "TargetID")
     slot = pc.equal(batch.column("compatible_checksum"), MEMBERS[19][1])
     return pc.or_kleene(paths, pc.or_kleene(field, slot))
 
 
 def _read(export, build, declared, registry, actors):
     pairs = iter_selected(export / "fields.parquet", FIELDS, _mask, probe_columns=PROBE)
-    return list(records(Decoder(build, declared, registry, actors), grouped(pairs)))
+    with closing(pairs):
+        return list(records(Decoder(build, declared, registry, actors), grouped(pairs)))
 
 
 def _saved(export, manifest):
     by_index = defaultdict(list)
     cols = ["checkpoint_index", "checkpoint_id", *FIELDS]
-    for batch in grouped(iter_selected(export / "checkpoint_fields.parquet", cols, _mask, probe_columns=PROBE)):
-        by_index[batch[0][1]["checkpoint_index"]].append(batch)
+    pairs = iter_selected(export / "checkpoint_fields.parquet", cols, _mask, probe_columns=PROBE)
+    with closing(pairs):
+        for batch in grouped(pairs):
+            by_index[batch[0][1]["checkpoint_index"]].append(batch)
     # Include a component even if all its rows are missing. A repeated
     # checkpoint ID does not merge two checkpoint indices.
     refs = read_parquet(export / "checkpoint_net_guids.parquet", columns=["checkpoint_index"],
@@ -91,9 +92,7 @@ def write(export, stage, with_checkpoints):
             raise ValueError("aim_child_count")
     counts = Counter(dict.fromkeys(COUNTS, 0))
     reasons = Counter()
-    with ExitStack() as opened:
-        files = {key: opened.enter_context((stage / (key + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for key in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
 
         def emit(name, row):
             status = row.get("status", "decoded")
@@ -141,8 +140,7 @@ def write(export, stage, with_checkpoints):
                                                      and comparison["in_lifetime"])
                 emit("snapshots", dict(row, main=comparison))
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": with_checkpoints, "counts": counts,
-            "rejection_reasons": reasons, "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
-            "output_sha256": {p.name: sha(p) for p in stage.glob("*.ndjson")}}
+            "rejection_reasons": reasons, **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out, *, with_checkpoints=False):
@@ -151,19 +149,7 @@ def extract(export, out, *, with_checkpoints=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--with-checkpoints", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir, with_checkpoints=args.with_checkpoints)
-    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
-        print(f"aim-target input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "aim-target", argv, checkpoints=True)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,9 @@ python tools/extract_gameplay_effects.py --export-dir <export-directory> --out-d
 
 - `windows.ndjson` contains the original bit window, source table and
   physical row ordinal, identity, route and either a complete delta or a
-  rejection reason. It includes checkpoint observations.
+  rejection reason. It includes checkpoint observations. A missing payload
+  can be recorded as a rejection. Non-binary data in a retained `raw_bits`
+  cell stops publication.
 - `histories.ndjson` groups main observations by actor, component and item
   ID in physical order. It preserves the first and last rows, repeated writes,
   changes to the server start time and the explicit deletion row where present.

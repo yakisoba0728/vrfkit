@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -73,6 +74,12 @@ def normal(root, fields, **kwargs):
 
 
 class ToolTests(TempDirTestCase):
+    def test_failed_route_closes_the_main_stream(self):
+        src = normal(self.tmp(), history())
+        with mock.patch.object(tool.stream, "_route", side_effect=ValueError("route failed")):
+            with self.assert_parquet_error(ValueError, "route failed"):
+                tool.extract(src, src.parent / "states")
+
     def run_tool(self, src, *, cp=False, code=0):
         out = src.parent / "states"
         result, stdout, stderr = run_cli(tool.main, "--export-dir", src, "--out-dir", out,

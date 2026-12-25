@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from combat_reports import _typed
-from continuous_effects import COORDINATES, PREFIX
+from continuous_effects import PREFIX, same_coordinates
 from continuous_values import small
 from damage_arrays import LIFE
 from damage_calls import read_value
@@ -44,7 +44,7 @@ def _parameters(rows, version, fn, declared):
     result, children = {}, []
     last = -1
     for offset, (i, r) in enumerate(rows):
-        if i != start + offset or any(r[k] != first[k] for k in COORDINATES):
+        if i != start + offset or not same_coordinates(r, first):
             raise WireError("down_coordinates")
         name = r["field_name"] or ""
         if name.startswith(fn + ".LifeChangeEvents["):

@@ -15,7 +15,7 @@ from cellular_fixtures import (BASE, BUILD, C, FOOT, OPEN, OPEN_PC, P, PACKAGE, 
                                SHOT, TAGS, T, actor, footstep, grid as raw_grid, pair, pulse, sample)
 from movement_evidence import Actors, Movement
 from wire_bits import WireError
-from wire_fixtures import array, packed
+from wire_fixtures import array, malformed_windows, packed
 
 VERSION = BUILD + "13.01"
 
@@ -38,6 +38,9 @@ class PulseTests(unittest.TestCase):
         with self.assertRaises(WireError):
             f.pulse(pulse(), VERSION, sparse, actor())
         for present in (True, False):
+            for bad in malformed_windows(pulse(present)):
+                with self.subTest(row=bad), self.assertRaisesRegex(WireError, "^cellular_pulse_body$"):
+                    f.pulse(bad, VERSION, SCHEMA, actor())
             for decl in ({**SCHEMA, T + C: {0: (PULSE, 12)}},
                          {**SCHEMA, key: {0: ("Another", 2424469202)}},
                          {**SCHEMA, key: {0: ("PlayerMovingInSlowField", 0)}}):
@@ -170,6 +173,26 @@ class FootstepTests(unittest.TestCase):
             rows = footstep()
             rows[i][1][k] = value
             self.assertRaises(WireError, read, rows)
+
+    def test_typed_overlays_require_exact_parquet_types(self):
+        cases = (
+            (0, {"value_i64": 141.0}), (0, {"value_i64": None, "value_bool": True}),
+            (1, {"value_i64": False}), (1, {"value_i64": 0.0}), (1, {"value_i64": None, "value_bool": False}),
+            (6, {"value_f64": 1}), (6, {"value_f64": True}), (6, {"value_f64": None, "value_i64": 1}),
+            (7, {"value_i64": 3.0}), (7, {"value_i64": None, "value_f64": 3.0}),
+            (2, {"value_i64": 1}), (4, {"value_f64": 1.0}),
+        )
+        for i, change in cases:
+            rows = footstep()
+            rows[i][1].update(change)
+            with self.subTest(i=i, change=change), \
+                 self.assertRaisesRegex(WireError, "^cellular_footstep_overlay$"):
+                read(rows)
+        for i in range(len(footstep())):
+            rows = footstep()
+            rows[i][1].update(dict.fromkeys(("value_i64", "value_f64", "value_bool", "value_str")))
+            with self.subTest(absent=i):
+                self.assertEqual(read(rows)["container_net_guid"], 141)
 
     def test_transform_filter_and_tick(self):
         signed = struct.pack("<ddd", 0., -0., 0.)

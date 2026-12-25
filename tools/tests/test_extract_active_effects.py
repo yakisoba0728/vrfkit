@@ -13,7 +13,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import (DEEP_JSON, TempDirTestCase, denied_stat, read_parquet, refused_symlink, replace_column_value,
+                     retained_parquet_readers, run_cli)
 import extract_active_effects as effects
 
 
@@ -177,16 +178,20 @@ MOVEMENT = ('{"linear_velocity":{"x":643,"y":-766,"z":-29},"location":{"x":-339,
 class TracksTests(TempDirTestCase):
     """`--tracks` flattens movement rows; an untyped one stays, counted."""
 
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = _export(self.root, [(7, "open", 100)])
+    def _write_export(self, root):
+        export = _export(root, [(7, "open", 100)])
         rows = [(SMOKE, "ReplicatedMovement", MOVEMENT), (SMOKE, "ReplicatedMovement", None),
                 (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", "(1.5,-2,3)"),
                 (SMOKE, "Other", "x")]
         pq.write_table(pa.table({
             "time_ms": [10, 20, 30, 40], "packet_id": [1, 2, 3, 4], "actor_net_guid": [5, 5, 6, 5],
             "group_path": [r[0] for r in rows], "field_name": [r[1] for r in rows],
-            "value_str": pa.array([r[2] for r in rows], pa.string())}), self.export / "fields.parquet")
+            "value_str": pa.array([r[2] for r in rows], pa.string())}), export / "fields.parquet")
+        return export
+
+    def setUp(self):
+        self.root = self.tmp()
+        self.export = self._write_export(self.root)
 
     def test_movement_and_wall_points_flatten_and_untyped_rows_stay(self):
         rows, untyped = effects.tracks(self.export)
@@ -197,17 +202,54 @@ class TracksTests(TempDirTestCase):
             ("MulticastAddSmokeScreenPoint", "Wall_Manager_C", 1.5, -2.0, 3.0, *[None] * 4)])
         self.assertEqual(untyped, {"Projectile_Wushu_4_Smoke_C": 1})
 
-    def test_malformed_or_foreign_vectors_are_counted_with_null_coordinates(self):
-        bad = ["not json", "[1, 2]", '"text"', "{}", '{"location": 3}', "7", "null",
-               '{"location":{"x":"a"},"linear_velocity":[]}']
-        wall_bad = ["(1,2)", "(a,b,c)", "()", "(1,2,3,4)", ""]
-        rows = [(SMOKE, "ReplicatedMovement", value) for value in bad] + [
-            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", value) for value in wall_bad]
+    def _write_tracks(self, rows):
         pq.write_table(pa.table({
             "time_ms": list(range(len(rows))), "packet_id": list(range(len(rows))),
             "actor_net_guid": [5] * len(rows),
             "group_path": [r[0] for r in rows], "field_name": [r[1] for r in rows],
             "value_str": pa.array([r[2] for r in rows], pa.string())}), self.export / "fields.parquet")
+
+    def test_a_track_without_group_path_closes_the_input_when_it_fails(self):
+        self._write_tracks([(None, "ReplicatedMovement", MOVEMENT)])
+        with self.assert_parquet_error(ValueError, "group_path"):
+            effects.tracks(self.export)
+        out, tracks = self.root / "effects.parquet", self.root / "tracks.parquet"
+        code, _, err = run_cli(effects.main, "--export", self.export, "--out", out, "--tracks", tracks)
+        self.assertEqual(code, 1)
+        self.assertIn("group_path", err)
+        self.assertFalse(out.exists() or tracks.exists())
+
+    def test_non_finite_points_keep_their_row_and_clear_all_coordinates_in_parquet(self):
+        wall = "MulticastAddSmokeScreenPoint.Translation"
+        self._write_tracks([(SMOKE, "ReplicatedMovement", MOVEMENT),
+                            (SMOKE, "ReplicatedMovement", MOVEMENT.replace("954", "NaN")),
+                            (WALL_MANAGER, wall, "(1.5,-2,3)"), (WALL_MANAGER, wall, "(1,2,1e400)")])
+        out = self.root / "tracks.parquet"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.export, "--out",
+                                       self.root / "effects.parquet", "--tracks", out)
+        self.assertEqual(code, 0, stderr)
+        with pq.ParquetFile(out, pre_buffer=False) as source:
+            rows = source.read().to_pylist()
+        axes = ("x", "y", "z", "vx", "vy", "vz", "yaw")
+        self.assertEqual([tuple(r[axis] for axis in axes) for r in rows], [
+            (-339, 954, 515, 643, -766, -29, 310.78125), (None,) * 7,
+            (1.5, -2., 3., None, None, None, None), (None,) * 7])
+        self.assertIn("untyped rows, kept with null coordinates: 2", stdout)
+
+    def test_malformed_or_foreign_vectors_are_counted_with_null_coordinates(self):
+        bad = ["not json", "[1, 2]", '"text"', "{}", '{"location": 3}', "7", "null",
+               '{"location": false, "linear_velocity":{"x":2}}',
+               '{"location":{"x":1}, "rotation":[]}', '{"linear_velocity":0}',
+               '{"location":{"x":"a"},"linear_velocity":[]}']
+        for token in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400", "9" * 400):
+            bad.extend(MOVEMENT.replace(number, token) for number in ("-339", "954", "515", "643", "-766",
+                                                                       "-29", "310.78125"))
+        wall_bad = ["(1,2)", "(a,b,c)", "()", "(1,2,3,4)", "", "(nan,2,3)", "(1,inf,3)",
+                    "1,2,3", "(1,2,3", "1,2,3)", "((1,2,3))",
+                    "(1,2,-inf)", "(1e400,2,3)", "(1,2,1e400)"]
+        rows = [(SMOKE, "ReplicatedMovement", value) for value in bad] + [
+            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", value) for value in wall_bad]
+        self._write_tracks(rows)
         got, untyped = effects.tracks(self.export)
         self.assertEqual(len(got), len(rows), "a malformed row stays, never dropped")
         axes = ("x", "y", "z", "vx", "vy", "vz", "yaw")
@@ -218,6 +260,26 @@ class TracksTests(TempDirTestCase):
         self.assertEqual(dict(untyped), {"Projectile_Wushu_4_Smoke_C": len(bad) - 1,
                                          "Wall_Manager_C": len(wall_bad)})
 
+    def test_invalid_movement_json_cannot_supply_a_plausible_track(self):
+        for text in ('{"location":{"x":0,"x":1}}', '{"location":{"x":1},"other":1e309}', DEEP_JSON):
+            with self.subTest(prefix=text[:32]):
+                self._write_tracks([(SMOKE, "ReplicatedMovement", text)])
+                rows, untyped = effects.tracks(self.export)
+                self.assertEqual([r["x"] for r in rows], [None])
+                self.assertEqual(sum(untyped.values()), 1)
+
+    def test_non_text_tracks_are_kept_and_counted(self):
+        self._write_tracks([(SMOKE, "ReplicatedMovement", None),
+                            (WALL_MANAGER, "MulticastAddSmokeScreenPoint.Translation", None)])
+        for value in (1, False, MOVEMENT.encode(), [1, 2, 3]):
+            with self.subTest(value=value):
+                replace_column_value(self.export / "fields.parquet", "value_str", value)
+                rows, untyped = effects.tracks(self.export)
+                self.assertEqual([row["time_ms"] for row in rows], [0, 1])
+                self.assertEqual(untyped, {"Projectile_Wushu_4_Smoke_C": 1, "Wall_Manager_C": 1})
+                for row in rows:
+                    self.assertTrue(all(row[k] is None for k in ("x", "y", "z", "vx", "vy", "vz", "yaw")))
+
     def test_the_cli_writes_the_tracks_and_prints_the_untyped_count(self):
         out = self.root
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -227,6 +289,16 @@ class TracksTests(TempDirTestCase):
         with pq.ParquetFile(out / "tracks.parquet", pre_buffer=False) as source:
             self.assertEqual(source.read().num_rows, 3)
         self.assertIn("untyped rows, kept with null coordinates: 1", stdout.getvalue())
+
+    def test_cli_escapes_unencodable_output_paths_after_publishing(self):
+        out, tracks = self.root / "\uacb0\uacfc.parquet", self.root / "\ud2b8\ub799.parquet"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.export,
+                                       "--out", out, "--tracks", tracks, encoding="cp1252")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(read_parquet(out)["effect_type"].to_pylist(), ["smoke"])
+        self.assertEqual(read_parquet(tracks).num_rows, 3)
+        self.assertIn(r"\uacb0\uacfc.parquet", stdout)
+        self.assertIn(r"\ud2b8\ub799.parquet", stdout)
 
     def test_an_output_naming_an_export_table_or_the_other_output_is_refused(self):
         inputs = {path: path.read_bytes() for path in self.export.iterdir()}
@@ -264,6 +336,50 @@ class TracksTests(TempDirTestCase):
         self.assertEqual(set(self.export.iterdir()), {out, tracks, self.export / "fields.parquet",
                                                       self.export / "actors.parquet"})
 
+    def test_denied_output_check_keeps_the_existing_table(self):
+        out = self.root / "effects.parquet"
+        out.write_bytes(b"previous")
+        with denied_stat(out):
+            code, stdout, err = run_cli(effects.main, "--export", self.export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("FAILED:", err)
+        self.assertEqual(out.read_bytes(), b"previous")
+
+    def test_denied_actors_read_is_reported_as_an_input_error(self):
+        with denied_stat(self.export / "actors.parquet"):
+            self.assert_export_refused(effects.main, self.export, self.root / "active.parquet", prior=b"old")
+
+    def test_refuses_a_link_created_during_extraction(self):
+        build = effects.build_with_tally
+        for parent in (False, True):
+            for option in ("single", "out", "tracks"):
+                with self.subTest(parent=parent, option=option), contextlib.ExitStack() as stack:
+                    root = self.tmp()
+                    export = self._write_export(root)
+                    link, other = root / "link", root / "other"
+                    saved = export / "fields.parquet" if parent else root / "saved"
+                    if not parent:
+                        saved.write_bytes(b"previous")
+                    before = saved.read_bytes()
+                    target = link / saved.name if parent else link
+
+                    def read(directory):
+                        result = build(directory)
+                        if parent:
+                            stack.enter_context(refused_symlink(link, export, "resolve", directory=True))
+                        else:
+                            stack.enter_context(refused_symlink(link, saved, "lstat"))
+                        return result
+
+                    out, tracks = (other, target) if option == "tracks" else (target, other)
+                    extra = () if option == "single" else ("--tracks", tracks)
+                    with mock.patch.object(effects, "build_with_tally", read):
+                        code, stdout, err = run_cli(effects.main, "--export", export, "--out", out, *extra)
+                    self.assertEqual((code, stdout), (1, ""), err)
+                    self.assertIn("aliases an input" if parent else "regular file", err)
+                    self.assertEqual(saved.read_bytes(), before)
+                    self.assertFalse(other.exists())
+
     def test_track_encoding_failure_preserves_both_previous_outputs(self):
         out, tracks = self.root / "effects.parquet", self.root / "tracks.parquet"
         out.write_bytes(b"old effects")
@@ -288,7 +404,7 @@ class TracksTests(TempDirTestCase):
         replace = os.replace
 
         def refuse_tracks(src, dst):
-            if Path(dst) == tracks:
+            if Path(dst).resolve() == tracks.resolve():
                 raise OSError("tracks in use")
             replace(src, dst)
 

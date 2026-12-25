@@ -97,6 +97,9 @@ class SequenceTests(TempDirTestCase):
         self.assertEqual(second["following"]["gap_ms"], 0)
         self.assertIsNone(second["next"])
 
+    def test_one_fields_scan_and_cap_fallback_match(self):
+        self.assert_fields_passes_and_fallback(app.extract, fixture(self.tmp(), stream()), 1, 2)
+
     def test_inventory_distinguishes_same_item_and_return_to_prior_item(self):
         result, _ = self.extract(stream())
         same, other = result["runs"]["item"], result["runs"]["null"]
@@ -198,7 +201,7 @@ class SequenceTests(TempDirTestCase):
                            (2, dict(compatible_checksum=1, field_name="bad")),
                            (2, dict(handle=1, field_name="bad")),
                            (2, dict(handle=1, compatible_checksum=1)),
-                           (2, dict(object_net_guid=208)), (3, dict(value_i64=257)),
+                           (3, dict(value_i64=257)),
                            (4, dict(value_bool=False)), (4, dict(value_i64=1)), (5, dict(value_str="other")),
                            (6, dict(raw_bits=item(4, ITEM, 2))), (6, dict(field_name="omitted")),
                            (7, dict(time_ms=90)), (9, dict(packet_id=1))):
@@ -215,10 +218,33 @@ class SequenceTests(TempDirTestCase):
             with self.assertRaises(WireError):
                 self.extract([*stream(), extra])
 
+    def test_bad_equipment_closes_the_write_stream(self):
+        rows = stream()
+        rows[2]["object_net_guid"] = 208
+        with self.assert_parquet_error(WireError, "input_equipment_component"):
+            self.extract(rows)
+
+    def test_equipment_error_precedes_input_drain(self):
+        for edits, expected in (
+            ([(3, "value_i64", 257)], "status"),
+            ([(7, "packet_id", 9)], "input_equipment_monotonic"),
+            ([(3, "value_i64", 257), (7, "packet_id", 9)], "input_equipment_monotonic"),
+        ):
+            rows = stream()
+            for index, key, value in edits:
+                rows[index][key] = value
+            root = self.tmp()
+            export, out = fixture(root, rows), root / "report"
+            with self.subTest(edits=edits):
+                with self.assert_parquet_error(WireError, f"^{expected}$"):
+                    app.extract(export, out)
+                self.assertFalse(out.exists())
+                self.assertEqual(list(root.iterdir()), [export])
+
     def test_inventory_order_is_checked_against_calls_in_both_directions(self):
         for before, after in (([write(ITEM, time=101)], []), ([write(ITEM, packet=11)], []),
                               ([], [write(ITEM, time=99)]), ([], [write(ITEM, packet=9)])):
-            with self.assertRaises(WireError):
+            with self.assert_parquet_error(WireError, "item_inventory_order"):
                 self.extract([*state(), *before, *capture(ITEM), *after])
 
     def test_reject_incomplete_or_unmeasured_routes(self):

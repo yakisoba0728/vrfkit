@@ -114,6 +114,36 @@ class TestTimeline(unittest.TestCase):
         self.assertEqual(len(line.at(20)[X]), 1)
         self.assertEqual(line.at(20)[X][0]["actor_net_guid"], A)
 
+    def test_actor_insertion_order_does_not_change_vote_order(self):
+        line = Timeline()
+        for ordinal, actor in enumerate((C, B, A)):
+            line.owner(10, ordinal * 2, actor, 100)
+            line.array(10, ordinal * 2 + 1, actor, (slot(X, status=actor // 2),))
+        votes = line.at(10)[X]
+        self.assertEqual([v["actor_net_guid"] for v in votes], [A, B, C])
+        self.assertEqual([v["status"] for v in votes], [1, 2, 3])
+
+    def test_pairs_matches_at_across_times_and_is_fresh(self):
+        line = Timeline()
+        line.owner(10, 0, A, 100)
+        line.array(10, 1, A, (slot(X, False, 1), slot(Y, True, 4)))
+        line.owner(10, 2, B, 200)
+        line.array(10, 3, B, (slot(X, True, 2),))
+        line.owner(20, 4, A, 0)
+        line.array(30, 5, A, (slot(X, False, 1),))
+        line.owner(30, 6, B, 300)
+        line.array(30, 7, B, (slot(Y, False, 3),))
+        for time_ms in (-1, 0, 10, 20, 30, 40):
+            with self.subTest(time_ms=time_ms):
+                expected = {player: {(v["afk"], v["status"]) for v in votes}
+                            for player, votes in line.at(time_ms).items()}
+                self.assertEqual(line.pairs(time_ms), expected)
+        first = line.pairs(10)
+        self.assertIsNot(first, line.pairs(10))
+        self.assertIsNot(first[X], line.pairs(10)[X])
+        first[X].add((False, 4))
+        self.assertEqual(line.pairs(10)[X], {(False, 1), (True, 2)})
+
     def test_controller_null_on_one_actor_keeps_other(self):
         line = Timeline()
         line.owner(10, 0, A, 100)
@@ -188,6 +218,8 @@ class TestTimeline(unittest.TestCase):
             lambda: line.array(10, 2, A, ((X, False),)),
             lambda: line.at(True),
             lambda: line.at("10"),
+            lambda: line.pairs(True),
+            lambda: line.pairs("10"),
         ]
         for call in bad_calls:
             with self.assertRaises(WireError) as raised:

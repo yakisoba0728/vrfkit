@@ -19,21 +19,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from validate_corpus import _run_one, parse_oracle_output  # noqa: E402
+from atomic_io import console, is_file, path_exists  # noqa: E402
+from validate_corpus import COUNTERS, oracle_entry  # noqa: E402
 from corpus_scan import find_replays  # noqa: E402
 import summary_counters as sc  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
-
-
-def _oracle(exe: Path, replay: Path):
-    """One replay's (error, parsed counters); the part that runs in a thread."""
-    error, out = _run_one(exe, replay)
-    if error is not None:
-        return error, None
-    got, error = parse_oracle_output(out)
-    return error, got
+DEFAULT_EXE = sc.DEFAULT_EXE
 
 
 def measure(exe: Path, root: Path, jobs: int = 1) -> dict:
@@ -44,29 +36,20 @@ def measure(exe: Path, root: Path, jobs: int = 1) -> dict:
     if jobs < 1:
         raise ValueError("jobs must be at least 1")
     files = find_replays(root, recursive=True)
-    per_file = {}
-    totals = {"blocks": 0, "fields": 0, "rpcs": 0, "malformed": 0, "skipped": 0}
+    totals = dict.fromkeys(COUNTERS, 0)
     branches = {}
-
+    per_file = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(lambda f: _oracle(exe, f), files))
-    for f, (error, got) in zip(files, results):
-        name = f.relative_to(root).as_posix()
-        if error is not None:
-            per_file[name] = {"error": error}
-            continue
-        branch = got["branch"].group(1)
-        branches[branch] = branches.get(branch, 0) + 1
-        entry = {"branch": branch, "rate": got["rate"].group(1)}
-        for key in totals:
-            match = got.get(key)
-            if match is None:
-                entry[key] = None  # never 0: a total would hide it
+        results = pool.map(lambda f: oracle_entry(exe, f), files)
+        for replay, entry in zip(files, results, strict=True):
+            per_file[replay.relative_to(root).as_posix()] = entry
+            if "error" in entry:
                 continue
-            value = int(match.group(1))
-            entry[key] = value
-            totals[key] += value
-        per_file[name] = entry
+            branch = entry["branch"]
+            branches[branch] = branches.get(branch, 0) + 1
+            for key in totals:
+                if entry[key] is not None:  # A missing counter still prevents pinning.
+                    totals[key] += entry[key]
 
     return {"branches": branches, "totals": totals, "per_file": per_file}
 
@@ -87,15 +70,19 @@ def unpinnable(current: dict) -> list[str]:
     return reasons
 
 
+BASELINE_SECTIONS = ("branches", "totals", "per_file")
+
+
 def diff(baseline: dict, current: dict) -> list[str]:
     """Every way the two disagree, as human-readable lines."""
     out = []
-    for key, want in baseline["totals"].items():
-        got = current["totals"].get(key)
-        if got != want:
-            out.append(f"total {key}: {got} (baseline {want})")
-    if baseline["branches"] != current["branches"]:
-        out.append(f"branches: {current['branches']} (baseline {baseline['branches']})")
+    want, got = baseline["totals"], current["totals"]
+    for key in want | got:
+        if sc.field_changed(want, got, key):
+            out.append(f"total {key}: {got.get(key)} (baseline {want.get(key)})")
+    want, got = baseline["branches"], current["branches"]
+    if any(sc.field_changed(want, got, key) for key in want.keys() | got.keys()):
+        out.append(f"branches: {got} (baseline {want})")
 
     b_files, c_files = set(baseline["per_file"]), set(current["per_file"])
     for name in sorted(b_files - c_files):
@@ -105,7 +92,7 @@ def diff(baseline: dict, current: dict) -> list[str]:
     for name in sorted(b_files & c_files):
         want, got = baseline["per_file"][name], current["per_file"][name]
         for key in sorted(set(want) | set(got)):
-            if want.get(key) != got.get(key):
+            if sc.field_changed(want, got, key):
                 out.append(f"{name} {key}: {got.get(key)} (baseline {want.get(key)})")
     return out
 
@@ -114,7 +101,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--baseline", type=Path, required=True)
     ap.add_argument("--exe", type=Path, default=DEFAULT_EXE)
-    ap.add_argument("--corpus", type=Path, default=None,
+    ap.add_argument("--corpus", type=sc.input_path, default=None,
                     help="overrides the corpus path stored in the baseline")
     ap.add_argument("--jobs", type=int, default=1,
                     help="oracle processes to run at once (default 1); the result does not depend on it")
@@ -128,17 +115,28 @@ def main() -> int:
         ap.error("--jobs must be at least 1")
     if sc.no_exe(args.exe):
         return 2
-    stored = sc.load_baseline(args.baseline)
+    try:
+        stored = sc.load_baseline(args.baseline, label="corpus",
+                                  sections=BASELINE_SECTIONS, records="per_file")
+    except ValueError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     refusal = args.update and sc.machine_path(args.corpus, stored.get("corpus"), "corpus",
                                               args.baseline)
     if refusal:
-        print(refusal, file=sys.stderr)
+        console(refusal, file=sys.stderr)
         return 2
     corpus = sc.baseline_input(args.corpus, stored.get("corpus", ""))
-    if corpus is None or not corpus.exists():
+    if corpus is None or not path_exists(corpus):
         return sc.missing_input("no corpus named (pass --corpus or store one in the baseline)"
                                 if corpus is None else f"corpus not present ({corpus})",
                                 args.require_input)
+    if not args.update:
+        # With no reference, preserve the empty-corpus skip without running any oracles.
+        if not stored and not is_file(args.baseline) and not find_replays(corpus, recursive=True):
+            return sc.missing_input(f"no .vrf under {corpus}", args.require_input)
+        if sc.missing_sections(args.baseline, stored, BASELINE_SECTIONS):
+            return 2
     current = measure(args.exe, corpus, args.jobs)
     if not current["per_file"]:
         return sc.missing_input(f"no .vrf under {corpus}", args.require_input)
@@ -154,4 +152,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(sc.run_baseline_cli(main))

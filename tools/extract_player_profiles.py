@@ -12,18 +12,16 @@ its module and source resolved through net_guids, and the server frame-time
 distribution from BombGameState (and Swiftplay's game state)
 `MulticastUpdateServerPerformanceInfo`.
 
-A value that is not on the wire is null, never 0. The frame time is read from
-the typed `value_f64` when the exporter typed it and otherwise from the 32
-raw bits as a little-endian float; a window of any other width is counted, not
-guessed. One-bit members the exporter leaves untyped (`bUseCustomColor`) are
-read from the bit itself and counted.
+Missing values are null. A typed value must occupy its expected column alone
+and agree with any independently decodable raw window. Missing or malformed
+raw evidence leaves a valid typed value usable. Untyped frame times use a
+32-bit little-endian float and untyped flags such as `bUseCustomColor` use a
+single bit. The report counts these fallbacks and unreadable values.
 """
 
 from __future__ import annotations
 
-import json
 import math
-import re
 import statistics
 import struct
 from collections import Counter, defaultdict
@@ -32,9 +30,11 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
-from wire_bits import iter_selected, load_net_guids, read_parquet, text
+from atomic_io import load_manifest, path_exists, run_json_cli, strict_json_loads
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
+from wire_bits import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, WireError, check_typed_column,
+                       column_rows, exact_ref, iter_selected, load_net_guids, property_names, read_parquet,
+                       same_number, text_mask, valid_window, vector_double)
 
 SCHEMA_VERSION = 1
 PLAYER_STATE = PLAYER_STATE_GROUPS[0]  # Swiftplay replays name their player state otherwise
@@ -45,7 +45,6 @@ GAME_STATE_SUFFIXES = (
     "Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache",
 )
 FRAME_TIME = "MulticastUpdateServerPerformanceInfo.ServerFrameTimeMs"
-FIELD_SUFFIX = r"_\d+_[0-9A-F]{32}$"
 APPLY = "NetMulticastApplyForceModule."
 REMOVE = "NetMulticastRemoveForceModule."
 CROSSHAIR_FLOATS = (
@@ -60,8 +59,15 @@ CROSSHAIR_FLAGS = (
     "bUseCustomCrosshairOnAllPrimary", "bUsePrimaryCrosshairForADS")
 STATE_FIELDS = (*CROSSHAIR_FLOATS, *CROSSHAIR_FLAGS, "CompetitiveTier", "NumUltimatePoints",
                 "TotalAcquiredUltimatePoints", "bUltimateActive", "Ping", "SpectatedPlayer")
+_TYPED_COLUMNS = {
+    **dict.fromkeys((*CROSSHAIR_FLAGS, "bUltimateActive"), "value_bool"),
+    **dict.fromkeys((*CROSSHAIR_FLOATS, FRAME_TIME, "Duration", "NetTimestamp"), "value_f64"),
+    "SourceLocation": "value_str",
+}
+_FORCE_MEMBERS = {"Character", "Module", "ModuleType", "Source", "SourceLocation",
+                  "Duration", "HandleNumber", "NetTimestamp"}
 _COLUMNS = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "bit_count",
-            "raw_bits", "value_i64", "value_f64", "value_bool", "value_str"]
+            "raw_bits", *VALUE_COLUMNS]
 COUNT_KEYS = (
     "game_specific_data entries", "game_specific_data entries that did not parse",
     "loadouts", "loadouts without a subject", "loadouts of players not in the manifest",
@@ -75,58 +81,127 @@ COUNT_KEYS = (
 )
 
 
+def _section(parent, key, kind=dict):
+    """Missing or null sections are optional. A different shape is malformed."""
+    if not isinstance(parent, dict):
+        raise ValueError("expected a loadout object")
+    value = parent.get(key)
+    if value is None:
+        return kind()
+    if not isinstance(value, kind):
+        raise ValueError(f"unexpected shape for {key}")
+    return value
+
+
 def _loadout(entry: dict) -> dict:
-    loadout = entry.get("loadout") or {}
-    expressions = (loadout.get("expressions") or {}).get("aESSelections") or []
+    loadout = _section(entry, "loadout")
+    expressions = _section(_section(loadout, "expressions"), "aESSelections", list)
+    if not all(isinstance(expression, dict) for expression in expressions):
+        raise ValueError("expected expression objects")
     items = []
-    for key, item in sorted((loadout.get("items") or {}).items()):
-        sockets = [{"socket_id": socket_key, "item_id": (socket.get("item") or {}).get("iD"),
-                    "item_type_id": (socket.get("item") or {}).get("typeId")}
-                   for socket_key, socket in sorted((item.get("sockets") or {}).items())]
+    for key, item in sorted(_section(loadout, "items").items()):
+        sockets = []
+        for socket_key, socket in sorted(_section(item, "sockets").items()):
+            slot = _section(socket, "item")
+            sockets.append({"socket_id": socket_key, "item_id": slot.get("iD"),
+                            "item_type_id": slot.get("typeId")})
         items.append({"id": item.get("iD", key), "type_id": item.get("typeId"), "sockets": sockets})
     return {"subject": entry.get("subject"), "character_id": entry.get("characterId"),
-            "spray_selections": list((loadout.get("sprays") or {}).get("spraySelections") or []),
+            "spray_selections": _section(_section(loadout, "sprays"), "spraySelections", list),
             "expressions": [{"asset_id": e.get("assetId"), "type_id": e.get("typeId")}
                             for e in expressions],
             "items": items, "dynamic_options": loadout.get("dynamicOptions")}
 
 
 def read_loadouts(manifest: dict, counts: Counter) -> dict:
-    """{subject: loadout} from every game_specific_data entry that has playerLoadouts."""
+    """Apply loadouts only after the entire game_specific_data entry has parsed."""
     loadouts = {}
     for raw in manifest.get("game_specific_data") or ():
         counts["game_specific_data entries"] += 1
         try:
-            entry = json.loads(raw) if isinstance(raw, str) else raw
-        except json.JSONDecodeError:
+            entry = strict_json_loads(raw) if isinstance(raw, str) else raw
+            players = _section(entry, "playerLoadouts", list)
+            parsed = []
+            for player in players:
+                subject = player.get("subject") if isinstance(player, dict) else None
+                if isinstance(subject, str) and subject:
+                    parsed.append((subject, _loadout(player)))
+        except (ValueError, RecursionError):
             counts["game_specific_data entries that did not parse"] += 1
             continue
-        if not isinstance(entry, dict):
-            counts["game_specific_data entries that did not parse"] += 1
-            continue
-        for player in entry.get("playerLoadouts", ()):
-            counts["loadouts"] += 1
-            if not isinstance(player, dict) or not player.get("subject"):
-                counts["loadouts without a subject"] += 1
-                continue
-            loadouts[player["subject"]] = _loadout(player)
+        counts["loadouts"] += len(players)
+        counts["loadouts without a subject"] += len(players) - len(parsed)
+        loadouts.update(parsed)
     return loadouts
 
 
-def _value(row, counts):
-    """The row's value: typed, else the single raw bit of a one-bit member, else None."""
-    for key in ("value_bool", "value_i64", "value_f64"):
-        value = row[key]
-        if value is not None:
-            if isinstance(value, float) and not math.isfinite(value):
-                counts["rows with no usable value"] += 1
-                return None
-            return value
-    if row["bit_count"] == 1 and row["raw_bits"]:
-        counts["untyped one-bit rows read from the bit"] += 1
-        return bool(row["raw_bits"][0] & 1)
-    counts["rows with no usable value"] += 1
+def _raw_value(field, column, raw, bits):
+    """Return independent evidence only when the complete window decodes."""
+    if not valid_window(raw, bits):
+        return None
+    if column == "value_bool":
+        return bool(raw[0] & 1) if bits == 1 else None
+    if column == "value_f64":
+        return struct.unpack("<f", raw)[0] if bits == 32 else None
+    if field == "Ping":
+        return int.from_bytes(raw, "little") if bits == 16 else None
+    if field == "ModuleType":
+        return raw[0] & ((1 << bits) - 1) if 1 <= bits <= 8 else None
+    if field in ("Character", "Module", "Source", "SpectatedPlayer", "CurrentRegion"):
+        try:
+            return exact_ref(raw, bits)
+        except InputError:
+            return None
+    if bits == 32:
+        return int.from_bytes(raw, "little", signed=field != "HandleNumber")
     return None
+
+
+def _checked_value(row, field, column):
+    """Check typed data against complete raw windows, allowing legacy omissions."""
+    check_typed_column(row, column, "profile_overlay")
+    value = row[column]
+    raw, bits = row.get("raw_bits"), row.get("bit_count")
+    if field == "SourceLocation":
+        if value is None:
+            return None
+        xyz, _ = vector_double(value, raw if valid_window(raw, bits, 192) else None, bits)
+        return xyz
+    if value is None:
+        if field == FRAME_TIME or column == "value_bool":
+            return _raw_value(field, column, raw, bits)
+        return None
+    if column == "value_f64" and not math.isfinite(value):
+        return value  # Preserve the separate count for non-finite frame times.
+    decoded = _raw_value(field, column, raw, bits)
+    if decoded is not None and not same_number(value, decoded):
+        raise WireError("profile_overlay")
+    return value
+
+
+def _value(row, field, counts, *, optional=False):
+    column = _TYPED_COLUMNS.get(field, "value_i64")
+    try:
+        value = _checked_value(row, field, column)
+    except WireError:
+        value = None
+    else:
+        if value is None and optional and field != "SourceLocation":
+            return None  # Unpopulated scalar members of a force apply are optional.
+    if field == FRAME_TIME:
+        if value is None:
+            counts["frame times unreadable"] += 1
+            return None
+        counts["frame times typed" if row[column] is not None else "frame times read from 32 raw bits"] += 1
+        if not math.isfinite(value):
+            counts["frame times not finite"] += 1
+            return None
+    elif value is None or (column == "value_f64" and not math.isfinite(value)):
+        counts["rows with no usable value"] += 1
+        return None
+    elif row[column] is None:
+        counts["untyped one-bit rows read from the bit"] += 1
+    return value
 
 
 def _distribution(values):
@@ -138,44 +213,18 @@ def _distribution(values):
             "p99": ordered[max(math.ceil(0.99 * len(ordered)) - 1, 0)], "max": ordered[-1]}
 
 
-def _frame_time(row, counts):
-    if row["value_f64"] is not None:
-        counts["frame times typed"] += 1
-        value = row["value_f64"]
-    elif row["bit_count"] == 32 and row["raw_bits"] and len(row["raw_bits"]) >= 4:
-        counts["frame times read from 32 raw bits"] += 1
-        value = struct.unpack("<f", bytes(row["raw_bits"][:4]))[0]
-    else:
-        counts["frame times unreadable"] += 1
-        return None
-    if not math.isfinite(value):
-        counts["frame times not finite"] += 1
-        return None
-    return value
-
-
-def _vector(value):
-    try:
-        x, y, z = map(float, value.strip("()").split(","))
-    except (AttributeError, ValueError):
-        return None, None, None
-    if not all(math.isfinite(v) for v in (x, y, z)):
-        return None, None, None
-    return x, y, z
-
-
 def _resolver(export: Path):
     names = {}
     path = export / "net_guids.parquet"
-    if path.exists():
+    if path_exists(path):
         names = {guid: name for guid, name in load_net_guids(export, "path").items() if name}
     classes = {}
     path = export / "actors.parquet"
-    if path.exists():
-        table = read_parquet(path, columns=["actor_net_guid", "class_path"])
+    if path_exists(path):
+        columns = ["actor_net_guid", "class_path"]
+        table = read_parquet(path, columns=columns)
         seen = defaultdict(set)
-        for guid, class_path in zip(table.column("actor_net_guid").to_pylist(),
-                                    table.column("class_path").to_pylist()):
+        for guid, class_path in column_rows(table.select(columns)):
             if class_path:
                 seen[guid].add(class_path)
         classes = {guid: next(iter(paths)) for guid, paths in seen.items() if len(paths) == 1}
@@ -190,22 +239,24 @@ def _resolver(export: Path):
 
 
 def _mask(batch):
-    group, raw_field = text(batch, "group_path"), text(batch, "field_name")
-    field = pc.replace_substring_regex(raw_field, FIELD_SUFFIX, "")
-    state = pc.and_(pc.is_in(group, value_set=pa.array(PLAYER_STATE_GROUPS)), pc.is_in(field, value_set=pa.array(STATE_FIELDS)))
-    callout = pc.and_(pc.ends_with(group, CALLOUT_SUFFIX), pc.equal(field, "CurrentRegion"))
-    force = pc.and_(pc.ends_with(group, FORCE_SUFFIX), pc.starts_with(field, "NetMulticast"))
-    server = pc.and_(pc.or_(*[pc.ends_with(group, suffix) for suffix in GAME_STATE_SUFFIXES]),
-                     pc.equal(field, FRAME_TIME))
+    state_group = text_mask(batch, "group_path", pc.is_in, pa.array(PLAYER_STATE_GROUPS))
+    field = property_names(batch.column("field_name"))
+    state = pc.and_(state_group, pc.is_in(field, pa.array(STATE_FIELDS)))
+    callout = pc.and_(text_mask(batch, "group_path", pc.ends_with, CALLOUT_SUFFIX),
+                      pc.equal(field, "CurrentRegion"))
+    force = pc.and_(text_mask(batch, "group_path", pc.ends_with, FORCE_SUFFIX),
+                    pc.starts_with(field, "NetMulticast"))
+    game_state = text_mask(batch, "group_path", lambda g: pc.or_(
+        *[pc.ends_with(g, suffix) for suffix in GAME_STATE_SUFFIXES]))
+    server = pc.and_(game_state, pc.equal(field, FRAME_TIME))
     return pc.or_(pc.or_(state, callout), pc.or_(force, server))
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     loadouts = read_loadouts(manifest, counts)
-    players = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
-               if p.get("actor_net_guid") is not None and p.get("subject")}
+    players = {state: subject for state, subject in manifest_subjects(manifest).items() if subject}
     bodies = load_player_bodies(export, manifest).subjects
     name_of = _resolver(export)
 
@@ -213,23 +264,23 @@ def build(export: Path) -> dict:
     regions = defaultdict(list)
     applies, removes, frames = defaultdict(list), Counter(), []
     for _, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask):
+        if len(row) < len(_COLUMNS):
+            row = dict.fromkeys(VALUE_COLUMNS) | row  # Legacy exports may omit typed columns.
         group, field = row["group_path"], row["field_name"]
-        field = re.sub(FIELD_SUFFIX, "", field)
+        field = PROPERTY_SUFFIX.sub("", field)
         if group in PLAYER_STATE_GROUPS:
             counts["player state rows"] += 1
             if row["actor_net_guid"] not in players:
                 counts["player state rows of players not in the manifest"] += 1
                 continue
-            state[row["actor_net_guid"]][field].append(_value(row, counts))
+            state[row["actor_net_guid"]][field].append(_value(row, field, counts))
         elif group.endswith(CALLOUT_SUFFIX):
             counts["callout rows"] += 1
             subject = bodies.get(row["actor_net_guid"])
             if subject is None:
                 counts["callout rows of actors that are not a player body"] += 1
-            elif row["value_i64"] is not None:
-                regions[subject].append(row["value_i64"])
-            else:
-                counts["rows with no usable value"] += 1
+            elif (region := _value(row, field, counts)) is not None:
+                regions[subject].append(region)
         elif group.endswith(FORCE_SUFFIX):
             key = (row["actor_net_guid"], row["packet_id"], row["time_ms"])
             if field.startswith(APPLY):
@@ -239,15 +290,15 @@ def build(export: Path) -> dict:
                     if packet_applies:
                         counts["force module applies sharing a packet"] += 1
                     packet_applies.append({})
-                packet_applies[-1][member_name] = row
+                # Repetition of even an unused member starts a new invocation.
+                packet_applies[-1][member_name] = (_value(row, member_name, counts, optional=True)
+                                                   if member_name in _FORCE_MEMBERS else None)
             elif field == REMOVE + "ModuleType":
                 counts["force module removes"] += 1
-                if row["value_i64"] is None:
-                    counts["rows with no usable value"] += 1
-                else:
-                    removes[row["value_i64"]] += 1
+                if (kind := _value(row, "ModuleType", counts)) is not None:
+                    removes[kind] += 1
         else:
-            value = _frame_time(row, counts)
+            value = _value(row, FRAME_TIME, counts)
             if value is not None:
                 frames.append(value)
 
@@ -255,31 +306,18 @@ def build(export: Path) -> dict:
     for (_, _, time_ms), packet_applies in sorted(applies.items(), key=lambda kv: (kv[0][2], kv[0][1], kv[0][0])):
         for members in packet_applies:
             counts["force module applies"] += 1
-            character = members["Character"]["value_i64"] if "Character" in members else None
-            module = name_of(members["Module"]["value_i64"]) if "Module" in members else None
-            source_guid = members["Source"]["value_i64"] if "Source" in members else None
+            character = members.get("Character")
+            module = name_of(members.get("Module"))
+            source_guid = members.get("Source")
             source = name_of(source_guid)
             counts["force module applies with an unnamed module"] += int(module is None)
             counts["force module applies with an unnamed source"] += int(source_guid is not None and source is None)
-            if "SourceLocation" in members:
-                x, y, z = _vector(members["SourceLocation"]["value_str"])
-                if (x, y, z) == (None, None, None):
-                    counts["rows with no usable value"] += 1
-            else:
-                x, y, z = (None,) * 3
-
-            def member(key, field="value_i64", _members=members):
-                value = _members[key][field] if key in _members else None
-                if field == "value_f64" and value is not None and not math.isfinite(value):
-                    counts["rows with no usable value"] += 1
-                    return None
-                return value
-
+            x, y, z = members.get("SourceLocation") or (None,) * 3
             force_modules.append({
                 "time_ms": time_ms, "character_net_guid": character, "subject": bodies.get(character),
-                "module": module, "module_type": member("ModuleType"), "source": source,
-                "source_net_guid": source_guid, "duration": member("Duration", "value_f64"),
-                "handle_number": member("HandleNumber"), "net_timestamp": member("NetTimestamp", "value_f64"),
+                "module": module, "module_type": members.get("ModuleType"), "source": source,
+                "source_net_guid": source_guid, "duration": members.get("Duration"),
+                "handle_number": members.get("HandleNumber"), "net_timestamp": members.get("NetTimestamp"),
                 "source_x": x, "source_y": y, "source_z": z})
 
     profiles = []
@@ -317,7 +355,7 @@ def build(export: Path) -> dict:
                                 "visits": dict(sorted(Counter(visits).items()))},
         })
         counts["manifest players without a loadout"] += loadout is None
-    counts["loadouts of players not in the manifest"] = sum(s not in set(players.values()) for s in loadouts)
+    counts["loadouts of players not in the manifest"] = len(loadouts.keys() - players.values())
 
     modules = Counter(f["module"] for f in force_modules)
     summary = {

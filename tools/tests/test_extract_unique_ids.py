@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import DEEP_JSON, ExportTestCase, denied_stat, read_parquet, run_cli
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import extract_unique_ids as unique_ids
 
@@ -55,12 +54,7 @@ def checkpoint_row(t, packet, actor, field_name, raw, bit_count, value_str=None,
     }
 
 
-class UniqueIdFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class UniqueIdFixture(ExportTestCase):
     def write(self, rows, *, checkpoint_rows=None, players=None,
               build="++Ares-Core+release-test"):
         ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
@@ -157,6 +151,47 @@ class DecodeTests(UniqueIdFixture):
         self.assertEqual(by_id[SUBJECT_A]["typed_mismatches"], 1)
         self.assertEqual(by_id[SUBJECT_B]["typed_malformed"], 1)
 
+    def test_duplicate_and_nonfinite_typed_json_are_malformed_never_matches(self):
+        raw, count = unique_window()
+        typed_values = [
+            '{"prefix":0,"prefix":248,"type":"Riot","id":"' + SUBJECT_A + '"}',
+            '{"prefix":248,"type":"Riot","id":"' + SUBJECT_B + '","id":"' + SUBJECT_A + '"}',
+            '{"prefix":248,"type":"Riot","id":"' + SUBJECT_A + '","type":"Riot"}',
+            '{"prefix":NaN,"type":"Riot","id":"' + SUBJECT_A + '"}',
+            '{"prefix":1e309,"type":"Riot","id":"' + SUBJECT_A + '"}',
+        ]
+        rows = [row(100 + i, i + 1, 10, "UniqueId", raw, count, value)
+                for i, value in enumerate(typed_values)]
+        document = self.build(rows)
+        counts = document["counts"]
+        self.assertEqual(counts["decoded rows"], len(typed_values))
+        self.assertEqual(counts["typed values matching the decoded value"], 0)
+        self.assertEqual(counts["typed values disagreeing with the decoded value"], 0)
+        self.assertEqual(counts["rows with malformed typed JSON"], len(typed_values))
+        self.assertEqual(document["identities"][0]["typed_malformed"], len(typed_values))
+
+    def test_deeply_nested_typed_json_is_malformed_not_fatal(self):
+        raw, count = unique_window()
+        document = self.build([row(100, 1, 10, "UniqueId", raw, count, DEEP_JSON)])
+        counts = document["counts"]
+        self.assertEqual(counts["typed values matching the decoded value"], 0)
+        self.assertEqual(counts["rows with malformed typed JSON"], 1)
+
+    def test_typed_wrong_shape_disagrees_without_being_called_malformed(self):
+        raw, count = unique_window()
+        typed_values = [
+            '{"prefix":248,"type":"Riot"}',
+            '{"prefix":248,"type":"Riot","id":"' + SUBJECT_A + '","extra":1}',
+            '{"prefix":248.0,"type":"Riot","id":"' + SUBJECT_A + '"}',
+            '{"prefix":"248","type":"Riot","id":"' + SUBJECT_A + '"}',
+        ]
+        rows = [row(100 + i, i + 1, 10, "UniqueId", raw, count, value)
+                for i, value in enumerate(typed_values)]
+        counts = self.build(rows)["counts"]
+        self.assertEqual(counts["typed values matching the decoded value"], 0)
+        self.assertEqual(counts["typed values disagreeing with the decoded value"], len(typed_values))
+        self.assertEqual(counts["rows with malformed typed JSON"], 0)
+
     def test_utf16_fstrings_decode_exactly(self):
         raw, count = unique_window(subject="abcdefghijklmno", wide=True)
         self.assertEqual((len(raw), count), (51, 408))
@@ -237,6 +272,14 @@ class DecodeTests(UniqueIdFixture):
         self.assertEqual(counts["decoded ids seen on more than one row"], 1)
         self.assertEqual(document["identities"][0]["rows"], 2)
 
+    def test_missing_group_path_closes_the_input(self):
+        raw, count = unique_window()
+        self.write([row(100, 1, 10, "UniqueId", raw, count)])
+        path = self.export / "fields.parquet"
+        pq.write_table(read_parquet(path).drop(["group_path"]), path)
+        with self.assert_parquet_error(KeyError, "group_path"):
+            unique_ids.build(self.export)
+
     def test_main_and_checkpoint_tables_are_processed_separately(self):
         raw_a, count = unique_window(subject=SUBJECT_A)
         raw_b, _ = unique_window(subject=SUBJECT_B)
@@ -260,23 +303,29 @@ class DecodeTests(UniqueIdFixture):
 
 
 class CliTests(UniqueIdFixture):
+    def test_an_unsupported_arrow_cast_is_a_clean_input_failure(self):
+        self.write([])
+        pq.write_table(pa.table({"field_name": [[1]]}), self.export / "fields.parquet")
+        out = self.root / "report.json"
+        self.assert_export_refused(unique_ids.main, self.export, out, prior=b"previous")
+
     def test_cli_writes_json_prints_every_counter_including_zeros_and_is_deterministic(self):
         raw, count = unique_window()
         self.write([row(100, 1, 10, "UniqueId", raw, count, typed_json())])
         out = self.root / "unique_ids.json"
-        code, stdout, stderr = run_cli(unique_ids.main, "--export", self.export, "--out", out)
-        self.assertEqual((code, stderr), (0, ""))
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], unique_ids.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(unique_ids.COUNT_KEYS))
-        for key in unique_ids.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("  prefixes: {'248': 1}", stdout)
-        self.assertIn("  types: {'Riot': 1}", stdout)
-        self.assertIn("1 row(s): 1 decoded, 1 main, 0 checkpoint", stdout)
-        first = out.read_bytes()
-        run_cli(unique_ids.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            unique_ids, out,
+            "  prefixes: {'248': 1}",
+            "  types: {'Riot': 1}",
+            "1 row(s): 1 decoded, 1 main, 0 checkpoint")
+
+    def test_denied_checkpoint_table_fails_instead_of_publishing_main_only(self):
+        raw, count = unique_window()
+        export = self.write([row(100, 1, 10, "UniqueId", raw, count, typed_json())],
+                            checkpoint_rows=[checkpoint_row(100, 1, 20, SUBJECT_FIELD, raw, count)])
+        out = self.root / "unique_ids.json"
+        with denied_stat(export / "checkpoint_fields.parquet"):
+            self.assert_export_refused(unique_ids.main, export, out)
 
     def test_unusable_input_exits_one_and_writes_nothing(self):
         out = self.root / "unique_ids.json"
@@ -292,13 +341,33 @@ class CliTests(UniqueIdFixture):
         self.assertIn("fields.parquet", stderr)
         self.assertFalse(out.exists())
 
+    def test_invalid_manifest_text_does_not_replace_an_identity_report(self):
+        out = self.root / "unique_ids.json"
+        result = self.build([], build=None, players=[{}, {"subject": ""}, {"subject": None}])
+        self.assertIsNone(result["build"])
+        self.assertEqual(result["counts"]["manifest players without a subject"], 3)
+        for key in ("subject", "replay_build"):
+            for value in (0, False, ["other"], {}, 123):
+                with self.subTest(key=key, value=value):
+                    options = {"players": [{"subject": value}]} if key == "subject" else {"build": value}
+                    self.write([], **options)
+                    stderr = self.assert_export_refused(unique_ids.main, self.export, out, prior=b"previous")
+                    self.assertIn(key, stderr)
+
+    def test_duplicate_manifest_keys_are_rejected_as_unusable_input(self):
+        raw, count = unique_window()
+        export = self.write([row(100, 1, 10, "UniqueId", raw, count)])
+        manifest = ('{"replay_build":"x",'
+                    '"players":[{"subject":"' + SUBJECT_B + '"}],'
+                    '"players":[{"subject":"' + SUBJECT_A + '"}]}')
+        (export / "manifest.json").write_text(manifest, encoding="utf-8", newline="\n")
+        out = self.root / "unique_ids.json"
+        code, stdout, stderr = run_cli(unique_ids.main, "--export", export, "--out", out)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("cannot read manifest.json", stderr)
+        self.assertFalse(out.exists())
+
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         raw, count = unique_window()
         self.write([row(100, 1, 10, "UniqueId", raw, count)])
-        for target in (Path(unique_ids.__file__), self.export / "fields.parquet"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(unique_ids.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(unique_ids, "fields.parquet")

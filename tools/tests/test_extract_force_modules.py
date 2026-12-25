@@ -15,6 +15,7 @@ import test_gameplay_effects as gas
 import test_input_actions as inputs
 
 import extract_force_modules as tool
+import rope_evidence
 
 USER = "/Script/ShooterGame.InteractableUserComponent"
 ROPE = "FXC_Ascender_OnRope_C"
@@ -242,6 +243,16 @@ class IntegrationTests(TempDirTestCase):
             self.assertTrue(calls[-1]["parameters"][0]["raw_bits_hex"])
             self.assertEqual(len(load(out, "ropes")), 1)
 
+    def test_a_float_victim_cannot_link_a_death_to_a_handle(self):
+        root = self.tmp()
+        src = fixture(root, force.rpc())
+        pq.write_table(pa.table({"group": ["characterDeath"], "time1": [92], "word1": [20.]}),
+                       src / "events.parquet")
+        out = root / "report"
+        code, text, _ = run_cli(tool.main, "--export-dir", src, "--out-dir", out)
+        self.assertEqual((code, text), (1, ""))
+        self.assertFalse(out.exists())
+
     def test_tags_keep_exact_hit_indices_and_the_wall_flag(self):
         _, hit = damage.notification()
         fields = [r for _, r in hit] + force.rpc(kind=0, omit=(2, 5, 9))
@@ -274,6 +285,17 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(load(out, "handles")[0]["damage_row_ordinals"], [])
         self.assertEqual(load(out, "damage")[0]["parameters"][4]["raw_bits_hex"], "01")
 
+    def test_failed_observation_write_closes_the_reader(self):
+        src = fixture(self.tmp(), rope())
+        with self.assert_failed_write_closes_readers(tool, "observations.ndjson") as out:
+            tool.extract(src, out)
+
+    def test_failed_rope_record_write_closes_the_reader(self):
+        src = fixture(self.tmp(), rope())
+        with self.assert_failed_write_closes_readers(
+                rope_evidence, "rope_evidence.ndjson", when=lambda record: record["kind"] != "input") as out:
+            tool.extract(src, out)
+
     def test_rejection_preserves_raw_and_fails_the_cli(self):
         root = self.tmp()
         bad = dict(force.cleanup(), bit_count=1, raw_bits=b"\1")
@@ -286,3 +308,6 @@ class IntegrationTests(TempDirTestCase):
         self.assertIsNone(raw["event"])
         self.assertEqual(raw["parameters"][0]["raw_bits_hex"], "01")
         self.assertFalse(any(root.glob(".force-*")))
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), rope()))

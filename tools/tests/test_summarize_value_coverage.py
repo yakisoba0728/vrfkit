@@ -1,10 +1,14 @@
 """Physical coverage counts rows once and never substitutes truthiness for null."""
+import io
 import json
+import sys
+from pathlib import Path
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_stat, run_cli
 import summarize_value_coverage as coverage
 
 
@@ -39,6 +43,15 @@ class PhysicalCoverageTests(TempDirTestCase):
         self.assertEqual(main["typed_fraction"], 0.8)
         self.assertEqual((cp["exports_with_table"], cp["rows"], cp["typed_rows"]), (1, 5, 4))
 
+    def test_inaccessible_checkpoint_excludes_the_whole_export(self):
+        self.write(self.root)
+        self.write(self.root, "checkpoint_fields.parquet")
+        with denied_stat(self.root / "checkpoint_fields.parquet"):
+            report = coverage.summarize([self.root], 1)
+        self.assertFalse(report["complete"])
+        self.assertIn("Permission denied", report["errors"][0]["error"])
+        self.assertEqual(report["tables"]["fields"]["rows"], 0)
+
     def test_export_leftovers_beside_an_export_are_not_counted(self):
         """`vrfkit export` siblings are not exports, and the report says so."""
         self.write(self.root / "pub2")
@@ -49,6 +62,8 @@ class PhysicalCoverageTests(TempDirTestCase):
         expected_skipped = [str((self.root / name).resolve()) for name in (
             ".pub2.vrfkit-previous-4242-7", ".pub2.vrfkit-staging-55396-0")]
 
+        previous = self.root / ".pub2.vrfkit-previous-4242-7"
+        self.assertEqual(coverage.discover([previous]), [previous.resolve()])
         self.assertEqual(coverage.discover([self.root]), [(self.root / "pub2").resolve()])
         code, output, _ = run_cli(coverage.main, self.root, "--jobs", "1")
         report = json.loads(output)
@@ -97,6 +112,80 @@ class PhysicalCoverageTests(TempDirTestCase):
         report = json.loads(output)
         self.assertEqual((code, report["complete"], report["successful_exports"]), (1, False, 1))
         self.assertIn("manifest.json", report["errors"][0]["error"])
+
+    def test_malformed_manifest_is_a_per_export_failure(self):
+        broken = self.root / "broken"
+        self.write(broken)
+        self.write(self.root / "valid")  # An empty object suffices.
+        for raw in (b'{"x":', b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1e309}',
+                    b"[]", b"null", b'{"a":"\xff"}'):
+            with self.subTest(raw=raw):
+                (broken / "manifest.json").write_bytes(raw)
+                code, output, _ = run_cli(coverage.main, self.root)
+                report = json.loads(output)
+                self.assertEqual((code, report["complete"], report["successful_exports"]), (1, False, 1))
+                self.assertEqual([e["export"] for e in report["errors"]], [str(broken.resolve())])
+                self.assertEqual(report["tables"]["fields"]["rows"], 5)
+
+    def test_manifest_without_a_table_counts_as_a_failed_export(self):
+        self.write(self.root / "good")
+        (self.root / "unrelated").mkdir()
+        broken = self.root / "broken"
+        broken.mkdir()
+        (broken / "manifest.json").write_text("{}", encoding="utf-8")
+        for source, good in ((broken, 0), (self.root, 1)):
+            with self.subTest(source=source):
+                code, output, _ = run_cli(coverage.main, source)
+                self.assertEqual(code, 1)
+                report = json.loads(output)
+                self.assertEqual((report["export_count"], report["successful_exports"]), (good + 1, good))
+                self.assertEqual([e["export"] for e in report["errors"]], [str(broken.resolve())])
+                self.assertIn("fields.parquet", report["errors"][0]["error"])
+                self.assertEqual(report["tables"]["fields"]["rows"], 5 * good)
+
+    def test_unencodable_missing_root_fails_cleanly_on_a_strict_console(self):
+        missing = self.root / "\uacb0\uacfc"
+        code, output, error = run_cli(coverage.main, missing, encoding="cp1252")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("FAILED: ", error)
+        self.assertIn("\\uacb0\\uacfc", error)
+
+    def test_every_column_overlap_combination_is_counted_once(self):
+        path = self.root / "combinations.parquet"
+        pq.write_table(pa.table({
+            "value_i64": pa.array([0 if mask & 1 else None for mask in range(16)], type=pa.int64()),
+            "value_f64": pa.array([0.0 if mask & 2 else None for mask in range(16)], type=pa.float64()),
+            "value_bool": pa.array([False if mask & 4 else None for mask in range(16)], type=pa.bool_()),
+            "value_str": pa.array(["" if mask & 8 else None for mask in range(16)]).dictionary_encode(),
+        }), path)
+        counts = coverage.count_table(path)
+        self.assertEqual((counts["rows"], counts["typed_rows"], counts["multi_value_rows"]), (16, 15, 11))
+
+    def test_dictionary_null_word_is_neither_a_value_nor_an_overlap(self):
+        self.write(self.root)
+        path = self.root / "fields.parquet"
+        with pq.ParquetFile(path) as reader:
+            table = reader.read(columns=list(coverage.VALUE_COLUMNS))
+        # Parquet cannot write a null dictionary word. Supply it at the batch boundary.
+        words = pa.DictionaryArray.from_arrays([1, None, 0, 1, 0], ["", None])
+        table = table.set_column(table.schema.get_field_index("value_str"), "value_str", words)
+        with mock.patch.object(pq.ParquetFile, "iter_batches", return_value=table.to_batches()):
+            self.assertEqual(coverage.count_table(path),
+                             dict(rows=5, typed_rows=4, untyped_rows=1, multi_value_rows=1))
+
+    def test_discovery_permission_error_is_an_input_failure(self):
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            code, output, error = run_cli(coverage.main, str(self.root))
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("FAILED: denied", error)
+
+    def test_output_write_error_is_a_controlled_failure(self):
+        self.write(self.root / "pub")
+        stderr = io.StringIO()
+        stdout = mock.Mock(write=mock.Mock(side_effect=OSError("disk full")))
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            code = coverage.main([str(self.root)])
+        self.assertEqual((code, stderr.getvalue()), (2, "FAILED: disk full\n"))
 
     def test_empty_table_has_unknown_fraction_and_schema_is_required(self):
         empty = self.root / "fields.parquet"

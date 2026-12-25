@@ -78,7 +78,7 @@ def _marker(row, name, *, terminated=False):
     typed(row, None)
     _identity(row, name)
     expected = (9, b"\0\0") if terminated else (0, None)
-    if (row["bit_count"], row["raw_bits"]) != expected:
+    if type(row["bit_count"]) is not int or (row["bit_count"], row["raw_bits"]) != expected:
         raise WireError("armor_marker")
 
 

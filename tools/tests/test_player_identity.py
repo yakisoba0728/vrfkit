@@ -143,6 +143,58 @@ class PlayerBodiesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "u32"):
             self.bodies([spawned(256, -1, 66)])
 
+    def test_malformed_players_cannot_masquerade_as_an_empty_roster(self):
+        for manifest in ([], {"players": [1]}, {"players": None}, {"players": {}}):
+            with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, "manifest"):
+                identity.player_bodies(manifest, [])
+
+    def test_row_actor_and_clocks_must_be_exact_u32(self):
+        for key in ("actor_net_guid", "time_ms", "packet_id"):
+            for bad in (None, False, True, 256.5, 256.0, "256", -1, 1 << 32, float("inf")):
+                row = dict(spawned(256, 1510, 66), **{key: bad})
+                with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, "u32"):
+                    identity.player_bodies(MANIFEST, [row])
+
+    def test_manifest_guids_must_be_exact_u32(self):
+        for key in ("actor_net_guid", "character_net_guid"):
+            for bad in (False, True, 256.5, 256.0, "256", "", -1, 1 << 32,
+                        float("inf"), []):
+                player = {"actor_net_guid": 256, "subject": "s", "character_net_guid": 1510}
+                player[key] = bad
+                with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, "u32"):
+                    identity.player_bodies({"players": [player]}, [spawned(256, 1510, 66)])
+
+    def test_character_net_guids_must_be_a_u32_list(self):
+        for bad in (None, 1510, "1510", [1510.0], [True], ["1510"],
+                    [1510, {}], [-1], [1 << 32]):
+            player = {"actor_net_guid": 256, "subject": "s",
+                      "character_net_guid": 1510, "character_net_guids": bad}
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "u32|list"):
+                identity.player_bodies({"players": [player]}, [spawned(256, 1510, 66)])
+
+    def test_manifest_subject_must_be_a_string_or_null(self):
+        for bad in ([], {}, ["s"], 1, True, 1.5):
+            player = {"actor_net_guid": 256, "subject": bad, "character_net_guid": 1510}
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "subject"):
+                identity.player_bodies({"players": [player]}, [spawned(256, 1510, 66)])
+
+    def test_subject_index_keeps_legacy_subjects_and_idempotent_player_states(self):
+        players = [{"actor_net_guid": 1, "subject": ""}, {"actor_net_guid": 2},
+                   {"actor_net_guid": 3, "subject": "s"}, {"actor_net_guid": 4, "subject": "s"}]
+        self.assertEqual(identity.manifest_subjects({"players": players + players}),
+                         {1: "", 2: None, 3: "s", 4: "s"})
+        self.assertEqual(identity.manifest_subjects({}), {})
+
+    def test_legacy_zero_character_and_empty_subject_stay_accepted(self):
+        manifest = {"players": [
+            {"actor_net_guid": 256, "subject": "s", "character_net_guid": 0},
+            {"actor_net_guid": 248, "subject": "", "character_net_guid": 990,
+             "character_net_guids": [990]},
+            {"actor_net_guid": 300}]}
+        bodies = identity.player_bodies(manifest, [spawned(256, 1510, 66)])
+        self.assertEqual(bodies.subjects, {1510: "s", 990: ""})
+        self.assertEqual(bodies.counts["manifest_history_disagreements"], 1)
+
 
 class ManifestBodyListTests(unittest.TestCase):
     """The manifest's `character_net_guids` must equal the fields' history in last-write order."""

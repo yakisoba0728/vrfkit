@@ -6,26 +6,21 @@ reported amount. A rejection is recorded and makes the command exit 1.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
-import json
-from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
 import combat_stream as stream
 from continuous_effects import split_calls
+from damage_arrays import LIFE
 import damage_calls as damage
-from effect_links import write_line
 from extract_section_observations import FIELDS
 import health_calls as health
 from health_history import Intervals, Sections
 from health_sources import BODY, TIME, Sources
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = stream.INPUTS
 SOURCES = (*stream.SOURCES, "extract_health.py", "health_calls.py", "health_history.py", "health_sources.py",
@@ -55,8 +50,10 @@ def _groups(export, roster):
     pattern = "^(" + "|".join(FUNCTIONS) + r")(\.|$)"
 
     def mask(batch):
-        route = pc.and_(pc.equal(text(batch, "group_path"), health.CNC), pc.is_in(batch.column("handle"), slots))
-        return pc.or_kleene(route, pc.match_substring_regex(text(batch, "field_name"), pattern))
+        group = text_mask(batch, "group_path", pc.equal, health.CNC)
+        route = pc.and_(group, pc.is_in(batch.column("handle"), slots))
+        return pc.or_kleene(route, text_mask(batch, "field_name",
+                                             pc.match_substring_regex, pattern))
 
     yield from split_calls(iter_selected(export / "fields.parquet", FIELDS, mask), HEADS)
 
@@ -70,9 +67,10 @@ def _history(export, reader):
     times = pa.array(sorted({t for _, t in reader.calls if t is not None}), pa.uint32())
 
     def mask(batch):
-        name = text(batch, "field_name")
-        refs = pc.and_(pc.is_in(name, names), pc.is_in(batch.column("actor_net_guid"), actors))
-        clocks = pc.and_(pc.equal(name, TIME), pc.is_in(batch.column("time_ms"), times))
+        refs = pc.and_(text_mask(batch, "field_name", pc.is_in, names),
+                       pc.is_in(batch.column("actor_net_guid"), actors))
+        clocks = pc.and_(text_mask(batch, "field_name", pc.equal, TIME),
+                         pc.is_in(batch.column("time_ms"), times))
         return pc.or_kleene(refs, clocks)
 
     for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
@@ -90,7 +88,8 @@ def _windows(rows, call):
     if call["status"] != "decoded":
         return stream.windows(rows, call)
     return [{"physical_row_ordinal": i, "raw_bits_hex": r["raw_bits"].hex(),
-             **{k: r[k] for k in ("handle", "field_name", "bit_count", "compatible_checksum")}} for i, r in rows]
+             "handle": r["handle"], "field_name": r["field_name"], "bit_count": r["bit_count"],
+             "compatible_checksum": r["compatible_checksum"]} for i, r in rows]
 
 
 def _call(rows, component, hits):
@@ -102,7 +101,7 @@ def _call(rows, component, hits):
         if fn in damage.CALLS:
             params = hits.decode(rows)
             item.update(parameters=params, function=fn)
-            if changes := params.get("LifeChangeEvents"):
+            if changes := params.get(LIFE):
                 item["amount_residual"] = params["DamageTaken"] + sum(e["DeltaLife"] for e in changes)
         else:
             item.update(component.decode(rows))
@@ -144,7 +143,17 @@ class Health:
                 if call["amount_residual"] is not None:
                     self.counts["compared_amounts"] += 1
                     self.counts["different_amounts"] += abs(call["amount_residual"]) > EPSILON
-            yield call
+            balances = self.sections.observe(call)
+            for record in balances:
+                self._compare(record)
+            if call["function"] in damage.CALLS:
+                continue
+            # The calls and balances are already on disk. Sweeps and links
+            # need only scalar parameters. Rejections still veto clock ties.
+            if params := call["parameters"]:
+                params.pop(LIFE, None)
+                params.pop(health.BY_SECTION, None)
+            yield call, self.intervals.leading(balances)
 
     def _compare(self, record):
         for ref, total, matches in (("residual", "prior_sections", "balanced"),
@@ -156,7 +165,7 @@ class Health:
             self.counts["opposite_balanced"] += abs(record["opposite_residual"]) <= EPSILON
         self.emit("balances", record)
 
-    def _link(self, call, proof, balances):
+    def _link(self, call, proof, leading):
         for key in ("recipient", "sender", "controller", "origin"):
             self.counts[key + "s"] += proof[key] is not None
         basis = proof["clock_basis"]
@@ -164,21 +173,18 @@ class Health:
             basis = "ambiguous" if len(proof["clock_rows"]) > 1 else "missing"
         self.counts[basis + "_clocks"] += 1
         self.emit("links", proof)
-        diff = self.intervals.observe(call, proof["transform_time"], balances)
+        diff = self.intervals.link(call, proof["transform_time"], leading)
         if diff:
             self.emit("intervals", diff)
 
     def run(self, export):
         calls = list(self._read(export))
-        reader = Sources(self.roster, (x for x in calls if x["function"] not in damage.CALLS))
+        reader = Sources(self.roster, (call for call, _ in calls))
         for item in _history(export, reader):
             self.emit("history", item)
-        for call in calls:
-            records = self.sections.observe(call)
-            for record in records:
-                self._compare(record)
+        for call, leading in calls:
             if call["function"] in health.CALLS:
-                self._link(call, reader.describe(call), records)
+                self._link(call, reader.describe(call), leading)
         for group in self.sections.sweeps():
             self.counts["complete_sweeps"] += group["complete"]
             self.counts["changing_sweeps"] += not group["same_balances"]
@@ -188,15 +194,12 @@ class Health:
 
 def write(export, stage):
     roster = stream.roster(export)
-    with ExitStack() as stack:
-        files = {name: stack.enter_context((stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         report = Health(roster, files)
         report.run(export)
     return {"schema_version": 1, "replay_build": roster.build, "counts": report.counts,
             "rejection_reasons": report.reasons, "decoded_functions": report.functions, "balance_tolerance": EPSILON,
-            "output_sha256": {p.name: sha(p) for p in stage.glob("*.ndjson")},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out):
@@ -204,18 +207,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir)
-    except (OSError, KeyError, TypeError, ValueError, pa.ArrowException) as error:
-        print(f"health input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "health", argv)
 
 
 if __name__ == "__main__":

@@ -148,8 +148,10 @@ class TestHealthCalls(unittest.TestCase):
             for field, value in (("handle", 999), ("group_path", ROOT), ("object_net_guid", 83),
                                  ("actor_net_guid", 81), ("channel_index", 13)):
                 self.rejected(decoder(), [(i, dict(r, **{field: value})) for i, r in rows])
-            self.rejected(decoder(), edit(rows, 1, packet_id=16))
-            self.rejected(decoder(), edit(rows, 2, time_ms=200))
+                self.rejected(decoder(), edit(rows, 2, **{field: value}))
+            for i in range(len(rows)):
+                self.rejected(decoder(), edit(rows, i, packet_id=16))
+                self.rejected(decoder(), edit(rows, i, time_ms=200))
         self.rejected(decoder(), [])
         self.rejected(decoder(VERSION + "13.00"), call())
         self.rejected(decoder(VERSION + "11.10", decl(OLD)), call(DECAY, build=OLD))
@@ -197,6 +199,15 @@ class TestHealthCalls(unittest.TestCase):
         result = decoder().decode(call(amount=3.))
         self.assertEqual(result["parameters"]["HealTaken"], 3.)
         self.assertEqual(result["parameters"]["LifeChangeBySection"][0]["DeltaLife"], 0.5)
+
+    def test_result_and_parameter_key_order(self):
+        result = decoder().decode(call())
+        self.assertEqual(list(result), ["function", "parameters"])
+        self.assertEqual(list(result["parameters"]), ["HealTaken", "LifeChangeBySection",
+                                                      "EventInstigator", "EventInstigatorPawn", "HealCauser"])
+        result = decoder().decode(call(RESET))
+        self.assertEqual(list(result["parameters"]), ["LifeChangeEvents", "bAliveOnServer", "Character",
+                                                      "NetTimestamp", "RespawnNumber", "LifeChangeEventIndex"])
 
     def test_placed_heal_ends_at_parent_and_checks_the_entire_static_chain(self):
         level = "Ascent_Gameplay_Dynamic"

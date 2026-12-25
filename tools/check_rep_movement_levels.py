@@ -27,7 +27,6 @@ input is counted, not failed -- one replay holds few of them -- unless
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import re
 import statistics
@@ -35,12 +34,14 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.compute as pc
-from wire_bits import read_parquet
 
+from atomic_io import console, load_manifest
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
 from validate_type_evidence import decode_exact
+from wire_bits import iter_selected, read_parquet, text_mask
 
 FIELD = "ReplicatedMovement"
 SRC = Path(__file__).resolve().parents[1] / "crates" / "vrf-decode" / "src"
@@ -100,19 +101,22 @@ def decode(raw: bytes | None, bits: int):
 
 
 def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, stationary: set[str]) -> int:
-    build = json.loads((export / "manifest.json").read_text(encoding="utf-8")).get(
-        "replay_build", "?")
+    build = load_manifest(export).get("replay_build", "?")
+    if not isinstance(build, str):
+        raise ValueError("invalid replay_build")
     actors = read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)
     actors = actors.filter(pc.and_(pc.equal(actors["event"], "open"),
                                    pc.is_valid(actors["spawn_x"])))
     spawns = {(c, g, t): (cls, (x, y, z)) for t, c, g, cls, x, y, z in zip(
         *(actors[n].to_pylist() for n in ACTOR_COLUMNS if n != "event"))
-        if math.hypot(x, y, z) >= MIN_SPAWN}
-    fields = read_parquet(export / "fields.parquet", columns=FIELD_COLUMNS,
-                           filters=[("field_name", "==", FIELD)])
+        if all(v is not None and math.isfinite(v) for v in (x, y, z))
+        and math.hypot(x, y, z) >= MIN_SPAWN}
+    rows = 0
     last = {}
-    for t, c, g, group, checksum, bits, raw, text in zip(
-            *(fields[n].to_pylist() for n in FIELD_COLUMNS)):
+    for _ordinal, (t, c, g, group, checksum, bits, raw, text, _field) in iter_selected(
+            export / "fields.parquet", [*FIELD_COLUMNS, "field_name"],
+            lambda batch: text_mask(batch, "field_name", pc.equal, FIELD), as_tuple=True):
+        rows += 1
         s = stats.setdefault(group, ClassStats())
         s.rows += 1
         s.typed += text is not None
@@ -146,7 +150,7 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
                 s.steps.append((step / dt, speed))
         last[(c, g)] = (t, packed, velocity)
     unjoined.update(cls for cls, _spawn in spawns.values())
-    return fields.num_rows
+    return rows
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -213,14 +217,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         exports = discover_exports(args.roots)
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        declared = declared_types()
+        stationary = {g for g, t in declared.items() if isinstance(t, tuple) and t[0] == "Stationary"}
+        stats: dict[str, ClassStats] = {}
+        unjoined = Counter()
+        rows = sum(read_export(export, stats, unjoined, stationary) for export in exports)
+    except (KeyError, OSError, TypeError, ValueError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
-    declared = declared_types()
-    stationary = {g for g, t in declared.items() if isinstance(t, tuple) and t[0] == "Stationary"}
-    stats: dict[str, ClassStats] = {}
-    unjoined = Counter()
-    rows = sum(read_export(export, stats, unjoined, stationary) for export in exports)
     builds = set().union(*(s.builds for s in stats.values())) if stats else set()
     print(f"exports {len(exports)}, builds {len(builds)}, {FIELD} rows {rows:,}, "
           f"classes {len(stats)}")

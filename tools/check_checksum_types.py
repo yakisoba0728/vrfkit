@@ -49,9 +49,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 import overlay_mirror
-from atomic_io import atomic_write_text, export_inputs, refuse_input_path
+from atomic_io import (atomic_write_text, console, export_inputs, is_dir, is_file, refuse_input_path,
+                       strict_json_loads)
 import export_scan
-from export_scan import is_generated_sibling
 
 REPO = Path(__file__).resolve().parents[1]
 DECODE_SRC = REPO / "crates" / "vrf-decode" / "src"
@@ -255,10 +255,17 @@ def spelling_universe(objects=()) -> tuple:
     return tuple(dict.fromkeys(spellings))
 
 
+_FIELD_TYPE_RE = re.compile(r"(?:FieldType::)?(\w+)(?:\s*\{(.*)\})?")
+
+
 def parse_field_type(text: str) -> tuple[str, dict]:
     """`FieldType::X { k: v, .. }` (any whitespace) -> `("X", {k: v})`."""
+    if "{" not in text:
+        variant = text.strip().removeprefix("FieldType::")
+        if variant.isascii() and variant.isidentifier():
+            return variant, {}
     text = " ".join(text.split())
-    m = re.fullmatch(r"(?:FieldType::)?(\w+)(?:\s*\{(.*)\})?", text)
+    m = _FIELD_TYPE_RE.fullmatch(text)
     if not m:
         raise ValueError(f"unparsable FieldType: {text!r}")
     params = {}
@@ -367,16 +374,10 @@ def export_dirs(corpus: Path | None, exports) -> tuple[list[Path], list[Path]]:
     backup siblings an interrupted export leaves are skipped and listed.
     """
     found = [Path(e) for e in exports or []]
-    skipped = []
-    if corpus is not None:
-        for child in sorted(corpus.iterdir()):
-            if not child.is_dir():
-                continue
-            if is_generated_sibling(child.name):
-                skipped.append(child)
-            elif (child / "manifest.json").is_file():
-                found.append(child)
-    return found, skipped
+    if corpus is None:
+        return found, []
+    children, skipped = export_scan.child_exports(corpus, "manifest.json")
+    return found + children, skipped
 
 
 def load_declarations(dirs) -> tuple[dict, collections.Counter]:
@@ -384,11 +385,8 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
     ids: dict = {}
     counts = collections.Counter()
 
-    def add(build, group, name, handle, checksum, seen):
+    def add(build, group, name, handle, checksum):
         key = (group, name, handle, checksum)
-        if key in seen:
-            return
-        seen.add(key)
         ident = ids.get(key)
         if ident is None:
             ident = ids[key] = Identity(group, name, handle, checksum)
@@ -396,21 +394,21 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
 
     for d in dirs:
         build, main_declared = manifest_declarations(d / "manifest.json")
-        seen: set = set()
         counts["exports"] += 1
         counts["main declarations"] += len(main_declared)
         for group, name, handle, checksum in main_declared:
-            add(build, group, name, handle, checksum, seen)
+            add(build, group, name, handle, checksum)
         groups_pq, fields_pq = d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet"
-        if groups_pq.is_file() != fields_pq.is_file():
+        has_groups = is_file(groups_pq)
+        if has_groups != is_file(fields_pq):
             raise TableError(f"{d}: incomplete checkpoint declaration table pair")
-        if groups_pq.is_file() and fields_pq.is_file():
+        if has_groups:
             counts["exports with checkpoint declarations"] += 1
             declared, orphans, unique = checkpoint_declarations(groups_pq, fields_pq)
             counts["checkpoint declarations"] += declared
             counts["checkpoint declarations without a group"] += orphans
             for group, name, handle, checksum in unique:
-                add(build, group, name, handle, checksum, seen)
+                add(build, group, name, handle, checksum)
     return ids, counts
 
 
@@ -421,7 +419,7 @@ def _require_identities(source, identities) -> None:
     for identity in identities:
         group, name, handle, checksum = identity
         if not (isinstance(group, str) and isinstance(name, str)
-                and all(type(v) is int and 0 <= v < 1 << 32 for v in (handle, checksum))):
+                and export_scan.is_u32(handle) and export_scan.is_u32(checksum)):
             raise TableError(f"{source}: declaration {identity!r} is not (path, name, u32 "
                              f"handle, u32 checksum)")
 
@@ -431,12 +429,17 @@ def manifest_declarations(path: Path) -> tuple[str, list]:
     A manifest not shaped as manifest.rs writes it raises TableError (exit 2),
     not a traceback with a mismatch's exit code."""
     try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        build = str(manifest.get("replay_build") or "?").removeprefix("++Ares-Core+release-")
-        declared = [(group["path"], f["name"], f["handle"], f["compatible_checksum"])
-                    for group in export_scan.manifest_groups(manifest)
-                    for f in group.get("fields") or []]
-    except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+        manifest = strict_json_loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must contain a JSON object")
+        build = manifest.get("replay_build", "?")  # Absent in the checksum fixture.
+        if not isinstance(build, str) or not build:
+            raise ValueError("invalid replay_build")
+        build = build.removeprefix("++Ares-Core+release-")
+        declared = [(group, f["name"], f["handle"], f["compatible_checksum"])
+                    for group, fields in export_scan.declaration_groups(manifest)
+                    for f in fields]
+    except (OSError, ValueError, KeyError) as exc:
         raise TableError(f"{path}: {type(exc).__name__}: {exc}") from exc
     _require_identities(path, declared)
     return build, declared
@@ -449,22 +452,34 @@ def checkpoint_declarations(groups_pq: Path, fields_pq: Path):
     import pyarrow as pa
     import pyarrow.compute as pc
 
+    keys = export_scan.CHECKPOINT_KEYS
     try:
         groups, fields = export_scan.read_checkpoint_declarations(groups_pq, fields_pq)
-        joined = fields.join(groups, keys=export_scan.CHECKPOINT_KEYS, join_type="left outer")
     except (pa.ArrowException, OSError) as exc:
         raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: "
                          f"{exc}") from exc
-    if joined.num_rows != fields.num_rows:
-        # Two groups under one (checkpoint, ordinal): which one a field
-        # belongs to is ambiguous, and guessing would type it against either.
-        raise TableError(f"{groups_pq}: a (checkpoint_index, ordinal) key names more than one group")
-    orphans = joined.num_rows - pc.sum(pc.is_valid(joined["group_path"])).as_py() if joined.num_rows else 0
+    for source, table in ((groups_pq, groups), (fields_pq, fields)):
+        nulls = [key for key in keys if table.column(key).null_count]
+        if nulls:
+            raise TableError(f"{source}: null checkpoint declaration key(s) {', '.join(nulls)}; "
+                             f"the export schema writes them as non-null u32")
+    try:
+        joined, _ = export_scan.join_checkpoint_declarations(groups, fields)
+    except pa.ArrowException as exc:
+        raise TableError(f"{groups_pq.parent}: checkpoint declarations cannot be read: {exc}") from exc
+    except ValueError as exc:
+        raise TableError(f"{groups_pq}: {exc}") from exc
+    orphans = joined["group_path"].null_count
     keys = ["group_path", "rendered_name", "handle", "compatible_checksum"]
     unique = joined.filter(pc.is_valid(joined["group_path"])).group_by(keys).aggregate([])
-    cols = [unique.column(k).to_pylist() for k in keys]
-    identities = list(zip(*cols))
-    _require_identities(fields_pq, identities)
+    columns = [unique.column(k) for k in keys]
+    identities = list(zip(*(column.to_pylist() for column in columns)))
+    # The native non-null Arrow types already prove the identity contract.
+    # Reduced exports can use wider integers and need the per-value check.
+    if not (all(col.type in (pa.string(), pa.large_string()) for col in columns[:2])
+            and all(col.type == pa.uint32() for col in columns[2:])
+            and all(col.null_count == 0 for col in columns)):
+        _require_identities(fields_pq, identities)
     return fields.num_rows, orphans, identities
 
 
@@ -538,24 +553,32 @@ class Checker:
             self._name_states[name] = states
         return states
 
-    def _tails(self, spelling, indices):
-        key = (spelling, indices)
+    def _tails(self, spellings, indices):
+        # Cache each ordered layout once. The object layout alone can have
+        # thousands of spellings, repeated for every declared property.
+        key = (spellings, indices)
         tails = self._encoded.get(key)
         if tails is None:
-            body = spelling.lower().encode("utf-32-le")
-            tails = self._encoded[key] = [(i, body + struct.pack("<I", i)) for i in indices]
+            suffixes = [(i, struct.pack("<I", i)) for i in indices]
+            tails = []
+            for spelling in spellings:
+                body = spelling.lower().encode("utf-32-le")
+                tails.extend((spelling, i, body + suffix) for i, suffix in suffixes)
+            self._encoded[key] = tails
         return tails
 
     def _find(self, checksum, spellings, indices, states):
         """Every `Hit` among `spellings` x `states` x `indices`, where each
         state is the CRC after the name under one labelled seed."""
+        if not states:
+            return []
+        tails = self._tails(spellings, indices)
         hits = []
         for label, state in states:
-            for spelling in spellings:
-                for index, tail in self._tails(spelling, indices):
-                    self.trials += 1
-                    if zlib.crc32(tail, state) == checksum:
-                        hits.append(Hit(spelling, label, index))
+            for spelling, index, tail in tails:
+                self.trials += 1
+                if zlib.crc32(tail, state) == checksum:
+                    hits.append(Hit(spelling, label, index))
         return hits
 
     def classify(self, field_type: str, name: str, checksum: int) -> Verdict:
@@ -1154,7 +1177,7 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
     every mismatch is unexpected."""
     if outcome is None:
         outcome = ExpectedOutcome.unlisted(report, table_bad)
-    p = print
+    p = console
     p(f"inputs: {declared_counts['exports']} export(s), {declared_counts['main declarations']} main "
       f"declarations, {declared_counts['checkpoint declarations']} checkpoint declarations "
       f"({declared_counts['exports with checkpoint declarations']} exports carry them, "
@@ -1313,55 +1336,47 @@ def main(argv=None) -> int:
                     help="fail for orphan checkpoint fields or no testable identities")
     args = ap.parse_args(argv)
 
-    if args.corpus is not None and not args.corpus.is_dir():
-        print(f"FAILED: --corpus {args.corpus} is not a directory", file=sys.stderr)
-        return 2
-    dirs, skipped = export_dirs(args.corpus, args.export)
-    if args.json:
-        try:
+    try:
+        if args.corpus is not None and not is_dir(args.corpus):
+            raise ValueError(f"--corpus {args.corpus} is not a directory")
+        dirs, skipped = export_dirs(args.corpus, args.export)
+        if args.json:
             refuse_input_path(args.json, [args.expected, Path(__file__), *(
                 p for d in dirs for p in export_inputs(d))])
-        except (ValueError, OSError) as exc:
-            print(f"FAILED: {exc}", file=sys.stderr)
-            return 2
-    if not dirs:
-        print("FAILED: no export to read (give --export or --corpus)", file=sys.stderr)
-        return 2
-    missing = [d for d in dirs if not (d / "manifest.json").is_file()]
-    if missing:
-        print(f"FAILED: no manifest.json in {missing[0]}", file=sys.stderr)
-        return 2
-
-    try:
+        if not dirs:
+            raise ValueError("no export to read (give --export or --corpus)")
+        for directory in dirs:
+            if not is_file(directory / "manifest.json"):
+                raise ValueError(f"no manifest.json in {directory}")
         resolver = Resolver.from_repo()
         variants = parse_field_type_variants(DECODE_RS.read_text(encoding="utf-8"))
-    except TableError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     unknown = sorted(set(variants) - set(CPP_TYPES) - set(UNTYPED_VARIANTS))
     if unknown:
-        print(f"FAILED: FieldType variant(s) {unknown} are not classified in CPP_TYPES; "
-              f"add their C++ spelling (or an untestable reason) first", file=sys.stderr)
+        console(f"FAILED: FieldType variant(s) {unknown} are not classified in CPP_TYPES; "
+                f"add their C++ spelling (or an untestable reason) first", file=sys.stderr)
         return 2
     tabled = {parse_field_type(t)[0] for t in (*resolver.entries.values(), *resolver.scoped.values(),
                                                *resolver.checksums.values())}
     stray = sorted(tabled - set(variants))
     if stray:
-        print(f"FAILED: the tables use FieldType variant(s) {stray} that decode.rs does not "
-              f"declare", file=sys.stderr)
+        console(f"FAILED: the tables use FieldType variant(s) {stray} that decode.rs does not "
+                f"declare", file=sys.stderr)
         return 2
 
     seeds = Seeds()
     try:
         expected = load_expected(args.expected, {label for label, _ in seeds.named})
     except ExpectedListError as exc:
-        print(f"FAILED: expected list: {exc}", file=sys.stderr)
+        console(f"FAILED: expected list: {exc}", file=sys.stderr)
         return 2
 
     try:
         ids, declared_counts = load_declarations(dirs)
-    except TableError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, TableError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     checker = Checker(seeds, object_spellings(class_candidates({i.group for i in ids.values()})))
     siblings = SiblingSeeds(spelling_universe(checker.objects))
@@ -1395,7 +1410,7 @@ def main(argv=None) -> int:
     if args.require_complete and (orphans or not tested):
         print(f"FAILED: {orphans} orphan checkpoint fields, {tested} testable identities", file=sys.stderr)
         return 1
-    print(message, file=sys.stderr if code else sys.stdout)
+    console(message, file=sys.stderr if code else sys.stdout)
     return code
 
 

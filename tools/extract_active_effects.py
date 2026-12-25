@@ -17,21 +17,20 @@ with null coordinates, and is counted by class.
 from __future__ import annotations
 
 import argparse
-import json
-import os
+import math
 import re
-import shutil
 import sys
-import tempfile
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import atomic_write_file, export_inputs, refuse_input_path
-from wire_bits import iter_selected, text
+from atomic_io import (atomic_write_file, console, export_inputs, path_exists, refuse_input_path,
+                       require_regular_output, run_file_cli, staged_pair, strict_json_loads)
+from wire_bits import finite_vector_text, iter_selected, text_mask
 
 # Case-insensitive class-path substrings, broad on purpose. Three false matches
 # are handled: Chamber's ult gun ("fire" in "FIreRate", 17,304 rows) by the
@@ -137,7 +136,7 @@ def is_effect_class(class_path: str) -> bool:
 
 def build_with_tally(out_dir: Path) -> tuple[list[dict], dict]:
     actors_path = out_dir / "actors.parquet"
-    if not actors_path.exists():
+    if not path_exists(actors_path):
         raise SystemExit(f"no actors.parquet in {out_dir} -- run `vrfkit export` first")
 
     wanted = ["time_ms", "actor_net_guid", "event", "class_path", "spawn_x", "spawn_y", "spawn_z"]
@@ -234,46 +233,62 @@ TRACK_SCHEMA = pa.schema([
 
 
 def _number(value):
-    """A JSON number (or absent), else ValueError: a string or list in a
-    coordinate slot must not reach a float column as if it were a position."""
-    if value is None or (type(value) in (int, float)):
+    """Accept absent or finite numeric coordinates, excluding bool."""
+    if value is None or (type(value) in (int, float) and math.isfinite(value)):
         return value
-    raise ValueError(f"coordinate is not a number: {value!r}")
+    raise ValueError("expected a finite coordinate")
+
+
+def _component(movement, key):
+    value = movement.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("expected a movement component")
+    return value
 
 
 def tracks(export: Path) -> tuple[list[dict], Counter]:
     """`(rows, untyped rows by class)` for actor_tracks.parquet, in wire order."""
     columns = ["time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str"]
+    names = pa.array(TRACK_FIELDS)
+    empty_track = dict.fromkeys(TRACK_SCHEMA.names)
     selected = iter_selected(export / "fields.parquet", columns,
-                             lambda b: pc.is_in(text(b, "field_name"), value_set=pa.array(TRACK_FIELDS)))
+                             lambda b: text_mask(b, "field_name", pc.is_in, names))
     rows, untyped = [], Counter()
-    for _, row in selected:
-        out = dict.fromkeys(TRACK_SCHEMA.names)
-        out.update(time_ms=row["time_ms"], packet_id=row["packet_id"], actor_net_guid=row["actor_net_guid"],
-                   class_name=row["group_path"].rsplit(".", 1)[-1].removesuffix("_ClassNetCache"),
-                   source=row["field_name"].split(".", 1)[0])
-        value = row["value_str"]
-        try:
-            if value is None:
-                raise ValueError("no value")
-            if out["source"] == "ReplicatedMovement":
-                movement = json.loads(value)
-                location = movement.get("location") or {}
-                velocity = movement.get("linear_velocity") or {}
-                out.update(x=_number(location.get("x")), y=_number(location.get("y")),
-                           z=_number(location.get("z")), vx=_number(velocity.get("x")),
-                           vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
-                           yaw=_number((movement.get("rotation") or {}).get("yaw")))
-            else:
-                x, y, z = (float(part) for part in value.strip("()").split(","))
-                out.update(x=x, y=y, z=z)
-        except (ValueError, AttributeError):
-            # No value, or text that is not the vector it should be: a row
-            # with null coordinates and a count, never a plausible position.
-            untyped[out["class_name"]] += 1
-            for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
-                out[axis] = None
-        rows.append(out)
+    with closing(selected):
+        for _, row in selected:
+            if not isinstance(row["group_path"], str):
+                raise ValueError("track has no group_path")
+            out = empty_track.copy()
+            out.update(time_ms=row["time_ms"], packet_id=row["packet_id"], actor_net_guid=row["actor_net_guid"],
+                       class_name=row["group_path"].rsplit(".", 1)[-1].removesuffix("_ClassNetCache"),
+                       source=row["field_name"].split(".", 1)[0])
+            value = row["value_str"]
+            try:
+                if not isinstance(value, str):
+                    raise ValueError("no text value")
+                if out["source"] == "ReplicatedMovement":
+                    movement = strict_json_loads(value)
+                    location = _component(movement, "location")
+                    velocity = _component(movement, "linear_velocity")
+                    rotation = _component(movement, "rotation")
+                    out.update(x=_number(location.get("x")), y=_number(location.get("y")),
+                               z=_number(location.get("z")), vx=_number(velocity.get("x")),
+                               vy=_number(velocity.get("y")), vz=_number(velocity.get("z")),
+                               yaw=_number(rotation.get("yaw")))
+                else:
+                    point = finite_vector_text(value)
+                    if point is None:
+                        raise ValueError("invalid track position")
+                    out["x"], out["y"], out["z"] = point
+            except (ValueError, AttributeError, OverflowError):
+                # No value, or text that is not the vector it should be: a row
+                # with null coordinates and a count, never a plausible position.
+                untyped[out["class_name"]] += 1
+                for axis in ("x", "y", "z", "vx", "vy", "vz", "yaw"):
+                    out[axis] = None
+            rows.append(out)
     return rows, untyped
 
 
@@ -298,48 +313,27 @@ def _write_table(target: Path, table: pa.Table) -> None:
 
 def _write_pair(out: Path, effects: pa.Table, track_path: Path, movements: pa.Table) -> None:
     """Finish both files before publication, even across different volumes."""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    track_path.parent.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=out.parent) as first,
-          tempfile.TemporaryDirectory(dir=track_path.parent) as second):
-        staged = Path(first) / "effects"
-        staged_tracks = Path(second) / "tracks"
+    with staged_pair(out, track_path, label="effects") as (staged, staged_tracks):
         _write_table(staged, effects)
         _write_table(staged_tracks, movements)
-        # Keep a sibling backup outside the temporary directories so even a
-        # failed rollback leaves a recoverable copy.
-        backup = Path(first).with_suffix(".previous")
-        had_output = out.exists()
-        if had_output:
-            try:
-                os.link(out, backup)
-            except OSError:
-                # FAT and some network volumes do not support hard links.
-                with out.open("rb") as source:
-                    atomic_write_file(backup, lambda dest: shutil.copyfileobj(source, dest))
-        try:
-            os.replace(staged, out)
-        except BaseException:
-            if had_output:
-                backup.unlink()
-            raise
-        try:
-            os.replace(staged_tracks, track_path)
-        except BaseException:
-            if had_output:
-                try:
-                    os.replace(backup, out)
-                except OSError:
-                    print(f"FAILED: restore the previous effects file from {backup}", file=sys.stderr)
-                    raise
-            else:
-                out.unlink()
-            raise
-        if had_output:
-            try:
-                backup.unlink()
-            except OSError as exc:
-                print(f"WARNING: previous output remains at {backup}: {exc}", file=sys.stderr)
+
+
+def _outputs(args):
+    """Reserve even optional export tables while allowing derived files to be regenerated."""
+    inputs = [*export_inputs(args.export), Path(__file__)]
+    targets = []
+    for out in (args.out, args.tracks):
+        if out is None:
+            continue
+        target = require_regular_output(out)
+        protected = inputs + targets
+        refuse_input_path(target, protected)
+        if any(path.resolve() in target.parents for path in protected):
+            raise ValueError(f"output lies under a reserved file: {out}")
+        if any(target in path.parents for path in targets):
+            raise ValueError("one output cannot contain the other")
+        targets.append(target)
+    return targets
 
 
 def main(argv=None) -> int:
@@ -350,56 +344,49 @@ def main(argv=None) -> int:
                     help="output active_effects.parquet path")
     ap.add_argument("--tracks", type=Path, help="also write actor_tracks.parquet here")
     args = ap.parse_args(argv)
-    outputs = [args.out, *([args.tracks] if args.tracks else [])]
-    # Reserve even optional export tables while allowing derived files to be regenerated.
-    inputs = [*export_inputs(args.export), Path(__file__)]
     try:
-        for i, out in enumerate(outputs):
-            refuse_input_path(out, inputs + outputs[:i])
-            if out.is_symlink() or (out.exists() and not out.is_file()):
-                raise ValueError(f"output must be a regular file: {out}")
-            target = out.resolve()
-            if any(path.resolve() in target.parents for path in inputs + outputs[:i]):
-                raise ValueError(f"output lies under a reserved file: {out}")
-            if any(target in path.resolve().parents for path in outputs[:i]):
-                raise ValueError("one output cannot contain the other")
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        _outputs(args)
+        rows, tally = build_with_tally(args.export)
+        cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
+        table = pa.Table.from_pydict(cols, schema=SCHEMA)
+        if args.tracks:
+            track_rows, untyped = tracks(args.export)
+            track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
+        # A link or its parent may have changed during the scan. Publish to
+        # the entries verified here, even for a single table.
+        outputs = _outputs(args)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
 
-    rows, tally = build_with_tally(args.export)
-    cols = {name: [r[name] for r in rows] for name in SCHEMA.names}
-    table = pa.Table.from_pydict(cols, schema=SCHEMA)
     if args.tracks:
-        track_rows, untyped = tracks(args.export)
-        track_table = pa.Table.from_pylist(track_rows, schema=TRACK_SCHEMA)
-        _write_pair(args.out, table, args.tracks, track_table)
+        _write_pair(outputs[0], table, outputs[1], track_table)
     else:
-        _write_table(args.out, table)
+        _write_table(outputs[0], table)
 
     by_type = Counter(r["effect_type"] for r in rows)
     by_kind = Counter(r["actor_kind"] for r in rows)
-    print(f"wrote {args.out} ({len(rows)} effect instances)")
+    console(f"wrote {args.out} ({len(rows)} effect instances)")
     # Zeros included: a family that stopped matching must read as 0.
     for t in EFFECT_TYPES:
         print(f"  {t:12s} {by_type[t]}")
     print("  by actor kind (class leaf prefix):")
     for k in ACTOR_KIND_ORDER:
-        print(f"    {k:12s} {by_kind[k]}")
+        console(f"    {k:12s} {by_kind[k]}")
     open_ended = sum(1 for r in rows if r["close_ms"] is None)
     print(f"  {'open-ended':12s} {open_ended}")
     print(f"  {'':12s} ({tally['went_dormant']} instance(s) went dormant at "
           f"some point, open-ended or not)")
     if args.tracks:
-        print(f"wrote {args.tracks} ({len(track_rows)} track rows)")
+        console(f"wrote {args.tracks} ({len(track_rows)} track rows)")
         for field in TRACK_FIELDS:
             source = field.split(".", 1)[0]
             print(f"  {source}: {sum(r['source'] == source for r in track_rows)}")
         print(f"  untyped rows, kept with null coordinates: {sum(untyped.values())}")
         for name, count in untyped.most_common():
-            print(f"    {name}: {count}")
+            console(f"    {name}: {count}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_file_cli(main))

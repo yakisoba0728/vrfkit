@@ -6,8 +6,6 @@ export with the matching native declaration can establish its counter.
 """
 from __future__ import annotations
 
-import struct
-
 from charge_fields import CHARGE, COOL
 from combat_reports import _typed
 from continuous_values import scalar, small
@@ -65,9 +63,7 @@ def _number(row):
     _typed(row, None if name in (LEGACY, PAUSE) and row[key] is None else key)
     if flag:
         return bool(small(row, 1, key))
-    value = scalar(row, "<d" if real else "<i", key)
-    if real and row[key] is not None and struct.pack("<d", row[key]) != row["raw_bits"]:
-        raise WireError("resource_double")
+    value = scalar(row, "<d", key, zero_error="resource_double") if real else scalar(row, "<i", key)
     if name == TARGETING and not 0. < value <= 1.:
         raise WireError("resource_charge")
     return value

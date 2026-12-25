@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -40,22 +41,54 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, console, strict_json_loads
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_EXE = REPO / "target" / "release" / "vrfkit.exe"
+DEFAULT_EXE = sc.DEFAULT_EXE
 BUNDLE_TOOL = REPO / "tools" / "to_valplay_bundle.py"
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "metrics_builds.json"
 
-#: valplay is never modified, only invoked; VRFKIT_VALPLAY_DIR is its checkout.
-COMPUTE_METRICS = Path(
-    os.environ.get("VRFKIT_VALPLAY_DIR", "")
-) / "pipeline" / "metrics" / "compute_metrics.py"
+VALPLAY_HINT = "set VRFKIT_VALPLAY_DIR to the valplay checkout root"
+
+
+def valplay_path(*parts: str) -> Path | None:
+    """An explicit checkout path, including ".". A blank setting selects none."""
+    root = os.environ.get("VRFKIT_VALPLAY_DIR", "")
+    return Path(root, *parts) if root.strip() else None
+
+
+COMPUTE_METRICS = valplay_path("pipeline", "metrics", "compute_metrics.py")
+
+
+def _replay_map(document: dict, baseline: Path) -> dict:
+    replays = document.get("replays")
+    if (not isinstance(replays, dict) or not replays
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in replays.items())):
+        raise ValueError(f"baseline {baseline}: `replays` must map build to a replay path")
+    return replays
+
 
 #: One replay per build, as the baseline pins it (check_baseline_schemas.py
 #: checks each against its build's corpus). Never the game's own Saved\Demos:
 #: the game rotates it.
-REPLAYS = json.loads(DEFAULT_BASELINE.read_text(encoding="utf-8"))["replays"]
+try:
+    REPLAYS = _replay_map(sc.load_baseline(DEFAULT_BASELINE), DEFAULT_BASELINE)
+except ValueError as error:
+    # Only using the default map depends on this file. An explicitly named
+    # baseline with its own map must still work, as must --help.
+    REPLAYS = None
+    _default_error = str(error)
+
+
+def _inputs(baseline):
+    document = sc.load_baseline(baseline, sections=("metrics",), records="metrics")
+    if "replays" in document:
+        replays = _replay_map(document, baseline)
+    elif REPLAYS is None:
+        raise ValueError(_default_error)
+    else:
+        replays = REPLAYS
+    return replays, document
 
 
 def load_replays(baseline: Path) -> dict:
@@ -63,26 +96,15 @@ def load_replays(baseline: Path) -> dict:
     given (`--baseline custom.json` pins and checks that file's replays), else
     the default baseline's, for a baseline that does not exist yet or names
     none. ValueError for a file that is not a JSON object or a malformed map."""
-    if baseline.is_file():
-        try:
-            document = json.loads(baseline.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"cannot read baseline {baseline}: {exc}") from exc
-        if not isinstance(document, dict):
-            raise ValueError(f"baseline {baseline} is not a JSON object")
-        if "replays" in document:
-            replays = document["replays"]
-            if (not isinstance(replays, dict) or not replays
-                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in replays.items())):
-                raise ValueError(f"baseline {baseline}: `replays` must map build to a replay path")
-            return replays
-    return REPLAYS
+    return _inputs(baseline)[0]
 
 
 def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
                  metrics_out: Path | None = None) -> tuple[dict | None, str, str]:
     """export -> bundle -> compute_metrics: `(metrics.json, "ok", "")`, or
     `(None, stage, why)` for the stage that failed."""
+    if COMPUTE_METRICS is None:
+        return None, "metrics", VALPLAY_HINT
     metrics = metrics_out or bundle_dir / "metrics.json"
     for stage, cmd in (
             ("export", [exe, "export", replay, "--out", export_dir]),
@@ -98,7 +120,7 @@ def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
         if code != 0:
             return None, stage, f"rc={code}: {sc.tail(text, 3, 300) or 'no output'}"
     try:
-        data = json.loads(metrics.read_text(encoding="utf-8"))
+        data = strict_json_loads(metrics.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected a JSON object")
         return data, "ok", ""
@@ -106,50 +128,76 @@ def run_pipeline(exe: Path, replay: Path, export_dir: Path, bundle_dir: Path,
         return None, "metrics", f"metrics.json: {exc}"
 
 
-def _sum(d: dict, field: str) -> int:
-    """One per-player counter summed over `d`'s players. A player without the
-    key, or with a value that is not a count, raises: a counter valplay
-    renamed must not read as a plausible 0."""
-    total = 0
-    for player, values in d.items():
-        if field not in values:
-            raise ValueError(f"per-player counter {field!r} is missing for player {player}")
-        value = values[field]
-        if type(value) is not int:
-            raise ValueError(f"per-player counter {field!r} of player {player} is "
-                             f"{value!r}, not a count")
-        total += value
-    return total
+def _at(document, *path, kind=int):
+    """Read a known metrics path. An invalid result fails only this replay."""
+    node = document
+    for name in path:
+        if not isinstance(node, dict) or name not in node:
+            raise ValueError(f"missing metrics field {'.'.join(path)!r}")
+        node = node[name]
+    if type(node) is not kind or (kind is int and node < 0):
+        raise ValueError(f"invalid metrics field {'.'.join(path)!r}")
+    return node
+
+
+def _counts(document, section, key):
+    counts = _at(document, section, key, kind=dict)
+    if any(type(v) is not int or v < 0 for v in counts.values()):
+        raise ValueError(f"{section}.{key} must contain non-negative counts")
+    return counts
+
+
+def _sum(players: dict, field: str) -> int:
+    """Do not silently treat a renamed or mistyped player counter as zero."""
+    return sum(_at(values, field) for values in players.values())
+
+
+def _damage_total(combat: dict) -> float:
+    # Use sum, including its floating-point accuracy on Python 3.12+.
+    amounts = [player.get("damage_dealt") if isinstance(player, dict) else None
+               for player in combat.values()]
+    if any(type(v) not in (int, float) or v < 0 for v in amounts):
+        raise ValueError("missing or invalid damage_dealt")
+    try:
+        total = float(sum(amounts))
+    except OverflowError as exc:
+        raise ValueError("damage_dealt exceeds the float range") from exc
+    if not math.isfinite(total):
+        raise ValueError("non-finite damage_dealt")
+    return round(total, 2)
 
 
 def extract(m: dict) -> dict:
     """The pinned figures, all of them semantic rather than framing."""
-    combat = m["combat"]["per_player"]
-    tac = m["tactical"]["per_player"]
+    combat = _at(m, "combat", "per_player", kind=dict)
+    tac = _at(m, "tactical", "per_player", kind=dict)
+    kast = _at(m, "kast", "per_player", kind=dict)
+    players = _at(m, "players", kind=list)
+    shots_by_weapon = _counts(m, "weapons", "shots_by_weapon")
     return {
-        "rounds_rpc": m["rounds"]["round_count"],
-        "rounds_objective": m["objective"]["round_count"],
-        "client_round_starts": m["rounds"]["client_round_start_events"],
-        "team_score": m["objective"]["team_score"],
-        "plants": m["objective_detail"]["plant_count"],
-        "defuses": m["objective_detail"]["defuse_count"],
-        "players": len(m["players"]),
+        "rounds_rpc": _at(m, "rounds", "round_count"),
+        "rounds_objective": _at(m, "objective", "round_count"),
+        "client_round_starts": _at(m, "rounds", "client_round_start_events"),
+        "team_score": _counts(m, "objective", "team_score"),
+        "plants": _at(m, "objective_detail", "plant_count"),
+        "defuses": _at(m, "objective_detail", "defuse_count"),
+        "players": len(players),
         "combat_players": len(combat),
         "kills": _sum(combat, "kills"),
         "deaths": _sum(combat, "deaths"),
         "assists": _sum(combat, "assists"),
         "headshots": _sum(combat, "headshots"),
-        "damage_dealt": round(sum(p["damage_dealt"] for p in combat.values()), 2),
+        "damage_dealt": _damage_total(combat),
         "first_bloods": _sum(tac, "first_bloods"),
         "trade_kills": _sum(tac, "trade_kills"),
-        "kast_rounds": _sum(m["kast"]["per_player"], "kast_rounds"),
-        "ultimate_casts": m["ultimate"]["total_casts"],
-        "distinct_weapons": m["weapons"]["distinct_weapons"],
-        "shots": sum(m["weapons"]["shots_by_weapon"].values()),
-        "shot_rays": m["shot_rays"]["ray_count"],
-        "ability_spawns": m["ability_usage"]["ability_spawn_count"],
-        "movement_samples": m["movement_summary"]["movement_samples"],
-        "economy_rounds": m["economy_detail"]["rounds"],
+        "kast_rounds": _sum(kast, "kast_rounds"),
+        "ultimate_casts": _at(m, "ultimate", "total_casts"),
+        "distinct_weapons": _at(m, "weapons", "distinct_weapons"),
+        "shots": sum(shots_by_weapon.values()),
+        "shot_rays": _at(m, "shot_rays", "ray_count"),
+        "ability_spawns": _at(m, "ability_usage", "ability_spawn_count"),
+        "movement_samples": _at(m, "movement_summary", "movement_samples"),
+        "economy_rounds": _at(m, "economy_detail", "rounds"),
     }
 
 
@@ -202,7 +250,10 @@ def run_one(build: str, replay: Path, exe: Path) -> tuple[str, dict | None, str]
         return build, None, "no replay path is configured for this build"
     if not replay.is_file():
         return build, None, f"replay not found: {replay}"
-    out = Path(tempfile.mkdtemp(prefix=f"vrfkit-metrics-{build.replace('.', '_')}-"))
+    try:
+        out = Path(tempfile.mkdtemp(prefix="vrfkit-metrics-"))
+    except OSError as exc:
+        return build, None, f"scratch directory: {exc}"
     try:
         metrics, stage, why = run_pipeline(exe, replay, out / "export", out / "bundle",
                                            out / "metrics.json")
@@ -225,7 +276,7 @@ def merged_metrics(stored: dict, fresh: dict, only) -> dict:
 def compare(build: str, got: dict, want: dict) -> list[str]:
     drift = []
     for key in sorted(set(got) | set(want)):
-        if key not in got or key not in want or got[key] != want[key]:
+        if sc.field_changed(want, got, key):
             a = repr(got[key]) if key in got else "<absent>"
             b = repr(want[key]) if key in want else "<absent>"
             drift.append(f"{build} {key}: got {a}, baseline {b}")
@@ -242,32 +293,53 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from this run")
     args = ap.parse_args()
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
 
     try:
-        replays = load_replays(args.baseline)
+        replays, document = _inputs(args.baseline)
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     unknown = sorted(set(args.only or ()) - set(replays))
     if unknown:
-        print(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
+        console(f"unknown build(s): {', '.join(unknown)}; known: {sorted(replays)}", file=sys.stderr)
         return 2
 
     if not args.exe.is_file():
-        print(f"executable not found: {args.exe}\n"
-              f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
+        console(f"executable not found: {args.exe}\n"
+                f"build it with: cargo build --release -p vrfkit", file=sys.stderr)
+        return 2
+    if COMPUTE_METRICS is None:
+        console(VALPLAY_HINT, file=sys.stderr)
         return 2
     if not COMPUTE_METRICS.is_file():
-        print(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n"
-              f"set VRFKIT_VALPLAY_DIR to the valplay checkout root",
-              file=sys.stderr)
+        console(f"valplay compute_metrics not found: {COMPUTE_METRICS}\n{VALPLAY_HINT}", file=sys.stderr)
         return 2
 
     builds = {k: v for k, v in replays.items()
               if args.only is None or k in args.only}
     if not builds:
-        print(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
+        console(f"no builds selected; known: {sorted(replays)}", file=sys.stderr)
         return 2
+    if not args.update and not args.baseline.is_file():
+        console(f"\nbaseline not found: {args.baseline}\n"
+                f"create it with --update", file=sys.stderr)
+        return 2
+    if not args.update and sc.missing_sections(args.baseline, document, ("metrics",)):
+        return 2
+    stored = document.get("metrics", {})
+    # Only a scoped update copies existing records. A full run can retire a
+    # build, and either kind of update can repair the records it replaces.
+    if args.update and args.only:
+        for build in sorted(stored.keys() - builds.keys()):
+            if build not in replays:
+                console(f"FAILED: metrics.{build} has no replay", file=sys.stderr)
+                return 2
+            problems = sc.metric_problems(build, stored[build])
+            if problems:
+                console(f"FAILED: {problems[0]}", file=sys.stderr)
+                return 2
 
     print(f"running export -> bundle -> compute_metrics on {len(builds)} build(s), "
           f"{args.jobs}-wide")
@@ -280,13 +352,13 @@ def main() -> int:
         ):
             if values is None:
                 failures.append(f"{build}: {err}")
-                print(f"  {build}  PIPELINE FAILED  {err}")
+                console(f"  {build}  PIPELINE FAILED  {err}")
             else:
                 results[build] = values
-                print(f"  {build}  rounds={values['rounds_objective']:>3} "
-                      f"score={values['team_score']} "
-                      f"players={values['players']:>2} "
-                      f"kills={values['kills']:>4}")
+                console(f"  {build}  rounds={values['rounds_objective']:>3} "
+                        f"score={values['team_score']} "
+                        f"players={values['players']:>2} "
+                        f"kills={values['kills']:>4}")
     elapsed = time.time() - started
     print(f"elapsed {elapsed:.1f}s")
 
@@ -295,26 +367,26 @@ def main() -> int:
     for build, values in sorted(results.items()):
         for msg in invariants(values):
             broken.append(f"{build}: {msg}")
+        if args.update:
+            broken.extend(sc.metric_problems(build, values))
 
     if broken:
         print(f"\nFAILED: {len(broken)} invariant violation(s)", file=sys.stderr)
         for msg in broken:
-            print(f"    {msg}", file=sys.stderr)
+            console(f"    {msg}", file=sys.stderr)
         if args.update:
-            print("  baseline NOT updated -- refusing to pin a broken run.",
-                  file=sys.stderr)
+            console("  baseline NOT updated -- refusing to pin a broken run.",
+                    file=sys.stderr)
         return 1
     if failures:
         print(f"\nFAILED: {len(failures)} build(s) did not complete the pipeline",
               file=sys.stderr)
         for msg in failures:
-            print(f"    {msg}", file=sys.stderr)
+            console(f"    {msg}", file=sys.stderr)
         return 1
 
     if args.update:
-        stored = json.loads(args.baseline.read_text(encoding="utf-8")) \
-            if args.baseline.is_file() else {}
-        metrics = merged_metrics(stored.get("metrics", {}), results, args.only)
+        metrics = merged_metrics(stored, results, args.only)
         payload = {
             "note": "Semantic metrics per build. See the module docstring: "
                     "framing counters cannot see a decoder that stops "
@@ -325,17 +397,12 @@ def main() -> int:
         atomic_write_text(
             args.baseline, json.dumps(payload, indent=1, sort_keys=True) + "\n")
         kept = sorted(set(metrics) - set(results))
-        print(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
-              + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
-                 if kept else ""))
+        console(f"\nwrote {args.baseline}: re-pinned {len(results)} build(s)"
+                + (f", kept {len(kept)} not looked at ({', '.join(kept)})"
+                   if kept else ""))
         return 0
 
-    if not args.baseline.is_file():
-        print(f"\nbaseline not found: {args.baseline}\n"
-              f"create it with --update", file=sys.stderr)
-        return 2
-    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
-    want = baseline.get("metrics", {})
+    want = stored
 
     drift = []
     for build in sorted(results):
@@ -348,10 +415,10 @@ def main() -> int:
             drift.append(f"{build}: in the baseline, MISSING from this run")
 
     if drift:
-        print(f"\nFAILED: {len(drift)} metric(s) drifted from "
-              f"{args.baseline.name}", file=sys.stderr)
+        console(f"\nFAILED: {len(drift)} metric(s) drifted from "
+                f"{args.baseline.name}", file=sys.stderr)
         for msg in drift:
-            print(f"    {msg}", file=sys.stderr)
+            console(f"    {msg}", file=sys.stderr)
         print("  If the change is intended, re-pin with --update.", file=sys.stderr)
         return 1
 
@@ -362,4 +429,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(sc.run_baseline_cli(main))

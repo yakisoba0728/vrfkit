@@ -1,11 +1,13 @@
 """Slot and timed-button comparisons independent of completed releases."""
 from __future__ import annotations
 
-import unittest
+import json
 from unittest.mock import patch
 
+import test_input_actions as actions
 import test_smoke_fields as f
 from smoke_inputs import Edges
+from support import TempDirTestCase
 from wire_bits import WireError
 
 
@@ -27,7 +29,7 @@ def state(k="UnequipDelayState", a=10):
     return dict(state=k, character_net_guid=a, actor_net_guid=20, time_ms=200, physical_row_ordinal=16)
 
 
-class ButtonTests(unittest.TestCase):
+class ButtonTests(TempDirTestCase):
     def test_preceding_press_window_does_not_resolve_a_tie(self):
         rows = [event(2, 135), event(4, 136), event(6, 145, item=30), event(8, 154, item=0),
                 event(10, 156, flag=False), event(12, 200, tag=0, code=0), event(15),
@@ -66,6 +68,15 @@ class ButtonTests(unittest.TestCase):
         self.assertEqual([r["state"] for r in reader.compare(map(state, labels))], labels)
         with self.assertRaises(WireError):
             Edges([event(1, 300), event(2, 200)], {10})
+
+    def test_decreasing_mapped_action_times_close_the_reader(self):
+        rows = [*actions.state(),
+                *[dict(r, time_ms=200, packet_id=20) for r in actions.call(actions.timed(0, True, .25))],
+                *[dict(r, time_ms=100, packet_id=30) for r in actions.call(actions.timed(0, True, .25))]]
+        export = actions.generate(self.tmp(), rows)
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        with self.assert_parquet_error(WireError, "smoke_order"):
+            Edges.read(export, manifest, {802})
 
     def test_unusable_and_unavailable_controller_observations(self):
         def source(export, manifest, counts, reasons):

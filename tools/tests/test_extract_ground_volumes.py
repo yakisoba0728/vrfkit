@@ -14,10 +14,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
 import extract_ground_volumes as gv
 from check_checksum_types import chain_checksum
-from wire_fixtures import BitWriter
+from wire_fixtures import BitWriter, write_checkpoint_declarations
 
 CNC_IDENTITY = ("FragmentInfo", 2225407835)
 #: 13.02-shaped declaration: handle -> (name, compatible_checksum).
@@ -439,6 +439,23 @@ def make_export(root, window_rows, build="13.02", slots=(2,), cp_fields=(), acto
     return source
 
 
+def full_checkpoint(cp, decl=DECL, class_index=7, cnc_index=8):
+    groups = [
+        {"checkpoint_index": cp, "ordinal": 2, "path_name_index": class_index,
+         "group_path": gv.CLASS_GROUP, "declared_slots": 46},
+        {"checkpoint_index": cp, "ordinal": 0, "path_name_index": cnc_index,
+         "group_path": gv.CNC_GROUP, "declared_slots": 2},
+    ]
+    fields = [
+        {"checkpoint_index": cp, "group_ordinal": 2, "path_name_index": class_index,
+         "handle": h, "compatible_checksum": c, "rendered_name": n}
+        for h, (n, c) in sorted(decl.items())
+    ] + [{"checkpoint_index": cp, "group_ordinal": 0, "path_name_index": cnc_index,
+          "handle": 0, "compatible_checksum": CNC_IDENTITY[1],
+          "rendered_name": CNC_IDENTITY[0]}]
+    return groups, fields
+
+
 def window_row(stream_items=None, **extra):
     raw, count = window(stream_items or [(1, item_bits())])
     return dict({"raw_bits": raw, "bit_count": count}, **extra)
@@ -479,12 +496,67 @@ class SchemaTests(TempDirTestCase):
         manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(gv.load_schema(source, manifest).error, "declaration_conflict")
 
+    def test_ordinal_join_merges_two_groups_and_checkpoints(self):
+        manifest_decl = {h: i for h, i in DECL.items() if h not in (42, 43)}
+        groups, fields = [], []
+        for cp, decl in ((0, {42: DECL[42]}), (1, {43: DECL[43]})):
+            cp_groups, cp_fields = full_checkpoint(cp, decl, class_index=7 + cp, cnc_index=10 + cp)
+            groups += cp_groups
+            fields += cp_fields
+        source = self.tmp()
+        write_checkpoint_declarations(source, groups, fields)
+        manifest = {"net_field_export_groups": manifest_groups(manifest_decl)}
+        loaded = gv.load_schema(source, manifest)
+        self.assertIsNone(loaded.error)
+        self.assertEqual(loaded.members, DECL)
+        self.assertEqual((loaded.cnc, loaded.cnc_slots), ({0: CNC_IDENTITY}, 2))
+
+    def test_ordinal_join_conflicts(self):
+        base_groups, base_fields = full_checkpoint(0)
+        manifest_decl = {h: i for h, i in DECL.items() if h != base_fields[0]["handle"]}
+        duplicate = {"checkpoint_index": 0, "ordinal": base_groups[0]["ordinal"],
+                     "path_name_index": 99, "group_path": "/Script/Unrelated.Other_C",
+                     "declared_slots": 1}
+
+        cases = [
+            ([duplicate, *base_groups], base_fields),
+            ([*base_groups, duplicate], base_fields),
+            (base_groups, [dict(base_fields[0], path_name_index=base_groups[1]["path_name_index"])]),
+            (base_groups, [dict(base_fields[0], group_ordinal=base_groups[1]["ordinal"])]),
+        ]
+        for key in ("checkpoint_index", "ordinal", "path_name_index", "group_path"):
+            cases.append(([dict(base_groups[0], **{key: None})], base_fields))
+        for key in ("checkpoint_index", "group_ordinal", "path_name_index",
+                    "handle", "rendered_name", "compatible_checksum"):
+            cases.append((base_groups, [dict(base_fields[0], **{key: None})]))
+        source = self.tmp()
+        manifest = {"net_field_export_groups": manifest_groups(manifest_decl)}
+        for groups, fields in cases:
+            with self.subTest(group=groups[0], field=fields[0]):
+                write_checkpoint_declarations(source, groups, fields)
+                self.assertEqual(gv.load_schema(source, manifest).error, "declaration_conflict")
+
     def test_cnc_slot_count_must_be_declared_and_agree(self):
         for slots, error in (((), "cnc_slots_undeclared"), ((2, 3), "cnc_slots_conflict"), ((2, 2), None)):
             with self.subTest(slots=slots), tempfile.TemporaryDirectory() as tmp:
                 source = make_export(Path(tmp), [], slots=slots)
                 manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(gv.load_schema(source, manifest).error, error)
+
+    def test_null_declared_slots_rejects_through_the_schema_error_path(self):
+        for slots, error in (((None,), "cnc_slots_undeclared"), ((None, 2), "cnc_slots_conflict")):
+            with self.subTest(slots=slots), tempfile.TemporaryDirectory() as tmp:
+                source = make_export(Path(tmp), [], slots=slots)
+                manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+                loaded = gv.load_schema(source, manifest)
+                with self.assertRaises(gv.WireError) as caught:
+                    decode(window([(1, item_bits())]), loaded)
+                self.assertEqual(str(caught.exception), error)
+                self.assertIsNone(loaded.cnc_slots)
+                self.assertEqual(loaded.error, error)
+        with self.assertRaises(gv.WireError) as caught:
+            decode(window([(1, item_bits())]), schema(slots=None))
+        self.assertEqual(str(caught.exception), "cnc_slots_undeclared")
 
 
 class RouteTests(unittest.TestCase):
@@ -573,6 +645,9 @@ class LateBuildTests(unittest.TestCase):
 
 
 class CliTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(gv.extract, make_export(self.tmp(), [window_row()]))
+
     def test_items_windows_and_receipt(self):
         root = self.tmp()
         source = make_export(root, [window_row()])
@@ -586,6 +661,7 @@ class CliTests(TempDirTestCase):
                           counts["rows_bare_patch_volume"], counts["rows_declared_class"]), (1, 0, 1, 0))
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         self.assertEqual(receipt["items_sha256"], gv.sha(out / "items.ndjson"))
+        self.assertEqual(gv.checkpoint_groups.__module__, "wire_bits")
         self.assertEqual(receipt["wire_bits_sha256"], gv.sha(Path(gv.__file__).with_name("wire_bits.py")))
         self.assertEqual(receipt["declarations"]["cnc_declared_slots"], 2)
         item = json.loads((out / "items.ndjson").read_text(encoding="utf-8"))
@@ -701,3 +777,66 @@ class CliTests(TempDirTestCase):
             gv.extract(source, out)
         self.assertFalse(out.exists())
         self.assertEqual(list(root.glob(".ground-volumes-*")), [])
+
+    def test_malformed_main_manifest_is_a_controlled_failure_without_publication(self):
+        root = self.tmp()
+        source = make_export(root, [window_row()])
+        manifest = source / "manifest.json"
+        base = {"replay_build": "++Ares-Core+release-13.02"}
+        def bad_field(key, value):
+            groups = manifest_groups()
+            groups[0]["fields"][0][key] = value
+            return json.dumps({**base, "net_field_export_groups": groups})
+        bad_identity = [("handle", v) for v in (True, 1.0, 1.9, "1")] + [
+            ("compatible_checksum", v) for v in (True, 2967469237.0, 2967469237.5, "2967469237")]
+        cases = (
+            *malformed_manifests(json.loads(manifest.read_text(encoding="utf-8"))),
+            ("non-object group", json.dumps({**base, "net_field_export_groups": [1]})),
+            ("non-object field", json.dumps({**base, "net_field_export_groups": [
+                {"path": gv.CLASS_GROUP, "fields": [1]}]})),
+            ("null handle", json.dumps({**base, "net_field_export_groups": manifest_groups(cnc=(None, *CNC_IDENTITY))})),
+            ("malformed unrelated group", json.dumps({**base, "net_field_export_groups": [
+                {"path": "\u754c", "fields": {}}]})),
+            *((f"{key}={value!r}", bad_field(key, value)) for key, value in bad_identity),
+        )
+        for i, (name, text) in enumerate(cases):
+            with self.subTest(name):
+                manifest.write_text(text, encoding="utf-8")
+                out = root / f"out-{i}"
+                code, _, stderr = run_cli(gv.main, "--export-dir", source, "--out-dir", out,
+                                          prog="extract", encoding="cp1252")
+                self.assertEqual(code, 1, stderr)
+                self.assertTrue(stderr.strip())
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(out.exists())
+                self.assertEqual(list(root.glob(".ground-volumes-*")), [])
+
+    def test_absent_optional_declaration_groups_keep_legacy_behavior(self):
+        root = self.tmp()
+        source = make_export(root, [])
+        (source / "manifest.json").write_text(
+            json.dumps({"replay_build": "++Ares-Core+release-13.02"}),
+            encoding="utf-8", newline="\n")
+        out = root / "result"
+        code, _, stderr = run_cli(gv.main, "--export-dir", source, "--out-dir", out, prog="extract")
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("Traceback", stderr)
+        receipt = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual((receipt["declarations"]["class_group"],
+                          receipt["declarations"]["cnc_group"],
+                          receipt["declarations"]["cnc_declared_slots"],
+                          receipt["declarations"]["schema_error"]),
+                         ({}, {}, 2, None))
+        self.assertEqual((out / "items.ndjson").read_text(encoding="utf-8"), "")
+        self.assertEqual((out / "windows.ndjson").read_text(encoding="utf-8"), "")
+
+    def test_repeated_identical_declarations_still_succeed(self):
+        root = self.tmp()
+        groups = manifest_groups()
+        groups[0]["fields"].append(groups[0]["fields"][0])
+        groups.append(groups[0])
+        source = make_export(root, [], groups=groups)
+        code, _, stderr = run_cli(gv.main, "--export-dir", source, "--out-dir", root / "result", prog="extract")
+        self.assertEqual(code, 0, stderr)
+        receipt = json.loads((root / "result" / "receipt.json").read_text(encoding="utf-8"))
+        self.assertIsNone(receipt["declarations"]["schema_error"])

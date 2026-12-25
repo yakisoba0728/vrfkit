@@ -11,7 +11,7 @@ from inventory_slots import INVENTORY, LEGACY, SHIFTED
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_respawns import BodySignals, LIFE
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 
 def _matches(roster, actor, path, t):
@@ -27,8 +27,8 @@ def read(export, manifest, main, history):
     slots = 34 if build in SHIFTED else 32 if build in LEGACY else 33
 
     def mask(batch):
-        group = pc.equal(text(batch, "group_path"), INVENTORY)
-        name = pc.equal(text(batch, "field_name"), LIFE[0])
+        group = text_mask(batch, "group_path", pc.equal, INVENTORY)
+        name = text_mask(batch, "field_name", pc.equal, LIFE[0])
         route = pc.and_kleene(group, pc.or_kleene(name, pc.equal(batch.column("handle"), handle)))
         return pc.or_kleene(route, pc.equal(batch.column("compatible_checksum"), LIFE[1]))
 

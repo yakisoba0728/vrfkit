@@ -6,24 +6,19 @@ does not establish who could hear it or that a player controlled its source.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
 from itertools import groupby
-import json
 from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 import extract_input_actions as actions
 from inventory_slots import INVENTORY, SHIFTED, reference
 from movement_evidence import Actors, Movement
 import movement_effects as wire
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, text
+from wire_bits import WireError, iter_selected, load_net_guids, raw_hex, text_mask
 
 EQUIP = "NewCurrentEquippable"
 INPUTS = ("manifest.json", "actors.parquet", "net_guids.parquet", "fields.parquet", "movement.parquet")
@@ -69,10 +64,11 @@ def _equipment(row, index, build, declared, registry):
 
 def _fields(export):
     def mask(batch):
-        names, groups = text(batch, "field_name"), text(batch, "group_path")
-        routed = pc.and_(pc.equal(groups, wire.CNC), pc.equal(batch.column("handle"), 2))
-        calls = pc.or_kleene(routed, pc.starts_with(names, wire.CALL))
-        return pc.or_kleene(calls, pc.equal(names, EQUIP))
+        calls = text_mask(batch, "field_name", pc.starts_with, wire.CALL)
+        routed = pc.and_(text_mask(batch, "group_path", pc.equal, wire.CNC),
+                         pc.equal(batch.column("handle"), 2))
+        return pc.or_kleene(pc.or_kleene(routed, calls),
+                            text_mask(batch, "field_name", pc.equal, EQUIP))
 
     columns = [*actions.COLUMNS, "value_f64", "value_str"]
     return iter_selected(export / "fields.parquet", columns, mask)
@@ -101,10 +97,9 @@ def _calls(fields, decoder, declared, equipment, counts):
 
 
 def _window(i, row, first):
-    raw = row["raw_bits"]
     return {"physical_row_ordinal": i, "field_name": row["field_name"], "handle": row["handle"],
             "compatible_checksum": row["compatible_checksum"], "bit_count": row["bit_count"],
-            "raw_bits_hex": raw.hex() if raw is not None else None,
+            "raw_bits_hex": raw_hex(row["raw_bits"]),
             **{k: row[k] for k in actions.COORDINATES if row[k] != first[k]}}
 
 
@@ -160,7 +155,7 @@ def _reports(export, decoder, declared, motion, presses, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     declared = main_declarations(manifest)
     registry = load_net_guids(export, "path", "outer_net_guid")
     decoder = wire.Decoder(manifest["replay_build"], declared, registry, Actors.read(export))
@@ -193,18 +188,10 @@ def extract(export: Path, out: Path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, KeyError, ValueError, TypeError, pa.ArrowException) as error:
-        print(f"movement effects: {error}", file=sys.stderr)
-        return 1
-    for name in ("counts", "kinds", "emitters", "rejection_reasons"):
-        print(json.dumps(receipt[name], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"]))
+    return run_report_cli(
+        __doc__, extract, "movement effects", argv,
+        summaries=("counts", "kinds", "emitters", "rejection_reasons"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

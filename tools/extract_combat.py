@@ -6,18 +6,15 @@ A rejected window is recorded, never used as a partial observation.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import closing
 from itertools import groupby
-import json
-from pathlib import Path
-import sys
+from operator import itemgetter
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import ndjson_files, report_hashes, run_report_cli, staged_output, write_line
 import combat_actors as actors
 from combat_compare import Reports
 from combat_history import History
@@ -26,10 +23,9 @@ import combat_reports as reports
 from combat_scores import Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
-from effect_links import write_line
 from extract_kill_observations import GROUP as KILL_GROUP
 from extract_section_observations import FIELDS
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
 SOURCES = (*stream.SOURCES, "extract_combat.py", "combat_history.py", "combat_compare.py", "combat_kills.py",
@@ -51,23 +47,27 @@ def _source(export):
     names = pa.array([*actors.FIELDS, "Owner", actors.SPAWN])
     parents = pa.array([reports.GROUP, KILL_GROUP])
 
-    def mask(batch):
-        name, group = text(batch, "field_name"), text(batch, "group_path")
+    def field(name):
         tree = pc.match_substring_regex(name, r"^(?:KillData|Rounds)(?:\[|$)")
-        parent = pc.and_(pc.is_in(group, parents), pc.equal(batch.column("handle"), 2))
-        return pc.or_kleene(pc.or_kleene(pc.is_in(name, names), stream.damage_mask(batch)),
-                            pc.or_kleene(tree, parent))
+        return pc.or_kleene(pc.is_in(name, names), tree)
+
+    def mask(batch):
+        name = text_mask(batch, "field_name", field)
+        group = text_mask(batch, "group_path", pc.is_in, parents)
+        parent = pc.and_(group, pc.equal(batch.column("handle"), 2))
+        return pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
 
     for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
-        name = (row["field_name"] or "").partition("[")[0]
         if stream.selected(row):
-            yield "damage", i, row
-        elif name == "Rounds" or row["group_path"] == reports.GROUP:
-            yield "reports", i, row
+            yield "damage", (i, row)
+            continue
+        name = (row["field_name"] or "").partition("[")[0]
+        if name == "Rounds" or row["group_path"] == reports.GROUP:
+            yield "reports", (i, row)
         elif name == "KillData" or row["group_path"] == KILL_GROUP:
-            yield "kill_updates", i, row
+            yield "kill_updates", (i, row)
         elif actors.relevant(row):
-            yield "history", i, row
+            yield "history", (i, row)
 
 
 def _array(rows):
@@ -147,24 +147,25 @@ class Combat:
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
     def read(self, export):
-        for key, block in groupby(_source(export), key=lambda p: p[0]):
-            source = ((i, row) for _, i, row in block)
-            if key == "history":
-                for i, row in source:
-                    self.emit(key, self.roster.observe(i, row))
-            elif key == "damage":
-                for rows in damage.grouped(source):
-                    self._damage(rows)
-            elif key == "reports":
-                for rows in reports.grouped(source):
-                    self._report(rows)
-            else:
-                for rows in reports.grouped(source, "KillData"):
-                    self._kill(rows)
+        with closing(_source(export)) as selected:
+            for key, block in groupby(selected, key=itemgetter(0)):
+                source = map(itemgetter(1), block)
+                if key == "history":
+                    for i, row in source:
+                        self.emit(key, self.roster.observe(i, row))
+                elif key == "damage":
+                    for rows in damage.grouped(source):
+                        self._damage(rows)
+                elif key == "reports":
+                    for rows in reports.grouped(source):
+                        self._report(rows)
+                else:
+                    for rows in reports.grouped(source, "KillData"):
+                        self._kill(rows)
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
         for i, row in iter_selected(export / "events.parquet", EVENTS,
-                                    lambda b: pc.equal(text(b, "group"), "characterDeath")):
+                                    lambda b: text_mask(b, "group", pc.equal, "characterDeath")):
             self.emit("death_events", self.events.add(i, row))
 
     def compare(self):
@@ -203,16 +204,13 @@ class Combat:
 
 def write(export, stage):
     roster = stream.roster(export)
-    with ExitStack() as stack:
-        files = {name: stack.enter_context((stage / (name + ".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for name in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         data = Combat(roster, files)
         data.read(export)
         data.compare()
     return {"schema_version": 1, "replay_build": roster.build, "counts": data.counts,
             "rejection_reasons": data.reasons,
-            "output_sha256": {path.name: sha(path) for path in stage.glob("*.ndjson")},
-            "source_sha256": {name: sha(Path(__file__).with_name(name)) for name in SOURCES}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out):
@@ -220,19 +218,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
-        # Error text can contain a path or an identifier.
-        print(f"combat input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "combat", argv)
 
 
 if __name__ == "__main__":

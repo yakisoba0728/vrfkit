@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 import math
 
 import pyarrow as pa
@@ -16,7 +17,7 @@ from effect_links import witness
 from movement_evidence import Movement
 import movement_timeline as controls
 from smoke_geometry import height
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, movement_key, pack_u32_keys, require_u32_keys, text_mask
 
 POSE = ("pos_x", "pos_y", "pos_z", "yaw", "pitch")
 SHIFT = 16
@@ -50,14 +51,12 @@ def _selected(export, entries):
     ids, requests = pa.array(sorted(actors), pa.uint32()), pa.array(sorted(keys), pa.uint64())
 
     def holds(batch):
-        name = pc.equal(text(batch, "field_name"), controls.HELD)
+        name = text_mask(batch, "field_name", pc.equal, controls.HELD)
         crc = pc.equal(batch.column("compatible_checksum"), controls.CHECKSUM[controls.HELD])
         return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), pc.or_kleene(name, crc))
 
     def requested(batch):
-        actor = pc.cast(batch.column("character_net_guid"), pa.uint64())
-        tick = pc.cast(batch.column("timestamp"), pa.uint64())
-        key = pc.bit_wise_or(pc.shift_left(actor, pa.scalar(32, pa.uint64())), tick)
+        key = pack_u32_keys(movement_key(batch, "character_net_guid"), movement_key(batch, "timestamp"))
         return pc.is_in(key, requests)
 
     probe = ["actor_net_guid", "field_name", "compatible_checksum"]
@@ -101,12 +100,17 @@ class Motion:
         for row in self.holds:
             self.by_body[row["actor_net_guid"]].append(row)
         for i, row in samples:
+            require_u32_keys(i, row, "movement", "time_ms", "packet_id")
             self.samples[row["character_net_guid"], row["timestamp"]].append(dict(row, movement_row_ordinal=i))
 
     @classmethod
     def read(cls, export, roster, entries):
         direct = [e for e in entries if _direct(e)]
-        return cls(roster, *_selected(export, direct)) if direct else cls(roster, (), ())
+        if not direct:
+            return cls(roster, (), ())
+        fields, samples = _selected(export, direct)
+        with closing(fields), closing(samples):
+            return cls(roster, fields, samples)
 
     def _align(self, entry, tick, pose, model):
         a = entry["actor_net_guid"]

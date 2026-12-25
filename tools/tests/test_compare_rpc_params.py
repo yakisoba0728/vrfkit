@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, retained_parquet_readers, run_cli
+from support import DEEP_JSON, TempDirTestCase, retained_parquet_readers, run_cli
 import compare_rpc_params as guard
 
 
@@ -180,6 +180,53 @@ class FileTest(TempDirTestCase):
         return run(argv=["--reference", str(reference), "--ours", str(ours)])
 
 
+class MalformedReferenceTests(FileTest):
+    def test_malformed_matching_reference_lines_are_input_errors(self):
+        ref = write_reference(self.dir, COMMON)
+        text = ref.read_bytes()
+        ours = write_ours(self.dir / "fields.parquet", COMMON + [listed()])
+        payload = b'{"NewRoundNumber": 1}'
+        for target, bad in (
+            (b'"DamageKilledTarget": true', b'"bDamageKilledTarget": NaN'),
+            (b'true', b'[false]'), (b'true', b'"false"'), (b'true', b'2'),
+            (payload, b'[1]'), (payload, b'[]'), (payload, b'{"NewRoundNumber": 1.5}'),
+            (payload, b'{"NewRoundNumber": 0, "NewRoundNumber": 1}'),
+            (payload, b'{"NewRoundNumber": 1, "x": "\xff"}'),
+            (b'"packet_id": 1000', b'"packet_id": [1000]'),
+        ):
+            with self.subTest(bad=bad):
+                self.assertIn(target, text)
+                ref.write_bytes(text.replace(target, bad))
+                code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
+                self.assertEqual(code, 2)
+                self.assertIn("FAILED:", error)
+
+    def test_reference_skips_undecoded_calls_but_counts_unrelated_payloads(self):
+        ref = write_reference(self.dir, COMMON[-1:])
+        call = json.loads(ref.read_text(encoding="utf-8"))
+        del call["payload"]
+        rows = [call, *(dict(call, payload=p) for p in (None, {}, {"Other": 1}))]
+        ref.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        self.assertEqual(guard.load_cs_records(ref), [((1002, 5, 5, 2, "MulticastEndRound"), {})])
+
+    def test_nonfinite_primitive_in_parquet_is_an_input_error(self):
+        ref = write_reference(self.dir, COMMON)
+        ours = write_ours(self.dir / "fields.parquet", COMMON + [listed(DamageDealt=float("inf"))])
+        code, _, error = run_cli(guard.main, "--reference", ref, "--ours", ours)
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED:", error)
+
+    def test_unreadable_manifest_falls_back_to_unknown_replay(self):
+        ref = write_reference(self.dir, COMMON)
+        ours = write_ours(self.dir / "fields.parquet", COMMON)
+        for invalid in (DEEP_JSON,
+                        '{"source_sha256":null,"source_sha256":"' + LISTED.replay_sha256 + '"}'):
+            (self.dir / "manifest.json").write_text(invalid, encoding="utf-8")
+            code, out = run(argv=["--reference", str(ref), "--ours", str(ours)])
+            self.assertEqual(code, 2)
+            self.assertIn("Replay: UNKNOWN", out)
+
+
 class ExpectedDifferenceTests(FileTest):
     """The one listed record, and nothing wider."""
 
@@ -294,3 +341,23 @@ class RecordTests(FileTest):
                          guard.load_rust_records(ours))
         self.assertEqual(guard.load_cs_records(reference)[0][0],
                          (1000, 576, 576, 10, "MulticastNotifyKilledEnemy"))
+
+    def test_missing_parameters_are_rejected_even_on_a_table_with_no_matches(self):
+        path = self.dir / "fields.parquet"
+        pq.write_table(pa.table({"field_name": ["Other"]}), path)
+        with self.assertRaises(KeyError):
+            guard.load_rust_records(path)
+
+    def test_dictionary_columns_match_plain_strings_across_row_groups(self):
+        rows = [COMMON[1], COMMON[1], COMMON[0], listed()]
+        dictionary = write_ours(self.dir / "dictionary.parquet", rows)
+        expected = guard.load_rust_records(dictionary)
+        with pq.ParquetFile(dictionary) as reader:
+            data = reader.read(use_threads=False)
+        for name in ("field_name", "value_str"):
+            data = data.set_column(data.schema.get_field_index(name), name,
+                                   data[name].cast(pa.string()))
+        plain = self.dir / "plain.parquet"
+        pq.write_table(data, plain, row_group_size=1)
+        self.assertEqual(guard.load_rust_records(plain), expected)
+        self.assertEqual(len(expected), 4)

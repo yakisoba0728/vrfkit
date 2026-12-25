@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -73,6 +74,18 @@ class IdentityTests(unittest.TestCase):
         index=ActorIdentityIndex([actor(),actor(5,2)],[(0,prop())])
         self.assertEqual(index.resolve(100,30)['status'],'lifecycle_time_regression')
 
+    def test_nullable_and_missing_raw_evidence_is_structured(self):
+        for row in (prop(bit_count=None), prop(bit_count='8'),
+                    prop(raw_bits=None), prop(raw_bits='ab')):
+            with self.subTest(row=row), self.assertRaisesRegex(
+                    InputError, "typed value disagrees with raw reference"):
+                ActorIdentityIndex([actor()], [(0, row)]).resolve(100, 30)
+        for key in ('bit_count', 'raw_bits'):
+            row = prop()
+            del row[key]
+            with self.subTest(key=key), self.assertRaisesRegex(
+                    InputError, "typed value disagrees with raw reference"):
+                ActorIdentityIndex([actor()], [(0, row)]).resolve(100, 30)
 
     def test_nullable_lifecycle_and_mapping_coordinates_do_not_break_ordering(self):
         index = ActorIdentityIndex([actor(time=None)], [(0, prop())])
@@ -153,6 +166,16 @@ class PayloadTests(unittest.TestCase):
         self.assertIsNone(validate_death_payload(self.event()))
         self.assertIsNone(validate_death_payload(self.event(True)))
 
+    def test_size_and_time_are_exact_export_integers(self):
+        row = self.event()
+        # A matching float clock can still fall outside the event's u32 range.
+        seconds = float(1 << 23)
+        raw = row['raw_payload'][:-4] + struct.pack('<f', seconds)
+        for change, issue in [({'payload_size': float(row['payload_size'])}, 'payload_size'),
+                              (dict(raw_payload=raw, payload_seconds=seconds, time1=int(seconds * 1000)), 'payload_time')]:
+            with self.subTest(issue=issue):
+                self.assertEqual(validate_death_payload(row | change), issue)
+
     def test_malformed_or_inconsistent_payload_is_visible(self):
         for key,value in [('word0',101),('word1',None),('payload_tag',9),('payload_seconds',0.6),
                           ('payload_seconds',0.5+1e-10),('payload_seconds',True),
@@ -217,6 +240,48 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(result['death_events'][0]['round_identity']['round_event_row_ordinal'],0)
         self.assertEqual(result['state_projection']['entities'][0]['base']['source']['physical_parent_row_ordinal'],12)
 
+    def test_duplicate_manifest_replay_build_is_refused_when_last_is_valid(self):
+        root = self.tmp()
+        export = make_export(root / 'export')
+        path = export / 'manifest.json'
+        original = path.read_bytes()
+        path.write_bytes(b'{"replay_build": "wrong", ' + original.lstrip()[1:])
+        out = root / 'ledger.json'
+        code, _, stderr = run_cli(tool.main, '--export', export, '--out', out)
+        self.assertEqual(code, 1, stderr)
+        self.assertIn('duplicate', stderr.lower())
+        self.assertFalse(out.exists())
+
+    def test_malformed_declaration_inherits_controlled_failure(self):
+        cases = (
+            ("group", lambda m: m.update(net_field_export_groups=[1])),
+            ("float handle", lambda m: m["net_field_export_groups"][0]["fields"][1].update(handle=3.0)),
+            ("float checksum", lambda m: m["net_field_export_groups"][0]["fields"][1].update(
+                compatible_checksum=float(tool.observation_extractor.DECL[3][1]))),
+            ("bool extra handle", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": True, "name": "Extra", "compatible_checksum": 7})),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                root = self.tmp()
+                export = make_export(root / 'export')
+                path = export / 'manifest.json'
+                manifest = json.loads(path.read_text(encoding='utf-8'))
+                mutate(manifest)
+                path.write_text(json.dumps(manifest), encoding='utf-8')
+                out = root / 'ledger.json'
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_original_manifest_bytes_are_hashed_in_both_reports(self):
+        export = make_export(self.tmp() / 'export')
+        path = export / 'manifest.json'
+        raw = b'\n  ' + path.read_bytes() + b'\n\n'
+        path.write_bytes(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        got = tool.extract(export)
+        self.assertEqual(got['provenance']['manifest_sha256'], expected)
+        self.assertEqual(got['source_observations']['provenance']['manifest_sha256'], expected)
+
     def test_measured_13_06_export_is_joined(self):
         t = self.tmp()
         export=make_export(t/'export',build='++Ares-Core+release-13.06')
@@ -245,6 +310,21 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(got['death_events'][0]['payload_issue'],'payload_size')
         self.assertIsNone(got['death_events'][0]['raw_payload_hex'])
         self.assertEqual(len(got['unmatched_main_observations']),1)
+
+    def test_nonbinary_event_payload_is_controlled(self):
+        for index, group in ((0, 'roundStarted'), (1, 'characterDeath')):
+            for raw in ('x', 1):
+                with self.subTest(group=group, raw=raw):
+                    root = self.tmp()
+                    export = make_export(root / 'export')
+                    path = export / 'events.parquet'
+                    event = read_parquet(path).slice(index, 1)
+                    self.assertEqual(event['group'][0].as_py(), group)
+                    at = event.column_names.index('raw_payload')
+                    pq.write_table(event.set_column(at, 'raw_payload', pa.array([raw])), path)
+                    with self.assertRaises(InputError):
+                        tool.extract(export)
+                    self.assert_export_refused(tool.main, export, root / 'ledger.json')
 
     def test_nullable_event_and_round_times_are_retained_unresolved(self):
         for event_index,issue,round_status in ((1,'payload_time','invalid_event_time'),

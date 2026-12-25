@@ -16,7 +16,8 @@ import pyarrow.compute as pc
 from effect_links import witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import reference
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import (VALUE_COLUMNS, WireError, character_deaths, check_typed_column, iter_selected,
+                       require_vector_double, same_number, text_mask, valid_window, vector_text_matches)
 
 BASE = "/Script/ShooterGame.ForceModuleManagerComponent"
 CNC = BASE + "_ClassNetCache"
@@ -36,35 +37,34 @@ SIGNATURES = {APPLY: (1, 2950689375, PARAMS), REMOVE: (3, 482270440, PARAMS[:2])
 def _parameter(row, name):
     raw, width = row["raw_bits"], row["bit_count"]
     if name in ("Character", "Source", "Module"):
-        return reference(raw, width, row["value_i64"])
+        guid = reference(raw, width)
+        # Distinguish a different GUID from an equal value of the wrong type.
+        if row["value_i64"] is not None and row["value_i64"] != guid:
+            raise WireError("reference_disagreement")
+        check_typed_column(row, "value_i64", "force_overlay")
+        return guid
     if name == "SourceLocation":
-        if width != 192 or raw is None or len(raw) != 24:
-            raise WireError("force_vector_width")
-        value = struct.unpack("<ddd", raw)
-        if not all(math.isfinite(v) for v in value):
-            raise WireError("force_vector")
-        if row["value_str"] is not None:
-            try:
-                text_value = tuple(map(float, row["value_str"].strip("()").split(",")))
-            except ValueError as error:
-                raise WireError("force_vector_text") from error
-            if text_value != value:
-                raise WireError("force_vector_text")
+        value = require_vector_double(raw, width, "force_vector_width", "force_vector")
+        if row["value_str"] is not None and not vector_text_matches(row["value_str"], value):
+            raise WireError("force_vector_text")
+        check_typed_column(row, "value_str", "force_overlay")
         return value
     if name == "ModuleType":
-        if width != 3 or raw != b"\0":
+        if not valid_window(raw, width, 3) or raw != b"\0":
             raise WireError("force_type")
         value = 0
     else:
-        if width != 32 or raw is None or len(raw) != 4:
+        if not valid_window(raw, width, 32):
             raise WireError("force_scalar_width")
         fmt = {"HandleNumber": "<I", "RespawnNumber": "<i"}.get(name, "<f")
         value, = struct.unpack(fmt, raw)
         if not math.isfinite(value):
             raise WireError("force_scalar")
-    typed = row["value_f64"] if isinstance(value, float) else row["value_i64"]
-    if typed is not None and value != typed:
+    column = "value_f64" if isinstance(value, float) else "value_i64"
+    typed = row[column]
+    if typed is not None and not same_number(value, typed):
         raise WireError("force_disagreement")
+    check_typed_column(row, column, "force_overlay")
     return value
 
 
@@ -72,9 +72,9 @@ def _calls(export, actors):
     ids = pa.array(sorted(actors), pa.uint32())
 
     def select(b):
-        return pc.and_(pc.is_in(b.column("actor_net_guid"), ids), pc.equal(text(b, "group_path"), CNC))
+        return pc.and_(pc.is_in(b.column("actor_net_guid"), ids), text_mask(b, "group_path", pc.equal, CNC))
 
-    columns = [*COLUMNS, "value_str", "value_i64", "value_f64"]
+    columns = [*COLUMNS, *VALUE_COLUMNS]
     call, previous = [], None
     for ordinal, row in iter_selected(export / "fields.parquet", columns, select,
                                       probe_columns=["actor_net_guid", "group_path"]):
@@ -167,10 +167,8 @@ def attach(export, zones, scene, guids, declared, windows, counts):
         else:
             removes[_handle(call)].append(call)
     deaths = defaultdict(list)
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
-    for ordinal, row in enumerate(events.to_pylist()):
-        if row["group"] == "characterDeath":
-            deaths[row["word1"]].append((ordinal, row["time1"]))
+    for ordinal, time_ms, victim in character_deaths(export):
+        deaths[victim].append((ordinal, time_ms))
 
     for (actor, time), entries in targets.items():
         candidates = applies.get((actor, time))

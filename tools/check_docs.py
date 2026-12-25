@@ -48,17 +48,22 @@ from __future__ import annotations
 
 import argparse
 import functools
-import json
+import io
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote
 
-from package_release import workspace_version
+from atomic_io import console, path_exists, strict_json_loads, walk_directories
+from package_release import crate_sources, workspace_version
+from summary_counters import is_u64_count, kill_tree, managed_process, termination_signals
 
 REPO = Path(__file__).resolve().parent.parent
 README = REPO / "README.md"
@@ -82,12 +87,27 @@ BUILD_AUDIT = REPO / "tools/fixtures/build_verification.json"
 BUILD_METHOD = "Validation + checkpoints + typed/raw"
 TRANSFORM_VECTORS = REPO / "crates/vrf-transform/tests/data"
 
-LINK_RE = re.compile(r"\[`?([^\]]+?)`?\]\(([^)]+)\)")
+LINK_RE = re.compile(
+    r"!?\[([^\]]*)\]\(\s*(?:<([^>\n]*)>|((?:[^\s()]|\([^\s()]*\))+))"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)"
+)
 SCRIPT_RE = re.compile(r"`?([a-z_][a-z0-9_]*\.py)`?")
 
 
 def read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+    # The mojibake check reports the affected Markdown line for each replacement.
+    errors = "replace" if path.suffix.lower() == ".md" else "strict"
+    return path.read_text(encoding="utf-8-sig", errors=errors)
+
+
+def read_object(path: Path) -> dict:
+    try:
+        value = strict_json_loads(read(path))
+    except ValueError as error:
+        raise ValueError(f"{path.name}: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"{path.name}: expected a JSON object")
+    return value
 
 
 def registry_versions(registry: str) -> list[str]:
@@ -110,26 +130,42 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
     versions = set(registry_versions(registry))
     if not versions:
         return ["supported transform registry is empty"]
+    if not isinstance(report, dict):
+        return ["build audit report is malformed"]
+    builds = report.get("builds", {})
+    if not isinstance(builds, dict):
+        problems.append("build audit expected an object for builds")
+        builds = {}
     measured = {branch.removeprefix("++Ares-Core+release-"): row
-                for branch, row in report.get("builds", {}).items()}
+                for branch, row in builds.items()}
     if set(measured) != versions:
         problems.append("build audit does not cover exactly the supported registry")
     if report.get("executable_changed") is not False:
         problems.append("build audit executable changed or its integrity result is absent")
-    if report.get("build_errors"):
-        problems.append("build audit has unresolved build-level errors")
+    for key, reason in (("build_errors", "build-level errors"), ("failures", "replay failures")):
+        failures = report.get(key, [])
+        if not isinstance(failures, list):
+            problems.append(f"build audit {key} must be a list")
+        elif failures:
+            problems.append(f"build audit has unresolved {reason}")
     for version, row in measured.items():
+        if not isinstance(row, dict):
+            problems.append(f"build audit {version}: malformed build row")
+            continue
         counts = [row.get(key) for key in ("replays", "passed", "failed")]
         if (any(type(value) is not int or value < 0 for value in counts)
                 or counts[0] == 0 or counts[1] + counts[2] != counts[0]):
             problems.append(f"build audit {version}: invalid replay accounting")
             continue
         hashes = row.get("input_sha256", [])
-        if len(hashes) != counts[0] or len(set(hashes)) != counts[0]:
+        if (not isinstance(hashes, list)
+                or not all(isinstance(value, str) for value in hashes)
+                or len(hashes) != counts[0] or len(set(hashes)) != counts[0]):
             problems.append(f"build audit {version}: input hashes do not match replay count")
         work = row.get("counts", {})
-        checkpoint_counts = [work.get(key) for key in
-                             ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
+        checkpoint_counts = [
+            work.get(key) if isinstance(work, dict) else None
+            for key in ("checkpoint_content_blocks", "checkpoint_overlay_decoded_ok")]
         if (row.get("checkpoint_evidence") != "observed"
                 or any(type(value) is not int or value <= 0 for value in checkpoint_counts)):
             problems.append(f"build audit {version}: no positive checkpoint decoding evidence")
@@ -149,12 +185,15 @@ def check_build_verification(readme: str, usage: str, registry: str, report: dic
         problems.append("README: support table differs from supported registry")
     for version in sorted(versions & set(rows) & set(measured)):
         cells, actual = rows[version], measured[version]
+        if not isinstance(actual, dict) or any(
+                type(actual.get(key)) is not int for key in ("passed", "replays")):
+            continue
         expected = f"{actual['passed']}/{actual['replays']}"
         if len(cells) != 4 or cells[2] != expected:
             problems.append(f"README: {version} clean/checked must be {expected}")
         if cells[-1] != BUILD_METHOD:
             problems.append(f"README: {version} uses a different verification method")
-        if cells[1] != f"`release-{version}`":
+        if len(cells) < 2 or cells[1] != f"`release-{version}`":
             problems.append(f"README: {version} branch label differs")
     return problems
 
@@ -257,10 +296,19 @@ def check_transform_evidence(build_doc: str, registry: str,
     return problems
 
 
-def check_tools(usage: str) -> list[str]:
+def _tools() -> set[str]:
+    return {p.name for p in (REPO / "tools").iterdir() if p.match("*.py")}
+
+
+def _crates() -> set[str]:
+    return {p.name for p in (REPO / "crates").iterdir() if path_exists(p / "Cargo.toml")}
+
+
+def check_tools(usage: str, shipped=None) -> list[str]:
     """Every shipped tool is documented, and every documented tool ships."""
     problems = []
-    shipped = {p.name for p in (REPO / "tools").glob("*.py")}
+    if shipped is None:
+        shipped = _tools()
     named = {n for n in SCRIPT_RE.findall(usage) if not n.startswith("test_")}
 
     for name in sorted(shipped - named):
@@ -270,23 +318,55 @@ def check_tools(usage: str) -> list[str]:
     return problems
 
 
-def check_crates(usage: str) -> list[str]:
-    crates = {p.parent.name for p in (REPO / "crates").glob("*/Cargo.toml")}
+def check_crates(usage: str, crates=None) -> list[str]:
+    if crates is None:
+        crates = _crates()
     return [f"crate {c} has no row in the docs/USAGE.md layer table"
             for c in sorted(crates) if f"`{c}`" not in usage]
 
 
+def local_links(text: str) -> list[tuple[int, str]]:
+    """Local destinations and line numbers, outside fenced blocks and inline code."""
+    if "](" not in text:
+        return []
+    links = []
+    for number, line in unfenced_lines(text):
+        if "](" in line:
+            for _, angle, bare in LINK_RE.findall(CODE_SPAN_RE.sub(" ", line)):
+                target = angle or bare
+                if not target.startswith(("http://", "https://", "mailto:")):
+                    links.append((number, target))
+    return links
+
+
+def local_target(path: Path, target: str) -> Path:
+    """Resolve local names relative to their doc on every host."""
+    target = unquote(target)
+    if PureWindowsPath(target).anchor or "\0" in target:
+        raise ValueError("expected a relative link")
+    return path.parent / target
+
+
 def check_links(path: Path, text: str) -> list[str]:
-    """Relative links of one doc that do not resolve. Fenced code blocks are
-    blanked first (as `broken_markdown_anchors` skips them): a `[x](y)` in a
-    sample is not a link."""
-    visible = blank_fenced_lines(text)
+    """Relative links of one doc that do not resolve. Fenced code blocks and
+    inline code spans are blanked first (as `broken_markdown_anchors` skips
+    them): a `[x](y)` in a sample is not a link. Titles and angle brackets are
+    stripped and percent-escapes decoded before checking the file."""
+    return unresolved_links(path, local_links(text))
+
+
+def unresolved_links(path: Path, links: list[tuple[int, str]]) -> list[str]:
     problems = []
-    for _label, target in LINK_RE.findall(visible):
-        if target.startswith(("http://", "https://", "#", "mailto:")):
+    for _, target in links:
+        if target.startswith("#"):
             continue
         target = target.split("#", 1)[0]
-        if target and not (path.parent / target).exists():
+        try:
+            dest = local_target(path, target)
+            found = dest.is_file() if dest.suffix.lower() == ".md" else dest.exists()
+        except (OSError, ValueError):
+            found = False
+        if not found:
             problems.append(f"{path.name}: link -> {target} does not resolve")
     return problems
 
@@ -320,12 +400,32 @@ def quotes_number(text: str, number: str) -> bool:
     return re.search(rf"(?<!\d)(?<!\d,){re.escape(number)}(?!\d)(?!,\d)", text) is not None
 
 
+# Match the whole candidate before checking comma placement. A build range
+# such as "12.01--12.05 handles ..." makes no claim about a table size.
+# Allow Markdown emphasis around the claim while excluding identifier suffixes.
+INTEGER_CLAIM = r"(?<![\w.,/+-])_*([+-]?\d[\d,]*)"
+MEASURED_CLAIM = r"(?<![\w.,+-])_*([+-]?\d(?:[\d,.]*\d)?)"
+
+
+def count_digits(raw: str) -> str | None:
+    """Compare as strings so even a very long malformed claim can be reported."""
+    if re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", raw):
+        return raw.replace(",", "")
+    return None
+
+
+def measured_digits(raw: str) -> str | None:
+    """Measured figures compare numerically, including zero-padded counters."""
+    digits = count_digits(raw)
+    return None if digits is None else digits.lstrip("0") or "0"
+
+
 #: How prose states the two table sizes, narrow enough that a match is always
 #: that claim; every match must be live, so a stale figure cannot hide beside a
 #: correct one.
 TABLE_CLAIM_RE = (
-    ("overlay table", 0, re.compile(r"(\d[\d,]*)\s+entries\b")),
-    ("handle table", 1, re.compile(r"(\d[\d,]*)\s+handles\b")),
+    ("overlay table", 0, "entries", re.compile(INTEGER_CLAIM + r"\s+entries_*\b")),
+    ("handle table", 1, "handles", re.compile(INTEGER_CLAIM + r"\s+handles_*\b")),
 )
 
 
@@ -338,9 +438,9 @@ def stale_table_size_claims(docs: dict[str, str], lengths) -> list[str]:
         f"{what} holds {int(lengths[index]):,}"
         for name, text in docs.items()
         for i, line in enumerate(text.splitlines(), 1)
-        for what, index, pattern in TABLE_CLAIM_RE
+        for what, index, literal, pattern in TABLE_CLAIM_RE if literal in line
         for quoted in pattern.findall(line)
-        if quoted.replace(",", "") != lengths[index]
+        if count_digits(quoted) != lengths[index]
     ]
 
 
@@ -352,8 +452,11 @@ ENTRY_PHRASE_RE = re.compile(r"([\d,]+)-entry (?:generated )?table")
 def stale_entry_phrases(text: str, live: set[str]) -> list[tuple[int, str]]:
     """`(line number, quoted size)` for every table-size claim not in `live`,
     which holds both spellings (1188 and 1,188 are the same claim)."""
+    if "-entry " not in text:
+        return []
     return [(i, quoted)
             for i, line in enumerate(text.splitlines(), 1)
+            if "-entry " in line
             for quoted in ENTRY_PHRASE_RE.findall(line)
             if quoted not in live]
 
@@ -367,18 +470,16 @@ def check_source_table_size() -> list[str]:
     n = int(lengths[0])
     live = {lengths[0], f"{n:,}"}
 
-    sources = sorted((REPO / "crates").rglob("*.rs"))
-    sources += sorted((REPO / "crates").rglob("Cargo.toml"))
     return [f"{path.relative_to(REPO).as_posix()}:{i}: says {quoted}-entry "
             f"table; it is {n:,}"
-            for path in sources
+            for path in crate_sources(REPO)
             for i, quoted in stale_entry_phrases(read(path), live)]
 
 
 #: How the docs state a suite size, narrow enough that a match is always a
 #: claim about one of the two suites; the suite may sit between the number and
 #: the noun ("807 Rust tests").
-TEST_COUNT_RE = re.compile(r"(\d[\d,]*)\s+(?:(Rust|Python)\s+)?(?:tests|passing)\b")
+TEST_COUNT_RE = re.compile(INTEGER_CLAIM + r"\s+(?:(Rust|Python)\s+)?(?:tests|passing)_*\b")
 
 
 def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int, str, str]]:
@@ -386,6 +487,8 @@ def test_count_claims(text: str, platform: str | None = None) -> list[tuple[int,
     Unqualified claims apply on every platform."""
     claims = []
     for i, line in enumerate(text.splitlines(), 1):
+        if "tests" not in line and "passing" not in line:
+            continue
         for match in TEST_COUNT_RE.finditer(line):
             scope = re.match(r"\s+\((Windows|non-Windows)\)", line[match.end():])
             if platform is None or scope is None or scope.group(1) == platform:
@@ -411,7 +514,7 @@ def unquoted_test_counts(docs: dict[str, str], counts: dict[str, int], *,
     return [f"{name}: {label} test count is {count}, not quoted"
             for label, count in counts.items()
             for name, text in docs.items()
-            if not any(q.replace(",", "") == str(count)
+            if not any(count_digits(q) == str(count)
                        for _i, q, _suite in test_count_claims(text, platform))]
 
 
@@ -429,7 +532,10 @@ def contradicting_test_counts(docs: dict[str, str]) -> list[str]:
             for name, text in docs.items()
             for i, quoted, _suite in test_count_claims(text, platform)
         ]
-        distinct = {quoted.replace(",", "") for _, _, quoted in seen}
+        distinct = {count_digits(quoted) for _, _, quoted in seen}
+        if None in distinct:
+            return [f"{name}:{i}: malformed test count {quoted}"
+                    for name, i, quoted in seen if count_digits(quoted) is None]
         if len(distinct) > 2:
             sites = ", ".join(f"{name}:{i} says {quoted}" for name, i, quoted in seen)
             return [
@@ -452,7 +558,7 @@ LINK_ONLY_DOCS = ("CHANGELOG.md", ".github/PULL_REQUEST_TEMPLATE.md")
 #: Where a doc states the release it describes. Each pattern captures the
 #: version it quotes; every capture must equal the Cargo workspace version, and
 #: a doc with none is reported, so the check cannot pass by finding nothing.
-RELEASE_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+RELEASE_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[\w.+-]*[\w+-])?"
 RELEASE_CLAIM_RES = (
     re.compile(rf"(?:These examples target|The current release is) \[?\*\*({RELEASE_VERSION})\*\*"),
     re.compile(rf"(?:releases/tag/|--branch |Select the `|\(tag `)v({RELEASE_VERSION})"),
@@ -460,18 +566,18 @@ RELEASE_CLAIM_RES = (
 )
 RELEASE_DOCS = ("README.md", "docs/ADOPTION.md", "docs/USAGE.md")
 
-#: Numbers quoted in prose *and* produced by something runnable, as `(count
-#: pattern, context, context window)`, narrow enough that a match is always
+#: Numbers quoted in prose *and* produced by something runnable, as `(required
+#: literal, count pattern, context, window)`, narrow enough that a match is always
 #: that claim. With a context, the count counts only when the context sits on
 #: its line or within `window` lines above (prose wraps: "`ADDITIONS` ..." then
 #: "currently 142 of them").
 MEASURED_RE = {
-    "corrections": (re.compile(r"(\d+) corrections"), None, 0),
-    "additions": (re.compile(r"currently (\d+) of them"),
+    "corrections": ("corrections", re.compile(MEASURED_CLAIM + r" corrections"), None, 0),
+    "additions": ("currently", re.compile(rf"currently {MEASURED_CLAIM} of them"),
                   re.compile(r"ADDITIONS"), 2),
-    "golden": (re.compile(r"(\d+) mechanically extracted golden vectors"), None, 0),
+    "golden": ("golden vectors", re.compile(MEASURED_CLAIM + r" mechanically extracted golden vectors"), None, 0),
     # "N builds" is generic, so only on a line naming the semantic guard.
-    "metrics_builds": (re.compile(r"(\d+) builds\b"),
+    "metrics_builds": ("builds", re.compile(MEASURED_CLAIM + r" builds_*\b"),
                        re.compile(r"check_metrics_baseline"), 0),
 }
 
@@ -482,7 +588,8 @@ def link_checked_docs() -> list[Path]:
     """Every doc whose relative links are checked: `ALL_DOCS`, docs/*.md and
     `LINK_ONLY_DOCS`."""
     paths = {REPO / name for name in (*ALL_DOCS, *LINK_ONLY_DOCS)}
-    paths.update((REPO / "docs").rglob("*.md"))
+    for _, entries, _ in walk_directories(REPO / "docs"):
+        paths.update(path for path in entries if path.match("*.md"))
     return sorted(paths)
 
 
@@ -495,6 +602,8 @@ def mojibake_lines(text: str) -> list[tuple[int, str]]:
     """`(line number, the offending characters)` for each line of an English
     doc holding Hangul or the replacement character. Fenced code is not exempt:
     nothing in this repo's docs quotes Korean."""
+    if not MOJIBAKE_RE.search(text):
+        return []
     return [(i, "".join(MOJIBAKE_RE.findall(line)))
             for i, line in enumerate(text.splitlines(), 1) if MOJIBAKE_RE.search(line)]
 
@@ -515,6 +624,9 @@ def cargo_toolchain() -> list[str]:
 def check_release_version(docs: dict[str, str], version: str) -> list[str]:
     """Every release version a doc quotes as the current one is `version`, the
     Cargo workspace version, and each doc quotes at least one."""
+    # As in package_release, tags can omit or vary SemVer build metadata.
+    expected = re.compile(re.escape(version.partition("+")[0])
+                          + r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
     problems = []
     for name, text in docs.items():
         quoted = [(i, found) for i, line in enumerate(text.splitlines(), 1)
@@ -522,14 +634,14 @@ def check_release_version(docs: dict[str, str], version: str) -> list[str]:
         if not quoted:
             problems.append(f"{name}: names no release version; expected {version}")
         problems += [f"{name}:{i}: says release {found}, but the workspace version is {version}"
-                     for i, found in quoted if found != version]
+                     for i, found in quoted if not expected.fullmatch(found)]
     return problems
 
 
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
-CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
+CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 INLINE_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 #: A source or fixture naming a doc, with or without a heading. A slug never
 #: holds a dot, so a sentence-ending `.` is not read as part of it.
@@ -591,6 +703,8 @@ def heading_anchors(text: str) -> set[str]:
     seen: dict[str, int] = {}
     anchors = set()
     for _, line in unfenced_lines(text):
+        if "#" not in line:
+            continue
         heading = ATX_HEADING_RE.match(line)
         if not heading:
             continue
@@ -601,7 +715,6 @@ def heading_anchors(text: str) -> set[str]:
     return anchors
 
 
-@functools.lru_cache(maxsize=None)
 def anchors_of(path: Path) -> frozenset[str] | None:
     """The anchors of a markdown file on disk; `None` when it does not exist."""
     return frozenset(heading_anchors(read(path))) if path.is_file() else None
@@ -613,24 +726,30 @@ def broken_markdown_anchors(path: Path, text: str, lookup=anchors_of,
     each link checked is appended to `checked`. A missing target file is
     `check_links`'s report, and an anchor on a non-markdown target (a `#L10`
     line link) is GitHub's, not a heading."""
+    return unresolved_anchors(path, local_links(text), lookup, checked)
+
+
+def unresolved_anchors(path: Path, links: list[tuple[int, str]], lookup, checked) -> list[str]:
     problems = []
-    for i, line in unfenced_lines(text):
-        for _label, target in LINK_RE.findall(line):
-            target = target.strip().split()[0] if target.strip() else ""
-            if target.startswith(("http://", "https://", "mailto:")) or "#" not in target:
-                continue
-            file_part, fragment = target.split("#", 1)
-            dest = (path.parent / file_part).resolve() if file_part else path
+    for i, target in links:
+        if "#" not in target:
+            continue
+        file_part, fragment = target.split("#", 1)
+        try:
+            dest = local_target(path, file_part).resolve() if file_part else path
             if not fragment or dest.suffix.lower() != ".md":
                 continue
             anchors = lookup(dest)
-            if anchors is None:
-                continue
-            if checked is not None:
-                checked.append(target)
-            if unquote(fragment) not in anchors:
-                problems.append(f"{path.name}:{i}: link -> {target}: "
-                                f"{dest.name} has no heading #{unquote(fragment)}")
+        except (OSError, ValueError, RuntimeError):
+            problems.append(f"{path.name}:{i}: cannot read link target {file_part}")
+            continue
+        if anchors is None:
+            continue
+        if checked is not None:
+            checked.append(target)
+        if unquote(fragment) not in anchors:
+            problems.append(f"{path.name}:{i}: link -> {target}: "
+                            f"{dest.name} has no heading #{unquote(fragment)}")
     return problems
 
 
@@ -639,8 +758,12 @@ def broken_code_anchors(name: str, text: str, lookup=anchors_of,
     """`docs/<name>.md[#<anchor>]` references in one file that name a doc or
     a heading that does not exist; each one is appended to `checked`. Paths
     are repository-relative."""
+    if "docs/" not in text:
+        return []
     problems = []
     for i, line in enumerate(text.splitlines(), 1):
+        if "docs/" not in line:
+            continue
         for doc, fragment in CODE_ANCHOR_RE.findall(line):
             cite = f"{doc}#{fragment}" if fragment else doc
             if checked is not None:
@@ -653,28 +776,42 @@ def broken_code_anchors(name: str, text: str, lookup=anchors_of,
     return problems
 
 
-def anchor_problems(checked: dict[str, list] | None = None) -> list[str]:
+def anchor_problems(checked: dict[str, list] | None = None, *, links=None) -> list[str]:
     """Every broken anchor in the link-checked docs, and every missing doc or
     heading the tracked Rust, Python and JSON files cite. `checked["docs"]`
     and `checked["code"]` receive every reference read, so a run that read
-    none can say so. A source list that cannot be read is reported, not
+    none can say so. A source list that cannot be read, a listed file that
+    cannot be read or decoded, or a failed listing command is reported, not
     treated as an empty one."""
     checked = {} if checked is None else checked
     docs, code = checked.setdefault("docs", []), checked.setdefault("code", [])
-    problems = [p for path in link_checked_docs()
-                for p in broken_markdown_anchors(path, read(path), checked=docs)]
-    r = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", "*.rs", "*.py", "*.json"],
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=120)
-    if r.returncode != 0:
+    lookup = functools.cache(anchors_of)
+    if links is None:
+        links = {path: local_links(read(path)) for path in link_checked_docs()}
+    problems = [p for path, targets in links.items()
+                for p in unresolved_anchors(path, targets, lookup, docs)]
+    try:
+        code_rc, output = _run(
+            ["git", "-C", str(REPO), "ls-files", "-z",
+             "--", "*.rs", "*.py", "*.json"],
+            120, stdout_only=True)
+    except subprocess.SubprocessError as exc:
+        code_rc, output = 127, f"could not run git ls-files: {exc}"
+    if code_rc != 0:
         return problems + [
             f"could not list the sources: git ls-files exited "
-            f"{r.returncode} ({(r.stderr or '').strip()[:120]}); every code "
-            f"reference went unchecked"]
-    for name in r.stdout.splitlines():
-        if name.strip():
-            text = (REPO / name).read_text(encoding="utf-8", errors="replace")
-            problems += broken_code_anchors(name, text, checked=code)
+            f"{code_rc} ({output.strip()[:120]}); every code reference went unchecked"]
+    # -z preserves spaces, newlines and non-ASCII names without Git quoting.
+    for name in output.split("\0"):
+        if not name:
+            continue
+        try:
+            text = read(REPO / name)
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(f"{name}: could not read tracked source ({exc}); "
+                            f"its references to docs went unchecked")
+            continue
+        problems += broken_code_anchors(name, text, lookup, checked=code)
     # A scan that read nothing would otherwise pass.
     problems += [f"anchor check read no {what}" for what, found in
                  (("doc links", docs), ("code references to docs", code)) if not found]
@@ -701,17 +838,19 @@ def baseline_table_figures(export: dict | None = None) -> dict[str, tuple[int, i
     """Rows and bytes promised by the committed reference export baselines:
     the main tables from the export baseline (the docs quote the default
     main-only run), every `checkpoint_*` table from the checkpoint baseline."""
-    export = export or json.loads(read(EXPORT_BASELINE))
-    checkpoint = json.loads(read(EXPORT_BASELINE.with_name("checkpoint_02d4d478.json")))
-    figures = {
-        f"{name}.parquet": (int(values["rows"]), int(values["bytes"]))
-        for name, values in export["parquet"].items()
-    }
-    figures.update(
-        (f"{name}.parquet", (int(values["rows"]), int(values["bytes"])))
-        for name, values in checkpoint["parquet"].items()
-        if name.startswith("checkpoint_")
-    )
+    checkpoint = EXPORT_BASELINE.with_name("checkpoint_02d4d478.json")
+    figures = {}
+    for path, prefix in ((EXPORT_BASELINE, ""), (checkpoint, "checkpoint_")):
+        document = export if export is not None and not prefix else read_object(path)
+        tables = document.get("parquet")
+        if not isinstance(tables, dict) or not any(name.startswith(prefix) for name in tables):
+            raise ValueError(f"{path.name}: missing Parquet figures")
+        for name, values in tables.items():
+            if not name.startswith(prefix):
+                continue
+            if not isinstance(values, dict) or not all(is_u64_count(values.get(k)) for k in ("rows", "bytes")):
+                raise ValueError(f"{path.name}: invalid row or byte count for {name}")
+            figures[f"{name}.parquet"] = values["rows"], values["bytes"]
     return figures
 
 
@@ -724,24 +863,21 @@ def check_baseline_figures(
         for table_name, expected in figures.items():
             pattern = re.compile(
                 rf"^\|\s*`?{re.escape(table_name)}`?\s*\|"
-                rf"\s*([\d,]+)\s*\|\s*([\d,]+)\s*\|",
+                r"\s*([+-]?[\d,.]+)\s*\|\s*([+-]?[\d,.]+)\s*\|",
                 re.MULTILINE,
             )
-            matches = pattern.findall(text)
+            matches = list(pattern.finditer(text))
             if not matches:
                 problems.append(
                     f"{doc_name}: measured export table is missing {table_name}"
                 )
                 continue
-            for quoted_rows, quoted_bytes in matches:
-                actual = (
-                    int(quoted_rows.replace(",", "")),
-                    int(quoted_bytes.replace(",", "")),
-                )
-                if actual != expected:
+            for match in matches:
+                if tuple(map(measured_digits, match.groups())) != tuple(map(str, expected)):
+                    line = text.count("\n", 0, match.start()) + 1
                     problems.append(
-                        f"{doc_name}: {table_name} says {actual[0]:,} rows / "
-                        f"{actual[1]:,} bytes, baseline says {expected[0]:,} / "
+                        f"{doc_name}:{line}: {table_name} says {match[1]} rows / "
+                        f"{match[2]} bytes, baseline says {expected[0]:,} / "
                         f"{expected[1]:,}"
                     )
     return problems
@@ -771,7 +907,7 @@ OVERLAY_PARTITION = ("overlay_decoded_ok", "overlay_decode_errors",
 
 #: `Typed` is not stored: it is `Decoded OK / Rows offered` as a percentage,
 #: derived rather than pinned so it cannot drift from the two counters.
-TYPED_RE = re.compile(r"Typed:\s*([\d.]+)%")
+TYPED_RE = re.compile(r"Typed:\s*([+-]?[\d,.]+)%")
 
 
 def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
@@ -790,6 +926,8 @@ def overlay_partition_problems(counters: dict[str, int]) -> list[str]:
 
     total = sum(counters[k] for k in OVERLAY_PARTITION)
     offered = counters["overlay_rows_offered"]
+    if not offered:
+        problems.append("export_02d4d478.json: cannot check Typed with zero rows offered")
     if total != offered:
         problems.append(
             f"export_02d4d478.json: the five overlay buckets sum to {total:,} "
@@ -807,20 +945,28 @@ def stale_overlay_counters(docs: dict[str, str],
     (README's "most of `Not in table` is RPC parameters") is not a quote.
     """
     problems = []
+    label_patterns = [
+        (label, key, re.compile(rf"{re.escape(label)}:\s*{MEASURED_CLAIM}"))
+        for label, key in OVERLAY_COUNTER_KEYS.items()
+        if key in counters
+    ]
+    check_typed = "overlay_decoded_ok" in counters and counters.get("overlay_rows_offered", 0) > 0
     for name, text in docs.items():
         for i, line in enumerate(text.splitlines(), 1):
-            for label, key in OVERLAY_COUNTER_KEYS.items():
-                if key not in counters:
+            for label, key, pattern in label_patterns:
+                if f"{label}:" not in line:
                     continue
-                for quoted in re.findall(
-                        rf"{re.escape(label)}:\s*([\d,]+)", line):
-                    if int(quoted.replace(",", "")) != counters[key]:
+                for quoted in pattern.findall(line):
+                    if measured_digits(quoted) != str(counters[key]):
                         problems.append(
                             f"{name}:{i}: says {label} {quoted}, but "
                             f"counters.{key} is {counters[key]:,}")
-            if "overlay_decoded_ok" not in counters:
+            if not check_typed or "Typed:" not in line:
                 continue
             for quoted in TYPED_RE.findall(line):
+                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?|\.[0-9]+", quoted):
+                    problems.append(f"{name}:{i}: malformed Typed percentage {quoted}%")
+                    continue
                 # Compared at the precision the doc chose, so 75.1 and 75.10
                 # are the same claim and 75.2 is not.
                 places = len(quoted.partition(".")[2])
@@ -859,7 +1005,7 @@ def measured_counts(problems: list[str] | None = None) -> dict[str, int]:
         REPO / "crates" / "vrf-transform" / "tests" / "data" / "golden_vectors.rs"))
     if golden:
         counts["golden"] = int(golden.group(1))
-    metrics = json.loads(read(EXPORT_BASELINE.with_name("metrics_builds.json")))
+    metrics = read_object(EXPORT_BASELINE.with_name("metrics_builds.json"))
     if isinstance(metrics.get("replays"), dict) and metrics["replays"]:
         counts["metrics_builds"] = len(metrics["replays"])
     if problems is not None:
@@ -879,70 +1025,165 @@ def stale_measured_counts(docs: dict[str, str], live: dict[str, int]) -> list[st
     for name, text in docs.items():
         lines = text.splitlines()
         for i, line in enumerate(lines, 1):
-            for what, (pattern, context, window) in MEASURED_RE.items():
-                if what not in live:
+            for what, (literal, pattern, context, window) in MEASURED_RE.items():
+                if literal not in line or what not in live:
+                    continue
+                claims = pattern.findall(line)
+                if not claims:
                     continue
                 if context is not None:
                     scope = lines[max(0, i - 1 - window):i]
                     if not any(context.search(ln) for ln in scope):
                         continue
-                for quoted in pattern.findall(line):
-                    if int(quoted) != live[what]:
+                for quoted in claims:
+                    if measured_digits(quoted) != str(live[what]):
                         problems.append(
                             f"{name}:{i}: says {quoted} {what}, but it is "
                             f"{live[what]}")
     return problems
 
 
-def _run(cmd: list[str], timeout: int) -> tuple[int, str]:
-    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+class _Children:
+    """Track only this check's children. Serialize launch with cancellation."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = set()
+        self.cancelled = False
+
+    @contextmanager
+    def launch(self, cmd, **options):
+        with ExitStack() as stack:
+            with self.lock:
+                if self.cancelled:
+                    raise CancelledError
+                child = stack.enter_context(managed_process(cmd, **options))
+                self.active.add(child)
+            try:
+                yield child
+            finally:
+                with self.lock:
+                    self.active.remove(child)
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            running = list(self.active)
+        for child in running:
+            kill_tree(child)  # The thread waiting for it owns the reap.
 
 
-def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]]:
-    """`(rust passed, tools ran, problems)`: `cargo test --workspace` beside the
-    tools suite, one process per test module (run serially the suite takes
-    ~20 s on one core). Every run must exit 0 and print its count, and a skipped
-    Python test is a problem, so a passing summary cannot hide a failure."""
-    if modules is None:
-        modules = sorted(p.name for p in (REPO / "tools" / "tests").glob("test_*.py"))
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1) + 1) as pool:
-        # CI's toolchain and lockfile: a newer default toolchain could measure
-        # code that 1.86 rejects.
-        rust_run = pool.submit(_run, ["cargo", *cargo_toolchain(), "test", "--workspace",
-                                      "--locked", "--quiet"], 3600)
-        # `-b` keeps a passing test's output out of the capture.
-        tool_runs = [(module, pool.submit(_run, [sys.executable, "-W", "error", "-m", "unittest",
-                                                 "discover", "-b", "-s", "tools/tests", "-p",
-                                                 module], 1800))
-                     for module in modules]
-    problems = [] if tool_runs else ["found no tools test module"]
-    rc, out = rust_run.result()
+def _read_output(stream, *, partial=False):
+    stream.seek(0)
+    # A timeout can interrupt a UTF-8 sequence. Keep the original line endings
+    # in partial diagnostics, as subprocess.TimeoutExpired does.
+    if partial:
+        return stream.read().decode("utf-8", "replace")
+    with io.TextIOWrapper(stream, encoding="utf-8", errors="strict") as text:
+        return text.read()
+
+
+def _run(cmd: list[str], timeout: int, *, stdout_only=False, children=None) -> tuple[int, str]:
+    env = None
+    if cmd[0] == sys.executable:
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    if children is None:
+        children = _Children()
+    try:
+        # A descendant holding an inherited pipe cannot keep wait() blocked.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            try:
+                with children.launch(cmd, cwd=REPO, stdout=out, stderr=err, env=env) as child:
+                    code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                partial = _read_output(out, partial=True) + _read_output(err, partial=True)
+                return 124, f"{cmd[0]} timed out after {timeout}s\n{partial}"
+            stdout, stderr = _read_output(out), _read_output(err)
+            return code, stdout if stdout_only and code == 0 else stdout + stderr
+    except UnicodeDecodeError as exc:
+        return 126, f"could not decode {cmd[0]} output as UTF-8: {exc}"
+    except OSError as exc:
+        return 127, f"could not run {cmd[0]}: {exc}"
+
+
+def pool_workers() -> int:
+    """Pool size for `measure_tests`: an explicit positive VRFKIT_JOBS (capped
+    at 16) replaces the default; invalid or non-positive values use the default."""
+    default = min(8, os.cpu_count() or 1) + 1
+    try:
+        jobs = int(os.environ.get("VRFKIT_JOBS", "").strip())
+    except ValueError:
+        return default
+    return min(jobs, 16) if jobs > 0 else default
+
+
+def _measure_rust(*, children):
+    # Match CI's toolchain and lockfile even when the default toolchain is newer.
+    rc, out = _run(["cargo", *cargo_toolchain(), "test", "--workspace", "--locked", "--quiet"],
+                   3600, children=children)
+    problems = []
     passed = re.findall(r"^test result: ok\. (\d+) passed;", out, re.M)
     rust = sum(int(n) for n in passed)
     if rc != 0:
         problems.append("cargo test did not pass; doc counts not checked against it\n" + out[-4000:])
+    elif re.search(r"^test result: ok\. \d+ passed; \d+ failed; [1-9]\d* ignored;", out, re.M):
+        problems.append("cargo test ignored tests despite the README's zero-ignored claim")
     elif rust == 0:
         # No "N passed" line after exit 0 means the output format changed, not
         # that nothing ran; a defaulted 0 would fail every quoted count wrongly.
         problems.append("cargo test exited 0 but reported no passing test; the rust "
                         "test count was not measured")
-    tools_n = 0
-    for module, run in tool_runs:
-        rc, out = run.result()
-        ran = re.search(r"^Ran (\d+) tests? in ", out, re.M)
-        if rc != 0:
-            problems.append(f"tools test module {module} did not pass\n" + out[-4000:])
-        elif ran is None or ran.group(1) == "0":
-            problems.append(f"tools test module {module} exited 0 but ran no test; "
-                            f"the tools test count was not measured")
-        else:
-            tools_n += int(ran.group(1))
-        if re.search(r"^OK \(.*skipped=[1-9]", out, re.M):
-            problems.append(f"tools test module {module} skipped tests; not every "
-                            f"reported test passed")
-    return rust, tools_n, problems
+    return rust, problems
+
+
+def _measure_module(module, *, children):
+    # Buffer passing tests so their output cannot resemble another summary.
+    rc, out = _run([sys.executable, "-W", "error", "-m", "unittest", "discover", "-b",
+                    "-s", "tools/tests", "-p", module], 1800, children=children)
+    problems = []
+    count = 0
+    ran = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+    if rc != 0:
+        problems.append(f"tools test module {module} did not pass\n" + out[-4000:])
+    elif ran is None or ran.group(1) == "0":
+        problems.append(f"tools test module {module} exited 0 but ran no test; "
+                        f"the tools test count was not measured")
+    else:
+        count = int(ran.group(1))
+    if re.search(r"^OK \(.*skipped=[1-9]", out, re.M):
+        problems.append(f"tools test module {module} skipped tests; not every "
+                        f"reported test passed")
+    return count, problems
+
+
+def measure_tests(modules: list[str] | None = None) -> tuple[int, int, list[str]]:
+    """Run Cargo alongside the Python tools suite, one process per test module.
+
+    Every run must exit 0 and print its count. Return the Rust and Python
+    counts and any problems, including ignored Rust or skipped Python tests.
+    """
+    if modules is None:
+        modules = sorted(p.name for p in (REPO / "tools" / "tests").iterdir() if p.match("test_*.py"))
+    children = _Children()
+    pool = ThreadPoolExecutor(max_workers=pool_workers())
+    try:
+        # Summarize on each worker so futures retain only counts and diagnostics.
+        rust_run = pool.submit(_measure_rust, children=children)
+        tool_runs = [pool.submit(_measure_module, module, children=children) for module in modules]
+        rust, problems = rust_run.result()
+        if not tool_runs:
+            problems.insert(0, "found no tools test module")
+        tools_n = 0
+        for run in tool_runs:
+            count, issues = run.result()
+            tools_n += count
+            problems.extend(issues)
+        return rust, tools_n, problems
+    except BaseException:
+        children.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def main() -> int:
@@ -952,30 +1193,47 @@ def main() -> int:
     ap.add_argument("--check-mojibake", action="store_true",
                     help="accepted for compatibility; the mojibake check always runs")
     args = ap.parse_args()
-
-    if not USAGE.is_file():
-        print(f"missing: {USAGE}", file=sys.stderr)
+    try:
+        return check_docs(args.fast)
+    except (OSError, ValueError) as error:
+        console(f"FAILED: {error}", file=sys.stderr)
         return 2
 
-    readme, usage = read(README), read(USAGE)
+
+def check_docs(fast: bool) -> int:
+    if not USAGE.is_file():
+        console(f"missing: {USAGE}", file=sys.stderr)
+        return 2
+
+    doc = functools.cache(read)
+    readme, usage = doc(README), doc(USAGE)
     docs = {"README.md": readme, "USAGE.md": usage}
     #: Every doc, for the checks that only ask a number not to be wrong; `docs`
     #: (README+USAGE) for the ones that require a number to be *present*.
-    every = {name: read(REPO / name) for name in ALL_DOCS}
+    every = {name: doc(REPO / name) for name in ALL_DOCS}
     generated_docs = {
-        name: read(REPO / name) for name in GENERATED_INVENTORY_DOCS
+        name: doc(REPO / name) for name in GENERATED_INVENTORY_DOCS
     }
 
     measurement_problems: list[str] = []
     live_counts = measured_counts(measurement_problems)
-    export_baseline = json.loads(read(EXPORT_BASELINE))
-    overlay_counters = {k: int(v) for k, v in export_baseline["counters"].items()}
+    export_baseline = read_object(EXPORT_BASELINE)
+    overlay_counters = export_baseline.get("counters")
+    if not isinstance(overlay_counters, dict) or not all(map(is_u64_count, overlay_counters.values())):
+        raise ValueError(f"{EXPORT_BASELINE.name}: invalid or missing counters")
+    try:
+        version = workspace_version()
+    except ValueError as error:
+        raise ValueError(f"Cargo.toml: {error}") from error
+    registry = read(REPO / "crates/vrf-transform/src/lib.rs")
+    links = {path: local_links(doc(path)) for path in link_checked_docs()}
     anchors_checked: dict[str, list] = {}
+    tools, crates = _tools(), _crates()
 
     # One entry per check: the summary prints len(checks), never a literal.
     checks = [
-        check_tools(usage),
-        check_crates(usage),
+        check_tools(usage, tools),
+        check_crates(usage, crates),
         check_table_sizes(docs),
         stale_table_size_claims(every, table_lengths()),
         check_source_table_size(),
@@ -987,22 +1245,20 @@ def main() -> int:
         overlay_partition_problems(overlay_counters),
         stale_overlay_counters(every, overlay_counters),
         check_overlay_counters_present(readme, overlay_counters),
-        [p for path in link_checked_docs() for p in check_links(path, read(path))],
-        check_release_version({name: read(REPO / name) for name in RELEASE_DOCS},
-                              workspace_version()),
+        [p for path, targets in links.items() for p in unresolved_links(path, targets)],
+        check_release_version({name: doc(REPO / name) for name in RELEASE_DOCS}, version),
         check_build_verification(
-            readme, usage, read(REPO / "crates/vrf-transform/src/lib.rs"),
-            json.loads(read(BUILD_AUDIT))),
+            readme, usage, registry,
+            read_object(BUILD_AUDIT)),
         check_transform_evidence(
-            read(REPO / "docs/BUILD_VERIFICATION.md"),
-            read(REPO / "crates/vrf-transform/src/lib.rs"),
-            {path.name: read(path) for path in TRANSFORM_VECTORS.glob("*.rs")}),
-        anchor_problems(anchors_checked),
-        check_mojibake({path.relative_to(REPO).as_posix(): read(path)
-                        for path in link_checked_docs()}),
+            doc(REPO / "docs/BUILD_VERIFICATION.md"),
+            registry,
+            {path.name: read(path) for path in TRANSFORM_VECTORS.iterdir() if path.match("*.rs")}),
+        anchor_problems(anchors_checked, links=links),
+        check_mojibake({path.relative_to(REPO).as_posix(): doc(path) for path in links}),
     ]
 
-    if not args.fast:
+    if not fast:
         rust, tools_n, run_problems = measure_tests()
         platform = "Windows" if sys.platform == "win32" else "non-Windows"
         run_problems += unquoted_test_counts(
@@ -1019,10 +1275,8 @@ def main() -> int:
         checks.append(run_problems)
     problems = [p for found in checks for p in found]
 
-    n_tools = len(list((REPO / "tools").glob("*.py")))
-    n_crates = len({p.parent.name for p in (REPO / "crates").glob("*/Cargo.toml")})
-    print(f"docs: {len(ALL_DOCS)} files ({len(link_checked_docs())} link-checked)   "
-          f"{n_tools} tools, {n_crates} crates, "
+    print(f"docs: {len(ALL_DOCS)} files ({len(links)} link-checked)   "
+          f"{len(tools)} tools, {len(crates)} crates, "
           f"{len(anchors_checked.get('docs', []))} doc links and "
           f"{len(anchors_checked.get('code', []))} code references to docs, "
           f"{len(checks)} checks")
@@ -1031,7 +1285,7 @@ def main() -> int:
         print(f"\nFAILED: {len(problems)} stale or missing doc claim(s)",
               file=sys.stderr)
         for p in problems:
-            print(f"    {p}", file=sys.stderr)
+            console(f"    {p}", file=sys.stderr)
         return 1
 
     print("\nOK: the docs still describe this repo")
@@ -1039,4 +1293,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with termination_signals():
+        raise SystemExit(main())

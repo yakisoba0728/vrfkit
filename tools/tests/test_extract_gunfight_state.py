@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import ExportTestCase, run_cli
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
+from atomic_io import strict_json_loads
 import extract_gunfight_state as gunfight
 
 PS = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
@@ -46,12 +46,7 @@ def machine(t, packet, name, actor=GUN, component=MACHINE, **kw):
     return row(t, packet, actor, gunfight.STATE_GROUP, name, object_net_guid=component, **kw)
 
 
-class GunfightFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
-
+class GunfightFixture(ExportTestCase):
     def base_rows(self):
         return [row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16)
                 for p in (A, B)] + [owner(1, 2, A["pawn"])]
@@ -199,6 +194,30 @@ class HolderTests(GunfightFixture):
         self.assertEqual([r["round_number"] for r in document["ammo"]], [None, 2])
         self.assertEqual(document["counts"]["records before the first round"], 1)
 
+    def test_a_null_word0_round_boundary_ends_the_previous_round(self):
+        self.write([*self.base_rows(), ammo(1500, 5, MAG, 25), ammo(2500, 6, MAG, 24),
+                    ammo(3500, 7, MAG, 23)],
+                   rounds=[(3000, 2), (3000, None), (1000, 1), (2000, None), (3000, 1)])
+        document = gunfight.build(self.export)
+        self.assertEqual([r["round_number"] for r in document["ammo"]], [1, None, 2])
+
+    def test_malformed_round_events_are_rejected_and_other_groups_stay_ignored(self):
+        self.write(self.base_rows())
+
+        def events(group, time, number):
+            pq.write_table(pa.table({"group": [group], "time1": [time], "word0": [number]}),
+                           self.export / "events.parquet")
+
+        cases = [(1.0, 1), (True, 1), (-1, 1), (2**32, 1), (None, 1),
+                 (1000, 1.0), (1000, True), (1000, -1), (1000, 2**32)]
+        for t, n in cases:
+            with self.subTest(time1=t, word0=n):
+                events("roundStarted", t, n)
+                with self.assertRaises(ValueError):
+                    gunfight.build(self.export)
+        events("switchTeams", None, None)
+        self.assertEqual(gunfight.build(self.export)["ammo"], [])
+
     def test_a_packet_that_goes_backwards_is_counted(self):
         rows = [ammo(1100, 9, MAG, 25), ammo(1200, 5, MAG, 24)]
         self.write(self.base_rows())
@@ -253,6 +272,21 @@ class ZoomTests(GunfightFixture):
         c = document["counts"]
         self.assertEqual((c["zoom float rows read from raw bits"], c["zoom rows without a usable value"]),
                          (1, 1))
+
+    def test_the_largest_finite_float_is_still_usable_typed_and_raw(self):
+        limit = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+        rows = [zoom(1100, 5, "TargetFov", value_f64=limit, bit_count=32),
+                zoom(1100, 5, "SourceFov", value_f64=-limit, bit_count=32),
+                zoom(1100, 5, "TargetFov1P", bit_count=32, raw_bits=struct.pack("<I", 0x7F7FFFFF)),
+                zoom(1100, 5, "SourceFov1P", bit_count=32, raw_bits=struct.pack("<I", 0xFF7FFFFF))]
+        document = self.build(rows)
+        record = document["zoom"][0]
+        self.assertEqual((record["target_fov"], record["source_fov"],
+                          record["target_fov_1p"], record["source_fov_1p"]),
+                         (limit, -limit, limit, -limit))
+        c = document["counts"]
+        self.assertEqual((c["zoom float rows read from raw bits"],
+                          c["zoom rows without a usable value"]), (2, 0))
 
     def test_a_member_nobody_named_is_counted_not_dropped_silently(self):
         document = self.build([zoom(1100, 5, "Mystery", value_i64=1, bit_count=8)])
@@ -342,29 +376,38 @@ class CliTests(GunfightFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write([*self.base_rows(), ammo(1100, 5, MAG, 25), ammo(1200, 8, MAG, 24)])
         out = self.root / "gunfight_state.json"
-        code, stdout, _ = run_cli(gunfight.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], gunfight.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(gunfight.COUNT_KEYS))
-        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
-        for key in gunfight.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("2 ammo write(s), 0 zoom record(s), 0 state transition(s) for 2 player(s)", stdout)
-        first = out.read_bytes()
-        run_cli(gunfight.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            gunfight, out,
+            "2 ammo write(s), 0 zoom record(s), 0 state transition(s) for 2 player(s)")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(gunfight.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(gunfight.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(gunfight, "fields.parquet", "manifest.json")
+
+    def test_float_registry_keys_are_refused_before_publishing(self):
+        self.write([*self.base_rows(), ammo(1100, 5, MAG, 25)])
+        self.assert_rejects_float_keys(gunfight, ("actors", "actor_net_guid"), ("net_guids", "net_guid"))
+
+    def test_non_finite_members_are_counted_and_written_as_json_null(self):
+        variants = [dict(value_f64=value) for value in (float("inf"), float("-inf"), float("nan"))]
+        # Both infinities, quiet NaN and signaling NaN on the wire.
+        variants += [dict(raw_bits=struct.pack("<I", bits))
+                     for bits in (0x7F800000, 0xFF800000, 0x7FC00000, 0x7F800001)]
+        rows = self.base_rows()
+        for packet, values in enumerate(variants, 5):
+            rows += [zoom(1100, packet, "TargetFov", bit_count=32, **values),
+                     machine(1100, packet, "AuthStartWorldTime", bit_count=32, **values)]
+        self.write(rows)
+        out = self.root / "gunfight_state.json"
+        code, _, stderr = run_cli(gunfight.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 0, stderr)
+        document = strict_json_loads(out.read_text(encoding="utf-8"))
+        for table, field, prefix in (("zoom", "target_fov", "zoom"),
+                                     ("state_transitions", "auth_start_world_time", "state machine")):
+            with self.subTest(table=table):
+                self.assertEqual([r[field] for r in document[table]], [None] * len(variants))
+                self.assertEqual(document["counts"][prefix + " rows without a usable value"], len(variants))
+                self.assertEqual(document["counts"][prefix + " float rows read from raw bits"], 0)
 
     def test_an_export_that_lacks_a_table_fails_instead_of_printing_a_partial_result(self):
         self.write(self.base_rows())

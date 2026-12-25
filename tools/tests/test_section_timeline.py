@@ -38,6 +38,15 @@ def token(value, role="VictimRespawnNumber", ordinal=1):
 
 
 class TimelineTests(TempDirTestCase):
+    def test_build_keeps_input_intact_and_physical_ties_stable(self):
+        rows = [observation(2, 3), observation(1, 1), observation(1, 2)]
+        raw = {"observations": rows.copy()}
+        for _ in range(2):
+            result = tool.build(raw, [event(0, 0)])
+            self.assertEqual([n["origin"]["coordinate"]["time_ms"] for n in result["nodes"]],
+                             [1, 2, 3])
+            self.assertEqual(raw["observations"], rows)
+
     def test_positive_adjacency_retains_source_and_unproved_life(self):
         node = run([observation(1, 1, 75.0), observation(2, 2)])["nodes"][-1]
         self.assertTrue(node["continuity"]["eligible"])
@@ -283,9 +292,17 @@ class TimelineTests(TempDirTestCase):
     def test_actor_filter_preserves_ordinals_across_batches(self):
         folder = self.tmp()
         path = folder / "actors.parquet"
-        rows = [{**event(i, i, "other")[1], "class_path": "x"} for i in range(65538)]
-        rows[1]["event"] = "open"; rows[-1]["event"] = "close"
-        pq.write_table(pa.Table.from_pylist(rows), path)
+        count = 65538
+        kinds = ["other"] * count
+        kinds[1], kinds[-1] = "open", "close"
+        pq.write_table(pa.table({
+            "time_ms": pa.array(range(count), pa.int64()),
+            "packet_id": pa.array(range(count), pa.int64()),
+            "channel_index": pa.array([1] * count, pa.int64()),
+            "actor_net_guid": pa.array([1] * count, pa.int64()),
+            "event": kinds,
+            "class_path": ["x"] * count,
+        }), path)
         with retained_parquet_readers() as readers:
             actual = list(tool.actor_rows(path))
             self.assertTrue(readers)
@@ -307,7 +324,7 @@ class TimelineTests(TempDirTestCase):
         failure = ValueError("filter failed")
         with retained_parquet_readers() as readers:
             # When: the filter raises while the input is being scanned.
-            with mock.patch.object(tool, "text", side_effect=failure):
+            with mock.patch.object(tool, "text_mask", side_effect=failure):
                 with self.assertRaises(ValueError) as raised:
                     list(tool.actor_rows(path))
             # Then: the same exception survives, without a retained open input.
@@ -440,20 +457,22 @@ class IndexedLifetimeTests(unittest.TestCase):
         checked = Counter()
         for rows in self.histories():
             history = tool._History(rows)
-            for time in range(-1, 12):
-                for actor, channel in ((1, 1), (4, 1), (1, 5)):
-                    coordinate = {"time_ms": time, "packet_id": time, "actor_net_guid": actor,
-                                  "channel_index": channel}
-                    for fast, slow in ((tool.active_at, _linear_active_at),
-                                       (tool.active_at_packet, _linear_active_at_packet)):
-                        try:
-                            expected = slow(rows, coordinate)
-                        except TypeError:
-                            continue  # a None clock past the replay point: the scan raised
-                        with self.subTest(rows=rows, coordinate=coordinate, fast=fast.__name__):
-                            self.assertEqual(fast(history, coordinate), expected)
-                            self.assertEqual(fast(rows, coordinate), expected)
-                        checked[expected[1]] += 1
+            with self.subTest(rows=rows):
+                for time in range(-1, 12):
+                    for actor, channel in ((1, 1), (4, 1), (1, 5)):
+                        coordinate = {"time_ms": time, "packet_id": time, "actor_net_guid": actor,
+                                      "channel_index": channel}
+                        for fast, slow in ((tool.active_at, _linear_active_at),
+                                           (tool.active_at_packet, _linear_active_at_packet)):
+                            try:
+                                expected = slow(rows, coordinate)
+                            except TypeError:
+                                continue  # a None clock past the replay point: the scan raised
+                            self.assertEqual(fast(history, coordinate), expected,
+                                             (fast.__name__, coordinate))
+                            self.assertEqual(fast(rows, coordinate), expected,
+                                             ("plain-list", fast.__name__, coordinate))
+                            checked[expected[1]] += 1
         # The sweep must reach every outcome, or equality proves nothing.
         for status in ("active", "no_active_actor", "active_identity_mismatch", "reopen_without_close",
                        "close_without_open", "close_identity_mismatch", "same_packet_boundary",
@@ -472,9 +491,60 @@ class IndexedLifetimeTests(unittest.TestCase):
     def test_index_follows_appended_rows(self):
         history = tool._History([event(0, 0)])
         coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
-        self.assertEqual(tool.active_at(history, coordinate)[1], "active")
+        for active in (tool.active_at, tool.active_at_packet):
+            self.assertEqual(active(history, coordinate)[1], "active")
         history.append(event(1, 3, "close"))
-        self.assertEqual(tool.active_at(history, coordinate)[1], "no_active_actor")
+        for active in (tool.active_at, tool.active_at_packet):
+            self.assertEqual(active(history, coordinate)[1], "no_active_actor")
+
+    def test_clock_and_packet_precedence(self):
+        coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
+        duplicate_time = [event(0, 5, packet=1), event(1, 5, "dormant", packet=2)]
+        self.assertEqual(tool.active_at(duplicate_time, coordinate)[1], "lifecycle_boundary_same_time")
+        self.assertEqual(tool.active_at(duplicate_time, {**coordinate, "time_ms": 6})[1], "active")
+        duplicate_clock = [event(0, 5, packet=1), event(1, 5, "dormant", packet=1)]
+        self.assertEqual(tool.active_at(duplicate_clock, coordinate)[1],
+                         "lifecycle_clock_duplicate_or_regression")
+        regressed_missing = [event(0, 2, packet=2), event(1, 1, packet=1),
+                             event(2, 3, packet=3)]
+        regressed_missing[2][1]["time_ms"] = None
+        self.assertEqual(tool.active_at(regressed_missing, coordinate)[1], "missing_lifecycle_clock")
+
+    def test_packet_error_precedes_same_row_and_follows_earlier_replay(self):
+        coordinate = {"time_ms": 9, "packet_id": 9, "actor_net_guid": 1, "channel_index": 1}
+        same_row = [event(0, 0, packet=1), event(1, 1, packet=1)]
+        self.assertEqual(tool.active_at_packet(same_row, coordinate)[1],
+                         "packet_clock_duplicate_or_regression")
+        replay_earlier = [event(0, 0, packet=1), event(1, 1, packet=2),
+                          event(2, 2, "dormant", packet=1)]
+        self.assertEqual(tool.active_at_packet(replay_earlier, coordinate)[1], "reopen_without_close")
+        packet_earlier = [event(0, 0, packet=2), event(1, 1, "dormant", packet=1),
+                          event(2, 2, "close", actor=4, packet=3)]
+        self.assertEqual(tool.active_at_packet(packet_earlier, coordinate)[1],
+                         "packet_clock_duplicate_or_regression")
+
+    def test_boundaries_yield_to_global_errors(self):
+        coordinate = {"time_ms": 1, "packet_id": 1, "actor_net_guid": 1, "channel_index": 1}
+        rows = [event(0, 1, packet=1), event(1, 2, packet=2)]
+        self.assertEqual(tool.active_at(rows, coordinate)[1], "lifecycle_boundary_same_time")
+        self.assertEqual(tool.active_at(rows, {**coordinate, "time_ms": 3})[1], "reopen_without_close")
+        self.assertEqual(tool.active_at_packet(rows, coordinate)[1], "reopen_without_close")
+        packet_duplicate = [event(0, 1, packet=1), event(1, 2, "dormant", packet=1)]
+        self.assertEqual(tool.active_at_packet(packet_duplicate, coordinate)[1],
+                         "packet_clock_duplicate_or_regression")
+
+    def test_empty_and_plain_tuple_inputs(self):
+        coordinate = {"time_ms": 5, "packet_id": 5, "actor_net_guid": 1, "channel_index": 1}
+        for empty in ([], ()):
+            for active in (tool.active_at, tool.active_at_packet):
+                self.assertEqual(active(empty, coordinate), (None, "no_active_actor"))
+        rows = (event(0, 0), event(1, 2, "close"))
+        history = tool._History(rows)
+        for time in (1, 3):
+            coordinate = {**coordinate, "time_ms": time, "packet_id": time}
+            self.assertEqual(tool.active_at(rows, coordinate), tool.active_at(history, coordinate))
+            self.assertEqual(tool.active_at_packet(rows, coordinate),
+                             tool.active_at_packet(history, coordinate))
 
 
 class HashingTests(unittest.TestCase):
@@ -482,9 +552,8 @@ class HashingTests(unittest.TestCase):
         calls = []
         with mock.patch.object(tool.extract_section_observations, "extract",
                                side_effect=lambda export, **kw: calls.append(kw) or
-                               {"counts": {}, "provenance": {"replay_build": "x"}}), \
+                               {"observations": [], "counts": {}, "provenance": {"replay_build": "x"}}), \
              mock.patch.object(tool, "actor_rows", return_value=iter(())), \
-             mock.patch.object(tool, "build", return_value={}), \
              mock.patch.object(tool, "sha", side_effect=lambda p: "h") as sha:
             tool.extract(Path("e"))
         self.assertEqual(calls, [{"hash_inputs": False, "timeline_only": True}])
@@ -495,9 +564,9 @@ class HashingTests(unittest.TestCase):
     def test_changed_input_still_rejected(self):
         digests = iter("abcdefghijklmnopqrstuvwxyz")
         with mock.patch.object(tool.extract_section_observations, "extract",
-                               return_value={"counts": {}, "provenance": {"replay_build": "x"}}), \
+                               return_value={"observations": [], "counts": {},
+                                             "provenance": {"replay_build": "x"}}), \
              mock.patch.object(tool, "actor_rows", return_value=iter(())), \
-             mock.patch.object(tool, "build", return_value={}), \
              mock.patch.object(tool, "sha", side_effect=lambda p: next(digests)):
             with self.assertRaisesRegex(ValueError, "input changed"):
                 tool.extract(Path("e"))

@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 import rpc_signatures as sig
-from wire_bits import WireError, read_parquet
+from wire_bits import WireError, column_records, read_parquet
 
 
 def level_identity(key, actor, obj, leaf, registry, actors):
@@ -39,7 +39,7 @@ class LevelEvidence:
         actors = read_parquet(export / "actors.parquet",
                               columns=["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"])
         events = read_parquet(export / "events.parquet", columns=["time1", "group"])
-        return cls(actors.to_pylist(), events.to_pylist())
+        return cls(column_records(actors), column_records(events))
 
     def opening(self, row):
         candidates = self.actors.get(row["actor_net_guid"], ())

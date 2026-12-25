@@ -16,9 +16,13 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
+import zlib
+
+from atomic_io import display_text, sha256_file, strict_json_loads, walk_directories
 
 REPO = Path(__file__).resolve().parents[1]
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -38,11 +42,26 @@ def validate_identity(tag: str, commit: str) -> bool:
     return match[1] is not None
 
 
+def crate_sources(repository: Path) -> list[Path]:
+    """Rust sources followed by crate manifests, in the order hashed by the build audit."""
+    sources, manifests = [], []
+    for _, paths, _ in walk_directories(repository / "crates"):
+        for path in paths:
+            if path.match("*.rs"):
+                sources.append(path)
+            elif path.match("Cargo.toml"):
+                manifests.append(path)
+    return sorted(sources) + sorted(manifests)
+
+
 def workspace_version(repository: Path = REPO) -> str:
     """`[workspace.package] version` from the repository's Cargo.toml."""
     with (repository / "Cargo.toml").open("rb") as stream:
         manifest = tomllib.load(stream)
-    version = manifest.get("workspace", {}).get("package", {}).get("version")
+    try:
+        version = manifest["workspace"]["package"]["version"]
+    except (KeyError, TypeError):
+        version = None
     if not isinstance(version, str) or not version:
         raise ValueError("Cargo.toml has no [workspace.package] version")
     return version
@@ -76,18 +95,21 @@ def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = Fals
     validate_identity(tag, commit)
     require_workspace_version(tag, repository)
     archive = directory / archive_name(tag)
-    expected = hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n"
+    expected = f"{sha256_file(archive)}  {archive.name}\n"
     if archive.with_suffix(".zip.sha256").read_text(encoding="ascii") != expected:
         raise ValueError("ZIP checksum or checksum filename does not match")
     with zipfile.ZipFile(archive) as bundle:
         names = bundle.namelist()
         if len(names) != len(CONTENTS) or set(names) != CONTENTS:
             raise ValueError("ZIP has unexpected, missing, or duplicate entries")
-        data = {name: bundle.read(name) for name in names}
+        try:
+            data = {name: bundle.read(name) for name in names}
+        except (RuntimeError, EOFError, zlib.error) as error:
+            raise ValueError(f"unreadable ZIP entry: {error}") from error
     require_windows_x64(data["vrfkit.exe"])
     metadata = {"tag": tag, "commit": commit, "target": "x86_64-pc-windows-msvc",
                 "executable_sha256": hashlib.sha256(data["vrfkit.exe"]).hexdigest()}
-    if json.loads(data["build-info.json"]) != metadata:
+    if strict_json_loads(data["build-info.json"]) != metadata:
         raise ValueError("ZIP provenance does not match the tag, commit, or executable")
     if any(not data[name].strip() for name in ("LICENSE", "NOTICE.md")):
         raise ValueError("ZIP license or notice is empty")
@@ -126,7 +148,7 @@ def create_package(executable: Path, directory: Path, tag: str, commit: str,
                 entry.create_system = 3
                 entry.external_attr = 0o100644 << 16
                 bundle.writestr(entry, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        digest = sha256_file(archive)
         archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
         return verify_package(directory, tag, commit, smoke=True, repository=repository)
     except BaseException:
@@ -143,16 +165,13 @@ def main(argv=None) -> int:
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--smoke", action="store_true", help="run the extracted EXE (Windows only)")
     args = parser.parse_args(argv)
-    if args.command == "version":
-        try:
-            print(workspace_version())
-        except (OSError, ValueError) as error:  # TOMLDecodeError is a ValueError
-            parser.exit(1, f"release package: {error}\n")
-        return 0
-    missing = [flag for flag in ("tag", "commit", "directory") if getattr(args, flag) is None]
-    if missing:
-        parser.error(f"{args.command} requires " + ", ".join("--" + flag for flag in missing))
     try:
+        if args.command == "version":
+            print(workspace_version())
+            return 0
+        missing = [flag for flag in ("tag", "commit", "directory") if getattr(args, flag) is None]
+        if missing:
+            parser.error(f"{args.command} requires " + ", ".join("--" + flag for flag in missing))
         if args.command == "create":
             if args.exe is None:
                 parser.error("create requires --exe")
@@ -160,7 +179,7 @@ def main(argv=None) -> int:
         else:
             archive = verify_package(args.directory, args.tag, args.commit, smoke=args.smoke)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
-        parser.exit(1, f"release package: {error}\n")
+        parser.exit(1, f"release package: {display_text(error, sys.stderr)}\n")
     print(f"Verified: {archive.name}")
     return 0
 

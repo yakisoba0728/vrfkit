@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+from contextlib import closing
 import math
 
 import numpy as np
 import pyarrow as pa
 
-from wire_bits import WireError, iter_selected
+from wire_bits import WireError, iter_selected, movement_key, require_u32_keys
 
 BEFORE, AFTER = 110, 480
 POINT = ("pos_x", "pos_y", "pos_z")
@@ -39,6 +40,7 @@ class Motion:
     def __init__(self, rows):
         self.by_actor = defaultdict(list)
         for i, row in rows:
+            require_u32_keys(i, row, "movement", "packet_id", "timestamp")
             seq = self.by_actor[row["character_net_guid"]]
             t, p = row["time_ms"], row["packet_id"]
             if seq and (seq[-1][0] > t or seq[-1][1] > p or seq[-1][2] >= i):
@@ -55,8 +57,8 @@ class Motion:
             return cls([])
 
         def mask(batch):
-            who = batch.column("character_net_guid").to_numpy().astype(np.uint64)
-            time = batch.column("time_ms").to_numpy().astype(np.uint64)
+            who = movement_key(batch, "character_net_guid").to_numpy().astype(np.uint64)
+            time = movement_key(batch, "time_ms").to_numpy().astype(np.uint64)
             j = np.searchsorted(keys, (who << 32) | time)
             left = keys[np.maximum(j-1, 0)]
             right = keys[np.minimum(j, len(keys)-1)]
@@ -64,7 +66,8 @@ class Motion:
             earlier = ((right >> 32) == who) & ((right & 0xFFFFFFFF) <= time + BEFORE) & (j < len(keys))
             return pa.array(later | earlier)
 
-        return cls(iter_selected(export / "movement.parquet", COLUMNS, mask))
+        with closing(iter_selected(export / "movement.parquet", COLUMNS, mask)) as rows:
+            return cls(rows)
 
     def compare(self, reset):
         seq = self.by_actor.get(reset["target"]["character_net_guid"], ())

@@ -7,17 +7,15 @@ See docs/RECOVERED_RPCS.md for tested groups and limits.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
-import json
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from level_evidence import LevelEvidence, level_identity
 from level_objects import ObjectEvidence
 from level_panels import PanelEvidence
@@ -25,12 +23,13 @@ from recovered_rpcs import Schema, decode
 from replication_schema import registries
 import rpc_signatures as sig
 from state_rpc_evidence import StateEvidence
-from wire_bits import ExactBits, WireError, iter_selected, read_parquet, text
+from wire_bits import ExactBits, WireError, column_rows, iter_selected, raw_hex, read_parquet, text_mask
 
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet",
           "checkpoint_export_groups.parquet", "events.parquet")
-COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-           "group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits"]
+IDENTITY = ("time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+            "group_path", "field_name", "handle", "compatible_checksum", "bit_count")
+COLUMNS = [*IDENTITY, "raw_bits"]
 ACTOR_CLASSES = {
     sig.ARMOR: {"LightArmorItem_C", "HeavyArmorItem_C", "PlasmaArmorItem_C"},
     sig.HEALTH: {
@@ -57,11 +56,13 @@ ACTOR_CLASSES = {
 
 
 def schema_for(export):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     groups = read_parquet(export / "checkpoint_export_groups.parquet",
                           columns=["group_path", "declared_slots"])
     slots = defaultdict(set)
-    for path, count in zip(groups["group_path"].to_pylist(), groups["declared_slots"].to_pylist()):
+    for path, count in column_rows(groups):
+        if path is None:
+            raise ValueError("checkpoint declaration has null group_path")
         if (path.endswith(sig.CNC) or path in sig.TRAP_SLOTS or path in sig.AUDIO_PARAM_SLOTS
                 or path in sig.PANEL_SLOTS or path in sig.OBJECT_SLOTS or path == sig.GAMEPLAY.path
                 or path == sig.state.WAVE + ":MulticastInitialize"):
@@ -98,8 +99,8 @@ def observation(row, ordinal, schema, registry, actors, states=(), *, evidence=N
     raw = row["raw_bits"]
     actor, obj, leaf = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
     cls = actors.get(actor)
-    record = {"physical_row_ordinal": ordinal, "identity": {k: row[k] for k in COLUMNS if k != "raw_bits"},
-              "raw_bits_hex": raw.hex() if raw is not None else None, "actor_class": cls,
+    record = {"physical_row_ordinal": ordinal, "identity": {k: row[k] for k in IDENTITY},
+              "raw_bits_hex": raw_hex(raw), "actor_class": cls,
               "call": None, "state_observation": None}
     try:
         if (row["field_name"] != sig.UNRESOLVED or row["handle"] != 0xffffffff
@@ -159,26 +160,32 @@ def observations(export, schema, registry, actors):
     if any((name or "").startswith(sig.PANEL_PREFIX) for name, _ in registry.values()):
         evidence.panels = PanelEvidence.read(export, evidence, schema, registry, actors)
 
-    def mask(batch):
-        group, name = text(batch, "group_path"), text(batch, "field_name")
+    def routes(group):
         selected = pc.or_(pc.is_in(group, value_set=leaves), pc.starts_with(group, sig.SHOOTABLE_PREFIX))
-        selected = pc.or_(selected, pc.starts_with(group, sig.PANEL_PREFIX))
-        candidate = pc.and_(pc.equal(name, sig.UNRESOLVED), selected)
-        state = pc.and_(pc.equal(group, sig.STATE), pc.equal(name, "CurrentState"))
+        return pc.or_(selected, pc.starts_with(group, sig.PANEL_PREFIX))
+
+    def mask(batch):
+        candidate = pc.and_(text_mask(batch, "field_name", pc.equal, sig.UNRESOLVED),
+                            text_mask(batch, "group_path", routes))
+        state = pc.and_(text_mask(batch, "group_path", pc.equal, sig.STATE),
+                        text_mask(batch, "field_name", pc.equal, "CurrentState"))
         return pc.or_(candidate, state)
 
-    rows = iter_selected(export / "fields.parquet", COLUMNS, mask)
-    for _, frame in groupby(rows, lambda item: item[1]["time_ms"]):
-        calls = []
-        states = defaultdict(list)
-        for ordinal, row in frame:
-            if row["field_name"] == "CurrentState":
-                states[_state_key(row)].append((ordinal, row))
-            else:
-                calls.append((ordinal, row))
-        for ordinal, row in calls:
-            yield observation(row, ordinal, schema, registry, actors, states.get(_state_key(row), ()),
-                              evidence=evidence, state_evidence=state_evidence)
+    with closing(iter_selected(export / "fields.parquet", COLUMNS, mask)) as rows:
+        for _, frame in groupby(rows, lambda item: item[1]["time_ms"]):
+            calls = []
+            states = {}
+            for ordinal, row in frame:
+                if row["field_name"] == "CurrentState":
+                    states.setdefault(_state_key(row), []).append((ordinal, row))
+                else:
+                    calls.append((ordinal, row))
+            for ordinal, row in calls:
+                matching = ()
+                if states and row["group_path"] in sig.RESETS:
+                    matching = states.get(_state_key(row), ())
+                yield observation(row, ordinal, schema, registry, actors, matching,
+                                  evidence=evidence, state_evidence=state_evidence)
 
 
 def write(export, stage):
@@ -190,7 +197,7 @@ def write(export, stage):
     path = stage / "calls.ndjson"
     with path.open("w", encoding="utf-8", newline="\n") as output:
         for record in observations(export, schema, registry[None], actors[None]):
-            output.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            write_line(output, record)
             counts["windows"] += 1
             counts["raw_bits"] += record["identity"]["bit_count"]
             group = record["identity"]["group_path"]
@@ -234,18 +241,8 @@ def extract(export: Path, out: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"recovered-rpcs: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "functions", "rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "recovered-rpcs",
+                          summaries=("counts", "functions", "rejection_reasons"), error_detail=True)
 
 
 if __name__ == "__main__":

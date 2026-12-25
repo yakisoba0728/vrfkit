@@ -7,20 +7,17 @@ explicit deletions, with no extrapolation to ability casts or player credit.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter, defaultdict
-import json
+from contextlib import closing
 from pathlib import Path
-import sys
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from check_checksum_types import chain_checksum
 from gameplay_effects import ACTIVE, CNC, CNC_SLOTS, COMPONENT, Schema, decode
 from replication_schema import read_declarations, registries
-from wire_bits import WireError, iter_selected, text
+from wire_bits import PendingTuples, WireError, iter_selected, raw_hex, text
 
 BARE = "AbilitiesAndBuffsComponent"
 SYSTEM = "AresAbilitySystem"
@@ -121,16 +118,22 @@ def attribute_bindings(declared, observed):
                        "attribute_name": name, "leaves": leaves}
 
 
+def _mask(batch):
+    groups, names = text(batch, "group_path"), text(batch, "field_name")
+    result = None
+    for group, name in ROUTES:
+        pair = pc.and_(pc.equal(groups, group), pc.equal(names, name))
+        result = pair if result is None else pc.or_(result, pair)
+    return result
+
+
 def selected_rows(export, stream):
-    def mask(batch):
-        groups, names = text(batch, "group_path"), text(batch, "field_name")
-        result = None
-        for group, name in ROUTES:
-            pair = pc.and_(pc.equal(groups, group), pc.equal(names, name))
-            result = pair if result is None else pc.or_(result, pair)
-        return result
     columns = COLUMNS if stream == "fields" else [*COLUMNS, "checkpoint_index", "checkpoint_id"]
-    return iter_selected(export / f"{stream}.parquet", columns, mask)
+    return iter_selected(export / f"{stream}.parquet", columns, _mask)
+
+
+def _cast_pending(limit_bytes):
+    return PendingTuples(_mask, COLUMNS, limit_bytes=limit_bytes)
 
 
 def observation(row, ordinal, stream, build, schema, guids, actors):
@@ -138,7 +141,7 @@ def observation(row, ordinal, stream, build, schema, guids, actors):
     info = {k: v for k, v in row.items() if k != "raw_bits"}
     raw = row["raw_bits"]
     record = {"population": stream, "physical_row_ordinal": ordinal, "route": route,
-              "identity": info, "raw_bits_hex": raw.hex() if raw is not None else None,
+              "identity": info, "raw_bits_hex": raw_hex(raw),
               "target_class": actors.get(row["actor_net_guid"]), "delta": None}
     try:
         accepted = ACCEPTED.get((stream, route))
@@ -188,7 +191,7 @@ class Histories:
         item["end_reason"] = reason
         item["delete_time_ms"] = record["identity"]["time_ms"] if record else None
         item["delete_row_ordinal"] = record["physical_row_ordinal"] if record else None
-        _write_line(self.output, item)
+        write_line(self.output, item)
         self.counts[{"deleted": "deleted_histories", "stream_end": "open_at_stream_end"}.get(
             reason, "interrupted_histories")] += 1
 
@@ -244,10 +247,6 @@ class Histories:
                 self.close(item, "stream_end")
 
 
-def _write_line(handle, value):
-    handle.write(json.dumps(value, separators=(",", ":"), allow_nan=False) + "\n")
-
-
 def _tally(counts, record):
     counts["windows"] += 1
     delta = record["delta"]
@@ -260,7 +259,11 @@ def _tally(counts, record):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    return _write(export, stage, None)
+
+
+def _write(export, stage, pending):
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     declared, attributes = schemas(export, manifest)
     observed = defaultdict(set)
@@ -272,32 +275,35 @@ def write(export, stage):
         histories = Histories(counts, output)
         for stream in STREAMS:
             guids, actors = registries(export, stream == "checkpoint_fields")
-            for ordinal, row in selected_rows(export, stream):
-                i = row.get("checkpoint_index")
-                record = observation(row, ordinal, stream, build, declared.get(i), guids[i], actors[i])
-                _write_line(windows, record)
-                _tally(counts, record)
-                _tally(routes[stream][record["route"]], record)
-                if record["delta"] is None:
-                    reasons[record["status"]] += 1
-                else:
-                    for item in record["delta"]["changed_items"]:
-                        counts["unresolved_definitions"] += item["definition_path"] is None
-                        counts["evaluated_magnitudes"] += len(item["evaluated_magnitudes"])
-                        counts["modified_attributes"] += len(item["modified_attributes"])
-                        counts["unresolved_attribute_owners"] += sum(
-                            a["owner_path"] is None for a in item["modified_attributes"])
-                        for attr in item["modified_attributes"]:
-                            if attr["owner_path"] == "AresAttributeSet":
-                                observed[i].add(attr["name"])
-                        context = item["context"]
-                        for role in ("source", "causer", "associated"):
-                            if context[f"{role}_net_guid"] is not None:
-                                counts[f"{role}_references"] += 1
-                                counts[f"{role}_unresolved"] += not (
-                                    context[f"{role}_class"] or context.get(f"{role}_path"))
-                if stream == "fields":
-                    histories.update(record)
+            rows = (pending.dict_rows(export / "fields.parquet")
+                    if pending is not None and stream == "fields" else selected_rows(export, stream))
+            with closing(rows):
+                for ordinal, row in rows:
+                    i = row.get("checkpoint_index")
+                    record = observation(row, ordinal, stream, build, declared.get(i), guids[i], actors[i])
+                    write_line(windows, record)
+                    _tally(counts, record)
+                    _tally(routes[stream][record["route"]], record)
+                    if record["delta"] is None:
+                        reasons[record["status"]] += 1
+                    else:
+                        for item in record["delta"]["changed_items"]:
+                            counts["unresolved_definitions"] += item["definition_path"] is None
+                            counts["evaluated_magnitudes"] += len(item["evaluated_magnitudes"])
+                            counts["modified_attributes"] += len(item["modified_attributes"])
+                            counts["unresolved_attribute_owners"] += sum(
+                                a["owner_path"] is None for a in item["modified_attributes"])
+                            for attr in item["modified_attributes"]:
+                                if attr["owner_path"] == "AresAttributeSet":
+                                    observed[i].add(attr["name"])
+                            context = item["context"]
+                            for role in ("source", "causer", "associated"):
+                                if context[f"{role}_net_guid"] is not None:
+                                    counts[f"{role}_references"] += 1
+                                    counts[f"{role}_unresolved"] += not (
+                                        context[f"{role}_class"] or context.get(f"{role}_path"))
+                    if stream == "fields":
+                        histories.update(record)
         histories.finish()
     bindings = list(attribute_bindings(attributes, observed))
     counts["attribute_declaration_pairs"] = len(bindings)
@@ -318,22 +324,19 @@ def write(export, stage):
 
 
 def extract(export: Path, out: Path):
-    return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".gameplay-effects-")
+    return _extract(export, out, None)
+
+
+def _extract(export: Path, out: Path, pending):
+    return staged_output(export, out, INPUTS, lambda stage: _write(export, stage, pending),
+                         prefix=".gameplay-effects-")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"gameplay-effects: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "routes", "rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"]))
+    return run_report_cli(
+        __doc__, extract, "gameplay-effects",
+        summaries=("counts", "routes", "rejection_reasons"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"])
 
 
 if __name__ == "__main__":

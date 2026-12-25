@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pyarrow as pa
 
@@ -10,7 +13,9 @@ import test_effect_snapshots as states
 import test_effect_updates as updates
 import test_location_effects as loc
 from wire_fixtures import FIELD_SCHEMA, field_row
+import charge_fields as charge
 import effect_sources as source
+import effect_stream as stream
 
 
 def batches(chunks, build=fx.BUILD):
@@ -21,12 +26,16 @@ def batches(chunks, build=fx.BUILD):
 class SourceTests(unittest.TestCase):
     def test_every_leading_slot_separates_same_packet_duplicates(self):
         for build in (fx.BUILD, fx.FIRST, fx.MIDDLE):
+            reader = SimpleNamespace(build=build, declared={}, items=(), characters=())
             table = [fx.rows(n, build) for n in (fx.PLAY, fx.CLIENT, fx.STOP)]
             table.extend([updates.rows("empty", build), updates.rows("location", build), updates.rows("defuse", build)])
             for chunk in table:
                 with self.subTest(build=build, head=chunk[0]["field_name"]):
                     found = batches([chunk, chunk], build)
                     self.assertEqual([len(c) for c in found], [len(chunk), len(chunk)])
+                    pairs = (pair for pair in enumerate(chunk + chunk))
+                    with mock.patch.object(stream, "iter_selected", return_value=pairs):
+                        self.assertEqual(list(stream.main(Path(), reader)), [("commands", c) for c in found])
             self.assertEqual([len(c) for c in batches(table, build)], list(map(len, table)))
 
     def test_parent_ends_snapshot_and_gaps_keep_broken_child_windows_visible(self):
@@ -62,3 +71,31 @@ class SourceTests(unittest.TestCase):
         batch = pa.RecordBatch.from_pylist(roots + parts + others, schema=FIELD_SCHEMA)
         self.assertEqual(batch.filter(source.selected(batch, checkpoint=False)).to_pylist(), roots + parts)
         self.assertEqual(batch.filter(source.selected(batch, checkpoint=True)).to_pylist(), roots)
+
+    def test_dictionary_masks_keep_declared_routes_nulls_and_charge_fields(self):
+        rows = [
+            field_row(group_path=fx.CNC, handle=7, field_name="unknown"),
+            field_row(group_path=fx.CNC, handle=6, field_name="unknown"),
+            field_row(group_path=fx.CNC, handle=7, field_name=None),
+            field_row(group_path="/Other", field_name=stream.CALL_NAMES[0] + ".X"),
+            field_row(group_path="/Other", field_name="Owner"),
+            field_row(group_path=fx.CNC, handle=8, field_name="unknown", actor_net_guid=20),
+            field_row(group_path=charge.CHARACTER, field_name=charge.TIME),
+            field_row(group_path=charge.STATS, field_name="unknown", actor_net_guid=30),
+            field_row(group_path=None, field_name=None),
+            field_row(group_path=fx.BASE, field_name=None),
+            field_row(group_path=fx.CNC, handle=0, field_name=None),
+            field_row(group_path="/Other", field_name=source.FUNCTIONS[0] + ".Anything"),
+        ]
+        plain = pa.RecordBatch.from_pylist([rows[1], *rows], schema=FIELD_SCHEMA)
+        encoded = pa.record_batch([c.dictionary_encode() if pa.types.is_string(c.type) else c
+                                   for c in plain.columns], names=plain.schema.names)
+        mask = stream._mask({(fx.CNC, 7): "commands"}, {20}, {30})
+        for batch in (plain.slice(1), encoded.slice(1)):
+            with self.subTest(dtype=batch.column("field_name").type):
+                self.assertEqual(mask(batch).to_pylist(),
+                                 [True, False, True, True, True, False, True, True, None, True, True, True])
+                self.assertEqual(source.selected(batch, checkpoint=False).to_pylist()[-4:],
+                                 [None, True, True, True])
+                self.assertEqual(source.selected(batch, checkpoint=True).to_pylist()[-4:],
+                                 [None, True, None, False])

@@ -7,6 +7,7 @@ Neither is a per-target receipt.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 import math
 
 from blind_assets import DECOY, GUIDE
@@ -159,7 +160,8 @@ class Cues:
 
     @classmethod
     def read(cls, export, roster):
-        return cls(roster, selected(export, roster))
+        with closing(selected(export, roster)) as groups:
+            return cls(roster, groups)
 
     def one(self, source):
         found = self.by_source.get(source, ())

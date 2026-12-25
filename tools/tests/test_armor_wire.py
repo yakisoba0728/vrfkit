@@ -278,6 +278,16 @@ class WireTests(unittest.TestCase):
                     event(decoder(item), {**row, "raw_bits": raw, "bit_count": width})
 
 
+    def test_markers_require_integer_bit_count(self):
+        row = source(HEAVY + CNC, 0, "OnArmorBreak", raw=b"\0\0", width=9)
+        self.assertEqual(event(decoder(HEAVY), row)["kind"], "break")
+        with self.subTest(marker="break"), self.assertRaisesRegex(WireError, "armor_marker"):
+            event(decoder(HEAVY), {**row, "bit_count": 9.0})
+        marker = source(PLASMA + CNC, 2, "MulticastOnPoolDepleted")
+        self.assertEqual(event(decoder(), marker)["kind"], "pool_depleted")
+        with self.subTest(marker="pool"), self.assertRaisesRegex(WireError, "armor_marker"):
+            event(decoder(), {**marker, "bit_count": 0.0})
+
     def test_parameterless_force_pool_preserves_an_absent_value(self):
         fn = "ForceRegenPoolUpdate"
         blank = source(PLASMA + CNC, 1, fn, raw=b"\0\0", width=9)

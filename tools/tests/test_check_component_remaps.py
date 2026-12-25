@@ -125,6 +125,30 @@ class ClassNetCachePairTests(TempDirTestCase):
         self.assertEqual(cnc, {"DamageHandlerComponent": 4563,
                                "AbilitiesAndBuffsComponent": 4683})
 
+    def test_rows_without_a_group_path_are_ignored(self):
+        """An unresolved row has no group to judge; it must not crash the tally."""
+        directory = self.tmp()
+        rep_layout, cnc = guard.row_counts(write_fields(
+            directory, [("DamageHandlerComponent", None),
+                        (None, None), (None, CNC_PAYLOAD), (None, "X")]))
+        self.assertEqual(rep_layout, {"DamageHandlerComponent": 1})
+        self.assertEqual(cnc, {"DamageHandlerComponent": 0})
+
+    def test_group_totals_are_summed_across_batches(self):
+        """Streaming batches must not overwrite earlier rows of the same group."""
+        directory = self.tmp()
+        write_fields(directory, [("DamageHandlerComponent", None),
+                                 ("DamageHandlerComponent", CNC_PAYLOAD),
+                                 ("DamageHandlerComponent", None),
+                                 ("AbilitiesAndBuffsComponent", "X"),
+                                 ("AbilitiesAndBuffsComponent", "_cnc_h1"),
+                                 (None, None)])
+        expected = ({"DamageHandlerComponent": 2, "AbilitiesAndBuffsComponent": 1},
+                    {"DamageHandlerComponent": 1, "AbilitiesAndBuffsComponent": 1})
+        self.assertEqual(guard.row_counts(directory), expected)
+        with mock.patch.object(guard, "BATCH_SIZE", 1):
+            self.assertEqual(guard.row_counts(directory), expected)
+
     def test_the_rep_layout_tally_counts_only_class_net_cache_leaves(self):
         rows = {"DamageHandlerComponent": 2, "EffectManager": 3,
                 "ZoomStateMachine": 70}
@@ -190,6 +214,32 @@ class MainTests(TempDirTestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("FAILED: no fields.parquet", result.stderr)
 
+    def test_corrupt_or_incomplete_table_fails_cleanly(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        directory = self.tmp()
+        path = directory / "fields.parquet"
+        path.write_bytes(b"not parquet")
+        for table in (None, {"group_path": []}, {"group_path": [3], "field_name": ["X"]},
+                      {"group_path": [NATIVE], "field_name": [3]}):
+            with self.subTest(table=table):
+                if table:
+                    pq.write_table(pa.table(table), path)
+                code, out, err = run_cli(guard.main, "--export", directory)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("FAILED:", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_missing_export_and_unmapped_group_on_a_restricted_console(self):
+        root = self.tmp()
+        code, _, err = run_cli(guard.main, "--export", root / "\uacb0\uacfc", encoding="cp1252")
+        self.assertEqual(code, 2)
+        self.assertIn(r"\uacb0\uacfc", err)
+        write_fields(root, [(NATIVE, "X"), ("\uacb0\uacfc", "Y")])
+        code, out, _ = run_cli(guard.main, "--export", root, encoding="cp1252")
+        self.assertEqual(code, 0)
+        self.assertIn(r"\uacb0\uacfc", out)
+
     def test_an_export_with_no_remap_at_all_does_not_report_OK(self):
         """Not the same as having no export: this one ran and learned nothing."""
         code, out, err = self.run_main([("/Script/Other.Thing", "X")] * 5)
@@ -231,6 +281,24 @@ class MainTests(TempDirTestCase):
                                        + [("ZoomStateMachine", None)])
         self.assertEqual(code, 1, out + err)
         self.assertIn("broken  ZoomStateMachine", out)
+
+    def test_missing_table_markers_fail_cleanly(self):
+        """A paths.rs without the table must fail, not raise through main."""
+        paths = self.tmp() / "paths.rs"
+        cases = {
+            "marker": "fn other() {}\n",
+            "terminator": (
+                "const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[\n"
+                '    ("ZoomStateMachine", "/Script/X.Y", GroupKind::RepLayout),\n'),
+        }
+        for name, source in cases.items():
+            with self.subTest(name):
+                paths.write_text(source, encoding="utf-8", newline="\n")
+                with mock.patch.object(guard, "PATHS_RS", paths):
+                    self.assertEqual(guard.table_source(), "")
+                    code, out, err = self.run_main([(NATIVE, "CurrentState")] * 100)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("FAILED: parsed no pairs out of paths.rs", err)
 
     def test_main_fails_a_pair_whose_kind_has_no_rule(self):
         """With the table's kinds replaced: paths.rs has only the two kinds

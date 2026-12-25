@@ -38,6 +38,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import corpus_scan
+from atomic_io import load_manifest
+from wire_bits import VALUE_COLUMNS, column_rows, present, text_mask, value_masks
 
 
 CLASS_NET_CACHE_SUFFIX = "_ClassNetCache"
@@ -62,12 +64,19 @@ FIELD_COLUMNS = (
     "compatible_checksum",
     "bit_count",
     "raw_bits",
-    "value_i64",
-    "value_f64",
-    "value_bool",
-    "value_str",
+    *VALUE_COLUMNS,
 )
-TYPED_COLUMNS = ("value_i64", "value_f64", "value_bool", "value_str")
+UNNAMED_COLUMNS = (
+    "packet_id",
+    "channel_index",
+    "actor_net_guid",
+    "object_net_guid",
+    "group_path",
+    "handle",
+    "compatible_checksum",
+    "bit_count",
+    "raw_bits",
+)
 
 
 # Structural keys are intentionally private implementation details.  They are
@@ -189,7 +198,7 @@ def inspect_build(vrfkit: Path, replay: Path) -> str | None:
             check=False,
             timeout=INSPECT_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         # Counted as an unreadable header; the exception text carries the path.
         return None
     if result.returncode != 0:
@@ -227,10 +236,9 @@ def analyze_export(
     export_dir: Path, inventory: Inventory, replay_ordinal: int,
 ) -> str:
     """Stream one completed export into ``inventory`` and return its build."""
-    manifest_path = export_dir / "manifest.json"
     fields_path = export_dir / "fields.parquet"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    build = parse_build(str(manifest.get("replay_build", "")))
+    label = load_manifest(export_dir).get("replay_build")
+    build = parse_build(label) if isinstance(label, str) else None
     if build is None:
         raise ValueError("manifest has no release build label")
 
@@ -249,25 +257,22 @@ def analyze_export(
         ] = defaultdict(list)
 
         def add(counter: Counter[str], mask) -> None:
-            counter[build] += pc.sum(pc.cast(mask, pa.int64())).as_py() or 0
-
-        def present(column):
-            # Decoded first: a dictionary column's null can sit in its values.
-            if pa.types.is_dictionary(column.type):
-                column = pc.cast(column, pa.string())
-            return pc.is_valid(column)
+            counter[build] += pc.sum(mask).as_py() or 0
 
         # Only unnamed property rows with a payload (under 0.2% of a 13.06 export)
-        # reach Python, in physical order; every other counter is an Arrow mask sum.
-        for batch in parquet.iter_batches(columns=list(FIELD_COLUMNS)):
-            group_paths = pc.cast(batch.column("group_path"), pa.string())
-            if group_paths.null_count:
+        # reach Python, in physical order; every other counter is an Arrow mask count.
+        for batch in parquet.iter_batches(columns=list(FIELD_COLUMNS), use_threads=False):
+            prop = text_mask(
+                batch,
+                "group_path",
+                lambda column: pc.invert(
+                    pc.match_substring(column, CLASS_NET_CACHE_SUFFIX)
+                ),
+            )
+            if prop.null_count:
                 raise ValueError("fields.parquet: null group_path")
             inventory.field_rows[build] += batch.num_rows
-            prop = pc.invert(pc.match_substring(group_paths, CLASS_NET_CACHE_SUFFIX))
-            typed = present(batch.column(TYPED_COLUMNS[0]))
-            for name in TYPED_COLUMNS[1:]:
-                typed = pc.or_(typed, present(batch.column(name)))
+            typed, _ = value_masks(batch)
             named = present(batch.column("field_name"))
             has_raw = present(batch.column("raw_bits"))
             raw_only = pc.and_(prop, pc.and_(has_raw, pc.invert(typed)))
@@ -279,39 +284,55 @@ def analyze_export(
             add(inventory.unnamed_typed_rows, pc.and_(unnamed, typed))
             add(inventory.unnamed_without_raw_rows, pc.and_(unnamed, pc.invert(has_raw)))
 
-            selected = batch.filter(pc.and_(unnamed, has_raw))
-            columns = selected.to_pydict()
-            for row in range(selected.num_rows):
-                group_path = columns["group_path"][row]
-                raw = columns["raw_bits"][row]
-                inventory.unnamed_raw_rows[build] += 1
-                bit_count = int(columns["bit_count"][row])
+            selected = batch.select(UNNAMED_COLUMNS).filter(pc.and_(unnamed, has_raw))
+            if not selected.num_rows:
+                continue
+            widths = inventory.unnamed_widths[build]
+            signatures = inventory.signatures
+            wrong_length = aligned = zero = checksummed = sentinel = 0
+            for (
+                packet_id, channel_index, actor_net_guid, object_net_guid,
+                group_path, handle, checksum, bit_count, raw,
+            ) in column_rows(selected):
+                bit_count = int(bit_count)
                 if len(raw) != (bit_count + 7) // 8:
-                    inventory.unnamed_wrong_length_rows[build] += 1
-                inventory.unnamed_widths[build][bit_count] += 1
+                    wrong_length += 1
+                widths[bit_count] += 1
                 if bit_count % 8 == 0:
-                    inventory.unnamed_byte_aligned_rows[build] += 1
+                    aligned += 1
                 if _payload_is_zero(raw, bit_count):
-                    inventory.unnamed_zero_rows[build] += 1
-
-                handle = int(columns["handle"][row])
-                checksum = columns["compatible_checksum"][row]
+                    zero += 1
+                handle = int(handle)
                 if checksum is not None:
-                    inventory.unnamed_checksum_rows[build] += 1
+                    checksummed += 1
                 if handle == 2**32 - 1:
-                    inventory.unnamed_sentinel_handle_rows[build] += 1
+                    sentinel += 1
                 signature = (group_path, handle, checksum, bit_count)
-                recurrence = inventory.signatures.setdefault(signature, Recurrence())
+                recurrence = signatures.get(signature)
+                if recurrence is None:
+                    recurrence = Recurrence()
+                    signatures[signature] = recurrence
                 recurrence.observe(raw, replay_ordinal, build)
 
                 block_key = (
-                    int(columns["packet_id"][row]),
-                    int(columns["channel_index"][row]),
-                    int(columns["actor_net_guid"][row]),
-                    columns["object_net_guid"][row],
+                    int(packet_id),
+                    int(channel_index),
+                    int(actor_net_guid),
+                    object_net_guid,
                     group_path,
                 )
                 unnamed_blocks[block_key].append((handle, checksum, bit_count))
+            inventory.unnamed_raw_rows[build] += selected.num_rows
+            if wrong_length:
+                inventory.unnamed_wrong_length_rows[build] += wrong_length
+            if aligned:
+                inventory.unnamed_byte_aligned_rows[build] += aligned
+            if zero:
+                inventory.unnamed_zero_rows[build] += zero
+            if checksummed:
+                inventory.unnamed_checksum_rows[build] += checksummed
+            if sentinel:
+                inventory.unnamed_sentinel_handle_rows[build] += sentinel
 
         for block_key, fields in unnamed_blocks.items():
             shape = (block_key[-1], tuple(fields))
@@ -653,18 +674,34 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: corpus directory not found", file=sys.stderr)
         return 2
 
-    scan = corpus_scan.discover(args.corpus, recursive=args.recursive)
+    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, redact_identifiers=True)
+    if scan is None:
+        return 1
     candidates: dict[str, list[ReplayCandidate]] = defaultdict(list)
     unreadable = 0
     for replay in scan.files:
-        build = inspect_build(args.vrfkit, replay)
+        try:
+            build = inspect_build(args.vrfkit, replay)
+        except UnicodeDecodeError:
+            # Strict decode is deliberate: corrupt output stays loud, but the
+            # traceback and exception text must not carry a private path.
+            print(
+                "ERROR: UnicodeDecodeError: inspect output is not valid UTF-8; "
+                "identifiers redacted",
+                file=sys.stderr,
+            )
+            return 1
         if build is None:
             unreadable += 1
             continue
         if build in requested or not requested:
-            candidates[build].append(
-                ReplayCandidate(replay, build, replay.stat().st_size)
-            )
+            try:
+                size = replay.stat().st_size
+            except OSError as error:
+                print(f"ERROR: {type(error).__name__} reading replay size, source identifier redacted",
+                      file=sys.stderr)
+                return 1
+            candidates[build].append(ReplayCandidate(replay, build, size))
 
     builds = tuple(dict.fromkeys(args.builds)) if requested else newest_builds(candidates)
     eligible = Counter({build: len(candidates[build]) for build in builds})

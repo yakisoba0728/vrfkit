@@ -6,18 +6,13 @@ Rejected evidence is reported and makes this command exit nonzero.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-from contextlib import ExitStack
-import json
-from pathlib import Path
 import sys
 
-import pyarrow as pa
-
-from atomic_io import sha256_file as sha, staged_output, strict_json_loads
+from ability_bindings import event_rows
+from atomic_io import (ndjson_files, report_hashes, run_report_cli, staged_output,
+                       strict_json_loads, write_line)
 import combat_stream
-from effect_links import write_line
 from inventory_slots import BUILDS
 from life_calls import RAISE, RESET
 import life_damage
@@ -30,7 +25,7 @@ import life_snapshots
 from life_stream import Stream
 from resource_respawns import BodySignals
 from temporary_deaths import OLD
-from wire_bits import read_parquet
+from wire_bits import PendingRows
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
 CHECKPOINTS = ("checkpoint_fields.parquet", "checkpoint_actors.parquet", "checkpoint_net_guids.parquet",
@@ -41,8 +36,6 @@ SOURCES = (*combat_stream.SOURCES, "extract_lives.py", "life_calls.py", "life_hi
            "resource_history.py", "resource_respawns.py", "team_state.py", "armor_wire.py", "ability_bindings.py",
            "extract_kill_ledger.py", "kill_state.py", "recovered_rpcs.py", "reload_evidence.py",
            "rpc_signatures.py", "state_rpc_signatures.py")
-EVENTS = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
-          "payload_seconds", "raw_payload"]
 OUTPUTS = ("events", "references", "inventory", "reports", "calls", "damage", "episodes", "snapshots")
 COUNTS = (*OUTPUTS, "rejected", "call_rows", "damage_rows", "resets", "reset_writes", "following_movement",
           "yaw_matches", "revivals", "self_revivals", "revival_reports", "revival_ultimates", "revival_kills",
@@ -89,9 +82,9 @@ class Report:
                 counts["temporary_deaths_nearby"] += bool(row["events"]["death_rows"])
             self.emit("calls", row)
 
-    def _damage(self, export, roster, index, temporary, links, events):
+    def _damage(self, export, roster, index, temporary, links, events, pending):
         counts = self.counts
-        for hit in life_damage.read(export, roster, index, temporary):
+        for hit in life_damage.read(export, roster, index, temporary, pending=pending):
             counts["damage_rows"] += len(hit["row_ordinals"])
             if hit["status"] == "decoded":
                 links.match(hit)
@@ -106,21 +99,31 @@ class Report:
                 counts["partial_damage"] += len(hit["temporary_partial_rows"])
             self.emit("damage", hit)
 
+    def _scan(self, export, stream, *collect):
+        """Find report times, body writes and life calls while collecting later evidence."""
+        signals = BodySignals(stream.roster)
+        inventory = PendingRows(signals.life_mask())
+        reports = PendingRows(life_reports.time_mask(stream.roster.build))
+        for record in stream.references(export, inventory, reports, *collect):
+            self.emit("references", record)
+        calls = list(stream.calls())
+        writes = [signals.observe(i, row) for i, row in inventory]
+        return calls, writes, {row["time_ms"] for _, row in reports}
+
     def run(self, export, saved):
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
-        events = life_events.Events(read_parquet(export / "events.parquet", columns=EVENTS).to_pylist())
+        events = life_events.Events(event_rows(export))
         for row in events.records:
             self.emit("events", row)
         stream = Stream(roster)
-        for row in stream.references(export):
-            self.emit("references", row)
-        calls = list(stream.calls())
+        # Save candidate rows now. Decode only once reference and report evidence is complete.
+        pending = life_damage.pending_rows()
+        calls, inventory, discovered = self._scan(export, stream, pending)
         resets = [r for r in calls if r["function"] == RESET]
         times = {TIME(r) for r in calls if r["function"] == RAISE}
         temporary = [r for r in calls if (r["function"] or "").startswith(OLD)]
-        inventory = [r for _, r in BodySignals(roster).records(export, [])]
         index = Index(resets, inventory, invalid_from=stream.invalid_from)
         for row in inventory:
             if row["status"] == "decoded":
@@ -129,11 +132,11 @@ class Report:
                            reset_agrees=life["reset_agrees"])
                 self.counts["inventory_reset_matches"] += row["reset_agrees"] is True
             self.emit("inventory", row)
-        reports = list(life_reports.read(export, roster, times))
+        reports = list(life_reports.read(export, roster, times, discovered=discovered))
         for row in reports:
             self.emit("reports", row)
         links = Links(calls, inventory, reports, index, events)
-        self._damage(export, roster, index, temporary, links, events)
+        self._damage(export, roster, index, temporary, links, events, pending)
         self._calls(calls, life_motion.Motion.read(export, resets))
         for episode in links.episodes():
             self.counts["follow_ups"] += episode["follow_up_ms"] is not None
@@ -149,9 +152,7 @@ class Report:
 
 
 def write(export, stage, saved):
-    with ExitStack() as opened:
-        files = {k: opened.enter_context((stage / (k+".ndjson")).open("w", encoding="utf-8", newline="\n"))
-                 for k in OUTPUTS}
+    with ndjson_files(stage, OUTPUTS) as files:
         report = Report(files)
         build = report.run(export, saved)
     return {"schema_version": 1, "replay_build": build, "with_checkpoints": saved,
@@ -161,8 +162,7 @@ def write(export, stage, saved):
             "revival_ultimate_window_ms": life_events.ULTIMATE_LAG_MS,
             "temporary_ultimate_window_ms": life_events.TEMP_ULTIMATE_WINDOW_MS,
             "temporary_death_window_ms": life_events.TEMP_DEATH_WINDOW_MS,
-            "source_sha256": {k: sha(Path(__file__).with_name(k)) for k in SOURCES},
-            "output_sha256": {p.name: sha(p) for p in stage.glob("*.ndjson")}}
+            **report_hashes(stage, SOURCES)}
 
 
 def extract(export, out, *, with_checkpoints=False):
@@ -171,19 +171,7 @@ def extract(export, out, *, with_checkpoints=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--with-checkpoints", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        doc = extract(args.export_dir, args.out_dir, with_checkpoints=args.with_checkpoints)
-    except (OSError, TypeError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"life input or output failed ({type(error).__name__})", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(doc[key], sort_keys=True))
-    return int(bool(doc["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "life", argv, checkpoints=True)
 
 
 if __name__ == "__main__":

@@ -11,15 +11,25 @@ Standard library only: check_decode_errors_corpus.py runs without pyarrow.
 """
 from __future__ import annotations
 
+import argparse
 import json
+import math
+import ntpath
 import os
 import re
+import signal
 import subprocess
 import sys
-from pathlib import Path
+import threading
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
+from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, console, run_file_cli, strict_json_loads
+
+DEFAULT_EXE = (Path(__file__).resolve().parents[1] / "target" / "release"
+               / ("vrfkit.exe" if os.name == "nt" else "vrfkit"))
 
 ROUTE_CHILDREN = ("Route children: {} player info / {} rewards / {} selected / {} kills / "
                   "{} active effects / {} ignore actors / {} blinds / {} projectile path / {} focus projectiles / "
@@ -69,6 +79,11 @@ OBSOLETE_MOVEMENT_CONTRACT = (
 #: Decoder error counters that must be 0 in every pass of a clean export; one
 #: definition shared by verify_build_corpus.py and benchmark_resources.py.
 #: `net` counts come from the parser, `sink` counts from the Parquet sink.
+QUALITY_ZERO = (
+    "content_blocks_lost", "event_trailing_bytes", "replay_data_trailing_bytes",
+    "event_layout_mismatches", "overlay_error_buckets", "overlay_errors_reported",
+    "overlay_errors_unattributed", "unknown_chunks",
+)
 NET_ZERO = (
     "malformed_packets", "partial_errors", "unfinished_partials",
     "unfinished_partial_bits", "bunch_header_failures",
@@ -89,6 +104,16 @@ SINK_ZERO = (
     # component errors include malformed envelopes and unrepresented bodies.
     "cnc_bruteforce_payloads_unwalked",
     "movement_component_errors",
+)
+# Main-pass suffix bits include a measured ActiveGameplayEffects delta.
+# No checkpoint RPC has carried one.
+CHECKPOINT_SINK_ZERO = ("rpc_suffix_bits_dropped",)
+# vrf-net calls the sink beside each of these NetStats increments.
+SINK_NET_EQUAL = (
+    ("sink_rpcs_emitted", "rpcs"),
+    ("sink_actor_opens", "actor_opens"),
+    ("sink_actor_closes", "actor_closes"),
+    ("sink_content_blocks", "content_blocks"),
 )
 
 #: Who reads a line. P: check_export_baseline.py pins every key. G:
@@ -296,10 +321,18 @@ class Line(NamedTuple):
     pattern: re.Pattern[str]
 
 
+U64_MAX = 2**64 - 1
+
+
+def is_u64_count(value) -> bool:
+    """A Rust counter in a JSON object, excluding booleans."""
+    return type(value) is int and 0 <= value <= U64_MAX
+
+
 def _pattern(fmt: str) -> re.Pattern[str]:
-    body = r"(\d+)".join(re.escape(part).replace(r"\ ", r"\s+")
-                         for part in PLACEHOLDER.split(fmt))
-    return re.compile(rf"(?m)^\s*{body}\s*$")
+    body = r"([0-9]{1,20})".join(re.escape(part).replace(r"\ ", r"[ \t]+")
+                                  for part in PLACEHOLDER.split(fmt))
+    return re.compile(rf"(?m)^[ \t]*{body}[ \t]*\r?$")
 
 
 SPEC = tuple(Line(fmt, tuple(keys.split()), readers, _pattern(fmt))
@@ -307,6 +340,8 @@ SPEC = tuple(Line(fmt, tuple(keys.split()), readers, _pattern(fmt))
 #: key -> (its line, its placeholder index).
 WHERE = {key: (line, i) for line in SPEC for i, key in enumerate(line.keys)}
 assert len(WHERE) == sum(len(line.keys) for line in SPEC), "a key is on two lines"
+_BY_LABEL = {line.fmt.partition(":")[0]: line for line in SPEC}
+assert len(_BY_LABEL) == len(SPEC) and all(":" in line.fmt.partition("{")[0] for line in SPEC)
 
 
 def lines(reader: str, checkpoint: bool) -> tuple[Line, ...]:
@@ -341,8 +376,7 @@ def movement_contract_errors(counters: dict, prefix: str = "", *,
     if obsolete_movement_contract(counters, prefix):
         return [OBSOLETE_MOVEMENT_CONTRACT]
     names = (*MOVEMENT_COUNTERS, "movement_rpc_errors")
-    invalid = [prefix + key for key in names
-               if type(counters.get(prefix + key)) is not int or counters[prefix + key] < 0]
+    invalid = [prefix + key for key in names if not is_u64_count(counters.get(prefix + key))]
     if invalid:
         return [f"missing or invalid native movement counter: {key}" for key in invalid]
     values = {key.removeprefix("movement_component_"): counters[prefix + key]
@@ -370,15 +404,20 @@ def movement_contract_errors(counters: dict, prefix: str = "", *,
 
 
 def read(text: str, wanted) -> dict[str, int | None]:
-    """`{key: int}` for each of `wanted`, None where its line was not printed."""
+    """`{key: int}` for each of `wanted`, None for missing or ambiguous counts."""
     found: dict[Line, re.Match[str] | None] = {}
+    # Dispatch by the literal label. Only the full anchored pattern can
+    # accept a count, and two valid lines make even identical counts ambiguous.
+    for head in re.finditer(r"(?m)^([^:\n]+):", text):
+        line = _BY_LABEL.get(" ".join(head[1].split()))
+        if line is not None and (match := line.pattern.match(text, head.start())):
+            found[line] = None if line in found else match
     out = {}
     for key in wanted:
         line, index = WHERE[key]
-        if line not in found:
-            found[line] = line.pattern.search(text)
-        match = found[line]
-        out[key] = None if match is None else int(match.group(index + 1))
+        match = found.get(line)
+        value = int(match.group(index + 1)) if match else None
+        out[key] = value if value is not None and value <= U64_MAX else None
     return out
 
 
@@ -400,8 +439,107 @@ def render(line: Line, values: dict[str, int]) -> str:
 
 
 def tail(text: str, lines: int = 3, width: int = 200) -> str:
-    """The last non-blank lines of a process's output, for an error message."""
-    return " | ".join(l for l in text.splitlines()[-lines:] if l.strip())[:width]
+    """Keep the last non-blank lines, including the end of a long final error."""
+    if lines <= 0 or width <= 0:
+        return ""
+    return " | ".join([line for line in text.splitlines() if line.strip()][-lines:])[-width:]
+
+
+# While Popen is starting, the child may already exist but the caller still
+# has no handle to stop it. Only the launching context defers interruption.
+_launching = ContextVar("launching", default=None)
+
+
+@contextmanager
+def termination_signals():
+    """Let a CLI unwind its child processes on the first catchable interruption."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        if stopping:
+            return  # A second signal must not interrupt the cleanup.
+        stopping = True
+        error = KeyboardInterrupt() if signum == signal.SIGINT else SystemExit(128 + signum)
+        pending = _launching.get()
+        if pending is None:
+            raise error
+        pending.append(error)
+
+    signals = (signal.SIGBREAK,) if os.name == "nt" else (signal.SIGTERM, signal.SIGHUP)
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, *signals):
+            current = signal.getsignal(signum)
+            if current == (signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL):
+                previous[signum] = current
+                signal.signal(signum, stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def spawn_options() -> dict:
+    """Give the child its own process group so the parent controls cancellation."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def kill_tree(process: subprocess.Popen, *, reap=False) -> None:
+    """Stop a group created with spawn_options, falling back to its direct child.
+
+    A watchdog leaves the wait to the owner. When the owner itself is
+    interrupted, reap here without hiding the original exception.
+    """
+    if process.returncode is not None:
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    with suppress(OSError):
+        process.kill()
+    if reap:
+        with suppress(OSError, subprocess.SubprocessError):
+            process.wait(timeout=5)
+
+
+@contextmanager
+def managed_process(cmd, *, stop=None, **options):
+    """Reap an interrupted child before Popen's context exit can block on it.
+
+    A worker with its own cleanup gets a custom stop callback and stays in
+    the parent's group. Other commands get a private process group.
+    """
+    if stop is None:
+        options.update(spawn_options())
+    with ExitStack() as stack:
+        process = None
+        try:
+            pending = []
+            token = _launching.set(pending)
+            try:
+                process = stack.enter_context(subprocess.Popen(cmd, **options))
+            finally:
+                _launching.reset(token)
+                if pending:
+                    raise pending[0]
+            yield process
+        except BaseException:
+            if process is not None:
+                if stop is None:
+                    kill_tree(process, reap=True)
+                else:
+                    stop(process)
+            raise
 
 
 def run(cmd, timeout: float | None = None) -> tuple[int, str]:
@@ -420,16 +558,123 @@ def vrfkit(exe: Path, verb: str, replay: Path, out: Path | None = None,
                 *(("--checkpoints",) if checkpoints else ())], timeout)
 
 
+def export_or_exit(exe: Path, replay: Path, out: Path, checkpoints: bool, *,
+                   timeout: float | None = None) -> tuple[int, str]:
+    """Single-replay baseline tools stop if the export process cannot run."""
+    try:
+        return vrfkit(exe, "export", replay, out, checkpoints, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"export timed out after {exc.timeout} seconds") from exc
+    except OSError as exc:
+        raise SystemExit(f"could not start export: {exc}") from exc
+
+
 def no_exe(exe: Path) -> bool:
     """Whether the vrfkit binary is missing (a usage error, exit 2), said so."""
     if exe.is_file():
         return False
-    print(f"build the release binary first: {exe}", file=sys.stderr)
+    console(f"build the release binary first: {exe}", file=sys.stderr)
     return True
 
 
-def load_baseline(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+def run_baseline_cli(main) -> int:
+    return run_file_cli(main, error_code=2)
+
+
+def load_baseline(path: Path, *, label=None, sections=(), records=None) -> dict:
+    """Read one baseline, checking supplied fields before any measurement.
+
+    An absent file is valid for an initial update. A partial baseline may
+    still describe an input installed only on another machine, so check its
+    required comparison sections once the input is available.
+    """
+    try:
+        document = strict_json_loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read baseline {path}: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"baseline {path} is not a JSON object")
+    if label and not isinstance(document.get(label, ""), str):
+        raise ValueError(f"baseline {path}: {label} must be a string")
+    for key in sections:
+        section = document.get(key, {})
+        if not isinstance(section, dict):
+            raise ValueError(f"baseline {path}: {key} must be an object")
+        if key == records:
+            for name, record in section.items():
+                if not isinstance(record, dict):
+                    raise ValueError(f"baseline {path}: {key}.{name} must be an object")
+    return document
+
+
+METRIC_INT_FIELDS = {
+    "ability_spawns", "assists", "client_round_starts", "combat_players",
+    "deaths", "defuses", "distinct_weapons", "economy_rounds",
+    "first_bloods", "headshots", "kast_rounds", "kills", "movement_samples",
+    "plants", "players", "rounds_objective", "rounds_rpc", "shot_rays",
+    "shots", "trade_kills", "ultimate_casts",
+}
+METRIC_FIELDS = METRIC_INT_FIELDS | {"damage_dealt", "team_score"}
+
+
+def metric_problems(build: str, values: dict) -> list[str]:
+    """Check a single pinned record for both custom and committed baselines."""
+    name = f"metrics.{build}"
+    if not isinstance(values, dict):
+        return [f"{name} must be an object"]
+    problems = []
+    if values.keys() != METRIC_FIELDS:
+        problems.append(f"{name}: keys are {sorted(values)}, expected {sorted(METRIC_FIELDS)}")
+    for field in sorted(METRIC_INT_FIELDS):
+        value = values.get(field)
+        if type(value) is not int or value < 0:
+            problems.append(f"{name}.{field} must be a non-negative integer")
+    damage = values.get("damage_dealt")
+    if type(damage) is not float or not math.isfinite(damage) or damage < 0:
+        problems.append(f"{name}.damage_dealt must be a non-negative finite float")
+    score = values.get("team_score")
+    if not isinstance(score, dict) or score.keys() != {"Blue", "Red"}:
+        problems.append(f"{name}.team_score must be an object with Blue and Red scores")
+    else:
+        for team in ("Blue", "Red"):
+            if type(score[team]) is not int or score[team] < 0:
+                problems.append(f"{name}.team_score.{team} must be a non-negative integer")
+    return problems
+
+
+def field_changed(stored: dict, current: dict, key: str) -> bool:
+    """Compare a scalar or score map exactly. Python equates True, 1 and 1.0."""
+    if key not in stored or key not in current:
+        return (key in stored) != (key in current)
+    want, got = stored[key], current[key]
+    if type(want) is not type(got) or want != got:
+        return True
+    return isinstance(want, dict) and any(type(want[k]) is not type(got[k]) for k in want)
+
+
+def _no_baseline(path: Path) -> None:
+    console(f"no baseline at {path} -- run with --update", file=sys.stderr)
+
+
+def missing_sections(path: Path, stored: dict, sections) -> bool:
+    """Report an incomplete comparison baseline after checking input availability."""
+    if not stored and not path.is_file():
+        _no_baseline(path)
+        return True
+    missing = [key for key in sections if key not in stored]
+    if not missing:
+        return False
+    console(f"FAILED: baseline {path} is missing {', '.join(missing)}", file=sys.stderr)
+    return True
+
+
+def input_path(raw: str) -> Path:
+    """Refuse an empty command-line override before Path turns it into "."."""
+    if not raw:
+        raise argparse.ArgumentTypeError("expected a non-empty input path")
+    return Path(raw)
 
 
 def baseline_input(given: Path | None, stored: str) -> Path | None:
@@ -437,7 +682,14 @@ def baseline_input(given: Path | None, stored: str) -> Path | None:
     variables expanded, a relative path joined to VRFKIT_CORPUS_DIR. None when
     neither names one -- decided on the text, since Path("") is Path("."),
     which exists."""
-    named = given or os.path.expandvars(stored)
+    # The committed labels include Windows separators and %LOCALAPPDATA%.
+    # Explicit overrides remain native paths and are never expanded.
+    named = given
+    if named is None:
+        if "\\" in stored or "%" in stored:
+            named = ntpath.expandvars(stored.replace("\\", os.sep))
+        else:
+            named = os.path.expandvars(stored)
     if not named:
         return None
     path, corpus_dir = Path(named), os.environ.get("VRFKIT_CORPUS_DIR", "")
@@ -447,7 +699,7 @@ def baseline_input(given: Path | None, stored: str) -> Path | None:
 def machine_path(given: Path | None, stored: str, what: str, baseline: Path) -> str | None:
     """Why `--update` must not pin `given` into a new baseline: a path would
     put one machine's directory into a committed file."""
-    if stored or given is None or not given.anchor:
+    if stored or given is None or not PureWindowsPath(given).anchor:
         return None
     return (f"FAILED: --update would write the path {given} into {baseline.name}; a "
             f"baseline names its {what} relative to VRFKIT_CORPUS_DIR. Set "
@@ -459,9 +711,9 @@ def missing_input(message: str, require: bool) -> int:
     or VRFKIT_REQUIRE_CORPUS makes it fatal (2): a guard that fails on someone
     else's machine gets disabled."""
     if require or os.environ.get("VRFKIT_REQUIRE_CORPUS"):
-        print(f"REQUIRED INPUT MISSING: {message}", file=sys.stderr)
+        console(f"REQUIRED INPUT MISSING: {message}", file=sys.stderr)
         return 2
-    print(f"SKIP: {message}")
+    console(f"SKIP: {message}")
     return 0
 
 
@@ -475,18 +727,18 @@ def pin_or_diff(baseline: Path, stored: dict, current: dict, update: bool,
             print(f"FAILED: refusing to pin a run with {len(refusals)} figure(s) never "
                   f"measured", file=sys.stderr)
             for line in refusals[:15]:
-                print(f"  {line}", file=sys.stderr)
+                console(f"  {line}", file=sys.stderr)
             return 1
         atomic_write_text(baseline, json.dumps(current, indent=1) + "\n")
-        print(f"wrote {baseline}")
+        console(f"wrote {baseline}")
         return 0
     if not stored:
-        print(f"no baseline at {baseline} -- run with --update", file=sys.stderr)
+        _no_baseline(baseline)
         return 2
     problems = diff(stored, current)
     if problems:
-        print(f"DRIFT: {len(problems)} difference(s) from {baseline.name}")
+        console(f"DRIFT: {len(problems)} difference(s) from {baseline.name}")
         for line in problems:
-            print(f"  {line}")
+            console(f"  {line}")
         return 1
     return None

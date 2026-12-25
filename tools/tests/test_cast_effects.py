@@ -1,18 +1,21 @@
 """Synthetic casts, map click RPCs and gameplay effects, no replay fixtures."""
+import hashlib
 import json
 import math
 import struct
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, read_parquet
 from wire_fixtures import field_row, packed
 import effect_casts as links
 import extract_cast_effects as tool
 import extract_ability_stats as stats
 import inventory_slots as slots
+import player_identity as identity
 import test_extract_ability_stats as ability
 import test_extract_map_targeting as targeting
 import test_gameplay_effects as effects
@@ -48,6 +51,12 @@ def spawn():
     # Compute the rounded coordinates independently. The Y axis is a negative half tie.
     return open_actor(CAUSER, "SmokeObject", struct.unpack("<3f", struct.pack("<3f", 10.1, -3.3, 66.0)),
                       time_ms=200, packet_id=10)
+
+
+def spawned(value=7777):
+    return field_row(time_ms=10, packet_id=1, actor_net_guid=999,
+                     group_path=identity.PLAYER_STATE_GROUPS[0],
+                     field_name="SpawnedCharacter", value_i64=value)
 
 
 class MatchingTests(unittest.TestCase):
@@ -154,7 +163,7 @@ class MatchingTests(unittest.TestCase):
 
 def synthetic(root, *, first_owner=PAWN, contents=ITEM, wrong_handle=False,
               later_round=False, bad_inventory=False, wrong_owner=False, build=effects.BUILD,
-              statistic=1046360960):
+              statistic=1046360960, extra=()):
     def ref(guid, actor, obj, group, name, handle, checksum):
         return field_row(actor_net_guid=actor, object_net_guid=obj, packet_id=1, channel_index=12, time_ms=10,
                          group_path=group, field_name=name, handle=handle, compatible_checksum=checksum,
@@ -173,7 +182,7 @@ def synthetic(root, *, first_owner=PAWN, contents=ITEM, wrong_handle=False,
         rows.append(dict(value, time_ms=206, packet_id=12, raw_bits=packed(54000)))
     rows.extend([effects.native(effects.body(), 210), dict(owner, packet_id=210, time_ms=210, value_i64=PAWN,
                                                         raw_bits=packed(PAWN), bit_count=8),
-                 effects.native(effects.body(key=4, base=2), 230)])
+                 effects.native(effects.body(key=4, base=2), 230), *extra])
     src = effects.generate(root, rows, build=build)
     manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
     summary = {**stats.CAST_SIGNATURE, **stats.EFFECT_SIGNATURE, **tool.TARGET_SIGNATURE,
@@ -202,6 +211,9 @@ class IntegrationTests(TempDirTestCase):
         src = synthetic(root)
         out = root / "report"
         receipt = tool.extract(src, out)
+        child = (out / "effects" / "receipt.json").read_bytes()
+        self.assertEqual(receipt["artifacts_sha256"]["effects/receipt.json"],
+                         hashlib.sha256(child).hexdigest())
         counts = receipt["counts"]
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
         self.assertEqual((counts["rejected"], counts["contexts"], counts["linked_updates"]), (0, 1, 2))
@@ -251,6 +263,12 @@ class IntegrationTests(TempDirTestCase):
         receipt = tool.extract(synthetic(root, build=old, statistic=2902927578), root / "report")
         self.assertEqual(receipt["counts"]["linked_contexts"], 1)
 
+    def test_failed_owner_state_write_closes_the_reader(self):
+        src = synthetic(self.tmp())
+        with self.assert_failed_write_closes_readers(
+                tool, "state.ndjson", when=lambda record: record["field_name"] == "Owner") as out:
+            tool.extract(src, out)
+
     def test_an_owner_write_for_another_class_cannot_link_a_cast(self):
         root = self.tmp()
         src = synthetic(root)
@@ -263,3 +281,59 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(receipt["state_rejections"], {"item_owner_class": 2})
         self.assertEqual(receipt["counts"]["linked_contexts"], 0)
         self.assertEqual(receipt["counts"]["linked_map_points"], 0)
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, synthetic(self.tmp()))
+
+    def test_one_fields_scan_and_cap_fallback_match(self):
+        self.assert_fields_passes_and_fallback(
+            tool.extract, synthetic(self.tmp(), extra=[spawned()]), 2, 5,
+            limit="extract_cast_effects.PENDING_LIMIT")
+
+    def test_missing_secondary_column_keeps_plain_consumer_key_error(self):
+        root = self.tmp()
+        src = synthetic(root, extra=[spawned()])
+        table = read_parquet(src / "fields.parquet")
+        for name in ("object_net_guid", "handle"):
+            with self.subTest(column=name):
+                pq.write_table(table.drop([name]), src / "fields.parquet")
+                out = root / f"report-{name}"
+                with self.assert_parquet_error(KeyError, f"^'{name}'$"):
+                    tool.extract(src, out)
+                self.assertFalse(out.exists())
+        (src / "events.parquet").write_bytes(b"not parquet")
+        pq.write_table(table.drop(["compatible_checksum"]), src / "fields.parquet")
+        with self.assert_parquet_error(pa.ArrowInvalid):
+            tool.extract(src, root / "report-events")
+
+    def test_nonmatching_rows_tolerate_missing_projected_columns(self):
+        root = self.tmp()
+        src = synthetic(root)
+        table = read_parquet(src / "fields.parquet")
+        for name, value in (("group_path", "/Game/Unrelated.Unrelated_C"), ("field_name", "Nothing")):
+            table = table.set_column(table.schema.get_field_index(name), name, pa.array([value] * len(table)))
+        for name in ("time_ms", "handle", "channel_index", "compatible_checksum"):
+            with self.subTest(column=name):
+                pq.write_table(table.drop([name]), src / "fields.parquet")
+                self.assertEqual(tool.extract(src, root / f"report-{name}")["counts"]["casts"], 0)
+        pq.write_table(table.drop(["object_net_guid"]), src / "fields.parquet")
+        with self.assert_parquet_error(KeyError):
+            tool.extract(src, root / "report-mask")
+        pq.write_table(pa.table({"value_bool": [True]}), src / "fields.parquet")
+        with self.assert_parquet_error(KeyError, "group_path"):
+            tool.extract(src, root / "report-primary")
+
+    def test_error_priority_holds_in_normal_and_fallback_scans(self):
+        cases = (((), pa.ArrowInvalid, None),
+                 ((spawned(value=-1),), ValueError, "SpawnedCharacter is not a u32 NetGUID: -1"))
+        for extra, error, pattern in cases:
+            for limit in (64 << 20, 1):
+                with self.subTest(extra=bool(extra), limit=limit):
+                    root = self.tmp()
+                    src = synthetic(root, extra=extra)
+                    (src / "events.parquet").write_bytes(b"not parquet")
+                    out = root / "report"
+                    with mock.patch.object(tool, "PENDING_LIMIT", limit), \
+                            self.assert_parquet_error(error, pattern):
+                        tool.extract(src, out)
+                    self.assertFalse(out.exists())

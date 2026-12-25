@@ -1,10 +1,8 @@
 """A single complete movement window can encode two different rotators."""
 import json
+import math
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, run_cli
+from support import CONSOLE_CASES, TempDirTestCase, replace_column_value, run_cli, write_rows
 from wire_fixtures import BitWriter, FIELD_SCHEMA, field_row
 import check_spawn_rotations as check
 
@@ -49,14 +47,40 @@ def sample(face=BYTE, *, axes=True, scale=1):
 
 
 class RotationTests(TempDirTestCase):
-    def check(self, actors, fields, *args):
+    def check(self, actors, fields, *args, dictionary=False, row_group_size=None):
         root = self.tmp()
         (root / "manifest.json").write_text("{}", encoding="utf-8")
-        pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
-        pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), root / "fields.parquet")
+        write_rows(root / "actors.parquet", actors,
+                   dictionary=("class_path", "event") if dictionary else (), row_group_size=row_group_size)
+        write_rows(root / "fields.parquet", fields, FIELD_SCHEMA,
+                   dictionary=("group_path", "field_name", "value_str") if dictionary else (),
+                   row_group_size=row_group_size)
         code, out, err = run_cli(check.main, root, *args)
         self.assertTrue(out, err)
         return code, json.loads(out)
+
+    def test_dictionary_encoded_columns_and_row_groups_match_plain(self):
+        actor, field = sample()
+        other_actor, other_field = sample()
+        other_actor["actor_net_guid"] = other_field["actor_net_guid"] = 42
+        actors, fields = [actor, other_actor], [field, other_field, dict(field, time_ms=12)]
+        plain = self.check(actors, fields, "--compare-typed")
+        self.assertEqual(self.check(actors, fields, "--compare-typed", dictionary=True,
+                                    row_group_size=1), plain)
+
+    def test_partial_or_nonfinite_spawn_anchors_are_skipped(self):
+        actor, field = sample()
+        actors, fields = [actor], [field]
+        for i, change in enumerate((dict(spawn_x=None), dict(spawn_vy=math.inf),
+                                    dict(spawn_pitch=math.nan), dict(spawn_vz=-math.inf)), 1):
+            bad_actor, bad_field = sample()
+            bad_actor.update(change, actor_net_guid=40 + i)
+            bad_field["actor_net_guid"] = 40 + i
+            actors.append(bad_actor)
+            fields.append(bad_field)
+        code, doc = self.check(actors, fields)
+        self.assertEqual((code, doc["rows"], doc["joins"], doc["rejected"]), (0, 5, 1, 0))
+        self.assertEqual(doc["supported"], [["byte", 1]])
 
     def test_either_width_can_fit_the_same_bits_but_only_one_matches_the_spawn(self):
         for angle, expected, scale in ((BYTE, "byte", 1), (SHORT, "short", 100)):
@@ -129,3 +153,23 @@ class RotationTests(TempDirTestCase):
         self.assertEqual(self.check([actor], [before], "--compare-typed")[0], 1)
         self.assertEqual(self.check([actor], [dict(field, value_str=sample(SHORT)[1]["value_str"])],
                                     "--compare-typed")[0], 1)
+
+    def test_matching_length_string_raw_bits_is_a_controlled_rejection(self):
+        actor, field = sample()
+        root = self.tmp()
+        (root / "manifest.json").write_text("{}", encoding="utf-8")
+        write_rows(root / "actors.parquet", [actor])
+        write_rows(root / "fields.parquet", [field], FIELD_SCHEMA)
+        replace_column_value(root / "fields.parquet", "raw_bits", "a" * len(field["raw_bits"]))
+        code, out, err = run_cli(check.main, root)
+        self.assertEqual((code, err), (1, ""))
+        doc = json.loads(out)
+        self.assertEqual((doc["rows"], doc["rejected"]), (1, 1))
+
+    def test_missing_root_escapes_on_a_restricted_console(self):
+        root = self.tmp()
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                code, out, err = run_cli(check.main, root / name, encoding=encoding)
+                self.assertEqual((code, out, "Traceback" in err), (2, "", False))
+                self.assertIn(escaped, err)

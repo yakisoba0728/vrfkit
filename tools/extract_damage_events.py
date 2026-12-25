@@ -27,18 +27,20 @@ anything unpaired fails the run.
 
 from __future__ import annotations
 
-import json
 import math
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from equippable_table import EQUIPPABLE_BY_PATH
-from atomic_io import parquet_cli
-from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies
-from wire_bits import dictionary_column_to_pylist, iter_selected, read_parquet, string_flags
+from atomic_io import load_manifest, parquet_cli
+from export_scan import is_u32
+from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects
+from wire_bits import (VALUE_COLUMNS, InputError, character_deaths, check_typed_column,
+                       dictionary_column_to_pylist, finite_vector_text, iter_selected, load_net_guids,
+                       read_parquet, require_field_clock, string_flags)
 
 FUNCTIONS = ("MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base")
 #: Parameter -> (column, value column); vectors are "(x,y,z)" strings.
@@ -64,6 +66,11 @@ EXTRA_SCALARS = {
 }
 NORMAL = ("DamageImpactNormal", "impact_normal")
 _VECTOR_PREFIXES = {**VECTORS, NORMAL[0]: NORMAL[1]}
+_PARAMETER_COLUMNS = {
+    **{name: source for name, (_, source) in (SCALARS | EXTRA_SCALARS).items()},
+    **dict.fromkeys(_VECTOR_PREFIXES, "value_str"),
+    "DamageCauser": "value_i64",
+}
 #: A GUID of 0 is the null reference in these columns.
 GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_state", "damage_type")
 #: Agent ability class -> display name, for the weapons equippable_table.py does
@@ -142,12 +149,10 @@ def actor_classes(export: Path, counts: Counter) -> dict:
 
 def net_guid_paths(export: Path) -> dict:
     """NetGUID -> path from net_guids.parquet, or {} when the export has none."""
-    path = export / "net_guids.parquet"
-    if not path.exists():
+    try:
+        return load_net_guids(export, "path")
+    except FileNotFoundError:
         return {}
-    table = read_parquet(path, columns=["net_guid", "path"])
-    return dict(zip(dictionary_column_to_pylist(table.column("net_guid")),
-                    dictionary_column_to_pylist(table.column("path"))))
 
 
 def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter):
@@ -170,18 +175,39 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
     return None, None
 
 
+_DAMAGE_COLUMNS = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
+                   "field_name", *VALUE_COLUMNS]
+
+
+def _damage_field(name):
+    if name is None:
+        return False
+    if not isinstance(name, str):
+        raise InputError("fields.parquet has a non-string field_name")
+    return name.startswith("MulticastNotifyDamage_")
+
+
 def invocations(export: Path, counts: Counter):
     """Yield (first row, {parameter: row}) per invocation, in wire order."""
-    columns = ["time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid",
-               "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
-    mask = lambda batch: string_flags(  # noqa: E731
-        batch.column("field_name"),
-        lambda name: name is not None and name.startswith("MulticastNotifyDamage_"))
+    def mask(batch):
+        return string_flags(batch.column("field_name"), _damage_field)
+
+    with closing(iter_selected(export / "fields.parquet", _DAMAGE_COLUMNS, mask)) as rows:
+        yield from _group_damage(rows, counts)
+
+
+def _group_damage(rows, counts):
     key, current, first = None, None, None
-    for _, row in iter_selected(export / "fields.parquet", columns, mask):
+    for ordinal, row in rows:
         function, _, parameter = row["field_name"].partition(".")
         if function not in FUNCTIONS:
             continue
+        require_field_clock(ordinal, row)
+        for name in ("actor_net_guid", "channel_index", "object_net_guid"):
+            if name == "object_net_guid" and row[name] is None:
+                continue
+            if not is_u32(row[name]):
+                raise InputError(f"fields row {ordinal} has invalid {name}")
         row_key = (row["packet_id"], row["channel_index"], row["actor_net_guid"],
                    row["object_net_guid"], function)
         if row_key != key or parameter in current:
@@ -190,6 +216,12 @@ def invocations(export: Path, counts: Counter):
             if current is not None:
                 yield first, current
             key, current, first = row_key, {}, row
+        source = _PARAMETER_COLUMNS.get(parameter)
+        if source is not None:
+            # A legacy export may omit unused projections. Reading a required
+            # value in build still raises if its column is absent.
+            typed = row if len(row) == len(_DAMAGE_COLUMNS) else dict.fromkeys(VALUE_COLUMNS) | row
+            check_typed_column(typed, source, f"fields row {ordinal} has invalid {parameter}")
         current[parameter] = row
     if current is not None:
         yield first, current
@@ -197,20 +229,20 @@ def invocations(export: Path, counts: Counter):
 
 def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
     counts, problems = Counter(dict.fromkeys(COUNT_KEYS, 0)), []
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     identity = load_player_bodies(export, manifest)
     counts.update({f"player_identity {k}": v for k, v in identity.counts.items()})
     bodies = identity.subjects
-    subject_of_state = {p.get("actor_net_guid"): p.get("subject")
-                        for p in manifest.get("players", []) if p.get("actor_net_guid") is not None}
+    subject_of_state = manifest_subjects(manifest)
     classes = actor_classes(export, counts)
     net_paths = net_guid_paths(export)
     rows, blows, deaths = [], defaultdict(list), defaultdict(list)
+    empty_event = dict.fromkeys(SCHEMA.names)
     for first, parameters in invocations(export, counts):
         function = first["field_name"].split(".", 1)[0]
         counts[function] += 1
         victim = first["actor_net_guid"]
-        out = dict.fromkeys(SCHEMA.names)
+        out = empty_event.copy()
         out.update(time_ms=first["time_ms"], packet_id=first["packet_id"],
                    function=function.rsplit("_", 1)[1], victim_actor_net_guid=victim,
                    victim_class_path=classes.get(victim), victim_subject=bodies.get(victim))
@@ -236,18 +268,13 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
                 counts["untyped parameter rows"] += 1
             out[column] = row[value_column]
         for parameter, prefix in _VECTOR_PREFIXES.items():
-            if parameter in parameters:
-                try:
-                    vector = tuple(map(
-                        float, parameters[parameter]["value_str"].strip("()").split(",")))
-                    if len(vector) != 3:
-                        raise ValueError
-                    if not all(math.isfinite(v) for v in vector):
-                        counts["unparsed vectors"] += 1
-                        continue
-                    out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = vector
-                except (AttributeError, ValueError):
-                    counts["unparsed vectors"] += 1
+            if parameter not in parameters:
+                continue
+            vector = finite_vector_text(parameters[parameter]["value_str"])
+            if vector is None:
+                counts["unparsed vectors"] += 1
+                continue
+            out[f"{prefix}_x"], out[f"{prefix}_y"], out[f"{prefix}_z"] = vector
         for column in GUID_COLUMNS:
             out[column] = out[column] or None  # GUID 0 is the null reference
         out["damager_subject"] = subject_of_state.get(out["damager_player_state"])
@@ -268,12 +295,8 @@ def build(export: Path) -> tuple[list[dict], Counter, list[str]]:
         if out["killed"] and (out["victim_subject"] or victim in identity.conflicts):
             blows[victim].append(out["time_ms"])
 
-    events = read_parquet(export / "events.parquet", columns=["group", "time1", "word1"])
-    groups = events.column("group").to_pylist()
-    for group, time_ms, victim in zip(groups, events.column("time1").to_pylist(),
-                                      events.column("word1").to_pylist()):
-        if group == "characterDeath":
-            deaths[victim].append(time_ms)
+    for _, time_ms, victim in character_deaths(export):
+        deaths[victim].append(time_ms)
     for victim in blows.keys() | deaths.keys():
         blow_all, death_all = blows[victim], deaths[victim]
         blow_times = sorted(t for t in blow_all if type(t) is int)

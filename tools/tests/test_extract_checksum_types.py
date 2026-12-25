@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import TOOLS, TempDirTestCase
+from support import DEEP_JSON, TOOLS, TempDirTestCase, denied_stat, run_cli
 import extract_checksum_types as gen
 
 #: The one multi-field braced type, in the one-line spelling `render` writes.
@@ -323,3 +323,160 @@ class CliGuardTests(TempDirTestCase):
             len(overlap), 0,
             "fixture and committed table share no checksums -- the CI gate "
             "is comparing nothing")
+
+
+class MalformedEvidenceTests(TempDirTestCase):
+    def test_non_object_manifests_groups_and_fields_are_rejected(self):
+        temp = self.tmp()
+        path = temp / "manifest.json"
+        cases = [
+            [],
+            {"net_field_export_groups": {}},
+            {"net_field_export_groups": [None]},
+            {"net_field_export_groups": [{"path": "/g", "fields": {}}]},
+            {"net_field_export_groups": [{"path": "/g", "fields": [None]}]},
+            {"net_field_export_groups": [{"path": [], "fields": []}]},
+            {"net_field_export_groups": [{"path": "/g", "fields": [
+                {"name": [], "compatible_checksum": 1}]}]},
+        ]
+        for value in (True, 1.0, -1, 2 ** 32):
+            field = {"name": "f", "compatible_checksum": value}
+            cases.append({"net_field_export_groups": [{"path": "/g", "fields": [field]}]})
+        for document in cases:
+            with self.subTest(document=document):
+                path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+                with self.assertRaises(ValueError):
+                    gen.learn([path], {})
+
+    def test_ambiguous_or_nonfinite_json_is_rejected(self):
+        path = self.tmp() / "manifest.json"
+        base = '{"net_field_export_groups": []'
+        cases = (
+            ("duplicate", base + ', "extra": 1, "extra": 2}', "duplicate JSON key"),
+            ("NaN", base + ', "extra": NaN}', "nonfinite JSON value"),
+            ("overflow", base + ', "extra": 1e309}', "nonfinite JSON value"),
+            ("deep nesting", base + ', "extra": ' + DEEP_JSON + "}",
+             "JSON nesting is too deep"),
+        )
+        for name, text, message in cases:
+            with self.subTest(name):
+                path.write_text(text, encoding="utf-8", newline="\n")
+                with self.assertRaises(ValueError) as caught:
+                    gen.learn([path], {})
+                self.assertIn(f"{path}: {message}", str(caught.exception))
+
+    def test_malformed_manifest_cli_is_a_failure_not_a_traceback(self):
+        temp = self.tmp()
+        export = temp / "export"
+        export.mkdir()
+        (export / "manifest.json").write_text("[]", encoding="utf-8", newline="\n")
+        code, _, stderr = run_cli(gen.main, "--export", str(export), "--check", prog="extract_checksum_types")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("FAILED:", stderr)
+
+    def test_malformed_manifest_with_unencodable_path_fails_cleanly_on_cp1252(self):
+        export = self.tmp() / "결과"
+        export.mkdir()
+        manifest = export / "manifest.json"
+        manifest.write_text("[]", encoding="utf-8", newline="\n")
+        with mock.patch.object(gen, "atomic_write_text") as write:
+            code, _, stderr = run_cli(
+                gen.main, "--export", str(export), "--check",
+                prog="extract_checksum_types", encoding="cp1252")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("FAILED:", stderr)
+        self.assertIn("\\uacb0\\uacfc", stderr)
+        self.assertNotIn("Traceback", stderr)
+        write.assert_not_called()
+        self.assertEqual(manifest.read_text(encoding="utf-8"), "[]")
+
+    def test_write_mode_merge_conflict_without_retype_is_refused(self):
+        temp = self.tmp()
+        export = temp / "export"
+        export.mkdir()
+        manifest = {"net_field_export_groups": [{"path": "/g", "fields": [
+            {"name": "f", "compatible_checksum": 1}]}]}
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+        out = temp / "checksum_table.rs"
+        out.write_text(gen.render({1: "FieldType::Float"}), encoding="utf-8", newline="\n")
+        before = out.read_text(encoding="utf-8")
+        with mock.patch.object(gen, "OUT_RS", out), \
+             mock.patch.object(gen, "load_overlay_table",
+                               return_value={("/g", "f"): "FieldType::Int32"}), \
+             mock.patch.object(gen, "load_scoped_checksums", return_value=set()):
+            code, stdout, stderr = run_cli(
+                gen.main, "--export", str(export), prog=str(Path(gen.__file__)))
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("disagree", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(out.read_text(encoding="utf-8"), before)
+
+
+class TableAccessTests(TempDirTestCase):
+    def setUp(self):
+        self.export = self.tmp()
+        (self.export / "manifest.json").write_text(json.dumps({
+            "net_field_export_groups": [{"path": "/g", "fields": [
+                {"name": "f", "compatible_checksum": 1}]}],
+        }), encoding="utf-8")
+        tables = {
+            "TABLE_RS": ('pub static OVERLAY_TABLE: [OverlayEntry; 1] = [\n'
+                         '    OverlayEntry { group_path: "/g", field_name: "f", field_type: FieldType::Int32 },\n];\n'),
+            "SCOPED_RS": ('static SCOPED_TYPES: [(&str, &str, u32, FieldType); 1] = [\n'
+                          '    ("scoped", "/g", 2, FieldType::Int32),\n];\n'),
+            "OUT_RS": gen.render({1: "FieldType::Int32"}),
+        }
+        for name, text in tables.items():
+            path = self.export / getattr(gen, name).name
+            path.write_text(text, encoding="utf-8", newline="\n")
+            self.enterContext(mock.patch.object(gen, name, path))
+        self.write = self.enterContext(mock.patch.object(gen, "atomic_write_text"))
+
+    def invoke(self, *args):
+        return run_cli(gen.main, "--export", self.export, *args, prog="extract_checksum_types")
+
+    def assert_refused(self, *args):
+        self.write.reset_mock()
+        code, stdout, stderr = self.invoke(*args)
+        self.assertEqual(code, 2, stdout + stderr)
+        self.assertIn("FAILED:", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.write.assert_not_called()
+        return stderr
+
+    def test_denied_inputs_cannot_pass_or_trigger_a_rewrite(self):
+        for path in (gen.OUT_RS, gen.SCOPED_RS, self.export / "manifest.json"):
+            for args in (("--check",), ()):
+                with self.subTest(path=path.name, args=args), denied_stat(path):
+                    self.assertIn("Permission denied", self.assert_refused(*args))
+
+    def test_check_requires_a_regular_committed_table(self):
+        gen.OUT_RS.unlink()
+        self.assert_refused("--check")
+        gen.OUT_RS.mkdir()
+        self.assert_refused("--check")
+        self.assert_refused()
+
+    def test_scoped_exclusions_are_required_even_in_write_mode(self):
+        gen.SCOPED_RS.unlink()
+        for args in (("--check",), ()):
+            with self.subTest(args=args):
+                self.assert_refused(*args)
+
+    def test_table_read_failures_are_reported(self):
+        with mock.patch.object(Path, "read_text", side_effect=OSError("unreadable table")):
+            self.assertIn("unreadable table", self.assert_refused("--check"))
+        gen.OUT_RS.write_bytes(b"\xff")
+        self.assert_refused("--check")
+
+    def test_missing_out_rs_bootstraps_in_write_mode(self):
+        gen.OUT_RS.unlink()
+        code, stdout, stderr = self.invoke()
+        self.assertEqual(code, 0, stdout + stderr)
+        self.write.assert_called_once_with(gen.OUT_RS, gen.render({1: "FieldType::Int32"}))
+
+    def test_write_error_is_reported(self):
+        self.write.side_effect = OSError("disk full")
+        code, _, stderr = self.invoke()
+        self.assertEqual(code, 2)
+        self.assertIn("FAILED: disk full", stderr)

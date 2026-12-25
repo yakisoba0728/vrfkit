@@ -14,7 +14,7 @@ from player_identity import PLAYER_STATE_GROUPS
 from resource_respawns import DIRECT
 from team_state import GAME
 import temporary_deaths as down
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, require_field_clock, text_mask
 
 ROUTES = (life.RESET, life.RAISE, down.OLD)
 CACHES = {g + SUFFIX for g in GAME}
@@ -59,20 +59,24 @@ class Stream:
                         or (group == OWNER and key == "Owner") or (group in DIRECT and key == "PlayerState")):
                     self.reference_slots[group, h] = key
 
-    def references(self, export):
+    def references(self, export, *collect):
         cache, slots = pa.array(sorted(CACHES)), pa.array(self.handles)
         refs = pa.array(sorted({g for g, h in self.reference_slots}), pa.string())
         keys = pa.array(sorted({h for g, h in self.reference_slots}), pa.int64())
         names = pa.array(sorted(LINKS))
+        pattern = "^(" + "|".join(ROUTES) + ")"
+
+        def by_name(key):
+            return pc.or_kleene(pc.match_substring_regex(key, pattern), pc.is_in(key, names))
 
         def mask(batch):
-            group, h, key = text(batch, "group_path"), batch.column("handle"), text(batch, "field_name")
-            named = pc.match_substring_regex(key, "^(" + "|".join(ROUTES) + ")")
-            call = pc.and_(pc.is_in(group, cache), pc.is_in(h, slots))
-            known = pc.and_(pc.is_in(group, refs), pc.is_in(h, keys))
-            return pc.or_kleene(pc.or_kleene(call, named), pc.or_kleene(pc.is_in(key, names), known))
+            h = batch.column("handle")
+            call = pc.and_(text_mask(batch, "group_path", pc.is_in, cache), pc.is_in(h, slots))
+            known = pc.and_(text_mask(batch, "group_path", pc.is_in, refs), pc.is_in(h, keys))
+            return pc.or_kleene(text_mask(batch, "field_name", by_name), pc.or_kleene(call, known))
 
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+        for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
+            require_field_clock(i, row)
             name, g, h = row["field_name"] or "", row["group_path"], row["handle"]
             if name.startswith(ROUTES) or (g in CACHES and h in self.handles):
                 self.rows.append((i, row))

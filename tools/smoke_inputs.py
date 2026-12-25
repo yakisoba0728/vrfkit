@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from contextlib import closing
 
 from extract_input_actions import observations
 from resource_history import ORDER, TIME
@@ -55,9 +56,11 @@ class Edges:
 
     @classmethod
     def read(cls, export, manifest, actors):
+        if not actors:
+            return cls((), actors)
         reasons = Counter()
-        stream = observations(export, manifest, Counter(), reasons) if actors else ()
-        out = cls(stream, actors)
+        with closing(observations(export, manifest, Counter(), reasons)) as stream:
+            out = cls(stream, actors)
         out.rejected.update(reasons)
         return out
 

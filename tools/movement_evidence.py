@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from wire_bits import iter_selected, read_parquet
+from wire_bits import InputError, column_records, iter_selected, movement_key, read_parquet
 
 
 class Actors:
@@ -18,22 +18,28 @@ class Actors:
     Never infer an actor from a channel number or a later open.
     """
 
-    def __init__(self, rows, *, include_static=False):
+    def __init__(self, rows=(), *, include_static=False):
         self.opens, self.closes = {}, {}
         self.conflicts = set()
+        self._include_static = include_static
         for i, row in enumerate(rows):
-            actor = row["actor_net_guid"]
-            if not actor or (actor & 1 and not include_static) or row["event"] not in ("open", "close"):
-                continue
-            index = self.opens if row["event"] == "open" else self.closes
-            if actor in index:
-                self.conflicts.add(actor)
-            index[actor] = {**row, "physical_row_ordinal": i}
+            self.add(i, row)
+
+    def add(self, ordinal, row):
+        """Ingest a row using its position before filtering or partitioning."""
+        actor = row["actor_net_guid"]
+        if not actor or (actor & 1 and not self._include_static) or row["event"] not in ("open", "close"):
+            return
+        index = self.opens if row["event"] == "open" else self.closes
+        if actor in index:
+            self.conflicts.add(actor)
+        index[actor] = {**row, "physical_row_ordinal": ordinal}
 
     @classmethod
     def read(cls, export, *, include_static=False):
         columns = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-        return cls(read_parquet(export / "actors.parquet", columns=columns).to_pylist(), include_static=include_static)
+        table = read_parquet(export / "actors.parquet", columns=columns)
+        return cls(column_records(table, columns), include_static=include_static)
 
     def at(self, actor, row):
         found = self.opens.get(actor)
@@ -50,31 +56,39 @@ class Actors:
 def checkpoint_registries(export, scopes, *, include_static=False):
     """Load selected snapshots, retaining global actor row ordinals."""
     guids = {i: {} for i in scopes}
-    if not scopes:
+    if not guids:
         return {}, {}
+    if None in guids:
+        raise InputError("null checkpoint_index in requested snapshots")
+    wanted = pa.array(sorted(guids))
 
     def mask(batch):
-        return pc.is_in(batch.column("checkpoint_index"), pa.array(sorted(scopes)))
+        return pc.is_in(batch.column("checkpoint_index"), wanted)
 
-    def selected(name, columns):
+    def selected(name, columns, *, as_tuple=False):
         return iter_selected(export / ("checkpoint_" + name + ".parquet"), ["checkpoint_index", *columns],
-                             mask, probe_columns=["checkpoint_index"])
+                             mask, probe_columns=["checkpoint_index"], as_tuple=as_tuple)
 
-    for _, row in selected("net_guids", ["net_guid", "path", "outer_net_guid"]):
-        registry = guids[row["checkpoint_index"]]
-        if row["net_guid"] in registry:
+    for _, (index, guid, path, outer) in selected("net_guids", ["net_guid", "path", "outer_net_guid"],
+                                                 as_tuple=True):
+        registry = guids[index]
+        if guid in registry:
             raise ValueError("Checkpoint NetGUID repeated in one registry")
-        registry[row["net_guid"]] = row["path"], row["outer_net_guid"]
-    rows = {i: [] for i in scopes}
+        registry[guid] = path, outer
+    actors = {i: Actors(include_static=include_static) for i in guids}
     cols = ["actor_net_guid", "class_path", "time_ms", "packet_id", "channel_index", "event"]
-    for pair in selected("actors", cols):
-        rows[pair[1]["checkpoint_index"]].append(pair)
-    actors = {}
-    for i, entries in rows.items():
-        actors[i] = Actors((r for _, r in entries), include_static=include_static)
-        for opening in actors[i].opens.values():
-            opening["physical_row_ordinal"] = entries[opening["physical_row_ordinal"]][0]
+    for ordinal, row in selected("actors", cols):
+        actors[row["checkpoint_index"]].add(ordinal, row)
     return guids, actors
+
+
+def sorted_index(keys):
+    """Group rows stably and keep only the width needed for physical indices."""
+    order = np.argsort(keys, kind="stable")
+    # A permutation of n rows only needs to represent indices through n - 1.
+    if len(order) <= 1 << 31:
+        order = order.astype(np.int32, copy=False)
+    return order, keys[order]
 
 
 class Movement:
@@ -88,13 +102,16 @@ class Movement:
     FLOATS = ("pos_x", "pos_y", "pos_z", "vel_x", "vel_y", "vel_z", "yaw")
 
     def __init__(self, table):
-        if any(table[k].null_count for k in self.INTS):
-            raise ValueError("missing movement coordinates")
-        self.data = {k: table[k].to_numpy() for k in self.INTS + self.FLOATS}
-        actor = self.data["character_net_guid"].astype(np.uint64)
-        keys = (actor << 32) | self.data["packet_id"].astype(np.uint64)
-        self.order = np.argsort(keys, kind="stable")
-        self.keys = keys[self.order]
+        self.data = {k: movement_key(table, k).to_numpy() for k in self.INTS}
+        self.data.update((k, table[k].to_numpy()) for k in self.FLOATS)
+        self.order, self.keys = sorted_index(self._actor_keys("packet_id"))
+
+    def _actor_keys(self, column):
+        """Pack two validated u32s in a single new buffer, leaving Arrow views intact."""
+        keys = self.data["character_net_guid"].astype(np.uint64)
+        keys <<= 32
+        keys |= self.data[column]
+        return keys
 
     @classmethod
     def read(cls, export):

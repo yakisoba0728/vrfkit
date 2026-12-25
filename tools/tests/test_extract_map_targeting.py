@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import struct
-from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import ExportTestCase, run_cli
 from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row
 import extract_map_targeting as targeting
 
@@ -65,12 +64,16 @@ def flat(*parts):
     return out
 
 
-class TargetingFixture(TempDirTestCase):
-    def setUp(self):
-        self.root = self.tmp()
-        self.export = self.root / "export"
-        self.export.mkdir()
+def write_recovery_tables(export, groups=(), slots=()):
+    pq.write_table(pa.table({"actor_net_guid": [ABILITY], "event": ["open"],
+                             "class_path": [SMOKE]}), export / "actors.parquet")
+    pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
+                             "outer_net_guid": [ABILITY]}), export / "net_guids.parquet")
+    pq.write_table(pa.table({"group_path": pa.array(groups, pa.string()),
+                             "declared_slots": pa.array(slots, pa.uint32())}), export / "checkpoint_export_groups.parquet")
 
+
+class TargetingFixture(ExportTestCase):
     def base_rows(self):
         return [*(row(1, 1, p["ps"], PS, "SpawnedCharacter", value_i64=p["pawn"], bit_count=16,
                       object_net_guid=None) for p in (A, B)), owner(1, 2, A["pawn"])]
@@ -86,7 +89,7 @@ class TargetingFixture(TempDirTestCase):
         pq.write_table(pa.table({
             "group": ["roundStarted"] * len(rounds), "time1": pa.array([t for t, _ in rounds], pa.uint32()),
             "word0": pa.array([n for _, n in rounds], pa.uint32())}), self.export / "events.parquet")
-        manifest = {"replay_build": "++Ares-Core+release-test",
+        manifest = {"replay_build": "++Ares-Core+release-test", "net_field_export_groups": [],
                     "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
                                  "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
                                 for p in (A, B)]}
@@ -124,6 +127,21 @@ class CursorTests(TargetingFixture):
         bad["value_str"] = "(1.0,2.0,3.0)"
         document = self.build(bad)
         self.assertEqual(document["counts"]["vector rows where typed and raw disagree"], 1)
+
+    def test_an_unusable_raw_vector_cannot_be_hidden_by_a_finite_string(self):
+        for label, raw, nonfinite in (
+            ("one different bit", struct.pack("<3d", 10.500000000000002, *P1[1:]), 0),
+            ("truncated", struct.pack("<d", P1[0]), 0),
+            ("nonfinite", struct.pack("<3d", float("inf"), *P1[1:]), 1),
+        ):
+            with self.subTest(label):
+                document = self.build(dict(cursor(2000, 5, P1), raw_bits=raw))
+                sample, = document["cursor_samples"]
+                self.assertEqual(tuple(sample[k] for k in "xyz"), (None,) * 3)
+                counts = document["counts"]
+                self.assertEqual(counts["cursor rows without a usable vector"], 1)
+                self.assertEqual(counts["vector rows that are not finite"], nonfinite)
+                self.assertEqual(counts["vector rows where typed and raw disagree"], 1 - nonfinite)
 
     def test_a_coordinate_that_is_not_finite_is_null_not_a_number(self):
         nan = cursor(2000, 5, (float("nan"), 1.0, 2.0), typed=False)
@@ -202,12 +220,7 @@ class RecoveredClickTests(TargetingFixture):
             dict(path=p, fields=[dict(handle=h, name=n, compatible_checksum=c) for h, n, c in entries])
             for p, entries in declarations.items()]
         path.write_text(json.dumps(doc), encoding="utf-8")
-        pq.write_table(pa.table({"actor_net_guid": [ABILITY], "event": ["open"], "class_path": [SMOKE]}),
-                       self.export / "actors.parquet")
-        pq.write_table(pa.table({"net_guid": [COMPONENT], "path": ["MapTargetingState"],
-                                 "outer_net_guid": [ABILITY]}), self.export / "net_guids.parquet")
-        pq.write_table(pa.table({"group_path": [cache], "declared_slots": [12]}),
-                       self.export / "checkpoint_export_groups.parquet")
+        write_recovery_tables(self.export, [cache], [12])
         return click["raw_bits"]
 
     def test_opt_in_merges_confirmed_clicks_and_keeps_rejected_envelopes(self):
@@ -393,6 +406,21 @@ class CasterTests(TargetingFixture):
         self.assertEqual(document["clicks"][0]["owner_net_guid"], A["pawn"])
         self.assertEqual(document["clicks"][0]["subject"], "subject-a")
 
+    def test_owner_at_the_physical_row_is_the_same_in_both_modes(self):
+        for late, expected in ((True, "subject-a"), (False, "subject-b")):
+            with self.subTest(late=late):
+                rows = [cursor(3000, 15, P1), single(3000, 15, P2)]
+                rows.insert(len(rows) if late else 0, owner(3000, 15, B["pawn"]))
+                export = self.write([*self.base_rows(), *rows])
+                # Recovery consults additional registries even without unresolved calls.
+                write_recovery_tables(export)
+                plain = targeting.build(export)
+                recovered = targeting.build(export, recover_unresolved=True)
+                for key in ("clicks", "cursor_samples"):
+                    self.assertEqual([r["subject"] for r in plain[key]], [expected])
+                    self.assertEqual(plain[key], recovered[key])
+                    self.assertNotIn("_order", plain[key][0])
+
     def test_a_null_owner_write_is_counted_separately_and_sorts_beside_an_int_owner(self):
         document = self.build(owner(2500, 10, B["pawn"]), owner(2500, 10, None),
                               single(3000, 15, P1))
@@ -424,9 +452,36 @@ class CasterTests(TargetingFixture):
         c = document["counts"]
         self.assertEqual((c["records before the first round"], c["actors without an actors row"]), (1, 1))
 
-    def test_an_actor_with_two_class_paths_is_counted(self):
-        document = self.build(cursor(2000, 5, P1), actors={ABILITY: [SMOKE, SMOKE + "2"]})
-        self.assertEqual(document["counts"]["actors with more than one class path"], 1)
+    def test_a_null_word0_round_boundary_ends_the_previous_round(self):
+        self.write([*self.base_rows(), cursor(1500, 5, P1), cursor(2500, 6, P2),
+                    cursor(3500, 7, P3)], rounds=[(1000, 1), (2000, None), (3000, 2)])
+        document = targeting.build(self.export)
+        self.assertEqual([r["round_number"] for r in document["cursor_samples"]], [1, None, 2])
+
+    def test_conflicting_class_paths_are_counted_and_never_guessed_in_either_order(self):
+        for paths in ([SMOKE, SMOKE + "2"], [SMOKE + "2", SMOKE]):
+            with self.subTest(paths=paths):
+                document = self.build(cursor(2000, 5, P1), actors={ABILITY: paths})
+                sample = document["cursor_samples"][0]
+                self.assertEqual((sample["actor_class_path"], sample["ability"]), (None, None))
+                c = document["counts"]
+                self.assertEqual((c["actors with more than one class path"],
+                                  c["actors without an actors row"]), (1, 0))
+
+    def test_identical_duplicate_class_paths_are_not_a_conflict(self):
+        document = self.build(cursor(2000, 5, P1), actors={ABILITY: [SMOKE, SMOKE]})
+        sample = document["cursor_samples"][0]
+        self.assertEqual((sample["actor_class_path"], sample["ability"]),
+                         (SMOKE, "Ability_Smonk_E_MapTargetSmokeV2_C"))
+        self.assertEqual(document["counts"]["actors with more than one class path"], 0)
+
+    def test_a_present_actor_row_with_a_null_class_path_is_not_missing(self):
+        present = self.build(cursor(2000, 5, P1), actors={ABILITY: [None], OTHER: [SMOKE]})
+        missing = self.build(cursor(2000, 5, P1), actors={OTHER: [SMOKE]})
+        self.assertEqual((present["counts"]["actors without an actors row"],
+                          missing["counts"]["actors without an actors row"]), (0, 1))
+        self.assertEqual((present["cursor_samples"][0]["actor_class_path"],
+                          missing["cursor_samples"][0]["actor_class_path"]), (None, None))
 
     def test_a_packet_that_goes_backwards_is_counted(self):
         self.write(self.base_rows())
@@ -439,26 +494,14 @@ class CliTests(TargetingFixture):
     def test_the_cli_writes_json_and_prints_every_count_including_zeros(self):
         self.write([*self.base_rows(), cursor(2000, 5, P1), *multi(2500, 9, [P1, P2])])
         out = self.root / "map_targeting.json"
-        code, stdout, _ = run_cli(targeting.main, "--export", self.export, "--out", out)
-        self.assertEqual(code, 0)
-        document = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(document["schema_version"], targeting.SCHEMA_VERSION)
-        self.assertEqual(list(document["counts"]), list(targeting.COUNT_KEYS))
-        self.assertTrue(all(type(v) is int for v in document["counts"].values()))
-        for key in targeting.COUNT_KEYS:
-            self.assertIn(f"  {key}: ", stdout)
-        self.assertIn("1 cursor sample(s), 1 click event(s) (2 location(s))", stdout)
-        first = out.read_bytes()
-        run_cli(targeting.main, "--export", self.export, "--out", out)
-        self.assertEqual(out.read_bytes(), first)
+        self.assert_json_counts(
+            targeting, out,
+            "1 cursor sample(s), 1 click event(s) (2 location(s))")
 
     def test_the_output_may_not_overwrite_its_inputs_or_its_source(self):
         self.write(self.base_rows())
-        for target in (Path(targeting.__file__), self.export / "fields.parquet",
-                       self.export / "manifest.json"):
-            with self.subTest(target=target.name):
-                before = target.read_bytes()
-                code, stdout, stderr = run_cli(targeting.main, "--export", self.export, "--out", target)
-                self.assertEqual((code, stdout), (1, ""))
-                self.assertIn("output aliases an input or implementation file", stderr)
-                self.assertEqual(target.read_bytes(), before)
+        self.assert_output_aliases_refused(targeting, "fields.parquet", "manifest.json")
+
+    def test_float_selected_actor_guids_are_refused(self):
+        self.write([*self.base_rows(), cursor(2000, 5, P1)])
+        self.assert_rejects_float_keys(targeting, ("actors", "actor_net_guid"))

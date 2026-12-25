@@ -2,22 +2,25 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, run_cli
 import extract_lives as tool
-from life_fixtures import BASE, CNC, PS, reset, revive
+from life_fixtures import BASE, CNC, PS, RESET, reset, revive
 from temporary_fixtures import DIRECT, POINT, fixture as temporary, make
-from test_combat_reports import OWNER
+from test_combat_reports import GROUP, OWNER
 from test_life_damage import BUILD, modern_fixture
 from test_life_events import death, round_start, ultimate
 from test_life_reports import setup
 from test_life_snapshots import checkpoint
-from test_life_stream import body_calls
+from test_life_stream import body_calls, write as write_fields
 from test_resource_respawns import CRC, INVENTORY, respawn
+from wire_bits import InputError, PendingTuples
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 
 
@@ -57,6 +60,8 @@ def fixture(root, bad=None, build=BUILD):
     fields.extend(dict(z, time_ms=2408, packet_id=57) for _, z in make(r, DIRECT, damage=False))
     fields.append(field_row(group_path=PS, actor_net_guid=140, handle=20, field_name="UniqueId",
                             raw_bits=b"private", bit_count=56))
+    if bad == "clock":
+        next(row for row in fields if row["field_name"] == "PlayerState")["time_ms"] = None
     if bad in ("reset", "damage", "reference", "report", "temporary", "inventory"):
         name = {"reset": "MulticastResetForRespawn.Translation", "reference": "PlayerState", "report": "Rounds",
                 "damage": "MulticastNotifyDamage_Point.DamageOrigin", "temporary": POINT+".DamageOrigin",
@@ -96,6 +101,65 @@ def save(out, invalid=False):
 
 
 class LifeReport(TempDirTestCase):
+    def test_reference_clock_error_precedes_later_filter_errors(self):
+        for column in ("actor_net_guid", "value_i64"):
+            with self.subTest(column=column):
+                roster, refs = body_calls()
+                root = self.tmp()
+                table = pa.Table.from_pylist([dict(refs[0], time_ms=None)], schema=FIELD_SCHEMA)
+                table = table.set_column(table.schema.get_field_index(column), column, [["bad"]])
+                pq.write_table(table, root / "fields.parquet")
+                with self.assertRaisesRegex(InputError, "fields row 0 has invalid time_ms"):
+                    tool.Report({})._scan(root, tool.Stream(roster))
+
+    def test_deferred_damage_filter_error_follows_earlier_evidence(self):
+        root = self.tmp()
+        src = fixture(root)
+        files = {name: io.StringIO() for name in tool.OUTPUTS}
+        pending = PendingTuples(lambda batch: batch.column("damage_mask"), ["field_name"], limit_bytes=1)
+        with mock.patch.object(tool.life_damage, "pending_rows", lambda *args, **kwargs: pending):
+            with self.assert_parquet_error(KeyError, "damage_mask"):
+                tool.Report(files).run(src, False)
+        self.assertEqual({name for name, handle in files.items() if handle.getvalue()},
+                         {"events", "references", "inventory", "reports"})
+
+    def test_one_fields_scan_and_cap_fallback_preserve_decoded_damage(self):
+        root = self.tmp()
+        src = fixture(root)
+        save(src)
+        receipt, out = self.assert_fields_passes_and_fallback(
+            lambda source, out: tool.extract(source, out, with_checkpoints=True),
+            src, 2, 3, limit="life_damage.PENDING_LIMIT")
+        hit, = map(json.loads, (out / "damage.ndjson").read_bytes().splitlines())
+        self.assertEqual((hit["status"], receipt["counts"]["full_damage"]), ("decoded", 1))
+        self.assertTrue(hit["temporary_full_rows"])
+
+    def test_shared_scan_keeps_independent_calls_inventory_and_report_times(self):
+        roster, refs = body_calls()
+        roster.declared[INVENTORY] = {24: ("RespawnNumber", CRC)}
+        roster.registry[304] = ("InventoryComponent", 300)
+        root = self.tmp()
+        call = [r for _, r in reset()]
+        write = respawn(actor_net_guid=300, object_net_guid=304, channel_index=6, handle=24)
+        overlap = dict(write, group_path=GROUP, handle=98, time_ms=802,
+                       field_name=RESET + ".ResurrectorPlayerState")
+        report = field_row(group_path="other", field_name="Rounds[0].Reports[0].ResurrectorPlayerState",
+                           handle=7, time_ms=805)
+        write_fields(root, [*refs, *call[:2], write, *call[2:], field_row(),
+                            overlap, dict(write, field_name=None), report,
+                            dict(report, time_ms=806, value_i64=0)])
+        references = io.StringIO()
+        stream = tool.Stream(roster)
+        calls, inventory, times = tool.Report({"references": references})._scan(root, stream)
+        self.assertEqual([json.loads(s)["physical_row_ordinal"]
+                          for s in references.getvalue().splitlines()], [0, 1, 2, 3])
+        self.assertEqual([(c["first_row_ordinal"], c["last_row_ordinal"]) for c in calls],
+                         [(4, 5), (7, 8), (10, 10)])
+        self.assertEqual(stream.invalid_from, 4)
+        self.assertEqual([(r["physical_row_ordinal"], r["status"]) for r in inventory], [
+            (6, "decoded"), (10, "resource_life_declaration"), (11, "resource_life_declaration")])
+        self.assertEqual(times, {802, 805})
+
     def report(self, bad=None, *, snapshots=False):
         root = self.tmp()
         src, dst = fixture(root, bad), root/"report"
@@ -206,7 +270,7 @@ class LifeReport(TempDirTestCase):
                     self.assertEqual(c["revival_reports"], 0)
 
     def test_unmeasured_or_broken_inputs_never_publish(self):
-        for bad, build in ((None, BUILD+"x"), ("round", BUILD), ("missing", BUILD)):
+        for bad, build in ((None, BUILD+"x"), ("round", BUILD), ("missing", BUILD), ("clock", BUILD)):
             root = self.tmp()
             src, dst = fixture(root, bad, build), root/"report"
             if bad == "missing":
@@ -214,5 +278,7 @@ class LifeReport(TempDirTestCase):
             code, stdout, stderr = run_cli(tool.main, "--export-dir", src, "--out-dir", dst)
             self.assertEqual((code, stdout), (1, ""))
             self.assertIn("life input or output failed", stderr)
+            if bad == "clock":
+                self.assertIn("(InputError)", stderr)
             self.assertNotIn(str(root), stderr)
             self.assertFalse(dst.exists())

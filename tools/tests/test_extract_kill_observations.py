@@ -3,9 +3,10 @@ from pathlib import Path
 from unittest import mock
 import pyarrow as pa, pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 import extract_kill_observations as tool
-from wire_fixtures import EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row, write_empty_tables
+from wire_fixtures import (EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row,
+                           write_checkpoint_declarations, write_empty_tables)
 
 
 def row(**kw):
@@ -91,6 +92,7 @@ class BuildScopeTests(unittest.TestCase):
                 self.assertIn("1 serialized updates", printed)
                 result = json.loads(out.read_text(encoding="utf-8"))
                 self.assertEqual(result["provenance"]["replay_build"], branch)
+                self.assertEqual(tool.checkpoint_groups.__module__, "wire_bits")
                 self.assertEqual(result["provenance"]["wire_bits_sha256"],
                                  tool.sha(Path(tool.__file__).with_name("wire_bits.py")))
                 self.assertEqual(result["counts"]["fields"]["parent_rows"], 1)
@@ -121,51 +123,130 @@ class BuildScopeTests(unittest.TestCase):
                     self.assertIn(f"  {table}.{key}: ", printed)
 
 
-class HashingAndDeclarationTests(unittest.TestCase):
+class HashingAndDeclarationTests(TempDirTestCase):
     BUILD = "++Ares-Core+release-13.11"
+    GROUP = {"checkpoint_index": 0, "ordinal": 3, "path_name_index": 7, "group_path": tool.GROUP}
+    FIELD = {"checkpoint_index": 0, "group_ordinal": 3, "path_name_index": 7, "handle": 15,
+             "rendered_name": "bDidKillTriggerFinisher", "compatible_checksum": tool.DECL[15][1]}
 
     def test_supplied_hashes_replace_the_internal_bracket(self):
-        with tempfile.TemporaryDirectory() as t:
-            export = build_export(Path(t) / "export", self.BUILD)
-            alone = tool.extract(export)
-            names = alone["provenance"]["input_sha256"]
-            manifest = alone["provenance"]["manifest_sha256"]
-            with mock.patch.object(tool, "sha", wraps=tool.sha) as sha:
-                given = tool.extract(export, hashes=(dict(names), manifest))
-            hashed = {c.args[0].name for c in sha.call_args_list}
-            self.assertEqual(given, alone)
-            # Only the two source files recorded as provenance are hashed.
-            self.assertEqual(hashed, {Path(tool.__file__).name, "wire_bits.py"})
-            self.assertEqual(len(sha.call_args_list), 2)
+        export = build_export(self.tmp() / "export", self.BUILD)
+        alone = tool.extract(export)
+        names = alone["provenance"]["input_sha256"]
+        manifest = alone["provenance"]["manifest_sha256"]
+        with mock.patch.object(tool, "sha", wraps=tool.sha) as sha:
+            given = tool.extract(export, hashes=(dict(names), manifest))
+        hashed = {c.args[0].name for c in sha.call_args_list}
+        self.assertEqual(given, alone)
+        # Only the two source files recorded as provenance are hashed.
+        self.assertEqual(hashed, {Path(tool.__file__).name, "wire_bits.py"})
+        self.assertEqual(len(sha.call_args_list), 2)
 
     def test_declaration_prefilter_matches_the_unfiltered_scan(self):
-        with tempfile.TemporaryDirectory() as t:
-            export = build_export(Path(t) / "export", self.BUILD)
-            groups = [{"checkpoint_index": 0, "ordinal": 3, "group_path": tool.GROUP},
-                      {"checkpoint_index": 0, "ordinal": 4, "group_path": "Other"},
-                      {"checkpoint_index": 1, "ordinal": 3, "group_path": "Other"}]
-            pq.write_table(pa.Table.from_pylist(groups, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"]),
-                           export / "checkpoint_export_groups.parquet")
+        export = build_export(self.tmp() / "export", self.BUILD)
+        groups = [{"checkpoint_index": 0, "ordinal": 3, "group_path": tool.GROUP},
+                  {"checkpoint_index": 0, "ordinal": 4, "group_path": "Other"},
+                  {"checkpoint_index": 1, "ordinal": 3, "group_path": "Other"}]
+        pq.write_table(pa.Table.from_pylist(groups, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"]),
+                       export / "checkpoint_export_groups.parquet")
 
-            def field(checkpoint, ordinal, handle, name):
-                return {"checkpoint_index": checkpoint, "group_ordinal": ordinal, "handle": handle,
-                        "rendered_name": name, "compatible_checksum": 7}
+        def field(checkpoint, ordinal, handle, name):
+            return {"checkpoint_index": checkpoint, "group_ordinal": ordinal, "handle": handle,
+                    "rendered_name": name, "compatible_checksum": 7}
 
-            fields = [field(0, 3, 1, "a"),
-                      field(0, 4, 1, "foreign group, same handle"),
-                      field(1, 3, 1, "other checkpoint, same ordinal"),
-                      field(0, 3, 2, "b")]
-            pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
-                           export / "checkpoint_export_fields.parquet")
-            _, declared = tool.declarations(export)
-            self.assertEqual(declared[0], {1: ("a", 7), 2: ("b", 7)})
-            self.assertEqual(set(declared), {0, None})
-            # A duplicate handle inside the declaration group is still refused.
-            fields.append(field(0, 3, 1, "again"))
-            pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
-                           export / "checkpoint_export_fields.parquet")
-            with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
+        fields = [field(0, 3, 1, "a"),
+                  field(0, 4, 1, "foreign group, same handle"),
+                  field(1, 3, 1, "other checkpoint, same ordinal"),
+                  field(0, 3, 2, "b")]
+        pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
+                       export / "checkpoint_export_fields.parquet")
+        _, declared = tool.declarations(export)
+        self.assertEqual(declared[0], {1: ("a", 7), 2: ("b", 7)})
+        self.assertEqual(set(declared), {0, None})
+        # A duplicate handle inside the declaration group is still refused.
+        fields.append(field(0, 3, 1, "again"))
+        pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
+                       export / "checkpoint_export_fields.parquet")
+        with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
+            tool.declarations(export)
+
+    def test_checkpoint_declaration_defects_are_refused(self):
+        cases = [
+            ("duplicate key under another path", [self.GROUP, dict(self.GROUP, group_path="Other")], [],
+             "conflicting checkpoint declaration groups"),
+            ("mismatched path_name_index", [self.GROUP], [dict(self.FIELD, path_name_index=8)],
+             "conflicting checkpoint declaration groups"),
+            ("null group_path", [dict(self.GROUP, group_path=None)], [], "null group_path"),
+            ("null handle", [self.GROUP], [dict(self.FIELD, handle=None)], "null handle"),
+            ("null checksum", [self.GROUP], [dict(self.FIELD, compatible_checksum=None)], "null compatible_checksum"),
+        ]
+        for label, groups, fields, reason in cases:
+            with self.subTest(label):
+                export = build_export(self.tmp() / "export", self.BUILD)
+                write_checkpoint_declarations(export, groups, fields)
+                with self.assertRaisesRegex(tool.InputError, reason):
+                    tool.declarations(export)
+        with self.subTest("empty fields missing a required column"):
+            export = build_export(self.tmp() / "export", self.BUILD)
+            write_checkpoint_declarations(export, [self.GROUP], [])
+            path = export / "checkpoint_export_fields.parquet"
+            pq.write_table(read_parquet(path).drop(["handle"]), path)
+            with self.assertRaisesRegex(tool.InputError, r"missing checkpoint declaration columns: \['handle'\]"):
                 tool.declarations(export)
+
+    def test_malformed_main_declaration_is_controlled(self):
+        cases = (
+            ("group", lambda m: m.update(net_field_export_groups=[1])),
+            ("field", lambda m: m["net_field_export_groups"][0]["fields"].__setitem__(0, 1)),
+            ("missing handle", lambda m: m["net_field_export_groups"][0]["fields"][0].pop("handle")),
+            ("float handle", lambda m: m["net_field_export_groups"][0]["fields"][1].update(handle=3.0)),
+            ("float parent handle", lambda m: m["net_field_export_groups"][0]["fields"][0].update(handle=0.0)),
+            ("float checksum", lambda m: m["net_field_export_groups"][0]["fields"][1].update(
+                compatible_checksum=float(tool.DECL[3][1]))),
+            ("bool extra handle", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": True, "name": "Extra", "compatible_checksum": 7})),
+            ("float extra handle", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": 99.0, "name": "Extra", "compatible_checksum": 7})),
+            ("bool extra checksum", lambda m: m["net_field_export_groups"][0]["fields"].append(
+                {"handle": 99, "name": "Extra", "compatible_checksum": True})),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                export = build_export(self.tmp() / "export", self.BUILD)
+                path = export / "manifest.json"
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                mutate(manifest)
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    tool.declarations(export)
+                out = export.parent / "observations.json"
+                self.assert_export_refused(tool.main, export, out)
+
+    def test_omitted_declaration_keys_keep_legacy_behavior(self):
+        export = build_export(self.tmp() / "export", self.BUILD)
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"][0]["fields"].extend(
+            [{"handle": 99, "name": "Extra"}, {"handle": 100}])
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        _, declared = tool.declarations(export)
+        self.assertEqual(declared[None][99], ("Extra", None))
+        self.assertEqual(declared[None][100], (None, None))
+        manifest["net_field_export_groups"][0].pop("fields")
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(tool.InputError, "differ from measured identities"):
+            tool.declarations(export)
+
+    def test_checkpoint_declaration_positive_control(self):
+        export = build_export(self.tmp() / "export", self.BUILD)
+        write_checkpoint_declarations(
+            export,
+            [self.GROUP, dict(self.GROUP, ordinal=4, path_name_index=8, group_path="Other")],
+            [self.FIELD, dict(self.FIELD, group_ordinal=4, path_name_index=8, handle=1)],
+        )
+        _, declared = tool.declarations(export)
+        self.assertEqual(declared[0], {15: ("bDidKillTriggerFinisher", tool.DECL[15][1])})
+        self.assertEqual(set(declared), {0, None})
 
 
 class ExtractionTests(TempDirTestCase):
@@ -200,7 +281,7 @@ class ExtractionTests(TempDirTestCase):
     def test_observed_empty_assistant_container_is_an_empty_list(self):
         _, parent = fixture()
         raw, bits = array([(0, [(7, 8, b"\0")])])
-        with self.assertRaisesRegex(tool.InputError, "unexpected KillData handle 7"):
+        with self.assert_parquet_error(tool.InputError, "unexpected KillData handle 7"):
             self.run_rows([dict(parent, raw_bits=raw, bit_count=bits)])
         inner, inner_width = array([])
         outer, outer_width = array([(0, [(6, inner_width, inner)])])

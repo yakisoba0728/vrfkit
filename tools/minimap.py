@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
 import numpy as np
 import pyarrow.parquet as pq
+
+from atomic_io import console, load_manifest, strict_json_loads
 
 #: Parked rows: x -50,879..-49,091 and z -49,920..-49,785 (21,301 rows, 4 exports).
 PARK_X, PARK_Z, PARK_RADIUS = -50000.0, -49900.0, 2000.0
@@ -32,11 +35,27 @@ MIN_INSIDE = 0.99
 
 def load_constants(maps_json: Path, map_url: str) -> dict:
     """The map's four constants; KeyError for a map the file lacks or leaves at 0."""
-    document = json.loads(maps_json.read_text(encoding="utf-8"))
-    for entry in document["data"] if isinstance(document, dict) else document:
-        if entry.get("mapUrl") == map_url and entry.get("xMultiplier") and entry.get("yMultiplier"):
-            return {key: float(entry[key])
-                    for key in ("xMultiplier", "yMultiplier", "xScalarToAdd", "yScalarToAdd")}
+    document = strict_json_loads(maps_json.read_text(encoding="utf-8"))
+    entries = document.get("data") if isinstance(document, dict) else document
+    if not isinstance(entries, list):
+        raise ValueError(f"{maps_json} must contain a list of maps")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{maps_json} contains a non-object map")
+        if entry.get("mapUrl") != map_url or not entry.get("xMultiplier") or not entry.get("yMultiplier"):
+            continue
+        constants = {}
+        for key in ("xMultiplier", "yMultiplier", "xScalarToAdd", "yScalarToAdd"):
+            raw = entry.get(key)
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"invalid {key} for {map_url}") from exc
+            if isinstance(raw, bool) or not math.isfinite(value):
+                raise ValueError(f"invalid {key} for {map_url}")
+            constants[key] = value
+        if constants["xMultiplier"] and constants["yMultiplier"]:
+            return constants
     raise KeyError(f"no minimap constants for {map_url} in {maps_json}")
 
 
@@ -83,15 +102,19 @@ def main(argv=None) -> int:
     ap.add_argument("--maps", type=Path, required=True, help="valorant-api.com /v1/maps JSON")
     args = ap.parse_args(argv)
     try:
-        manifest = json.loads((args.export / "manifest.json").read_text(encoding="utf-8"))
-        map_url = manifest["level_names_and_times"][0]["name"]
+        levels = load_manifest(args.export).get("level_names_and_times")
+        if (not isinstance(levels, list) or not levels or not isinstance(levels[0], dict)
+                or not isinstance(levels[0].get("name"), str) or not levels[0]["name"]):
+            raise ValueError("manifest.json must name a map in level_names_and_times[0]")
+        map_url = levels[0]["name"]
         constants = load_constants(args.maps, map_url)
-        total, live, inside, bounds = scan(args.export / "movement.parquet", constants)
-    except (OSError, ValueError, KeyError, IndexError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        with np.errstate(over="raise"):
+            total, live, inside, bounds = scan(args.export / "movement.parquet", constants)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, FloatingPointError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     share = inside / live if live else 0.0
-    print(f"{map_url}: {json.dumps(constants, sort_keys=True)}")
+    console(f"{map_url}: {json.dumps(constants, sort_keys=True)}")
     print(f"  movement rows: {total}, parked: {total - live}, live: {live}")
     print(f"  live rows inside [0,1]^2: {inside} ({share:.4%})")
     if live:

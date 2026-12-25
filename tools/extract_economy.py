@@ -41,17 +41,18 @@ purchase belongs to the round whose event precedes it.
 from __future__ import annotations
 
 import bisect
-import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, path_exists, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
-from player_identity import PLAYER_STATE_GROUPS, load_player_bodies
-from wire_bits import InputError, iter_selected, read_parquet, read_selected, text, parse_array
+from export_scan import declaration_groups, is_u32, read_round_starts
+from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects
+from wire_bits import (PROPERTY_SUFFIX, InputError, checkpoint_groups, iter_selected, parse_array,
+                       selected_guid_names, text)
 
 SCHEMA_VERSION = 1
 OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
@@ -102,44 +103,40 @@ def declared_members(export: Path, manifest: dict, group_suffix: str, names=None
     named two ways fails the run. `names` limits the result to those names; a
     suffix of `_<number>_<32 hex>` (the game's property GUID suffix) is
     removed first."""
-    import re
-
-    suffix = re.compile(r"_\d+_[0-9A-F]{32}$")
     found: dict = {}
 
     def add(handle, name):
-        name = suffix.sub("", name)
+        if not isinstance(name, str):
+            raise ValueError(f"{group_suffix} declaration has no name")
+        name = PROPERTY_SUFFIX.sub("", name)
         if names is not None and name not in names:
             return
+        if not is_u32(handle):
+            raise ValueError(f"{group_suffix} declaration has an invalid handle")
         if found.setdefault(handle, name) != name:
             raise ValueError(f"{group_suffix} handle {handle} is declared as {found[handle]} "
                              f"and {name}")
 
-    for group in manifest.get("net_field_export_groups", ()):
-        if group["path"].endswith(group_suffix):
-            for field in group["fields"]:
-                add(field["handle"], field["name"])
+    if "net_field_export_groups" in manifest:
+        for path, fields in declaration_groups(manifest):
+            if path.endswith(group_suffix):
+                for field in fields:
+                    add(field.get("handle"), field.get("name"))
     groups_path, fields_path = (export / "checkpoint_export_groups.parquet",
                                 export / "checkpoint_export_fields.parquet")
-    if groups_path.exists() != fields_path.exists():
+    has_groups = path_exists(groups_path)
+    if has_groups != path_exists(fields_path):
         raise ValueError(f"{group_suffix} checkpoint declaration tables are incomplete: "
                          "checkpoint_export_groups.parquet and "
                          "checkpoint_export_fields.parquet must exist together")
-    if groups_path.exists() and fields_path.exists():
-        groups = read_parquet(groups_path, columns=["checkpoint_index", "ordinal", "group_path"])
-        wanted = {(c, o) for c, o, p in zip(groups.column("checkpoint_index").to_pylist(),
-                                            groups.column("ordinal").to_pylist(),
-                                            groups.column("group_path").to_pylist())
-                  if p.endswith(group_suffix)}
-        if wanted:
-            table = read_parquet(fields_path, columns=["checkpoint_index", "group_ordinal",
-                                                       "handle", "rendered_name"])
-            for c, o, handle, name in zip(table.column("checkpoint_index").to_pylist(),
-                                          table.column("group_ordinal").to_pylist(),
-                                          table.column("handle").to_pylist(),
-                                          table.column("rendered_name").to_pylist()):
-                if (c, o) in wanted:
-                    add(handle, name)
+    if has_groups:
+        groups, conflicts = checkpoint_groups(export, lambda path: path.endswith(group_suffix),
+                                               checksum=False, optional_key="path_name_index")
+        if conflicts:
+            raise InputError(f"{group_suffix} checkpoint declarations conflict")
+        for group in groups:
+            for handle, name in group.fields:
+                add(handle, name)
     return found
 
 
@@ -162,30 +159,6 @@ def _mask(batch):
     return pc.or_(exact, pc.starts_with(names, ROUND_INFOS + "["))
 
 
-def _rounds(export: Path, counts=None):
-    """([start times], [round numbers]) from the roundStarted events, by time.
-
-    A roundStarted row without a word0 keeps its time boundary with a None
-    round number and is counted; dropping it would shift every later round.
-    A row without an integer time cannot be ordered and fails the run."""
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    rows = []
-    for g, t, n in zip(pc.cast(table.column("group"), pa.string()).to_pylist(),
-                       table.column("time1").to_pylist(),
-                       table.column("word0").to_pylist()):
-        if g != "roundStarted":
-            continue
-        if type(t) is not int:
-            raise ValueError(f"roundStarted event has no usable time: {t!r}")
-        if n is not None and type(n) is not int:
-            raise ValueError(f"roundStarted event has no usable round number: {n!r}")
-        if n is None and counts is not None:
-            counts["roundStarted events without a round number"] += 1
-        rows.append((t, n))
-    rows.sort(key=lambda row: (row[0], row[1] is not None, row[1] if row[1] is not None else 0))
-    return [t for t, _ in rows], [n for _, n in rows]
-
-
 def _position(time_ms, packet_id):
     """Ordering key with a missing coordinate before any present one."""
     return (time_ms is not None, time_ms if time_ms is not None else 0,
@@ -206,13 +179,13 @@ def _owners(rows: dict, groups: tuple) -> dict:
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
                                names=set(ROUND_INFO_MEMBERS))
-    subjects = {p["actor_net_guid"]: p["subject"] for p in manifest.get("players", ())
-                if p.get("actor_net_guid") is not None}
-    starts, round_numbers = _rounds(export, counts)
+    subjects = manifest_subjects(manifest)
+    starts, round_numbers = read_round_starts(export)
+    counts["roundStarted events without a round number"] = round_numbers.count(None)
 
     owner, windows = {}, defaultdict(lambda: {"child": {}, "raw": []})
     order, money, purchase, first_owner = [], defaultdict(list), {}, {}
@@ -409,17 +382,12 @@ def _purchases(export, manifest, subjects, purchase, first_owner, starts, round_
                counts) -> list:
     counts["purchase actors"] = len(purchase)
     bodies = load_player_bodies(export, manifest).subjects
-    wanted = pa.array(sorted(purchase), pa.uint32())
     classes = {}
-    actors = read_selected(export / "actors.parquet", ["actor_net_guid", "class_path"],
-                           lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted))
-    for guid, path in zip(actors["actor_net_guid"], actors["class_path"]):
+    for guid, path in selected_guid_names(export, purchase, actors=True):
         classes.setdefault(guid, path)
     items = {item: None for item in {p.get("Purchaseable") for p in purchase.values()} if item}
     if items:
-        named = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                              lambda b: pc.is_in(b.column("net_guid"), value_set=pa.array(sorted(items), pa.uint32())))
-        items.update(zip(named["net_guid"], named["path"]))
+        items.update(selected_guid_names(export, items))
     rows = []
     for actor, record in sorted(purchase.items(),
                                 key=lambda kv: _position(kv[1].get("time_ms"), kv[0])):

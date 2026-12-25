@@ -1,8 +1,10 @@
 """Synthetic cross-stream controls for Paprika's force and item records."""
 import struct
 
-from support import TempDirTestCase
-from wire_fixtures import field_row, packed
+from support import TempDirTestCase, run_cli
+from wire_bits import WireError
+from wire_fixtures import field_row, malformed_windows, packed
+import levitation_force as force
 import test_gameplay_effects as gas
 import test_levitation as base
 
@@ -56,6 +58,67 @@ def forces():
 
 class ForceTests(TempDirTestCase):
     read = base.ReaderTests.read
+
+    def test_death_link_rejects_a_fractional_clock(self):
+        root = self.tmp()
+        src = base.export(root, *forces(), declarations=DECLARED, bindings=REGISTRY, deaths=((1799.5, 20),))
+        out = root / "out"
+        code, text, error = run_cli(base.tool.main, "--export-dir", src, "--out-dir", out)
+        self.assertEqual((code, text), (1, ""))
+        self.assertIn("time1", error)
+        self.assertFalse(out.exists())
+
+    def test_force_overlay_and_zero_sign_must_match_raw(self):
+        location = struct.pack("<ddd", -0., -200., 480.)
+        zero = struct.pack("<f", -0.)
+        for name, change, reason in (
+            ("ModuleType", dict(value_bool=False), "force_overlay"),
+            ("SourceLocation", dict(raw_bits=location, value_str="(0,-200,480)"), "force_vector_text"),
+            ("Duration", dict(raw_bits=zero, value_f64=0.), "force_disagreement"),
+            ("NetTimestamp", dict(raw_bits=zero, value_f64=0.), "force_disagreement"),
+            ("valid", {}, None),
+        ):
+            with self.subTest(name=name):
+                actors, rows = forces()
+                next(a for a in actors if a["actor_net_guid"] == 300)["spawn_x"] = 0.
+                fields = {r["field_name"]: r for r in rows if r["field_name"].startswith(APPLY)}
+                fields[APPLY + ".SourceLocation"].update(raw_bits=location, value_str="(-0,-200,480)")
+                fields[APPLY + ".NetTimestamp"].update(raw_bits=zero, value_f64=-0.)
+                if change:
+                    fields[APPLY + "." + name].update(change)
+                code, rec, out = self.read(actors, rows, declarations=DECLARED, bindings=REGISTRY)
+                if reason:
+                    status = {r["status"] for r in out["windows"] if r["field_name"] in fields}
+                    self.assertEqual((code, rec["counts"]["force_applies"], status), (1, 0, {reason}))
+                else:
+                    self.assertEqual(code, 0, rec)
+                    force = out["zones"][0]["players"][0]["force"]
+                    self.assertEqual(struct.pack("<3d", *force["source_location"]), location)
+                    self.assertEqual(struct.pack("<f", force["net_timestamp"]), zero)
+
+    def test_parameter_requires_the_declared_binary_window(self):
+        for name, row, reason, expected in (
+                ("SourceLocation", parameter(3, struct.pack("<ddd", 1., 2., 3.)), "force_vector_width", (1., 2., 3.)),
+                ("Duration", parameter(5, struct.pack("<f", 4.)), "force_scalar_width", 4.),
+                ("ModuleType", parameter(1, (bytes(1), 3)), "force_type", 0)):
+            self.assertEqual(force._parameter(row, name), expected)
+            for bad in malformed_windows(row):
+                with self.subTest(name=name, row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    force._parameter(bad, name)
+
+    def test_parameter_overlay_requires_exact_parquet_type(self):
+        rows = [r for r in forces()[1] if r["field_name"].startswith(APPLY)]
+        for i, typed in (
+            (0, {"value_i64": 41.0}), (1, {"value_i64": False}), (1, {"value_i64": 0.0}),
+            (2, {"value_i64": 300.0}), (3, {"value_f64": 123.0}), (4, {"value_i64": 113.0}),
+            (5, {"value_f64": 4}), (5, {"value_f64": 4., "value_i64": 999}),
+            (6, {"value_bool": True}), (7, {"raw_bits": struct.pack("<f", 1.), "value_f64": True}),
+            (8, {"value_i64": 2.0}),
+        ):
+            with self.subTest(i=i, typed=typed), self.assertRaisesRegex(WireError, "^force_overlay$"):
+                force._parameter(rows[i] | typed, PARAMS[i][0])
+        with self.assertRaisesRegex(WireError, "^reference_disagreement$"):
+            force._parameter(rows[6] | {"value_i64": 21}, "Character")
 
     def test_concurrent_lists_do_not_duplicate_one_physical_call(self):
         actors, rows = forces()

@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import closing
 
 import combat_stream as stream
 import damage_calls as damage
 from extract_section_observations import FIELDS
 from resource_respawns import DIRECT
 import temporary_signatures as temp_sig
-from wire_bits import InputError, iter_selected, parse_array
+from wire_bits import InputError, PendingTuples, iter_selected, parse_array
 
 TEMP_ROUTES = {temp_sig.POINT: damage.POINT, temp_sig.DIRECT: damage.DIRECT}
 SUFFIX = {key for key, _ in damage.TAIL} | {"AssistsList"}
+PENDING_LIMIT = 16 << 20
 
 
 def _checksums(point):
@@ -97,12 +99,23 @@ def _match(temp, hit, rows):
     return None
 
 
-def read(export, roster, index, temporary):
+def pending_rows():
+    return PendingTuples(stream.damage_mask, FIELDS, limit_bytes=PENDING_LIMIT)
+
+
+def read(export, roster, index, temporary, *, pending=None):
+    path = export / "fields.parquet"
+    source = (iter_selected(path, FIELDS, stream.damage_mask) if pending is None
+              else pending.dict_rows(path))
+    with closing(source):
+        yield from _records(source, roster, index, temporary)
+
+
+def _records(source, roster, index, temporary):
     by_time = defaultdict(list)
     for call in sorted(temporary, key=lambda r: r["first_row_ordinal"]):
         by_time[call["time_ms"]].append(call)
     decoder = damage.Decoder(roster.build, roster.declared, roster.registry, roster.actors)
-    source = iter_selected(export / "fields.parquet", FIELDS, stream.damage_mask)
     for rows in damage.grouped(source):
         start, first = rows[0]
         actor = first["actor_net_guid"]

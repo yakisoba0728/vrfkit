@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import struct
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
 from extract_kill_ledger import validate_event_payload
 from wire_bits import WireError
@@ -121,7 +121,10 @@ def _events(events):
 
 def _window(by_player, guid, low, high):
     times = by_player.get(guid)
-    return bool(times) and any(low <= t <= high for t in times)
+    if not times:
+        return False
+    pos = bisect_left(times, low)
+    return pos < len(times) and times[pos] <= high
 
 
 def _index(entries):
@@ -143,6 +146,10 @@ def summarize(events, players, first_full_ms, clears, flags):
     first_switch = min(switches) if switches else None
     owner = _index(parsed_flags["owner"])
     base = _index(parsed_flags["base"])
+    if parsed_clears:
+        for by_player in (owner, base):
+            for times in by_player.values():
+                times.sort()
     position = {guid: index for index, guid in enumerate(players)}
     rotated = len(players) >= 2
 

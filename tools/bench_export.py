@@ -16,7 +16,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import math
 import shutil
 import statistics
 import sys
@@ -25,7 +24,7 @@ import time
 from pathlib import Path
 
 import summary_counters as sc
-from atomic_io import atomic_write_json
+from atomic_io import atomic_write_json, console, path_exists
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = REPO / "tools" / "baselines" / "bench.json"
@@ -38,14 +37,12 @@ DEFAULT_TOLERANCE = 0.25
 
 def positive_finite(value: float, name: str) -> None:
     """Reject missing/invalid measurements instead of treating them as noise."""
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or value <= 0):
+    if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
         raise ValueError(f"{name} must be positive and finite, got {value!r}")
 
 
 def valid_tolerance(value: float) -> None:
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or not 0 <= value < 1):
+    if type(value) not in (int, float) or not 0 <= value < 1:
         raise ValueError(f"tolerance must be finite and in [0, 1), got {value!r}")
 
 
@@ -71,7 +68,7 @@ def time_export(exe: Path, replay: Path, repeats: int,
         out = Path(tempfile.mkdtemp(prefix="vrfkit-bench-"))
         try:
             start = time.perf_counter()
-            code, text = sc.vrfkit(exe, "export", replay, out, checkpoints)
+            code, text = sc.export_or_exit(exe, replay, out, checkpoints, timeout=1800)
             elapsed = time.perf_counter() - start
             if code != 0:
                 raise SystemExit(f"export failed ({code}):\n{text[-2000:]}")
@@ -105,28 +102,38 @@ def main() -> int:
 
     if sc.no_exe(args.exe):
         return 2
-    if not args.replay.exists():
+    if not path_exists(args.replay):
         return sc.missing_input(f"no replay at {args.replay}", False)
-
     key = TIMINGS[args.checkpoints]
-    stored = sc.load_baseline(args.baseline)
+    try:
+        stored = sc.load_baseline(args.baseline, label="replay")
+    except ValueError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 2
     same_replay = stored.get("replay") == args.replay.name
+    if not args.update and (not same_replay or key not in stored):
+        return sc.missing_input(
+            f"{args.baseline.name} has no {key} timing for {args.replay.name} (it times "
+            f"{stored.get('replay')!r}); record one with --update", False)
     if args.update and args.checkpoints and not (same_replay and "export" in stored):
         # check_baseline_schemas rejects a bench.json without `export`.
-        print(f"record the export slot for {args.replay.name} first (--update without "
-              f"--checkpoints)", file=sys.stderr)
+        console(f"record the export slot for {args.replay.name} first (--update without "
+                f"--checkpoints)", file=sys.stderr)
         return 2
     try:
-        # Reject an unusable baseline before spending time on an export.
-        if not args.update and same_replay and key in stored:
-            positive_finite(stored[key], "baseline")
+        # Check the timing we compare or retain. An update can repair its own slot.
+        slot = TIMINGS[not args.checkpoints] if args.update else key
+        if same_replay and slot in stored:
+            if type(stored[slot]) is not float:
+                raise ValueError(f"baseline {slot} must be a positive and finite float")
+            positive_finite(stored[slot], f"baseline {slot}")
         samples = time_export(args.exe, args.replay, args.repeats, args.checkpoints)
         if len(samples) != args.repeats:
             raise ValueError("benchmark returned the wrong number of samples")
         for sample in samples:
             positive_finite(sample, "measured time")
     except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     seconds = statistics.median(samples)
     print(f"{key}: median {seconds:.3f}s over {args.repeats} runs "
@@ -137,13 +144,8 @@ def main() -> int:
         data = {k: v for k, v in stored.items() if k in TIMINGS} if same_replay else {}
         data.update({key: seconds, "replay": args.replay.name})
         atomic_write_json(args.baseline, dict(sorted(data.items())), indent=2, ensure_ascii=True)
-        print(f"wrote {args.baseline}")
+        console(f"wrote {args.baseline}")
         return 0
-    if not same_replay or key not in stored:
-        return sc.missing_input(
-            f"{args.baseline.name} has no {key} timing for {args.replay.name} (it times "
-            f"{stored.get('replay')!r}); record one with --update", False)
-
     verdict, ratio = compare(seconds, stored[key], args.tolerance)
     print(f"  baseline {stored[key]:.3f}s, ratio {ratio:.2f}x -> {verdict}")
     if verdict == "ok":
@@ -163,4 +165,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(sc.run_baseline_cli(main))

@@ -1,17 +1,20 @@
 """Ensure a uniform audit cannot turn missing work or preserved loss into a pass."""
 from copy import deepcopy
+import hashlib
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 import json
 import subprocess
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
+from io import StringIO
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import TempDirTestCase, denied_listing, denied_stat
 import verify_build_corpus as audit
 
 
@@ -59,6 +62,12 @@ def manifest():
                                 "sink": dict(deepcopy(sink), rpc_suffix_bits_dropped=0),
                                 "checkpoint_chunks": 1, "checkpoint_trailing_bytes": 0})
     return {"quality": quality}
+
+
+def assert_no_private_root(case, text, root):
+    rendered = text if isinstance(text, str) else json.dumps(text)
+    for form in {str(root), json.dumps(str(root))[1:-1]}:
+        case.assertNotIn(form, rendered)
 
 
 class ManifestTests(unittest.TestCase):
@@ -135,6 +144,19 @@ class ManifestTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit.manifest_counts(data)
 
+    def test_counters_above_u64_are_rejected(self):
+        max_u64 = audit.summary_counters.U64_MAX
+        self.assertEqual(audit.require_count({"count": max_u64}, "count"), max_u64)
+        with self.assertRaises(ValueError):
+            audit.require_count({"count": max_u64 + 1}, "count")
+
+    def test_native_movement_counter_above_u64_is_invalid(self):
+        counters = manifest()["quality"]["sink"]
+        self.assertEqual(audit.summary_counters.movement_contract_errors(counters), [])
+        counters["movement_component_payload_bytes"] = audit.summary_counters.U64_MAX + 1
+        self.assertIn("movement_component_payload_bytes",
+                      " ".join(audit.summary_counters.movement_contract_errors(counters)))
+
     def test_every_counter_the_manifest_carries_is_recorded_and_required(self):
         """Each is recorded under its pass's prefix, and deleting any one raises
         rather than reading as 0."""
@@ -157,6 +179,9 @@ class ManifestTests(unittest.TestCase):
                 target = data["quality"]
                 for part in path:
                     target = target[part]
+                target[key] = 2**64
+                with self.assertRaises(ValueError):
+                    audit.manifest_counts(data)
                 del target[key]
                 with self.assertRaises(KeyError):
                     audit.manifest_counts(data)
@@ -226,6 +251,15 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.manifest_counts(data)
 
+    def test_malformed_manifest_shapes_raise_value_error(self):
+        bad_net, bad_sink = manifest(), manifest()
+        bad_net["quality"]["net"] = []
+        bad_sink["quality"]["checkpoints"]["sink"] = None
+        for bad in (None, [], {"quality": []}, bad_net, bad_sink,
+                    {"quality": {"checkpoints_enabled": True, "checkpoints": []}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                audit.manifest_counts(bad)
+
 
 class ValidationTests(unittest.TestCase):
     TEXT = "Branch: ++Ares-Core+release-11.06\nORACLE PASS RATE: 100.000000% (10 / 10 blocks passed)"
@@ -241,6 +275,24 @@ class ValidationTests(unittest.TestCase):
                            (self.TEXT.replace("10 / 10", "0 / 0"), 0)):
             with self.subTest(text=text, code=code), self.assertRaises(ValueError):
                 audit.validation_counts(text, code)
+
+    def test_malformed_branch_or_pass_line_cannot_certify_a_build(self):
+        for old, new in (("11.06", "11.06suffix"), ("Branch: ", "Branch:\n"),
+                         ("100.000000", "1.2.3"), ("100.000000", "101"), ("100.000000", "99"),
+                         ("RATE: ", "RATE:\n"), ("passed)", "passed) trailing")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                audit.validation_counts(self.TEXT.replace(old, new), 0)
+        branch, _ = audit.validation_counts(self.TEXT.replace("\n", "\r\n"), 0)
+        self.assertEqual(branch, "++Ares-Core+release-11.06")
+
+    def test_repeated_or_ambiguous_branch_and_rate_claims_cannot_certify_a_build(self):
+        cases = (self.TEXT + "\nBranch: ++Ares-Core+release-11.06",
+                 self.TEXT + "\nBranch: ++Ares-Core+release-99.99",
+                 self.TEXT + "\nORACLE PASS RATE: 100.000000% (10 / 10 blocks passed)",
+                 self.TEXT.replace("Branch: ", "Branch: \nBranch: "))
+        for text in cases:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                audit.validation_counts(text, 0)
 
     def test_summary_retains_failures_and_absent_checkpoint_evidence(self):
         rows = [dict(branch="a", sha256="x", failures=[], counts={"typed_values_compared": 4}),
@@ -265,6 +317,7 @@ class AuditExecutionTests(TempDirTestCase):
                          "typed_mismatch_count": 0, "missing": []}
         self.codes = [0, 0]
         self.write_manifest = True
+        self.manifest_text = None
         self.guid_counts = guid_counts(indexed_joined=5, indexed_path_equal=5)
 
     def process(self, args, **kwargs):
@@ -274,7 +327,8 @@ class AuditExecutionTests(TempDirTestCase):
             output = Path(args[args.index("--out") + 1])
             output.mkdir()
             if self.write_manifest:
-                (output / "manifest.json").write_text(json.dumps(self.data), encoding="utf-8")
+                text = self.manifest_text if self.manifest_text is not None else json.dumps(self.data)
+                (output / "manifest.json").write_text(text, encoding="utf-8")
         return subprocess.CompletedProcess(args, self.codes[command == "export"],
                                            stdout=ValidationTests.TEXT if command == "validate" else "export", stderr="")
 
@@ -328,6 +382,24 @@ class AuditExecutionTests(TempDirTestCase):
         self.write_manifest = False
         self.assertTrue(self.run_audit()[0]["failures"])
 
+    def test_duplicate_or_nonfinite_manifest_json_cannot_pass(self):
+        valid = json.dumps(self.data)
+        cases = {
+            "duplicate": (valid.replace('"checkpoints_enabled": true',
+                                        '"checkpoints_enabled": false, "checkpoints_enabled": true'),
+                          "duplicate JSON key"),
+            "nonfinite": (valid[:-1] + ', "extra": NaN}', "nonfinite JSON value"),
+        }
+        for name, (text, message) in cases.items():
+            with self.subTest(name):
+                self.work = self.root / f"work-{name}"
+                self.work.mkdir()
+                self.manifest_text = text
+                result, _ = self.run_audit()
+                self.assertTrue(result["failures"])
+                self.assertIn(message, (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
+                assert_no_private_root(self, result, self.root)
+
     def test_array_errors_survive_successful_processes(self):
         self.data["quality"]["sink"]["array_errors"] = 2
         self.data["quality"]["checkpoints"]["sink"]["array_leaf_decode_errors"] = 1
@@ -367,7 +439,7 @@ class AuditExecutionTests(TempDirTestCase):
         error = subprocess.TimeoutExpired([str(self.replay)], 1)
         result, _ = self.run_audit(error=error)
         self.assertTrue(result["failures"])
-        self.assertNotIn(str(self.root), json.dumps(result))
+        assert_no_private_root(self, result, self.root)
         self.assertIn(repr(str(self.replay)), (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
     def test_an_unexpected_exception_is_this_replays_failure_not_the_audits(self):
@@ -376,9 +448,48 @@ class AuditExecutionTests(TempDirTestCase):
         before --output is written."""
         result, _ = self.run_audit(error=RuntimeError("secret " + str(self.replay)))
         self.assertEqual(result["failures"], ["RuntimeError: see private error.txt"])
-        self.assertNotIn(str(self.root), json.dumps(result))
+        assert_no_private_root(self, result, self.root)
         self.assertIn(str(self.replay),
                       (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
+
+    def test_replay_lost_after_hashing_still_gets_a_private_failure_record(self):
+        digest = "ab" * 32
+        missing = self.root / "gone.vrf"
+        result = audit.audit_one((digest, missing), Path("vrfkit.exe"), self.work, [])
+        self.assertEqual(result["failures"], ["FileNotFoundError: see private error.txt"])
+        self.assertIsNone(result["bytes"])
+        assert_no_private_root(self, result, self.root)
+        self.assertIn(repr(str(missing)),
+                      (self.work / digest / "error.txt").read_text(encoding="utf-8"))
+        self.assertEqual(result, json.loads(
+            (self.work / digest / "result.json").read_text(encoding="utf-8")))
+
+    def test_work_directory_creation_failure_is_recorded_not_raised(self):
+        work = self.root / "not-a-directory"
+        work.write_bytes(b"file")
+        digest = "cd" * 32
+        result = audit.audit_one((digest, self.replay), Path("vrfkit.exe"), work, [])
+        self.assertTrue(result["failures"])
+        assert_no_private_root(self, result, self.root)
+
+    def test_preexisting_digest_directory_is_never_written(self):
+        directory = self.work / self.digest
+        directory.mkdir()
+        error = directory / "error.txt"
+        error.write_bytes(b"older run")
+        result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [])
+        self.assertTrue(result["failures"])
+        self.assertEqual(error.read_bytes(), b"older run")
+        self.assertEqual(list(directory.iterdir()), [error])
+
+    def test_result_write_failure_is_recorded_not_raised(self):
+        error = OSError("disk full " + str(self.root))
+        with (patch.object(audit.summary_counters, "vrfkit", return_value=(1, "")),
+              patch.object(audit, "atomic_write_text", side_effect=error)):
+            result = audit.audit_one((self.digest, self.replay), Path("vrfkit.exe"), self.work, [])
+        self.assertIn("OSError: see private error.txt", result["failures"])
+        assert_no_private_root(self, result, self.root)
+        self.assertIn(str(error), (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
     def test_an_interrupt_still_stops_the_audit(self):
         with self.assertRaises(KeyboardInterrupt):
@@ -439,6 +550,7 @@ class CheckoutCommitTests(unittest.TestCase):
 
     def test_a_checkout_without_git_records_none_instead_of_crashing(self):
         for error in (FileNotFoundError("git"),
+                      UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid output"),
                       subprocess.CalledProcessError(128, ["git"]),
                       subprocess.TimeoutExpired(["git"], 60)):
             with self.subTest(error=type(error).__name__), \
@@ -462,8 +574,10 @@ class AuditCommandTests(TempDirTestCase):
         self.args = ["--exe", str(self.exe), "--corpus", str(self.corpus),
                      "--work-dir", str(self.root / "work"), "--output", str(self.output)]
 
-    def run_command(self, *, checkpoint=True, failure=False, mutate_exe=False):
+    def run_command(self, *, checkpoint=True, failure=False, mutate_exe=False, remove_exe=False):
         def inspect(entry, *args):
+            if remove_exe:
+                self.exe.unlink()
             if mutate_exe:
                 self.exe.write_bytes(b"changed executable")
             return {"sha256": entry[0], "branch": "++Ares-Core+release-11.06",
@@ -493,6 +607,67 @@ class AuditCommandTests(TempDirTestCase):
         self.assertEqual(code, 0)
         self.assertIsNone(report["provenance"]["checkout_commit"])
 
+    def test_provenance_hashes_the_evidence_bytes_that_were_actually_checked(self):
+        source = self.root / "evidence.json"
+        raw = audit.DEFAULT_EVIDENCE.read_bytes()
+        source.write_bytes(raw)
+        self.args += ["--evidence", str(source)]
+        check = audit.evidence.check_specifications
+
+        def replace(specs):
+            check(specs)
+            source.write_bytes(b"changed")
+
+        with patch.object(audit.evidence, "check_specifications", side_effect=replace):
+            code, report = self.run_command()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["provenance"]["evidence_sha256"], hashlib.sha256(raw).hexdigest())
+
+    def test_denied_crate_subfolder_cannot_omit_the_source_digest(self):
+        repo = self.tmp()
+        (repo / "Cargo.toml").write_bytes(b"[workspace]\n")
+        (repo / "Cargo.lock").write_bytes(b"version = 3\n")
+        blocked = repo / "crates" / "blocked"
+        (blocked / "src").mkdir(parents=True)
+        (blocked / "src" / "lib.rs").write_bytes(b"// crate\n")
+        (blocked / "Cargo.toml").write_bytes(b"[package]\n")
+        with (patch.object(audit, "REPO", repo),
+              patch.object(audit, "checkout_commit", return_value=None),
+              denied_listing(blocked),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            self.run_command()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.root / "work").exists())
+
+    def test_work_directory_is_created_private(self):
+        mkdir = Path.mkdir
+        with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir) as create:
+            self.run_command()
+        create.assert_any_call((self.root / "work").resolve(), parents=True, mode=0o700)
+        if os.name != "nt":
+            # The mode bits check POSIX permissions. Windows uses ACLs.
+            self.assertEqual((self.root / "work").stat().st_mode & 0o077, 0)
+
+    def test_private_work_write_error_never_echoes_an_input_path(self):
+        with (patch.object(audit, "atomic_write_text", side_effect=OSError(str(self.root))),
+              redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as raised):
+            audit.main(self.args)
+        self.assertEqual(raised.exception.code, 2)
+        assert_no_private_root(self, errors.getvalue(), self.root)
+        self.assertFalse(self.output.exists())
+
+    def test_failure_order_is_independent_of_worker_completion(self):
+        (self.corpus / "b.vrf").write_bytes(b"other")
+        with patch.object(audit, "as_completed", side_effect=reversed):
+            code, report = self.run_command(failure=True)
+        self.assertEqual(code, 1)
+        failed = [row["sha256"] for row in report["failures"]]
+        self.assertEqual(len(failed), 2)
+        self.assertEqual(failed, sorted(failed))
+
     def test_missing_checkpoint_work_fails_the_entire_command(self):
         code, report = self.run_command(checkpoint=False)
         self.assertEqual(code, 1)
@@ -507,6 +682,14 @@ class AuditCommandTests(TempDirTestCase):
         code, report = self.run_command(mutate_exe=True)
         self.assertEqual(code, 1)
         self.assertTrue(report["executable_changed"])
+
+    def test_executable_lost_during_final_provenance_hash_is_controlled(self):
+        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            self.run_command(remove_exe=True)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.exe.exists())
+        assert_no_private_root(self, errors.getvalue(), self.root)
+        self.assertFalse(self.output.exists())
 
     def test_existing_output_is_never_overwritten(self):
         self.output.write_text("keep me", encoding="utf-8")
@@ -568,6 +751,32 @@ class AuditCommandTests(TempDirTestCase):
         with patch.object(audit, "atomic_write_text", side_effect=write), self.assertRaises(SystemExit):
             self.run_command()
         self.assertEqual(self.output.read_bytes(), b"keep")
+
+    def test_denied_stat_on_existing_report_is_refused_without_overwrite(self):
+        self.output.write_bytes(b"keep me")
+        with (denied_stat(self.output),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            self.run_command()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertEqual(self.output.read_bytes(), b"keep me")
+        self.assertFalse((self.root / "work").exists())
+
+    def test_denied_stat_on_existing_work_is_refused_without_replacement(self):
+        work = self.root / "work"
+        work.mkdir()
+        keep = work / "inputs.json"
+        keep.write_bytes(b"keep work")
+        with (denied_stat(work),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            self.run_command()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        self.assertEqual(keep.read_bytes(), b"keep work")
+        self.assertEqual(list(work.iterdir()), [keep])
+        self.assertFalse(self.output.exists())
 
     def progress_run(self, count, *, fail_at=None, jobs=1):
         for number in range(count - 1):  # setUp already wrote a.vrf
@@ -635,3 +844,44 @@ class AuditCommandTests(TempDirTestCase):
             audit.main(self.args)
         self.assertEqual(raised.exception.code, 2)
         self.assertFalse(self.output.exists())
+
+    def test_unreadable_replay_before_hashing_is_refused_without_a_fabricated_identity(self):
+        with (patch.object(audit, "sha256_file", side_effect=OSError("denied " + str(self.root))),
+              redirect_stderr(StringIO()) as errors,
+              self.assertRaises(SystemExit) as raised):
+            audit.main(self.args)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", errors.getvalue())
+        assert_no_private_root(self, errors.getvalue(), self.root)
+        self.assertFalse((self.root / "work").exists())
+        self.assertFalse(self.output.exists())
+
+    def test_bad_evidence_is_refused_before_hashing_or_launching_work(self):
+        evidence = self.root / "evidence.json"
+        cases = {
+            "malformed": "{not json",
+            "duplicate key": '[{"group":"g","field":"f","type":"Int32","type":"Int32"}]',
+            "nonfinite": '[{"group":"g","field":"f","type":"Int32","checksum":NaN}]',
+            "empty": "[]",
+            "wrong type": "{}",
+            "bad entry": '[{"group":"g","field":"f"}]',
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                evidence.write_text(text, encoding="utf-8")
+                work, output = self.root / f"work-{name}", self.root / f"report-{name}.json"
+                args = ["--exe", str(self.exe), "--corpus", str(self.corpus),
+                        "--work-dir", str(work), "--output", str(output),
+                        "--evidence", str(evidence)]
+                with (patch.object(audit, "audit_one") as audit_one,
+                      patch.object(audit, "sha256_file") as hash_file,
+                      redirect_stderr(StringIO()) as errors,
+                      self.assertRaises(SystemExit) as raised):
+                    audit.main(args)
+                self.assertEqual(raised.exception.code, 2)
+                audit_one.assert_not_called()
+                hash_file.assert_not_called()
+                self.assertFalse(work.exists())
+                self.assertFalse(output.exists())
+                self.assertNotIn("Traceback", errors.getvalue())
+                assert_no_private_root(self, errors.getvalue(), self.root)

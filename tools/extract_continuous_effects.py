@@ -6,22 +6,19 @@ Checkpoint snapshots do not contribute to these main-stream lifetimes.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-import json
+from contextlib import closing
 from pathlib import Path
-import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 import continuous_effects as wire
 from continuous_tracks import Commands
-from effect_links import write_line
 from reload_evidence import AMMO, AMOUNT, CURRENT, EQUIP, MACHINE, Equipment
 from replication_schema import main_declarations
-from wire_bits import WireError, iter_selected, load_net_guids, read_parquet, text
+from wire_bits import WireError, column_records, iter_selected, load_net_guids, raw_hex, read_parquet, text
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "net_guids.parquet", "events.parquet")
 COLUMNS = [*wire.COORDINATES, "field_name", "compatible_checksum", "bit_count", "raw_bits",
@@ -60,10 +57,11 @@ def _fields(export, evidence, output, counts, reasons):
 
 
 def _window(first, ordinal, row):
-    raw = row["raw_bits"]
-    return {"physical_row_ordinal": ordinal, "field_name": row["field_name"], "bit_count": row["bit_count"],
-            "compatible_checksum": row["compatible_checksum"], "raw_bits_hex": raw.hex() if raw is not None else None,
-            **{k: row[k] for k in wire.COORDINATES if row[k] != first[k]}}
+    window = {"physical_row_ordinal": ordinal, "field_name": row["field_name"], "bit_count": row["bit_count"],
+              "compatible_checksum": row["compatible_checksum"], "raw_bits_hex": raw_hex(row["raw_bits"])}
+    if first is not None:
+        window.update({k: row[k] for k in wire.COORDINATES if row[k] != first[k]})
+    return window
 
 
 def _commands(source, decoder, commands, counts, reasons):
@@ -83,20 +81,22 @@ def _commands(source, decoder, commands, counts, reasons):
             counts["client_plays"] += event["function"] == wire.CLIENT
             counts["explicit_stop_type"] += event["stop_effect_type"] is not None
             commands.add(event, rows)
+        # A decoded call has already passed the same-coordinate check on every row.
+        compare = first if event is None else None
         yield {"identity": {k: first[k] for k in wire.COORDINATES}, "status": status, "event": event,
-               "parameters": [_window(first, ordinal, row) for ordinal, row in rows]}
+               "parameters": [_window(compare, ordinal, row) for ordinal, row in rows]}
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     decoder = wire.Decoder(manifest["replay_build"], main_declarations(manifest),
                            load_net_guids(export, "path", "outer_net_guid"),
                            wire.Actors.read(export, include_static=True))
     counts, reasons = Counter(dict.fromkeys(COUNTS, 0)), Counter()
     evidence, commands = Equipment(decoder), Commands()
     with ((stage / "commands.ndjson").open("w", encoding="utf-8", newline="\n") as calls,
-          (stage / "writes.ndjson").open("w", encoding="utf-8", newline="\n") as writes):
-        source = _fields(export, evidence, writes, counts, reasons)
+          (stage / "writes.ndjson").open("w", encoding="utf-8", newline="\n") as writes,
+          closing(_fields(export, evidence, writes, counts, reasons)) as source):
         for record in _commands(source, decoder, commands, counts, reasons):
             write_line(calls, record)
     with (stage / "links.ndjson").open("w", encoding="utf-8", newline="\n") as links:
@@ -107,7 +107,7 @@ def write(export, stage):
             write_line(reloads, reload)
     events = read_parquet(export / "events.parquet", columns=["group", "time1", "word0", "word1"])
     with (stage / "beam.ndjson").open("w", encoding="utf-8", newline="\n") as beam:
-        for update in evidence.beam(events.to_pylist(), counts):
+        for update in evidence.beam(column_records(events), counts):
             write_line(beam, update)
     return {"schema_version": 1, "replay_build": decoder.build, "counts": counts, "rejection_reasons": reasons,
             "output_sha256": {name: sha(stage / name) for name in OUTPUTS},
@@ -122,18 +122,7 @@ def extract(export, out):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", required=True, type=Path)
-    parser.add_argument("--out-dir", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        result = extract(args.export_dir, args.out_dir)
-    except (OSError, KeyError, ValueError, TypeError, pa.ArrowException) as error:
-        print(f"continuous effects: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "rejection_reasons"):
-        print(json.dumps(result[key], sort_keys=True))
-    return int(bool(result["rejection_reasons"]))
+    return run_report_cli(__doc__, extract, "continuous effects", argv, error_detail=True)
 
 
 if __name__ == "__main__":

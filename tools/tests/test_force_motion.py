@@ -25,6 +25,14 @@ def inspect(rows, at=74, *args):
 
 
 class MotionTests(unittest.TestCase):
+    def test_unsigned_clocks_cross_the_sign_bit_but_never_wrap(self):
+        rows = movement(steps=2)
+        for name in ("timestamp", "time_ms"):
+            for start, ok in ((2**31 - 1, True), (2**32 - 2, True), (2**32 - 1, False)):
+                with self.subTest(clock=name, start=start):
+                    pair = [row | {name: (start + i) % 2**32} for i, row in enumerate(rows)]
+                    self.assertEqual(ForceMotion(pa.Table.from_pylist(pair)).edges.tolist(), [ok])
+
     def test_observed_landing_64_ticks_before_removal_and_simultaneous_relaunch(self):
         rows = movement()
         event = inspect(rows)

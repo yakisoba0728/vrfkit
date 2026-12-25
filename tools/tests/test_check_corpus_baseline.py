@@ -3,6 +3,7 @@ unprinted counter must not be pinned (the same rule check_metrics_baseline.py
 applies), and a baseline naming no corpus is missing input.
 """
 import contextlib
+import io
 import json
 import os
 import sys
@@ -12,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, denied_stat, run_cli
+import summary_counters as sc
 import check_corpus_baseline as guard
 
 
@@ -63,6 +65,30 @@ class DiffTests(unittest.TestCase):
         after = measurement({"a.vrf": CLEAN_ENTRY})
         self.assertTrue(any("missing replay: b.vrf" in d for d in guard.diff(before, after)))
 
+    def test_absent_total_is_drift(self):
+        stored = measurement({"a.vrf": CLEAN_ENTRY})
+        del stored["totals"]["skipped"]
+        self.assertTrue(guard.diff(stored, measurement({"a.vrf": CLEAN_ENTRY})))
+
+
+class DiffCliTests(TempDirTestCase):
+    def test_boolean_and_float_baseline_counts_are_drift(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        current = measurement({"a.vrf": CLEAN_ENTRY})
+        for key, field, pinned in (("totals", "skipped", False), ("branches", "1302", 1.0),
+                                   ("per_file", "blocks", 10.0), ("per_file", "malformed", False)):
+            stored = measurement({"a.vrf": dict(CLEAN_ENTRY)})
+            target = stored[key]["a.vrf"] if key == "per_file" else stored[key]
+            target[field] = pinned
+            baseline.write_text(json.dumps(stored), encoding="utf-8")
+            with self.subTest(key=key, field=field), mock.patch.object(guard, "measure", return_value=current):
+                code, output, _ = run_cli(guard.main, "--baseline", baseline, "--exe",
+                                          sys.executable, "--corpus", root,
+                                          prog="check_corpus_baseline.py", merged=True)
+                self.assertEqual(code, 1, output)
+                self.assertIn("DRIFT", output)
+
 
 class CorpusMeasurementTests(TempDirTestCase):
     SUMMARY = """
@@ -92,6 +118,7 @@ ORACLE PASS RATE: 100.000000%
             "from pathlib import Path\nimport sys\n"
             f"summary = {self.SUMMARY!r}\n"
             "if 'bad' in Path(sys.argv[1]).parts:\n"
+            "    print('Branch: broken')\n"
             "    print('deliberate failure', file=sys.stderr)\n"
             "    raise SystemExit(7)\n"
             "print(summary)\n"
@@ -102,7 +129,9 @@ ORACLE PASS RATE: 100.000000%
             set(result["per_file"]), {"good/same.vrf", "bad/same.vrf"}
         )
         self.assertNotIn("error", result["per_file"]["good/same.vrf"])
-        self.assertIn("error", result["per_file"]["bad/same.vrf"])
+        error = result["per_file"]["bad/same.vrf"]["error"]
+        self.assertIn("exit 7", error)
+        self.assertIn("deliberate failure", error)
         self.assertTrue(any("bad/same.vrf" in r for r in guard.unpinnable(result)))
 
     def test_jobs_do_not_change_the_measurement_or_its_order(self):
@@ -190,6 +219,20 @@ class UpdateCorpusNameTests(TempDirTestCase):
         stored = json.loads((root / "baseline.json").read_text(encoding="utf-8"))
         self.assertEqual(stored["corpus"], "build_9999")
 
+    def test_an_empty_corpus_is_refused_before_measure_or_update(self):
+        baseline = self.tmp() / "baseline.json"
+        original = b'{"corpus": "build_9999"}'
+        baseline.write_bytes(original)
+        err = io.StringIO()
+        argv = ["guard", "--baseline", str(baseline), "--exe", sys.executable, "--corpus", "", "--update"]
+        with (mock.patch.object(guard, "measure") as measured, mock.patch.object(sys, "argv", argv),
+              contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised):
+            guard.main()
+        self.assertEqual(raised.exception.code, 2)
+        measured.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), original)
+        self.assertIn("--corpus", err.getvalue())
+
 
 class NoCorpusNamedTests(unittest.TestCase):
     """A baseline that names no corpus is missing input, not the working
@@ -235,3 +278,118 @@ class NoCorpusNamedTests(unittest.TestCase):
                     self.assertIn("no corpus named", output)
                     self.assertEqual(baseline.read_bytes() if baseline.exists() else None,
                                      before, "the baseline must not be written")
+
+
+class BaselineInputTests(TempDirTestCase):
+    def run_main(self, baseline: Path, *extra: str, encoding=None):
+        with mock.patch.object(guard, "measure", return_value=measurement({"a.vrf": CLEAN_ENTRY})) as measured:
+            code, output, _ = run_cli(
+                lambda: sc.run_baseline_cli(guard.main), "--baseline", baseline, "--exe", sys.executable,
+                *extra, prog="check_corpus_baseline.py", merged=True, encoding=encoding)
+        return code, output, measured
+
+    def test_inaccessible_corpus_fails_before_measurement(self):
+        root = self.tmp()
+        corpus = root / "corpus"
+        corpus.mkdir()
+        baseline = root / "baseline.json"
+        with denied_stat(corpus), mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):
+            code, output, measured = self.run_main(baseline, "--corpus", corpus)
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertNotIn("SKIP:", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+        self.assertFalse(baseline.exists())
+
+    def test_malformed_baseline_path_on_a_restricted_console(self):
+        baseline = self.tmp() / "baseline-결과.json"
+        baseline.write_bytes(b"null")
+        code, output, measured = self.run_main(baseline, encoding="cp1252")
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAILED:", output)
+        self.assertIn("\\uacb0\\uacfc", output)
+        self.assertNotIn("Traceback", output)
+        measured.assert_not_called()
+        self.assertEqual(baseline.read_bytes(), b"null")
+
+    def test_absolute_corpus_path_is_refused_on_a_restricted_console(self):
+        baseline = self.tmp() / "baseline.json"
+        code, output, measured = self.run_main(
+            baseline, "--update", "--corpus", baseline.parent / "결과", encoding="cp1252")
+        self.assertEqual(code, 2, output)
+        self.assertIn("--corpus \\uacb0\\uacfc", output)
+        measured.assert_not_called()
+        self.assertFalse(baseline.exists())
+
+    def test_unreadable_or_non_object_baseline_fails_before_measuring(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for name, content in (
+                ("bad utf-8", b'{"corpus": "\xff"}'),
+                ("malformed JSON", b'{"corpus": '),
+                ("array", b"[1]"),
+                ("null", b"null")):
+            with self.subTest(name):
+                baseline.write_bytes(content)
+                code, output, measured = self.run_main(baseline)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_invalid_baseline_field_types_fail_before_measuring(self):
+        root = self.tmp()
+        baseline = root / "baseline.json"
+        for name, stored in (
+                ("corpus not a string", {"corpus": 5}),
+                ("totals not an object", {"corpus": "build", "totals": []}),
+                ("branches not an object", {"corpus": "build", "branches": []}),
+                ("per_file not an object", {"corpus": "build", "per_file": []}),
+                ("per_file entry not an object",
+                 {"corpus": "build", "per_file": {"a.vrf": 5}})):
+            with self.subTest(name):
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output, measured = self.run_main(baseline)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_an_incomplete_baseline_with_a_present_corpus_is_rejected(self):
+        root = self.tmp()
+        corpus = root / "corpus"
+        corpus.mkdir()
+        baseline = root / "baseline.json"
+        for stored in ({"corpus": "corpus"}, {}):
+            with self.subTest(stored=stored):
+                baseline.write_text(json.dumps(stored), encoding="utf-8")
+                code, output, measured = self.run_main(baseline, "--corpus", str(corpus))
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED:", output)
+                self.assertNotIn("Traceback", output)
+                measured.assert_not_called()
+
+    def test_an_absent_baseline_fails_before_measuring_once_input_is_present(self):
+        root = self.tmp()
+        corpus = root / "corpus"
+        corpus.mkdir()
+        (corpus / "a.vrf").touch()
+        baseline = root / "baseline.json"
+        for extra in ((), ("--require-input",)):
+            with self.subTest(extra=extra):
+                got, output, measured = self.run_main(baseline, "--corpus", str(corpus), *extra)
+                self.assertEqual(got, 2, output)
+                self.assertIn("no baseline at", output)
+                self.assertIn("--update", output)
+                measured.assert_not_called()
+                self.assertFalse(baseline.exists())
+
+    def test_an_empty_corpus_without_a_baseline_still_uses_the_skip_policy(self):
+        root = self.tmp()
+        with mock.patch.dict(os.environ, {"VRFKIT_REQUIRE_CORPUS": ""}):
+            for extra, expected in (((), 0), (("--require-input",), 2)):
+                code, output, measured = self.run_main(root / "absent.json", "--corpus", str(root), *extra)
+                self.assertEqual(code, expected, output)
+                self.assertIn("no .vrf under", output)
+                measured.assert_not_called()

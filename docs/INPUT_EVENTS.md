@@ -31,11 +31,18 @@ group. The exported handle on both rows is the function handle 0. In the
 with checksums 2396673102 and 2690731358. The function checksum is 1158893449.
 
 `actions.ndjson` keeps the wire windows and both physical row ordinals, even
-on rejection. Its `player_id` is the first parameter read as a little-endian
-i32. Look up the unique preceding `PlayerId` on a Bomb or Swiftplay
+on rejection. A parameter window with non-null, non-binary `raw_bits`
+stops publication. The action's `player_id` is the first parameter read
+as a little-endian i32. Only `value_i64` may accompany this parameter
+and it must agree with the bytes. `InputEventData` must be untyped.
+Missing optional columns in legacy exports count as empty.
+
+Look up the unique preceding `PlayerId` on a Bomb or Swiftplay
 end-of-round-credits PlayerState, then the last preceding `SpawnedCharacter`
 on that state. Use physical row order even within a packet. Keep cleared,
-missing or ambiguous observations unresolved. All 58,595,804 measured calls
+missing or ambiguous observations unresolved. A conflicting typed value
+on a state or inventory write invalidates the preceding association.
+All 58,595,804 measured calls
 resolve this way. Equating the ID to the state actor NetGUID happens to
 work on 385,401 calls and equating it to the character NetGUID on zero.
 
@@ -58,8 +65,12 @@ nonzero final byte, and only the value 1.
 | 8 | 97,578 | 20 or 28 | packed non-null item NetGUID |
 | 10 | 755,888 | 13 | eight-bit interaction code, pressed bit |
 
-The older `extract_input_events.py` still reproduces its version-one
-statistics. In that report the fifth body bit is a continuation bit for
+The older `extract_input_events.py` reports version-one statistics.
+It reads a 32-bit `PlayerID` as a signed integer. A lone `value_i64`
+is usable if it fits in i32. When raw bytes are present, they must be
+exactly four bytes and agree with any typed integer. A value in any
+other typed column makes the ID unusable. The tool counts unusable IDs.
+In that report the fifth body bit is a continuation bit for
 tags 4 and 8 and part of the code for tag 10. Its 36-bit tag-0 `sequence`
 is the code concatenated with the clock. In all 10,427,302 same-player
 successive tag-0 pairs with a step of one, the clock bits were unchanged.

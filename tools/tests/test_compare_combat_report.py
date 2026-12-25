@@ -7,6 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 import support  # puts tools/ on sys.path
 
 import compare_combat_report as guard
@@ -126,3 +129,100 @@ class DeclaredLayoutTests(support.TempDirTestCase):
         regional = "Rounds[].Reports[].Interactions[].DealtInteractions[].Regions[]."
         self.assertEqual(ours[regional + "Hits"], {3: 1})
         self.assertEqual(ours[regional + "Damage"], {120.0: 1})
+
+    def test_incomplete_columns_do_not_pass_as_an_empty_comparison(self):
+        path = self.tmp() / "fields.parquet"
+        pq.write_table(pa.table({"field_name": ["Other"], "group_path": ["Other"]}), path)
+        with self.assertRaises((KeyError, pa.ArrowInvalid)):
+            guard.load_ours(path)
+
+    def test_dictionary_columns_match_plain_strings(self):
+        from test_to_valplay_bundle import write_export
+
+        group = "/Game/Test.CombatReportComponent_C"
+        prefix = "Rounds[0].Reports[0].Interactions[0]."
+        fields = [
+            {"group_path": group, "field_name": prefix + "DamageDealt", "handle": 18,
+             "value_i64": 35},
+            {"group_path": group, "field_name": prefix + "DidKill", "handle": 22,
+             "value_bool": True},
+            {"group_path": group, "field_name": None, "handle": 18, "value_i64": 99},
+            {"group_path": None, "field_name": prefix + "DamageDealt", "handle": 18,
+             "value_i64": 99},
+            {"group_path": "Other", "field_name": prefix + "DamageDealt", "handle": 18,
+             "value_i64": 99},
+        ]
+        export = write_export(self.tmp() / "export", fields)
+        path = export / "fields.parquet"
+        expected = guard.load_ours(path)
+        support.rewrite_parquet(path, "group_path", "field_name", "value_str", row_group_size=2)
+        self.assertEqual(guard.load_ours(path), expected)
+        self.assertEqual(expected["Rounds[].Reports[].Interactions[].DamageDealt"], {35: 1})
+        self.assertEqual(expected["Rounds[].Reports[].Interactions[].DidKill"], {1: 1})
+
+
+class ReferenceInputTests(support.TempDirTestCase):
+    VALID = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports":[{"Interactions":[{"DamageDealt":35.0}]}]}]}}'
+
+    def damage_export(self):
+        from test_to_valplay_bundle import write_export
+
+        return write_export(self.tmp() / "export", [{
+            "group_path": "/Game/Test.CombatReportComponent_C",
+            "field_name": "Rounds[0].Reports[0].Interactions[0].DamageDealt",
+            "handle": 18, "value_i64": 35}])
+
+    def test_reference_input_errors_and_tolerances(self):
+        export = self.damage_export()
+        valid = self.VALID
+        bracket = '{"CombatReportComponent":1,"payload":{"Rounds":[{"Reports[0]":{"Interactions[0]":{"DamageDealt":35.0}}}]}}'
+        deep = '{"CombatReportComponent":1,"payload":{"Rounds":' + "[" * 2000 + "35.0" + "]" * 2000 + "}}"
+        cases = [
+            ("valid, missing manifest keys", valid, 0),
+            ("utf-8 bom", "\ufeff" + valid, 0),
+            ("missing leaf key", valid + "\n" + valid.replace('"DamageDealt":35.0', '"Unrelated":35.0'), 0),
+            ("null leaf", valid + "\n" + valid.replace("35.0", "null"), 0),
+            ("bracket key", bracket, 2),
+            ("wrong rounds shape", valid + '\n{"CombatReportComponent":1,"payload":{"Rounds":{}}}', 2),
+            ("duplicate key", valid.replace("35.0", '1,"DamageDealt":35.0'), 2),
+            *((f"nonfinite {t}", valid.replace("35.0", t), 2)
+              for t in ("NaN", "Infinity", "1e309")),
+            ("deep nesting in flatten", deep, 2),
+            ("deep nesting in decoder", valid.replace("35.0", support.DEEP_JSON), 2),
+            ("undecoded RPC", valid + '\n{"CombatReportComponent":1,"payload":null}', 0),
+            ("invalid payload", valid + '\n{"CombatReportComponent":1,"payload":[]}', 2),
+        ]
+        for label, text, expected in cases:
+            with self.subTest(label=label):
+                reference = self.tmp() / "reference.ndjson"
+                reference.write_text(text + "\n", encoding="utf-8")
+                code, _, error = support.run_cli(
+                    lambda args: guard.main(argv=args, interesting={SHAPE}),
+                    "--reference", reference, "--ours", export / "fields.parquet")
+                self.assertEqual(code, expected)
+                if expected:
+                    self.assertIn("FAILED:", error)
+
+    def test_legacy_missing_manifest_and_present_malformed_manifest(self):
+        from test_to_valplay_bundle import write_export
+
+        root = write_export(self.tmp() / "export", [])
+        manifest = root / "manifest.json"
+        manifest.unlink()
+        self.assertEqual(guard.load_ours(root / "fields.parquet"), {})
+        for data in ('{"x":0,"x":1}', '[]', '{"net_field_export_groups":false}'):
+            manifest.write_text(data, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                guard.load_ours(root / "fields.parquet")
+
+    def test_denied_manifest_is_refused_instead_of_using_legacy_handles(self):
+        export = self.damage_export()
+        manifest = export / "manifest.json"
+        reference = self.tmp() / "reference.ndjson"
+        reference.write_text(self.VALID + "\n", encoding="utf-8")
+        with support.denied_stat(manifest):
+            code, stdout, stderr = support.run_cli(
+                lambda args: guard.main(argv=args, interesting={SHAPE}),
+                "--reference", reference, "--ours", export / "fields.parquet")
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("FAILED:", stderr)

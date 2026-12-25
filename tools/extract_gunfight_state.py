@@ -34,7 +34,7 @@ packet stay two records, and a zoom or state-machine member that repeats in a
 from __future__ import annotations
 
 import bisect
-import json
+import math
 import struct
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -42,10 +42,11 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import run_json_cli
+from atomic_io import load_manifest, run_json_cli
 from equippable_table import EQUIPPABLE_BY_PATH
+from export_scan import read_round_starts
 from player_identity import load_player_bodies
-from wire_bits import Bits, InputError, iter_selected, read_parquet, read_selected, text_mask
+from wire_bits import Bits, InputError, iter_selected, selected_guid_names, text_mask
 
 SCHEMA_VERSION = 1
 AMMO_GROUP = "/Script/ShooterGame.AmmoComponent"
@@ -86,30 +87,26 @@ COUNT_KEYS = (
 )
 
 
-def _round_starts(export: Path):
-    """([start times], [round numbers]) from the roundStarted events, by time."""
-    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
-    selected = table.filter(pc.and_(
-        pc.fill_null(pc.equal(pc.cast(table.column("group"), pa.string()), "roundStarted"), False),
-        pc.is_valid(table.column("word0"))))
-    rows = sorted(zip(selected.column("time1").to_pylist(),
-                      selected.column("word0").to_pylist()))
-    return [t for t, _ in rows], [n for _, n in rows]
+def _finite_float(value):
+    if not math.isfinite(value):
+        raise InputError("non-finite float")
+    return value
 
 
 def _scalar(row, kind, counts, prefix):
     """The row's value: typed, else read from its raw bits (counted), else None.
     `kind` is "float" (32-bit float), "int" (32-bit signed), "enum" (the whole
-    window as an unsigned integer) or "ref" (a packed object reference)."""
-    if kind == "float" and row["value_f64"] is not None:
-        return row["value_f64"]
+    window as an unsigned integer) or "ref" (a packed object reference). A
+    non-finite float is not a usable value and is never returned."""
     if kind in ("int", "enum", "ref") and row["value_i64"] is not None:
         return row["value_i64"]
-    raw, width = row["raw_bits"], row["bit_count"]
     try:
-        bits = Bits(raw, width)
+        if kind == "float" and row["value_f64"] is not None:
+            return _finite_float(row["value_f64"])
+        width = row["bit_count"]
+        bits = Bits(row["raw_bits"], width)
         if kind == "float" and width == 32:
-            value = struct.unpack("<f", bits.take_bytes(32))[0]
+            value = _finite_float(struct.unpack("<f", bits.take_bytes(32))[0])
         elif kind == "int" and width == 32:
             value = bits.i32()
         elif kind == "enum" and 0 < width <= 8:
@@ -135,9 +132,9 @@ _GROUPS = pa.array([AMMO_GROUP, ZOOM_GROUP, STATE_GROUP, STATE_RPC_GROUP])
 
 def _mask(batch):
     # A null field name (an unnamed handle) must not turn a test null and drop the row.
-    is_owner = text_mask(batch, "field_name", lambda field: pc.equal(field, "Owner"))
+    is_owner = text_mask(batch, "field_name", pc.equal, "Owner")
     owner = pc.and_(pc.fill_null(is_owner, False), pc.is_null(batch.column("object_net_guid")))
-    groups = text_mask(batch, "group_path", lambda group: pc.is_in(group, value_set=_GROUPS))
+    groups = text_mask(batch, "group_path", pc.is_in, _GROUPS)
     return pc.or_(owner, groups)
 
 
@@ -154,11 +151,11 @@ def _label(name, path):
 
 
 def build(export: Path) -> dict:
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     bodies = load_player_bodies(export, manifest).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
-    starts, round_numbers = _round_starts(export)
+    starts, round_numbers = read_round_starts(export)
 
     owner_writes = defaultdict(list)  # equippable -> [(packet_id, owner)]
     last_amount = {}                  # (actor, component) -> last amount
@@ -327,11 +324,8 @@ def _add_member(open_records, out, key, member, value, row, ordinal, counts, sha
 
 
 def _equippable_classes(export, guids, reset_guids, counts) -> dict:
-    wanted = pa.array(sorted(guids | reset_guids), pa.uint32())
-    table = read_selected(export / "actors.parquet", ["actor_net_guid", "class_path"],
-                          lambda b: pc.is_in(b.column("actor_net_guid"), value_set=wanted))
     seen = defaultdict(set)
-    for guid, path in zip(table["actor_net_guid"], table["class_path"]):
+    for guid, path in selected_guid_names(export, guids | reset_guids, actors=True):
         if path is not None:
             seen[guid].add(path)
     counts["equippable actors without an actors row"] = len((guids | reset_guids) - set(seen))
@@ -342,11 +336,8 @@ def _equippable_classes(export, guids, reset_guids, counts) -> dict:
 def _guid_names(export, guids) -> dict:
     if not guids:
         return {}
-    wanted = pa.array(sorted(guids), pa.uint32())
-    table = read_selected(export / "net_guids.parquet", ["net_guid", "path"],
-                          lambda b: pc.is_in(b.column("net_guid"), value_set=wanted))
     names = {}
-    for guid, path in zip(table["net_guid"], table["path"]):
+    for guid, path in selected_guid_names(export, guids):
         names.setdefault(guid, path)
     return names
 

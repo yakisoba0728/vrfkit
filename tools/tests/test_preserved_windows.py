@@ -5,9 +5,8 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli, write_rows
 import check_preserved_windows as audit
 from test_gameplay_effects import GROUP, body, generate, native, row, tail
 from test_extract_ground_volumes import manifest_groups, window_row
@@ -54,7 +53,7 @@ def setup(root, main, checkpoints=(), **kwargs):
     def extend(name, extra):
         path = source / (name + ".parquet")
         table = read_parquet(path)
-        pq.write_table(pa.Table.from_pylist([*table.to_pylist(), *extra], table.schema), path)
+        write_rows(path, [*table.to_pylist(), *extra], table.schema)
 
     extend("checkpoint_export_groups", [
         dict(checkpoint_index=0, ordinal=3, path_name_index=71, group_path=PATCH + "_ClassNetCache",
@@ -206,6 +205,50 @@ class PreservedTests(TempDirTestCase):
             result = audit.check(src)
             self.assertFalse(result["ok"])
             self.assertIn(key, result[where]["mismatches"])
+
+    def test_malformed_manifest_fails_cleanly_without_leaking_paths(self):
+        root = self.tmp() / "synthetic-private-replay"
+        root.mkdir()
+        src = setup(root, [])
+        path = src / "manifest.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        cases = (
+            *malformed_manifests(data),
+            ("quality list", json.dumps({**data, "quality": []})),
+            ("quality owner list", json.dumps({**data, "quality": {**data["quality"], "net": []}})),
+            ("quality checkpoints list",
+             json.dumps({**data, "quality": {**data["quality"], "checkpoints": []}})),
+        )
+        for label, text in cases:
+            with self.subTest(label=label):
+                path.write_text(text, encoding="utf-8", newline="\n")
+                code, stdout, stderr = run_cli(audit.main, "--export-dir", src)
+                self.assertEqual(code, 1, stdout + stderr)
+                self.assertIn("preserved-windows:", stderr)
+                self.assertNotIn("Traceback", stdout + stderr)
+                self.assertNotIn("synthetic-private-replay", stdout + stderr)
+                self.assertEqual(stdout, "")
+
+        minimal = {k: data[k] for k in ("replay_build", "quality", "net_field_export_groups")}
+        minimal["net_field_export_groups"] = [
+            {"path": g["path"], "fields": g["fields"]} for g in data["net_field_export_groups"]]
+        path.write_text(json.dumps(minimal), encoding="utf-8", newline="\n")
+        code, stdout, stderr = run_cli(audit.main, "--export-dir", src)
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertTrue(json.loads(stdout)["ok"])
+        self.assertEqual(stderr, "")
+
+    def test_dictionary_and_plain_masks_select_the_same_rows(self):
+        names = [U, T, audit.CHILD, "other", None, U, audit.CHILD, None]
+        groups = [BARE, "G", BARE, BARE, BARE, "G", None, None]
+        plain = pa.record_batch([pa.array(groups), pa.array(names)],
+                                names=["group_path", "field_name"])
+        encoded = pa.record_batch(
+            [pa.array(groups).dictionary_encode(), pa.array(names).dictionary_encode()],
+            names=["group_path", "field_name"])
+        expected = [True, True, True, False, None, True, None, None]
+        self.assertEqual(audit._mask(plain).to_pylist(), expected)
+        self.assertEqual(audit._mask(encoded).to_pylist(), expected)
 
     def test_recovered_window_requires_the_same_ordinal_identity_and_bits(self):
         src = setup(self.tmp(), [arm()])

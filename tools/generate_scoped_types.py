@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, refuse_input_path, staged_pair, strict_json_loads
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE = ROOT / "tools/fixtures/scoped_type_evidence.json"
@@ -58,27 +58,37 @@ LOCATION_LEVELS = {"RoundWholeNumber", "RoundOneDecimal", "RoundTwoDecimals"}
 
 
 def load(path: Path) -> list[dict]:
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if document.get("schema_version") != 1:
+    return _entries(strict_json_loads(path.read_text(encoding="utf-8")))
+
+
+def _entries(document) -> list[dict]:
+    if not isinstance(document, dict):
+        raise ValueError("expected scoped evidence object")
+    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
         raise ValueError("expected scoped evidence schema_version 1")
     entries = document.get("entries")
     if not isinstance(entries, list) or not entries:
         raise ValueError("expected non-empty entries")
     seen = set()
     for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each scoped evidence entry must be an object")
         for key in ("group", "field", "evidence"):
             if not isinstance(entry.get(key), str) or not entry[key].strip():
                 raise ValueError(f"missing {key}")
-        if not entry["group"].isascii() or not entry["field"].isascii():
-            raise ValueError("Rust field identities must be ASCII")
+        for key in ("group", "field"):
+            if not entry[key].isascii():
+                raise ValueError("Rust field identities must be ASCII")
+            if not entry[key].isprintable():
+                raise ValueError("Rust field identities must not contain control characters")
         checksum = entry.get("checksum")
         if type(checksum) is not int or not 0 < checksum <= 0xFFFFFFFF:
             raise ValueError("checksum must be a nonzero u32")
-        if entry.get("type") not in TYPES:
+        if not isinstance(entry.get("type"), str) or entry["type"] not in TYPES:
             raise ValueError(f"unsupported scoped type {entry.get('type')!r}")
         level = entry.get("location_quantization")
         if entry["type"] in NEEDS_LOCATION_QUANTIZATION:
-            if level not in LOCATION_LEVELS:
+            if not isinstance(level, str) or level not in LOCATION_LEVELS:
                 raise ValueError(f"{entry['type']} needs a measured location_quantization, "
                                  f"one of {sorted(LOCATION_LEVELS)}")
         elif level is not None:
@@ -133,9 +143,10 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
     try:
-        entries = load(args.evidence)
-        wanted = {args.output: render(entries), args.evidence: dump_evidence(
-            json.loads(args.evidence.read_text(encoding="utf-8")))}
+        refuse_input_path(args.output, (args.evidence, Path(__file__)))
+        document = strict_json_loads(args.evidence.read_text(encoding="utf-8"))
+        entries = _entries(document)
+        wanted = {args.output: render(entries), args.evidence: dump_evidence(document)}
         if args.check:
             stale = [path.name for path, text in wanted.items()
                      if not path.is_file() or path.read_text(encoding="utf-8") != text]
@@ -144,8 +155,9 @@ def main(argv=None):
                       f"rerun without --check", file=sys.stderr)
                 return 1
         else:
-            for path, text in wanted.items():
-                atomic_write_text(path, text)
+            with staged_pair(args.output, args.evidence, label="generated") as (table, evidence):
+                atomic_write_text(table, wanted[args.output])
+                atomic_write_text(evidence, wanted[args.evidence])
         print(f"OK: {len(entries)} scoped field types")
         return 0
     except (ValueError, OSError, KeyError, TypeError) as exc:

@@ -17,9 +17,10 @@ import sys
 import pyarrow as pa
 
 from check_rep_movement_levels import FIELD, LEVELS, MIN_SPAWN, SPAWN_SLACK
+from atomic_io import console
 from export_scan import discover_exports
 from validate_type_evidence import decode_exact, exported_value
-from wire_bits import read_parquet
+from wire_bits import iter_text_matches
 
 NET_TOSS = "/Game/Characters/Cable/S0/Ability_4/Projectile_NetToss_Underhand.Projectile_NetToss_Underhand_C"
 KEY = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -78,18 +79,16 @@ def _score(row, anchor, counts, compare):
 
 
 def inspect(export, group, counts, compare):
-    columns = [*KEY, *POINT, *VELOCITY, *ROTATION]
-    actors = read_parquet(export / "actors.parquet", columns=columns,
-                          filters=[("class_path", "==", group), ("event", "==", "open")])
     opens = defaultdict(list)
-    for actor in actors.to_pylist():
+    actors = iter_text_matches(export / "actors.parquet", [*KEY, *POINT, *VELOCITY, *ROTATION],
+                               class_path=group, event="open")
+    for _, actor in actors:
         key = tuple(actor[k] for k in KEY)
         vectors = tuple(tuple(actor[k] for k in names) for names in (POINT, VELOCITY, ROTATION))
         valid = all(x is not None and math.isfinite(x) for v in vectors for x in v)
         opens[key[:2]].append((key, vectors if valid and math.hypot(*vectors[0]) >= MIN_SPAWN else None))
-    fields = read_parquet(export / "fields.parquet", columns=[*KEY, *WIRE],
-                          filters=[("group_path", "==", group), ("field_name", "==", FIELD)])
-    for row in fields.to_pylist():
+    fields = iter_text_matches(export / "fields.parquet", [*KEY, *WIRE], group_path=group, field_name=FIELD)
+    for _, row in fields:
         counts["rows"] += 1
         key = tuple(row[k] for k in KEY)
         candidates = opens.pop(key[:2], [])
@@ -123,8 +122,8 @@ def main(argv=None):
         exports = discover_exports(args.roots)
         for export in exports:
             inspect(export, args.group, counts, args.compare_typed)
-    except (OSError, ValueError, pa.ArrowException) as error:
-        print(f"spawn-rotations: {error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
+        console(f"spawn-rotations: {error}", file=sys.stderr)
         return 2
     choices = supported(counts)
     print(json.dumps({"group": args.group, "exports": len(exports), **counts, "supported": choices}, sort_keys=True))

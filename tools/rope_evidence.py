@@ -7,20 +7,22 @@ An endpoint coincidence alone never extends a GAS item through a gap.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from itertools import groupby
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from atomic_io import write_line
 import continuous_effects as fx
 from continuous_tracks import KEY
-from effect_links import witness, write_line
+from effect_links import witness
 from extract_continuous_effects import COLUMNS
 import extract_gameplay_effects as gas
 import extract_input_actions as actions
 from force_modules import ROPE, ZIPLINE
 import hold_interactions as users
-from wire_bits import WireError, iter_selected, text
+from wire_bits import WireError, iter_selected, text_mask
 
 PATHS = {
     ROPE: ("FXC_Ascender_OnRope_C", "Default__Debuff_RopeAscender_C"),
@@ -35,7 +37,7 @@ def _selected(export, queries):
     def mask(batch):
         actor = pc.shift_left(pc.cast(batch.column("actor_net_guid"), pa.uint64()), 32)
         key = pc.add(actor, pc.cast(batch.column("time_ms"), pa.uint64()))
-        return pc.and_(pc.is_in(key, keys), pc.is_in(text(batch, "group_path"), groups))
+        return pc.and_(pc.is_in(key, keys), text_mask(batch, "group_path", pc.is_in, groups))
 
     probes = ["actor_net_guid", "time_ms", "group_path"]
     for i, row in iter_selected(export / "fields.parquet", COLUMNS, mask, probe_columns=probes):
@@ -164,15 +166,16 @@ class Evidence:
         def identity(pair):
             return tuple(pair[1][k] for k in users.ID)
 
-        for coords, section in groupby(_selected(export, queries), identity):
-            if coords[-1] == fx.CNC:
-                for rows in fx.grouped(section, decoder.build):
-                    record("effect", rows)
-            elif coords[-1] == users.USER:
-                record("user", list(section))
-            else:
-                for pair in section:
-                    record("gas", [pair])
+        with closing(_selected(export, queries)) as selected:
+            for coords, section in groupby(selected, identity):
+                if coords[-1] == fx.CNC:
+                    for rows in fx.grouped(section, decoder.build):
+                        record("effect", rows)
+                elif coords[-1] == users.USER:
+                    record("user", list(section))
+                else:
+                    for pair in section:
+                        record("gas", [pair])
 
     def link(self, entry, points, counts):
         actor, t, end = entry["actor_net_guid"], entry["start_ms"], entry["end_ms"]

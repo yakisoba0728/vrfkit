@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
+import math
 import os
 import shutil
+import stat
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 
@@ -20,10 +23,101 @@ CHECKPOINT_PARQUET_FILES = (
 )
 
 
+def _path_mode(path: Path) -> int:
+    """Distinguish missing paths and broken links from access or I/O failures.
+
+    Path predicates suppress all OSError instances on Python 3.14. Treating
+    an inaccessible input as absent can turn a partial scan into a pass.
+    """
+    try:
+        return path.stat().st_mode
+    except OSError as exc:
+        if (exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+                or getattr(exc, "winerror", None) == 1921):
+            return 0
+        raise
+
+
+def path_exists(path: Path) -> bool:
+    return bool(_path_mode(path))
+
+
+def is_file(path: Path) -> bool:
+    return stat.S_ISREG(_path_mode(path))
+
+
+def is_dir(path: Path) -> bool:
+    return stat.S_ISDIR(_path_mode(path))
+
+
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def path_lexists(path: Path) -> bool:
+    """Count dangling links as existing entries and propagate lookup failures."""
+    return _lstat(path) is not None
+
+
+def is_link(path: Path) -> bool:
+    """Check the leaf without following a symlink or Windows junction."""
+    info = _lstat(path)
+    return info is not None and (stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT))
+
+
+def _junction(entry: os.DirEntry) -> bool:
+    if os.name != "nt":
+        return False
+    if hasattr(entry, "is_junction"):
+        return entry.is_junction()
+    # Python 3.11 on Windows can report a junction as an ordinary directory.
+    info = entry.stat(follow_symlinks=False)
+    return getattr(info, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def walk_directories(root: Path, *, recursive=True):
+    """Yield each directory, its entries and traversable children in scan order.
+
+    A missing root gives an empty scan. Unlike glob, a listing failure never
+    silently drops part of a corpus. Close each listing before yielding.
+    """
+    if not is_dir(root):
+        return
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        paths, children = [], []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                paths.append(path)
+                if recursive and entry.is_dir(follow_symlinks=False) and not _junction(entry):
+                    children.append(path)
+        yield directory, paths, children
+        # Match the stack order used by pathlib.rglob for nested exports.
+        pending.extend(children if sys.version_info >= (3, 13) else reversed(children))
+
+
 def export_inputs(export: Path) -> list[Path]:
     """Reserve the export's own files while allowing derived views to be refreshed."""
     tables = PARQUET_FILES + CHECKPOINT_PARQUET_FILES
     return [export / "manifest.json", *(export / f"{name}.parquet" for name in tables)]
+
+
+def protected_tables(export: Path):
+    """Reserve the manifest and every existing table, including derived tables."""
+    yield export / "manifest.json"
+    # glob() silently omits tables on listing errors, disabling alias checks.
+    if not is_dir(export):
+        return
+    for path in export.iterdir():
+        name = path.name.lower()
+        if name.endswith(".parquet") or (name == "manifest.json" and name != path.name):
+            yield path
 
 
 def sha256_file(path: Path) -> str:
@@ -32,12 +126,100 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _resolve(path: Path, *, links=()) -> Path:
+    """Allow a missing target without losing errors from existing ancestors."""
+    try:
+        if hasattr(os.path, "ALLOW_MISSING"):
+            return path.resolve(strict=os.path.ALLOW_MISSING)
+        if os.name == "nt":
+            # ntpath.realpath collapses '..' before following a directory link.
+            path = Path(os.path.normpath(path))
+        if ".." not in path.parts:
+            with suppress(FileNotFoundError):
+                return path.resolve(strict=True)
+        # Older strict resolvers stop at the first missing component.
+        # Check each step before a later '..' can erase a denied lookup.
+        absolute = path.absolute()
+        resolved = Path(absolute.anchor)
+        for part in absolute.parts[1:]:
+            step = resolved / part
+            try:
+                resolved = step.resolve(strict=True)
+            except FileNotFoundError:
+                if is_link(step):
+                    # Strict resolution can stop inside a link's target, too.
+                    if step in links:
+                        raise ValueError(f"symlink cycle at {step}") from None
+                    resolved = _resolve(resolved / step.readlink(), links=(*links, step))
+                else:
+                    resolved = step.resolve()
+        return resolved
+    except RuntimeError as exc:  # pathlib before Python 3.13 reports link cycles this way
+        raise ValueError(f"cannot resolve {path}: {exc}") from exc
+
+
+def output_entry(path: Path) -> Path:
+    """Resolve the parent before any existence check, keeping a leaf symlink visible.
+
+    Creating a missing directory in 'missing/../report' can otherwise turn a
+    seemingly new output into an existing file.
+    """
+    return _resolve(path.parent) / path.name if path.name != ".." else _resolve(path)
+
+
+def _check_parent_creation(path: Path) -> None:
+    if ".." in path.parts and not path.exists() and path_lexists(output_entry(path)):
+        raise FileExistsError(f"creating the parent would expose an existing output: {path}")
+
+
+def require_regular_output(path: Path) -> Path:
+    """Return a new or regular file entry, without following a final link."""
+    _check_parent_creation(path)
+    path = output_entry(path)
+    if is_link(path) or (path_exists(path) and not is_file(path)):
+        raise ValueError(f"output must be a regular file: {path}")
+    return path
+
+
 def refuse_input_path(out: Path, protected) -> None:
     """Refuse an output that resolves to a protected path. A hard link to an
     input needs no check: the atomic writers replace the name, not the file."""
-    target = out.resolve()
-    if any(target == path.resolve() for path in protected):
+    target = _resolve(out)
+    if ((target.suffix.lower() == ".py" and target.parent == _resolve(Path(__file__)).parent
+         and is_file(target)) or any(target == _resolve(path) for path in protected)):
         raise ValueError(f"output aliases an input or implementation file: {out}")
+
+
+def display_text(value, stream=None) -> str:
+    """Escape only characters the console cannot encode, leaving file data untouched."""
+    text = str(value)
+    encoding = getattr(sys.stdout if stream is None else stream, "encoding", None)
+    if encoding and not text.isascii():
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            return text.encode(encoding, "backslashreplace").decode(encoding)
+    return text
+
+
+def console(message, *, file=None, flush=False):
+    """Print a human-readable summary or diagnostic on the chosen stream."""
+    print(display_text(message, file), file=file, flush=flush)
+
+
+def best_effort_stderr(message):
+    """A broken diagnostic stream must not change a commit or mask an error."""
+    with suppress(OSError, ValueError):
+        console(message, file=sys.stderr)
+
+
+def run_file_cli(main, *, error_code=1) -> int:
+    """Report filesystem errors at the script boundary. Library calls still raise."""
+    try:
+        return main()
+    except OSError as exc:
+        best_effort_stderr(f"FAILED: {exc}")
+        return error_code
 
 
 def run_json_cli(description, extract, summary, argv=None, *, sources=(),
@@ -52,14 +234,15 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
     spilling to a temporary file. Extraction, input checks and publication
     share one scope so a failure at any point closes every spool.
     """
+    import pyarrow as pa
+
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--export", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        refuse_input_path(args.out, [*sources, Path(__file__), *args.export.glob("*.parquet"),
-                                     args.export / "manifest.json"])
-        options = {"indent": None, "ensure_ascii": True, **dumps}
+        refuse_input_path(args.out, [*sources, Path(__file__), *protected_tables(args.export)])
+        options = {"indent": None, "ensure_ascii": True, "allow_nan": False, **dumps}
         with ExitStack() as stack:
             def array():
                 file = stack.enter_context(tempfile.SpooledTemporaryFile(
@@ -68,11 +251,11 @@ def run_json_cli(description, extract, summary, argv=None, *, sources=(),
 
             document = extract(args.export, array=array) if spool_arrays else extract(args.export)
             atomic_write_json(args.out, document, **options)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     for line in summary(document, args.out):
-        print(line)
+        console(line)
     return 0
 
 
@@ -89,36 +272,34 @@ def parquet_cli(description, build, schema, noun, argv=None, *, source) -> int:
     ap.add_argument("--out", type=Path, required=True, help="output .parquet path")
     args = ap.parse_args(argv)
     try:
-        refuse_input_path(args.out, [*args.export.glob("*.parquet"), args.export / "manifest.json",
-                                     source, Path(__file__)])
+        refuse_input_path(args.out, [source, Path(__file__), *protected_tables(args.export)])
         rows, counts, problems = build(args.export)
-    except (OSError, ValueError, KeyError, pa.ArrowTypeError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    print(f"{len(rows)} {noun}")
+    console(f"{len(rows)} {noun}")
     for key, value in counts.items():
-        print(f"  {key}: {value}")
-    print("  non-null: " + ", ".join(
+        console(f"  {key}: {value}")
+    console("  non-null: " + ", ".join(
         f"{name} {sum(r[name] is not None for r in rows)}" for name in schema.names))
     for problem in problems:
-        print(f"FAILED: {problem}", file=sys.stderr)
+        console(f"FAILED: {problem}", file=sys.stderr)
     if problems:
         return 1
     try:
         table = pa.Table.from_pylist(rows, schema=schema)
         atomic_write_file(args.out, lambda out: pq.write_table(table, out, compression="zstd"))
-    except (pa.ArrowTypeError, pa.ArrowInvalid) as exc:
-        # A row value of the wrong type for its column: a failed run, not a traceback.
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, OverflowError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    print(f"wrote {args.out}")
+    console(f"wrote {args.out}")
     return 0
 
 
 def require_descendant(path: Path, root: Path, *, allow_root: bool = False) -> Path:
     """Resolve *path* and require it to stay below the resolved *root*."""
-    resolved_root = root.resolve()
-    resolved_path = path.resolve()
+    resolved_root = _resolve(root)
+    resolved_path = _resolve(path)
     if resolved_path == resolved_root:
         if allow_root:
             return resolved_path
@@ -132,8 +313,10 @@ def require_descendant(path: Path, root: Path, *, allow_root: bool = False) -> P
 
 def remove_tree(path: Path, root: Path) -> None:
     """Remove a directory only after resolving and checking containment."""
+    if is_link(path):
+        raise ValueError(f"refusing to remove a linked directory: {path}")
     resolved = require_descendant(path, root)
-    if resolved.exists():
+    if path_exists(resolved):
         shutil.rmtree(resolved)
 
 
@@ -217,6 +400,20 @@ class _Spool:
         yield self.close
 
 
+class JsonRows:
+    """A JSON array in the document or one of its top-level object fields.
+
+    Each call to batches() produces lists of plain JSON values. Keep only one
+    batch in Python when the source already holds the rows in a compact form.
+    """
+    def __init__(self, length, batches):
+        self._length = length
+        self.batches = batches
+
+    def __len__(self):
+        return self._length
+
+
 def _heavy(value) -> bool:
     """Whether `value` is split rather than encoded whole: a list or str-keyed
     dict past JSON_CHUNK_ELEMENTS, or a dict holding one (so a small record
@@ -229,8 +426,8 @@ def _heavy(value) -> bool:
     if len(value) <= JSON_CHUNK_ELEMENTS:
         for child in value.values():
             child_kind = type(child)
-            if child_kind is _Spool or ((child_kind is dict or child_kind is list)
-                                       and len(child) > JSON_CHUNK_ELEMENTS):
+            if (child_kind is _Spool or child_kind is JsonRows
+                    or ((child_kind is dict or child_kind is list) and len(child) > JSON_CHUNK_ELEMENTS)):
                 return all(type(key) is str for key in value)
         return False
     return all(type(key) is str for key in value)
@@ -256,6 +453,10 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
     def reindent(text, depth):
         return text.replace("\n", "\n" + unit * depth) if newline and depth else text
 
+    def batch_body(text, depth):
+        # Strip "[" + newline + unit and newline + "]", then indent the rows.
+        return reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1], depth)
+
     def pieces(value, depth):
         inner = newline + unit * (depth + 1)
         close = newline + unit * depth
@@ -271,6 +472,16 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
         elif isinstance(value, _Spool):
             for chunk in value.pieces():
                 yield reindent(chunk, depth)
+        elif isinstance(value, JsonRows):
+            count = 0
+            for batch in value.batches():
+                if batch:
+                    yield (item_sep if count else "[") + inner
+                    yield batch_body(json.dumps(batch, **options), depth)
+                    count += len(batch)
+            if count != len(value):
+                raise ValueError("unexpected JSON row count")
+            yield close + "]" if count else "[]"
         elif isinstance(value, list) and _heavy(value):
             yield "[" + inner
             first, batch, step = True, [], 64
@@ -280,12 +491,9 @@ def json_pieces(document, *, indent=None, sort_keys: bool = False, ensure_ascii:
                 text = json.dumps(batch, **options)
                 batch = []
                 step = _batch_step(step, len(text))
-                # Strip "[" + newline + unit and newline + "]", then indent to `depth`.
-                body = reindent(text[1 + len(newline) + len(unit):len(text) - len(newline) - 1],
-                                depth)
                 lead = "" if first else item_sep + inner
                 first = False
-                return lead + body
+                return lead + batch_body(text, depth)
 
             for child in value:
                 if _heavy(child):
@@ -322,43 +530,125 @@ def atomic_write_json(path: Path, document, *, indent=2, sort_keys: bool = False
     atomic_write_file(path, write)
 
 
+_NDJSON = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+
+
+def write_line(output, value) -> None:
+    """Write one compact, ASCII-escaped record to a text stream."""
+    output.write(_NDJSON.encode(value) + "\n")
+
+
+@contextmanager
+def ndjson_reader(stage: Path, name: str, *, loads=json.loads):
+    """Keep the stream's lifetime independent of a suspended row iterator."""
+    with (stage / f"{name}.ndjson").open(encoding="utf-8") as stream:
+        yield map(loads, stream)
+
+
+@contextmanager
+def ndjson_files(stage: Path, names):
+    """Open the report's streams together and close all of them before hashing."""
+    with ExitStack() as stack:
+        yield {name: stack.enter_context(
+            (stage / f"{name}.ndjson").open("w", encoding="utf-8", newline="\n")
+        ) for name in names}
+
+
+def report_hashes(stage: Path, sources) -> dict:
+    """Hash this report's closed streams and the declared Python sources.
+
+    Nested reports have their own receipts and are hashed separately by
+    their caller.
+    """
+    return {
+        "output_sha256": {p.name: sha256_file(p) for p in stage.iterdir() if p.match("*.ndjson")},
+        "source_sha256": {name: sha256_file(Path(__file__).with_name(name)) for name in sources},
+    }
+
+
+def run_report_cli(description, extract, label, argv=None, *, checkpoints=False,
+                   checkpoint_help=None, summaries=("counts", "rejection_reasons"),
+                   error_detail=False, failure=None) -> int:
+    """Print the requested receipt summaries and report any rejections.
+
+    By default only the exception type is public. The message may contain
+    private replay paths or raw values. A custom failure check can print
+    additional diagnostics after the summaries and returns a rejection tally.
+    """
+    import pyarrow as pa
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--export-dir", required=True, type=Path)
+    parser.add_argument("--out-dir", required=True, type=Path)
+    if checkpoints:
+        parser.add_argument("--with-checkpoints", action="store_true", help=checkpoint_help)
+    args = parser.parse_args(argv)
+    options = {"with_checkpoints": args.with_checkpoints} if checkpoints else {}
+    try:
+        receipt = extract(args.export_dir, args.out_dir, **options)
+    except (OSError, TypeError, KeyError, ValueError, pa.ArrowException) as error:
+        if error_detail:
+            console(f"{label}: {error}", file=sys.stderr)
+        else:
+            print(f"{label} input or output failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+    for key in summaries:
+        print(json.dumps(receipt[key], sort_keys=True))
+    rejected = failure(receipt) if failure is not None else receipt["rejection_reasons"]
+    return int(bool(rejected))
+
+
+@contextmanager
+def staging_directory(parent: Path, *, prefix=".vrfkit-"):
+    """Keep the publication outcome even when a staging file remains busy."""
+    tmp = tempfile.TemporaryDirectory(dir=parent, prefix=prefix)
+    stage = Path(tmp.name)
+    try:
+        yield stage
+    finally:
+        try:
+            tmp.cleanup()
+        except OSError:
+            best_effort_stderr(f"warning: could not remove staging directory {stage.name}")
+
+
 def staged_output(export_dir: Path, out_dir: Path, inputs, write, *, prefix: str) -> dict:
     """Create `out_dir`, outside the export, from a staging directory that
     `write(stage)` fills and whose receipt it returns. The receipt gains the
     export `inputs`' hashes before and after; the stage is renamed into place
     only if they are equal, and removed otherwise."""
-    export_dir, out_dir = export_dir.resolve(), out_dir.resolve()
+    export_dir, out_dir = _resolve(export_dir), output_entry(out_dir)
     if out_dir == export_dir or out_dir.is_relative_to(export_dir):
         raise ValueError("output must be outside the source export")
-    if out_dir.exists():
+    if path_lexists(out_dir):
         raise ValueError("output directory already exists")
     before = {name: sha256_file(export_dir / name) for name in inputs}
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=prefix, dir=out_dir.parent))
-    try:
+    with staging_directory(out_dir.parent, prefix=prefix) as stage:
         receipt = write(stage)
-        after = {name: sha256_file(export_dir / name) for name in inputs}
+        after = {name: sha256_file(export_dir / name) for name in before}
         if before != after:
             raise ValueError("input changed during read")
         receipt.update(input_sha256_before=before, input_sha256_after=after)
-        (stage / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n",
-                                            encoding="utf-8", newline="\n")
+        document = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False)
+        (stage / "receipt.json").write_text(document + "\n", encoding="utf-8", newline="\n")
+        # POSIX rename would silently replace an empty directory created
+        # during the scan. Check again as close to publication as possible.
+        if path_lexists(out_dir):
+            raise ValueError("output directory already exists")
         os.rename(stage, out_dir)
         return receipt
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
 
 
 def atomic_write_file(path: Path, write) -> None:
     """Replace a file atomically with what `write(handle)` writes to a binary
     handle -- `atomic_write_text` for writers such as pq.write_table."""
+    _check_parent_creation(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    parent = path.parent.resolve()
+    parent = _resolve(path.parent)
     target = require_descendant(path, parent)
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=parent
-    )
+    # The destination may already occupy a full filename component.
+    fd, temporary_name = tempfile.mkstemp(prefix=".vrfkit-", suffix=".tmp", dir=parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -367,14 +657,97 @@ def atomic_write_file(path: Path, write) -> None:
             os.fsync(handle.fileno())
         os.replace(temporary, target)
     except BaseException:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            best_effort_stderr(f"warning: could not remove temporary file {temporary.name}")
         raise
 
 
+def _backup_output(out: Path, backup: Path) -> None:
+    """Keep a recovery file outside the stage, without replacing an older one."""
+    try:
+        os.link(out, backup)
+    except FileExistsError:
+        raise
+    except OSError:
+        # FAT and some network volumes do not support hard links.
+        with (out.open("rb") as src,
+              open(backup, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as dst):
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+
+
+@contextmanager
+def staged_pair(out: Path, other: Path, *, label="output"):
+    """Stage two files beside their destinations, rolling back a failed second replace.
+
+    Each rename is atomic on its own volume. Readers can see the intermediate
+    state between renames, and a process that is killed cannot roll back.
+    """
+    out, other = require_regular_output(out), require_regular_output(other)
+    if out.is_relative_to(other) or other.is_relative_to(out):
+        raise ValueError("paired outputs must be separate files")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    other.parent.mkdir(parents=True, exist_ok=True)
+    with staging_directory(out.parent) as first, staging_directory(other.parent) as second:
+        staged, other_stage = first / "first", second / "second"
+        yield staged, other_stage
+        # The stage names record whether each rename took effect, even if a
+        # signal arrives between the system call and its return to Python.
+        staged.stat()
+        other_stage.stat()
+        backup = first.with_suffix(".previous")
+        had_output = path_exists(out)
+        discard = had_output
+        try:
+            if had_output:
+                try:
+                    _backup_output(out, backup)
+                except FileExistsError:
+                    discard = False
+                    raise
+            os.replace(staged, out)
+            os.replace(other_stage, other)
+        except BaseException:
+            try:
+                restore = not path_exists(staged) and path_exists(other_stage)
+            except OSError as exc:
+                # An uncertain rename outcome must not discard a recovery copy.
+                discard = restore = False
+                recovery = f" Check {backup} for the previous file." if had_output else ""
+                best_effort_stderr(f"FAILED: cannot verify {label} publication: {exc}.{recovery}")
+            if restore:
+                # Only the first rename completed. Keep its backup outside
+                # the staging directory if the restore also fails.
+                discard = False
+                try:
+                    if had_output:
+                        os.replace(backup, out)
+                    else:
+                        out.unlink()
+                except OSError as exc:
+                    action = (f"restore the previous {label} file from {backup}"
+                              if had_output else f"remove the new {label} file at {out}")
+                    best_effort_stderr(f"FAILED: {action}: {exc}")
+            raise
+        finally:
+            if discard:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError as exc:
+                    best_effort_stderr(f"WARNING: previous output remains at {backup}: {exc}")
+
+
+def _signed_integer(token):
+    # Rust renders a negative-zero float as -0. Python's int loses the sign.
+    return -0.0 if token == "-0" else int(token)
+
+
 def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
-                      constant="nonfinite JSON value"):
-    """`json.loads` that raises `error(message)` for a repeated object member or a
-    NaN/Infinity constant instead of keeping the last value / a non-JSON float."""
+                      constant="nonfinite JSON value", *, preserve_negative_zero=False):
+    """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -386,4 +759,39 @@ def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
     def refuse(_):
         raise error(constant)
 
-    return json.loads(data, object_pairs_hook=unique, parse_constant=refuse)
+    def finite(token):
+        # parse_constant sees Infinity but a numeric token like 1e309 bypasses it.
+        value = float(token)
+        if not math.isfinite(value):
+            raise error(constant)
+        return value
+
+    try:
+        return json.loads(data, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite,
+                          parse_int=_signed_integer if preserve_negative_zero else None)
+    except RecursionError as exc:
+        raise error("JSON nesting is too deep") from exc
+
+
+def load_manifest(export: Path) -> dict:
+    """Read an export's UTF-8 JSON object. Readers validate their own fields."""
+    manifest = strict_json_loads((export / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must contain a JSON object")
+    return manifest
+
+
+def iter_json_objects(path: Path, contains: str = ""):
+    """Read strict UTF-8 NDJSON, skipping unrelated lines before parsing.
+
+    The C# reference may start with a UTF-8 BOM. A substring is only
+    a prefilter. The caller checks the event type and payload it consumes.
+    """
+    with path.open(encoding="utf-8-sig") as source:
+        for i, line in enumerate(source, 1):
+            if contains not in line or not line.strip():
+                continue
+            obj = strict_json_loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError(f"expected a JSON object on line {i}")
+            yield obj

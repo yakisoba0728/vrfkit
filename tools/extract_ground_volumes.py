@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 import json
 import math
@@ -34,8 +35,10 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from wire_bits import Bits, WireError, fastarray_header, iter_selected, load_net_guids, read_parquet, text
+from atomic_io import console, load_manifest, sha256_file as sha, staged_output, write_line
+from export_scan import declaration_groups, declaration_members
+from wire_bits import (Bits, InputError, WireError, checkpoint_groups, column_records, fastarray_header,
+                       iter_selected, load_net_guids, raw_hex, read_parquet, text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -272,6 +275,8 @@ def decode_window(raw: bytes, bit_count: int, schema: ReplaySchema) -> tuple[lis
     entry offsets relative to the window."""
     if schema.error:
         raise WireError(schema.error)
+    if schema.cnc_slots is None:
+        raise WireError("cnc_slots_undeclared")
     bits = Bits(raw, bit_count)
     if bits.remaining() == 0:
         raise WireError("empty_window")
@@ -320,35 +325,28 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
         if seen != identity:
             conflicts.append((group, handle))
 
-    for group in manifest.get("net_field_export_groups", []):
-        if group.get("path") in declared:
-            for field in group["fields"]:
-                add(group["path"], field["handle"], (field["name"], int(field["compatible_checksum"])))
-    wanted, slots = {}, set()
-    groups = read_parquet(export_dir / "checkpoint_export_groups.parquet",
-                           columns=["checkpoint_index", "path_name_index", "group_path", "declared_slots"])
-    for row in groups.to_pylist():
-        if row["group_path"] in declared:
-            wanted[(row["checkpoint_index"], row["path_name_index"])] = row["group_path"]
-            if row["group_path"] == CNC_GROUP:
-                slots.add(row["declared_slots"])
-    if wanted:
-        fields = read_parquet(export_dir / "checkpoint_export_fields.parquet",
-                               columns=["checkpoint_index", "path_name_index", "handle",
-                                        "compatible_checksum", "rendered_name"])
-        indexes = sorted({key[1] for key in wanted})
-        fields = fields.filter(pc.is_in(fields["path_name_index"], value_set=pa.array(
-            indexes, type=fields.schema.field("path_name_index").type)))
-        for row in fields.to_pylist():
-            group = wanted.get((row["checkpoint_index"], row["path_name_index"]))
-            if group is not None:
-                add(group, row["handle"], (row["rendered_name"], int(row["compatible_checksum"])))
+    if "net_field_export_groups" in manifest:
+        for path, fields in declaration_groups(manifest):
+            if path in declared:
+                for handle, name, checksum in declaration_members(fields):
+                    add(path, handle, (name, checksum))
+    slots = set()
+    try:
+        groups, invalid = checkpoint_groups(export_dir, declared.__contains__, slots=True,
+                                             optional_key="ordinal")
+    except InputError:
+        return ReplaySchema(declared[CLASS_GROUP], declared[CNC_GROUP], None, "declaration_conflict")
+    for group in groups:
+        if group.path == CNC_GROUP:
+            slots.add(group.slots)
+        for handle, name, checksum in group.fields:
+            add(group.path, handle, (name, int(checksum)))
     error = None
-    if conflicts:
+    if invalid or conflicts:
         error = "declaration_conflict"
     elif len(slots) > 1:
         error = "cnc_slots_conflict"
-    elif not slots:
+    elif None in slots or not slots:
         error = "cnc_slots_undeclared"
     return ReplaySchema(declared[CLASS_GROUP], declared[CNC_GROUP],
                         next(iter(slots)) if len(slots) == 1 else None, error)
@@ -356,17 +354,22 @@ def load_schema(export_dir: Path, manifest: dict) -> ReplaySchema:
 
 def selected_rows(path: Path, checkpoint: bool):
     """(physical row ordinal, row) for every row on a route, any handle."""
+    return _selected_rows(path, checkpoint, ())
+
+
+def _selected_rows(path, checkpoint, collect):
     columns = [*COLUMNS, *(["checkpoint_index", "checkpoint_id"] if checkpoint else [])]
+    groups, names = pa.array(list(ROUTE_BY_GROUP)), pa.array(list(WINDOW_KINDS))
     return iter_selected(path, columns, lambda b: pc.and_(
-        pc.is_in(text(b, "group_path"), value_set=pa.array(list(ROUTE_BY_GROUP))),
-        pc.is_in(text(b, "field_name"), value_set=pa.array(list(WINDOW_KINDS)))))
+        text_mask(b, "group_path", pc.is_in, groups),
+        text_mask(b, "field_name", pc.is_in, names)), collect=collect)
 
 
 def owner_classes(export_dir: Path) -> dict:
     """actor GUID -> set of class paths on its `open` events."""
     owners = {}
     table = read_parquet(export_dir / "actors.parquet", columns=["actor_net_guid", "event", "class_path"])
-    for row in table.to_pylist():
+    for row in column_records(table):
         if row["event"] == "open" and row["class_path"]:
             owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"])
     return owners
@@ -378,7 +381,7 @@ def window_record(row: dict, ordinal: int, population: str, build: str, schema: 
     record = {"population": population, "physical_row_ordinal": ordinal, "route": route,
               "window_kind": WINDOW_KINDS[row["field_name"]],
               "identity": {k: v for k, v in row.items() if k != "raw_bits"},
-              "raw_bits_hex": row["raw_bits"].hex() if row["raw_bits"] is not None else None}
+              "raw_bits_hex": raw_hex(row["raw_bits"])}
     items, counts = [], Counter()
     try:
         accepted = ACCEPTED_BUILDS[(route, population)]
@@ -444,13 +447,22 @@ def item_record(window: dict, item: dict, owners: dict, objects: dict,
 
 
 def extract(export_dir: Path, out_dir: Path) -> dict:
-    return staged_output(export_dir, out_dir, INPUTS, lambda stage: write(export_dir, stage),
+    return _extract(export_dir, out_dir, None)
+
+
+def _extract(export_dir: Path, out_dir: Path, collect) -> dict:
+    return staged_output(export_dir, out_dir, INPUTS,
+                         lambda stage: _write(export_dir, stage, collect),
                          prefix=".ground-volumes-")
 
 
 def write(export_dir: Path, stage: Path) -> dict:
+    return _write(export_dir, stage, None)
+
+
+def _write(export_dir: Path, stage: Path, collect) -> dict:
     """Write items and windows into `stage`; return the receipt."""
-    manifest = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export_dir)
     build = manifest["replay_build"]
     schema = load_schema(export_dir, manifest)
     owners, objects = owner_classes(export_dir), load_net_guids(export_dir, "path", "outer_net_guid")
@@ -460,25 +472,30 @@ def write(export_dir: Path, stage: Path) -> dict:
     with (stage / "windows.ndjson").open("w", encoding="utf-8", newline="\n") as windows, \
             (stage / "items.ndjson").open("w", encoding="utf-8", newline="\n") as items_out:
         for stream in STREAMS:
-            for ordinal, row in selected_rows(export_dir / f"{stream}.parquet", stream != "fields"):
-                record, items, window_counts = window_record(row, ordinal, stream, build, schema)
-                counts["rows"] += 1
-                counts[f"rows_{stream}"] += 1
-                counts[f"rows_{record['route']}"] += 1
-                counts[f"rows_{record['window_kind']}"] += 1
-                if record["status"] == "decoded_exact":
-                    counts["windows_exact"] += 1
-                    counts.update(window_counts)
-                    counts["entries"] += len(record["entries"])
-                    counts["deleted_items"] += sum(len(e["deleted_item_ids"]) for e in record["entries"])
-                    counts["changed_items"] += len(items)
-                    for item in items:
-                        out = item_record(record, item, owners, objects, declared_items, counts, build)
-                        items_out.write(json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n")
-                else:
-                    counts["rejected"] += 1
-                    reasons[record["status"]] += 1
-                windows.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            pending = None if collect is None else collect.get(stream)
+            path = export_dir / f"{stream}.parquet"
+            rows = (selected_rows(path, stream != "fields") if pending is None
+                    else _selected_rows(path, stream != "fields", collect=(pending,)))
+            with closing(rows):
+                for ordinal, row in rows:
+                    record, items, window_counts = window_record(row, ordinal, stream, build, schema)
+                    counts["rows"] += 1
+                    counts[f"rows_{stream}"] += 1
+                    counts[f"rows_{record['route']}"] += 1
+                    counts[f"rows_{record['window_kind']}"] += 1
+                    if record["status"] == "decoded_exact":
+                        counts["windows_exact"] += 1
+                        counts.update(window_counts)
+                        counts["entries"] += len(record["entries"])
+                        counts["deleted_items"] += sum(len(e["deleted_item_ids"]) for e in record["entries"])
+                        counts["changed_items"] += len(items)
+                        for item in items:
+                            out = item_record(record, item, owners, objects, declared_items, counts, build)
+                            write_line(items_out, out)
+                    else:
+                        counts["rejected"] += 1
+                        reasons[record["status"]] += 1
+                    write_line(windows, record)
     return {
         "schema_version": SCHEMA_VERSION, "replay_build": build,
         "counts": dict(counts), "rejection_reasons": dict(reasons),
@@ -506,8 +523,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, pa.ArrowException) as error:
-        print(f"ground-volumes: {error}", file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, pa.ArrowException) as error:
+        console(f"ground-volumes: {error}", file=sys.stderr)
         return 1
     print(json.dumps(receipt["counts"], sort_keys=True))
     if receipt["rejection_reasons"]:

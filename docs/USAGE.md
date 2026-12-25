@@ -214,19 +214,21 @@ reported as a file that passed.
 - Other counted transport failures fail the verdict: unfinished partials,
   resource limits, bunches dropped because their channel had no open actor, and
   package-map export bunches (`Package map exports:`; nothing after the exports
-  is read). That holds even when the channel's open arrived in a rejected
-  partial fragment (the fragment stays unscored, the complete bunches dropped
-  after it count as loss), except a rejected fragment that reopened a channel
-  still holding a live actor: it retires nothing, so later bunches are framed
-  under that actor (see [FOLLOWUP.md](FOLLOWUP.md)).
+  is read). A rejected partial open remains outside the block score. If it
+  displaced a live actor, that actor is retired. Later complete bunches dropped
+  on the unopened channel count as loss. An older partial open that fails on
+  completion cannot retire a newer actor. An explicit close on the final
+  fragment still closes the channel.
 - A pass means each measured block was decoded or explicitly preserved, not that
   values have known types or meanings; `RPC unresolved/raw` includes whole
   unparsed tails as well as unresolved standalone RPC blocks.
-- `validate` always prints up to 32 stream-failure lines
-  (`=== Stream failures (N shown) ===`) and the
-  `=== Diagnostic Events (N total) ===` header with its skip breakdown, both at
-  zero too. `--diagnostics` adds every logged diagnostic event, up to 16,384,
-  with the shown and dropped counts once the cap is reached.
+- Validation prints up to 32 stream failures
+  (`=== Stream failures (N shown) ===`) and always prints the
+  `=== Diagnostic Events (N total) ===` header, even for an empty log. The
+  diagnostic log stops at 16,384 events or before actor and archetype path text
+  would exceed 8 MiB. After the first omission the header reports the retained
+  and dropped counts. The skip breakdown covers retained events only.
+  `--diagnostics` prints each retained event in full.
 
 Rejected partial fragments and abandoned accumulators are preserved in
 [`partials.parquet`](#partialsparquet); they stay unresolved and never enter
@@ -1100,48 +1102,76 @@ actor identities, related commands and panel state.
 
 | Script | What it does |
 |---|---|
-| `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Checks packet order from the sort keys, then processes complete packets in windows. Shuffled inputs use one window so later rows can still join earlier groups. Only rows that can supply a blob retain `raw_bits`. |
+| `to_valplay_bundle.py` | Parquet -> NDJSON bundle (events/movement/manifest), the format valplay's `compute_metrics.py` consumes. Checks packet order from the sort keys, then processes complete packets in windows. Shuffled inputs use one window so later rows can still join earlier groups. Keeps `raw_bits` for untyped rows and fields that need wire blobs even when typed, including `RoundInfos`, shot effect arrays and selected damage parameters. |
 | `equippable_table.py` | Weapon class path -> display name and category, maintained in the repository (`CompactPistol_C` stays "Compact Pistol", though the 13.06 game calls it "Bandit") |
 | `arrow_json.py` | Internal JSON number formatting shared by the bundle and JSONL writers. Float32 values are grouped by their bit patterns so positive and negative zero remain distinct. |
 | `export_jsonl.py` | Streams a selected main/checkpoint Parquet table to atomic, schema-described JSONL: exact integers, raw bytes as hex, explicit nulls, projected columns, bounded row batches. See [JSONL](JSONL.md) |
 
 #### What the bundle manifest carries
 
-`manifest.json` forwards the export's `quality` object and `net_field_export_groups`
-**verbatim** (an export with no `quality` is forwarded as `null`, never zeroes)
-and adds an `adapter` object: `events_written`, `events_time_ms_regressions`,
-`field_rows_read`, the movement/net_guid/Event row counts read back against the
-export's declared ones, and a `losses` tally printed with every zero.
-`bundle_schema_version` names the shape (valplay's resume marker rebuilds when
-it moves). `players` is deliberately **not** forwarded: valplay derives it from
-the same `BombPlayerState` rows and keeps a *set* of character GUIDs.
+The bundle forwards the export's `quality` object and
+`net_field_export_groups` list as JSON values. A missing
+`net_field_export_groups` key or unavailable quality becomes `null` in the
+bundle. When the key is present, its value must be a list, so an explicit
+`null` fails validation. A `ReplicatedMovement` string must decode to a JSON
+object. Malformed declaration groups, invalid JSON, duplicate keys and
+non-finite JSON numbers stop conversion before publication.
+The `adapter` object records
+`events_written`, `events_time_ms_regressions`, `field_rows_read`, movement,
+NetGUID and Event row counts checked against the export, and every `losses`
+counter including zeros. A change in `bundle_schema_version` makes valplay
+rebuild the bundle. Valplay derives its own players from `BombPlayerState`
+rows, keeping a set of character GUIDs, so the bundle omits `players`.
 
-`losses`: `property_key_collisions` (values a same-named row of the same event
-overwrote, rows the export tells apart only by `handle`; 28,845 on 02d4d478),
-`payload_shape_conflicts` (0 on 02d4d478), `non_finite_movement_rows` (written
-`Infinity` / `-Infinity` / `NaN`; none on the 1,018-export corpus),
-`raw_blobs_unavailable` and `damaged_bone_undecoded` (published as `null`, never
-rendered from raw bytes); the last three are 0 on 11 exports of 11.06-13.06.
-`events.parquet` crosses as additive `server_timeline_event` rows through a
-narrow allowlist, with `payload_*` only after the adapter rechecks the public
-tag/name allowlist and the 1.001 ms tolerance; free-form metadata and raw
-payloads never enter the bundle. Events are stably sorted by
-`(packet_id, time_ms)` (Event chunks take the greatest packet at or before
-their timestamp, never published); `time_ms` regressions are counted, not
-repaired. `crates/vrfkit/tests/adapter_contract.rs` and
-`tools/tests/test_to_valplay_bundle.py` pin the shared constants, manifest shape
-and ordering.
+The `losses` counters distinguish several kinds of information loss.
+
+- `property_key_collisions` counts values overwritten by a same-named row
+  of the same event, even when `handle` distinguishes them in the export
+  (28,845 on 02d4d478). `payload_shape_conflicts` was zero on that replay.
+- `non_finite_movement_rows` counts rows containing `Infinity`, `-Infinity`
+  or `NaN`. None occurred in the 1,018-export corpus.
+- `raw_blobs_unavailable` counts requested blobs that could not be built.
+  A typed value can remain, or the field may be omitted. An undecoded
+  `DamagedBone` is written as `null` and counted in `damaged_bone_undecoded`.
+  Both counts and `non_finite_movement_rows` were zero on 11 exports from
+  builds 11.06 through 13.06.
+- Shot locations and rotations use typed geometry first. Untyped handle
+  `248` requires exactly three 64-bit floats and `249` must consume its
+  declared rotation bits exactly. Missing or unusable geometry falls back
+  to zero and increments `fabricated_shot_locations` or
+  `fabricated_shot_rotations`. An untyped blob stays in the RPC payload.
+
+Field clocks, channel indices, handles and GUIDs must be unsigned 32-bit
+integers, as must movement clocks and character GUIDs. Each NetGUID
+registry row needs an unsigned 32-bit `net_guid`. Its `outer_net_guid`
+and a field's `object_net_guid` may be null. A raw blob requires a bit
+count and binary data.
+`events.parquet` contributes `server_timeline_event` rows with a string
+group, unsigned 32-bit times and only the unsigned 32-bit words defined
+for that group.
+The adapter forwards `payload_*` only if the public tag and name match and
+the finite timestamp is within 1.001 ms. It omits free-form metadata and
+raw payloads. Events are stably sorted by `(packet_id, time_ms)`. Event
+chunks use the greatest packet at or before their timestamp as an internal
+sort key. The adapter counts time regressions and preserves the recorded
+times. `crates/vrfkit/tests/adapter_contract.rs` and
+`tools/tests/test_to_valplay_bundle.py` pin the shared constants, manifest
+shape and ordering.
 
 ```bash
 python tools/to_valplay_bundle.py <export_dir> -o <bundle_dir>
 python "<valplay>/pipeline/metrics/compute_metrics.py" <bundle_dir> -o metrics.json
 ```
 
-Without `-o` the output is `out/valplay_bundle/<stem>-<12 hex digits>` (the
-suffix from the replay metadata; minimal exports without identifiers use the
-export directory). Regeneration needs an empty directory or the three generated
-files with the same `adapter.source_key`; choose a new directory for legacy
-bundles or directories with extra files. On `02d4d478`, medians of three runs:
+Without `-o` the output is `out/valplay_bundle/<stem>-<12 hex digits>`.
+The adapter sanitizes the stem and derives the suffix from replay metadata,
+including the export path when replay identifiers are absent. Choose a new
+or empty directory, or one containing exactly the three generated files
+with matching converter, schema version and `adapter.source_key`. The adapter
+stages the bundle before replacement and reports where to recover the prior
+bundle if restoration fails.
+
+On `02d4d478`, medians of three runs:
 `vrfkit export` 0.84 s, `to_valplay_bundle.py` 6.02 s, valplay's
 `compute_metrics.py` 13.15 s, so **parallelizing across replays is the biggest
 lever**; timings move +/-10% on one machine, and only an A/B says whether a
@@ -1182,7 +1212,7 @@ python tools/minimap.py --export <export-directory> --maps maps.json
 | Script | Output |
 |---|---|
 | `extract_rounds.py` | `rounds.parquet`, one row per played round: reset, round start, buy phase end (`buy_end_ms`, the `CastTime` epoch), the unnamed post-round phase and side switch from `MulticastSetPhase`, each checked against the named RPC of its frame (a difference exits 1 and writes nothing); `round_number` from `roundStarted`; winner, role, result and attacker team from `RoundResults`; plant/defuse/explode times. **The plant site** is the replicated `TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` value, with the omitted enum defaulting to site A; a `BombDestination` actor name is not a site source (a differing name is counted, never used to name the site or fail the run), and two replicated sources that disagree fail the run. Also `plant_x/y/z`, `planter_guid`, `defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps` (null, not 0, when the replay never replicates the field), `ceremony` (the class `ChosenCeremonyForRound` names) and `ultimates_used`. A surrender pads `RoundResults` with awarded rounds: counted, never rows |
-| `extract_damage_events.py` | `damage_events.parquet`, one row per `MulticastNotifyDamage_{Point,Base}` invocation: time, victim actor, class and (for a `SpawnedCharacter` pawn) subject, damager subject from `DamagerPlayerState`, weapon, origin/impact/direction/normal, dealt/taken/falloff, bone, regional damage, killed, wallbang, `kill_credit_player_state`, `damage_type` / `damage_type_name`, `is_zoomed`, `is_focus_mode`. The weapon is `EquippableUsed`'s class, else an agent-ability object `DamageCauser` names (`weapon_source` says which route resolved the row). The victim is the row's actor, not `Character` (0 on a kill against utility); the `NetTimestamp`/`RespawnNumber` sentinels and GUID 0 are null. Invocations sharing a bunch split on a repeated parameter (counted). Killing blows on a player body must pair one to one with `characterDeath`, or the run exits 1 and writes nothing |
+| `extract_damage_events.py` | `damage_events.parquet` has one row per `MulticastNotifyDamage_{Point,Base}` invocation. It records time, victim actor, class and player subject when known, damager subject from `DamagerPlayerState`, weapon, origin/impact/direction/normal, dealt/taken/falloff, bone, regional damage, killed, wallbang, `kill_credit_player_state`, `damage_type` / `damage_type_name`, `is_zoomed` and `is_focus_mode`. The victim is the row's actor (`Character` can be zero on a utility kill). `weapon_source` identifies the route through `EquippableUsed`'s class, its optional NetGUID path or the ability object named by `DamageCauser`. The `NetTimestamp` and `RespawnNumber` sentinels and GUID 0 become null. A repeated parameter splits an invocation in the same bunch and increments a counter. Invalid field clocks or identifiers, incompatible typed parameters, conflicting PlayerState subjects and malformed `characterDeath` keys cause exit 1 without publication. The same applies if player killing blows cannot be paired one to one with `characterDeath`. The NetGUID table may be absent. If present, it must have valid, unique `net_guid` keys and text or null paths. |
 | `extract_active_effects.py` | `active_effects.parquet`, one row per persistent ability instance (smoke/wall/molly/slow/trap/recon/orb) with class, spawn position, `actor_kind` (`projectile`/`game_object`/`zone`/`patch`/`pawn`/`other`) and open/close lifetime; `actor_net_guid` is `int64`. A `dormant` event does NOT end an instance (a settled smoke that stops replicating has not despawned); an instance that never closes stays open-ended and is counted, while a later wake and close keep its original open time. Weapons (`Gun_`) and Breach's through-wall flash are not effects. `--tracks <path>` also writes `actor_tracks.parquet`: one row per `ReplicatedMovement` update or `MulticastAddSmokeScreenPoint.Translation` wall point with its class and `source` (an untyped row is kept with null coordinates and counted) |
 | `extract_spike_carrier.py` | `spike_carrier.parquet`, one row per spike custody interval resolved to the manifest `subject`. Reads `BombEquippable_C.Owner` on the spike's own channel (so backpack carrying counts, not just in-hand) and follows proxy carriers (Gekko's Wingman) back through `Instigator`; any `SpawnedCharacter` pawn of a player counts, `carrier_identity_provenance` says which |
 | `extract_round_rewards.py` | `round_rewards.parquet`, one row per `TrackedRewards` element life per player: reward name, grant strategy, source, instances and the nine `Rewards` windows read as little-endian int32 from the parent array window (index 1 is `credits`). Each `EndOfRoundBeforeRewardsMoney` write is checked against the player's next `Money`; every round end lands in one printed category. More than 1% unexplained, or a child `Rewards` row that differs from its parent leaf, exits 1 and writes nothing |
@@ -1225,14 +1255,21 @@ bit reader, replicated-array and FastArray-header parsers and the
 Arrow-filtered Parquet row reader (row-group pruning, column projection,
 `read_selected`, `read_net_guids`) shared by the section, healing, kill,
 ground-volume and FastArray extractors; `validate_type_evidence.py` and
-`to_valplay_bundle.py` subclass its `Bits`. `player_identity.py` serves
+`to_valplay_bundle.py` subclass its `Bits`. `player_identity.py` supplies
+roster and pawn lookups to multiple extractors. It combines final manifest
+pawns with nonzero typed `SpawnedCharacter` writes on Bomb or Swiftplay
+PlayerStates in main
+`fields.parquet`. This retains earlier pawns after a reconnect. Nested,
+untyped and other-group writes are counted separately. Only pawns with
+a known manifest subject and no competing PlayerState or subject are
+assigned. A missing `players` list means an empty roster. Player GUIDs,
+entries in `character_net_guids` and accepted write clocks must be unsigned
+32-bit integers when present. A subject must be a string or null. Direct
+PlayerState lookups through `manifest_subjects` skip missing, null and zero
+actor GUIDs and reject conflicting subjects for the same nonzero GUID.
 `extract_player_effects.py`, `extract_spike_carrier.py`,
 `extract_ability_lifecycle.py`, `extract_healing_observations.py` and
-`extract_damage_events.py`: it admits every non-zero `SpawnedCharacter` value in
-main `fields.parquet` as a player body joined to the manifest `subject` (not only
-the last value, which drops a reconnecting player's earlier pawn); a pawn
-claimed by two PlayerStates or subjects is a conflict, and every user reports
-its counts with their zeros.
+`extract_damage_events.py` report identity counts including zeros.
 
 **Reload observations** recognize `ReloadState` and `ReloadStateEmpty` with
 packet endpoints, boundary labels and censor flags; `duration_ms` is null when
@@ -1322,7 +1359,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 The pre-PR sweep, and what CI runs, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1258 Rust tests (Windows), 1257 Rust tests (non-Windows), and 3249 Python tests.
+1258 Rust tests (Windows), 1257 Rust tests (non-Windows), and 4127 Python tests.
 
 **The ASCII rule is correctness, not style.** The Windows console is cp949, so a
 single non-ASCII character in a format string truncates output at that point.

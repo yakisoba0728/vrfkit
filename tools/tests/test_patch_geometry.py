@@ -44,6 +44,19 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(WireError):
             geo.compare([a, square()], (0., 0.), 415.)
 
+    def test_all_empty_hulls_have_no_origin_but_mixed_and_singleton_do(self):
+        empty = point_item(0, 0, [], [])
+        with self.assertRaises(WireError) as caught:
+            geo.compare([empty], (0., 0.), 415.)
+        self.assertEqual(str(caught.exception), "fragment_origin_ambiguous")
+        grid, cells = geo.compare([empty, square(row=1)], (0., 0.), 415.)
+        self.assertEqual((grid["origin_votes"], cells[0]["vertices"]), (4, []))
+        self.assertEqual(len(cells[1]["vertices"]), 4)
+        single = point_item(0, 0, [[0., 0., 0.]], [0.])
+        grid, cells = geo.compare([single], (0., 0.), 415.)
+        self.assertEqual(grid["origin_votes"], 1)
+        self.assertEqual(len(cells[0]["vertices"]), 1)
+
     def test_close_clips_are_separate_from_grid_corners(self):
         a = square()
         a["fields"]["ConvexHullPoints"][1][0] += .0001

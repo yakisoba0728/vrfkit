@@ -3,8 +3,8 @@ the script judges rather than reads a column (an `Owner` NetGUID is the player
 carrying the spike, nobody, or a proxy walked back through its `Instigator`);
 the plant-time carrier lookup; the failure conditions; and the whole join on a
 synthetic export whose carrier is a reconnected player's earlier pawn."""
+import contextlib
 import json
-import os
 import subprocess
 import sys
 import unittest
@@ -13,7 +13,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, denied_stat, linked_output, read_parquet, refused_symlink, run_cli
 import extract_spike_carrier as spike
 
 
@@ -272,12 +272,8 @@ class ReconnectedCarrierTests(TempDirTestCase):
                         source.write_bytes(b"unread export input")
                     before = source.read_bytes()
                     target = root / "alias.parquet" if alias else source
-                    if alias:
-                        try:
-                            target.symlink_to(source)
-                        except OSError:
-                            self.skipTest("symlink creation unavailable on this platform")
-                    with mock.patch.object(spike, "build", wraps=spike.build) as build:
+                    link = refused_symlink(target, source, "resolve") if alias else contextlib.nullcontext()
+                    with link, mock.patch.object(spike, "build", wraps=spike.build) as build:
                         code = run_cli(spike.main, "--export", root, "--out", target,
                                        prog="extract_spike_carrier.py")[0]
                     self.assertEqual(code, 1)
@@ -291,14 +287,16 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 source, target = root / "fields.parquet", root / "spike_carrier.parquet"
                 before = source.read_bytes()
                 if hard_link:
-                    os.link(source, target)
+                    context = linked_output(source, target)
                 else:
                     target.write_bytes(b"previous analysis")
-                code = run_cli(spike.main, "--export", root, "--out", target,
-                               prog="extract_spike_carrier.py")[0]
-                self.assertEqual(code, 0)
-                self.assertEqual(source.read_bytes(), before)
-                self.assertEqual(read_parquet(target).column_names, spike.SCHEMA.names)
+                    context = contextlib.nullcontext()
+                with context:
+                    code = run_cli(spike.main, "--export", root, "--out", target,
+                                   prog="extract_spike_carrier.py")[0]
+                    self.assertEqual(code, 0)
+                    self.assertEqual(source.read_bytes(), before)
+                    self.assertEqual(read_parquet(target).column_names, spike.SCHEMA.names)
 
     def test_cli_reports_unresolved_custody_at_and_after_the_drop(self):
         for plant_ms, expected in ((299, 0), (300, 1), (301, 1)):
@@ -330,6 +328,15 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 counts[parts[0]] = int(parts[1])
         self.assertEqual(counts, {"player": 2, "loose": 1, "proxy": 0, "unknown": 0})
 
+    def test_cli_escapes_an_unencodable_output_path_after_publishing(self):
+        root = self.export()
+        out = root / "\uacb0\uacfc.parquet"
+        code, stdout, err = run_cli(spike.main, "--export", root, "--out", out,
+                                    prog="extract_spike_carrier.py", encoding="cp1252")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(read_parquet(out)["owner_net_guid"].to_pylist(), [1510, 950, 45530])
+        self.assertIn(r"\uacb0\uacfc.parquet", stdout)
+
     def test_an_untyped_owner_row_is_refused_not_silently_dropped(self):
         root = self.export()
         table = read_parquet(root / "fields.parquet")
@@ -349,6 +356,32 @@ class ReconnectedCarrierTests(TempDirTestCase):
         with self.assertRaisesRegex(ValueError, "no typed value"):
             spike.build(root)
 
+    def test_a_selected_field_without_group_path_closes_the_input_when_it_fails(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows.append(dict(rows[1], group_path=None, field_name="CurrentEquippable",
+                         time_ms=150, packet_id=150))
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), root / "fields.parquet")
+        with self.assert_parquet_error(ValueError, "group_path"):
+            spike.build(root)
+        out = root / "custody.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", out, prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("group_path", err)
+        self.assertFalse(out.exists())
+
+    def test_duplicate_manifest_key_does_not_publish_custody(self):
+        root = self.export()
+        manifest = root / "manifest.json"
+        text = manifest.read_text(encoding="utf-8")
+        manifest.write_text('{"players":[],' + text.lstrip()[1:], encoding="utf-8")
+        out = root / "custody.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", out, prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate JSON key", err)
+        self.assertFalse(out.exists())
+
     def test_malformed_round_metadata_does_not_add_a_null_round(self):
         root = self.export()
         events = read_parquet(root / "events.parquet")
@@ -361,6 +394,115 @@ class ReconnectedCarrierTests(TempDirTestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("malformed roundStarted metadata: 1", stdout)
         self.assertIn("  rounds 1,", stdout)
+
+    def test_round_started_word0_is_the_round_number_not_metadata(self):
+        root = self.export()
+        pq.write_table(pa.table({
+            "group": ["roundStarted", "spikePlanted"],
+            "time1": pa.array([50, 250], pa.uint32()),
+            "metadata": ["99", None],
+            "word0": pa.array([5, None], pa.uint32()),
+        }), root / "events.parquet")
+        rows, _, malformed, _ = spike.build(root)
+        self.assertEqual({r["round_number"] for r in rows}, {5})
+        self.assertEqual(malformed, 0)
+
+    def test_legacy_events_without_word0_still_read_metadata(self):
+        root = self.export()
+        rows, _, malformed, _ = spike.build(root)
+        self.assertEqual({r["round_number"] for r in rows}, {5})
+        self.assertEqual(malformed, 0)
+
+    def test_round_number_requires_at_least_one_source(self):
+        root = self.export()
+        events = pa.table({"group": ["roundStarted"], "time1": [50], "word0": [0]})
+        path = root / "events.parquet"
+        pq.write_table(events, path)
+        self.assertEqual({r["round_number"] for r in spike.build(root)[0]}, {0})
+        pq.write_table(events.drop(["word0"]), path)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            spike.build(root)
+
+    def test_unusable_word0_does_not_fall_back_to_metadata(self):
+        for value in (None, 2**31, -1, True, "5"):
+            with self.subTest(value=value):
+                root = self.export()
+                pq.write_table(pa.table({
+                    "group": ["roundStarted"], "time1": [50],
+                    "metadata": ["5"], "word0": [value],
+                }), root / "events.parquet")
+                rows, _, malformed, _ = spike.build(root)
+                self.assertEqual({r["round_number"] for r in rows}, {None})
+                self.assertEqual(malformed, 1)
+
+    def test_missing_fields_packet_id_fails_cleanly(self):
+        root = self.export()
+        fields = read_parquet(root / "fields.parquet")
+        pq.write_table(fields.drop(["packet_id"]), root / "fields.parquet")
+        out = root / "custody.parquet"
+        code, _, err = run_cli(spike.main, "--export", root, "--out", out,
+                               prog="extract_spike_carrier.py")
+        self.assertEqual(code, 1)
+        self.assertIn("missing Parquet columns: packet_id", err)
+        self.assertIn("FAILED:", err)
+        self.assertFalse(out.exists())
+
+    def test_null_event_time_fails_cleanly(self):
+        for event in ({"group": ["roundStarted"], "metadata": ["5"]},
+                      {"group": ["spikePlanted"], "metadata": [None]}):
+            with self.subTest(group=event["group"][0]):
+                root = self.export()
+                pq.write_table(pa.table({
+                    **event, "time1": pa.array([None], pa.uint32())}),
+                    root / "events.parquet")
+                out = root / "custody.parquet"
+                code, _, err = run_cli(spike.main, "--export", root, "--out", out,
+                                       prog="extract_spike_carrier.py")
+                self.assertEqual(code, 1)
+                self.assertIn(f"missing or invalid {event['group'][0]} time", err)
+                self.assertIn("FAILED:", err)
+                self.assertFalse(out.exists())
+
+    def test_events_parquet_is_optional(self):
+        root = self.export()
+        (root / "events.parquet").unlink()
+        rows, events, malformed, _ = spike.build(root)
+        self.assertEqual(events, {})
+        self.assertEqual(malformed, 0)
+        self.assertEqual([r["owner_net_guid"] for r in rows], [1510, 950, 45530])
+        self.assertTrue(all(r["round_number"] is None for r in rows))
+
+    def test_denied_input_fails_cleanly_without_replacing_the_output(self):
+        root = self.export()
+        out = root / "custody.parquet"
+        for name in ("events.parquet", "fields.parquet", "actors.parquet", "manifest.json"):
+            with self.subTest(name=name), denied_stat(root / name):
+                self.assert_export_refused(spike.main, root, out, prior=b"previous",
+                                           prog="extract_spike_carrier.py")
+
+    def test_actors_packet_id_is_used_when_present(self):
+        root = self.export()
+        actors = read_parquet(root / "actors.parquet")
+        rows = actors.to_pylist()
+        for row in rows:
+            row["packet_id"] = row["time_ms"]
+        rows.append(dict(rows[1], time_ms=1948300, packet_id=4, event="close",
+                         class_path=None))
+        schema = actors.schema.append(pa.field("packet_id", pa.uint32()))
+        pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / "actors.parquet")
+        with self.assertRaisesRegex(ValueError, "follows actor close"):
+            spike.build(root)
+
+    def test_spawned_character_error_precedes_untyped_custody_error(self):
+        root = self.export()
+        table = read_parquet(root / "fields.parquet")
+        rows = table.to_pylist()
+        rows[0]["value_i64"] = -1
+        untyped = dict(rows[1], time_ms=150, packet_id=150, value_i64=None)
+        for ordered in ([*rows, untyped], [untyped, *rows]):
+            pq.write_table(pa.Table.from_pylist(ordered, schema=table.schema), root / "fields.parquet")
+            with self.assertRaisesRegex(ValueError, "SpawnedCharacter is not a u32 NetGUID"):
+                spike.build(root)
 
     def test_equal_time_writes_keep_packet_then_physical_row_order(self):
         for packets in ((10, 20, 30), (10, 20, 20), (10, 30, 20)):

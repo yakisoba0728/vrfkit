@@ -97,6 +97,24 @@ class ActorTests(unittest.TestCase):
         sample = witness(dict(original, field_name="Other", group_path=None, raw_bits=b"*", bit_count=8), 12, None)
         self.assertEqual(sample["raw_bits_hex"], "2a")
 
+    def test_witness_rejects_malformed_raw_bits_and_keeps_redaction(self):
+        original = row(90, "Owner", 150)
+        for bad in ("not-bytes", 1.5):
+            with self.subTest(raw_bits=bad):
+                with self.assertRaises(ValueError):
+                    witness(dict(original, raw_bits=bad), 12, 0)
+                private = witness(dict(original, field_name="UniqueId", raw_bits=bad), 12, TWO)
+                self.assertTrue(private["redacted"])
+                self.assertIsNone(private["raw_bits_hex"])
+                self.assertNotIn(TWO, repr(private))
+        self.assertIsNone(witness(dict(original, raw_bits=None), 12, None)["raw_bits_hex"])
+
+    def test_witness_cannot_classify_a_malformed_group_path_as_public(self):
+        original = row(90, "Owner", 150)
+        for group in (0, 1, b"PlayerState_C"):
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                witness(dict(original, group_path=group), 12, 0)
+
     def test_accepts_canonical_typed_unique_id_and_keeps_redaction(self):
         typed = projection(subject=ONE)
         src = [dict(row(30, "UniqueId", ONE), value_str=typed), *records()[1:]]
@@ -224,6 +242,45 @@ class ActorTests(unittest.TestCase):
             self.assertNotEqual(out[0]["status"], "decoded")
             self.assertEqual(idx.scores(90, "AggregateAssists", 30), [])
         self.assertNotEqual(read([src[0] | {"value_i64": 123}])[1][0]["status"], "decoded")
+
+    def test_one_boundaries_for_missing_simultaneous_and_conflicting_history(self):
+        idx = roster.Roster(BUILD, declarations(), REGISTRY, Actors(ACTORS))
+        at = dict(AT)
+        self.assertEqual(idx._one("UniqueId", ONE, at, 1), (None, None))
+        self.assertEqual(idx._one("UniqueId", 0, at, 1), (None, None))
+        idx.history[30, "UniqueId"].append((3, 100, 12, ONE))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 4), (30, 3))
+        self.assertEqual(idx._one("UniqueId", ONE, dict(at, time_ms=99), 4), (None, None))
+        self.assertEqual(idx._one("UniqueId", ONE, dict(at, packet_id=11), 4), (None, None))
+        idx.history[90, "UniqueId"].append((4, 100, 12, ONE))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 4), (30, 3))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 5), (None, None))
+        idx.history[30, "UniqueId"].append((5, 100, 12, TWO))
+        idx.history[90, "UniqueId"].clear()
+        self.assertEqual(idx._one("UniqueId", ONE, at, 6), (None, None))
+        self.assertEqual(idx._one("UniqueId", TWO, at, 6), (30, 5))
+        idx.history[30, "UniqueId"].append((6, 100, 12, None))
+        self.assertEqual(idx._one("UniqueId", TWO, at, 7), (None, None))
+
+    def test_one_checks_live_actor_lifetime_and_history_without_caching(self):
+        idx = roster.Roster(BUILD, declarations(), REGISTRY, Actors(ACTORS))
+        at = dict(AT)
+        idx.history[30, "UniqueId"].append((1, 100, 12, ONE))
+        idx.history[90, "UniqueId"].append((2, 100, 12, ONE))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+        idx.actors.conflicts.add(30)
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (90, 2))
+        idx.actors.conflicts.clear()
+        idx.actors.closes[30] = dict(packet_id=12, time_ms=100, channel_index=4)
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
+        idx.actors.closes[30]["channel_index"] = 99
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (90, 2))
+        del idx.actors.closes[30]
+        idx.history.pop((90, "UniqueId"))
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (30, 1))
+        del idx.history[30, "UniqueId"]
+        self.assertEqual(idx._one("UniqueId", ONE, at, 3), (None, None))
 
     def test_same_checksum_in_another_class_cannot_create_a_roster_link(self):
         bad = declarations()

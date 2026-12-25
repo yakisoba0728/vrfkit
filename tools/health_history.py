@@ -6,13 +6,14 @@ Disagreements are measurements, never an invitation to change a reported life.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from damage_arrays import LIFE
 from health_calls import BY_SECTION, CHANGE, DECAY
 
 AT = ("first_row_ordinal", "last_row_ordinal", "time_ms", "packet_id", "channel_index",
       "actor_net_guid", "object_net_guid", "function")
+POINT = (*AT, "element_index", "life_result", "event_index", "respawn_number")
 
 
 def _before(previous, item):
@@ -22,7 +23,7 @@ def _before(previous, item):
 
 
 def _point(row):
-    return {k: row[k] for k in (*AT, "element_index", "life_result", "event_index", "respawn_number")}
+    return {k: row[k] for k in POINT}
 
 
 def _compare(record, prior, element):
@@ -41,7 +42,12 @@ def _compare(record, prior, element):
         prior_to_previous=older,
         prior_to_previous_residual=older["life_result"] + change - life if older else None,
     )
-    prior[:] = [*prior[-1:], _point(record)]
+    point = _point(record)
+    if len(prior) > 1:
+        prior[0] = prior[1]
+        prior[1] = point
+    else:
+        prior.append(point)
 
 
 class _Sweep:
@@ -106,7 +112,10 @@ class Sections:
             return []
         params = call["parameters"]
         elements = params.get(LIFE, params.get(BY_SECTION, ()))
-        counts = Counter(item["ChangedComponent"] for item in elements)
+        counts = {}
+        for item in elements:
+            ref = item["ChangedComponent"]
+            counts[ref] = counts.get(ref, 0) + 1
         self._track(call, elements, counts)
         by_section = self.previous[actor]
         life = params.get("RespawnNumber" if call["function"] == CHANGE else "VictimRespawnNumber")
@@ -118,10 +127,16 @@ class Sections:
             repeated = counts[ref] > 1
             if repeated:
                 by_section.pop(key, None)
-            prior = by_section.setdefault(key, []) if ref and not repeated else []
-            record = {**{k: call[k] for k in AT}, "element_index": index, "section_net_guid": ref,
-                      "section_path": path, "section_outer_net_guid": outer, "repeated_reference": repeated,
-                      "event_index": params.get("LifeChangeEventIndex"), "respawn_number": life}
+            if ref and not repeated:
+                prior = by_section.get(key)
+                if prior is None:
+                    prior = by_section[key] = []
+            else:
+                prior = []
+            record = {k: call[k] for k in AT}
+            record.update(element_index=index, section_net_guid=ref, section_path=path,
+                          section_outer_net_guid=outer, repeated_reference=repeated,
+                          event_index=params.get("LifeChangeEventIndex"), respawn_number=life)
             _compare(record, prior, element)
             observations.append(record)
         return observations
@@ -156,28 +171,44 @@ class Intervals:
     def __init__(self):
         self.latest = {}
 
-    def observe(self, call, transform_time, balances):
+    @staticmethod
+    def leading(balances):
+        """Keep just the leading comparison while waiting for transform clocks."""
         if not balances:
             return None
         first = balances[0]
         section = first["section_net_guid"]
-        source = _source(call)
-        if not source or not section or first["repeated_reference"]:
+        if not section or first["repeated_reference"]:
             return None
+        prev = first["previous"]
+        comparison = None
+        if prev:
+            comparison = (prev["first_row_ordinal"], prev["time_ms"], first["change_for_comparison"],
+                          first["life_result"] - prev["life_result"])
+        return section, comparison
+
+    def observe(self, call, transform_time, balances):
+        return self.link(call, transform_time, self.leading(balances))
+
+    def link(self, call, transform_time, leading):
+        if leading is None or not (source := _source(call)):
+            return None
+        section, comparison = leading
         key = call["actor_net_guid"], call["object_net_guid"], section
         i, net = call["first_row_ordinal"], call["parameters"].get("NetTimestamp")
         prior = self.latest.get(key)
         self.latest[key] = (i, source, transform_time, net)
-        prev = first["previous"]
-        if not prior or not prev or prior[:2] != (prev["first_row_ordinal"], source):
+        if not prior or not comparison:
+            return None
+        ordinal, time_ms, change, difference = comparison
+        if prior[0] != ordinal or prior[1] != source:
             return None
         _, _, before, prev_net = prior
-        elapsed = call["time_ms"] - prev["time_ms"]
+        elapsed = call["time_ms"] - time_ms
         world = transform_time - before if transform_time is not None and before is not None else None
         ticks = net - prev_net if net is not None and prev_net is not None else None
-        change = first["change_for_comparison"]
         return {"first_row_ordinal": i, "previous_row_ordinal": prior[0], "section_net_guid": section,
-                "change_for_comparison": change, "balance_difference": first["life_result"] - prev["life_result"],
+                "change_for_comparison": change, "balance_difference": difference,
                 "replay_ms": elapsed, "transform_seconds": world, "net_seconds": ticks,
                 "per_replay_second": _rate(change, elapsed / 1000), "per_transform_second": _rate(change, world),
                 "per_net_second": _rate(change, ticks)}

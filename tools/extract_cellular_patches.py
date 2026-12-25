@@ -5,27 +5,23 @@ Patch links require explicit actor references. See docs/CELLULAR_PATCHES.md.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
-import json
+from contextlib import closing
 from pathlib import Path
-import sys
 
-import pyarrow as pa
-
-from atomic_io import sha256_file as sha, staged_output
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
 from cellular_activity import Activity
 import cellular_footsteps as steps
 import cellular_grid as grid
 from cellular_neighbors import analyze
 import cellular_stream as stream
-from effect_links import witness, write_line
+from effect_links import witness
 import extract_gameplay_effects as gas
 from extract_patch_effects import effects
 from inventory_slots import BUILDS
 from movement_evidence import Actors, Movement
 from replication_schema import main_declarations
-from wire_bits import WireError, load_net_guids, read_parquet
+from wire_bits import WireError, column_records, load_net_guids, read_parquet
 
 INPUTS = (*gas.INPUTS, "movement.parquet")
 SOURCES = (
@@ -111,13 +107,13 @@ def _count(kind, r, counts, states, errors):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     build = manifest["replay_build"]
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     declared = main_declarations(manifest)
     registry = load_net_guids(export, "path", "outer_net_guid")
-    actors = Actors(read_parquet(export / "actors.parquet", columns=ACTORS).to_pylist())
+    actors = Actors(column_records(read_parquet(export / "actors.parquet", columns=ACTORS)))
     targets = {None: {n for n, (path, _) in registry.items() if path == steps.FOOT}}
     reports = {k: [] for k in CALLS}
     for population, ids in (("fields", targets), ("checkpoint_fields", stream.checkpoints(export))):
@@ -134,9 +130,10 @@ def write(export, stage):
             source = sha(folder / "receipt.json")
             nested = receipt["rejection_reasons"]
             counts["effect_rejections"] = receipt["counts"]["rejected"]
-            for i, _, row, item in effects(folder, activity.patches):
-                write_line(output, activity.effect(i, row, item, actors))
-                counts["causers"] += 1
+            with closing(effects(folder, activity.patches)) as records:
+                for i, _, row, item in records:
+                    write_line(output, activity.effect(i, row, item, actors))
+                    counts["causers"] += 1
     activity.compare(Movement.read(export) if activity.steps else None)
     for kind, records in reports.items():
         with (stage / (kind + ".ndjson")).open("w", encoding="utf-8", newline="\n") as output:
@@ -159,18 +156,10 @@ def extract(export: Path, out: Path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as error:
-        print(f"cellular-patches: {error}", file=sys.stderr)
-        return 1
-    for key in ("counts", "node_states", "rejection_reasons", "effect_rejection_reasons"):
-        print(json.dumps(receipt[key], sort_keys=True))
-    return int(bool(receipt["counts"]["rejected"] or receipt["counts"]["effect_rejections"]))
+    return run_report_cli(
+        __doc__, extract, "cellular-patches", argv,
+        summaries=("counts", "node_states", "rejection_reasons", "effect_rejection_reasons"),
+        error_detail=True, failure=lambda r: r["counts"]["rejected"] or r["counts"]["effect_rejections"])
 
 
 if __name__ == "__main__":

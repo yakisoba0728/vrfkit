@@ -68,13 +68,10 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
     if output.suffix.lower() in (".vrf", ".replay") or resolved.suffix.lower() in (".vrf", ".replay"):
         raise ValueError("output must not be a replay path")
     manifest = export / "manifest.json"
-    protected = [source, manifest, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
-                 *export.glob("*.parquet")]
-    if manifest.exists():
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-        if not isinstance(document, dict):
-            raise ValueError("manifest must be a JSON object")
-        replay = document.get("source_file")
+    protected = [source, Path(__file__), Path(atomic_io.__file__), Path(arrow_json.__file__),
+                 *atomic_io.protected_tables(export)]
+    if atomic_io.path_exists(manifest):
+        replay = atomic_io.load_manifest(export).get("source_file")
         if replay is not None:
             if not isinstance(replay, str) or not replay:
                 raise ValueError("manifest source_file must be a nonempty string")
@@ -88,7 +85,7 @@ def protect_inputs(export: Path, source: Path, output: Path) -> None:
         atomic_io.refuse_input_path(output, protected)
     except ValueError as exc:
         raise ValueError("output aliases a protected input or implementation file") from exc
-    if resolved.is_file():
+    if atomic_io.is_file(resolved):
         with resolved.open("rb") as existing:
             if existing.read(4) == REPLAY_MAGIC:
                 raise ValueError("output contains a replay header")
@@ -153,13 +150,6 @@ def check_finite(batch: pa.RecordBatch, names, encodings, first_row: int) -> Non
         raise ValueError(f"non-finite number at row {first_row + offset}, column {name}")
 
 
-def _offsets(column: pa.Array) -> np.ndarray:
-    """The offsets for just this view of a variable-width byte array."""
-    dtype = np.int64 if column.type in (pa.large_binary(), _TEXT) else np.int32
-    return np.frombuffer(column.buffers()[1], dtype=dtype, count=len(column) + 1,
-                         offset=column.offset * np.dtype(dtype).itemsize)
-
-
 def _hex_tokens(column: pa.Array) -> pa.Array:
     """Hex-encode the whole data span once. Every byte becomes two ASCII bytes."""
     if pa.types.is_fixed_size_binary(column.type):
@@ -168,7 +158,7 @@ def _hex_tokens(column: pa.Array) -> pa.Array:
         stop = start + len(column) * width
         offsets = np.arange(len(column) + 1, dtype=np.int64) * (2 * width)
     else:
-        offsets = _offsets(column).astype(np.int64)
+        offsets = arrow_json.offsets(column).astype(np.int64)
         start, stop = int(offsets[0]), int(offsets[-1])
         offsets -= start
         offsets *= 2
@@ -180,13 +170,23 @@ def _hex_tokens(column: pa.Array) -> pa.Array:
     return pc.binary_join_element_wise(_QUOTE, digits, _QUOTE, _EMPTY)
 
 
-def _json_tokens(column: pa.Array) -> pa.Array:
+def _block_text_type(parts, encodings):
+    """Use 32-bit offsets only when every joined line has a fixed byte bound."""
+    fixed = {"json_integer", "json_number_finite", "json_boolean", "json_null"}
+    if not fixed.issuperset(encodings):
+        return _TEXT
+    # 32 bytes covers every finite Python float, 64-bit integer, bool and null.
+    row_bytes = sum(len(s.encode("utf-8")) for s in parts) + 32 * len(encodings)
+    return pa.string() if row_bytes * WRITE_BLOCK_ROWS < 1 << 31 else _TEXT
+
+
+def _json_tokens(column: pa.Array, text_type=_TEXT) -> pa.Array:
     """Encode distinct text and native half floats with Python's JSON rules."""
     return pa.array([None if v is None else _ENCODER.encode(v)
-                     for v in column.to_pylist()], type=_TEXT)
+                     for v in column.to_pylist()], type=text_type)
 
 
-def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
+def column_fragments(column: pa.Array, encoding: str, text_type=_TEXT) -> pa.Array:
     """JSON scalar tokens. The final join supplies the literal null for missing cells."""
     if pa.types.is_dictionary(column.type):
         # A Parquet dictionary can span many batches. Only escape values
@@ -194,7 +194,7 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
         used = column.indices.dictionary_encode()
         words = column.dictionary.take(used.dictionary)
         tokens = (_json_tokens(words) if encoding == "json_string"
-                  else column_fragments(words, encoding))
+                  else column_fragments(words, encoding, text_type))
         return tokens.take(used.indices)
     if encoding == "json_string":
         # Plain UTF-8 in Arrow can still repeat for thousands of rows.
@@ -202,46 +202,39 @@ def column_fragments(column: pa.Array, encoding: str) -> pa.Array:
         words = column.dictionary_encode()
         return _json_tokens(words.dictionary).take(words.indices)
     if encoding in ("json_integer", "json_boolean"):
-        return pc.cast(column, _TEXT)
+        return pc.cast(column, text_type)
     if column.type == pa.float16():
         # On older Arrow, half floats reach the strict JSON encoder as
         # NumPy scalars. Keep its refusal instead of silently widening them.
-        return _json_tokens(column)
+        return _json_tokens(column, text_type)
     if encoding == "json_number_finite":
         if column.type == pa.float32():
-            tokens, indices = arrow_json.float32_tokens(column, repr, text_type=_TEXT)
-            return tokens.take(indices)
-        # Keep -0.0 distinct, then widen as to_pylist does.
-        used = column.view(pa.uint64()).dictionary_encode()
-        values = used.dictionary.view(column.type).to_numpy(zero_copy_only=False)
-        return pa.array(list(map(repr, values.tolist())), type=_TEXT).take(used.indices)
+            tokens, indices = arrow_json.float32_tokens(column, repr, text_type=text_type)
+        else:
+            tokens, indices = arrow_json.float64_tokens(column, repr, text_type=text_type)
+        return tokens.take(indices)
     if encoding == "hex":
         return _hex_tokens(column)
     if encoding == "json_null":
-        return pa.nulls(len(column), type=_TEXT)
+        return pa.nulls(len(column), type=text_type)
     raise ValueError(f"unsupported encoding: {encoding}")
 
 
-def write_block(handle, batch, prefixes, encodings, suffix, float_groups) -> None:
+def write_block(handle, batch, template, encodings, float_groups) -> None:
     """Join rows directly in Arrow and write the contiguous UTF-8 data once."""
     columns = batch.columns
     shared = {}
+    text_type = template.text_type
     for group in float_groups:
         # Coordinates and angles often repeat. Format each bit pattern
         # once for the group, retaining just slices of the joined text.
-        values = pa.concat_arrays([columns[i] for i in group])
-        text = column_fragments(values, "json_number_finite")
+        text = column_fragments(pa.concat_arrays([columns[i] for i in group]), "json_number_finite", text_type)
         for offset, i in enumerate(group):
             shared[i] = text.slice(offset * batch.num_rows, batch.num_rows)
 
-    parts = []
-    for i, (prefix, column, encoding) in enumerate(zip(prefixes, columns, encodings, strict=True)):
-        token = shared[i] if i in shared else column_fragments(column, encoding)
-        parts.extend((prefix, token))
-    lines = pc.binary_join_element_wise(*parts, suffix, _EMPTY, null_handling="replace",
-                                        null_replacement="null")
-    offsets = _offsets(lines)
-    handle.write(memoryview(lines.buffers()[2])[offsets[0]:offsets[-1]])
+    tokens = [shared[i] if i in shared else column_fragments(column, encoding, text_type)
+              for i, (column, encoding) in enumerate(zip(columns, encodings, strict=True))]
+    template.write(handle, tokens)
 
 
 def export_jsonl(export: Path, output: Path, *, table: str = "fields",
@@ -278,12 +271,11 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
         }
         rows = 0
         encode = _ENCODER.encode
-        prefixes = [
-            pa.scalar(('{"type":"row","values":{' if index == 0 else ",")
-                      + encode(name) + ":", type=_TEXT)
-            for index, name in enumerate(names)
-        ]
-        suffix = pa.scalar("}}\n", type=_TEXT)
+        parts = [('{"type":"row","values":{' if i == 0 else ",") + encode(name) + ":"
+                 for i, name in enumerate(names)]
+        parts.append("}}\n")
+        template = arrow_json.LineTemplate(parts, min(WRITE_BLOCK_ROWS, batch_size, expected_rows),
+                                           _block_text_type(parts, encodings))
 
         def write(handle):
             nonlocal rows
@@ -297,7 +289,7 @@ def export_jsonl(export: Path, output: Path, *, table: str = "fields",
                 check_finite(batch, names, encodings, rows)
                 for start in range(0, batch.num_rows, WRITE_BLOCK_ROWS):
                     write_block(handle, batch.slice(start, WRITE_BLOCK_ROWS),
-                                prefixes, encodings, suffix, float_groups)
+                                template, encodings, float_groups)
                 rows += batch.num_rows
                 del batch
             if rows != expected_rows:
@@ -319,8 +311,8 @@ def main(argv=None) -> int:
     try:
         result = export_jsonl(args.export, args.out, table=args.table,
                               columns=args.columns, batch_size=args.batch_size)
-    except (OSError, ValueError, TypeError) as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, TypeError, pa.ArrowException) as exc:
+        atomic_io.console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"OK: {result['rows']} rows, {result['columns']} columns")
     return 0

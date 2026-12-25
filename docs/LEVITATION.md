@@ -6,10 +6,12 @@ python tools/extract_levitation.py --export-dir export --out-dir lift --with-eff
 ```
 
 Use a fresh directory outside the export. `windows.ndjson` preserves raw
-property and RPC parameter windows, including rejects. `zones.ndjson`
-contains the cast, the reported characters and their independent movement
-and force observations. `pickups.ndjson` follows individual ground items
-through the proxy pool. `--with-effects` adds the
+property and RPC parameter windows, including rejects. Redacted evidence
+omits the bytes. For windows retained in full, a `raw_bits` value that is
+neither binary nor null stops publication. `zones.ndjson` contains the
+cast, the reported characters and their independent movement and force
+observations. `pickups.ndjson` follows individual ground items through the
+proxy pool. `--with-effects` adds the
 [gameplay effect report](GAS_AND_PATCHVOLUME_INVESTIGATION.md) in `effects/`
 and matches explicit context references. Physical row ordinals are zero
 based within each input table. Keep these reports private.

@@ -4,9 +4,8 @@ import struct
 import unittest
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, run_cli, write_rows
 from test_armor_sections import LIVE, call, scope
 from test_armor_wire import (BASIC, BUILD, CNC, NATIVE, PLASMA, REGISTRY, body, command, direct,
                              full_pool, lives, opening, pool, preserved, source)
@@ -31,7 +30,7 @@ def fixture(root, fields=None, corrupt=None):
     src.mkdir()
 
     def write(key, rows, schema=None):
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), src / (key + ".parquet"), row_group_size=3)
+        write_rows(src / (key + ".parquet"), rows, schema, row_group_size=3)
 
     decl, sizes = scope()
     groups = [dict(path=g, fields=[dict(handle=h, name=n, compatible_checksum=c)
@@ -185,6 +184,11 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(read(out, "changes"), [])
         self.assertIsNone(read(out, "damage")[0]["event"]["element_count"])
 
+    def test_failed_observation_write_closes_the_reader(self):
+        src = fixture(self.tmp())
+        with self.assert_failed_write_closes_readers(tool, "observations.ndjson") as out:
+            tool.extract(src, out)
+
     def test_output_protection_and_replay_local_main_registry(self):
         root = self.tmp()
         src = fixture(root)
@@ -197,6 +201,35 @@ class IntegrationTests(TempDirTestCase):
 
         with self.assertRaises(ValueError):
             self.report(corrupt=duplicate)
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp()))
+
+
+class MaskTests(unittest.TestCase):
+    def test_dictionary_and_plain_masks_select_the_same_rows(self):
+        damage = sorted(tool.sections.NAMES)[0]
+        rows = [
+            (BASIC, "any", 0),
+            (PLASMA, "x", 11),
+            (PLASMA, "Owner", 99),
+            (PLASMA, "Other", 99),
+            (tool.sections.CNC, damage, 0),
+            (tool.sections.CNC, "Other", 0),
+            ("/Other", "Owner", 11),
+            (None, "Owner", 11),
+            (PLASMA, None, None),
+        ]
+        groups, names, handles = map(pa.array, zip(*rows))
+        columns = ["group_path", "field_name", "handle"]
+        plain = pa.record_batch([groups, names, handles], names=columns)
+        encoded = pa.record_batch([groups.dictionary_encode(), names.dictionary_encode(), handles], names=columns)
+        for checkpoint, expected in (
+                (False, [True, True, True, False, True, False, False, None, False]),
+                (True, [True, True, True, False, False, False, False, False, False])):
+            with self.subTest(checkpoint=checkpoint):
+                self.assertEqual(tool._mask(plain, checkpoint).to_pylist(), expected)
+                self.assertEqual(tool._mask(encoded, checkpoint).to_pylist(), expected)
 
 
 if __name__ == "__main__":

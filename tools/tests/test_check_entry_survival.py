@@ -5,14 +5,13 @@ not observed, moved -- and asserts the category as well as the exit code: a
 vanished group exits 0 too, so an exit code alone would pass with the move
 detection deleted.
 """
-import contextlib
-import io
 import json
 import re
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 import check_entry_survival as guard
 
 REFS = ["Owner", "Instigator", "AttachParent", "Controller"]
@@ -52,6 +51,12 @@ def judge(replays, cat):
 
 def run(replays, cat, expected=()):
     return run_cli(lambda _: guard.run(replays, cat, list(expected), guard.LoadStats()))
+
+
+def repo_catalog():
+    """Parse the same repository tables once for repeated CLI calls within one test."""
+    catalog = guard.load_catalog(guard.Sources.from_repo())
+    return mock.patch.object(guard, "load_catalog", return_value=catalog)
 
 
 def categories(judgement):
@@ -123,6 +128,17 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(categories(judgement),
                          [("13.02", f"table|{OLD}|Deployed", "moved", True)])
         self.assertIn("rare", judgement.findings[0].successors[0].rule)
+
+    def test_rarity_counts_groups_across_the_window_once_per_pair(self):
+        pair = [("Owner", 99, 11), ("Owner", 99, 12)]
+        cat = catalog(table(OLD, "Owner", GUID))
+        for last, category in (("second", "moved"), ("third", "vanished")):
+            with self.subTest(last=last):
+                reps = [replay("13.01", {OLD: pair, "first": pair, "second": pair}),
+                        replay("13.02", {OLD: pair, last: pair}),
+                        replay("13.03", {"unrelated": pair})]
+                _, judgement = judge(reps, cat)
+                self.assertEqual([f.category for f in judgement.findings], [category])
 
     def test_a_generic_field_does_not_nominate_a_successor(self):
         """`Owner` sits on hundreds of groups; a new class declaring it is not
@@ -259,6 +275,21 @@ class ExpectedListTests(TempDirTestCase):
         with self.assertRaises(ValueError):
             guard.load_expected(path)
 
+    def test_wrong_types_in_the_expected_list_are_refused(self):
+        path = self.tmp() / "expected.json"
+        cases = [([], "no `expected` list"), (None, "no `expected` list")]
+        for key in ("entry", "build"):
+            for value in (None, True, 7, ["x"]):
+                cases.append(({"expected": [{**self.ITEM, key: value}]}, f"has no {key}"))
+        for payload, message in cases:
+            with self.subTest(payload=payload):
+                path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+                with self.assertRaisesRegex(ValueError, message):
+                    guard.load_expected(path)
+        code, _, err = run_cli(guard.main, "--expected", path)
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED: expected list:", err)
+
     def test_every_committed_item_names_a_real_entry(self):
         """An item whose entry the tables no longer hold can never match, so
         it would read STALE on every corpus rather than say why."""
@@ -288,6 +319,27 @@ class ReportTests(unittest.TestCase):
         self.assertIn("0 field row(s) joining no group", out)
         self.assertIn("field(s) (0 without a name or checksum)", out)
         self.assertIn("OK:", out)
+
+    def test_checksum_and_group_only_contexts_count_every_replay(self):
+        """Checksum contexts come from groups carried anywhere in the input,
+        while remap and alias contexts are per replay."""
+        remap = "/Game/RemapTarget.Target_ClassNetCache"
+        alias = "/Game/Old.Old_C"
+        cat = catalog(
+            guard.Entry("checksum", checksum=11, ftype=BOOL),
+            guard.Entry("remap", remap),
+            guard.Entry("alias", alias))
+        reps = (many("13.01", 20, {STATE: [("Deployed", 11, 3)]})
+                + many("13.02", 20, {STATE: [("Other", 12, 4)]}))
+        _, judgement = judge(iter(reps), cat)
+        self.assertEqual(categories(judgement),
+                         [("13.02", "checksum|11", "field-missing", True)])
+        code, out, _ = run_cli(lambda _: guard.run(
+            reps, cat, [], guard.LoadStats(), show=r"checksum\|11|remap|alias"))
+        self.assertEqual(code, 1)
+        self.assertIn("checksum 11\n    20/20 0/20", out)
+        self.assertIn(f"remap {remap}\n    0/20 0/20", out)
+        self.assertIn(f"alias {alias}\n    0/20 0/20", out)
 
     def test_pass_and_fail_do_not_look_alike(self):
         cat = catalog(table(STATE, "bArmed"))
@@ -355,6 +407,15 @@ class ResolutionTests(unittest.TestCase):
 
 
 class ParseTests(unittest.TestCase):
+    def test_normalize_type_strips_ascii_and_unicode_whitespace(self):
+        self.assertEqual(guard.normalize_type("FieldType::Float"), "FieldType::Float")
+        self.assertEqual(guard.normalize_type("FieldType::Vector { scale: 1, }"),
+                         "FieldType::Vector{scale:1}")
+        self.assertEqual(guard.normalize_type("FieldType::Vector\u00a0{ scale: 1 }"),
+                         "FieldType::Vector{scale:1}")
+        self.assertEqual(guard.normalize_type("Field\u00a0Type"), "FieldType")
+        self.assertEqual(guard.normalize_type("FieldType::Float\x1f"), "FieldType::Float")
+
     def test_the_real_tables_parse_completely(self):
         cat = guard.load_catalog(guard.Sources.from_repo())
         kinds = cat.by_kind()
@@ -496,20 +557,18 @@ class RegionTests(TempDirTestCase):
         return root
 
     def test_a_china_export_in_the_root_does_not_fail_a_global_run(self):
+        self.enterContext(repo_catalog())
         root = self.write_mixed_root()
         report = root.parent / "report.json"
         for argv in (["--json", str(report)], ["--compare", "13.01", "13.02"]):
             with self.subTest(argv=argv):
-                with contextlib.redirect_stdout(io.StringIO()) as out, \
-                        contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = guard.main(["--root", str(root), *argv])
-                self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-                self.assertIn("region: global; exports skipped as another region: 3", out.getvalue())
+                code, out, err = run_cli(guard.main, "--root", root, *argv)
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("region: global; exports skipped as another region: 3", out)
         # The skipped exports are listed per build.
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            guard.main(["--root", str(root), "--json", str(report)])
-        self.assertIn("exports skipped as another region: 3", out.getvalue())
-        self.assertIn("  ++Ares-Core+release-china-13.02: 2", out.getvalue())
+        _, out, _ = run_cli(guard.main, "--root", root, "--json", report)
+        self.assertIn("exports skipped as another region: 3", out)
+        self.assertIn("  ++Ares-Core+release-china-13.02: 2", out)
         self.assertEqual([b["build"] for b in json.loads(report.read_text(encoding="utf-8"))["builds"]],
                          ["12.08", "13.01", "13.02"])
 
@@ -533,51 +592,90 @@ class RegionTests(TempDirTestCase):
                 guard.parse_compare(values, region)
 
     def test_a_china_compare_selects_the_china_exports_not_the_global_ones(self):
+        self.enterContext(repo_catalog())
         root = self.write_mixed_root()
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
-                               "china-13.02", "--expected", str(root.parent / "none.json")])
-        text = out.getvalue()
-        self.assertEqual(code, 1, text + err.getvalue())  # the missing expected list is its own failure
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            empty = root.parent / "empty-expected.json"
-            empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-            code = guard.main(["--root", str(root), "--region", "china", "--compare", "china-13.01",
-                               "china-13.02", "--expected", str(empty)])
-        text = out.getvalue()
-        self.assertEqual(code, 0, text + err.getvalue())
-        self.assertIn("focused comparison china-13.01 -> china-13.02", text)
-        self.assertIn("entry survival: 3 export(s), 2 builds", text)
-        self.assertIn("china-13.02   china-13.01 (1)", text)  # the window names the lineage too
+        code, out, err = run_cli(
+            guard.main, "--root", root, "--region", "china", "--compare", "china-13.01",
+            "china-13.02", "--expected", root.parent / "none.json")
+        self.assertEqual(code, 1, out + err)  # the missing expected list is its own failure
+        empty = root.parent / "empty-expected.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        code, out, err = run_cli(
+            guard.main, "--root", root, "--region", "china", "--compare", "china-13.01",
+            "china-13.02", "--expected", empty)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("focused comparison china-13.01 -> china-13.02", out)
+        self.assertIn("entry survival: 3 export(s), 2 builds", out)
+        self.assertIn("china-13.02   china-13.01 (1)", out)  # the window names the lineage too
         # An unprefixed compare under --region china is a usage error, not a silent empty run.
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china", "--compare", "13.01", "13.02",
-                               "--expected", str(empty)])
+        code, _, err = run_cli(
+            guard.main, "--root", root, "--region", "china", "--compare", "13.01", "13.02",
+            "--expected", empty)
         self.assertEqual(code, 2)
-        self.assertIn("names global releases but --region is china", err.getvalue())
+        self.assertIn("names global releases but --region is china", err)
 
     def test_the_china_region_judges_only_china_and_reports_the_rest(self):
         root = self.write_mixed_root()
         empty = root.parent / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china", "--expected", str(empty)])
-        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
-        text = out.getvalue()
-        self.assertIn("region: china; exports skipped as another region: 36", text)
-        self.assertIn("entry survival: 3 export(s), 2 builds", text)
+        code, out, err = run_cli(guard.main, "--root", root, "--region", "china", "--expected", empty)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("region: china; exports skipped as another region: 36", out)
+        self.assertIn("entry survival: 3 export(s), 2 builds", out)
 
     def test_a_region_with_no_export_fails_loudly(self):
         root = self.tmp() / "exports"
         write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--region", "china"])
+        code, _, err = run_cli(guard.main, "--root", root, "--region", "china")
         self.assertEqual(code, 2)
-        self.assertIn("FAILED", err.getvalue())
+        self.assertIn("FAILED", err)
+
+    def test_reference_windows_stay_inside_one_region(self):
+        """The china window is filled from china replays only, repeated roots
+        do not inflate the sample, and each build's exports add up."""
+        tmp = self.tmp()
+        root = tmp / "exports"
+        for build, count, prefix in (("china-12.08", 2, "cn-old"),
+                                     ("china-13.01", 15, "cn-a"),
+                                     ("china-13.02", 15, "cn-b"),
+                                     ("china-13.03", 15, "cn-c")):
+            for i in range(count):
+                write_export(root / f"{prefix}{i}", build, {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "global-old", "12.08", {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "global-a", "13.01", {STATE: [("bArmed", 11, 3)]})
+        empty = tmp / "empty.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        report = tmp / "report.json"
+        code, out, err = run_cli(
+            guard.main, "--root", str(root), "--root", str(root), "--region", "china",
+            "--expected", str(empty), "--json", str(report))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("exports skipped as another region: 2", out)
+        builds = json.loads(report.read_text(encoding="utf-8"))["builds"]
+        self.assertEqual([(b["build"], b["replays"], b["reference"]) for b in builds], [
+            ("china-12.08", 2, []),
+            ("china-13.01", 15, ["china-12.08"]),
+            ("china-13.02", 15, ["china-13.01", "china-12.08"]),
+            ("china-13.03", 15, ["china-13.02", "china-13.01"]),
+        ])
 
 
 class LoadTests(TempDirTestCase):
+    def test_join_uses_values_across_checkpoint_row_group_dictionaries(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        directory = self.tmp() / "export"
+        write_export(directory, "13.01", {}, checkpoint=(
+            [(0, 0, 5, STATE), (0, 1, 6, OLD)],
+            [(0, 0, 5, 1, 10, "One"), (0, 1, 6, 2, 20, "Two")]))
+        for table, name in (("groups", "group_path"), ("fields", "rendered_name")):
+            path = directory / f"checkpoint_export_{table}.parquet"
+            rows = read_parquet(path)
+            chunks = [dictionary_columns(rows.slice(i, 1), name) for i in range(2)]
+            pq.write_table(pa.concat_tables(chunks), path, row_group_size=1)
+        result = guard.load_export(directory, guard.LoadStats())
+        self.assertEqual(result.fields, {(STATE, "One", 10, 1), (OLD, "Two", 20, 2)})
+
     def test_a_checkpoint_only_declaration_counts_and_joins_on_the_ordinal(self):
         new = "/Game/New.New_C"
         tmp = self.tmp()
@@ -629,12 +727,60 @@ class LoadTests(TempDirTestCase):
         self.write_incomplete(root / "b", "13.02")
         empty = tmp / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--expected", str(empty)])
-        self.assertEqual(code, 1, out.getvalue() + err.getvalue())
-        self.assertIn("with 6 field(s) (4 without a name or checksum)", out.getvalue())
-        self.assertIn("without a name or checksum -- the input is inconsistent", err.getvalue())
+        code, out, err = run_cli(guard.main, "--root", root, "--expected", empty)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("with 6 field(s) (4 without a name or checksum)", out)
+        self.assertIn("without a name or checksum -- the input is inconsistent", err)
+
+    def test_malformed_manifest_does_not_replace_a_survival_report(self):
+        self.enterContext(repo_catalog())
+        root = self.tmp()
+        for build in ("13.01", "13.02"):
+            write_export(root / build, build, {STATE: [("bArmed", 11, 3)]})
+        path = root / "13.02" / "manifest.json"
+        expected, report = root / "empty.json", root / "report.json"
+        expected.write_text('{"expected": []}', encoding="utf-8")
+        report.write_bytes(b"keep")
+        manifest = json.loads(path.read_bytes())
+
+        def groups(value):
+            return json.dumps(dict(manifest, net_field_export_groups=value))
+
+        cases = ["[]", "null", groups(0), groups({}), groups([None]),
+                 groups([{"fields": []}]), groups([{"path": 123, "fields": []}])]
+        cases.extend(groups([{"path": STATE, "fields": value}]) for value in (None, {}, "x", [0]))
+        field = manifest["net_field_export_groups"][0]["fields"][0]
+        for change in ({"handle": []}, {"handle": True}, {"handle": -1},
+                       {"handle": 1 << 32}, {"compatible_checksum": 1 << 32}):
+            cases.append(groups([{"path": STATE, "fields": [dict(field, **change)]}]))
+        cases.extend(groups([])[:-1] + ', "x": ' + value + "}" for value in ('1, "x": 2', "NaN", "1e309"))
+        for raw in cases:
+            path.write_text(raw, encoding="utf-8")
+            for options in ((), ("--compare", "13.01", "13.02")):
+                with self.subTest(raw=raw, options=options):
+                    code, out, err = run_cli(guard.main, "--root", root, "--expected", expected,
+                                             "--json", report, *options)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("FAILED:", err)
+                    self.assertEqual(report.read_bytes(), b"keep")
+
+    def test_compare_checks_group_shapes_only_in_selected_releases(self):
+        root = self.tmp()
+        for build in ("13.00", "13.01", "13.02"):
+            write_export(root / build, build, {STATE: []})
+            path = root / build / "manifest.json"
+            data = json.loads(path.read_bytes())
+            group, = data["net_field_export_groups"]
+            del group["fields"]
+            if build == "13.00":
+                group["path"] = 123
+            path.write_text(json.dumps(data), encoding="utf-8")
+        expected = root / "empty.json"
+        expected.write_text('{"expected": []}', encoding="utf-8")
+        code, out, err = run_cli(guard.main, "--root", root, "--compare", "13.01", "13.02",
+                                 "--expected", expected)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("1 other exports excluded", out)
 
     def test_a_checkpoint_field_joining_no_or_no_one_group_fails_the_run(self):
         cat = catalog(table(STATE, "bArmed"))
@@ -643,11 +789,10 @@ class LoadTests(TempDirTestCase):
         for counter in ("orphan_checkpoint_fields", "path_index_mismatches",
                         "repeated_checkpoint_groups"):
             with self.subTest(counter=counter):
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err):
-                    code = guard.run(reps, cat, [], guard.LoadStats(**{counter: 1}))
+                code, _, err = run_cli(
+                    lambda _: guard.run(reps, cat, [], guard.LoadStats(**{counter: 1})))
                 self.assertEqual(code, 1)
-                self.assertIn("join no group", err.getvalue())
+                self.assertIn("join no group", err)
 
     def test_discovery_skips_and_lists_interrupted_exports(self):
         root = self.tmp()
@@ -659,31 +804,58 @@ class LoadTests(TempDirTestCase):
         self.assertEqual([p.name for p in found], ["a"])
         self.assertEqual([p.name for p in stats.skipped], [".a.vrfkit-staging-12-3"])
 
+    def test_duplicate_version_and_compare_errors_keep_their_precedence(self):
+        """A wrong compare set still reports the compare error before the
+        duplicate-version error the same input raises on a normal run."""
+        self.enterContext(repo_catalog())
+        tmp = self.tmp()
+        root = tmp / "exports"
+        write_export(root / "a", "13.01", {STATE: [("bArmed", 11, 3)]})
+        write_export(root / "b", "13.02", {STATE: [("bArmed", 11, 3)]})
+        (root / "c").mkdir(parents=True)
+        (root / "c" / "manifest.json").write_text(json.dumps({
+            "replay_build": "++Other+release-13.02",
+            "net_field_export_groups": [{"path": STATE, "fields": [
+                {"handle": 3, "name": "bArmed", "compatible_checksum": 11}]}]}),
+            encoding="utf-8")
+        empty = tmp / "empty.json"
+        empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
+        code, _, err = run_cli(guard.main, "--root", str(root), "--expected", str(empty))
+        self.assertEqual(code, 2)
+        self.assertIn("two build strings carry the same version", err)
+        code, _, err = run_cli(guard.main, "--root", str(root), "--compare", "13.01", "13.02",
+                               "--expected", str(empty))
+        self.assertEqual(code, 2)
+        self.assertIn("--compare requires one distinct build per requested release", err)
+        self.assertNotIn("same version", err)
+
     def test_main_reads_the_real_tables_and_the_committed_expected_list(self):
         """End to end: every committed item names a finding this input
         reproduces through the real tables, so each reads `expected`; with an
         empty list the run fails."""
+        self.enterContext(repo_catalog())
         tmp = self.tmp()
         root = tmp / "exports"
         write_committed_findings(root)
         empty = tmp / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
         report = tmp / "report.json"
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            focused = ["--root", str(root), "--compare", "13.01", "13.02"]
-            self.assertEqual(guard.main(focused + ["--root", str(root), "--json", str(report)]), 0)
-            self.assertEqual(guard.main(focused + ["--expected", str(empty)]), 1)
-            self.assertEqual(guard.main(focused + ["--json", str(empty), "--expected", str(empty)]), 2)
-            self.assertEqual(guard.main(["--root", str(root), "--compare", "13.01", "13.11"]), 2)
+        focused = ["--root", str(root), "--compare", "13.01", "13.02"]
+        self.assertEqual(run_cli(
+            guard.main, *focused, "--root", root, "--json", report)[0], 0)
+        self.assertEqual(run_cli(
+            guard.main, *focused, "--expected", empty)[0], 1)
+        self.assertEqual(run_cli(
+            guard.main, *focused, "--json", empty, "--expected", empty)[0], 2)
+        self.assertEqual(run_cli(
+            guard.main, "--root", root, "--compare", "13.01", "13.11")[0], 2)
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["stale_expected"], [])
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            listed = guard.main(["--root", str(root), "--json", str(report)])
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            unlisted = guard.main(["--root", str(root), "--expected", str(empty)])
+        listed, out, _ = run_cli(guard.main, "--root", root, "--json", report)
+        unlisted, _, err = run_cli(guard.main, "--root", root, "--expected", empty)
         data = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual(listed, 0, out.getvalue())
+        self.assertEqual(listed, 0, out)
         self.assertEqual(unlisted, 1)
-        self.assertIn("FAILED: 2 entr(y/ies)", err.getvalue())
+        self.assertIn("FAILED: 2 entr(y/ies)", err)
         self.assertEqual(data["stale_expected"], [])
         economy = [f for f in data["findings"] if f["entry"].endswith("|TeamEconomy")]
         self.assertEqual([(f["category"], f["evidenced"], f["expected"]) for f in economy],
@@ -696,8 +868,8 @@ class LoadTests(TempDirTestCase):
                           for f in stopped], [("moved", "lost", True, True)])
         self.assertEqual(stopped[0]["successors"][0]["group"], CAGE_NEW)
         self.assertEqual(stopped[0]["coverage_detail"], "the successor does not declare HasStopped")
-        self.assertRegex(out.getvalue(), r"expected\s+lost\s+table\s+HasStopped: the successor "
-                                         r"does not declare HasStopped")
+        self.assertRegex(out, r"expected\s+lost\s+table\s+HasStopped: the successor "
+                              r"does not declare HasStopped")
         self.assertEqual(sum(f["fails"] for f in data["findings"]), 0)
 
     def test_failures_name_the_expected_list_that_was_read(self):
@@ -710,18 +882,18 @@ class LoadTests(TempDirTestCase):
         write_committed_findings(root)
         path = tmp / "other_expected.json"
         path.write_text(json.dumps({"expected": [stale]}), encoding="utf-8")
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            code = guard.main(["--root", str(root), "--expected", str(path)])
+        code, _, err = run_cli(guard.main, "--root", root, "--expected", path)
         self.assertEqual(code, 1)
-        failed = [line for line in err.getvalue().splitlines() if line.startswith("FAILED:")]
-        self.assertEqual(len(failed), 2, err.getvalue())
+        failed = [line for line in err.splitlines() if line.startswith("FAILED:")]
+        self.assertEqual(len(failed), 2, err)
         self.assertIn("are not in other_expected.json", failed[0])
         self.assertIn("item(s) of other_expected.json match no failing finding", failed[1])
-        self.assertNotIn(guard.EXPECTED_JSON.name, err.getvalue())
+        self.assertNotIn(guard.EXPECTED_JSON.name, err)
 
     def test_each_committed_item_is_needed(self):
         """Drop either committed item and its finding fails the run by name --
         the list honours HasStopped only while the item is there."""
+        self.enterContext(repo_catalog())
         items = json.loads(guard.EXPECTED_JSON.read_text(encoding="utf-8"))["expected"]
         # Not a size pin: `write_committed_findings` must reproduce every
         # committed item, so an item added to the list fails here naming what
@@ -737,13 +909,11 @@ class LoadTests(TempDirTestCase):
                 path = tmp / "partial.json"
                 path.write_text(json.dumps({"expected": [i for i in items if i is not dropped]}),
                                 encoding="utf-8")
-                with contextlib.redirect_stdout(io.StringIO()) as out, \
-                        contextlib.redirect_stderr(io.StringIO()) as err:
-                    code = guard.main(["--root", str(root), "--expected", str(path)])
+                code, out, err = run_cli(guard.main, "--root", root, "--expected", path)
                 self.assertEqual(code, 1)
-                self.assertIn("FAILED: 1 entr(y/ies)", err.getvalue())
-                self.assertNotIn("STALE", err.getvalue())
-                self.assertRegex(out.getvalue(), rf"FAIL\s.*\b{name}\b")
+                self.assertIn("FAILED: 1 entr(y/ies)", err)
+                self.assertNotIn("STALE", err)
+                self.assertRegex(out, rf"FAIL\s.*\b{name}\b")
 
 
 #: Cypher's cage-trap projectile before and after the 13.01 move, with the

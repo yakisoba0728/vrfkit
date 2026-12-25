@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 
 import support
-from connection_changes import changes
+from connection_changes import VOTE_KEYS, changes
 from wire_bits import WireError
 
 
@@ -168,6 +168,19 @@ class ChangesTests(unittest.TestCase):
                          [vote(actor=20, owner_ordinal=1, array_ordinal=2)])
         self.assertEqual(rows[1]["votes"], [])
 
+    def test_each_snapshot_is_copied_before_yielding_its_first_change(self):
+        other = vote(actor=24)
+        stream = changes(FakeTimeline({10: {8: (vote(),), 14: (other,)}}), (8, 14))
+        self.assertEqual(next(stream)["player_state_net_guid"], 8)
+        other["status"] = 3
+        self.assertEqual(next(stream)["votes"], [vote(actor=24)])
+
+    def test_emitted_vote_key_order_follows_canonical_keys(self):
+        source = dict(reversed(list(vote(actor=20, owner_ordinal=1,
+                                         array_ordinal=2).items())))
+        rows = list(changes(FakeTimeline({10: {8: (source,)}}), (8,)))
+        self.assertEqual(list(rows[0]["votes"][0]), list(VOTE_KEYS))
+
 
 class ValidationTests(unittest.TestCase):
     def assert_invalid(self, timeline, players=(8,)):
@@ -249,6 +262,13 @@ class ValidationTests(unittest.TestCase):
         same_ordinal = dict(base)
         same_ordinal["array_row_ordinal"] = same_ordinal["owner_row_ordinal"]
         self.assert_bad_vote(same_ordinal)
+
+    def test_unchanged_later_snapshot_still_validates_votes(self):
+        valid = vote(actor=20, owner_ordinal=1, array_ordinal=2,
+                     owner_time=10, array_time=10)
+        malformed = dict(valid, status=5)
+        timeline = FakeTimeline({10: {8: (valid,)}, 20: {8: (malformed,)}})
+        self.assert_invalid(timeline)
 
     def test_invalid_vote_order_snapshot_keys_and_tuples(self):
         first = vote(actor=24, owner_ordinal=1, array_ordinal=2)

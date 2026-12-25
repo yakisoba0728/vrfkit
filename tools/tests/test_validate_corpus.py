@@ -2,11 +2,12 @@
 must fail the run, not print a WARNING beside exit 0."""
 import collections
 import contextlib
+import os
 import sys
 import unittest
+from unittest import mock
 
-
-from support import TempDirTestCase, run_cli
+from support import CONSOLE_CASES, TempDirTestCase, run_cli
 import validate_corpus as guard
 
 
@@ -59,7 +60,85 @@ ORACLE PASS RATE: 100.000000%
         self.assertIn("Branch", error)
 
 
+class OracleOutputTests(unittest.TestCase):
+    SUMMARY = """\
+  Branch:               ++Ares-Core+release-13.01
+  Total content blocks: 100
+    Malformed framing:  0
+  Skipped bits:         0
+  Fields emitted:       50
+  RPCs emitted:         10
+  ORACLE PASS RATE:     100.000000% (100 / 100 blocks passed)
+"""
+
+    def test_the_rust_summary_parses(self):
+        for newline in ("\n", "\r\n"):
+            parsed, error = guard.parse_oracle_output(self.SUMMARY.replace("\n", newline))
+            self.assertIsNone(error)
+            self.assertEqual(parsed["blocks"].group(1), "100")
+            self.assertEqual(parsed["rate"].group(1), "100.000000")
+
+    def test_malformed_pass_rates_are_controlled_failures(self):
+        for rate in (".", "1.2.3", "-1.000000", "NaN", "100.000001",
+                     "9" * 400 + ".000000"):
+            with self.subTest(rate=rate):
+                text = self.SUMMARY.replace("100.000000%", f"{rate}%")
+                parsed, error = guard.parse_oracle_output(text)
+                self.assertIsNone(parsed)
+                self.assertIn("ORACLE PASS RATE", error)
+
+    def test_summary_values_cannot_borrow_the_next_line(self):
+        cases = {
+            "Branch": self.SUMMARY.replace(
+                "Branch:               ++Ares-Core+release-13.01", "Branch:"),
+            "ORACLE PASS RATE": self.SUMMARY.replace(
+                "ORACLE PASS RATE:     100.000000% (100 / 100 blocks passed)",
+                "ORACLE PASS RATE:\n100.000000%"),
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                parsed, error = guard.parse_oracle_output(text)
+                self.assertIsNone(parsed)
+                self.assertIn(label, error)
+
+    def test_counter_values_are_whole_numbers(self):
+        for bad in ("0.5", "9" * 5000, str(2**64)):
+            text = self.SUMMARY.replace("Malformed framing:  0", "Malformed framing:  " + bad)
+            parsed, error = guard.parse_oracle_output(text)
+            self.assertIsNone(error)
+            self.assertIsNone(parsed["malformed"])
+
+    def test_duplicate_or_out_of_range_claims_cannot_certify_a_replay(self):
+        for suffix in ("Branch: ++Ares-Core+release-13.02", "Branch:",
+                       "ORACLE PASS RATE: 0%", "ORACLE PASS RATE:", "Fields emitted: 0"):
+            with self.subTest(suffix=suffix):
+                parsed, error = guard.parse_oracle_output(self.SUMMARY + suffix)
+                self.assertIsNone(parsed)
+                self.assertIn(suffix.split(":")[0], error)
+        for counters in (f"{2**64} / 100", f"100 / {2**64}"):
+            with self.subTest(counters=counters):
+                parsed, error = guard.parse_oracle_output(self.SUMMARY.replace("100 / 100", counters))
+                self.assertIsNone(parsed)
+                self.assertIn("ORACLE PASS RATE", error)
+
+
 class ArgParsingTests(unittest.TestCase):
+    def test_negative_limit_or_invalid_job_count_fails_before_discovery(self):
+        for extra, jobs in ((["-1"], "1"), ([], "many"), ([], "-2")):
+            with (self.subTest(extra=extra, jobs=jobs),
+                  mock.patch.dict(os.environ, VRFKIT_JOBS=jobs),
+                  mock.patch.object(guard.corpus_scan, "discover") as discover):
+                with self.assertRaises(SystemExit) as stop:
+                    run_cli(guard.main, "validate_corpus.py", "exe", "corpus", *extra)
+                self.assertEqual(stop.exception.code, 2)
+                discover.assert_not_called()
+
+    def test_empty_and_zero_jobs_keep_the_cpu_default_and_positive_jobs_are_capped(self):
+        for jobs, expected in (("", 4), ("0", 4), ("1", 1), ("30", 16)):
+            with (self.subTest(jobs=jobs), mock.patch.dict(os.environ, VRFKIT_JOBS=jobs),
+                  mock.patch.object(os, "cpu_count", return_value=6)):
+                self.assertEqual(guard.parse_args(["script", "exe", "root"]).jobs, expected)
+
     def test_flags_are_opt_in_and_the_limit_still_parses_positionally(self):
         """Discovery recursion and redaction are explicit, opt-in flags, and
         `<exe> <corpus> [limit]` must keep working."""
@@ -92,11 +171,14 @@ if "badexit" in name:
 print("Branch: ++Ares-Core+release-13.01")
 print("Total content blocks: 100")
 if "missingmalformed" not in name:
-    print("Malformed framing:  0")
+    print("Malformed framing:  0.5" if "junkmalformed" in name else "Malformed framing:  0")
 print("Skipped bits:  " + {"a": "12", "b": "3671"}.get(name.partition("skips")[0], "0"))
 print("Fields emitted: 50")
 print("RPCs emitted: 10")
-print("ORACLE PASS RATE: 100.000000%")
+if "badrate" in name:
+    print("ORACLE PASS RATE: 1.2.3%")
+else:
+    print("ORACLE PASS RATE: 100.000000%")
 '''
 
 
@@ -114,9 +196,11 @@ class MainWiringTests(TempDirTestCase):
     def make_replay(self, name: str) -> None:
         (self.corpus / name).write_bytes(b"not a real replay")
 
-    def run_main(self, limit: str | None = None):
+    def run_main(self, limit: str | None = None, *, encoding=None, corpus=None, extra_args=()):
+        root = self.corpus if corpus is None else corpus
         extra = () if limit is None else (limit,)
-        code, out, _ = run_cli(guard.main, "validate_corpus.py", sys.executable, self.corpus, *extra, merged=True)
+        code, out, _ = run_cli(guard.main, "validate_corpus.py", sys.executable, root,
+                               *extra, *extra_args, merged=True, encoding=encoding)
         return code, out
 
     def test_a_clean_sweep_exits_zero(self):
@@ -151,7 +235,54 @@ class MainWiringTests(TempDirTestCase):
         self.assertIn("FAILED", output)
         self.assertIn("malformed", output)
 
+    def test_a_malformed_pass_rate_is_a_controlled_failure_not_a_traceback(self):
+        self.make_replay("badrate.vrf")
+        code, output = self.run_main()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("FAILED", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_a_malformed_counter_is_not_truncated_to_a_number(self):
+        self.make_replay("junkmalformed.vrf")
+        code, output = self.run_main()
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("FAILED", output)
+        self.assertIn("malformed", output)
+
+    def test_non_ascii_paths_and_labels_on_a_restricted_console(self):
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                root = self.root / encoding / name
+                root.mkdir(parents=True)
+                (root / "a.vrf").write_bytes(b"not a real replay")
+                code, out = self.run_main(encoding=encoding, corpus=root)
+                self.assertEqual(code, 0, out)
+                self.assertIn(escaped, out)
+                (root / "a.vrf").unlink()
+                (root / f"badexit-{name}.vrf").write_bytes(b"not a real replay")
+                code, out = self.run_main(encoding=encoding, corpus=root)
+                self.assertEqual(code, 1, out)
+                self.assertIn("badexit-" + escaped, out)
+                self.assertNotIn("Traceback", out)
+                code, out = self.run_main(encoding=encoding, corpus=root,
+                                          extra_args=["--redact-identifiers"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("replay-0001", out)
+                self.assertNotIn(escaped, out)
+
     def test_an_empty_corpus_is_a_controlled_failure_not_a_silent_pass(self):
         with self.assertRaises(SystemExit) as caught:
             guard.main(["validate_corpus.py", sys.executable, str(self.corpus)])
         self.assertIn("no .vrf under", str(caught.exception))
+
+    def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
+        for redact in (False, True):
+            extra = ("--redact-identifiers",) if redact else ()
+            with (self.subTest(redact=redact),
+                  mock.patch.object(guard.corpus_scan, "discover",
+                                    side_effect=PermissionError("private-A-IDENTIFIER"))):
+                code, output = self.run_main(extra_args=extra)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAILED", output)
+                self.assertIn("PermissionError", output)
+                self.assertEqual("private-A-IDENTIFIER" in output, not redact)

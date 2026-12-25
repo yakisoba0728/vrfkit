@@ -7,9 +7,9 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
 from wire_bits import WireError
-from wire_fixtures import BitWriter, array, field_row, packed
+from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, malformed_windows, packed
 import test_input_actions as inputs
 import movement_effects as wire
 from movement_evidence import Actors
@@ -207,6 +207,14 @@ class MovementEffectTests(unittest.TestCase):
                 decoded(events=[*actors(), extra])
         self.assertEqual(decoded(events=[*actors(), dict(actors()[1], event="dormant")])["actor_net_guid"], 40)
 
+    def test_position_and_rotation_require_exact_binary_windows(self):
+        for i, reason in ((4, "effect_position_width"), (5, "effect_rotation")):
+            for bad in malformed_windows(rows()[i]):
+                source = rows()
+                source[i] = bad
+                with self.subTest(row=bad), self.assertRaisesRegex(WireError, f"^{reason}$"):
+                    decoded(source)
+
     def test_all_windows_consume_exactly_and_rotation_padding_is_zero(self):
         for i in range(7):
             for delta in (-1, 1, 8):
@@ -245,6 +253,29 @@ class MovementEffectTests(unittest.TestCase):
             bad = rows()
             bad[i][key] = value
             with self.assertRaises(WireError):
+                decoded(bad)
+
+    def test_signed_zero_float_json_matches_rust_writer(self):
+        # Rust push_f64 renders -0.0 as the JSON token "-0".
+        for raw, token, agrees in ((-0., "-0", True), (0., "-0", False), (-0., "0", False)):
+            source = rows(floats=((223, raw), (225, 7)))
+            source[2]["value_str"] = '[{"tag":223,"value":%s},{"tag":225,"value":7}]' % token
+            if agrees:
+                self.assertEqual(struct.pack("<f", decoded(source)["intensity"]), struct.pack("<f", -0.))
+            else:
+                with self.assertRaisesRegex(WireError, "effect_array_text"):
+                    decoded(source)
+
+    def test_json_object_tags_and_guids_require_integers(self):
+        objects = '[{"tag":220,"value":40},{"tag":221,"value":42},{"tag":222,"value":44},{"tag":65535,"value":55}]'
+        source = rows()
+        source[3]["value_str"] = objects
+        self.assertEqual(decoded(source)["actor_net_guid"], 40)
+        for text in (objects.replace('"tag":220', '"tag":220.0'),
+                     objects.replace('"value":40', '"value":40.0')):
+            bad = rows()
+            bad[3]["value_str"] = text
+            with self.assertRaisesRegex(WireError, "effect_array_text"):
                 decoded(bad)
 
 
@@ -289,6 +320,9 @@ def records(out):
 
 
 class ExtractionTests(TempDirTestCase):
+    def test_selected_window_requires_binary_data(self):
+        self.assert_rejects_nonbinary_window(tool.extract, fixture(self.tmp(), rows(), before=[], press=None))
+
     def extract(self, calls, **kwargs):
         root = self.tmp()
         receipt = tool.extract(fixture(root, calls, **kwargs), root / "out")
@@ -370,6 +404,38 @@ class ExtractionTests(TempDirTestCase):
             _, (event,) = self.extract(rows() + after)
             self.assertIsNone(event["later_equipment"])
 
+    def test_dictionary_fields_keep_selection_and_nulls(self):
+        root = self.tmp()
+        src = fixture(root, rows())
+        plain = tool.extract(src, root / "plain")
+        path = src / "fields.parquet"
+        pq.write_table(dictionary_columns(read_parquet(path), "field_name", "group_path"), path)
+        encoded = tool.extract(src, root / "encoded")
+        self.assertEqual(encoded["counts"], plain["counts"])
+        self.assertEqual(encoded["effects_sha256"], plain["effects_sha256"])
+        selected = [field_row(field_name=n, group_path=g, handle=h) for n, g, h in (
+            (wire.CALL + ".EffectContainer", wire.CNC, 2), (tool.EQUIP, wire.CNC, 2),
+            ("Other", "other", 2), (None, wire.CNC, 2), ("Other", "other", None))]
+        table = pa.Table.from_pylist(selected, schema=FIELD_SCHEMA)
+        pq.write_table(dictionary_columns(table, "field_name", "group_path"), path)
+        self.assertEqual([i for i, _ in tool._fields(src)], [0, 1, 3])
+
+    def test_identity_error_precedence_and_missing_keys(self):
+        with self.assertRaisesRegex(WireError, "effect_declaration"):
+            decoded(rows()[:1], decl={**DECL, CNC: {}})
+        with self.assertRaisesRegex(WireError, "effect_parameters"):
+            decoded(rows()[:1])
+        bad = rows()
+        del bad[0]["time_ms"]
+        with self.assertRaises(KeyError):
+            decoded(bad)
+        bad = rows()
+        del bad[1]["time_ms"]
+        items = list(enumerate(bad, 900))
+        items[1] = (19, bad[1])
+        with self.assertRaisesRegex(WireError, "effect_member"):
+            wire.Decoder(BUILD, DECL, WORLD, Actors(actors())).decode(items)
+
     def test_back_to_back_calls_and_missing_middle_row(self):
         body = rows()
         damaged = body[:3] + [field_row(field_name="gap", group_path="other", handle=0)] + body[4:]
@@ -396,3 +462,6 @@ class ExtractionTests(TempDirTestCase):
             tool.extract(src, out)
         with self.assertRaises(ValueError):
             tool.extract(src, src / "new")
+
+    def test_malformed_manifest_is_rejected(self):
+        self.assert_rejects_bad_manifest(tool.extract, fixture(self.tmp(), []))

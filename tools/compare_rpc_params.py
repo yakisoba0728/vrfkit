@@ -31,19 +31,20 @@ Usage:
 """
 
 import collections
-import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from atomic_io import console, iter_json_objects, load_manifest  # noqa: E402
 from compare_combat_report import (  # noqa: E402
     REFERENCE_DIR, missing_input, parse_args, verdict)
 from to_valplay_bundle import REGIONAL_DAMAGE_MAP as REGIONAL_DAMAGE_NAMES  # noqa: E402
+from wire_bits import iter_selected, text_mask  # noqa: E402
 
 #: The export's rpc_received lines for `RPCS_TO_CHECK` (the whole events.ndjson
 #: works too); its manifest.json must stay beside it, for the replay's SHA-256.
@@ -95,15 +96,21 @@ def norm(v, vtype):
     """Normalise a value for multiset comparison."""
     if v is None:
         return None
-    if vtype == "int":
+    if vtype == "enum_byte" and isinstance(v, str):
+        # An unknown C# name stays a string and compares as a difference.
+        return REGIONAL_DAMAGE_MAP.get(v, v)
+    if type(v) not in (int, float, bool) or (type(v) is float and not math.isfinite(v)):
+        raise ValueError(f"invalid {vtype} RPC value")
+    if vtype in ("int", "enum_byte"):
+        if int(v) != v:
+            raise ValueError("fractional RPC integer")
         return int(v)
     if vtype == "float":
         return round(float(v), FLOAT_PLACES)
     if vtype == "bool":
-        return 1 if v else 0
-    if vtype == "enum_byte":
-        # An unknown C# name stays a str, so it differs rather than guesses.
-        return REGIONAL_DAMAGE_MAP.get(v, v) if isinstance(v, str) else int(v)
+        if v not in (0, 1):
+            raise ValueError("invalid RPC boolean")
+        return int(v)
     return str(v)
 
 
@@ -162,6 +169,9 @@ def record_key(packet_id, actor_net_guid, object_net_guid, channel, function):
     """The identity both sides share. An RPC on the actor itself has no
     subobject: the C# export reports the actor GUID as its object and vrfkit
     leaves `object_net_guid` null, so both are read as the actor."""
+    for value in (packet_id, actor_net_guid, object_net_guid, channel):
+        if value is not None and type(value) is not int:
+            raise ValueError("expected integer RPC coordinates")
     if object_net_guid is None:
         object_net_guid = actor_net_guid
     return (packet_id, actor_net_guid, object_net_guid, channel, function)
@@ -170,29 +180,29 @@ def record_key(packet_id, actor_net_guid, object_net_guid, channel, function):
 def load_cs_records(path):
     """C# rpc_received lines as `[(key, {param: normalised value})]`."""
     records = []
-    with Path(path).open("r", encoding="utf-8") as f:
-        for line in f:
-            if "rpc_received" not in line:
-                continue
-            rec = json.loads(line)
-            if rec.get("type") != "rpc_received":
-                continue
-            func = rec.get("function_name", "")
-            if func not in RPCS_TO_CHECK:
-                continue
-            payload = rec.get("payload", {})
-            if not payload:
-                continue
-            params = {}
-            for pname, vtype in RPCS_TO_CHECK[func]:
-                val = payload.get(pname)
-                if val is None:
-                    val = payload.get(CS_FIELD_ALIASES.get(pname))
-                if val is not None:
-                    params[pname] = norm(val, vtype)
-            key = record_key(rec.get("packet_id"), rec.get("actor_net_guid"),
-                             rec.get("object_net_guid"), rec.get("channel"), func)
-            records.append((key, params))
+    for rec in iter_json_objects(Path(path), "rpc_received"):
+        if rec.get("type") != "rpc_received":
+            continue
+        func = rec.get("function_name", "")
+        if func not in RPCS_TO_CHECK:
+            continue
+        payload = rec.get("payload")
+        if payload is None:  # Undecoded reference calls carry no parameters.
+            continue
+        if not isinstance(payload, dict):
+            raise ValueError("expected an RPC payload object")
+        if not payload:
+            continue
+        params = {}
+        for pname, vtype in RPCS_TO_CHECK[func]:
+            val = payload.get(pname)
+            if val is None:
+                val = payload.get(CS_FIELD_ALIASES.get(pname))
+            if val is not None:
+                params[pname] = norm(val, vtype)
+        key = record_key(rec.get("packet_id"), rec.get("actor_net_guid"),
+                         rec.get("object_net_guid"), rec.get("channel"), func)
+        records.append((key, params))
     return records
 
 
@@ -206,25 +216,24 @@ def load_rust_records(path):
     columns = ["packet_id", "channel_index", "actor_net_guid", "object_net_guid",
                "field_name", "value_i64", "value_f64", "value_bool", "value_str"]
     vtypes = {func: dict(params) for func, params in RPCS_TO_CHECK.items()}
-    wanted = [f"{func}.{param}" for func, params in vtypes.items() for param in params]
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        t = source.read(columns=columns)
-    # Only the compared parameter rows, in file order, become Python objects.
-    names = t.column("field_name").cast(pa.string())
-    t = t.filter(pc.fill_null(pc.is_in(names, value_set=pa.array(wanted)), False))
-    cols = {name: t.column(name).to_pylist() for name in columns}
+    wanted = pa.array([f"{func}.{param}" for func, params in vtypes.items() for param in params])
 
+    def mask(batch):
+        return text_mask(batch, "field_name", pc.is_in, wanted)
+
+    # Only the compared parameter rows, in file order, become Python objects.
     records = []
     current_key, current = None, None
-    for i, field_name in enumerate(cols["field_name"]):
+    for _ordinal, row in iter_selected(path, columns, mask, require_columns=True):
+        field_name = row["field_name"]
         func, param = field_name.split(".", 1)
         vtype = vtypes[func][param]
-        key = record_key(cols["packet_id"][i], cols["actor_net_guid"][i],
-                         cols["object_net_guid"][i], cols["channel_index"][i], func)
+        key = record_key(row["packet_id"], row["actor_net_guid"],
+                         row["object_net_guid"], row["channel_index"], func)
         if key != current_key or param in current:
             current_key, current = key, {}
             records.append((key, current))
-        current[param] = norm(cols[RUST_VALUE_COLUMN[vtype]][i], vtype)
+        current[param] = norm(row[RUST_VALUE_COLUMN[vtype]], vtype)
     return records
 
 
@@ -285,10 +294,10 @@ def reference_replay_sha256(reference):
     replay it describes."""
     manifest = Path(reference).with_name("manifest.json")
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data = load_manifest(manifest.parent)
     except (OSError, ValueError) as e:
         return None, f"{manifest} could not be read ({e.__class__.__name__})"
-    sha = data.get("source_sha256") if isinstance(data, dict) else None
+    sha = data.get("source_sha256")
     if not (isinstance(sha, str) and len(sha) == 64
             and all(c in "0123456789abcdefABCDEF" for c in sha)):
         return None, f"{manifest} has no SHA-256 source_sha256"
@@ -335,15 +344,19 @@ def main(argv=None, *, cs_records=None, rust_records=None, rpcs=None,
         if missing_input(reference if cs_records is None else None,
                          parquet if rust_records is None else None):
             return 2
-        print(f"C# source: {reference}")
-        print(f"Rust source: {parquet}")
+        console(f"C# source: {reference}")
+        console(f"Rust source: {parquet}")
         replay_sha256, source = reference_replay_sha256(reference)
-        cs_records = load_cs_records(reference) if cs_records is None else cs_records
-        rust_records = load_rust_records(parquet) if rust_records is None else rust_records
+        try:
+            cs_records = load_cs_records(reference) if cs_records is None else cs_records
+            rust_records = load_rust_records(parquet) if rust_records is None else rust_records
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, pa.ArrowException) as exc:
+            console(f"FAILED: {exc}", file=sys.stderr)
+            return 2
     else:
         source = "given by the caller" if replay_sha256 else "not given"
 
-    print(f"Replay: {replay_sha256 or 'UNKNOWN'} ({source})")
+    console(f"Replay: {replay_sha256 or 'UNKNOWN'} ({source})")
     if replay_sha256 is None:
         # Neither applicable nor checkable: which replay these records come
         # from is exactly what an entry is keyed on.

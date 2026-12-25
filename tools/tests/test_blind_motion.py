@@ -3,10 +3,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase
+from support import TempDirTestCase, write_rows
 from blind_assets import DECOY, GUIDE
 from blind_fixtures import BODY, MODERN, actor
 from blind_motion import Motion
@@ -54,10 +51,10 @@ class PoseTests(TempDirTestCase):
                   hold(time_ms=2001, packet_id=91, field_name="other")]
         # Move the last hold after the write in physical field order too.
         e = entry(first_parent_ordinal=3)
-        pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), out / "fields.parquet", row_group_size=1)
+        write_rows(out / "fields.parquet", fields, FIELD_SCHEMA, row_group_size=1)
         moves = [sample(126), sample(127), sample(128, character_net_guid=204), sample(128),
                  sample(143), sample(144, yaw=180.), sample(128, time_ms=15000, packet_id=500)]
-        pq.write_table(pa.Table.from_pylist(moves), out / "movement.parquet", row_group_size=2)
+        write_rows(out / "movement.parquet", moves, row_group_size=2)
         motion = Motion.read(out, roster(), [e])
         self.assertEqual([r["physical_row_ordinal"] for r in motion.holds], [2, 3, 4])
         self.assertEqual(motion.holds[2]["status"], "movement_write_scope")
@@ -106,6 +103,41 @@ class PoseTests(TempDirTestCase):
                   entry(participants=dict(target=dict(controlled_pawn=None, body={"character_net_guid": 2})))):
             self.assertIsNone(motion.compare(e))
         self.assertFalse(Motion.read(self.tmp(), roster(), [entry(checkpoint_index=0)]).holds)
+
+    def test_dictionary_encoded_hold_names_select_the_same_rows(self):
+        e = entry()
+        fields = [field_row(), hold(actor_net_guid=204), hold(), hold(time_ms=2000, packet_id=90),
+                  hold(time_ms=2001, packet_id=91, compatible_checksum=1)]
+        moves = [sample(127), sample(128)]
+        results = []
+        for encoded in (False, True):
+            out = self.tmp()
+            write_rows(out / "fields.parquet", fields, FIELD_SCHEMA,
+                       dictionary=("field_name",) if encoded else (), row_group_size=2)
+            write_rows(out / "movement.parquet", moves, row_group_size=1)
+            motion = Motion.read(out, roster(), [e])
+            results.append((motion.holds, motion.compare(e)))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([r["physical_row_ordinal"] for r in results[0][0]], [2, 3, 4])
+
+    def test_missing_group_path_closes_the_input(self):
+        out = self.tmp()
+        schema = FIELD_SCHEMA.remove(FIELD_SCHEMA.get_field_index("group_path"))
+        write_rows(out / "fields.parquet", [hold()], schema)
+        write_rows(out / "movement.parquet", [sample(127), sample(128)])
+        with self.assert_parquet_error(KeyError, "group_path"):
+            Motion.read(out, roster(), [entry()])
+
+    def test_malformed_movement_integers_are_rejected(self):
+        cases = [("time_ms", 1000.5), ("packet_id", -1), ("character_net_guid", 200.0),
+                 ("timestamp", 127.0), ("timestamp", 2**32 + 127)]
+        for column, value in cases:
+            with self.subTest(column=column, value=value):
+                out = self.tmp()
+                write_rows(out / "fields.parquet", [hold()], FIELD_SCHEMA)
+                write_rows(out / "movement.parquet", [sample(127) | {column: value}, sample(128)])
+                with self.assert_parquet_error(ValueError):
+                    Motion.read(out, roster(), [entry()])
 
     def test_age_and_heading_require_the_same_source(self):
         motion = observations([sample(127), sample(128)])

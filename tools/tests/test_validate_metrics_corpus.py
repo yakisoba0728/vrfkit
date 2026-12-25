@@ -2,6 +2,8 @@
 even when another completes, and a previous run's output is never read as
 this run's (see `fresh_dir`).
 """
+import contextlib
+import importlib.util
 import json
 import sys
 import unittest
@@ -10,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import DEEP_JSON, TempDirTestCase, denied_listing, denied_stat, link_denied, run_cli
 import validate_metrics_corpus as guard
 
 OK = {"id": "a", "stage": "ok", "elapsed_s": 1.0, "sections": {"combat": "EXACT"}}
@@ -78,6 +80,47 @@ class UnsafeReplayIdTests(TempDirTestCase):
         self.assertEqual(result["stage"], "input", result)
         self.assertTrue((export / "keep.txt").is_file())
         self.assertTrue((bundle / "keep.txt").is_file())
+
+
+class ReferenceInputTests(TempDirTestCase):
+    def setUp(self):
+        root = self.tmp()
+        self.reference = root / "exports" / "a" / "metrics.json"
+        self.enterContext(mock.patch.multiple(
+            guard, REPO=root / "repo", EXPORTS=root / "exports",
+            VRF_DIR=root / "replays", VRFKIT=Path(sys.executable)))
+        guard.VRF_DIR.mkdir(parents=True)
+        self.reference.parent.mkdir(parents=True)
+        (guard.VRF_DIR / "a.vrf").write_bytes(b"replay")
+
+    def _process_reference(self, payload):
+        if isinstance(payload, bytes):
+            self.reference.write_bytes(payload)
+        else:
+            self.reference.write_text(payload, encoding="utf-8")
+        return guard.process("a")
+
+    def test_integer_overflow_is_an_input_failure(self):
+        result = self._process_reference('{"x": ' + "9" * 5000 + "}")
+        self.assertEqual(result["stage"], "input", result)
+        self.assertIn("invalid reference", result["error"])
+
+    def test_deep_nesting_is_an_input_failure(self):
+        result = self._process_reference('{"x": ' + DEEP_JSON + "}")
+        self.assertEqual(result["stage"], "input", result)
+        self.assertIn("invalid reference", result["error"])
+
+    def test_non_object_shapes_are_input_failures(self):
+        for payload in ("[]", "null", '"text"', "1", "true"):
+            with self.subTest(payload=payload):
+                result = self._process_reference(payload)
+                self.assertEqual(result["stage"], "input", result)
+                self.assertEqual(result["error"], "reference is not an object")
+
+    def test_invalid_utf8_is_an_input_failure(self):
+        result = self._process_reference(b'{"x": "\xff"}')
+        self.assertEqual(result["stage"], "input", result)
+        self.assertIn("invalid reference", result["error"])
 
 
 class FailureTests(unittest.TestCase):
@@ -179,10 +222,10 @@ class MainWiringTests(TempDirTestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def run_main(self, only=("a", "b"), extra=()):
+    def run_main(self, only=("a", "b"), extra=(), encoding=None):
         only = [arg for r in only for arg in ("--only", r)]
         code, out, _ = run_cli(guard.main, "--jobs", "1", *extra, *only,
-                               prog="validate_metrics_corpus.py", merged=True)
+                               prog="validate_metrics_corpus.py", merged=True, encoding=encoding)
         return code, out
 
     def test_one_completed_replay_does_not_mask_a_dead_one(self):
@@ -191,6 +234,71 @@ class MainWiringTests(TempDirTestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAILED", output)
         self.assertIn("b", output)
+
+    def test_a_worker_oserror_is_reported_per_replay(self):
+        def process_stub(replay_id):
+            if replay_id == "b":
+                raise OSError("boom")
+            return OK
+        with mock.patch.object(guard, "process", side_effect=process_stub):
+            code, output = self.run_main(only=("a", "b"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("b  FAILED at worker", output)
+        summary = json.loads(
+            (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
+
+    def test_programming_errors_still_propagate(self):
+        with mock.patch.object(guard, "process", side_effect=RuntimeError("unexpected")), \
+                self.assertRaisesRegex(RuntimeError, "unexpected"):
+            self.run_main(only=("a",))
+
+    def test_missing_and_dangling_metrics_references_are_still_skipped(self):
+        for name in ("missing", "dangling"):
+            export = guard.EXPORTS / name
+            export.mkdir()
+            (guard.VRF_DIR / f"{name}.vrf").write_bytes(b"replay")
+        try:
+            (guard.EXPORTS / "dangling" / "metrics.json").symlink_to(self.root / "absent")
+        except OSError as exc:
+            if not link_denied(exc):
+                raise
+        self.assertEqual(guard.discover(), ["a"])
+
+    def test_discovery_denial_fails_cleanly_before_workers_or_summary(self):
+        (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
+        blocked = guard.EXPORTS / "b"
+        blocked.mkdir()
+        (blocked / "metrics.json").write_text("{}", encoding="utf-8")
+        summary = self.root / "out" / "xval_summary.json"
+        summary.parent.mkdir()
+        original = b'{"previous": true}'
+        for target in (blocked, blocked / "metrics.json", guard.EXPORTS, guard.VRF_DIR):
+            deny = denied_listing if target in (guard.EXPORTS, guard.VRF_DIR) else denied_stat
+            with self.subTest(target=target.name), deny(target):
+                summary.write_bytes(original)
+                self.run_calls.clear()
+                code, output, _ = run_cli(guard.main, "--jobs", "1",
+                                          prog="validate_metrics_corpus.py", merged=True)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED", output)
+                self.assertNotIn("Traceback", output)
+                self.assertNotIn("replays compared", output)
+                self.assertEqual(summary.read_bytes(), original)
+                self.assertEqual(self.run_calls, [])
+
+    def test_overflowing_reference_does_not_abort_other_replays(self):
+        (guard.VRF_DIR / "b.vrf").write_bytes(b"replay")
+        (guard.EXPORTS / "b").mkdir()
+        (guard.EXPORTS / "b" / "metrics.json").write_text(
+            '{"x": ' + "9" * 5000 + "}", encoding="utf-8")
+        code, output = self.run_main(only=("a", "b"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("b  FAILED at input", output)
+        self.assertIn("a  1/2 exact", output)
+        summary = json.loads(
+            (self.root / "out" / "xval_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in summary["replays"]], ["a"])
 
     def test_pinned_summary_alias_is_refused_before_work_starts(self):
         out = self.root / "out"
@@ -220,6 +328,21 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(pinned.read_bytes(), original)
                 self.assertEqual(self.run_calls, [])
 
+    def test_invalid_pool_or_negative_limit_fails_before_work(self):
+        for key, value in (("--limit", "-1"), ("--jobs", "-1"), ("--jobs", "0")):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_main(extra=[key, value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertFalse(self.run_calls)
+
+    def test_zero_limit_fails_before_workers_or_summary(self):
+        code, output = self.run_main(extra=["--limit", "0"])
+        self.assertEqual(code, 2, output)
+        self.assertIn("no replays", output)
+        self.assertFalse(self.run_calls)
+        self.assertFalse((self.root / "out" / "xval_summary.json").exists())
+
     def test_deduplicate_before_limit_and_keep_requested_order(self):
         code, output = self.run_main(("a", "a", "b"), ["--limit", "2"])
         self.assertEqual(code, 1, output)
@@ -245,6 +368,14 @@ class MainWiringTests(TempDirTestCase):
                 got, output = self.run_main(("a",), ["--expect-exact", str(pinned)])
                 self.assertEqual(got, code, output)
 
+    def test_summary_writes_and_reports_an_unencodable_path_on_a_strict_console(self):
+        repo = self.root / "\uacb0\uacfc"
+        with mock.patch.object(guard, "REPO", repo):
+            code, output = self.run_main(only=("a",), encoding="cp1252")
+        self.assertEqual(code, 0, output)
+        self.assertTrue((repo / "out" / "xval_summary.json").is_file())
+        self.assertIn("\\uacb0\\uacfc", output)
+
     def test_all_replays_completing_exits_zero(self):
         code, output = self.run_main(only=("a",))
         self.assertEqual(code, 0, output)
@@ -260,3 +391,27 @@ class MainWiringTests(TempDirTestCase):
                 [sys.executable, str(guard.cmb.COMPUTE_METRICS), str(bundle_dir)],
             ],
         )
+
+
+class ValplayEnvTests(TempDirTestCase):
+    def _run(self, env):
+        root = self.tmp()
+        spec = importlib.util.spec_from_file_location("iso_xval", guard.__file__)
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict("os.environ", {} if env is None else {"VRFKIT_VALPLAY_DIR": env},
+                             clear=env is None), contextlib.chdir(root):
+            spec.loader.exec_module(mod)
+            with mock.patch.multiple(mod, REPO=root, VRFKIT=Path(sys.executable),
+                                     ProcessPoolExecutor=_SyncPool), \
+                    mock.patch.object(mod, "process", return_value=OK) as process:
+                code, out, _ = run_cli(mod.main, "--jobs", "1", "--only", "a",
+                                       prog="validate_metrics_corpus.py", merged=True)
+        return code, out, process
+
+    def test_valplay_env_blank_rejects_only_before_workers_but_dot_is_valid(self):
+        for env, expected in ((None, 2), ("", 2), ("   ", 2), (".", 0)):
+            with self.subTest(env=env):
+                code, out, process = self._run(env)
+                self.assertEqual((code, process.called), (expected, expected == 0), out)
+                if expected == 2:
+                    self.assertIn("VRFKIT_VALPLAY_DIR", out)

@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import support
 from movement_evidence import Actors
 import resource_respawns as lives
+from wire_bits import InputError
 from wire_fixtures import FIELD_SCHEMA, field_row
 
 BODY = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
@@ -150,6 +151,15 @@ class RespawnTests(unittest.TestCase):
 
 
 class SignalStream(support.TempDirTestCase):
+    def test_only_uint32_coordinates_can_enter_the_signal_history(self):
+        for key in ("packet_id", "time_ms"):
+            for value in (-1, 2**32, False, 180.0):
+                with self.subTest(key=key, value=value):
+                    signal = lives.Signals(setup())
+                    with self.assertRaisesRegex(InputError, key):
+                        signal.observe(3, respawn(**{key: value}))
+                    self.assertFalse(signal.by_time)
+
     def test_original_coordinates_and_independent_routing(self):
         export = self.tmp()
         events = [dict(group="other", payload_name=None), ultimate(150)]
@@ -167,3 +177,16 @@ class SignalStream(support.TempDirTestCase):
         self.assertIsNone(stream[-1][1]["difference"])
         sig.bodies.clear()
         self.assertEqual(list(sig.records(self.tmp(), events)), [])
+
+    def test_null_life_clock_is_input_error(self):
+        for change in (dict(time_ms=None), dict(packet_id=None)):
+            with self.subTest(change=change):
+                export = self.tmp()
+                rows = [field_row(group_path="other"), respawn(50, 0, 5), respawn(**change)]
+                pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA),
+                               export / "fields.parquet", row_group_size=1)
+                with self.assert_parquet_error(InputError):
+                    stream = lives.Signals(setup()).records(export, [])
+                    kind, row = next(stream)
+                    self.assertEqual((kind, row["physical_row_ordinal"]), ("respawns", 1))
+                    next(stream)

@@ -101,25 +101,31 @@ class Roster:
     def scores(self, actor, key, time_ms):
         return self.counters.get((actor, key, time_ms), [])
 
-    def _prior(self, actor, key, row, i):
-        seq = self.history.get((actor, key), ())
+    def _prior(self, actor, key, row, i, target=None):
+        seq = self.history.get((actor, key))
+        if not seq:
+            return None, None
         n = bisect_left(seq, (i,))
         if n:
             ordinal, time, packet, value = seq[n - 1]
             if (time <= row["time_ms"] and packet <= row["packet_id"]
-                    and value is not None and self.actors.at(actor, row)):
+                    and value is not None and (target is None or value == target)
+                    and self.actors.at(actor, row)):
                 return value, ordinal
         return None, None
 
     def _one(self, key, target, row, i):
         if not target:
             return None, None
-        found = []
+        found = None
         for state in self.states:
-            value, prior = self._prior(state, key, row, i)
-            if value == target:
-                found.append((state, prior))
-        return found[0] if len(found) == 1 else (None, None)
+            value, ordinal = self._prior(state, key, row, i, target)
+            if value is None:
+                continue
+            if found is not None:
+                return None, None
+            found = (state, ordinal)
+        return found if found is not None else (None, None)
 
     def resolve(self, subject, row, i):
         state, prior = self._one("UniqueId", subject, row, i)

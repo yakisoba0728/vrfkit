@@ -7,8 +7,8 @@ describe a reference, never create or veto one. See docs/GROUND_VOLUMES.md.
 """
 from __future__ import annotations
 
-import argparse
 from collections import Counter
+from contextlib import closing, nullcontext
 from heapq import merge
 from itertools import islice
 import json
@@ -19,14 +19,14 @@ import sys
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import sha256_file as sha, staged_output
-from effect_links import REFERENCES, actor_ref, witness, write_line
+from atomic_io import load_manifest, run_report_cli, sha256_file as sha, staged_output, write_line
+from effect_links import REFERENCES, actor_ref, witness
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 from inventory_slots import BUILDS, reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import WireError, iter_selected, read_parquet, text
+from wire_bits import WireError, column_records, iter_selected, read_parquet, text
 
 INPUTS = sorted(set(ground.INPUTS) | set(gas.INPUTS) | {"movement.parquet"})
 COUNTERS = (
@@ -173,24 +173,26 @@ def summarize(record, counts):
 
 
 def write(export, stage):
-    manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(export)
     if manifest["replay_build"] not in BUILDS:
         raise WireError("unvalidated_build")
     a = gas.extract(export, stage / "effects")
     b = ground.extract(export, stage / "ground")
     records = read_parquet(export / "actors.parquet",
                            columns=["event", "actor_net_guid", "time_ms", "class_path"])
-    actors = patches.actors(records.to_pylist())
+    actors = patches.actors(column_records(records))
+    del records
     guids, _ = registries(export, False)
     links = Links(actors, main_declarations(manifest), guids[None])
     changes = list(effects(stage / "effects", actors))
     items = {item["context"]["associated_net_guid"] for _, _, _, item in changes}
     items.discard(None)
-    sources = (fields(export, actors, items) if actors else (), changes, volumes(stage / "ground"))
+    source = closing(fields(export, actors, items)) if actors else nullcontext(())
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     errors = Counter()
-    with (stage / "rejections.ndjson").open("w", encoding="utf-8", newline="\n") as out:
-        for ordinal, kind, row, data in merge(*sources, key=itemgetter(0)):
+    with (source as writes, closing(volumes(stage / "ground")) as windows,
+          (stage / "rejections.ndjson").open("w", encoding="utf-8", newline="\n") as out):
+        for ordinal, kind, row, data in merge(writes, changes, windows, key=itemgetter(0)):
             try:
                 links.apply(ordinal, kind, row, data)
             except WireError as exc:
@@ -235,20 +237,15 @@ def extract(export: Path, out: Path):
     return staged_output(export, out, INPUTS, lambda stage: write(export, stage), prefix=".patch-effects-")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export-dir", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        receipt = extract(args.export_dir, args.out_dir)
-    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
-        print(f"patch-effects: {exc}", file=sys.stderr)
-        return 1
-    print(json.dumps(receipt["counts"], sort_keys=True))
+def report_failures(receipt):
     if receipt["join_rejections"]:
         print(json.dumps(receipt["join_rejections"], sort_keys=True), file=sys.stderr)
-    return int(bool(receipt["counts"]["rejected"]))
+    return receipt["counts"]["rejected"]
+
+
+def main():
+    return run_report_cli(__doc__, extract, "patch-effects", summaries=("counts",),
+                          error_detail=True, failure=report_failures)
 
 
 if __name__ == "__main__":

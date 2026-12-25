@@ -20,7 +20,7 @@ import phase_clocks
 import phase_samples
 from player_identity import PLAYER_STATE_GROUPS
 import team_state
-from wire_bits import iter_selected, text
+from wire_bits import iter_selected, text_mask
 
 FORMS = {p for p in controlled_pawns.PAWNS if p.endswith("_PC_C")}
 OWNERS = set(PLAYER_STATE_GROUPS) | {controlled_pawns.PAWNS[k] for k in FORMS}
@@ -29,17 +29,35 @@ NAMES = (*BODIES, "Owner", "Instigator", "UniqueId", *(f for _, f in SLOT_FIELDS
          *phase_samples.CLOCKS)
 
 
-def _mask(with_teams=False):
-    names = pa.array(sorted(NAMES))
-    extra = (team_state.TEAM, team_state.BASE, team_state.INFO) if with_teams else ()
-    groups = pa.array([GROUP, INVENTORY, SINGLE, MULTI, *PLAYER_STATE_GROUPS, *phase_clocks.GAME,
-                       *(g + phase_clocks.CNC for g in (*phase_clocks.GAME, phase_clocks.JANUS, phase_clocks.REPLAY)),
-                       *extra])
+def _mask(routes, with_teams):
+    # A controller also carries movement and input calls. Select its phase
+    # slots even with damaged names, without materializing every other call.
+    names = set(NAMES)
+    whole = {GROUP, INVENTORY, SINGLE, MULTI}
+    if with_teams:
+        whole.update((team_state.TEAM, team_state.BASE, team_state.INFO))
+        names.update(team_state.GAME_NAMES)
+        names.add("AssignedTeamState")
+    paths = set(PLAYER_STATE_GROUPS)
+    handles = {combat_actors.FIELDS["UniqueId"][0]}
+    for path, handle in routes:
+        if type(handle) is int and 0 <= handle <= 0xffffffff:
+            paths.add(path)
+            handles.add(handle)
+        else:
+            # Leave malformed declarations for the existing decoder to assess.
+            whole.add(path)
+    fields, groups = pa.array(sorted(names)), pa.array(sorted(whole))
+    routed, slots = pa.array(sorted(paths)), pa.array(sorted(handles), pa.uint32())
 
     def keep(batch):
-        name, path = text(batch, "field_name"), text(batch, "group_path")
-        common = pc.or_kleene(pc.is_in(name, names), pc.is_in(path, groups))
-        return pc.or_kleene(common, pc.starts_with(name, ARRAY))
+        named = text_mask(batch, "field_name", lambda n: pc.or_kleene(
+            pc.is_in(n, fields), pc.starts_with(n, ARRAY)))
+        direct = text_mask(batch, "group_path", pc.is_in, groups)
+        # The cross product is a superset. _role checks the exact pair.
+        by_path = text_mask(batch, "group_path", pc.is_in, routed)
+        by_slot = pc.and_(by_path, pc.is_in(batch.column("handle"), slots))
+        return pc.or_kleene(named, pc.or_(direct, by_slot))
 
     return keep
 
@@ -80,8 +98,10 @@ class Stream:
             return "body"
         return None
 
-    def records(self, export):
-        for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(self.people is not None)):
+    def records(self, export, *collect):
+        routes = self.phase_decoder.routes.keys() | self.samples.routes.keys()
+        mask = _mask(routes, self.people is not None)
+        for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
             role = self._role(row)
             if role == "cast":
                 self.casts.append((i, row))

@@ -3,13 +3,18 @@ its detection logic must not rot into something that passes everything."""
 import ast
 import inspect
 import json
+import os
 import re
+import select
+import signal
+import sys
 import textwrap
 import unittest
-from unittest.mock import patch
-from subprocess import CompletedProcess
+from contextlib import ExitStack, suppress
+from unittest.mock import MagicMock, Mock, patch
+from subprocess import TimeoutExpired
 
-from support import run_cli
+from support import TempDirTestCase, denied_listing, run_cli
 import check_docs as guard
 
 
@@ -19,6 +24,14 @@ USAGE_MENTIONING_EVERYTHING = " ".join(
 
 
 class ToolCoverageTests(unittest.TestCase):
+    def test_tool_and_module_checks_refuse_listing_errors(self):
+        tools = guard.REPO / "tools"
+        with denied_listing(tools), self.assertRaises(PermissionError):
+            guard.check_tools("")
+        with (denied_listing(tools / "tests"), patch.object(guard, "_run", return_value=(1, "")),
+              self.assertRaises(PermissionError)):
+            guard.measure_tests()
+
     def test_an_undocumented_tool_is_reported(self):
         problems = guard.check_tools("only_one.py is documented")
         self.assertTrue(problems)
@@ -48,14 +61,23 @@ class ToolCoverageTests(unittest.TestCase):
         self.assertFalse(any("test_thing" in p for p in problems))
 
 
-class CrateCoverageTests(unittest.TestCase):
+class CrateCoverageTests(TempDirTestCase):
     def test_a_missing_crate_row_is_reported(self):
         problems = guard.check_crates("`vrf-bitio` only")
         self.assertTrue(problems)
         self.assertTrue(any("vrfkit" in p for p in problems))
 
+    def test_an_unlistable_crates_directory_is_not_reported_as_clean(self):
+        root = self.tmp()
+        (root / "crates" / "foo").mkdir(parents=True)
+        (root / "crates" / "foo" / "Cargo.toml").write_text("", encoding="utf-8")
+        with patch.object(guard, "REPO", root):
+            self.assertTrue(guard.check_crates(""))
+            with denied_listing(root / "crates"), self.assertRaises(PermissionError):
+                guard.check_crates("")
 
-class LinkTests(unittest.TestCase):
+
+class LinkTests(TempDirTestCase):
     def test_a_dead_relative_link_is_reported(self):
         problems = guard.check_links(guard.USAGE, "[x](no_such_file.md)")
         self.assertTrue(any("no_such_file.md" in p for p in problems))
@@ -89,6 +111,31 @@ class LinkTests(unittest.TestCase):
         text = "a\n```\nb\n```\nc\n"
         self.assertEqual(guard.blank_fenced_lines(text).split("\n"), ["a", "", "", "", "c"])
 
+    def test_links_in_single_and_multi_backtick_code_spans_are_ignored(self):
+        for sample in ("`[x](no_such_file.md)`",
+                       "``[x](no_such_file.md)``",
+                       "`` `[x](no_such_file.md)` ``"):
+            with self.subTest(sample=sample):
+                self.assertEqual(guard.check_links(guard.USAGE, sample), [])
+        text = "`a``b` [x](no_such_file.md)"
+        problems = guard.check_links(guard.USAGE, text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("no_such_file.md", problems[0])
+
+    def test_link_titles_angle_brackets_and_percent_encoded_paths_resolve(self):
+        for link in ('[a](../README.md "title")',
+                     "[a](../README.md 'title')",
+                     "[a](<../README.md>)",
+                     '[a](<../README.md> "title")',
+                     "[a](../README%2Emd)"):
+            with self.subTest(link=link):
+                self.assertEqual(guard.check_links(guard.USAGE, link), [])
+        broken = '[a](no_such_file.md "title") [b](<no_such file.md>)'
+        problems = guard.check_links(guard.USAGE, broken)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("no_such_file.md" in p for p in problems))
+        self.assertTrue(any("no_such file.md" in p for p in problems))
+
     def test_the_changelog_and_the_pr_template_are_link_checked_but_not_count_checked(self):
         checked = {path.relative_to(guard.REPO).as_posix() for path in guard.link_checked_docs()}
         self.assertLessEqual({"CHANGELOG.md", ".github/PULL_REQUEST_TEMPLATE.md"}, checked)
@@ -97,8 +144,28 @@ class LinkTests(unittest.TestCase):
             self.assertTrue((guard.REPO / name).is_file(), name)
             self.assertEqual(guard.check_links(guard.REPO / name, guard.read(guard.REPO / name)), [])
 
+    def test_link_boundaries_report_host_paths_overlong_and_directory_md(self):
+        root = self.tmp()
+        doc, existing = root / "doc.md", root / "exists.md"
+        existing.write_text("## T\n", encoding="utf-8")
+        for name in ("dir.md", "dir"):
+            (root / name).mkdir()
+        for target in ("a" * 5000 + ".md", "dir.md", str(existing),
+                       existing.as_posix().replace("/", "%2F")):
+            with self.subTest(target=target[:20]):
+                self.assertTrue(guard.check_links(doc, f"[x](<{target}>)"))
+        self.assertEqual(guard.check_links(doc, "[x](dir/)"), [])
 
-class AnchorTests(unittest.TestCase):
+    def test_anchor_lookup_reflects_changes_between_scans(self):
+        doc = self.tmp() / "doc.md"
+        doc.write_text("## Here\n", encoding="utf-8")
+        link = "[x](#here)"
+        self.assertFalse(guard.broken_markdown_anchors(doc, link))
+        doc.write_text("## Gone\n", encoding="utf-8")
+        self.assertTrue(guard.broken_markdown_anchors(doc, link))
+
+
+class AnchorTests(TempDirTestCase):
     """`check_links` checks only that a linked file exists; these check that a
     linked or cited heading exists by GitHub's slug rules."""
 
@@ -160,6 +227,32 @@ class AnchorTests(unittest.TestCase):
             with self.subTest(link=link):
                 self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, link, lookup), [])
 
+    def test_anchor_boundaries_report_overlong_and_encoded_nul_targets(self):
+        doc = self.tmp() / "doc.md"
+        too_long = Mock(side_effect=OSError("name too long"))
+        self.assertTrue(guard.broken_markdown_anchors(doc, "[x](a.md#x)", too_long))
+        self.assertTrue(guard.broken_markdown_anchors(doc, "[x](a%00.md#x)"))
+
+    def test_link_titles_angle_brackets_and_percent_encoded_paths_in_anchors(self):
+        lookup = self.lookup("## Name interning\n")
+        for link in ('[a](TARGET.md#name-interning "Title")',
+                     "[a](<TARGET.md#name-interning>)",
+                     "[a](TARGET%2Emd#name-interning)",
+                     "[a](<TARGET.md#%6eame-interning>)"):
+            with self.subTest(link=link):
+                self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, link, lookup), [])
+        bad = '[a](<TARGET.md#name-intern>) [b](TARGET%2Emd#name-intern "T")'
+        problems = guard.broken_markdown_anchors(self.SOURCE, bad, lookup)
+        self.assertEqual(len(problems), 2, problems)
+
+    def test_links_in_inline_code_spans_are_not_anchor_links(self):
+        lookup = self.lookup("## Only\n")
+        text = "`[a](TARGET.md#missing)` ``[b](TARGET.md#missing)``"
+        checked = []
+        self.assertEqual(
+            guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
+        self.assertEqual(checked, [])
+
     def test_links_in_fenced_code_and_line_anchors_are_not_heading_links(self):
         lookup = self.lookup("## Only\n")
         text = ("```\n[a](TARGET.md#nothing)\n```\n"
@@ -189,26 +282,102 @@ class AnchorTests(unittest.TestCase):
         self.assertIn("does not exist", problems[2])
 
     def test_a_scan_that_read_nothing_is_reported_not_passed(self):
-        import subprocess as sp
-        empty = sp.CompletedProcess([], 0, stdout="", stderr="")
         with patch.object(guard, "link_checked_docs", return_value=[]), \
-                patch.object(guard.subprocess, "run", return_value=empty):
+                patch.object(guard, "_run", return_value=(0, "")):
             problems = guard.anchor_problems()
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all("read no" in p for p in problems), problems)
 
+    def test_source_listing_failure_cannot_pass_the_anchor_check(self):
+        for result in ((127, "could not run git: git missing"),
+                       (124, "git timed out after 120s\nstalled")):
+            with self.subTest(result=result), patch.object(guard, "link_checked_docs", return_value=[]), \
+                    patch.object(guard, "_run", return_value=result):
+                self.assertIn("went unchecked", " ".join(guard.anchor_problems()))
+
     def test_an_unlistable_source_tree_is_reported_not_passed(self):
-        import subprocess as sp
-        real = guard.subprocess.run
-
-        def failing(cmd, *a, **kw):
-            if cmd[:2] == ["git", "-C"]:
-                return sp.CompletedProcess(cmd, 128, stdout="", stderr="fatal")
-            return real(cmd, *a, **kw)
-
-        with patch.object(guard.subprocess, "run", side_effect=failing):
+        with patch.object(guard, "_run", return_value=(128, "fatal")):
             problems = guard.anchor_problems()
         self.assertTrue(any("went unchecked" in p for p in problems), problems)
+
+
+class AnchorProblemTests(unittest.TestCase):
+    """anchor_problems reads git's tracked-source list and every listed file."""
+
+    def scan(self, files, listing="", run=None):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "docs").mkdir()
+            (root / "docs" / "TARGET.md").write_text("## Name interning\n", encoding="utf-8")
+            source_doc = root / "docs" / "SOURCE.md"
+            source_doc.write_text("[a](TARGET.md#name-interning)\n", encoding="utf-8")
+            for name, content in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, bytes):
+                    path.write_bytes(content)
+                else:
+                    path.write_text(content, encoding="utf-8")
+            if run is None:
+                def run(cmd, timeout, *, stdout_only=False, **_):
+                    return 0, listing
+            with patch.object(guard, "REPO", root), \
+                    patch.object(guard, "link_checked_docs", return_value=[source_doc]), \
+                    patch.object(guard, "_run", side_effect=run):
+                return guard.anchor_problems()
+
+    def test_unicode_tracked_path_is_scanned_without_git_quoting(self):
+        source = "src/\uac00\ub098.py"
+
+        def run(cmd, timeout, *, stdout_only=False, **_):
+            self.assertIn("-z", cmd)
+            return 0, source + "\0"
+
+        problems = self.scan({source: "# docs/TARGET" ".md#name-intern\n"}, run=run)
+        self.assertTrue(any("#name-intern" in p for p in problems), problems)
+
+    def test_a_missing_tracked_source_is_reported_not_crashing(self):
+        problems = self.scan(
+            {"ok.py": "# docs/TARGET" ".md#name-interning\n"},
+            "gone.py\0ok.py\0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("gone.py", problems[0])
+        self.assertIn("could not read", problems[0])
+
+    def test_an_undecodable_tracked_source_is_reported(self):
+        problems = self.scan(
+            {"ok.py": "# docs/TARGET" ".md#name-interning\n",
+             "bad.py": b"# \xff\n"},
+            "ok.py\0bad.py\0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("bad.py", problems[0])
+        self.assertIn("could not read", problems[0])
+
+    def test_an_unexpected_subprocess_failure_is_reported(self):
+        def run(cmd, timeout, *, stdout_only=False, **_):
+            raise guard.subprocess.SubprocessError("broken pipe")
+        problems = self.scan({}, run=run)
+        self.assertTrue(any("went unchecked" in p for p in problems), problems)
+
+    def test_a_listing_failure_diagnostic_keeps_only_its_first_120_characters(self):
+        problems = self.scan(
+            {}, run=lambda cmd, *a, **kw: (128, "x" * 200))
+        message = " ".join(problems)
+        self.assertIn("x" * 120, message)
+        self.assertNotIn("x" * 121, message)
+
+
+class Utf8BomTests(TempDirTestCase):
+    def test_a_utf8_bom_is_stripped_when_reading_docs_and_json(self):
+        root = self.tmp()
+        doc = root / "doc.md"
+        doc.write_bytes(b"\xef\xbb\xbf## Title\n")
+        self.assertEqual(guard.heading_anchors(guard.read(doc)), {"title"})
+        data = root / "data.json"
+        data.write_bytes(b"\xef\xbb\xbf{}")
+        self.assertEqual(json.loads(guard.read(data)), {})
 
 
 class TableSizeTests(unittest.TestCase):
@@ -249,10 +418,28 @@ class TableSizeTests(unittest.TestCase):
         self.assertFalse(guard.quotes_number("11,133", "1,133"))
 
 
-class SourceTableSizeTests(unittest.TestCase):
+class SourceTableSizeTests(TempDirTestCase):
     """Rust prose and Cargo.toml quote the table size too."""
 
     LIVE = {"1188", "1,188"}
+
+    def test_an_unlistable_crate_tree_is_not_reported_as_clean(self):
+        root = self.tmp()
+        table = root / "crates" / "vrf-decode" / "src" / "table.rs"
+        table.parent.mkdir(parents=True)
+        table.write_text("OVERLAY_TABLE: [OverlayEntry; 5]\n"
+                         "OVERLAY_HANDLE_TABLE: [OverlayHandleEntry; 2]\n",
+                         encoding="utf-8")
+        blocked = root / "crates" / "blocked" / "src"
+        blocked.mkdir(parents=True)
+        (blocked / "lib.rs").write_text("// 9-entry table\n", encoding="utf-8")
+        with patch.object(guard, "REPO", root):
+            problems = guard.check_source_table_size()
+            self.assertTrue(any("blocked/src/lib.rs" in p for p in problems), problems)
+            for target in (root / "crates", root / "crates" / "blocked"):
+                with self.subTest(target=target.name), denied_listing(target):
+                    with self.assertRaises(PermissionError):
+                        guard.check_source_table_size()
 
     def test_a_stale_size_is_reported_with_its_line(self):
         text = "one\n// the 1,185-entry generated table\nthree"
@@ -281,13 +468,11 @@ class SuiteMeasurementTests(unittest.TestCase):
     MODULES = ["test_a.py", "test_b.py"]
 
     def measure(self, rust=None, python=None, rust_exit=0, python_exit=0):
-        def run(cmd, *a, **kw):
+        def run(cmd, timeout, *, stdout_only=False, **_):
             if cmd[0] == "cargo":
-                return CompletedProcess(cmd, rust_exit, stdout=self.RUST if rust is None else rust,
-                                        stderr="")
-            return CompletedProcess(cmd, python_exit, stdout="",
-                                    stderr=self.PYTHON if python is None else python)
-        with patch.object(guard.subprocess, "run", side_effect=run) as mock:
+                return rust_exit, self.RUST if rust is None else rust
+            return python_exit, self.PYTHON if python is None else python
+        with patch.object(guard, "_run", side_effect=run) as mock:
             result = guard.measure_tests(self.MODULES)
         return result, [c.args[0] for c in mock.call_args_list]
 
@@ -315,8 +500,214 @@ class SuiteMeasurementTests(unittest.TestCase):
     def test_skipped_python_tests_are_not_reported_as_all_passing(self):
         self.assertTrue(self.measure(python=self.PYTHON.replace("OK", "OK (skipped=1)"))[0][2])
 
+    def test_ignored_rust_tests_fail_with_a_diagnostic_even_with_a_green_exit(self):
+        ignored = self.RUST.replace("0 ignored", "1 ignored")
+        clean = self.RUST.replace("filtered out\n", "filtered out; finished in 0.01s\n")
+        self.assertEqual(self.measure(rust=clean)[0][2], [])
+        for rust in (clean + ignored, ignored + clean):
+            with self.subTest(rust=rust):
+                result, _ = self.measure(rust=rust)
+                self.assertTrue(result[2], result)
+                self.assertTrue(any("ignored" in p.lower() for p in result[2]), result)
+
     def test_unrelated_passing_text_is_not_a_rust_suite_summary(self):
         self.assertTrue(self.measure(rust="an example says 999 passed\n")[0][2])
+
+    def test_run_error_or_timeout_fails_the_check_with_its_diagnostic(self):
+        cases = (
+            ((124, "cargo timed out after 1s\npartial output"), "partial output"),
+            ((127, "could not run cargo: cargo missing"), "cargo missing"),
+        )
+        for outcome, diagnostic in cases:
+            with self.subTest(outcome=outcome), \
+                    patch.object(guard, "_run", return_value=outcome):
+                result = guard.measure_tests(self.MODULES)
+                self.assertTrue(result[2], result)
+                self.assertIn(diagnostic, " ".join(result[2]))
+
+    def test_a_failed_run_diagnostic_keeps_only_its_last_4000_characters(self):
+        result, _ = self.measure(rust_exit=1, rust="x" * 5000 + "tail")
+        self.assertTrue(result[2][0].endswith("x" * 3996 + "tail"), result[2])
+        self.assertNotIn("x" * 3997, result[2][0])
+
+    def test_job_limit_includes_cargo_and_defaults_for_invalid_values(self):
+        pool = guard.ThreadPoolExecutor
+        for jobs, expected in ((None, 9), ("", 9), ("0", 9), ("-2", 9), ("bad", 9),
+                               ("6", 6), ("1", 1), ("99", 16)):
+            env = {} if jobs is None else {"VRFKIT_JOBS": jobs}
+            with self.subTest(jobs=jobs), patch.dict("os.environ", env, clear=True), \
+                    patch.object(guard.os, "cpu_count", return_value=16), \
+                    patch.object(guard, "ThreadPoolExecutor", wraps=pool) as executor:
+                self.assertEqual(self.measure()[0], (3, 8, []))
+                executor.assert_called_once_with(max_workers=expected)
+
+
+class SubprocessDecodingTests(unittest.TestCase):
+    def test_python_child_output_is_utf8_even_under_cp1252(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), \
+                    patch.dict("os.environ", {"PYTHONIOENCODING": "cp1252"}):
+                code, output = guard._run(
+                    [sys.executable, "-c",
+                     f"import sys; print('\\u2014', file=sys.{stream})"], 60)
+                self.assertEqual((code, output), (0, "\u2014\n"))
+
+    def test_invalid_utf8_child_output_is_reported_not_replaced(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                code, output = guard._run(
+                    [sys.executable, "-c",
+                     f"import sys; sys.{stream}.buffer.write(b'\\xff')"], 60)
+                self.assertEqual(code, 126, output)
+                self.assertIn("could not decode", output)
+                self.assertIn("UTF-8", output)
+
+    def test_stdout_only_keeps_only_stdout_on_success_and_combined_on_failure(self):
+        child = ("import sys; sys.stdout.write('out\\n'); sys.stderr.write('err\\n'); "
+                 "sys.exit(int(sys.argv[1]))")
+        self.assertEqual(
+            guard._run([sys.executable, "-c", child, "0"], 60, stdout_only=True),
+            (0, "out\n"))
+        self.assertEqual(
+            guard._run([sys.executable, "-c", child, "3"], 60, stdout_only=True),
+            (3, "out\nerr\n"))
+
+    def test_stdout_only_still_rejects_invalid_utf8_on_stderr(self):
+        code, output = guard._run(
+            [sys.executable, "-c",
+             "import sys; sys.stdout.write('ok'); sys.stderr.buffer.write(b'\\xff')"],
+            60, stdout_only=True)
+        self.assertEqual(code, 126, output)
+        self.assertIn("UTF-8", output)
+
+    def test_missing_executable_is_reported_as_127(self):
+        code, output = guard._run(["vrfkit-no-such-command"], 60)
+        self.assertEqual(code, 127, output)
+        self.assertIn("could not run vrfkit-no-such-command", output)
+
+    def test_timeout_preserves_partial_output_and_replaces_invalid_utf8(self):
+        def fake_popen(cmd, **kwargs):
+            kwargs["stdout"].write(b"p\r\n\xff")
+            kwargs["stderr"].write(b"e\n")
+            child = MagicMock(pid=4321, returncode=None)
+            child.__enter__.return_value = child
+            child.wait.side_effect = [TimeoutExpired(cmd, 1), 0]
+            return child
+
+        with patch.object(guard.subprocess, "Popen", fake_popen), \
+                patch.object(guard.subprocess, "run") as taskkill, \
+                patch.object(guard.os, "killpg", create=True) as killpg:
+            code, output = guard._run(["probe"], 1)
+        self.assertEqual(code, 124, output)
+        self.assertEqual(output, "probe timed out after 1s\np\r\n\ufffde\n")
+        self.assertTrue(killpg.called or taskkill.called)
+
+
+CHILD = (
+    "import os,signal,sys; w,r=map(int,sys.argv[1:3]); pid=os.fork(); "
+    "(os.write(w,f'{os.getpid()}\\n'.encode()),os.read(r,1),os._exit(0)) "
+    "if pid==0 else (os.close(w),os.close(r),signal.pause())")
+
+
+class RunProcessTests(unittest.TestCase):
+    def test_timeout_kills_lingering_grandchild(self):
+        if os.name == "nt":
+            return self._windows_taskkill_timeout()
+        ready_r, ready_w = os.pipe()
+        release_r, release_w = os.pipe()
+        state, real = {}, guard.subprocess.Popen
+
+        def popen(cmd, **kwargs):
+            p = state["child"] = real(cmd, pass_fds=(ready_w, release_r), **kwargs)
+            os.close(ready_w)
+            if not select.select([ready_r], [], [], 5)[0]:
+                raise RuntimeError("grandchild did not report")
+            state["grandchild"] = int(os.read(ready_r, 64))
+            return p
+
+        try:
+            with patch.object(guard.subprocess, "Popen", popen):
+                code, output = guard._run(
+                    [sys.executable, "-c", CHILD, str(ready_w), str(release_r)], 0)
+            self.assertEqual(code, 124, output)
+            self.assertIsNotNone(state["child"].returncode)
+            self.assertTrue(select.select([ready_r], [], [], 2)[0],
+                            f"grandchild {state['grandchild']} survived timeout")
+            self.assertEqual(os.read(ready_r, 1), b"")
+        finally:
+            os.close(release_w)
+            child = state.get("child")
+            if child:
+                with suppress(OSError, TimeoutExpired):
+                    child.kill()
+                    real.wait(child, timeout=5)
+                select.select([ready_r], [], [], 5)
+            for fd in (ready_r, release_r) + (() if child else (ready_w,)):
+                os.close(fd)
+
+    def _windows_taskkill_timeout(self):
+        child = MagicMock(pid=101, returncode=None)
+        child.__enter__.return_value = child
+        child.wait.side_effect = [TimeoutExpired("probe", 5), 0]
+        with patch.object(guard.subprocess, "Popen", return_value=child) as popen, \
+                patch.object(guard.subprocess, "run") as taskkill:
+            self.assertEqual(guard._run(["probe"], 5)[0], 124)
+        self.assertEqual(taskkill.call_args.args[0],
+                         ["taskkill", "/T", "/F", "/PID", "101"])
+        self.assertEqual((child.kill.call_count, child.wait.call_count), (1, 2))
+        self.assertEqual(popen.call_args.kwargs.get("creationflags"),
+                         guard.subprocess.CREATE_NEW_PROCESS_GROUP)
+        self.assertNotIn("start_new_session", popen.call_args.kwargs)
+
+    def test_interruption_stops_running_suites_before_waiting_for_the_pool(self):
+        pool = Mock()
+        with (patch.object(guard, "ThreadPoolExecutor", return_value=pool),
+              patch.object(guard.subprocess, "Popen") as start,
+              patch.object(guard.subprocess, "run"),
+              patch.object(guard.os, "killpg", create=True),
+              patch.object(guard, "kill_tree") as kill,
+              ExitStack() as stack):
+            start.return_value.__enter__.return_value = start.return_value
+
+            def interrupt():
+                children = pool.submit.call_args.kwargs["children"]
+                stack.enter_context(children.launch(["active"]))
+                raise KeyboardInterrupt
+
+            def shutdown(**kwargs):
+                kill.assert_called_once_with(start.return_value)
+                children = pool.submit.call_args.kwargs["children"]
+                with self.assertRaises(guard.CancelledError):
+                    guard._run(["queued"], 30, children=children)
+                start.assert_called_once()
+
+            pool.submit.return_value.result.side_effect = interrupt
+            pool.shutdown.side_effect = shutdown
+            with self.assertRaises(KeyboardInterrupt):
+                guard.measure_tests(["test_one.py", "test_two.py"])
+            pool.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+
+    def test_signal_during_popen_launch_cleans_the_child(self):
+        child = MagicMock(pid=4321, returncode=None)
+        child.__enter__.return_value = child
+        child.__exit__.return_value = False
+        child.wait.return_value = 0
+        signum = signal.SIGINT
+        handlers = {signum: signal.default_int_handler}
+
+        def popen(*args, **kwargs):
+            handlers[signum](signum, None)
+            return child
+
+        with (patch.object(signal, "getsignal", handlers.get),
+              patch.object(signal, "signal", handlers.__setitem__),
+              patch.object(guard.subprocess, "Popen", side_effect=popen),
+              patch.object(guard.subprocess, "run") as taskkill,
+              patch.object(guard.os, "killpg", create=True) as killpg):
+            with guard.termination_signals(), self.assertRaises(KeyboardInterrupt):
+                guard._run(["probe"], 30)
+        self.assertTrue(killpg.called or taskkill.called)
+        child.kill.assert_called()
 
 
 class TestCountTests(unittest.TestCase):
@@ -358,7 +749,8 @@ class TestCountTests(unittest.TestCase):
         self.assertEqual(guard.unquoted_test_counts({"a.md": "**1,233 passing**"}, counts), [])
         self.assertEqual(guard.unquoted_test_counts({"a.md": "1233 Python tests"}, counts), [])
         # A number that merely contains the count, or is not a count claim, quotes nothing.
-        for text in ("a byte count of 91,233,120", "1233 rows"):
+        for text in ("a byte count of 91,233,120", "1233 rows", "1,,233 tests",
+                     "1,2,33 passing", "0.1233 tests"):
             with self.subTest(text=text):
                 self.assertEqual(len(guard.unquoted_test_counts({"a.md": text}, counts)), 1)
 
@@ -366,6 +758,12 @@ class TestCountTests(unittest.TestCase):
         claims = [suite for line in guard.read(guard.README).splitlines()
                   for _count, suite in guard.TEST_COUNT_RE.findall(line)]
         self.assertIn("Rust", claims)
+
+    def test_emphasis_and_signs_do_not_hide_suite_counts(self):
+        text = ("_355 passing_\n-387 passing\n+120 passing\n"
+                "foo_355 passing\n0.355 passing\n355-356 passing")
+        self.assertEqual(guard.stale_test_counts(text, self.LIVE),
+                         [(1, "355"), (2, "-387"), (3, "+120")])
 
 
 class PlatformTestCountTests(unittest.TestCase):
@@ -417,6 +815,12 @@ class TableSizeClaimTests(unittest.TestCase):
 
     LENGTHS = ("1255", "84")
 
+    def test_bad_grouping_cannot_match_and_build_ranges_are_prose(self):
+        docs = {"a.md": "1,,255 entries\n12.01--12.05 handles these records"}
+        problems = guard.stale_table_size_claims(docs, self.LENGTHS)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("a.md:1", problems[0])
+
     def test_a_stale_entry_count_beside_the_live_one_is_caught(self):
         docs = {"README.md": "the overlay table (1,255 entries, 84 handles)\n"
                              "elsewhere: 1,185 entries"}
@@ -438,6 +842,14 @@ class TableSizeClaimTests(unittest.TestCase):
     def test_punctuation_before_word_handles_is_not_a_size_claim(self):
         docs = {"USAGE.md": "identifiers, handles, checksums, and payloads"}
         self.assertEqual(guard.stale_table_size_claims(docs, self.LENGTHS), [])
+
+    def test_emphasis_and_signs_do_not_hide_table_sizes(self):
+        text = ("_1,185 entries_\n-1,255 entries\n+84 handles\n"
+                "foo_12 entries\n12-13 handles\n12.01--12.05 handles")
+        problems = guard.stale_table_size_claims({"a.md": text}, self.LENGTHS)
+        self.assertEqual(len(problems), 3, problems)
+        for quoted, problem in zip(("1,185", "-1,255", "+84"), problems, strict=True):
+            self.assertIn(quoted, problem)
 
 
 class MeasurementFailureTests(unittest.TestCase):
@@ -486,6 +898,9 @@ class ContradictingCountTests(unittest.TestCase):
         docs = {"README.md": "394 tests", "USAGE.md": "394 passing"}
         self.assertEqual(guard.contradicting_test_counts(docs), [])
 
+    def test_fast_mode_reports_bad_grouping_even_beside_the_same_digits(self):
+        self.assertTrue(guard.contradicting_test_counts({"a.md": "1,,233 tests\n1,233 tests"}))
+
     def test_a_stale_highlight_is_a_third_count(self):
         docs = {"README.md": "- **390 Rust tests** plus\n394 passing",
                 "USAGE.md": "# 133 passing"}
@@ -522,6 +937,21 @@ class MeasuredCountTests(unittest.TestCase):
     def test_live_correction_count_is_pinned(self):
         # Pinned on purpose: a verified typing change must change it visibly.
         self.assertEqual(guard.measured_counts()["corrections"], 346)
+
+    def test_decimal_and_malformed_comma_are_not_suffix_matched(self):
+        for text, live in (("12.5 corrections", 5), ("1,,2 corrections", 2), ("-12 corrections", 12)):
+            with self.subTest(text=text):
+                problems = guard.stale_measured_counts({"x.md": text}, {"corrections": live})
+                self.assertTrue(problems and problems[0].startswith("x.md:1"), problems)
+        self.assertEqual(guard.stale_measured_counts(
+            {"x.md": "(1,234 corrections).\n12 builds"},
+            {"corrections": 1234, "metrics_builds": 7}), [])
+
+    def test_emphasis_padding_and_embedded_identifiers(self):
+        text = "_85 corrections_\nfoo_85 corrections\n0012 corrections"
+        problems = guard.stale_measured_counts({"x.md": text}, {"corrections": 12})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("x.md:1", problems[0])
 
 
 class GeneratedInventoryTests(unittest.TestCase):
@@ -568,6 +998,36 @@ class BaselineFigureTests(unittest.TestCase):
         self.assertGreater(len(expected), 1, "the baseline lost its checkpoint tables")
         tables = guard.baseline_table_figures()
         self.assertEqual({name: tables.get(name) for name in expected}, expected)
+
+    def test_malformed_comma_grouped_cell_is_reported_not_coerced(self):
+        problems = guard.check_baseline_figures(
+            {"README.md": "| `fields.parquet` | 1,,2 | 34 |"}, {"fields.parquet": (12, 34)})
+        self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
+
+    def test_leading_zeros_are_the_same_measured_figures(self):
+        self.assertTrue(guard.check_baseline_figures(
+            {"USAGE.md": "| `fields.parquet` | 0012.5 | 34 |"},
+            {"fields.parquet": (12, 34)}))
+        self.assertEqual(guard.check_baseline_figures(
+            {"USAGE.md": "| `fields.parquet` | 0012 | 0034 |"},
+            {"fields.parquet": (12, 34)}), [])
+
+
+class OverlayCounterTests(unittest.TestCase):
+    COUNTERS = {**dict.fromkeys(guard.OVERLAY_COUNTER_KEYS.values(), 12), "overlay_rows_offered": 12}
+
+    def test_malformed_counter_decimal_and_typed_literals_are_line_problems(self):
+        for line in ("Decoded OK: 1,,2", "Decoded OK: 12.5", "Decoded OK: -12",
+                     "Decoded OK: １２", "Typed: 1.2.3%", "Typed: .%"):
+            with self.subTest(line=line):
+                problems = guard.stale_overlay_counters({"README.md": line}, self.COUNTERS)
+                self.assertTrue(problems and problems[0].startswith("README.md:1"), problems)
+        self.assertEqual(guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 12\nTyped: 100.0%\nTyped: ."}, self.COUNTERS), [])
+
+    def test_leading_zeros_are_the_same_counter(self):
+        self.assertEqual(guard.stale_overlay_counters(
+            {"README.md": "Decoded OK: 0012"}, self.COUNTERS), [])
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -617,6 +1077,19 @@ class ReleaseVersionTests(unittest.TestCase):
         for text in docs.values():
             self.assertTrue(any(p.search(text) for p in guard.RELEASE_CLAIM_RES))
 
+    def test_build_metadata_is_normalized_but_prerelease_must_match(self):
+        for dv, wv in (("0.9.0", "0.9.0+meta"), ("0.9.0+meta", "0.9.0+meta"),
+                       ("0.9.0+meta", "0.9.0"), ("1.0.0-rc-2+one.two", "1.0.0-rc-2+other")):
+            with self.subTest(doc=dv, workspace=wv):
+                self.assertEqual(guard.check_release_version(self.docs(dv), wv), [])
+        self.assertTrue(guard.check_release_version(self.docs("0.9.0-rc.2"), "0.9.0-rc.1+meta"))
+
+    def test_a_correct_release_prefix_does_not_hide_a_mistyped_tag(self):
+        for suffix in (".1", "junk", "+"):
+            with self.subTest(suffix=suffix):
+                docs = {"README.md": "target release 0.8.1.\n--branch v0.8.1" + suffix}
+                self.assertTrue(guard.check_release_version(docs, "0.8.1"))
+
 
 class MojibakeTests(unittest.TestCase):
     """A CP949 byte read as something else leaves Hangul or U+FFFD in a doc
@@ -644,20 +1117,26 @@ class MojibakeTests(unittest.TestCase):
         # The check runs over every link-checked doc without any flag; the
         # legacy flag changes nothing.
         broken = any(guard.mojibake_lines(guard.read(path)) for path in guard.link_checked_docs())
-        for argv in (("--fast",), ("--fast", "--check-mojibake")):
-            code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
-            self.assertEqual("mis-decoded byte" in err, broken, err)
-            if broken:
-                self.assertEqual(code, 1, err)
+        with patch.object(guard, "anchor_problems", return_value=[]):
+            for argv in (("--fast",), ("--fast", "--check-mojibake")):
+                code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
+                self.assertEqual("mis-decoded byte" in err, broken, err)
+                if broken:
+                    self.assertEqual(code, 1, err)
         self.assertFalse(broken, "a checked doc holds Hangul or U+FFFD")
 
     def test_the_check_is_wired_into_main_without_a_flag(self):
         with patch.object(guard, "link_checked_docs", return_value=[]), \
-                patch.object(guard, "check_mojibake", return_value=["X.md:1: bad"]) as spy:
+                patch.object(guard, "check_mojibake", return_value=["X.md:1: bad"]) as spy, \
+                patch.object(guard, "anchor_problems",
+                             return_value=["A.md:1: sentinel anchor problem"]) as anchors:
             code, _, err = run_cli(guard.main, "--fast", prog="check_docs.py")
         self.assertTrue(spy.called)
+        anchors.assert_called_once()
+        self.assertIsInstance(anchors.call_args.args[0], dict)
         self.assertEqual(code, 1)
         self.assertIn("X.md:1: bad", err)
+        self.assertIn("A.md:1: sentinel anchor problem", err)
 
 
 class CargoToolchainTests(unittest.TestCase):
@@ -675,21 +1154,22 @@ class CargoToolchainTests(unittest.TestCase):
     def test_the_measurement_runs_cargo_with_the_chosen_toolchain(self):
         seen = []
 
-        def run(cmd, *a, **kw):
+        def run(cmd, timeout, *, stdout_only=False, **_):
             seen.append(cmd)
-            out = "test result: ok. 1 passed; 0 failed\n" if cmd[0] == "cargo" else ""
-            return CompletedProcess(cmd, 0, stdout=out, stderr="Ran 1 test in 0.01s\n\nOK\n")
+            if cmd[0] == "cargo":
+                return 0, "test result: ok. 1 passed; 0 failed\n"
+            return 0, "Ran 1 test in 0.01s\n\nOK\n"
 
         for chosen, expected in (("+nightly", ["cargo", "+nightly", "test"]), ("", ["cargo", "test"])):
             seen.clear()
             with self.subTest(chosen=chosen), patch.dict("os.environ", {"VRFKIT_CARGO_TOOLCHAIN": chosen}), \
-                    patch.object(guard.subprocess, "run", side_effect=run):
+                    patch.object(guard, "_run", side_effect=run):
                 guard.measure_tests(["test_a.py"])
             [cargo] = [c for c in seen if c[0] == "cargo"]
             self.assertEqual(cargo[:len(expected)], expected)
 
 
-class LinkedDocDiscoveryTests(unittest.TestCase):
+class LinkedDocDiscoveryTests(TempDirTestCase):
     def test_docs_in_subdirectories_are_link_checked_too(self):
         checked = {p.relative_to(guard.REPO).as_posix() for p in guard.link_checked_docs()}
         nested = {p.relative_to(guard.REPO).as_posix() for p in (guard.REPO / "docs").rglob("*.md")
@@ -710,6 +1190,19 @@ class LinkedDocDiscoveryTests(unittest.TestCase):
         self.assertLessEqual({f"{folder}/top.md", f"{folder}/deep/mid.md", f"{folder}/deep/er/low.md"}, found)
         self.assertNotIn(f"{folder}/deep/x.txt", found)
 
+    def test_unlistable_docs_directories_are_not_silently_skipped(self):
+        root = self.tmp()
+        nested = root / "docs" / "archive"
+        nested.mkdir(parents=True)
+        old = nested / "old.md"
+        old.write_text("[x](gone.md)\n", encoding="utf-8")
+        with patch.object(guard, "REPO", root):
+            self.assertIn(old, guard.link_checked_docs())
+            for target in (root / "docs", nested):
+                with self.subTest(target=target.name), denied_listing(target):
+                    with self.assertRaises(PermissionError):
+                        guard.link_checked_docs()
+
 
 class DocCoverageTests(unittest.TestCase):
     def test_data_md_contributing_and_claude_md_are_covered(self):
@@ -718,17 +1211,17 @@ class DocCoverageTests(unittest.TestCase):
 
 
 class CheckCountTests(unittest.TestCase):
-    """The printed `N checks` is the number of results main() combines, read
+    """The printed `N checks` is the number of results check_docs() combines, read
     from its source: the elements of the `checks` list plus each
     `checks.append` (the suite measurement)."""
 
     def checks_in_main(self) -> tuple[int, int]:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(guard.main)))
+        tree = ast.parse(textwrap.dedent(inspect.getsource(guard.check_docs)))
         listed = [node.value for node in ast.walk(tree)
                   if isinstance(node, ast.Assign)
                   and [getattr(t, "id", None) for t in node.targets] == ["checks"]
                   and isinstance(node.value, ast.List)]
-        self.assertEqual(len(listed), 1, "main() must combine its checks in one "
+        self.assertEqual(len(listed), 1, "check_docs() must combine its checks in one "
                          "`checks` list, or its printed count is not derived from them")
         appended = sum(1 for node in ast.walk(tree)
                        if isinstance(node, ast.Call)
@@ -738,7 +1231,8 @@ class CheckCountTests(unittest.TestCase):
         return len(listed[0].elts), appended
 
     def printed_count(self, *argv: str) -> int:
-        with patch.object(guard, "measure_tests", return_value=(1, 1, [])):
+        with patch.object(guard, "measure_tests", return_value=(1, 1, [])), \
+                patch.object(guard, "anchor_problems", return_value=[]):
             _, output, _ = run_cli(guard.main, *argv, prog="check_docs.py")
         found = re.search(r"(\d+) checks$", output, re.M)
         self.assertIsNotNone(found, output)
@@ -751,6 +1245,78 @@ class CheckCountTests(unittest.TestCase):
         self.assertEqual(self.printed_count("--fast"), listed)
         self.assertEqual(self.printed_count("--fast", "--check-mojibake"), listed)
         self.assertEqual(self.printed_count(), listed + appended)
+
+
+class CliInputTests(TempDirTestCase):
+    """Input and console failures are reported CLI errors, never tracebacks."""
+
+    def run_fast(self, encoding=None, **patches):
+        with patch.object(guard, "anchor_problems", return_value=[]), patch.multiple(guard, **patches):
+            return run_cli(guard.main, "--fast", prog="check_docs.py", encoding=encoding)
+
+    def assert_cli(self, code, err, expected, substring):
+        self.assertEqual(code, expected, err)
+        self.assertIn(substring, err)
+        self.assertNotIn("Traceback", err)
+
+    def test_missing_or_malformed_required_inputs_exit_2(self):
+        root = self.tmp()
+
+        def baseline(data, metrics=b'{"replays": {}}'):
+            folder = self.tmp()
+            (folder / "metrics_builds.json").write_bytes(metrics)
+            (folder / "export_02d4d478.json").write_bytes(data)
+            checkpoint = guard.EXPORT_BASELINE.with_name("checkpoint_02d4d478.json")
+            (folder / checkpoint.name).write_bytes(checkpoint.read_bytes())
+            return {"EXPORT_BASELINE": folder / "export_02d4d478.json"}
+
+        version = guard.workspace_version
+        (root / "Cargo.toml").write_bytes(b"[bad")
+        (root / "build_verification.json").write_bytes(b"{bad")
+        cases = [
+            ("README.md", {"README": root / "README.md"}),
+            ("Cargo.toml", {"workspace_version": lambda: version(root)}),
+            ("export_02d4d478.json", baseline(b"\xff")),
+            ("export_02d4d478.json", baseline(b'{"parquet": {}}')),
+            ("export_02d4d478.json", baseline(b'{"counters": {"x": true}}')),
+            ("export_02d4d478.json", baseline(b'{"counters": {"x": 1e999}}')),
+            ("export_02d4d478.json", baseline(b'{"counters": {}, "counters": {}}')),
+            ("metrics_builds.json", baseline(b"{}", metrics=b"{bad")),
+            ("metrics_builds.json", baseline(b"{}", metrics=b"[]")),
+            ("build_verification.json", {"BUILD_AUDIT": root / "build_verification.json"}),
+        ]
+        for name, patches in cases:
+            with self.subTest(name=name):
+                code, _, err = self.run_fast(**patches)
+                self.assert_cli(code, err, 2, name)
+
+    def test_invalid_utf8_doc_is_reported_as_mojibake(self):
+        bad = self.tmp() / "bad.md"
+        bad.write_bytes(b"ok\n\xff\n")
+        doc = Mock(wraps=bad, suffix=bad.suffix, relative_to=lambda _: bad.relative_to(bad.parent))
+        code, _, err = self.run_fast(encoding="cp1252", link_checked_docs=lambda: [doc])
+        self.assert_cli(code, err, 1, "bad.md:2: contains '\\ufffd', likely a mis-decoded byte")
+
+    def test_restricted_console_escapes_unencodable_diagnostic(self):
+        code, _, err = self.run_fast(encoding="cp1252", check_mojibake=lambda _: [
+            "X.md:1: contains '\ufffd'"])
+        self.assert_cli(code, err, 1, "\\ufffd")
+
+    def test_nonnumeric_or_fractional_export_figures_are_invalid_inputs(self):
+        for field, value in (("rows", 1.5), ("bytes", False), ("rows", "2")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, guard.EXPORT_BASELINE.name):
+                document = json.loads(guard.EXPORT_BASELINE.read_bytes())
+                document["parquet"]["fields"][field] = value
+                guard.baseline_table_figures(document)
+
+    def test_missing_or_zero_offered_count_reports_a_partition_problem(self):
+        for offered in (None, 0):
+            with self.subTest(offered=offered):
+                counters = dict.fromkeys((*guard.OVERLAY_COUNTER_KEYS.values(), *guard.OVERLAY_PARTITION), 0)
+                if offered is not None:
+                    counters["overlay_rows_offered"] = offered
+                self.assertTrue(guard.overlay_partition_problems(counters))
+                self.assertEqual(guard.stale_overlay_counters({"x.md": "Typed: 1%"}, counters), [])
 
 
 if __name__ == "__main__":

@@ -24,13 +24,12 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
-import json
 import re
 import sys
 from pathlib import Path
 
 import overlay_mirror
-from atomic_io import atomic_write_text
+from atomic_io import atomic_write_text, console, is_file, path_lexists, strict_json_loads
 
 REPO = Path(__file__).resolve().parents[1]
 TABLE_RS = REPO / "crates" / "vrf-decode" / "src" / "table.rs"
@@ -63,6 +62,8 @@ def normalize_type(ftype: str) -> str:
 
 def parse(path: Path, parser):
     """`parser` over one Rust table; a table that does not parse whole exits."""
+    if not is_file(path):
+        raise ValueError(f"expected a table file at {path}")
     try:
         return parser(path.read_text(encoding="utf-8"))
     except overlay_mirror.ParseError as err:
@@ -79,8 +80,6 @@ def load_scoped_checksums() -> set[int]:
     """Checksums carried by a scoped exact identity. They are never learned
     here: a scoped type must stay reachable only through its exact group,
     field and checksum, never by checksum alone."""
-    if not SCOPED_RS.is_file():
-        return set()
     return {checksum for _name, _group, checksum, _ftype
             in parse(SCOPED_RS, overlay_mirror.scoped_entries)}
 
@@ -92,11 +91,39 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
     seen: dict[int, set[str]] = collections.defaultdict(set)
     names: dict[int, set[str]] = collections.defaultdict(set)
     for path in manifests:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        for group in manifest.get("net_field_export_groups") or []:
-            group_path = group.get("path") or ""
-            for field in group.get("fields") or []:
+        try:
+            manifest = strict_json_loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError(f"{path}: manifest must be an object")
+        groups = manifest.get("net_field_export_groups")
+        if groups is None:
+            groups = []
+        if not isinstance(groups, list):
+            raise ValueError(f"{path}: net_field_export_groups must be a list")
+        for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError(f"{path}: export group must be an object")
+            group_path = group.get("path")
+            if group_path is None:
+                group_path = ""
+            if not isinstance(group_path, str):
+                raise ValueError(f"{path}: group path must be a string")
+            fields = group.get("fields")
+            if fields is None:
+                fields = []
+            if not isinstance(fields, list):
+                raise ValueError(f"{path}: fields must be a list")
+            for field in fields:
+                if not isinstance(field, dict):
+                    raise ValueError(f"{path}: field must be an object")
                 checksum, name = field.get("compatible_checksum"), field.get("name")
+                if checksum is not None and (
+                        type(checksum) is not int or not 0 <= checksum <= 0xFFFFFFFF):
+                    raise ValueError(f"{path}: compatible_checksum must be a u32")
+                if name is not None and not isinstance(name, str):
+                    raise ValueError(f"{path}: field name must be a string")
                 if checksum is None or not name or checksum in excluded:
                     continue
                 names[checksum].add(name)
@@ -108,9 +135,9 @@ def learn(manifests: list[Path], table: dict[tuple[str, str], str],
     return resolved, conflicts
 
 
-def load_committed() -> dict[int, str]:
+def load_committed(*, required=False) -> dict[int, str]:
     """The committed checksum -> type map, `{}` before the first write."""
-    if not OUT_RS.is_file():
+    if not required and not path_lexists(OUT_RS):
         return {}
     return {c: normalize_type(t) for c, t in parse(OUT_RS, overlay_mirror.checksum_entries)}
 
@@ -238,23 +265,29 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    manifests = [d / "manifest.json" for d in args.export]
-    missing = [m for m in manifests if not m.is_file()]
-    if missing:
-        print(f"FAILED: no manifest at {missing[0]}", file=sys.stderr)
+    try:
+        return _generate(args)
+    except (OSError, ValueError) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 2
 
+
+def _generate(args) -> int:
+    manifests = [d / "manifest.json" for d in args.export]
+    for path in manifests:
+        if not is_file(path):
+            raise ValueError(f"no manifest at {path}")
     table = load_overlay_table()
     scoped_checksums = load_scoped_checksums()
     resolved, conflicts = learn(manifests, table, scoped_checksums)
+    committed = load_committed(required=args.check)
 
     for checksum, (types, names) in sorted(conflicts.items()):
-        print(f"  dropped {checksum}: {names} declared as {types}")
+        console(f"  dropped {checksum}: {names} declared as {types}")
     print(f"{len(table)} table entries, {len(manifests)} manifest(s) -> "
           f"{len(resolved)} checksums, {len(conflicts)} dropped, "
           f"{len(scoped_checksums)} scoped checksums excluded")
 
-    committed = load_committed()
     stale_scoped = sorted(set(committed) & scoped_checksums)
     if stale_scoped:
         message = (f"committed checksums are scoped identities and must not be "
@@ -271,15 +304,15 @@ def main() -> int:
     for checksum, (was, now) in sorted(verdict.disagreed.items())[:10]:
         print(f"  DISAGREE {checksum}: committed {was}, learned {now}")
     for checksum, (was, types, names) in sorted(verdict.ambiguous.items())[:10]:
-        print(f"  AMBIGUOUS {checksum} ({names}): committed {was}, donors now "
-              f"disagree over {types} -- no candidate is safe")
+        console(f"  AMBIGUOUS {checksum} ({names}): committed {was}, donors now "
+                f"disagree over {types} -- no candidate is safe")
 
     if args.check:
         if not verdict.ok:
             for checksum, (was, types, names) in sorted(
                     verdict.contradicted.items())[:10]:
-                print(f"  RULED OUT {checksum} ({names}): committed {was}, "
-                      f"donors declare {types}", file=sys.stderr)
+                console(f"  RULED OUT {checksum} ({names}): committed {was}, "
+                        f"donors declare {types}", file=sys.stderr)
             print(f"FAILED: {len(verdict.disagreed)} checksum(s) map two ways, "
                   f"{len(verdict.contradicted)} committed checksum(s) are ruled "
                   f"out, and {len(verdict.ambiguous)} are ambiguous under these "
@@ -293,16 +326,20 @@ def main() -> int:
     problems = retype_problems(verdict, set(args.retype))
     if problems:
         for line in problems:
-            print(f"  REFUSED --retype {line}", file=sys.stderr)
+            console(f"  REFUSED --retype {line}", file=sys.stderr)
         print(f"FAILED: {len(problems)} --retype request(s) refused; nothing written",
               file=sys.stderr)
         return 1
-    widened = merge(committed, resolved, conflicts, retype=args.retype)
+    try:
+        widened = merge(committed, resolved, conflicts, retype=args.retype)
+    except ValueError as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
+        return 1
     for checksum in sorted(set(args.retype)):
         print(f"  RETYPED {checksum}: {committed[checksum]} -> {widened[checksum]}")
     atomic_write_text(OUT_RS, render(widened))
-    print(f"wrote {OUT_RS} ({len(widened)} checksums, +{len(verdict.new)}, "
-          f"{len(set(args.retype))} retyped)")
+    console(f"wrote {OUT_RS} ({len(widened)} checksums, +{len(verdict.new)}, "
+            f"{len(set(args.retype))} retyped)")
     return 0
 
 

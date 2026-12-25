@@ -7,31 +7,47 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase
+from support import DEEP_JSON, TempDirTestCase, run_cli
 import minimap
 
 MAP = "/Game/Maps/Test/Test"
 CONSTANTS = {"xMultiplier": 2.0, "yMultiplier": 3.0, "xScalarToAdd": 10.0, "yScalarToAdd": 20.0}
+FITTING = {"xMultiplier": 0.001, "yMultiplier": -0.0001, "xScalarToAdd": 0.5, "yScalarToAdd": 0.5}
 
 
 class MinimapTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
-    def export(self, positions, constants):
+    def write_export(self, positions=((4000, 400, 0),), constants=FITTING, name=MAP):
         export = self.root / "export"
         export.mkdir(exist_ok=True)
         (export / "manifest.json").write_text(json.dumps(
-            {"level_names_and_times": [{"name": MAP, "time_ms": 0}]}), encoding="utf-8")
+            {"level_names_and_times": [{"name": name, "time_ms": 0}]}), encoding="utf-8")
         pq.write_table(pa.table({axis: pa.array([p[i] for p in positions], pa.float32())
                                  for i, axis in enumerate(("pos_x", "pos_y", "pos_z"))}),
                        export / "movement.parquet")
         maps = self.root / "maps.json"
-        maps.write_text(json.dumps({"data": [{"mapUrl": MAP, **constants}]}), encoding="utf-8")
-        return minimap.main(["--export", str(export), "--maps", str(maps)])
+        maps.write_text(json.dumps({"data": [{"mapUrl": name, **constants}]}), encoding="utf-8")
+        return export, maps
+
+    def cli(self, export, maps, encoding=None):
+        return run_cli(minimap.main, "--export", export, "--maps", maps, encoding=encoding)
+
+    def assert_refused(self, export, maps):
+        code, out, err = self.cli(export, maps)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertTrue(err.startswith("FAILED: "), err)
+        self.assertNotIn("Traceback", err)
 
     def test_pos_y_drives_u_and_pos_x_drives_v(self):
         self.assertEqual(minimap.project(1.0, 100.0, CONSTANTS), (210.0, 23.0))
+
+    def test_invalid_movement_coordinates_are_refused(self):
+        export, maps = self.write_export()
+        pq.write_table(pa.table({"pos_x": [{"x": 1}], "pos_y": [1], "pos_z": [1]}),
+                       export / "movement.parquet")
+        self.assert_refused(export, maps)
 
     def test_batched_scan_equals_the_whole_column_computation(self):
         import random
@@ -68,11 +84,69 @@ class MinimapTests(TempDirTestCase):
             minimap.load_constants(maps, MAP)
         with self.assertRaises(KeyError):
             minimap.load_constants(maps, "/Game/Maps/Other/Other")
-        self.assertEqual(self.export([(0, 0, 0)], dict.fromkeys(CONSTANTS, 0)), 1)
+        self.assert_refused(*self.write_export([(0, 0, 0)], dict.fromkeys(CONSTANTS, 0)))
 
     def test_the_check_passes_a_fitting_projection_and_ignores_parked_rows(self):
         # Asymmetric: |pos_y| <= 500 and |pos_x| <= 5000 fit, so only the crossed order passes.
-        fitting = {"xMultiplier": 0.001, "yMultiplier": -0.0001, "xScalarToAdd": 0.5, "yScalarToAdd": 0.5}
         positions = [(4000, 400, 0), (-300, -450, 50), (-50000, 0, -49900)]
-        self.assertEqual(self.export(positions, fitting), 0)
-        self.assertEqual(self.export(positions + [(100, 5000, 0)], fitting), 1)
+        self.assertEqual(self.cli(*self.write_export(positions))[0], 0)
+        self.assertEqual(self.cli(*self.write_export(positions + [(100, 5000, 0)]))[0], 1)
+
+    def test_malformed_maps_and_manifest_fail_cleanly(self):
+        export, maps = self.write_export()
+        deep = DEEP_JSON
+        for path, key, invalid in (
+                (export / "manifest.json", "level_names_and_times", (None, {}, [None], [MAP], [{"name": 5}])),
+                (maps, "data", (None, {}, [None], [1], [{"mapUrl": MAP}]))):
+            valid = path.read_text(encoding="utf-8")
+            values = [json.dumps({key: value}) for value in invalid]
+            for text in ("null", "42", '"abc"', "[]", "[null]", deep, *values,
+                         valid[:-1] + "," + valid[1:], valid[:-1] + ', "n": NaN}',
+                         valid[:-1] + ', "n": 1e309}'):
+                with self.subTest(file=path.name, text=text[:80]):
+                    path.write_text(text, encoding="utf-8")
+                    self.assert_refused(export, maps)
+            path.write_text(valid, encoding="utf-8")
+
+    def test_invalid_minimap_constants_do_not_produce_coordinates(self):
+        export, maps = self.write_export()
+        for key, value in (("xMultiplier", "0"), ("yMultiplier", "0"), ("xMultiplier", "abc"),
+                           ("xMultiplier", "nan"), ("yMultiplier", True), ("xScalarToAdd", None),
+                           ("yScalarToAdd", []), ("xScalarToAdd", 10**500), ("yMultiplier", "1e309")):
+            with self.subTest(key=key, value=value):
+                entry = {"mapUrl": MAP, **FITTING, key: value}
+                maps.write_text(json.dumps([entry]), encoding="utf-8")
+                with self.assertRaises(KeyError if value == "0" else ValueError):
+                    minimap.load_constants(maps, MAP)
+                self.assert_refused(export, maps)
+        self.assert_refused(*self.write_export(constants=dict(FITTING, xMultiplier=1e308)))
+
+    def test_map_names_are_nonempty_strings_and_print_on_restricted_consoles(self):
+        for name in (None, 5, ""):
+            with self.subTest(name=name):
+                self.assert_refused(*self.write_export(name=name))
+        export, maps = self.write_export(name="\uacb0\uacfc")
+        code, out, _ = self.cli(export, maps, "cp1252")
+        self.assertEqual(code, 0)
+        self.assertIn(r"\uacb0\uacfc", out)
+        code, _, err = self.cli(export, self.root / "\uacb0\uacfc", "cp1252")
+        self.assertEqual(code, 1)
+        self.assertIn(r"\uacb0\uacfc", err)
+
+    def test_legacy_list_optional_fields_and_known_coordinate_still_pass(self):
+        export, maps = self.write_export()
+        maps.write_text(json.dumps([
+            {"mapUrl": "/Game/Maps/Other/Other", "xMultiplier": 0},
+            {"mapUrl": MAP, "xMultiplier": 0},
+            {"mapUrl": MAP, "xMultiplier": None, "yMultiplier": None},
+            {"mapUrl": MAP, **FITTING, "unused": None},
+        ]), encoding="utf-8")
+        code, out, err = self.cli(export, maps)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("u 0.900..0.900, v 0.100..0.100", out)
+
+    def test_maps_argument_is_required_without_fallback(self):
+        export, _ = self.write_export()
+        with self.assertRaises(SystemExit) as raised:
+            run_cli(minimap.main, "--export", export)
+        self.assertEqual(raised.exception.code, 2)

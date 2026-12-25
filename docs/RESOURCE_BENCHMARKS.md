@@ -113,9 +113,12 @@ fabricating zero usage.
 
 Child peak RSS is the largest reported process peak, **not the sum of
 simultaneously resident processes**. The harness is intended for the vrfkit
-process and its threads. It does not manage detached descendants or terminate
-an arbitrary process tree on timeout. Do not pass a launcher that daemonizes
-its actual work.
+process and its threads. On timeout or Ctrl+C the worker tries to stop the
+measured process group on POSIX or the process tree with `taskkill /T /F`
+on Windows. It also handles SIGTERM and SIGHUP on POSIX and Ctrl+Break on
+Windows. Forced termination of the worker can bypass cleanup, and a detached
+descendant can survive. Run the executable directly and avoid launchers
+that daemonize the work.
 
 Allocation counts, allocated bytes, separate I/O time and independent semantic
 correctness are explicitly listed as unmeasured. A faster wall time can cost
@@ -191,10 +194,10 @@ metrics, or a zero denominator caused by CPU timer resolution, produce a
 
 Any failed export, missing/invalid counter, output mismatch or changed input
 invalidates equivalence and suppresses all comparison ratios. The exit status
-is 0 for completed equivalent work, 1 for a failed comparison, and 2 for
-invalid arguments. A failure stops the run instead of repeatedly timing a
-known-broken export. Valid samples preceding the failure remain in the report
-for diagnosis; they are not an accepted comparison.
+is 0 for completed equivalent work and 2 for invalid arguments. A failed
+comparison or an I/O error, including a permission error while checking
+the output paths, exits 1. The first failure stops the run. A comparison
+report retains earlier valid samples for diagnosis.
 
 ## Measurement references
 

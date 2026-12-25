@@ -18,8 +18,11 @@ deletes; the export warns about leftovers when it next writes there.
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
+
+from atomic_io import is_dir, is_file
 
 #: `publish.rs`'s infix, and its kinds in the order of STAGING and PREVIOUS.
 GENERATED_INFIX = ".vrfkit-"
@@ -41,40 +44,48 @@ def is_generated_sibling(name: str) -> bool:
     return GENERATED_SIBLING.match(name) is not None
 
 
-def child_exports(parent: Path, marker: str = "fields.parquet") -> tuple[list[Path], list[Path]]:
-    """Split `parent`'s direct child directories into candidates (holding
-    `marker`) and generated siblings, the latter listed even when empty (a
+def _candidate(path: Path, marker: str, include_manifest: bool) -> bool:
+    return is_file(path / marker) or (include_manifest and is_file(path / "manifest.json"))
+
+
+def child_exports(parent: Path, marker: str = "fields.parquet", *,
+                  include_manifest: bool = False) -> tuple[list[Path], list[Path]]:
+    """Split `parent`'s direct child directories into candidates
+    and generated siblings, the latter listed even when empty (a
     staging directory killed early may hold nothing yet). Both sorted and
     unresolved."""
     candidates: list[Path] = []
     skipped: list[Path] = []
     for child in sorted(parent.iterdir()):
-        if not child.is_dir():
+        if not is_dir(child):
             continue
         if is_generated_sibling(child.name):
             skipped.append(child)
-        elif (child / marker).is_file():
+        elif _candidate(child, marker, include_manifest):
             candidates.append(child)
     return candidates, skipped
 
 
 def discover_exports(inputs: Iterable[Path], skipped: list[Path] | None = None, *,
+                     include_manifest: bool = False,
                      error: type[Exception] = ValueError,
                      no_children: str = "no direct child exports in") -> list[Path]:
     """Exports named directly, or the direct child exports of a parent.
 
+    With `include_manifest`, a manifest alone identifies an export so
+    summaries can report a missing required table in their totals.
     Sorted, resolved and unique. A parent's generated siblings are never
     exports; they are appended to `skipped` when it is given. `error` and
     `no_children` keep each caller's own exception class and wording.
     """
     exports: set[Path] = set()
     for root in inputs:
-        if not root.is_dir():
+        if not is_dir(root):
             raise error(f"not an export directory or parent: {root}")
-        if (root / "fields.parquet").is_file():
+        if _candidate(root, "fields.parquet", include_manifest):
             exports.add(root.resolve())
             continue
-        children, leftovers = child_exports(root)
+        children, leftovers = child_exports(root, include_manifest=include_manifest)
         if skipped is not None:
             skipped.extend(leftovers)
         if not children:
@@ -118,9 +129,19 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     """`(groups, fields)` Arrow tables of the two checkpoint declaration files,
     with the group's `ordinal` renamed `group_ordinal` so both join on
     `CHECKPOINT_KEYS`. `path_index` also reads each side's `path_name_index`
-    (the group's as `group_path_index`). Each checker keeps its own join and
-    its own reading of what an unmatched field means."""
+    (the group's as `group_path_index`). Each checker decides what an
+    unmatched field means."""
+    import pyarrow as pa
     from wire_bits import read_parquet
+
+    def plain(table):
+        # A join cannot unify differing row-group dictionaries. Decode each
+        # column first so missing words also contribute to null_count.
+        for index, field in enumerate(table.schema):
+            if pa.types.is_dictionary(field.type):
+                values = table.column(index).cast(field.type.value_type)
+                table = table.set_column(index, field.with_type(values.type), values)
+        return table
 
     group_columns = ["checkpoint_index", "ordinal", *(["path_name_index"] if path_index else []),
                      "group_path"]
@@ -129,9 +150,114 @@ def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index
     fields = read_parquet(fields_pq, columns=[
         *CHECKPOINT_KEYS, *(["path_name_index"] if path_index else []),
         "handle", "compatible_checksum", "rendered_name"])
-    return groups, fields
+    return plain(groups), plain(fields)
+
+
+def join_checkpoint_declarations(groups, fields, *, allow_repeated=False):
+    """Left-join each field to its declaring group and count repeated group keys.
+
+    Normal exports have unique u32 pairs. Keep the general join for wider
+    fixtures, null group coordinates (packing would collapse distinct pairs)
+    and ambiguous groups when the caller needs every matching row.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from wire_bits import pack_u32_keys
+
+    keys = CHECKPOINT_KEYS
+    packed = None
+    if (all(t[k].type == pa.uint32() for t in (groups, fields) for k in keys)
+            and not any(groups[k].null_count for k in keys)):
+        packed = pack_u32_keys(groups[keys[0]], groups[keys[1]])
+        repeated = groups.num_rows - len(pc.unique(packed))
+    else:
+        repeated = groups.num_rows - groups.group_by(keys, use_threads=False).aggregate([]).num_rows
+    if repeated and not allow_repeated:
+        raise ValueError("a (checkpoint_index, ordinal) key names more than one group")
+    if packed is None or repeated:
+        return fields.join(groups, keys, join_type="left outer", use_threads=False), repeated
+
+    pairs = pack_u32_keys(fields[keys[0]], fields[keys[1]])
+    indices = pc.index_in(pairs, value_set=packed.combine_chunks(), skip_nulls=True)
+    for name in groups.column_names:
+        if name not in keys:
+            fields = fields.append_column(name, pc.take(groups[name], indices))
+    return fields, repeated
 
 
 def manifest_groups(manifest: dict) -> list:
     """The `net_field_export_groups` a manifest declares, `[]` when it has none."""
     return manifest.get("net_field_export_groups") or []
+
+
+def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
+    """Yield group paths and field objects. Each checker judges identities itself."""
+    groups = manifest.get("net_field_export_groups")
+    if not isinstance(groups, list):
+        raise ValueError("manifest has no net_field_export_groups list")
+    for group in groups:
+        path = group.get("path") if isinstance(group, dict) else None
+        if not isinstance(path, str) or not path:
+            raise ValueError("a declared group has no path")
+        fields = group.get("fields", [] if allow_missing_fields else None)
+        if not isinstance(fields, list) or any(not isinstance(f, dict) for f in fields):
+            raise ValueError(f"{path}: expected a list of field declarations")
+        yield path, fields
+
+
+def is_u32(value) -> bool:
+    """An unsigned 32-bit integer. Booleans and floats can compare equal."""
+    return type(value) is int and 0 <= value < 1 << 32
+
+
+def is_i64(value) -> bool:
+    """A signed 64-bit field value, with no numeric coercion."""
+    return type(value) is int and -(1 << 63) <= value < 1 << 63
+
+
+def read_round_starts(export: Path):
+    """Return parallel start times and round numbers for time-based joins.
+
+    An undecoded number ends the previous round. At a tied time the greatest
+    decoded number still wins for callers looking up the last start.
+    """
+    import pyarrow.compute as pc
+    from wire_bits import read_parquet, text_mask
+
+    table = read_parquet(export / "events.parquet", columns=["group", "time1", "word0"])
+    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
+    rows = list(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
+    for time, number in rows:
+        if not is_u32(time):
+            raise ValueError(f"roundStarted event has no usable time: {time!r}")
+        if number is not None and not is_u32(number):
+            raise ValueError(f"roundStarted event has no usable round number: {number!r}")
+    rows.sort(key=lambda row: (row[0], -1 if row[1] is None else row[1]))
+    return [t for t, _ in rows], [n for _, n in rows]
+
+
+def grouped_declarations(manifest):
+    """Index legacy manifests that may omit groups or their member lists.
+
+    Preserve repeated groups so each route can judge its own cardinality.
+    """
+    groups = defaultdict(list)
+    if "net_field_export_groups" in manifest:
+        for path, fields in declaration_groups(manifest, allow_missing_fields=True):
+            groups[path].append(fields)
+    return groups
+
+
+def declaration_members(fields, *, partial=False):
+    """Yield typed identities. Legacy readers may handle missing keys themselves."""
+    for field in fields:
+        handle = field.get("handle")
+        name = field.get("name")
+        checksum = field.get("compatible_checksum")
+        if (not partial or "handle" in field) and not is_u32(handle):
+            raise ValueError("invalid field declaration handle")
+        if (not partial or "name" in field) and not isinstance(name, str):
+            raise ValueError("invalid field declaration name")
+        if (not partial or "compatible_checksum" in field) and not is_u32(checksum):
+            raise ValueError("invalid field declaration checksum")
+        yield handle, name, checksum

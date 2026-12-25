@@ -290,6 +290,23 @@ class NestedReportTests(unittest.TestCase):
         with self.assertRaises(InputError):
             parse_array(bytes([3, 0, 0]), 24, canonical=True)
 
+    def test_subject_rejects_missing_and_non_binary_windows(self):
+        row = find(fixture(), "ParticipantSubject")
+        raw = row["raw_bits"]
+        for invalid in (None, bytearray(raw), memoryview(raw), raw.decode("ascii"), 1, raw[:-1]):
+            with self.subTest(raw_type=type(invalid).__name__):
+                # The public decoder checks the child against the parent first.
+                src = fixture()
+                find(src, "ParticipantSubject")["raw_bits"] = invalid
+                with self.assertRaisesRegex(WireError, "^report_child$"):
+                    decode(src)
+                # The same subject decoder is also shared by ability updates.
+                with self.assertRaisesRegex(WireError, "^report_subject$"):
+                    report._subject(row | {"raw_bits": invalid})
+        del row["raw_bits"]
+        with self.assertRaisesRegex(WireError, "^report_subject$"):
+            report._subject(row)
+
     def test_exact_typed_children(self):
         for name, key, value in (("ParticipantSubject", "value_str", "x"), ("Damage", "value_f64", 51.),
                                  ("DamageDealt", "value_str", "50"), ("DamageType", "value_i64", 0),

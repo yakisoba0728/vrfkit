@@ -41,6 +41,7 @@ from pathlib import Path
 
 import corpus_scan
 import summary_counters as sc
+from atomic_io import console
 
 #: Counters that must be zero on every replay: verify_build_corpus.py's
 #: SINK_ZERO read off the summary (the test pins the correspondence).
@@ -116,21 +117,22 @@ PASSES = {False: (FAILURES + NET_FAILURES, MUST_MOVE + NET_MUST_MOVE, UNBACKED),
 
 
 def read_counters(
-    text: str, returncode: int, require_checkpoints: bool = False,
+    text: str, returncode: int, require_checkpoints: bool = False, *, redact: bool = False,
 ) -> tuple[dict[str, int] | None, str]:
     """`(counters, error)` for one export's output; `counters` is None on failure.
 
     A nonzero exit fails even when the summary parsed: the exporter prints it
     before it finalises the Parquet files.
     """
-    tail = sc.tail(text)
     if returncode != 0:
-        return None, f"exit {returncode}: {tail}"
+        return None, f"exit {returncode}" if redact else f"exit {returncode}: {sc.tail(text)}"
     wanted = sc.keys("G", False) + (sc.keys("G", True) if require_checkpoints else ())
     counters = sc.read(text, wanted)
     missing = [key for key, value in counters.items() if value is None]
     if missing:
-        return None, f"no {sc.WHERE[missing[0]][0].fmt!r} line: {tail}"
+        if redact:
+            return None, f"missing summary line {sc.label(missing[0])!r}"
+        return None, f"no {sc.WHERE[missing[0]][0].fmt!r} line: {sc.tail(text)}"
     for prefix in (("", "cp_") if require_checkpoints else ("",)):
         problems = sc.movement_contract_errors(counters, prefix)
         if problems:
@@ -184,15 +186,20 @@ def reconcile(totals: dict[str, int]) -> str | None:
 
 
 def _export_one(
-    exe: Path, replay: Path, with_checkpoints: bool = False,
+    exe: Path, replay: Path, with_checkpoints: bool = False, *, redact: bool = False,
 ) -> tuple[dict[str, int] | None, str]:
     """Export one replay to a scratch dir and return its counters."""
-    out = Path(tempfile.mkdtemp(prefix="vrfkit-decode-"))
+    try:
+        out = Path(tempfile.mkdtemp(prefix="vrfkit-decode-"))
+    except OSError as exc:
+        return None, f"could not create temporary directory: {exc}"
     try:
         code, text = sc.vrfkit(exe, "export", replay, out, with_checkpoints, timeout=600)
-        return read_counters(text, code, require_checkpoints=with_checkpoints)
+        return read_counters(text, code, require_checkpoints=with_checkpoints, redact=redact)
     except subprocess.TimeoutExpired:
         return None, "timeout"
+    except OSError as exc:
+        return None, f"could not start process: {exc}"
     finally:
         shutil.rmtree(out, ignore_errors=True)
 
@@ -213,25 +220,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--redact-identifiers", action="store_true",
                     help="replace corpus paths and replay filenames in output "
                          "with private, run-local labels")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
+    if args.limit < 0:
+        ap.error("--limit must be non-negative")
+    return args
 
 
 def main() -> int:
     args = parse_args()
 
     if not args.exe.is_file():
-        print(f"executable not found: {args.exe}", file=sys.stderr)
+        exe = "<vrfkit>" if args.redact_identifiers else args.exe
+        console(f"executable not found: {exe}", file=sys.stderr)
         return 2
 
-    scan = corpus_scan.discover(args.corpus, args.recursive)
-    print(corpus_scan.scope_line(scan, args.redact_identifiers))
+    scan = corpus_scan.discover_for_cli(args.corpus, args.recursive, args.redact_identifiers)
+    if scan is None:
+        return 2
+    console(corpus_scan.scope_line(scan, args.redact_identifiers))
     files = scan.files
     if args.limit:
         files = files[: args.limit]
         print(f"limited to the first {len(files)} of {len(scan.files)} discovered")
     if not files:
         where = "<private corpus>" if args.redact_identifiers else str(args.corpus)
-        print(f"no .vrf files under {where}", file=sys.stderr)
+        console(f"no .vrf files under {where}", file=sys.stderr)
         return 2
 
     if args.checkpoints:
@@ -248,7 +263,8 @@ def main() -> int:
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for counters, err in pool.map(
-            lambda f: _export_one(args.exe, f, with_checkpoints=args.checkpoints),
+            lambda f: _export_one(args.exe, f, with_checkpoints=args.checkpoints,
+                                  redact=args.redact_identifiers),
             files,
         ):
             done += 1
@@ -281,14 +297,14 @@ def main() -> int:
         print(f"\nFAILED: {len(unreadable)} replay(s) did not report the counter",
               file=sys.stderr)
         for name, err in unreadable[:15]:
-            print(f"    {name}: {err}", file=sys.stderr)
+            console(f"    {name}: {err}", file=sys.stderr)
         return 1
     if failing:
         failing.sort(key=lambda item: -sum(count for _key, count in item[1]))
         print(f"\nFAILED: {len(failing)} replay(s) reported a nonzero failure "
               f"counter", file=sys.stderr)
         for name, failures in failing[:20]:
-            print(f"    {name}: " + ", ".join(
+            console(f"    {name}: " + ", ".join(
                 f"{sc.label(key)}={count:,}" for key, count in failures), file=sys.stderr)
         print("  Re-run one by hand and read its summary: the 'Struct blob err:', "
               "'Movement err:' and 'Checkpoint blob error:' lines name the "
@@ -300,7 +316,7 @@ def main() -> int:
             print(f"\nFAILED: {len(dead)} {'checkpoint ' * cp}counter(s) never moved, so the "
                   f"clean failure counters beside them are vacuous", file=sys.stderr)
             for line in dead:
-                print(f"    {line}", file=sys.stderr)
+                console(f"    {line}", file=sys.stderr)
             return 1
 
     mismatch = reconcile(totals)

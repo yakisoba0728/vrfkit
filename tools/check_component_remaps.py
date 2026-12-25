@@ -53,6 +53,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from atomic_io import console
+
 REPO = Path(__file__).resolve().parents[1]
 PATHS_RS = REPO / "crates" / "vrfkit" / "src" / "sink" / "paths.rs"
 
@@ -69,6 +71,9 @@ CNC_MARKERS = ("_cnc_h", "__vrfkit_unresolved_class_net_cache_payload__")
 #: A ClassNetCache pair routes its leaf's blocks to the target path plus this.
 CNC_GROUP_SUFFIX = "_ClassNetCache"
 
+#: Rows per streamed Parquet batch in `row_counts`.
+BATCH_SIZE = 65_536
+
 
 class Verdict(NamedTuple):
     leaf: str
@@ -78,11 +83,13 @@ class Verdict(NamedTuple):
 
 
 def table_source() -> str:
-    """The body of the Rust remap table, as text."""
+    """The body of the Rust remap table, as text; empty if its markers are absent."""
     src = PATHS_RS.read_text(encoding="utf-8")
-    start = src.index("const KNOWN_SUBOBJECT_CLASS_PATHS")
-    end = src.index("\n];", start)
-    return src[start:end]
+    start = src.find("const KNOWN_SUBOBJECT_CLASS_PATHS")
+    if start < 0:
+        return ""
+    end = src.find("\n];", start)
+    return src[start:end] if end >= 0 else ""
 
 
 def remap_entries(table: str | None = None) -> list[tuple[str, str, str]]:
@@ -170,31 +177,40 @@ def row_counts(export_dir: Path) -> tuple[dict, dict]:
 
     A native (`/`-rooted) group counts every row; a bare group puts its
     RepLayout rows in the first map and its `CNC_MARKERS` rows in the second,
-    so each row counts once. Grouped in Arrow: 26x faster than a Python loop
-    over the 1.3M rows of a match export.
+    so each row counts once. A null `group_path` belongs to no group and is
+    skipped. Streamed in Arrow batches, projecting only the two columns.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
-    from wire_bits import read_parquet
+    import pyarrow.parquet as pq
+    from wire_bits import require_projection, require_text_columns, text_mask
 
-    table = read_parquet(export_dir / "fields.parquet",
-                          columns=["group_path", "field_name"])
-    names = pc.fill_null(table.column("field_name").cast(pa.string()), "")
-    is_cnc = pc.match_substring(names, CNC_MARKERS[0])
-    for marker in CNC_MARKERS[1:]:
-        is_cnc = pc.or_(is_cnc, pc.match_substring(names, marker))
-    grouped = pa.table({
-        "group": table.column("group_path").cast(pa.string()), "cnc": is_cnc,
-    }).group_by("group").aggregate([([], "count_all"), ("cnc", "sum")])
+    def is_cnc(field_names):
+        mask = pc.match_substring(field_names, CNC_MARKERS[0])
+        for marker in CNC_MARKERS[1:]:
+            mask = pc.or_(mask, pc.match_substring(field_names, marker))
+        return pc.fill_null(mask, False)
+
     out, cnc_bare = {}, {}
-    for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
-                                     grouped["count_all"].to_pylist(),
-                                     grouped["cnc_sum"].to_pylist()):
-        if group.startswith("/"):
-            out[group] = rows
-        else:
-            out[group] = rows - cnc_rows
-            cnc_bare[group] = cnc_rows
+    with pq.ParquetFile(export_dir / "fields.parquet", pre_buffer=False) as source:
+        columns = ["group_path", "field_name"]
+        require_projection(source, columns)
+        require_text_columns(source.schema_arrow, *columns)
+        for batch in source.iter_batches(batch_size=BATCH_SIZE, columns=columns, use_threads=False):
+            grouped = pa.table({
+                "group": batch.column("group_path"),
+                "cnc": text_mask(batch, "field_name", is_cnc),
+            }).group_by("group", use_threads=False).aggregate([([], "count_all"), ("cnc", "sum")])
+            for group, rows, cnc_rows in zip(grouped["group"].to_pylist(),
+                                             grouped["count_all"].to_pylist(),
+                                             grouped["cnc_sum"].to_pylist()):
+                if group is None:
+                    continue
+                if group.startswith("/"):
+                    out[group] = out.get(group, 0) + rows
+                else:
+                    out[group] = out.get(group, 0) + rows - cnc_rows
+                    cnc_bare[group] = cnc_bare.get(group, 0) + cnc_rows
     return out, cnc_bare
 
 
@@ -216,7 +232,7 @@ def main(argv=None) -> int:
 
     fields = args.export / "fields.parquet"
     if not fields.is_file():
-        print(f"FAILED: no fields.parquet in {args.export}", file=sys.stderr)
+        console(f"FAILED: no fields.parquet in {args.export}", file=sys.stderr)
         return 2
 
     table = table_source()
@@ -231,17 +247,18 @@ def main(argv=None) -> int:
               f"would check them", file=sys.stderr)
         return 1
 
-    rows, cnc_bare = row_counts(args.export)
+    import pyarrow as pa
     try:
+        rows, cnc_bare = row_counts(args.export)
         results = verdicts(entries, rows, cnc_bare)
-    except ValueError as exc:
-        print(f"FAILED: {exc}", file=sys.stderr)
+    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        console(f"FAILED: {exc}", file=sys.stderr)
         return 1
     tally = collections.Counter(v.state for v in results)
 
     for v in results:
         if v.state == "broken" or args.verbose:
-            print(f"  {v.state:<7} {v.leaf} -> {v.native.split('.')[-1]}: {v.detail}")
+            console(f"  {v.state:<7} {v.leaf} -> {v.native.split('.')[-1]}: {v.detail}")
 
     print(f"{len(entries)} remaps: {tally['ok']} ok, {tally['absent']} absent, "
           f"{tally['broken']} broken")
@@ -255,7 +272,7 @@ def main(argv=None) -> int:
     print(f"\n{len(suspects)} bare group(s) no remap claims"
           + (" (a renamed component appears here, not above):" if suspects else ""))
     for group, n in suspects[:10]:
-        print(f"  {n:>8,}  {group}")
+        console(f"  {n:>8,}  {group}")
     if len(suspects) > 10:
         print(f"  ... and {len(suspects) - 10} more")
 

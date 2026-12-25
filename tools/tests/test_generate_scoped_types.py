@@ -1,11 +1,60 @@
 import copy
 import json
+import os
+from pathlib import Path
+from unittest import mock
 
-from support import TempDirTestCase
+from support import TempDirTestCase, run_cli
 import generate_scoped_types as gen
 
 
 class ScopedTypeGenerationTests(TempDirTestCase):
+    def test_evidence_rejects_ambiguous_or_nonfinite_json_before_writing(self):
+        root = self.tmp()
+        source, table = root / "evidence.json", root / "table.rs"
+        entry = json.dumps(gen.load(gen.EVIDENCE)[0])
+        for header in ('"schema_version":true', '"schema_version":1,"schema_version":1',
+                       '"schema_version":1,"extra":NaN', '"schema_version":1,"extra":1e500'):
+            with self.subTest(header=header):
+                raw = "{" + header + ',"entries":[' + entry + "]}"
+                source.write_text(raw, encoding="utf-8")
+                self.assertEqual(run_cli(gen.main, "--evidence", source, "--output", table)[0], 1)
+                self.assertEqual(source.read_text(encoding="utf-8"), raw)
+                self.assertFalse(table.exists())
+
+    def test_failed_evidence_publish_restores_the_old_table(self):
+        root = self.tmp()
+        source, table = root / "evidence.json", root / "generated.rs"
+        source.write_bytes(gen.EVIDENCE.read_bytes())
+        table.write_bytes(b"previous table")
+        replace = os.replace
+
+        def refuse_evidence(src, dst):
+            if Path(dst) == source:
+                raise OSError("busy evidence")
+            replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=refuse_evidence):
+            code, _, err = run_cli(gen.main, "--evidence", source, "--output", table)
+        self.assertEqual(code, 1)
+        self.assertIn("busy evidence", err)
+        self.assertEqual(table.read_bytes(), b"previous table")
+        self.assertEqual(source.read_bytes(), gen.EVIDENCE.read_bytes())
+        self.assertEqual(set(root.iterdir()), {source, table})
+
+    def test_generated_table_must_not_alias_its_evidence(self):
+        root = self.tmp()
+        source = root / "evidence.json"
+        before = gen.EVIDENCE.read_bytes()
+        for out in (source, root / "missing" / ".." / source.name):
+            with self.subTest(out=out):
+                source.write_bytes(before)
+                code, _, err = run_cli(gen.main, "--evidence", source, "--output", out)
+                self.assertEqual(code, 1)
+                self.assertIn("aliases an input", err)
+                self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((root / "missing").exists())
+
     def test_committed_table_matches_complete_evidence(self):
         self.assertEqual(gen.main(["--check"]), 0)
         entries = gen.load(gen.EVIDENCE)
@@ -129,3 +178,43 @@ class ScopedTypeGenerationTests(TempDirTestCase):
             {**base, "location_quantization": "RoundOneDecimal"}]}), encoding="utf-8")
         self.assertIn("location: VectorQuantization::RoundOneDecimal }",
                       gen.render(gen.load(path)))
+
+
+class MalformedEvidenceTests(TempDirTestCase):
+    def test_non_object_evidence_and_entries_are_rejected(self):
+        temp = self.tmp()
+        path = temp / "evidence.json"
+        cases = [[], None, "evidence", 1,
+                 {"schema_version": 1, "entries": [[]]},
+                 {"schema_version": 1, "entries": [None]},
+                 {"schema_version": 1, "entries": ["entry"]}]
+        for document in cases:
+            with self.subTest(document=document):
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    gen.load(path)
+
+    def test_ascii_control_characters_cannot_reach_rust_output(self):
+        entry = gen.load(gen.EVIDENCE)[0]
+        temp = self.tmp()
+        path = temp / "evidence.json"
+        for key, bad in (("field", "\x01"), ("field", "\x7f"), ("field", "\n"),
+                         ("group", "\x00"), ("group", "\t")):
+            mutant = {**entry, key: entry[key] + bad + "x"}
+            with self.subTest(key=key, bad=bad):
+                path.write_text(json.dumps({"schema_version": 1, "entries": [mutant]}),
+                                encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    gen.load(path)
+
+    def test_malformed_evidence_is_a_reported_failure(self):
+        temp = self.tmp()
+        path = temp / "evidence.json"
+        for document in ([], {"schema_version": 1, "entries": [[]]}):
+            with self.subTest(document=document):
+                path.write_text(json.dumps(document), encoding="utf-8")
+                code, _out, err = run_cli(
+                    gen.main, "--evidence", str(path),
+                    "--output", str(temp / "scoped.rs"), "--check")
+                self.assertEqual(code, 1)
+                self.assertNotIn("Traceback", err)

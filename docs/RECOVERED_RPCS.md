@@ -25,9 +25,11 @@ Each call record gives the zero-based physical row ordinal in
 the main manifest. A function can inherit a different `parameter_group`.
 The body and parameter offsets are in **bits from the start of the
 original row**. A rejected candidate carries a reason in `status` and a
-null `call`. The RPC command returns nonzero on rejections. An instance
-outside the reader's selection has no call record. Run the first command
-to detect such gaps and inspect the first failing ordinal in each stream.
+null `call`. The RPC command returns nonzero on rejections. A selected
+window with a non-null, non-binary `raw_bits` value cannot be preserved
+and stops publication. An instance outside the reader's selection has no
+call record. Run the first command to detect such gaps and inspect the
+first failing ordinal in each stream.
 Keep reports, field traces and exports private.
 
 ### Disjoint populations

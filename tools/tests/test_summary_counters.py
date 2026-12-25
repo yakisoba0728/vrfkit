@@ -4,12 +4,14 @@ Every line must be one summary.rs prints, each key must name the argument at
 its position (read off summary.rs, not the spec), each pattern must match
 exactly one printed line, and a line that is not printed must read as missing.
 """
+import os
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from support import REPO
+from support import REPO, TempDirTestCase, run_cli
 import summary_counters as sc
 
 DRIVER = REPO / "crates" / "vrfkit" / "src"
@@ -75,7 +77,90 @@ def rust_name(expr: str) -> str:
     return expr.replace(".", "_")
 
 
+class BaselineInputs(unittest.TestCase):
+    def test_default_executables_follow_the_host_platform(self):
+        import check_corpus_baseline
+        import check_export_baseline
+        import check_metrics_baseline
+        import validate_metrics_corpus
+
+        native = "vrfkit.exe" if os.name == "nt" else "vrfkit"
+        for script, exe in ((check_corpus_baseline, check_corpus_baseline.DEFAULT_EXE),
+                            (check_export_baseline, check_export_baseline.DEFAULT_EXE),
+                            (check_metrics_baseline, check_metrics_baseline.DEFAULT_EXE),
+                            (validate_metrics_corpus, validate_metrics_corpus.VRFKIT)):
+            with self.subTest(script=script.__name__):
+                self.assertEqual(exe, REPO / "target" / "release" / native)
+
+    def test_both_stored_separator_styles_resolve_under_the_corpus_directory(self):
+        root = Path("corpus")
+        with mock.patch.dict(os.environ, {"VRFKIT_CORPUS_DIR": str(root)}):
+            for label in (r"build_0000\match.vrf", "build_0000/match.vrf"):
+                with self.subTest(label=label):
+                    self.assertEqual(sc.baseline_input(None, label), root / "build_0000" / "match.vrf")
+                    self.assertEqual(sc.baseline_input(Path("other.vrf"), label), root / "other.vrf")
+
+    def test_cross_platform_anchors_do_not_get_written_to_a_new_baseline(self):
+        for path in ("/local/match.vrf", r"C:\local\match.vrf", r"\\host\path\match.vrf"):
+            with self.subTest(path=path):
+                self.assertTrue(sc.machine_path(Path(path), "", "replay", Path("baseline.json")))
+        self.assertIsNone(sc.machine_path(Path("match.vrf"), "", "replay", Path("baseline.json")))
+
+    @mock.patch.dict(os.environ, VRFKIT_REQUIRE_CORPUS="")
+    def test_missing_input_escapes_an_unencodable_path_for_skip_and_required(self):
+        message = "replay not present (corpus-\uacb0\uacfc/match.vrf)"
+        for require, code, marker in ((False, 0, "SKIP:"), (True, 2, "REQUIRED INPUT MISSING")):
+            with self.subTest(require=require):
+                got, out, err = run_cli(lambda args: sc.missing_input(message, require),
+                                        encoding="cp1252")
+                self.assertEqual((got, bool(err)), (code, require))
+                self.assertIn(marker, out + err)
+                self.assertIn("\\uacb0\\uacfc", out + err)
+
+
 class SpecTests(unittest.TestCase):
+    def test_optional_whitespace_indentation_and_crlf_for_every_format(self):
+        for line in sc.SPEC:
+            values = dict.fromkeys(line.keys, 1)
+            rendered = sc.render(line, values)
+            for text in (rendered, rendered + "\r\n", "\t" + rendered.replace(" ", "\t") + " \t\r",
+                         " \t " + rendered.replace(" ", "  ") + " \t\r\n"):
+                with self.subTest(line=line.fmt, text=text):
+                    self.assertEqual(sc.read(text, line.keys), values)
+
+    def test_read_accepts_a_one_shot_wanted_iterable(self):
+        self.assertEqual(sc.read("Chunks: 4\nPackets: 9\n", (k for k in ("chunks", "packets"))),
+                         {"chunks": 4, "packets": 9})
+
+    def test_unrecognized_continuation_and_quoted_or_prefixed_labels_are_ignored(self):
+        wanted = ("chunks", "packets")
+        for text in ("Chunks 4\n", "Other: 4\n", "'Chunks': 4\n",
+                     "note: Chunks: 4\n", "Chunks: 4 trailing\n", "continued text\n"):
+            with self.subTest(text=text):
+                self.assertEqual(sc.read(text, wanted), dict.fromkeys(wanted))
+        self.assertEqual(sc.read("error: Chunks: 0\ncontinued text\nChunks: 4\n", wanted),
+                         {"chunks": 4, "packets": None})
+
+    def test_counters_must_be_unambiguous_whole_line_u64_values(self):
+        for text in ("Chunks:\n4", "Chunks: 4\nChunks: 7", "Chunks: 4\r\nChunks: 4",
+                     "Chunks: " + str(2**64), "Chunks: " + "9" * 5000):
+            with self.subTest(sample=text[:40]):
+                self.assertIsNone(sc.read(text, ["chunks"])["chunks"])
+        self.assertEqual(sc.read(f"\tChunks:\t{2**64-1}\r\n", ["chunks"]), {"chunks": 2**64-1})
+
+    def test_diagnostic_tail_counts_only_nonblank_lines(self):
+        self.assertEqual(sc.tail("one\n\t\ntwo\r\nthree\n\n \n", 2), "two | three")
+
+    def test_tail_keeps_the_final_failure_and_last_characters_when_truncated(self):
+        for text in ("A" * 300 + "\nFATAL\n", "x" * 300 + "FATAL\n"):
+            tail = sc.tail(text, width=40)
+            self.assertTrue(tail.endswith("FATAL"), tail)
+            self.assertLessEqual(len(tail), 40)
+
+    def test_tail_with_zero_width_or_lines_is_empty(self):
+        for lines, width in ((0, 200), (3, 0)):
+            self.assertEqual(sc.tail("a\nb\n", lines, width), "")
+
     def test_every_line_is_printed_and_each_key_names_its_argument(self):
         printed = {fmt: (args, checkpoint) for fmt, args, checkpoint in printed_lines()}
         for line in sc.SPEC:
@@ -186,3 +271,66 @@ class PinOrDiffTests(unittest.TestCase):
             stored = sc.load_baseline(path)
             self.assertIsNone(sc.pin_or_diff(path, stored, {"n": 1}, False, [], diff))
             self.assertEqual(sc.pin_or_diff(path, stored, {"n": 2}, False, [], diff), 1)
+
+    def test_update_escapes_an_unencodable_baseline_on_a_strict_console(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "baseline-\uacb0\uacfc.json"
+        code, out, err = run_cli(
+            lambda args: sc.pin_or_diff(path, {}, {"n": 1}, True, [], lambda a, b: []),
+            encoding="cp1252")
+        self.assertEqual((code, err, path.is_file()), (0, "", True))
+        self.assertIn("baseline-\\uacb0\\uacfc.json", out)
+
+
+class TerminationSignalTests(unittest.TestCase):
+    def test_only_default_handlers_are_replaced_and_the_first_signal_wins(self):
+        sig = sc.signal
+        interrupt, terminate = sig.SIGINT, sig.SIGTERM
+        hangup, ctrl_break = 1, 21
+        custom = mock.Mock()
+        for platform, other in (("posix", hangup), ("nt", ctrl_break)):
+            original = {interrupt: sig.default_int_handler, other: sig.SIG_DFL,
+                        terminate: sig.SIG_DFL if platform == "posix" else custom}
+            for trigger in original:
+                if original[trigger] is custom:
+                    continue
+                current = original.copy()
+                with (self.subTest(platform=platform, trigger=trigger),
+                      mock.patch.object(os, "name", platform),
+                      mock.patch.multiple(sig, signal=current.__setitem__, getsignal=current.get,
+                                          SIGHUP=hangup, SIGBREAK=ctrl_break, create=True)):
+                    with sc.termination_signals():
+                        error = KeyboardInterrupt if trigger == interrupt else SystemExit
+                        with self.assertRaises(error) as caught:
+                            current[trigger](trigger, None)
+                        if error is SystemExit:
+                            self.assertEqual(caught.exception.code, 128 + trigger)
+                        current[interrupt](interrupt, None)  # cleanup is already in progress
+                    self.assertEqual(current, original)
+        with (mock.patch.object(os, "name", "posix"),
+              mock.patch.multiple(sig, getsignal={interrupt: sig.SIG_IGN, terminate: custom,
+                                                 hangup: sig.SIG_IGN}.get, SIGHUP=hangup, create=True),
+              mock.patch.object(sig, "signal") as change,
+              sc.termination_signals()):
+            change.assert_not_called()
+
+
+class LoadBaselineTests(TempDirTestCase):
+    def test_missing_file_is_an_empty_baseline(self):
+        self.assertEqual(sc.load_baseline(self.tmp() / "absent.json"), {})
+
+    def test_unreadable_or_non_object_baseline_raises_value_error(self):
+        path = self.tmp() / "baseline.json"
+        for name, content in (
+                ("bad utf-8", b'{"replay": "\xff"}'),
+                ("malformed JSON", b'{"replay": '),
+                ("duplicate", b'{"replay": "old", "replay": "new"}'),
+                ("nonfinite", b'{"counter": 1e309}'),
+                ("array", b"[1]"),
+                ("string", b'"x"'),
+                ("null", b"null")):
+            with self.subTest(name):
+                path.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    sc.load_baseline(path)
+        path.write_text('{"replay": "m.vrf"}', encoding="utf-8")
+        self.assertEqual(sc.load_baseline(path), {"replay": "m.vrf"})

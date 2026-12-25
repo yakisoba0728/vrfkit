@@ -3,12 +3,15 @@ an export that failed, decoded nothing, or printed a line the gate never read.
 The summary patterns themselves are test_summary_counters.py's.
 """
 import contextlib
+import io
 import re
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 
-from support import TempDirTestCase, run_cli
+from support import CONSOLE_CASES, TempDirTestCase, run_cli
 import check_decode_errors_corpus as guard
 
 #: The main-pass sink lines, failure counters at zero. Values from a real 13.02
@@ -238,6 +241,18 @@ class ArgParsingTests(unittest.TestCase):
                 given = guard.parse_args(["vrfkit.exe", "corpus", "--" + flag.replace("_", "-")])
                 self.assertTrue(getattr(given, flag))
 
+    def test_invalid_jobs_and_negative_limit_are_parser_errors(self):
+        for flag, value in (("--jobs", "0"), ("--jobs", "-1"), ("--limit", "-1")):
+            with self.subTest(flag=flag, value=value):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    guard.parse_args(["vrfkit.exe", "corpus", flag, value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(flag, err.getvalue())
+
+    def test_limit_zero_is_allowed(self):
+        self.assertEqual(guard.parse_args(["vrfkit.exe", "corpus", "--limit", "0"]).limit, 0)
+
 
 class FailureTests(unittest.TestCase):
     def test_each_failure_counter_fails_its_replay_in_its_pass(self):
@@ -461,11 +476,12 @@ class MainWiringTests(TempDirTestCase):
         self.corpus.mkdir()
         self.enterContext(contextlib.chdir(self.root))
 
-    def run_main(self, *names, extra_args=()):
+    def run_main(self, *names, extra_args=(), encoding=None, corpus=None):
+        root = self.corpus if corpus is None else corpus
         for name in names:
-            (self.corpus / name).write_bytes(b"not a real replay")
-        code, out, _ = run_cli(guard.main, sys.executable, self.corpus, "--jobs", "1", *extra_args,
-                               prog="check_decode_errors_corpus.py", merged=True)
+            (root / name).write_bytes(b"not a real replay")
+        code, out, _ = run_cli(guard.main, sys.executable, root, "--jobs", "1", *extra_args,
+                               prog="check_decode_errors_corpus.py", merged=True, encoding=encoding)
         return code, out
 
     def test_a_clean_checkpoint_run_prints_every_total_and_what_backs_its_zeros(self):
@@ -571,6 +587,91 @@ class MainWiringTests(TempDirTestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn(expected, output)
 
+    def test_absent_executable_redacts_its_path_and_keeps_exit_status(self):
+        exe = self.root / "private-user-dir" / "vrfkit.exe"
+        for redact in (False, True):
+            args = ("--redact-identifiers",) if redact else ()
+            code, out, err = run_cli(guard.main, exe, self.corpus, *args,
+                                     prog="check_decode_errors_corpus.py")
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("executable not found", err)
+            if redact:
+                self.assertNotIn("private-user-dir", err)
+            else:
+                self.assertIn(str(exe), err)
+
+    def test_redaction_keeps_a_complete_counter_name_and_drops_the_exporter_tail(self):
+        text = LIVE_EXPORT.replace("No field name:", "Other:") + "\nprivate-replay.vrf"
+        with mock.patch.object(guard.sc, "vrfkit", return_value=(0, text)):
+            code, output = self.run_main("a.vrf", extra_args=["--redact-identifiers"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("replay-0001: missing summary line 'No field name'", output)
+        self.assertNotIn("private-replay.vrf", output)
+
+    def test_a_spawn_oserror_is_a_per_replay_error_and_redacts_its_path(self):
+        secret = "/private/player/session-identifier.vrf"
+        with mock.patch.object(guard.sc, "vrfkit",
+                               side_effect=OSError(13, "Permission denied", secret)):
+            code, output = self.run_main("a.vrf", extra_args=["--redact-identifiers"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("replay-0001: could not start process", output)
+        self.assertNotIn(secret, output)
+        self.assertNotIn("session-identifier", output)
+
+    def test_a_mkdtemp_oserror_is_a_per_replay_error_and_redacts_its_path(self):
+        secret = "/private/player/session-identifier.vrf"
+        with mock.patch.object(guard.tempfile, "mkdtemp",
+                               side_effect=OSError(13, "Permission denied", secret)):
+            code, output = self.run_main("a.vrf", extra_args=["--redact-identifiers"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("replay-0001: could not create temporary directory", output)
+        self.assertNotIn(secret, output)
+        self.assertNotIn("session-identifier", output)
+
+    def test_limit_zero_keeps_every_discovered_replay(self):
+        code, output = self.run_main("a.vrf", extra_args=["--limit", "0"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("exporting 1 replays", output)
+        self.assertNotIn("limited to", output)
+
+    def test_a_timeout_is_reported_as_a_timeout_not_a_spawn_error(self):
+        with mock.patch.object(guard.sc, "vrfkit",
+                               side_effect=subprocess.TimeoutExpired("vrfkit", 600)):
+            code, output = self.run_main("a.vrf")
+        self.assertEqual(code, 1, output)
+        self.assertIn("a.vrf: timeout", output)
+        self.assertNotIn("could not start process", output)
+
+    def test_non_ascii_paths_and_labels_on_a_restricted_console(self):
+        for encoding, name, escaped in CONSOLE_CASES:
+            with self.subTest(encoding=encoding):
+                root = self.root / encoding / name
+                root.mkdir(parents=True)
+                code, out = self.run_main(encoding=encoding, corpus=root)
+                self.assertEqual(code, 2, out)
+                self.assertIn(escaped, out)
+                code, out = self.run_main(f"badexit-{name}.vrf", encoding=encoding, corpus=root)
+                self.assertEqual(code, 1, out)
+                self.assertIn("badexit-" + escaped, out)
+                self.assertNotIn("Traceback", out)
+                code, out = self.run_main(f"badexit-{name}.vrf", encoding=encoding, corpus=root,
+                                          extra_args=["--redact-identifiers"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("replay-0001", out)
+                self.assertNotIn(escaped, out)
+
     def test_no_vrf_files_is_a_controlled_failure(self):
         code, output = self.run_main()
         self.assertEqual(code, 2, output)
+
+    def test_discovery_permission_error_is_a_controlled_redacted_failure(self):
+        for redact in (False, True):
+            extra = ("--redact-identifiers",) if redact else ()
+            with (self.subTest(redact=redact),
+                  mock.patch.object(guard.corpus_scan, "discover",
+                                    side_effect=PermissionError("private-A-IDENTIFIER"))):
+                code, output = self.run_main(extra_args=extra)
+                self.assertEqual(code, 2, output)
+                self.assertIn("FAILED", output)
+                self.assertIn("PermissionError", output)
+                self.assertEqual("private-A-IDENTIFIER" in output, not redact)

@@ -8,7 +8,8 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import DEEP_JSON, TempDirTestCase, read_parquet, run_cli
+from wire_fixtures import BitWriter, pack_bits
 import extract_round_rewards as rr
 
 OEPI, MONEY, STATE = rr.OEPI, rr.MONEY_GROUP, rr.PLAYER_STATE_GROUPS[0]
@@ -19,57 +20,31 @@ REWARDS = list(range(19, 28))
 INFO, STATE_GUID, CONTROLLER, SUBJECT = 900, 500, 206, "s" * 36
 
 
-class Writer:
-    """LSB-first bit writer."""
-
-    def __init__(self):
-        self.value, self.width = 0, 0
-
-    def put(self, value, width):
-        self.value |= (value & ((1 << width) - 1)) << self.width
-        self.width += width
-        return self
-
-    def packed(self, value):
-        while True:
-            more = value >> 7
-            self.put((value & 0x7F) << 1 | bool(more), 8)
-            if not more:
-                return self
-            value = more
-
-    def fstring(self, text):
-        data = text.encode() + b"\0"
-        self.put(len(data), 32)
-        for byte in data:
-            self.put(byte, 8)
-        return self
-
-    def window(self):
-        return self.value.to_bytes((self.width + 7) // 8, "little"), self.width
+def fstring(text):
+    data = text.encode() + b"\0"
+    return BitWriter().write(len(data), 32).raw(data, 8 * len(data))
 
 
 def leaf(width, value):
-    return Writer().put(value, width).window()
+    return pack_bits((value, width))
 
 
 def fname_leaf(name):
-    return Writer().put(0, 1).fstring(name).put(0, 32).window()
+    return BitWriter().write(0, 1).extend(fstring(name)).write(0, 32).to_bytes()
 
 
 def array(length, elements, *, trailer=False):
     """An array window: length, then (index + 1, (handle + 1, width, payload)..., 0)..., 0."""
-    w = Writer().packed(length)
+    w = BitWriter().packed(length)
     for index, leaves in elements:
         w.packed(index + 1)
         for handle, (payload, width) in leaves:
-            w.packed(handle + 1).packed(width)
-            w.put(int.from_bytes(payload, "little"), width)
+            w.packed(handle + 1).packed(width).raw(payload, width)
         w.packed(0)
     w.packed(0)
     if trailer:
         w.packed(0)
-    return w.window()
+    return w.to_bytes()
 
 
 def element(name, strategy, credits, *, values=None, instances=1, source=0):
@@ -104,7 +79,7 @@ def end_of_round(t, value):
 
 
 def players_window(t, status, afk):
-    subject = Writer().put(0xF8, 8).fstring("Riot").fstring(SUBJECT).window()
+    subject = BitWriter().write(0xF8, 8).extend(fstring("Riot")).extend(fstring(SUBJECT)).to_bytes()
     leaves = [(H["SubjectUniqueId"], subject), (H["bIsAfk"], leaf(1, afk)), (H["ConnectionStatus"], leaf(3, status))]
     return row(t, OEPI, rr.PLAYERS, handle=H[rr.PLAYERS], window=array(1, [(0, leaves)]))
 
@@ -120,18 +95,19 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def setUp(self):
         self.export = self.tmp()
 
-    def write(self, rows, *, rewards=REWARDS, suffix=""):
+    def write(self, rows, *, rewards=REWARDS, suffix="", players=None, joined=True):
         fields = [{"handle": h, "name": n + suffix, "compatible_checksum": 0} for n, h in H.items()]
         fields += [{"handle": h, "name": "Rewards" + suffix, "compatible_checksum": 0}
                    for h in rewards]
         (self.export / "manifest.json").write_text(json.dumps({
-            "players": [{"actor_net_guid": STATE_GUID, "subject": SUBJECT}],
+            "players": [{"actor_net_guid": STATE_GUID, "subject": SUBJECT}] if players is None else players,
             "net_field_export_groups": [{"path": OEPI, "fields": fields}]}), encoding="utf-8")
         schema = pa.schema([("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("actor_net_guid", pa.uint32()),
                             ("group_path", pa.string()), ("field_name", pa.string()), ("handle", pa.uint32()),
                             ("bit_count", pa.uint32()), ("raw_bits", pa.binary()), ("value_i64", pa.int64()),
                             ("value_bool", pa.bool_())])
-        pq.write_table(pa.Table.from_pylist([*owners(), *rows], schema=schema), self.export / "fields.parquet")
+        base = owners() if joined else owners()[:1]
+        pq.write_table(pa.Table.from_pylist([*base, *rows], schema=schema), self.export / "fields.parquet")
         return self.export
 
     def build(self, rows, **kw):
@@ -187,6 +163,18 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         self.assertEqual(problems, [])
         self.assertEqual([(r["reward_name"], r["credits"]) for r in rows], [("WinRound", 3000)])
         self.assertEqual(counts["round ends: equal"], 1)
+
+    def test_reward_mask_preserves_nulls_and_sliced_local_dictionaries(self):
+        suffix = "_1_" + "A1" * 16
+        groups = [OEPI, OEPI, STATE, MONEY, MONEY, None, OEPI]
+        names = [rr.PLAYERS, rr.ARRAY + suffix, "Owner" + suffix, "Money",
+                 "Money" + suffix.lower(), "Owner", None]
+        table = pa.table({"group_path": groups, "field_name": names})
+        expected = [True, True, True, True, False, None, None]
+        self.assertEqual(rr._mask(table).to_pylist(), expected)
+        parts = [pa.table([c.dictionary_encode() for c in part.columns], names=table.column_names)
+                 for part in (table.slice(0, 2), table.slice(2))]
+        self.assertEqual(rr._mask(pa.concat_tables(parts).slice(1)).to_pylist(), expected[1:])
 
     def test_same_packet_money_and_truncation_respect_physical_order(self):
         _, counts, problems = self.build([
@@ -305,7 +293,7 @@ class ExtractRoundRewardsTests(TempDirTestCase):
     def test_a_trailer_that_is_not_zero_is_refused(self):
         raw, bits = array(0, [])
         self.assertEqual(rr.array_window(raw, bits), ((0, 0, []), False))
-        bad = Writer().packed(0).packed(0).packed(1).window()
+        bad = BitWriter().packed(0).packed(0).packed(1).to_bytes()
         with self.assertRaises(rr.InputError):
             rr.array_window(*bad)
 
@@ -313,6 +301,84 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         rows, _, problems = self.build(won_round(), rewards=[19, 20, 21, 22, 23, 24, 25, 26, 28])
         self.assertEqual(rows, [])
         self.assertIn("not 9 consecutive", problems[0])
+
+    def test_a_non_empty_window_without_declared_rewards_handles_is_a_problem(self):
+        only_rewards = rewards_window(10, 1, [(0, [
+            (h, leaf(32, 3000 if i == rr.CREDITS_INDEX else 0))
+            for i, h in enumerate(REWARDS)])])
+        for label, rows in (("round", won_round()), ("rewards leaves", [only_rewards]),
+                            ("unobserved slot", [rewards_window(10, 1, [])])):
+            with self.subTest(label=label):
+                got, counts, problems = self.build(rows, rewards=[])
+                self.assertEqual(got, [])
+                self.assertEqual(problems, ["TrackedRewards window observed without declared Rewards handles"])
+                self.assertGreater(counts["TrackedRewards windows"], 0)
+
+    def test_a_window_without_any_oepi_declarations_is_not_trusted_empty(self):
+        export = self.write(won_round(), rewards=[])
+        manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
+        manifest["net_field_export_groups"] = []
+        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+        rows, counts, problems = rr.build(export)
+        self.assertEqual(rows, [])
+        self.assertIn("TrackedRewards window observed without declared Rewards handles", problems)
+
+    def test_missing_rewards_declarations_fail_the_cli_without_writing(self):
+        out = self.tmp() / "round_rewards.parquet"
+        self.write(won_round(), rewards=[])
+        code, stdout, stderr = run_cli(rr.main, "--export", self.export, "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("TrackedRewards window observed without declared Rewards handles", stderr)
+        self.assertFalse(out.exists())
+
+    def test_legitimate_empty_exports_without_rewards_declarations_stay_valid(self):
+        for label, rows in (
+                ("no rows", []),
+                ("round end without a window", [end_of_round(50, 800), money(50, 800)]),
+                ("empty window", [rewards_window(10, 0, [])])):
+            with self.subTest(label=label):
+                got, _, problems = self.build(rows, rewards=[])
+                self.assertEqual((got, problems), ([], []))
+
+    def test_ambiguous_reward_declarations_are_refused(self):
+        rows, _, problems = self.build(won_round(), rewards=[*REWARDS, REWARDS[0]])
+        self.assertEqual(rows, [])
+        self.assertEqual(problems, [f"repeated OwnerExclusivePlayerInfo handle {REWARDS[0]}"])
+
+    def test_bad_roster_is_refused_before_publishing(self):
+        self.assert_rejects_bad_roster(rr.main, self.write(won_round()))
+
+    def test_missing_or_null_actor_is_unjoined_not_attributed(self):
+        for player in ({"subject": "ghost"}, {"actor_net_guid": None, "subject": "ghost"}):
+            with self.subTest(player=player):
+                rows, counts, problems = rr.build(
+                    self.write(won_round(), players=[player], joined=False))
+                self.assertEqual(([r["subject"] for r in rows], counts["info actors joined to a PlayerState"],
+                                  problems), ([None], 0, []))
+
+    def test_malformed_manifests_are_refused_without_touching_the_output(self):
+        self.write(won_round())
+        manifest = self.export / "manifest.json"
+        valid = manifest.read_text(encoding="utf-8")
+        document = json.loads(valid)
+        group, = document["net_field_export_groups"]
+        repeated = json.dumps(dict(document, net_field_export_groups=[group, group]))
+        group["fields"][0]["handle"] = True
+        cases = (
+            ("deep", '{"x": ' + DEEP_JSON + "}"),
+            ("non-object", "[]"),
+            ("non-dict player", '{"players": [1]}'),
+            ("non-dict group", '{"net_field_export_groups": [1]}'),
+            ("repeated group", repeated),
+            ("missing fields", json.dumps({"net_field_export_groups": [{"path": OEPI}]})),
+            ("bool handle", json.dumps(document)),
+            ("duplicate keys", '{"players": [], ' + valid.lstrip()[1:]),
+        )
+        out = self.tmp() / "round_rewards.parquet"
+        for label, text in cases:
+            with self.subTest(label=label):
+                manifest.write_text(text, encoding="utf-8", newline="\n")
+                self.assert_export_refused(rr.main, self.export, out, prior=b"old")
 
     def test_the_cli_prints_every_count_and_writes_the_view(self):
         out = self.tmp() / "round_rewards.parquet"
