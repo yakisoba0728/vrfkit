@@ -252,27 +252,9 @@ impl ExportStats {
 }
 
 impl ExportSink<'_> {
-    /// Walk an RPC payload as a RepLayout parameter stream, naming each
-    /// parameter from the group [`Self::compute_rpc_param_group_path`] finds, or
-    /// `{func}._h{N}` without one.
-    ///
-    /// The `FunctionParameters` grammar:
-    /// ```text
-    ///   propertyChecksum : 1 bit (ignored)
-    ///   loop:
-    ///     encodedHandle  : IntPacked
-    ///     [if 0 -> break]
-    ///     handle = encodedHandle - 1
-    ///     payloadBits    : IntPacked
-    ///     fieldPayload   : sub-reader of payloadBits bits
-    /// ```
-    /// plus one trailing alignment bit, consumed when exactly one remains
-    /// (`FunctionParameters && BitsRemaining == 1 -> SkipBits(1)`).
-    ///
-    /// `false` only when no parameter row was emitted (the caller then emits the
-    /// raw row). A walk that breaks on a malformed read keeps its rows and bumps
-    /// `truncated_rpcs`; after such a break, or a suffix past the terminator, the
-    /// whole payload is added as one more row.
+    /// Test adapter for [`Self::try_parse_rpc_params_retaining`]. Accept a
+    /// borrowed function name and report whether the walk produced a
+    /// parameter without requiring the test to handle the raw fallback.
     #[cfg(test)]
     pub(super) fn try_parse_rpc_params(
         &mut self,
@@ -288,9 +270,27 @@ impl ExportSink<'_> {
         .is_ok()
     }
 
-    /// [`Self::try_parse_rpc_params`], handing the untouched reader back when
-    /// no parameter row was emitted so the caller can keep the whole payload
-    /// without cloning the reader up front.
+    /// Walk an RPC as a RepLayout parameter stream. Name parameters from the
+    /// group [`Self::compute_rpc_param_group_path`] finds, using `{func}._h{N}`
+    /// for parameters without a declared name.
+    ///
+    /// The `FunctionParameters` grammar allows one trailing alignment bit.
+    /// ```text
+    ///   propertyChecksum : 1 bit (ignored)
+    ///   loop:
+    ///     encodedHandle  : IntPacked
+    ///     [if 0 -> break]
+    ///     handle = encodedHandle - 1
+    ///     payloadBits    : IntPacked
+    ///     fieldPayload   : sub-reader of payloadBits bits
+    /// ```
+    ///
+    /// A malformed parameter header or payload increments `truncated_rpcs`.
+    /// With no complete parameter, return the untouched reader so the caller
+    /// can preserve the whole RPC. Otherwise keep the decoded parameters and
+    /// return `Ok`. A truncated walk or more than one bit after a terminator
+    /// also produces a row for the full raw payload when retaining rows.
+    /// The walk counts the entire unexplained suffix in `rpc_suffix_bits_dropped`.
     pub(super) fn try_parse_rpc_params_retaining<'r>(
         &mut self,
         rpc_handle: u32,

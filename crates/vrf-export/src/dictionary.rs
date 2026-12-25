@@ -7,11 +7,11 @@
 //!
 //! - [`dict_strs`] hashes the string with a multiplicative hash, cheaper than
 //!   arrow's for the short strings these columns hold.
-//! - [`dict_interned`] and [`dict_interned_opt`] first look the `Arc<str>`'s
-//!   address up: producers intern their names, so a whole column is a few
-//!   hundred distinct allocations and a row costs one hash of a `usize`, not
-//!   of the text. An address never seen falls back to the text, so the same
-//!   string behind two allocations is still one dictionary entry.
+//! - The `fields` and `checkpoint-context` features enable `dict_interned`
+//!   and `dict_interned_opt`. Both first look up the address of the `Arc<str>`.
+//!   Rows sharing an allocation reuse its key after hashing a single `usize`.
+//!   A new address triggers a text lookup so identical strings behind
+//!   different allocations still share one dictionary entry.
 //!
 //! The dictionary's value buffer is sized for the distinct values a column
 //! can hold, `min(distinct, rows)`, not for one value per row.

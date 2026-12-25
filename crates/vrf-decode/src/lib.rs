@@ -9,11 +9,11 @@
 //! value. Nothing here ever substitutes a plausible value for one it could not
 //! read.
 //!
-//! [`decode_field`] reads one declared [`FieldType`] (the variants and their
-//! readers say what each consumes). Three decoders key off the field's name or
-//! array shape instead: [`decode_struct_array`] for RepLayout arrays,
-//! [`structs`] for named struct blobs and [`effect`] for the `EffectContainer`
-//! arrays (a JSON array in `value_str`). They are additive the same way.
+//! [`decode_field`] reads one declared [`FieldType`]. The type and its reader
+//! describe how many bits it consumes. Three optional decoders use the
+//! field's name or array shape. They handle RepLayout arrays, named struct
+//! blobs and `EffectContainer` arrays. The last of these produces a JSON
+//! array in `value_str`.
 //!
 //! # Module map
 //!
@@ -42,18 +42,18 @@
 //!
 //! # Feature flags
 //!
-//! [`decode_field`] and the model types are the always-compiled core. The four
-//! decoders on top are independent of each other and all on by default:
+//! [`decode_field`] and the model types are always available. The four
+//! features below are independent and enabled by default.
 //!
 //! | Feature | Brings in |
 //! |---------|-----------|
-//! | `overlay` | [`OverlayTable`], [`apply_overlay_with_handle`], `OVERLAY_TABLE` and the checksum and scoped tables |
-//! | `array` | [`decode_struct_array`] and [`COMBAT_ROUNDS_SCHEMA`] |
-//! | `structs` | [`structs`] |
-//! | `effect` | [`effect`] |
+//! | `overlay` | `OverlayTable`, `apply_overlay_with_handle`, `OVERLAY_TABLE` and the checksum and scoped tables |
+//! | `array` | RepLayout arrays via `decode_struct_array` and schemas such as `COMBAT_ROUNDS_SCHEMA` |
+//! | `structs` | Named struct blob decoders in `structs` |
+//! | `effect` | `EffectContainer` array decoders in `effect` |
 //!
-//! `overlay` is the one worth dropping if the primitive decoders are all you
-//! want: it is what pulls in the overlay tables.
+//! Disable `overlay` to leave out the overlay tables when you only need the
+//! primitive decoders.
 
 #![forbid(unsafe_code)]
 

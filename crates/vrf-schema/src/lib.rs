@@ -22,7 +22,7 @@
 //!
 //! | Feature | Default | Effect |
 //! |---------|---------|--------|
-//! | `checkpoint` | on | [`read_checkpoint_tables`] and [`CheckpointTables`]. A consumer reading only the ReplayData stream never calls them |
+//! | `checkpoint` | on | Enables `read_checkpoint_tables`, `CheckpointTables` and the streaming checkpoint reader |
 //!
 //! The cache, the export types and the ReplayData readers are ungated.
 
