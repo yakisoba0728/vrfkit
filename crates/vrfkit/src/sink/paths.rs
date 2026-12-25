@@ -45,8 +45,12 @@ use super::{ChannelState, ExportSink};
 /// declares their layouts under the class (native, or the `/Game/` Blueprint
 /// class the replay declares), and the AbilitySystem `_ClassNetCache` group is
 /// declared with an incomplete function table, so its RPC stream stays
-/// unresolved and is brute-forced at fc=34; every remapped component's RPC rows
-/// stay bare.
+/// unresolved and is brute-forced at fc=34. The table never binds those
+/// components' RPC blocks, but `resolve_cnc_for_instance_name` can, by name
+/// alone: where a replay declares the native
+/// `AttachedDamageSectionComponent_ClassNetCache`, `AttachedDamageSection` binds
+/// to it, and handles 0 and 1, which only the Blueprint class declares, stay
+/// unnamed. The armour tools read both shapes.
 ///
 /// The pairs are read from the shipped game by `tools/extract_component_classes`
 /// (docs/DATA.md, "Reading component classes out of the game", has the
